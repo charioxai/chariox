@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Clipboard/link actions no longer raise approval cards; `AcceptAppHostAction`
 //! remains as a safe no-op that returns `NotFound` when no pending offer exists.
 use super::KernelRuntimeState;

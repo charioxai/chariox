@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Shared authenticated terminal adapter. Slow work is owned after a durable ACK.
 use super::*;
 use crate::durable_state::app_installation_operations::{

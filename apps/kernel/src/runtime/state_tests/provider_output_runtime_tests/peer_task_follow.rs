@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A coordinator follows one task of a lane agent in another room of the same owner through the
 //! subscribe tool, and hears of its end as a peer event.
 use super::*;

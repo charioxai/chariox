@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Made-up contacts only.
 use super::*;
 use crate::local::ContactPhone;

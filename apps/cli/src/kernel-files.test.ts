@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import { createHash, randomBytes } from "node:crypto"
 import { chmod, chown, mkdtemp, open, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises"

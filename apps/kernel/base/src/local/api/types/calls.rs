@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Protocol 1040: phone calls on the kernel that owns the modem (row 1029).
 use super::*;
 

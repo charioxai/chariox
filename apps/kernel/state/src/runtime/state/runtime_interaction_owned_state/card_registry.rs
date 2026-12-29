@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Admission for owner-facing interactions. RuntimeInteraction is also wire
 //! data, so possessing a presentation does not authorize publishing it.
 

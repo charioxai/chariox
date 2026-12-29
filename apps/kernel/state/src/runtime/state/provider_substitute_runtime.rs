@@ -226,7 +226,7 @@ impl KernelRuntimeState {
         provider_run_id: &str,
         notice: String,
     ) {
-        self.owned.record_notice(
+        self.owned.record_internal_notice(
             session_id,
             Some(provider_run_id),
             self.owned
@@ -361,7 +361,7 @@ impl KernelRuntimeOwnedState {
                 tried,
             )?;
         for (skipped_index, reason) in skipped {
-            self.record_notice(
+            self.record_internal_notice(
                 agent.session_id(),
                 None,
                 self.attachment_store

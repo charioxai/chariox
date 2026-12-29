@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 664: a kernel-browser Tab preserves its back/forward history across restart/hot-reload,
 // never exposes a synthetic about:blank back entry on open or restore, restores non-secret image
 // tabs, and keeps MD-5 redaction of Vault-protected URLs intact. Real Chromium and the real host.

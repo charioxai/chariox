@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08/MP-09/MP-10/MP-11 A10: sudo windows for leased agents. The home
 //! kernel stays the only authority; over the existing lease the worker holds a
 //! narrowing fence for one exact leased home prompt, and every privileged call

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Provider process liveness reconciliation and unexpected-exit settlement.
 
 use super::*;
@@ -174,7 +177,7 @@ impl KernelRuntimeState {
                 let recipients = owned
                     .attachment_store
                     .list_session_attachment_ids(session_id);
-                owned.record_notice(
+                owned.record_internal_notice(
                     session_id,
                     Some(provider_run_id),
                     recipients,
@@ -303,43 +306,14 @@ impl KernelRuntimeState {
                     crate::session::unix_epoch_ms(),
                 )
             });
-        let session_outcome = self
-            .settle_unexpected_provider_run_exit_with_diagnostic(
-                session_id,
-                provider_run_id,
-                agent_id,
-                termination.clone(),
-                terminal_diagnostic.as_deref(),
-            )
-            .await?;
-        // A stop from Health already told the person; the turn ended cancelled.
-        let stopped_from_health =
-            termination.category == crate::provider::ProviderRunTerminationCategory::OutsideEnd;
-        if !session_outcome.had_active_prompt
-            || session_outcome.cancelled_prompt
-            || stopped_from_health
-        {
-            return Ok(true);
-        }
-        let recipients = owned
-            .attachment_store
-            .list_session_attachment_ids(session_id);
-        owned.record_error_notice(
+        self.settle_unexpected_provider_run_exit_with_diagnostic(
             session_id,
-            Some(provider_run_id),
-            recipients,
-            format!(
-                "Provider run `{}` for `{}` ended unexpectedly: {}. {}",
-                provider_run_id,
-                exit.ended_run.provider(),
-                termination.reason,
-                if session_outcome.started_next_prompt {
-                    "The active prompt was closed and Chariox advanced the queued backlog onto the next available provider run."
-                } else {
-                    "The active prompt was closed without starting the queued backlog."
-                }
-            ),
-        );
+            provider_run_id,
+            agent_id,
+            termination,
+            terminal_diagnostic.as_deref(),
+        )
+        .await?;
         Ok(true)
     }
 
@@ -447,6 +421,32 @@ impl KernelRuntimeState {
                 .settle_owned_provider_prompt(session_id, provider_run_id, false, false, true)
                 .await;
         }
+        use super::provider_prompt_failure_runtime::{FailureOutput, FailureSettlement};
+        use crate::history::{RuntimeNoticeKind, SessionHistoryEntry};
+        use crate::provider::{ProviderRunTerminationCategory, TurnOutcome, TurnOutcomeKind};
+
+        // An already ended run may retain the adapter's diagnostic but no typed exit.
+        // Restore sign-in and usage failures before recovery decides who owns the notice.
+        let stopped_from_health =
+            termination.category == ProviderRunTerminationCategory::OutsideEnd;
+        let mut termination = termination;
+        if !stopped_from_health
+            && termination
+                .failure
+                .as_ref()
+                .is_some_and(|f| f.kind == TurnOutcomeKind::ProviderCrashed)
+        {
+            if let Some(diagnostic) = terminal_diagnostic {
+                let failure = TurnOutcome::classify(provider_run.adapter_key(), diagnostic);
+                match failure.kind {
+                    TurnOutcomeKind::UsageLimit => {
+                        termination = termination.with_process_failure(Some(&failure));
+                    }
+                    TurnOutcomeKind::SignInRequired => termination.failure = Some(failure),
+                    _ => {}
+                }
+            }
+        }
         let message = if active_prompt.delivery_pending() {
             crate::provider::provider_exit_before_delivery_message(
                 &termination,
@@ -467,37 +467,83 @@ impl KernelRuntimeState {
         // Claim this prompt before retirement awaits the app lock. A second
         // liveness observer must not publish another failure for the same turn.
         let settled = self
-            .fail_owned_provider_prompt_with_termination_if_matches(
+            .settle_provider_failure_if_matches(
                 session_id,
                 provider_run_id,
                 &message,
-                true,
+                // Health owns a deliberate stop. For a crash, defer the line until
+                // we know whether this message or a different one will run next.
+                if stopped_from_health {
+                    FailureOutput::ProjectDiagnostic
+                } else {
+                    FailureOutput::DeferredExit
+                },
                 (!active_prompt.is_external()).then_some(active_prompt.id()),
                 Some(termination.clone()),
                 None,
             )
             .await?;
-        if !settled {
-            return Ok(crate::app::ProviderRunExitSessionSummary {
-                had_active_prompt: false,
-                cancelled_prompt: false,
-                started_next_prompt: false,
-            });
-        }
-        let next_active_prompt = self
-            .owned
-            .prompt_state_owner
-            .active_prompt_for_agent(&self.owned.session_store.get_session(session_id)?, agent_id);
-        // A turn rerun on a substitute is still this run's turn, not a closed
-        // one; its rerun notice already names the exit.
-        let rerun_on_substitute = next_active_prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.id() == active_prompt.id());
-        Ok(crate::app::ProviderRunExitSessionSummary {
-            had_active_prompt: !rerun_on_substitute,
+        let mut summary = crate::app::ProviderRunExitSessionSummary {
+            had_active_prompt: false,
             cancelled_prompt: false,
-            started_next_prompt: next_active_prompt.is_some(),
-        })
+            started_next_prompt: false,
+        };
+        let mut successor_error = None;
+        match settled {
+            FailureSettlement::Unclaimed => return Ok(summary),
+            FailureSettlement::Continued => {}
+            FailureSettlement::SuccessorFailed(error) => {
+                summary.had_active_prompt = true;
+                successor_error = Some(error);
+            }
+            FailureSettlement::Failed => {
+                let next = self.owned.prompt_state_owner.active_prompt_for_agent(
+                    &self.owned.session_store.get_session(session_id)?,
+                    agent_id,
+                );
+                summary.had_active_prompt = next
+                    .as_ref()
+                    .is_none_or(|prompt| prompt.id() != active_prompt.id());
+                summary.started_next_prompt = next.is_some();
+            }
+        }
+        if !stopped_from_health {
+            // One entry feeds history and the live stream, tied to the failed
+            // prompt even if the successor is already active.
+            let (kind, text) = match summary.exit_notice(
+                active_prompt.delivery_pending(),
+                &termination,
+                terminal_diagnostic,
+            ) {
+                Some(line) => (RuntimeNoticeKind::Error, line),
+                None => (
+                    RuntimeNoticeKind::Internal,
+                    termination
+                        .failure
+                        .as_ref()
+                        .map(TurnOutcome::notice)
+                        .unwrap_or(termination.reason),
+                ),
+            };
+            let text = self.owned.scrub_room_provider_diagnostic(session_id, text);
+            self.owned.record_notice_entry_in_turn(
+                SessionHistoryEntry::notice(
+                    session_id,
+                    Some(provider_run_id),
+                    Some(agent_id),
+                    text,
+                )
+                .with_notice_kind(kind),
+                self.owned
+                    .attachment_store
+                    .list_session_attachment_ids(session_id),
+                Some(active_prompt.id()),
+            );
+        }
+        if let Some(error) = successor_error {
+            return Err(error);
+        }
+        Ok(summary)
     }
 }
 

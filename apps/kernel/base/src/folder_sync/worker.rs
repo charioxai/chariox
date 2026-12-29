@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Asynchronous folder-sync coordinator and per-folder reconciliation worker.
 use std::collections::BTreeMap;
 use std::fs;

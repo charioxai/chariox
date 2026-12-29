@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Battery and charging through UPower, the service the phone shell's battery indicator reads.
 //! UPower's display device is the one battery the shell shows, combined from every battery the
 //! machine has. Battery saving is Chariox's own (`battery_saving`).

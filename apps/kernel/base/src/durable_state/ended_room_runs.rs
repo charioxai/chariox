@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! An ended Room keeps no open workflow run or waiting workflow prompt. The write that
 //! ends the Room stops what still waited there; a late save of the Room's runs and every
 //! start of the kernel hold the same, so also what an older kernel left is settled.

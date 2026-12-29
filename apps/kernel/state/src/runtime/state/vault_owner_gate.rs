@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Who may change the Vault and the credentials stored in it. One gate for
 //! every such request, checked where the request enters the router.
 use super::vault_unlock_request::refusal;

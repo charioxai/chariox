@@ -848,3 +848,96 @@ async fn an_added_account_is_connected_on_the_next_catalog_read() {
     );
     router.runtime_state().shutdown_cleanup().await.unwrap();
 }
+
+#[tokio::test]
+async fn local_account_removal_erases_only_its_own_vault_login_and_managed_folder() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("remove-local-sign-in");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::env::set_var("HOME", &home);
+    std::env::set_var("CHARIOX_HOME", home.join(".chariox"));
+    let mut config =
+        DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+    let vault = config.private_runtime_state_root().join("fixture-vault");
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = vault.display().to_string();
+    let router = CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(DaemonApp::bootstrap(config.clone()).unwrap())),
+        4,
+    );
+    let profiles = &router.provider_account_profiles;
+    let unlock = || {
+        crate::secret::unlock_chariox_encrypted_vault(
+            &vault,
+            "fixture-pass",
+            crate::secret::VaultUnlockLease::KernelShutdown,
+        )
+        .unwrap()
+    };
+    unlock();
+    let secrets = crate::secret::RuntimeSecretService::with_vault_config(
+        Vec::new(),
+        &config.user_config.credential_vault,
+    )
+    .unwrap();
+    let register = |name: &str| {
+        let profile = profiles.create_managed("local", "claude", name).unwrap();
+        let credential = crate::provider::store_provider_account_credential(
+            &config,
+            "local",
+            "claude",
+            &profile.profile_id,
+            &format!("sk-ant-oat01-SYNTHETIC-only-for-removal-{name}"),
+            false,
+        )
+        .unwrap();
+        let folder = config
+            .account_profile_registry_path()
+            .parent()
+            .unwrap()
+            .join("provider-accounts/local/claude")
+            .join(&profile.profile_id);
+        let file = crate::credential::CharioxCredentialRegistry::user()
+            .unwrap()
+            .path_for(&credential.credential_id)
+            .unwrap();
+        assert!(secrets
+            .vault_slot_holds_value(&credential.credential_id)
+            .unwrap());
+        assert!(folder.is_dir() && file.is_file());
+        (profile.profile_id, credential.credential_id, folder, file)
+    };
+    let (other, other_slot, other_root, other_file) = register("Keep");
+    for delete_data in [false, true] {
+        let (profile, slot, folder, descriptor) =
+            register(if delete_data { "Delete" } else { "Remove" });
+        let remove = if delete_data {
+            serde_json::json!({"DeleteProviderAccountProfileData":{
+                "provider":"claude", "account_profile":profile, "confirmation_profile_id":profile
+            }})
+        } else {
+            serde_json::json!({"RemoveProviderAccountProfile":{"provider":"claude", "account_profile":profile}})
+        };
+        request(&router, remove).await.unwrap();
+        assert!(profiles.get("local", "claude", &profile).is_err());
+        assert!(!secrets.vault_slot_holds_value(&slot).unwrap());
+        assert!(!folder.exists() && !descriptor.exists());
+        assert!(profiles.get("local", "claude", &other).is_ok());
+        assert!(secrets.vault_slot_holds_value(&other_slot).unwrap());
+        assert!(other_root.is_dir() && other_file.is_file());
+    }
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    let file_only = profiles.create_managed("local", "codex", "Files").unwrap();
+    request(
+        &router,
+        serde_json::json!({"RemoveProviderAccountProfile":{
+            "provider":"codex","account_profile":file_only.profile_id
+        }}),
+    )
+    .await
+    .expect("an unrelated locked Vault does not block a file-only account");
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+}

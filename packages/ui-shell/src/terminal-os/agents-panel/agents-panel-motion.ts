@@ -6,6 +6,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, type RefObject } from 
 
 export const STATUS_FLIP_MS = 220
 export const STATUS_FLIP_EASING = "cubic-bezier(0.2, 0, 0, 1)"
+/** How far from the side a row that changed group settles into its new place (Row 2993): inside the row's side padding. */
+export const STATUS_SETTLE_PX = 8
 
 interface ItemRect {
   readonly kind: "header" | "row" | "match"
@@ -35,10 +37,12 @@ function matchKey(agentKey: string): string {
 
 /**
  * Animates agents-panel rows, search-match lines, and headers when an agent moves between status groups
- * without ever covering another row, match line, or heading: staying rows (with their search-match lines)
- * slide into their new slots while rows that changed group (with their match lines) and newly created
- * group headers fade in at their new place over 220 ms with the same easing. Skips all motion under
- * prefers-reduced-motion and resets its baseline on grouping, width, filter, search, or collapse changes.
+ * without ever covering another row, match line, or heading. A row that changed group (with its match line)
+ * stands at its new place, fully drawn, from the first frame and settles there from the side: an agent changes
+ * group many times an hour, so a fade from nothing would blink (Row 2993). The rows that stay give way: they
+ * slide into their new slots only as far as there is room, else they stand there at once. Only what the list did
+ * not show before (a new row or group header) fades in. All over 220 ms with the same easing. Skips all motion under prefers-reduced-motion and
+ * resets its baseline on grouping, width, filter, search, or collapse changes.
  */
 export function useStatusRowFlip(
   listRef: RefObject<HTMLElement | null>,
@@ -169,15 +173,18 @@ export function useStatusRowFlip(
     })
     if (!movedAcrossSections) return
 
-    // Compute per-element starting offset dy[i] and fade-in flag entering[i].
+    // Compute per-element starting offset (dx[i], dy[i]) and fade-in flag entering[i].
     // Invariant: bottom[i-1] + dy[i-1] <= top[i] + dy[i] for every adjacent pair in DOM order.
     // Because every animated item uses the same 220 ms easing curve, non-overlap at t=0 and t=1
     // guarantees non-overlap between every row and heading at every intermediate frame.
+    const dx = new Array<number>(entries.length).fill(0)
     const dy = new Array<number>(entries.length).fill(0)
     const entering = new Array<boolean>(entries.length).fill(false)
+    // A row that changed group, and its match line, never starts away from its new place.
+    const changed = new Array<boolean>(entries.length).fill(false)
     const sectionHeaderDy = new Map<string, number>()
     const currentHeaderTop = new Map<string, number>()
-    const rowMotion = new Map<string, { readonly dy: number; readonly entering: boolean }>()
+    const rowMotion = new Map<string, { readonly dx: number; readonly dy: number; readonly entering: boolean; readonly changed: boolean }>()
 
     for (let i = 0; i < entries.length; i += 1) {
       const entry = entries[i]!
@@ -195,17 +202,21 @@ export function useStatusRowFlip(
         const parent = entry.agentKey ? rowMotion.get(entry.agentKey) : undefined
         if (parent) {
           desired = parent.dy
+          dx[i] = parent.dx
           entering[i] = parent.entering
+          changed[i] = parent.changed
         } else if (before && before.section === entry.section) {
           desired = before.top - entry.top
         } else {
           entering[i] = true
           desired = 0
         }
-      } else if (!before || before.section !== entry.section) {
-        // Row changed status groups (or appeared): fade in at its new place rather than crossing other rows.
+      } else if (!before) {
         entering[i] = true
-        desired = 0
+      } else if (before.section !== entry.section) {
+        // Row changed status groups: it cannot travel there without crossing rows or headings, so it is drawn at its new place at once.
+        dx[i] = -STATUS_SETTLE_PX
+        changed[i] = true
       } else {
         // Row stayed in the same status group: preserve its intra-group slide relative to its section header.
         const beforeHdr = prev.positions.get(headerKey(entry.section))
@@ -220,7 +231,9 @@ export function useStatusRowFlip(
         }
       }
 
-      if (i === 0) {
+      if (changed[i]) {
+        desired = 0
+      } else if (i === 0) {
         desired = Math.max(0, desired)
       } else {
         const minTop = entries[i - 1]!.bottom + dy[i - 1]!
@@ -233,19 +246,26 @@ export function useStatusRowFlip(
       if (entry.kind === "header") {
         sectionHeaderDy.set(entry.section, dy[i]!)
       } else if (entry.kind === "row") {
-        rowMotion.set(entry.key, { dy: dy[i]!, entering: entering[i]! })
+        rowMotion.set(entry.key, { dx: dx[i]!, dy: dy[i]!, entering: entering[i]!, changed: changed[i]! })
       }
+    }
+
+    // From the bottom up: what stands above a row that may not move lower starts no lower than the room above it.
+    for (let i = entries.length - 2; i >= 0; i -= 1) {
+      if (changed[i]) continue
+      const room = entries[i + 1]!.top + dy[i + 1]! - entries[i]!.bottom
+      if (dy[i]! > room) dy[i] = Math.abs(room) < 1 ? 0 : room
     }
 
     const animated: { readonly element: HTMLElement; readonly hasTransform: boolean; readonly hasOpacity: boolean }[] = []
     for (let i = 0; i < entries.length; i += 1) {
-      const hasTransform = Math.abs(dy[i]!) >= 1
+      const hasTransform = dx[i] !== 0 || Math.abs(dy[i]!) >= 1
       const hasOpacity = entering[i]!
       if (!hasTransform && !hasOpacity) continue
       const element = entries[i]!.element
       element.style.transition = "none"
       if (hasTransform) {
-        element.style.transform = `translate3d(0, ${dy[i]!}px, 0)`
+        element.style.transform = `translate3d(${dx[i]!}px, ${dy[i]!}px, 0)`
         element.dataset.moving = "true"
       }
       if (hasOpacity) {

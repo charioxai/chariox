@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -1484,12 +1486,90 @@ async fn resume_advances_revision_and_delivers_cancellations_from_while_detached
 }
 
 #[test]
+fn row_2572_page_protocol_only_explains_a_refusal() {
+    let local = crate::local::LOCAL_DAEMON_PROTOCOL_VERSION;
+    for (number, expected) in [
+        (Some(json!(local - 1)), "reload the page"),
+        (Some(json!(local + 1)), "update this machine"),
+        (Some(json!(local)), "different versions"),
+        (None, "different versions"),
+        (Some(json!("1118")), "different versions"),
+        (Some(json!(1118.5)), "different versions"),
+        (Some(json!(false)), "different versions"),
+        (Some(json!(-1)), "different versions"),
+        (Some(json!(0)), "different versions"),
+        (Some(json!(u64::MAX)), "different versions"),
+    ] {
+        let surfaces = UiSurfaces::default();
+        let _stream = open(&surfaces, "sub", "client-a");
+        let client = ui_client("client-a");
+        let mut valid = registration("sub", "Desk", UiSurfaceKind::Desktop, 1);
+        if let Some(value) = number {
+            valid.state["page_protocol"] = value;
+        }
+        let mut bad = valid.clone();
+        bad.registrations[0].input_schema = json!({"type": "object"});
+        let rejected = surfaces.register(&client, bad).unwrap_err();
+        assert_eq!(rejected.code, "ui_action_mismatch");
+        let failed = resolve(&surfaces, &UiTarget::default(), Some("client-a")).unwrap_err();
+        assert_eq!(failed.code, "UI_CLIENT_VERSION_MISMATCH");
+        let listed = clients(&surfaces, Some("client-a"));
+        for message in [
+            rejected.message.as_str(),
+            failed.message.as_str(),
+            listed[0]["reason"].as_str().unwrap(),
+        ] {
+            let text = message.to_ascii_lowercase();
+            assert!(text.contains(expected), "{text}");
+            assert_eq!(text.contains("reload"), expected == "reload the page");
+            assert_eq!(
+                text.contains("update this machine"),
+                expected == "update this machine"
+            );
+            if expected == "different versions" {
+                assert!(!text.contains("older"), "{text}");
+            }
+        }
+        if expected != "reload the page" {
+            assert_ne!(listed[0]["action_required"], json!("reload_page"));
+        }
+        let id = surfaces.register(&client, valid).unwrap();
+        assert!(surfaces.state(&id).unwrap()["state"]
+            .get("page_protocol")
+            .is_none());
+        assert_eq!(
+            resolve(&surfaces, &UiTarget::default(), Some("client-a")).unwrap(),
+            id
+        );
+    }
+}
+
+#[test]
+fn row_2572_conflicting_tabs_do_not_pick_a_direction() {
+    let surfaces = UiSurfaces::default();
+    let _a = open(&surfaces, "sub-a", "client-a");
+    let _b = open(&surfaces, "sub-b", "client-a");
+    let local = crate::local::LOCAL_DAEMON_PROTOCOL_VERSION;
+    for (sub, number) in [("sub-a", local - 1), ("sub-b", local + 1)] {
+        let mut bad = registration(sub, "Desk", UiSurfaceKind::Desktop, 1);
+        bad.state["page_protocol"] = json!(number);
+        bad.registrations[0].input_schema = json!({"type": "object"});
+        let error = surfaces.register(&ui_client("client-a"), bad).unwrap_err();
+        assert_eq!(error.code, "ui_action_mismatch");
+    }
+    let failure = resolve(&surfaces, &UiTarget::default(), Some("client-a")).unwrap_err();
+    assert!(failure.message.contains("different versions"));
+    assert!(clients(&surfaces, Some("client-a"))[0]["action_required"].is_null());
+}
+
+#[test]
 fn row_2572_ui_action_mismatch_names_reload_and_resolve_reports_version_mismatch_not_none() {
     let surfaces = UiSurfaces::default();
     let stream = open(&surfaces, "sub-stale", "client-a");
 
     // Stale page sends an outdated schema for app.open on its open ui_surface subscription.
     let mut stale = registration("sub-stale", "Mac · Chrome", UiSurfaceKind::Desktop, 10);
+    stale.state["page_protocol"] = json!(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION - 1);
     stale.registrations[0].input_schema = json!({"type": "object"});
     let register_err = surfaces
         .register(&ui_client("client-a"), stale)
@@ -1590,6 +1670,7 @@ fn outdated_open_screen_refusal_names_older_web_version_and_clears_after_reload(
     let _stream = open(&surfaces, "sub-old", "client-a");
 
     let mut differing = registration("sub-old", "Mac · Chrome", UiSurfaceKind::Desktop, 1);
+    differing.state["page_protocol"] = json!(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION - 1);
     differing.registrations[0].input_schema = json!({"type": "object"});
     assert_eq!(
         surfaces

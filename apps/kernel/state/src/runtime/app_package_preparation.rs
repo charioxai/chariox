@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Verified upload-to-release preparation, below terminal adapters. This owns no
 //! second database, never grants capabilities, and never starts an App worker.
 
@@ -7,7 +10,8 @@ use std::io::Read;
 use std::sync::Arc;
 
 use chariox_app_package::{
-    inspect_publisher, verify_app as verify, ErrorCode, Limits, VerificationPolicy, VerifiedApp,
+    inspect_manifest, inspect_publisher, verify_app as verify, ErrorCode, Limits, ReleaseManifest,
+    VerificationPolicy, VerifiedApp,
 };
 use chariox_app_runtime::{
     installation::{VerifiedInstallCandidate, VerifiedStageError},
@@ -47,6 +51,8 @@ pub enum PreparationError {
     DevIdentityChanged,
     PublisherRevoked,
     PackageRejected(ErrorCode),
+    AppContractOlder,
+    AppContractNewer,
     LegacyNodePackage,
     NodeRuntimeUnavailable(NodeUnavailable),
     /// Only Apps Chariox distributes may declare `capabilities.agents`.
@@ -352,8 +358,20 @@ impl AppPackagePreparation {
         portable_only: bool,
         mut checkpoint: impl FnMut(PreparationCheckpoint) -> Result<()>,
     ) -> Result<PreparedAppPackage> {
-        let claimed = inspect_publisher(bytes, &Limits::default())
-            .map_err(|e| PreparationError::PackageRejected(e.code))?;
+        let (claimed, contract) = match inspect_manifest(bytes, &Limits::default())
+            .map_err(|e| PreparationError::PackageRejected(e.code))?
+        {
+            ReleaseManifest::Node(m) => (
+                m.publisher,
+                m.app_contract_version
+                    .cmp(&chariox_app_package::APP_CONTRACT_VERSION),
+            ),
+            ReleaseManifest::Wasm(m) => (
+                m.publisher,
+                m.app_contract_version
+                    .cmp(&chariox_app_package::v2::APP_CONTRACT_VERSION_V2),
+            ),
+        };
         let trust = match self
             .store
             .trusted_app_publisher(owner, &claimed.id, &claimed.key_id)
@@ -389,8 +407,17 @@ impl AppPackagePreparation {
             crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
             vec![trust.publisher().clone()],
         );
-        let verified =
-            verify(bytes, &policy).map_err(|e| PreparationError::PackageRejected(e.code))?;
+        // Only refine the verifier's contract refusal. A matching version can
+        // still fail for other reasons, such as an unsupported broker contract.
+        let verified = verify(bytes, &policy).map_err(|e| match (e.code, contract) {
+            (ErrorCode::IncompatibleContract, std::cmp::Ordering::Less) => {
+                PreparationError::AppContractOlder
+            }
+            (ErrorCode::IncompatibleContract, std::cmp::Ordering::Greater) => {
+                PreparationError::AppContractNewer
+            }
+            _ => PreparationError::PackageRejected(e.code),
+        })?;
         if verified.package_digest() != expected_digest {
             return Err(PreparationError::UploadDigestMismatch);
         }

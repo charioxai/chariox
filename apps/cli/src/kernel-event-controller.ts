@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { createKernelConnectionDisplay, type KernelConnectionDisplayTimer } from "./kernel-connection-display.js"
 import type { RuntimeNoticeRecord, TerminalOutputRecord, TranscriptEntry } from "./cli-types.js"
 import {
@@ -9,7 +11,7 @@ import {
 } from "@chariox/kernel-client/terminal-record-transcript"
 import { createTranscriptSteeredPromptEntry } from "@chariox/kernel-client/transcript-entry-state"
 import { isProviderIdleStatus } from "@chariox/kernel-client/provider-status"
-import { runtimeNoticeShouldRenderInAgentPane } from "./runtime-notice-filter.js"
+import { formatRuntimeNoticeForTerminal, runtimeNoticeShouldRenderInAgentPane } from "./runtime-notice-filter.js"
 
 type KernelEventControllerDeps = {
   recordDaemonActivity: (source: string) => void
@@ -282,10 +284,11 @@ export function createKernelEventController(deps: KernelEventControllerDeps) {
       if (!runtimeNoticeShouldRenderInAgentPane(notice)) {
         continue
       }
-      if (deps.consumeHydratedNotice?.(notice.message)) {
+      const formatted = formatRuntimeNoticeForTerminal(notice.message)
+      if (deps.consumeHydratedNotice?.(formatted) || deps.consumeHydratedNotice?.(notice.message)) {
         continue
       }
-      deps.appendNotice(notice.message)
+      deps.appendNotice(formatted)
     }
     deps.finishHydratedNoticeCatchup?.()
   }

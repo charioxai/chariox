@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 789: the owner's agent meets none of these registered cards in its own work,
 //! and asks for no kernel access grant or sudo extension.
 use super::tests::fixture;

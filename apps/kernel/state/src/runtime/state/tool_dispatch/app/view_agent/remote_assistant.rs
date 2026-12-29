@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! An assistant of the owner on another machine calls a declared action in the person's open
 //! App view on this machine (rows 1176, 1182). Its kernel vouched for it (`OnBehalfOf.assistant`);
 //! the call runs attributed to `assistant@<origin kernel>`, never as the person. The person's

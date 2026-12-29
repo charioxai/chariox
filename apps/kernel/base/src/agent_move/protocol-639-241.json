@@ -1,6 +1,6 @@
 {
-  "local_protocol": 1117,
-  "peer_protocol": 483,
+  "local_protocol": 1124,
+  "peer_protocol": 486,
   "abort": {
     "MoveAgentToLocal": {
       "session_id": "room",

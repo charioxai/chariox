@@ -823,7 +823,9 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 }
             }
             for mut e in events {
-                if e.state == "pending" && e.kind == "work_cancelled" {
+                if e.state == "pending"
+                    && matches!(e.kind.as_str(), "work_cancelled" | "access_ended")
+                {
                     continue;
                 }
                 if e.state == "submitting"
@@ -1054,7 +1056,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             // Admission must not abandon a goal, owned work, or an uncertain receipt. The rows of
             // the later turn itself are its own delivery, not work left behind.
             let unresolved: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.prompt_id') IS NOT ?3 AND (json_extract(payload,'$.state') IN ('blocked','submitting','uncertain') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled')) ELSE 1 END)",
+                &format!("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.prompt_id') IS NOT ?3 AND (json_extract(payload,'$.state') IN ('blocked','submitting','uncertain') OR (json_extract(payload,'$.state')='pending' AND {WAKE_KIND})) ELSE 1 END)"),
                 params![t.room_id, t.agent_id, later_prompt], |r| r.get(0),
             ).map_err(sql)?;
             // A Blocked task is not waiting: its pending prompt and wait are what its ended

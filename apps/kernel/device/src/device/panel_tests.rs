@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! What a client's device panels follow, against the stand-in services of a private bus, a
 //! stand-in `pw-dump` and a backlight directory: every change a panel shows is said once, what a
 //! panel does not show is not, and nothing is followed while nobody watches.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Apps v2 A2: what the kernel decides, from the signed declarations alone,
 //! before an agent touches an open App view. The page registers and answers;
 //! these checks are the kernel's, so a page cannot widen what it declared.

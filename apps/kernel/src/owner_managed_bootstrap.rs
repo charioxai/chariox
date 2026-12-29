@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-07 / MP-08 / MP-11: per-user SSH bootstrap; independent of managed VM admission.
 use crate::runtime::cloud_api_client::{CloudDevicePollResponse, CloudDeviceStartResponse};
 use crate::{DaemonConfig, DaemonError};

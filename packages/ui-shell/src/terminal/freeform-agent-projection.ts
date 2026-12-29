@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { clockTime } from "@chariox/terminal-domain"
 import { workspaceLiveSyncUiEnabled } from "./workspace-live-sync-mode.js"
 import type {
   FreeformAgent,
@@ -416,7 +417,7 @@ export function freeformAgentRuntimeBadges(
   if (agent.taskStatus?.state === "waiting" || agent.taskStatus?.state === "blocked") {
     const task = agent.taskStatus
     badges.push({
-      label: task.deadline_ms ? `Wait until ${new Date(task.deadline_ms).toISOString().slice(11, 19)}Z` : "Task blocked",
+      label: task.deadline_ms ? `Wait until ${clockTime(task.deadline_ms)}` : "Task blocked",
       tone: task.state === "blocked" ? "warn" : "neutral",
       title: task.label,
     })

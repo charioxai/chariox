@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Accent-folding and phonetic/spelling similarity for contact names across languages.
 //!
 //! Shared by `ShownContacts::matching` (`contacts list` / Contacts search) and

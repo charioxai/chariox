@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Calendar uses its own direct grants (`calendar-account`) or borrows an explicit
 //! Mail grant (`mail-calendar`). Lookup, stream fencing and revocation stay on the
 //! owning installation so no credential or grant is copied.

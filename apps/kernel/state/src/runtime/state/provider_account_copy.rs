@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Explicit account copy admission and the encrypted transport adapter.
 use super::runtime_vault_unlock_state::{
     expand_vault_path, vault_unlock_request_lock, VaultUnlockGuard,

@@ -4,10 +4,11 @@
 // revocations, and each MCP tool call: a local agent's through the kernel's MCP
 // proxy, a worker agent's through the home kernel. Calls carry the tool and the
 // outcome, never the arguments or the output.
-import type { RoomBanner } from "@chariox/terminal-domain"
+import { compactLocalDateTime, type RoomBanner } from "@chariox/terminal-domain"
 
 export interface AuditEntry {
   readonly at: string
+  readonly atMs?: number | undefined
   readonly kind: string
   readonly label: string
   /** The extension the event is about, `mcp:docs`, or empty. */
@@ -80,7 +81,8 @@ export function auditEntries(events: readonly Record<string, unknown>[]): AuditE
     const status = text(payload?.status)
     const error = text(payload?.error)
     out[i] = {
-      at: typeof event.timestamp_ms === "number" ? new Date(event.timestamp_ms).toISOString() : "",
+      at: typeof event.timestamp_ms === "number" ? compactLocalDateTime(event.timestamp_ms) : "",
+      ...(typeof event.timestamp_ms === "number" ? { atMs: event.timestamp_ms } : {}),
       kind,
       label: labels[kind] ?? kind,
       subject,
@@ -118,8 +120,8 @@ export function auditBanners(entries: readonly AuditEntry[], nowMs: number, opti
   const recent: { readonly entry: AuditEntry; readonly at: number }[] = []
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!
-    if (entry.at === "") continue
-    const at = Date.parse(entry.at)
+    if (entry.at === "" && entry.atMs === undefined) continue
+    const at = entry.atMs ?? Date.parse(entry.at)
     if (nowMs - at <= options.withinMs) recent.push({ entry, at })
   }
   recent.sort((a, b) => b.at - a.at)

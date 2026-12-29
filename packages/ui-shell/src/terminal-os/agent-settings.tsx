@@ -46,6 +46,16 @@ export function substitutesApplicable(config: PromptAgentConfiguration, launch: 
   const catalog = baseCatalogOf(launch, config.workerKernelId)
   return !catalog || catalog.catalog.connected.length > 0
 }
+const isFastTier = (tier: string | null | undefined): boolean => tier === "fast" || tier === "priority" || tier === "ultrafast"
+/** Fast mode is on for an agent: its machine takes speed choices, its model offers a fast one, and one is chosen. */
+export const fastModeOn = (launch: KernelLaunch, config: PromptAgentConfiguration, supportsServiceTier: boolean): boolean =>
+  supportsServiceTier && isFastTier(config.serviceTier) && serviceTierChoices(launch, config).some(tier => isFastTier(tier.id))
+/** The tier a line names in words: fast mode when it is really on, and any other chosen tier by its own name. */
+export const namedTier = (serviceTier: string | null | undefined, fast: boolean): string | null =>
+  serviceTier && serviceTier !== "standard" && (fast || !isFastTier(serviceTier)) ? serviceTier : null
+/** The variant a model runs with, as its row writes it; null for a model that has none. */
+export const modelVariant = (launch: KernelLaunch, config: PromptAgentConfiguration): string | null =>
+  config.effort || (profileChoices(launch, config, "effort").length > 0 ? "Default" : null)
 /** What a row shows for a setting; the model is its display name. */
 export const settingValue = (config: ShownSettings, field: SettingField): string => field === "model" ? (hasNamedProvider(config.provider) && config.model ? modelDisplayName(config.model) : formatBackendProviderLabel(config.provider)) : field === "permissions" ? config.permission === "yolo" ? "Full access" : "Ask first" : field === "effort" ? config.effort || "Default" : config[field]
 export const profileValue = (config: PromptAgentConfiguration, field: AgentMenuField): string => field === "account" ? config.accountProfile : field === "worktree" ? config.worktree : field === "access" ? accessModeLabel(accessModeOf(config.mode, config.permission)) : settingValue(config, field)

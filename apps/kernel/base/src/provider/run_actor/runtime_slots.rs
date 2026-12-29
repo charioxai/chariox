@@ -49,6 +49,19 @@ type ClearHandoffProbe = (
     std::sync::mpsc::Receiver<()>,
 );
 
+/// Whether a managed provider process can still be hosting background commands (row 2882).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundProcessLiveness {
+    /// The provider process is parked or exited, so neither OS child commands nor in-process
+    /// helpers (`Agent`/`Task`) can still be running inside it.
+    ProcessGone,
+    /// The provider process is alive with zero non-helper OS descendants, so no process-backed
+    /// background command remains.
+    AliveWithoutDescendants,
+    /// Process state is unknown or non-helper OS descendants are still running.
+    AliveOrUnknown,
+}
+
 impl ProviderRunRuntimeRegistry {
     pub fn store_assessment_output(
         &self,
@@ -448,9 +461,11 @@ impl ProviderRunRuntimeRegistry {
         slots
             .into_iter()
             .filter_map(|(run_id, slot)| {
-                let mut slot = slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut slot = match slot.try_lock() {
+                    Ok(guard) => guard,
+                    Err(std::sync::TryLockError::Poisoned(guard)) => guard.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => return None,
+                };
                 let state = slot.as_mut()?;
                 crate::provider::claude_runtime::claude_runtime_child_exited(state)
                     .then(|| (run_id, state.took_no_turn()))
@@ -471,9 +486,11 @@ impl ProviderRunRuntimeRegistry {
         slots
             .into_iter()
             .filter_map(|(run_id, slot)| {
-                let mut slot = slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut slot = match slot.try_lock() {
+                    Ok(guard) => guard,
+                    Err(std::sync::TryLockError::Poisoned(guard)) => guard.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => return None,
+                };
                 let state = slot.as_mut()?;
                 crate::provider::antigravity_runtime::antigravity_run_exited_while_idle(state)
                     .then_some(run_id)
@@ -497,6 +514,69 @@ impl ProviderRunRuntimeRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         slot.as_ref()
             .is_some_and(|state| !state.is_process_parked())
+    }
+
+    /// Inspects whether a managed provider process slot for `run_id` is parked/dead, alive with
+    /// zero live non-helper descendant OS processes, or still alive with descendants / unknown.
+    pub fn background_process_liveness(&self, run_id: &str) -> BackgroundProcessLiveness {
+        let slot = self
+            .claude_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(run_id)
+            .cloned();
+        let Some(slot) = slot else {
+            return BackgroundProcessLiveness::AliveOrUnknown;
+        };
+        // A slot with `None` (or held by another command) is busy (e.g. an output poll or
+        // metadata read temporarily took the state out), never parked or dead.
+        match slot.try_lock() {
+            Ok(guard) => match guard.as_ref() {
+                None => return BackgroundProcessLiveness::AliveOrUnknown,
+                Some(state) if state.is_process_parked() => {
+                    return BackgroundProcessLiveness::ProcessGone;
+                }
+                Some(_) => {}
+            },
+            Err(std::sync::TryLockError::Poisoned(guard)) => match guard.into_inner().as_ref() {
+                None => return BackgroundProcessLiveness::AliveOrUnknown,
+                Some(state) if state.is_process_parked() => {
+                    return BackgroundProcessLiveness::ProcessGone;
+                }
+                Some(_) => {}
+            },
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return BackgroundProcessLiveness::AliveOrUnknown;
+            }
+        }
+        let identity = self
+            .claude_processes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(run_id)
+            .and_then(|slot| {
+                slot.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            });
+        let Some(identity) = identity else {
+            return BackgroundProcessLiveness::AliveOrUnknown;
+        };
+        if identity.exited() {
+            return BackgroundProcessLiveness::ProcessGone;
+        }
+        let Some(children) = crate::runtime::kernel_access::process::descendants_checked(&identity)
+        else {
+            return BackgroundProcessLiveness::AliveOrUnknown;
+        };
+        if children
+            .into_iter()
+            .any(|child| !is_internal_provider_helper(&child))
+        {
+            BackgroundProcessLiveness::AliveOrUnknown
+        } else {
+            BackgroundProcessLiveness::AliveWithoutDescendants
+        }
     }
 
     /// Stops an idle Claude CLI child while retaining its runtime state for
@@ -600,11 +680,71 @@ impl ProviderRunRuntimeRegistry {
         runs
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_empty_claude_slot_for_test(&self, run_id: &str) -> ClaudeRuntimeSlot {
+        let slot = Arc::new(Mutex::new(None));
+        self.claude_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(run_id.to_string(), Arc::clone(&slot));
+        slot
+    }
+
     fn clear_tombstone(&self, run_id: &str) {
         self.cleared_runs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(run_id);
+    }
+}
+
+/// Positively identifies Chariox's own provider helper processes from their executable name and
+/// invoked script path so a user command whose arguments happen to mention a helper name (e.g.
+/// `grep mcp-proxy log.txt`) is never mistaken for an internal helper.
+fn is_internal_provider_helper_cmd(executable: &str, argv: &[&str]) -> bool {
+    let exe_name = std::path::Path::new(executable)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if exe_name == "chariox-mcp-proxy" || exe_name.starts_with("language_server_") {
+        return true;
+    }
+    if matches!(exe_name, "node" | "node.exe" | "bun" | "deno") {
+        for arg in argv.iter().skip(1) {
+            if matches!(*arg, "-e" | "--eval" | "-p" | "--print" | "-c" | "--") {
+                return false;
+            }
+            if arg.starts_with('-') {
+                continue;
+            }
+            return std::path::Path::new(arg)
+                .file_name()
+                .and_then(|name| name.to_str())
+                == Some("chariox-steer-hook.mjs");
+        }
+    }
+    false
+}
+
+fn is_internal_provider_helper(
+    child: &crate::runtime::kernel_access::process::ProcessIdentity,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(cmdline) = std::fs::read(format!("/proc/{}/cmdline", child.pid)) else {
+            return false;
+        };
+        let args: Vec<String> = cmdline
+            .split(|b| *b == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect();
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        is_internal_provider_helper_cmd(&child.executable, &refs)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        is_internal_provider_helper_cmd(&child.executable, &[])
     }
 }
 
@@ -1134,5 +1274,62 @@ mod tests {
                 .expect("replacement runtime slot should not be poisoned"),
             Some(42)
         );
+    }
+
+    #[test]
+    fn row2882_busy_taken_or_locked_claude_slot_is_alive_or_unknown() {
+        let registry = ProviderRunRuntimeRegistry::default();
+        // Simulate an in-flight output poll / metadata read that temporarily took the Claude state
+        // out of its slot (`None`): must stay AliveOrUnknown, never ProcessGone.
+        let taken_slot = Arc::new(Mutex::new(None));
+        let locked_slot = Arc::new(Mutex::new(None));
+        registry
+            .claude_runs
+            .lock()
+            .unwrap()
+            .insert("run-taken".to_string(), Arc::clone(&taken_slot));
+        registry
+            .claude_runs
+            .lock()
+            .unwrap()
+            .insert("run-locked".to_string(), Arc::clone(&locked_slot));
+
+        assert_eq!(
+            registry.background_process_liveness("run-taken"),
+            super::BackgroundProcessLiveness::AliveOrUnknown
+        );
+        let _hold = locked_slot.lock().unwrap();
+        assert_eq!(
+            registry.background_process_liveness("run-locked"),
+            super::BackgroundProcessLiveness::AliveOrUnknown
+        );
+    }
+
+    #[test]
+    fn row2882_internal_provider_helper_requires_positive_command_match() {
+        assert!(!super::is_internal_provider_helper_cmd(
+            "/usr/bin/bash",
+            &["bash", "-c", "grep mcp-proxy log.txt"]
+        ));
+        assert!(!super::is_internal_provider_helper_cmd(
+            "/usr/bin/grep",
+            &["grep", "mcp-proxy", "output.log"]
+        ));
+        assert!(!super::is_internal_provider_helper_cmd(
+            "/usr/bin/node",
+            &["node", "-e", "console.log('chariox-steer-hook.mjs')"]
+        ));
+        assert!(super::is_internal_provider_helper_cmd(
+            "/usr/bin/node",
+            &["node", "./chariox-steer-hook.mjs"]
+        ));
+        assert!(super::is_internal_provider_helper_cmd(
+            "/opt/antigravity/bin/language_server_linux_x64",
+            &["language_server_linux_x64"]
+        ));
+        assert!(super::is_internal_provider_helper_cmd(
+            "/usr/local/bin/chariox-mcp-proxy",
+            &["chariox-mcp-proxy"]
+        ));
     }
 }

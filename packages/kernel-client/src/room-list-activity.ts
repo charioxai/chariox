@@ -3,6 +3,7 @@ import type {
   RoomListSessionActivitySummary,
 } from "./kernel-types.js"
 import { remoteExtensionAggregateNextAction } from "./home-extension-audit-policy.js"
+import { compactLocalDateTime } from "./local-clock.js"
 import { remoteWorkerProviderRunRecoveryAction } from "./provider-run-recovery.js"
 
 export type RoomListActivityBadgeState =
@@ -73,26 +74,26 @@ export function roomListTimestampLabel(
   if (Number.isNaN(date.getTime())) {
     return options.missingLabel ?? "-"
   }
-  const formatOptions: Intl.DateTimeFormatOptions = {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-    timeZoneName: options.includeTimeZone === false ? undefined : "short",
+  const label = compactLocalDateTime(value, options.timeZone)
+  if (!label) {
+    return options.missingLabel ?? "-"
   }
-  let formatter: Intl.DateTimeFormat
-  try {
-    formatter = new Intl.DateTimeFormat("en-CA", { ...formatOptions, timeZone: options.timeZone })
-  } catch {
-    formatter = new Intl.DateTimeFormat("en-CA", { ...formatOptions, timeZone: "UTC" })
+  if (options.includeTimeZone !== false && options.timeZone?.trim()) {
+    try {
+      const parts = new Intl.DateTimeFormat("en-CA", {
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+        timeZone: options.timeZone,
+        timeZoneName: "short",
+      }).formatToParts(date)
+      const zone = parts.find((part) => part.type === "timeZoneName")?.value
+      if (zone) return `${label} ${zone}`
+    } catch {
+      // Invalid timezone already fell back to local time without a zone suffix.
+    }
   }
-  const parts = formatter.formatToParts(date)
-  const values = new Map(parts.map((part) => [part.type, part.value]))
-  const label = `${values.get("year")}-${values.get("month")}-${values.get("day")} ${values.get("hour")}:${values.get("minute")}`
-  const zone = values.get("timeZoneName")
-  return zone ? `${label} ${zone}` : label
+  return label
 }
 
 export function roomListSessionRecencyMs(

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
+import { LOCAL_DAEMON_PROTOCOL_VERSION } from "@chariox/kernel-client/kernel-types"
 import type { KernelId, KernelLink } from "../platform/kernel-link.js"
 import { createUiSurfaceHub } from "./ui-surface-hub.js"
 
@@ -63,7 +64,7 @@ test("createUiSurfaceHub handles retained surface events cleanly after state upd
     const release = hub.retain("k-ui" as KernelId)
     await new Promise((resolve) => setTimeout(resolve, 10))
     const reg = sent.find((r) => "RegisterUiSurface" in r) as { RegisterUiSurface: { state: unknown } } | undefined
-    assert.deepEqual(reg?.RegisterUiSurface.state, { focused_at_ms: 5 })
+    assert.deepEqual(reg?.RegisterUiSurface.state, { focused_at_ms: 5, page_protocol: LOCAL_DAEMON_PROTOCOL_VERSION })
 
     hub.setState({ focused_at_ms: 9 })
     assert.ok(pendingRun, "setState with a retained surface must schedule UpdateUiState")

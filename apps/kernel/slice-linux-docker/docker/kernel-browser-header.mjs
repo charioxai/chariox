@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10: presentation hints only; these reads never admit input or pixels.
 const empty = () => ({ can_go_back: null, can_go_forward: null, back_url: null, forward_url: null, favicon_png_base64: null });
 const FIRST_RETRY_MS = 50;

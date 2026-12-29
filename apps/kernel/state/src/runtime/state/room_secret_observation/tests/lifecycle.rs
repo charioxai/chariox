@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08/MP-10/MP-11: metadata races and public corrupt-registry recovery.
 use super::*;
 use super::super::super::browser_controller_action_execution_runtime_state::computer_input_reconcile_test_support::TestRoom;

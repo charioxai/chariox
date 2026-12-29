@@ -95,14 +95,19 @@ pub fn normalize_provider_resume_model(provider: &str, model: &str) -> String {
     }
 }
 
-pub fn provider_resume_failure_notice(provider: &str, provider_session_id: &str) -> Option<String> {
+pub fn provider_resume_failure_notice(
+    provider: &str,
+    _provider_session_id: &str,
+) -> Option<String> {
     match provider.trim().to_ascii_lowercase().as_str() {
-        "codex" => Some(format!(
-            "Codex resume thread `{provider_session_id}` is no longer available. Chariox cleared it from the agent profile so the next prompt can start a new durable Codex thread."
-        )),
-        "antigravity" => Some(format!(
-            "Antigravity resume session `{provider_session_id}` is no longer available. Chariox cleared it from the agent profile so the next prompt can start a new Antigravity session."
-        )),
+        "codex" => Some(
+            "The previous Codex conversation is no longer available. The next turn will start fresh."
+                .to_string(),
+        ),
+        "antigravity" => Some(
+            "The previous Antigravity conversation is no longer available. The next turn will start fresh."
+                .to_string(),
+        ),
         _ => None,
     }
 }
@@ -1706,8 +1711,9 @@ mod tests {
             .expect("OpenCode stream failures should retire the failed provider session");
         assert_eq!(replacement.opencode_session_id(), None);
         assert_eq!(replacement.codex_thread_id(), Some("codex-thread"));
-        assert!(provider_resume_failure_notice("codex", "codex-thread")
-            .is_some_and(|message| message.contains("codex-thread")));
+        let notice = provider_resume_failure_notice("codex", "codex-thread").unwrap();
+        assert_eq!(notice, "The previous Codex conversation is no longer available. The next turn will start fresh.");
+        assert!(!notice.contains("codex-thread"));
         assert_eq!(
             provider_resume_failure_notice("opencode", "session-1"),
             None

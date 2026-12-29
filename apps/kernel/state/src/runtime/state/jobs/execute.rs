@@ -615,7 +615,7 @@ impl KernelRuntimeState {
                     save_record(self, record)?;
                     let notice = local_fallback_notice(&error).expect("checked by the guard");
                     if gave_up_machine(&error) {
-                        self.owned.record_notice_for_agent(
+                        self.owned.record_internal_notice_for_agent(
                             &record.room_id,
                             None,
                             Some(&record.agent_id),

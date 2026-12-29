@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Persist the next provider profile while leaving the active turn's profile alone.
 
 use super::agent_profile_owned_state::{AgentProfileSelections, ValidatedAgentProfile};
@@ -228,8 +231,23 @@ impl KernelRuntimeState {
         else {
             return Ok(());
         };
-        // Flush pending history rows before inspecting background tool calls.
-        self.flush_provider_history(run.id()).await?;
+        // Flush pending history rows before inspecting background tool calls. A non-storage-full
+        // failure on the old run must not refuse the next turn with a raw database error.
+        if let Err(error) = self.flush_provider_history(run.id()).await {
+            if matches!(error, DaemonError::StorageFull { .. }) {
+                return Err(error);
+            }
+            crate::logging::warn_with_fields(
+                "daemon.provider",
+                "old run history flush failed before retiring stale run; continuing",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "provider_run_id": run.id(),
+                    "error": error.to_string(),
+                }),
+            );
+        }
         if self
             .owned
             .run_has_running_background_calls(session_id, run.id())?
@@ -328,10 +346,7 @@ impl KernelRuntimeOwnedState {
                     else {
                         return Ok(None);
                     };
-                    let outcome = self
-                        .provider_store
-                        .terminate_run_provider_only(session.id(), run.id())?;
-                    let ended = outcome.into_run();
+                    let ended = self.terminate_run_for_profile_change(session.id(), run.id())?;
                     let ended_id = ended.id().to_string();
                     self.provider_run_projection.update(ended);
                     Ok(Some(ended_id))
@@ -484,7 +499,7 @@ impl KernelRuntimeOwnedState {
                 _ => {}
             }
         }
-        self.record_notice(
+        self.record_internal_notice(
             session_id,
             Some(run.id()),
             self.attachment_store.list_session_attachment_ids(session_id),

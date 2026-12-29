@@ -6,7 +6,7 @@ use crate::runtime::state::decision_holder::DecisionHolder;
 
 impl Tree {
     /// `agent` calls `request_popup` wait:false in its running turn; returns the question id.
-    async fn ask_through_popup(&self, agent: &str) -> String {
+    pub(super) async fn ask_through_popup(&self, agent: &str) -> String {
         self.begin_task(agent);
         let token = self
             .runtime
@@ -58,9 +58,10 @@ async fn a_question_asked_without_waiting_tells_its_holder_once() {
     );
 }
 
-/// With every ancestor parked nobody would take the question: it is the user's, in the top panel.
+/// Row 2760: a parked ancestor between turns still takes its lane's question and wakes for it;
+/// only when every ancestor is stopped/cancelled does the question reach the user directly.
 #[tokio::test]
-async fn a_question_asked_without_waiting_under_parked_ancestors_reaches_the_user() {
+async fn a_question_asked_without_waiting_under_parked_ancestors_wakes_the_holder() {
     let t = tree(
         "decision-async-parked",
         AgentPermissionLevel::Yolo,
@@ -72,7 +73,37 @@ async fn a_question_asked_without_waiting_under_parked_ancestors_reaches_the_use
 
     let id = t.ask_through_popup(&t.c).await;
 
-    assert_eq!(t.holder(&id), DecisionHolder::User, "parked holders");
+    assert_eq!(
+        t.holder(&id),
+        DecisionHolder::Agent(t.p.clone()),
+        "a parked assistant still holds its lane's question"
+    );
+    assert_eq!(t.needs().1, 0, "the person is not asked");
+    let events = t.decision_events(&t.p);
+    assert_eq!(
+        events.len(),
+        1,
+        "the parked holder is told once: {events:?}"
+    );
+    assert_eq!(events[0].payload["interaction_id"], id);
+    assert!(t.decision_events(&t.g).is_empty());
+}
+
+/// With every ancestor stopped/cancelled, no agent can hold the question: it is the user's.
+#[tokio::test]
+async fn a_question_asked_without_waiting_under_stopped_ancestors_reaches_the_user() {
+    let t = tree(
+        "decision-async-stopped",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    t.end_turn(&t.p).await;
+    t.end_turn(&t.g).await;
+
+    let id = t.ask_through_popup(&t.c).await;
+
+    assert_eq!(t.holder(&id), DecisionHolder::User, "stopped holders");
     assert_eq!(
         t.panels(),
         [(t.g.clone(), cards(&[&id]))],
@@ -183,12 +214,10 @@ impl Tree {
 async fn a_question_asked_without_waiting_reaches_followers_of_owner_alerts_with_its_text() {
     let t = tree(
         "decision-async-alert",
-        AgentPermissionLevel::Yolo,
-        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Required,
+        AgentPermissionLevel::Required,
     )
     .await;
-    t.end_turn_yielded(&t.p).await;
-    t.end_turn_yielded(&t.g).await;
     let grant = t.follow_owner_alerts();
 
     let id = t.ask_through_popup(&t.c).await;

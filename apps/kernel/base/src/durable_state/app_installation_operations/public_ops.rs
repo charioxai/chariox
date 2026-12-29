@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Durable ownership before slow preparation and exact human decision fencing.
 #[cfg(test)]
 mod tests;

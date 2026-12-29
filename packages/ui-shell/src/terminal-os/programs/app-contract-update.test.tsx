@@ -323,3 +323,57 @@ test("row 2350: developer channel App hides Store Update and asks for a rebuild"
   assert.equal(container.querySelector('button[data-action="update-app-contract"]'), null)
   assert.ok(container.querySelector('button[data-action="retry-app-view"]'))
 })
+
+test("row 2412: contract update distinguishes older Store package (no-fitting-version) from newer Store package (update Chariox)", async t => {
+  for (const scenario of [
+    {
+      name: "Store package still targets an older App contract",
+      failure: "app_install_package_incompatible_contract_app_older",
+      expected: /has no compatible version for this Chariox release yet/,
+      forbid: /Update Chariox/i,
+    },
+    {
+      name: "Store package targets a newer App contract",
+      failure: "app_install_package_incompatible_contract_app_newer",
+      expected: /This App needs a newer version of Chariox\. Update Chariox before installing it\./,
+      forbid: /has no compatible version for this Chariox release yet/,
+    },
+  ]) {
+    await t.test(scenario.name, async sub => {
+      const { container } = await mountWindow(sub, async request => {
+        if ("OpenUserAppView" in request) throw appUpdateRefusal()
+        if ("SubscribeUserAppViews" in request) return { AppRequestFailed: { code: "unsupported" } }
+        if ("GetAppInstallOperation" in request) {
+          return {
+            AppInstallOperationStatus: {
+              operation: { request_id: "req", phase: "failed", failure: scenario.failure },
+            },
+          }
+        }
+        if ("Store" in request) {
+          const store = request.Store as { action?: string; request_id?: string }
+          if (store.action === "progress") return { Store: { result: { kind: "progress", installs: [] } } }
+          if (store.action === "get") return { Store: { result: { kind: "app", store_url: "https://store.example", app: makeAppDetail() } } }
+          if (store.action === "install") {
+            return {
+              Store: {
+                result: {
+                  kind: "install_started",
+                  operation: { request_id: store.request_id, phase: "preparing", installation_id: "inst-docs", generation: "2", interaction_id: null, failure: null },
+                },
+              },
+            }
+          }
+        }
+        return {}
+      })
+      await settle(60)
+      const updateButton = container.querySelector<HTMLButtonElement>('button[data-action="update-app-contract"]')!
+      await act(async () => { updateButton.click() })
+      await settle(550)
+      const text = container.textContent ?? ""
+      assert.match(text, scenario.expected)
+      assert.doesNotMatch(text, scenario.forbid)
+    })
+  }
+})

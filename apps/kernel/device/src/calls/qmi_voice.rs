@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Direct Qualcomm QMI VOICE (service `0x09`) incoming-call rejection over Linux QRTR (`AF_QIPCRTR`).
 //!
 //! Upstream ModemManager's QMI call plugin (`mm-call-qmi.c`) implements `Call.Hangup()` by sending

@@ -147,9 +147,12 @@ pub fn text_from_content(value: &Value) -> Option<String> {
 
 pub fn clean_provider_prompt(prompt: String) -> Option<String> {
     // Decode before provider wrapper removal or whitespace compaction destroys
-    // the frame's byte offsets. Its request is already the user-authored text.
-    let request = strip_observed_account_handoff(&prompt);
-    if request != prompt {
+    // the frame's byte offsets. Leading <system_context> blocks injected by
+    // Antigravity sit before the frame and must be stripped first without
+    // touching any quoted <system_context> inside the framed handoff body.
+    let without_leading_system_context = strip_leading_observed_system_context_blocks(&prompt);
+    let request = strip_observed_account_handoff(without_leading_system_context);
+    if request != without_leading_system_context {
         return (!request.trim().is_empty()).then(|| request.trim().to_string());
     }
     let prompt = strip_observed_generated_prompt_context(prompt.trim()).trim();
@@ -537,10 +540,12 @@ pub fn normalized_observed_prompt_text_after_mentions(
     attachment_paths: &[String],
 ) -> Option<String> {
     let text = claude_native_pasted_prompt_body(text).unwrap_or(text);
-    let without_system_context = strip_observed_system_context_blocks(text);
-    let without_account_handoff = strip_observed_account_handoff(&without_system_context);
+    // Decode any byte-counted account-handoff frame before stripping all `<system_context>`
+    // blocks, so nested `<system_context>` tags inside the handoff history never shift `context_bytes`.
+    let without_account_handoff = strip_observed_account_handoff(text);
+    let without_system_context = strip_observed_system_context_blocks(without_account_handoff);
     let without_provider_attachment_suffix =
-        strip_observed_provider_attachment_suffix(without_account_handoff);
+        strip_observed_provider_attachment_suffix(&without_system_context);
     let without_attachments = strip_observed_attachment_markup(without_provider_attachment_suffix);
     let without_mentions =
         strip_leading_native_attachment_mentions(&without_attachments, attachment_paths);
@@ -633,8 +638,22 @@ fn strip_leading_native_attachment_mentions<'a>(
     }
 }
 
+fn strip_leading_observed_system_context_blocks(text: &str) -> &str {
+    const OPEN: &str = "<system_context>";
+    const CLOSE: &str = "</system_context>";
+    let mut remaining = text.trim_start();
+    while let Some(after_open) = remaining.strip_prefix(OPEN) {
+        let Some(end) = after_open.find(CLOSE) else {
+            break;
+        };
+        remaining = after_open[end + CLOSE.len()..].trim_start();
+    }
+    remaining
+}
+
 fn strip_observed_account_handoff(text: &str) -> &str {
-    if let Some((request, suffix)) = super::account_handoff::decode_account_handoff(text.trim()) {
+    let trimmed = strip_leading_observed_system_context_blocks(text.trim());
+    if let Some((request, suffix)) = super::account_handoff::decode_account_handoff(trimmed) {
         return if strip_observed_provider_attachment_suffix(suffix)
             .trim()
             .is_empty()
@@ -644,7 +663,7 @@ fn strip_observed_account_handoff(text: &str) -> &str {
             text
         };
     }
-    let Some(context) = text.trim().strip_prefix("<chariox_context_handoff>") else {
+    let Some(context) = trimmed.strip_prefix("<chariox_context_handoff>") else {
         return text;
     };
     let Some((_, remainder)) = context.split_once("</chariox_context_handoff>") else {

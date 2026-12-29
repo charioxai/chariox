@@ -34,16 +34,19 @@ impl KernelRuntimeState {
         let unlock_request = vault_unlock_request_lock(&vault_path).lock_owned().await;
         let owner_user_id = owner_user_id.to_string();
         let account_profile = account_profile.to_string();
+        let registry = self.provider_account_profile_registry().clone();
         tokio::task::spawn_blocking(move || {
             let _unlock_request = unlock_request;
-            store_claude_setup_token(
-                &config,
-                &owner_user_id,
-                &account_profile,
-                &token,
-                overwrite,
-                passphrase.as_ref().map(|value| value.as_str()),
-            )
+            registry.with_registered_login(&owner_user_id, "claude", &account_profile, || {
+                store_claude_setup_token(
+                    &config,
+                    &owner_user_id,
+                    &account_profile,
+                    &token,
+                    overwrite,
+                    passphrase.as_ref().map(|value| value.as_str()),
+                )
+            })
         })
         .await
         .map_err(|error| DaemonError::LocalTransport {

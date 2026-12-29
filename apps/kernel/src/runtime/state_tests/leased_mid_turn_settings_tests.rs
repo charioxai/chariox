@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A leased agent's settings changed while its turn runs: the worker takes them at its own step
 //! boundary, in a new provider process, and the same turn goes on.
 

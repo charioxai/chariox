@@ -1676,6 +1676,7 @@ mod other_turns;
 mod reparent;
 mod restored;
 mod tenure;
+mod turn_ending;
 // An owner-only card a sub-agent raises at any depth (here: a kernel operation only the person answers) is
 // one card of the Room: no agent above holds it, and the Room state every client reads
 // lists it with its asker and the top parent whose pane shows it.

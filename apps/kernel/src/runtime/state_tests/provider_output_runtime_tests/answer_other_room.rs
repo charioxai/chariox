@@ -154,7 +154,7 @@ impl Rooms {
 
     /// The lead asks the lane for a reply and the lane answers in a turn of its own. `resent`: the
     /// first delivery was refused, so the turn runs under a later attempt's id. Returns that id.
-    fn lane_answers_a_request(&self, resent: bool) -> String {
+    fn lane_answers_a_request(&self, resent: bool, answer: &str, excerpt: &str) -> String {
         self.apply(Operation::Begin {
             owner: "local".into(),
             room: self.home.clone(),
@@ -211,19 +211,14 @@ impl Rooms {
             run: None,
             now: 4,
         });
-        self.record(
-            &self.lane,
-            &turn,
-            HistoryEventKind::ProviderOutput,
-            "the requested answer",
-        );
+        self.record(&self.lane, &turn, HistoryEventKind::ProviderOutput, answer);
         self.apply(Operation::SourceOutcome {
             room: self.other.clone(),
             source: turn.clone(),
             occurrence: format!("task-terminal-{turn}"),
             success: true,
             public_answer: Some(serde_json::json!({
-                "agent_id": self.lane, "prompt_id": turn, "excerpt": "the requested",
+                "agent_id": self.lane, "prompt_id": turn, "excerpt": excerpt,
             })),
             now: 5,
         });
@@ -306,7 +301,7 @@ async fn row2054_an_asked_agents_answer_is_read_once_it_was_told() {
 async fn row2054_the_reply_to_a_request_is_read_whatever_id_its_turn_ran_under() {
     for resent in [false, true] {
         let rooms = rooms(&format!("row2054-request-{resent}")).await;
-        let turn = rooms.lane_answers_a_request(resent);
+        let turn = rooms.lane_answers_a_request(resent, "the requested answer", "the requested");
         let told = rooms
             .runtime
             .owned
@@ -326,6 +321,47 @@ async fn row2054_the_reply_to_a_request_is_read_whatever_id_its_turn_ran_under()
             "resent: {resent}"
         );
     }
+}
+
+#[tokio::test]
+async fn row2054_the_lead_reads_past_a_cut_reply_in_another_room() {
+    let rooms = rooms("row2054-long").await;
+    let answer = format!(
+        "{}End of answer 8731",
+        "Checking the next file. ".repeat(500)
+    );
+    use crate::durable_state::agent_lifecycle::answer_excerpt::{event_turn_answer, TurnAnswer};
+    let excerpt = event_turn_answer(
+        &TurnAnswer {
+            before: String::new(),
+            last: answer.to_owned(),
+        },
+        "Read the whole answer with chariox.history.turn",
+    );
+    assert!(excerpt.missing > 0);
+    let turn = rooms.lane_answers_a_request(true, &answer, &excerpt.text);
+    let inbox = rooms
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_inbox(&rooms.home, &rooms.lead, 0)
+        .unwrap();
+    let notice = inbox
+        .iter()
+        .map(|event| &event.payload["public_answer"])
+        .find(|value| value["prompt_id"] == turn)
+        .expect("reply receipt");
+    assert_eq!(notice["excerpt"], excerpt.text);
+    assert!(!notice["excerpt"]
+        .as_str()
+        .unwrap()
+        .contains("End of answer 8731"));
+    let read = rooms
+        .lead_reads(serde_json::json!({
+            "agent_ref": notice["agent_id"], "turn_ref": notice["prompt_id"],
+        }))
+        .await;
+    assert_eq!(read, Some(vec![answer]));
 }
 
 #[tokio::test]

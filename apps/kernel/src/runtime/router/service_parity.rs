@@ -99,9 +99,9 @@ impl CommandRouter {
         let machine = machine.map(str::trim).filter(|m| !m.is_empty());
         match machine {
             Some(kernel) => {
-                self.hold_owner_agent_request(reach, &request).await?;
                 self.runtime_state
-                    .authorize_gateway_request(&reach.id, &request)?;
+                    .wait_and_authorize_reach(&reach.id, &request, true)
+                    .await?;
                 let origin = reach.origin();
                 let command_id = format!("{}:{}", reach.id, rand::random::<u64>());
                 crate::runtime::kernel_gateway::forward_audited(

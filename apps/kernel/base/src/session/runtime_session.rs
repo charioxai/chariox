@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -116,6 +117,37 @@ pub struct AgentSubscriptionError {
     pub health: crate::local::NotificationSubscriptionHealth,
 }
 
+/// The order in which copies of Rooms read their live state: a later read has a higher number.
+/// Copies are published by many tasks, so an older read can arrive after a newer one.
+pub(crate) fn next_read_order() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Where the live state of a copy stands in that order, for the publisher to compare.
+#[derive(Debug, Clone, Copy, Default)]
+struct LiveStateOrder {
+    /// The read of the prompts, and the run they project, from the prompt owner. `None`: the
+    /// copy did not read them there, or changed them since.
+    turn: Option<u64>,
+    /// The reads of the waits from the database, one each; `None`: not read. Only a snapshot reads
+    /// them: the stored Room keeps none, and "read, and there are none" is not "not read".
+    tasks: Option<u64>,
+    messages: Option<u64>,
+    wakes: Option<u64>,
+    /// The last change of the question cards, which the stored Room holds.
+    cards: u64,
+}
+
+/// How a copy was made is not part of the Room's value.
+impl PartialEq for LiveStateOrder {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for LiveStateOrder {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeSession {
     id: String,
@@ -193,6 +225,8 @@ pub struct RuntimeSession {
     /// Messages from other agents waiting for their recipients' next turn, projected from the inbox; never stored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     queued_agent_messages: Arc<Vec<super::QueuedAgentMessage>>,
+    #[serde(skip)]
+    order: LiveStateOrder,
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     queued_metaagent_tasks: VecDeque<QueuedMetaagentTask>,
     #[serde(default, skip_serializing_if = "AgentTriggers::is_empty")]
@@ -244,6 +278,7 @@ impl RuntimeSession {
         &mut self,
         tasks: Vec<crate::durable_state::agent_lifecycle::AgentTaskExecution>,
     ) {
+        self.order.tasks = Some(next_read_order());
         self.agent_work = Arc::new(
             tasks
                 .into_iter()
@@ -270,7 +305,18 @@ impl RuntimeSession {
         &self.queued_agent_messages
     }
     pub fn set_queued_agent_messages(&mut self, messages: Vec<super::QueuedAgentMessage>) {
+        self.order.messages = Some(next_read_order());
         self.queued_agent_messages = Arc::new(messages);
+    }
+    /// Where a snapshot's three reads of the waits stand among all reads, each on its own: it is
+    /// published after the last of them, and another may be built whole between two.
+    pub fn set_agent_work_read_orders(&mut self, tasks: u64, messages: u64, wakes: u64) {
+        self.order.tasks = Some(tasks);
+        self.order.messages = Some(messages);
+        self.order.wakes = Some(wakes);
+    }
+    pub(crate) fn set_turn_state_read(&mut self, order: u64) {
+        self.order.turn = Some(order);
     }
     pub fn agent_wakes(&self) -> &[crate::durable_state::agent_lifecycle::AgentWake] {
         &self.agent_wakes
@@ -279,7 +325,57 @@ impl RuntimeSession {
         &mut self,
         wakes: Vec<crate::durable_state::agent_lifecycle::AgentWake>,
     ) {
+        self.order.wakes = Some(next_read_order());
         self.agent_wakes = Arc::new(wakes);
+    }
+
+    /// What the copy published before this one knows better stays. A copy that did not read what
+    /// its agents wait on, or read it earlier, takes the published waits: publishing the stored
+    /// Room, or a snapshot that arrives late, must not show a waiting agent as idle or done, nor
+    /// bring an ended wait back. Turn state read earlier than the published one is not published
+    /// either: it would hide a turn that began since, or show one that ended. The same holds for
+    /// question cards changed since. Reads nothing.
+    pub(crate) fn keep_newer_state_of(&mut self, published: &Self) {
+        let theirs = published.order;
+        match (self.order.turn, theirs.turn) {
+            (Some(mine), Some(newer)) if mine < newer => {
+                self.prompt_runtime = published.prompt_runtime.clone();
+                self.active_provider_run_id = published.active_provider_run_id.clone();
+                self.order.turn = theirs.turn;
+            }
+            // Its turn state is published as before; older reads still lose to the last one.
+            (None, _) => self.order.turn = theirs.turn,
+            _ => {}
+        }
+        let stale = |mine: Option<u64>, newer: Option<u64>, empty: bool| match mine {
+            Some(mine) => newer.is_some_and(|newer| mine < newer),
+            None => empty,
+        };
+        if stale(self.order.tasks, theirs.tasks, self.agent_work.is_empty()) {
+            self.agent_work = Arc::clone(&published.agent_work);
+            self.order.tasks = theirs.tasks;
+        }
+        if stale(self.order.wakes, theirs.wakes, self.agent_wakes.is_empty()) {
+            self.agent_wakes = Arc::clone(&published.agent_wakes);
+            self.order.wakes = theirs.wakes;
+        }
+        if stale(
+            self.order.messages,
+            theirs.messages,
+            self.queued_agent_messages.is_empty(),
+        ) {
+            self.queued_agent_messages = Arc::clone(&published.queued_agent_messages);
+            self.order.messages = theirs.messages;
+        }
+        if self.order.cards < theirs.cards {
+            self.active_interactions = published.active_interactions.clone();
+            self.order.cards = theirs.cards;
+        }
+    }
+
+    /// The question cards of the stored Room changed: copies taken before hold older ones.
+    pub(crate) fn note_cards_changed(&mut self) {
+        self.order.cards = next_read_order();
     }
 
     pub fn durable_workflow_hot_state(&self) -> DurableWorkflowHotState {
@@ -387,6 +483,7 @@ impl RuntimeSession {
             sudo_windows: Vec::new(),
             agent_wakes: Arc::default(),
             queued_agent_messages: Arc::default(),
+            order: LiveStateOrder::default(),
             queued_metaagent_tasks: VecDeque::new(),
             agent_triggers: AgentTriggers::default(),
             trigger_deliveries: Vec::new(),
@@ -941,6 +1038,7 @@ impl RuntimeSession {
         active_prompt: Option<PromptQueueItem>,
         queued_prompts: VecDeque<PromptQueueItem>,
     ) {
+        self.order.turn = None;
         self.prompt_runtime.mirror_agent_prompt_state(
             agent_id,
             active_prompt,
@@ -1293,6 +1391,7 @@ impl RuntimeSession {
             let interaction = self.active_interactions.remove(position);
             self.active_interactions
                 .insert(position, interaction.shown_in(agent));
+            self.note_cards_changed();
         }
     }
 
@@ -1328,6 +1427,7 @@ impl RuntimeSession {
         self.active_interactions.push(interaction);
         self.active_interactions
             .sort_by_key(|left| (left.asking_task_id().is_some(), left.requested_at_ms()));
+        self.note_cards_changed();
     }
 
     /// Refresh an existing presentation without changing its admission identity.
@@ -1351,6 +1451,7 @@ impl RuntimeSession {
             return false;
         }
         *open = refreshed;
+        self.note_cards_changed();
         true
     }
 
@@ -1365,6 +1466,7 @@ impl RuntimeSession {
             .find(|interaction| interaction.id() == id)
         {
             *interaction = interaction.clone().with_view(view);
+            self.note_cards_changed();
         }
     }
 
@@ -1376,7 +1478,9 @@ impl RuntimeSession {
             .active_interactions
             .iter()
             .position(|interaction| interaction.id() == interaction_id)?;
-        Some(self.active_interactions.remove(index))
+        let removed = self.active_interactions.remove(index);
+        self.note_cards_changed();
+        Some(removed)
     }
 
     pub fn config_state(&self) -> &SessionConfigState {

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Durable worker-side retention of finished leased turns across ordinary restarts.
 //!
 //! Ordinary restarts drop live execution leases, leased agents, and running provider
@@ -89,6 +92,7 @@ struct PreparedFinishedTurnRecovery {
     home_kernel_id: String,
     event: RelayPeerEvent,
     completion_key: Option<String>,
+    projected_notice_sequences: Vec<u64>,
     cursor_batches: Vec<crate::history::leased_projection::LeasedProjectionCursorBatch>,
 }
 
@@ -393,15 +397,48 @@ impl RemoteLeaseRuntime<'_> {
             true
         });
 
+        let delivery = self.projection_delivery(leased_agent_id).clone();
+        let mut notices = Vec::new();
+        let mut projected_notice_sequences = Vec::new();
+        let history_notices = history_store.load_leased_projection_notices(
+            &turn.binding.backing_session_id,
+            &turn.binding.backing_agent_id,
+            delivery.notice_floor_committed_sequence(),
+        )?;
+        for (_committed_sequence, event) in history_notices {
+            let Some(entry) = event.to_session_history_entry() else {
+                continue;
+            };
+            let notice_kind = entry.notice_kind.unwrap_or_default();
+            if entry.is_external_provider_observed()
+                || entry.kind != SessionHistoryEntryKind::Notice
+                || notice_kind == crate::history::RuntimeNoticeKind::Internal
+                || !entry
+                    .agent_id
+                    .as_deref()
+                    .is_none_or(|agent_id| agent_id == turn.binding.backing_agent_id)
+                || !entry
+                    .provider_run_id
+                    .as_deref()
+                    .is_none_or(|run_id| turn.contains_run(run_id))
+                || delivery.is_notice_projected(event.sequence)
+            {
+                continue;
+            }
+            projected_notice_sequences.push(event.sequence);
+            notices.push(crate::transport::relay_peer::RelayProjectedNotice::new(
+                entry.text,
+                notice_kind,
+            ));
+        }
+
         let message_id = format!("prompt-complete:{}", turn.backing_prompt_id);
         let completion_key = leased_provider_run_completion_key_for(
             &turn.binding.backing_session_id,
             &turn.final_provider_run_id,
             &message_id,
         );
-        let already_projected = self
-            .projection_delivery(leased_agent_id)
-            .is_completion_projected(&completion_key);
+        let already_projected = delivery.is_completion_projected(&completion_key);
         let mut completions = Vec::new();
         let mut noted_completion_key = None;
         if !already_projected || replay_settled_completion {
@@ -439,7 +476,7 @@ impl RemoteLeaseRuntime<'_> {
             noted_completion_key = Some(completion_key);
         }
 
-        if output_chunks.is_empty() && completions.is_empty() {
+        if output_chunks.is_empty() && notices.is_empty() && completions.is_empty() {
             return Ok(None);
         }
 
@@ -457,10 +494,11 @@ impl RemoteLeaseRuntime<'_> {
                 provider_run,
                 prompts: Vec::new(),
                 output_chunks,
-                notices: Vec::new(),
+                notices,
                 completions,
             },
             completion_key: noted_completion_key,
+            projected_notice_sequences,
             cursor_batches,
         }))
     }
@@ -487,6 +525,7 @@ impl RemoteLeaseRuntime<'_> {
             requested_provider_run_id,
             prepared.event,
             prepared.completion_key,
+            &prepared.projected_notice_sequences,
             &prepared.cursor_batches,
         )?;
         Ok(Some(drained))
@@ -514,6 +553,7 @@ impl RemoteLeaseRuntime<'_> {
             requested_provider_run_id,
             prepared.event,
             prepared.completion_key,
+            &prepared.projected_notice_sequences,
             &prepared.cursor_batches,
         )?;
         Ok(Some((home_kernel_id, drained.event)))
@@ -1256,5 +1296,175 @@ mod tests {
             .collect();
         assert_eq!(text, "Answer after detached relaunch");
         assert_eq!(completions.len(), 1);
+    }
+
+    #[test]
+    fn waiting_notices_survive_ordinary_worker_restart_exactly_once() {
+        let config = worker_config();
+        let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+        let (leased, run_id, backing_prompt_id) =
+            setup_leased_turn(&mut app, "home-prompt-notices");
+        let recipients = vec![leased.backing_attachment_id.clone()];
+
+        app.record_notice_for_agent_with_kind(
+            &leased.backing_session_id,
+            Some(&run_id),
+            Some(&leased.backing_agent_id),
+            recipients.clone(),
+            crate::history::RuntimeNoticeKind::Status,
+            "Before ack notice",
+        );
+        let first = RemoteLeaseRuntime::new(&mut app)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, false, false, 0)
+            .expect("first drain")
+            .expect("first notice");
+        assert_eq!(first.sequence, 1);
+        RemoteLeaseRuntime::new(&mut app).acknowledge_leased_runtime_projection(&leased.id, 1);
+
+        app.record_notice_for_agent_with_kind(
+            &leased.backing_session_id,
+            Some(&run_id),
+            Some(&leased.backing_agent_id),
+            recipients.clone(),
+            crate::history::RuntimeNoticeKind::Status,
+            "Pending turn notice",
+        );
+        app.record_notice_for_agent_with_kind(
+            &leased.backing_session_id,
+            Some(&run_id),
+            Some(&leased.backing_agent_id),
+            recipients.clone(),
+            crate::history::RuntimeNoticeKind::Error,
+            "Pending error notice",
+        );
+        app.record_notice_for_agent_with_kind(
+            &leased.backing_session_id,
+            Some(&run_id),
+            Some(&leased.backing_agent_id),
+            recipients.clone(),
+            crate::history::RuntimeNoticeKind::Internal,
+            "Internal hidden notice",
+        );
+        app.record_notice_for_agent_with_kind(
+            &leased.backing_session_id,
+            None,
+            None,
+            recipients,
+            crate::history::RuntimeNoticeKind::Status,
+            "Pending room notice",
+        );
+        finish_turn_in_history(
+            &app,
+            &leased,
+            &run_id,
+            &backing_prompt_id,
+            "Answer with waiting notices",
+        );
+
+        let mut restarted_1 = ordinary_restart(app, &config);
+        let recovered = RemoteLeaseRuntime::new(&mut restarted_1)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, true, true, 1)
+            .expect("post-restart drain")
+            .expect("finished turn with waiting notices returned");
+        assert_eq!(recovered.sequence, 2);
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            output_chunks,
+            notices,
+            completions,
+            ..
+        } = recovered.event;
+        assert_eq!(output_chunks.len(), 1);
+        assert_eq!(completions.len(), 1);
+        assert_eq!(
+            notices,
+            vec![
+                crate::transport::relay_peer::RelayProjectedNotice::status("Pending turn notice"),
+                crate::transport::relay_peer::RelayProjectedNotice::new(
+                    "Pending error notice",
+                    crate::history::RuntimeNoticeKind::Error,
+                ),
+                crate::transport::relay_peer::RelayProjectedNotice::status("Pending room notice"),
+            ]
+        );
+
+        // Second crash before home acknowledges sequence 2 must replay the same projection.
+        let mut restarted_2 = ordinary_restart(restarted_1, &config);
+        let replayed = RemoteLeaseRuntime::new(&mut restarted_2)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, true, true, 1)
+            .expect("second restart replay")
+            .expect("unacknowledged notices survive second restart");
+        assert_eq!(replayed.sequence, 2);
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            notices: replayed_notices,
+            ..
+        } = replayed.event;
+        assert_eq!(replayed_notices.len(), 3);
+
+        // Once acknowledged, neither notices nor answer repeat.
+        let after_ack = RemoteLeaseRuntime::new(&mut restarted_2)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, true, false, 2)
+            .expect("after ack drain");
+        assert!(after_ack.is_none());
+    }
+
+    #[test]
+    fn held_notice_after_answer_and_completion_were_acked_still_survives_ordinary_restart() {
+        let config = worker_config();
+        let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+        let (leased, run_id, backing_prompt_id) =
+            setup_leased_turn(&mut app, "home-prompt-post-complete-notice");
+        finish_turn_in_history(
+            &app,
+            &leased,
+            &run_id,
+            &backing_prompt_id,
+            "Already delivered answer",
+        );
+        let _ = app.complete_active_prompt(
+            &leased.backing_session_id,
+            &leased.backing_agent_id,
+            Some(&run_id),
+        );
+        let first = RemoteLeaseRuntime::new(&mut app)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, false, true, 0)
+            .expect("first drain")
+            .expect("answer and completion");
+        assert_eq!(first.sequence, 1);
+        RemoteLeaseRuntime::new(&mut app).acknowledge_leased_runtime_projection(&leased.id, 1);
+
+        // A Room notice arrives after answer & completion were acknowledged, then worker restarts.
+        app.record_notice_for_agent_with_kind(
+            &leased.backing_session_id,
+            None,
+            None,
+            vec![leased.backing_attachment_id.clone()],
+            crate::history::RuntimeNoticeKind::Status,
+            "Waiting after completion",
+        );
+
+        let mut restarted = ordinary_restart(app, &config);
+        let drained = RemoteLeaseRuntime::new(&mut restarted)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, true, false, 1)
+            .expect("post-restart notice-only drain")
+            .expect("held notice must survive ordinary restart");
+        assert_eq!(drained.sequence, 2);
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            output_chunks,
+            notices,
+            completions,
+            ..
+        } = drained.event;
+        assert!(output_chunks.is_empty());
+        assert!(completions.is_empty());
+        assert_eq!(
+            notices,
+            vec![crate::transport::relay_peer::RelayProjectedNotice::status(
+                "Waiting after completion",
+            )]
+        );
+        let after_ack = RemoteLeaseRuntime::new(&mut restarted)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, true, false, 2)
+            .expect("after ack drain");
+        assert!(after_ack.is_none());
     }
 }

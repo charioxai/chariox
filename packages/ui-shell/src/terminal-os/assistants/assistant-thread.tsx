@@ -164,6 +164,7 @@ const ConnectedAssistantThread = memo(function ConnectedAssistantThread({
       data-assistant-machine={assistant.kernel_id}
     >
       <AgentPane
+        key={`${assistant.kernel_id}:${session.roomId}:${effectiveAgent.id}`}
         windowTab={() => tab}
         navigator={navigator}
         kernelId={assistant.kernel_id}

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import type { SendRequest } from "./kernel-files.js"
 import { CommandFailure, parseArguments, usageOf, wantsHelp } from "./agent-command-table.js"
 import { resolveAgentTarget } from "./agent-deadline-command.js"
@@ -25,9 +27,11 @@ async function listAgentWaitEvents(room: string, agentId: string, send: SendRequ
   return reply.SessionState?.agent_activity?.[agentId]?.liveness?.waiting_events ?? []
 }
 
+const isSubAgentWaitEvent = (event: WaitEventRecord): boolean => event.kind === "sub_agent"
+
 export async function runAgentWaitList(reference: string, room: string | undefined, send: SendRequest): Promise<unknown> {
   const target = await resolveAgentTarget(reference, room, send)
-  const events = await listAgentWaitEvents(target.room, target.agent.id, send)
+  const events = (await listAgentWaitEvents(target.room, target.agent.id, send)).filter(event => !isSubAgentWaitEvent(event))
   return { session_id: target.room, agent_id: target.agent.id, events }
 }
 
@@ -38,17 +42,42 @@ export async function runAgentWaitCancelOne(reference: string, wakeId: string, r
 
 export async function runAgentWaitCancelAll(reference: string, room: string | undefined, send: SendRequest): Promise<unknown> {
   const target = await resolveAgentTarget(reference, room, send)
-  const events = await listAgentWaitEvents(target.room, target.agent.id, send)
-  const distinct = new Map<string, { workId: string; startedAtMs: number }>()
-  for (const event of events) {
-    if (!event.work_id || typeof event.wait_started_at_ms !== "number") continue
-    distinct.set(`${event.work_id}@${event.wait_started_at_ms}`, {
+  const allEvents = await listAgentWaitEvents(target.room, target.agent.id, send)
+  // Row 2725: never cancel sub-agent waits; when a task shares a work_id with a sub_agent wait, cancel only the task wakes.
+  const sharedSubAgentKeys = new Set(
+    allEvents
+      .filter(event => isSubAgentWaitEvent(event) && event.work_id && typeof event.wait_started_at_ms === "number")
+      .map(event => `${event.work_id}@${event.wait_started_at_ms}`),
+  )
+  const taskEvents = allEvents.filter(event => !isSubAgentWaitEvent(event))
+  const distinctWaits = new Map<string, { workId: string; startedAtMs: number }>()
+  const wakeIds = new Set<string>()
+  const skipped: { id: string; label?: string; work_id: string; reason: string }[] = []
+  for (const event of taskEvents) {
+    const key = event.work_id && typeof event.wait_started_at_ms === "number"
+      ? `${event.work_id}@${event.wait_started_at_ms}`
+      : null
+    if (key && sharedSubAgentKeys.has(key)) {
+      if (event.cancel_wake_id) {
+        wakeIds.add(event.cancel_wake_id)
+      } else {
+        skipped.push({
+          id: event.id,
+          ...(event.label ? { label: event.label } : {}),
+          work_id: event.work_id,
+          reason: "shared_with_sub_agent_no_wake_id",
+        })
+      }
+      continue
+    }
+    if (!key) continue
+    distinctWaits.set(key, {
       workId: event.work_id,
       startedAtMs: event.wait_started_at_ms,
     })
   }
-  const cancelled: { work_id: string; started_at_ms: number }[] = []
-  for (const wait of distinct.values()) {
+  const cancelled: { work_id?: string; started_at_ms?: number; wake_id?: string }[] = []
+  for (const wait of distinctWaits.values()) {
     await send({
       CancelAgentWait: {
         session_id: target.room,
@@ -59,7 +88,22 @@ export async function runAgentWaitCancelAll(reference: string, room: string | un
     })
     cancelled.push({ work_id: wait.workId, started_at_ms: wait.startedAtMs })
   }
-  return { session_id: target.room, agent_id: target.agent.id, cancelled }
+  for (const wakeId of wakeIds) {
+    await send({
+      CancelAgentWake: {
+        session_id: target.room,
+        attachment_id: "",
+        wake_id: wakeId,
+      },
+    })
+    cancelled.push({ wake_id: wakeId })
+  }
+  return {
+    session_id: target.room,
+    agent_id: target.agent.id,
+    cancelled,
+    ...(skipped.length > 0 ? { skipped } : {}),
+  }
 }
 
 export async function runAgentSubAgentsVisibility(reference: string, hidden: boolean, room: string | undefined, send: SendRequest): Promise<unknown> {

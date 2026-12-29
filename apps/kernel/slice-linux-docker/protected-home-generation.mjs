@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { DURABLE_LAYOUT_ROOT } from "./protected-authority.mjs"
 import { randomUUID } from "node:crypto"
 import { mkdirSync, existsSync } from "node:fs"

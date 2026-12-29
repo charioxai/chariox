@@ -632,7 +632,7 @@ async fn a_kernel_refused_as_update_needed_tells_the_owner_to_update_this_kernel
     assert_eq!(refusal.next_step, "update this kernel");
     assert_eq!(
         refusal.owner_message(),
-        format!("Relay not registered: {real_reason}. Next step: update this kernel.")
+        format!("This machine could not connect to Chariox: {real_reason}. Next step: update this kernel.")
     );
 
     let _ = shutdown_tx.send(true);

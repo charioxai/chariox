@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Inbound browser/client relay request dispatch to the kernel command router.
 
 use super::request_errors::map_relay_error;

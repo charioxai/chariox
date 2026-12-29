@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 // MP-08 / MP-10: all additions remain in the allocated, unreleased 508/116 bump.
@@ -22,7 +24,7 @@ fn panes_history_508_range_steering_and_initial_content_snapshot() {
         ),
         (
             include_str!("../../../../../base/src/terminal/stream/records.rs"),
-            "04c7442bc487ecc1918850556915e6e45ffcbb439c7d8989d4bb291bd8be8ece",
+            "b79ea222c7c95c371889d2d69fc8a96f410e78ae2aa34cbe28f963d46d2235cb",
         ),
     ] {
         assert_eq!(

@@ -85,7 +85,7 @@ impl KernelRuntimeState {
     fn announce_worker_kept_deadline(&self, held: &WorkerHeldDeadline, error: &DaemonError) {
         tracing::warn!(%error, room_id=%held.room_id, agent_id=%held.agent_id,
             "the worker refused the deadline this kernel's restart moved; its own deadline governs");
-        self.owned.record_notice_for_agent(
+        self.owned.record_internal_notice_for_agent(
             &held.room_id,
             None,
             Some(&held.agent_id),

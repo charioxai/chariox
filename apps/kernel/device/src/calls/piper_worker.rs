@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Warm persistent out-of-process Piper TTS engine for low-latency phone calls.
 //!
 //! Piper dynamically links `libespeak-ng` (GPL-3.0-or-later), so it always runs in a separate

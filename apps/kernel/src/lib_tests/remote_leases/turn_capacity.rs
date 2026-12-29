@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 fn capacity_one_worker() -> DaemonApp {
@@ -104,16 +106,28 @@ fn turn_at_capacity_waits_and_starts_when_the_running_turn_completes() {
     let (_target, event) = RemoteLeaseRuntime::new(&mut app)
         .drain_leased_runtime_projection(&second.id, &second_run, true)
         .expect("held turn projection should drain")
-        .expect("held turn should project its waiting notice");
+        .expect("held turn should still project its state");
     let RelayPeerEvent::LeasedRuntimeProjection {
         notices,
         completions,
         ..
     } = event;
     assert!(completions.is_empty(), "a held turn must not settle");
-    assert!(notices
+    // Capacity is worker bookkeeping. The worker keeps it for this run, but the
+    // person does not need to intervene for the queued turn to start.
+    let capacity = "Waiting for worker capacity";
+    let history = app
+        .operational_history_store()
+        .load_session_history_entries(&second.backing_session_id, Some(&second.backing_agent_id))
+        .expect("worker history should load");
+    assert!(history.iter().any(|entry| {
+        entry.provider_run_id.as_deref() == Some(second_run.as_str())
+            && entry.notice_kind == Some(crate::history::RuntimeNoticeKind::Internal)
+            && entry.text.starts_with(capacity)
+    }));
+    assert!(!notices
         .iter()
-        .any(|notice| notice.message.starts_with("Waiting for worker capacity")));
+        .any(|notice| notice.message.starts_with(capacity)));
     assert!(waiting(&mut app, &second.id));
 
     RemoteLeaseRuntime::new(&mut app)

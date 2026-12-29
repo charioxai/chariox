@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Kernel-owned, ephemeral user-domain instances. No Session or Room exists
 //! for these identifiers. Owner checks are repeated for every lookup/close.
 use super::app_views::AppViewBinding;

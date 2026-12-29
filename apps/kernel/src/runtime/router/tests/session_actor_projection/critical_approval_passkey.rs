@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Protocol 392: a critical approval needs the Chariox passkey (the vault
 //! passphrase) or the owner's remember window; deny and routine decisions
 //! need neither, and agent or Meta answers stay refused. Protocol 402: only

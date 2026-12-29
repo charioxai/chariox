@@ -140,6 +140,151 @@ pub fn ended_background_call_ids(
         .collect()
 }
 
+/// A background command whose end has not been recorded yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningBackgroundCall {
+    pub id: String,
+    /// Short human-readable command or tool name for user-facing notices.
+    pub name: String,
+    /// Optional local OS PID recorded on the tool call (`pid` JSON number).
+    pub pid: Option<u32>,
+    /// True for commands that run as an OS child process (`Bash`, `Monitor`, shell commands);
+    /// false for in-process async helpers (`Agent`/`Task`) that run inside the provider's event loop.
+    pub is_process_backed: bool,
+}
+
+fn background_call_pid(record: &serde_json::Map<String, serde_json::Value>) -> Option<u32> {
+    // Only an explicit numeric OS `pid` recorded on the row counts as a local PID.
+    // Provider-supplied `process_id` strings (e.g. Codex `commandExecution.processId`)
+    // are opaque identifiers, not guaranteed local OS PIDs (row 2882).
+    record
+        .get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|pid| *pid > 1)
+}
+
+fn background_call_name(record: &serde_json::Map<String, serde_json::Value>) -> String {
+    let non_empty = |value: Option<&serde_json::Value>| -> Option<String> {
+        let raw = value?.as_str()?;
+        let line = raw
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())?
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!line.is_empty()).then_some(line)
+    };
+    let input = record.get("input").and_then(serde_json::Value::as_object);
+    let candidate = input
+        .and_then(|input| {
+            non_empty(input.get("description"))
+                .or_else(|| non_empty(input.get("command")))
+                .or_else(|| non_empty(input.get("CommandLine")))
+        })
+        .or_else(|| non_empty(record.get("command")))
+        .or_else(|| non_empty(record.get("title")))
+        .or_else(|| non_empty(record.get("tool")))
+        .unwrap_or_else(|| "background command".to_string());
+    const MAX_NAME_CHARS: usize = 60;
+    if candidate.chars().count() <= MAX_NAME_CHARS {
+        candidate
+    } else {
+        let prefix: String = candidate.chars().take(MAX_NAME_CHARS - 1).collect();
+        format!("{}…", prefix.trim_end())
+    }
+}
+
+fn background_call_is_process_backed(record: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let tool = record
+        .get("tool")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if tool.eq_ignore_ascii_case("agent") || tool.eq_ignore_ascii_case("task") {
+        return false;
+    }
+    if tool.eq_ignore_ascii_case("bash")
+        || tool.eq_ignore_ascii_case("monitor")
+        || tool.eq_ignore_ascii_case("shell")
+        || tool.eq_ignore_ascii_case("run_command")
+    {
+        return true;
+    }
+    record
+        .get("input")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|input| input.contains_key("command") || input.contains_key("CommandLine"))
+        || record.contains_key("command")
+}
+
+/// All non-ephemeral background commands in `entries` whose end has not been recorded yet.
+pub fn running_background_calls(entries: Vec<SessionHistoryEntry>) -> Vec<RunningBackgroundCall> {
+    let mut running = Vec::new();
+    for (merge_key, record) in latest_provider_tool_records(entries).into_values() {
+        if record.get("background") != Some(&serde_json::Value::Bool(true))
+            || is_ephemeral_background_record(&record)
+            || is_kernel_wait_record(merge_key.as_deref(), &record)
+            || !is_running_background_record(&record)
+        {
+            continue;
+        }
+        let id = record
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .or(merge_key)
+            .unwrap_or_default();
+        running.push(RunningBackgroundCall {
+            id,
+            name: background_call_name(&record),
+            pid: background_call_pid(&record),
+            is_process_backed: background_call_is_process_backed(&record),
+        });
+    }
+    running
+}
+
+/// Filters recorded running background commands using confirmed OS exits and provider-run liveness.
+fn filter_live_background_calls(
+    mut calls: Vec<RunningBackgroundCall>,
+    liveness: impl FnOnce() -> crate::provider::BackgroundProcessLiveness,
+    is_pid_confirmed_exited: impl Fn(u32) -> bool,
+) -> Vec<RunningBackgroundCall> {
+    calls.retain(|call| !call.pid.is_some_and(&is_pid_confirmed_exited));
+    if calls.is_empty() {
+        return calls;
+    }
+    match liveness() {
+        crate::provider::BackgroundProcessLiveness::ProcessGone => calls.clear(),
+        crate::provider::BackgroundProcessLiveness::AliveWithoutDescendants => {
+            calls.retain(|call| call.pid.is_some() || !call.is_process_backed);
+        }
+        crate::provider::BackgroundProcessLiveness::AliveOrUnknown => {}
+    }
+    calls
+}
+
+/// Running background commands of `provider_run_id` whose processes are still live.
+/// A command whose confirmed local OS PID has exited (`ESRCH`), any command on a parked or exited
+/// provider process, or a PID-less process-backed command on a provider process with zero live
+/// non-helper OS descendants does not count (row 2882).
+pub fn live_running_background_calls(
+    entries: Vec<SessionHistoryEntry>,
+    providers: &crate::provider::ProviderProcessServiceStore,
+    provider_run_id: &str,
+) -> Vec<RunningBackgroundCall> {
+    if providers.provider_child_exited_while_idle(provider_run_id) {
+        return Vec::new();
+    }
+    let calls = running_background_calls(entries);
+    filter_live_background_calls(
+        calls,
+        || providers.background_process_liveness(provider_run_id),
+        crate::runtime::process_health::process_confirmed_exited,
+    )
+}
+
 /// The state of every background command in `entries` (one run's tool rows, oldest first).
 pub fn background_calls(entries: Vec<SessionHistoryEntry>) -> BackgroundCalls {
     let mut calls = BackgroundCalls::None;
@@ -400,6 +545,134 @@ mod tests {
             BackgroundCalls::Running,
             "real non-ephemeral background commands still report Running until finished_at_ms arrives"
         );
+    }
+
+    #[test]
+    fn row2882_running_background_calls_extracts_name_pid_and_process_backing() {
+        let rows = tool_rows(&[
+            serde_json::json!({
+                "id": "call_bash",
+                "tool": "Bash",
+                "status": "completed",
+                "input": {"command": "cargo test --workspace", "description": "Run workspace tests"},
+                "pid": 42424u32,
+                "started_at_ms": 1,
+                "background": true,
+                "finished_at_ms": null
+            }),
+            serde_json::json!({
+                "id": "call_codex_opaque",
+                "tool": "Bash",
+                "status": "completed",
+                "input": {"command": "cargo check"},
+                "process_id": "42425",
+                "raw": "process_id: 42425",
+                "started_at_ms": 2,
+                "background": true,
+                "finished_at_ms": null
+            }),
+            serde_json::json!({
+                "id": "call_agent",
+                "tool": "Agent",
+                "status": "completed",
+                "input": {"description": "Review helper"},
+                "started_at_ms": 3,
+                "background": true,
+                "finished_at_ms": null
+            }),
+            serde_json::json!({
+                "id": "call_ended",
+                "tool": "Bash",
+                "status": "completed",
+                "input": {"command": "echo done"},
+                "started_at_ms": 4,
+                "background": true,
+                "finished_at_ms": 9
+            }),
+        ]);
+        let running = running_background_calls(rows);
+        assert_eq!(running.len(), 3, "{running:?}");
+        let bash = running.iter().find(|c| c.id == "call_bash").unwrap();
+        assert_eq!(bash.name, "Run workspace tests");
+        assert_eq!(bash.pid, Some(42424));
+        assert!(bash.is_process_backed);
+        // Provider-supplied opaque `process_id` strings must never be treated as local OS PIDs.
+        let codex = running
+            .iter()
+            .find(|c| c.id == "call_codex_opaque")
+            .unwrap();
+        assert_eq!(codex.pid, None);
+        assert!(codex.is_process_backed);
+        let agent = running.iter().find(|c| c.id == "call_agent").unwrap();
+        assert_eq!(agent.name, "Review helper");
+        assert_eq!(agent.pid, None);
+        assert!(!agent.is_process_backed);
+
+        // ProcessGone (parked or dead provider process) clears both OS-backed and in-process calls.
+        assert!(filter_live_background_calls(
+            running.clone(),
+            || crate::provider::BackgroundProcessLiveness::ProcessGone,
+            |_| false,
+        )
+        .is_empty());
+
+        // Only a confirmed PID exit removes a PID-bearing call; unconfirmed (`false`) preserves it.
+        let confirmed_exit = filter_live_background_calls(
+            running.clone(),
+            || crate::provider::BackgroundProcessLiveness::AliveOrUnknown,
+            |pid| pid == 42424,
+        );
+        let mut exit_kept_ids: Vec<&str> = confirmed_exit.iter().map(|c| c.id.as_str()).collect();
+        exit_kept_ids.sort_unstable();
+        assert_eq!(exit_kept_ids, vec!["call_agent", "call_codex_opaque"]);
+
+        // AliveWithoutDescendants clears PID-less OS-backed calls while preserving confirmed-live
+        // PID calls and in-process Agent calls.
+        let alive_no_desc = filter_live_background_calls(
+            running,
+            || crate::provider::BackgroundProcessLiveness::AliveWithoutDescendants,
+            |_| false,
+        );
+        let mut kept_ids: Vec<&str> = alive_no_desc.iter().map(|c| c.id.as_str()).collect();
+        kept_ids.sort_unstable();
+        assert_eq!(kept_ids, vec!["call_agent", "call_bash"]);
+    }
+
+    #[test]
+    fn row2882_live_running_background_calls_does_not_block_or_drop_when_slot_is_in_use() {
+        let providers = crate::provider::ProviderProcessServiceStore::new(
+            crate::provider::ProviderProcessService::new(),
+        );
+        let slot = providers
+            .run_actor_mailbox()
+            .insert_empty_claude_slot_for_test("run-in-use");
+        // Hold the slot mutex on this same thread: any blocking `slot.lock()` inside
+        // `provider_child_exited_while_idle` or `background_process_liveness` would deadlock.
+        let _in_use = slot.lock().unwrap();
+        let rows = tool_rows(&[
+            serde_json::json!({
+                "id": "call_open_bash",
+                "tool": "Bash",
+                "status": "completed",
+                "input": {"command": "sleep 60"},
+                "started_at_ms": 1,
+                "background": true,
+                "finished_at_ms": null
+            }),
+            serde_json::json!({
+                "id": "call_open_agent",
+                "tool": "Agent",
+                "status": "completed",
+                "input": {"description": "Review helper"},
+                "started_at_ms": 2,
+                "background": true,
+                "finished_at_ms": null
+            }),
+        ]);
+        let live = live_running_background_calls(rows, &providers, "run-in-use");
+        let mut ids: Vec<&str> = live.iter().map(|c| c.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["call_open_agent", "call_open_bash"]);
     }
 
     #[test]

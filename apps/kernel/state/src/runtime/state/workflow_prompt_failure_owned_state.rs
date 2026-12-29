@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Workflow prompt cancellation and provider-failure transitions.
 
 use super::*;
@@ -340,13 +343,10 @@ impl KernelRuntimeOwnedState {
                 ran_on,
             )
         };
-        let workflow_run = match workflow_run {
-            Ok(workflow_run) => workflow_run,
-            Err(error) => {
-                self.restore_workflow_run_after_prompt_failure(session_id, workflow_run_before);
-                return Err(error);
-            }
-        };
+        if let Err(error) = workflow_run {
+            self.restore_workflow_run_after_prompt_failure(session_id, workflow_run_before);
+            return Err(error);
+        }
         self.persist_workflow_runtime_session_with_activity_mutation_and_rollback(
             session_id,
             "workflow_provider_prompt_failed",
@@ -367,11 +367,7 @@ impl KernelRuntimeOwnedState {
                 provider_run_id,
                 self.attachment_store
                     .list_session_attachment_ids(session_id),
-                format!(
-                    "Workflow run `{}` failed after provider turn failure: {}",
-                    workflow_run.id(),
-                    message
-                ),
+                format!("Workflow failed after a turn error: {message}"),
             );
         }
         Ok(released_claim)

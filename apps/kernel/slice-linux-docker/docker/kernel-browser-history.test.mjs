@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 664: focused unit tests for TabHistoryRegistry trimming, restoration, redaction, and edge cases.
 import test from "node:test";
 import assert from "node:assert/strict";

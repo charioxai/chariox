@@ -1,9 +1,19 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import {
+  formatRuntimeNoticeMessage,
+  runtimeNoticeShouldRenderInAgentPane as sharedRuntimeNoticeShouldRenderInAgentPane,
+} from "@chariox/kernel-client"
 import type { RuntimeNoticeRecord } from "./cli-types.js"
 
 export function runtimeNoticeShouldRenderInAgentPane(
   notice: Pick<RuntimeNoticeRecord, "message" | "notice_kind">,
 ): boolean {
-  return notice.message.trim().length > 0 && notice.notice_kind !== "internal"
+  return sharedRuntimeNoticeShouldRenderInAgentPane(notice.message, notice.notice_kind)
+}
+
+export function formatRuntimeNoticeForTerminal(message: string): string {
+  return formatRuntimeNoticeMessage(message)
 }
 
 export type HydratedNoticeDeduplicator = {

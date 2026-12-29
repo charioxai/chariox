@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Recipient admission and consent for independent account copies.
 use super::*;
 use crate::local::CopyProviderAccountFromKernelRequest;

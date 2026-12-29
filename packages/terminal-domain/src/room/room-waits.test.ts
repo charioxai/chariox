@@ -30,7 +30,7 @@ test("a scheduled prompt keeps its next run without an automatic agent-pane row"
 })
 
 // Row 1256: every armed wait/wake is projected by the kernel into liveness.waiting_events and shown once in
-// PinnedWaitRow inside the transcript; agentBanners must never emit a duplicate Waiting stripe for detached wakes.
+// TranscriptWaitRow inside the transcript; agentBanners must never emit a duplicate Waiting stripe for detached wakes.
 test("row 1256: detached wakes appear in waitEvents once, never as a duplicate Waiting banner", () => {
   const due = Date.UTC(2026, 10, 5, 15, 4)
   const wake = (id: string, task: string, extra: Record<string, unknown>) => ({ id, work_id: task, agent_id: "a", kind: "timer", label: "reply WOKE-UP", state: "scheduled", next_due_ms: due, interval_ms: null, ...extra })

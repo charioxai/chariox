@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Bidirectional call-agent voice loop: caller VAD/barge-in, STT, agent prompt bridge,
 //! spoken-text cleaning, TTS synthesis, resampling, and interruptible outbound playback.
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08/MP-09/MP-10/MP-11 A10: home-owned watcher admission and source freshness.
 use super::*;
 use crate::durable_state::agent_lifecycle::{
@@ -357,12 +360,16 @@ impl KernelRuntimeState {
                 receipt.output_tail.as_bytes(),
             ))
             .unwrap_or_else(|| "[output protected]".into());
-            store.agent_lifecycle(Operation::ProcessExited {
+            if let Outcome::Wakes(settled) = store.agent_lifecycle(Operation::ProcessExited {
                 id: wake.id.clone(),
                 exit_code: receipt.wake.exit_code,
                 tail,
                 now,
-            })?;
+            })? {
+                for item in &settled {
+                    self.record_owner_cancelled_wait_if_closed(item);
+                }
+            }
             self.schedule_wake_delivery(wake);
         }
         self.refresh_wake_projection(&wake.room_id);

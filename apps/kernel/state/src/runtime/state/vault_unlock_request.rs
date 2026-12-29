@@ -303,6 +303,15 @@ impl KernelRuntimeState {
             crate::secret::clear_vault_secret_process_cache()?;
             return Err(error);
         }
+        let registry = self.provider_account_profile_registry().clone();
+        let config = self.config_snapshot().await;
+        match tokio::task::spawn_blocking(move || registry.finish_pending_account_removals(&config))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "A removed account still needs local cleanup"),
+            Err(error) => tracing::warn!(%error, "Account cleanup stopped after Vault unlock"),
+        }
         log_outcome(owner, path, "unlocked");
         Ok(status)
     }

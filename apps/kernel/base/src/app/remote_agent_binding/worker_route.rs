@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Finds the worker an agent runs on. It owns all it needs, so the search, which waits for

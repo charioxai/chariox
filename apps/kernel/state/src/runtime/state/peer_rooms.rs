@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Peers across the rooms of one owner on this kernel: any agent that is neither above nor
 //! below the caller. A peer is addressed in its room. Row 405 (PA12): the owner's agents also name
 //! the owner's sub-agents in another room; for guests and other owners they stay hidden in their tree.

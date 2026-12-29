@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // browserfidelity r19 F5: faces a page makes by script (new FontFace + document.fonts.add, as tldraw does) have no stylesheet
 // rule, so the mirror had nothing to carry and the viewer drew their text in a fallback font. This main-world script records
 // each script-made face in the document's own FontFaceSet and reports the current list through a CDP binding

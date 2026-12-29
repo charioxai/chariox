@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! ModemManager voice call abstraction, `mmcli -J` implementation, and mock backend.
 
 use std::collections::BTreeMap;

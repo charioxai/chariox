@@ -601,7 +601,7 @@ impl KernelRuntimeOwnedState {
         if count == 0 {
             return;
         }
-        self.record_notice(
+        self.record_internal_notice(
             session_id,
             None,
             self.attachment_store
@@ -697,12 +697,12 @@ impl KernelRuntimeOwnedState {
                         continue;
                     }
                     self.mark_workflow_watchdog_launch_failed(&session_id, &watchdog_id, &error);
-                    self.record_notice(
+                    self.record_error_notice(
                         &session_id,
                         None,
                         self.attachment_store
                             .list_session_attachment_ids(&session_id),
-                        format!("Workflow watchdog `{watchdog_id}` failed to launch: {error}"),
+                        format!("A scheduled workflow could not start: {error}"),
                     );
                 }
             }
@@ -1426,7 +1426,7 @@ impl KernelRuntimeOwnedState {
             .resets_at_ms
             .map(|at_ms| format!(" until {}", crate::substitute_admission::reset_label(at_ms)))
             .unwrap_or_default();
-        self.record_notice(
+        self.record_internal_notice(
             session_id,
             None,
             self.attachment_store
@@ -1696,12 +1696,12 @@ impl KernelRuntimeOwnedState {
                     if let Err(error) =
                         self.workflow_ensure_dispatchable_runtime_instance(session_id)
                     {
-                        self.record_notice(
+                        self.record_error_notice(
                             session_id,
                             None,
                             self.attachment_store
                                 .list_session_attachment_ids(session_id),
-                            format!("Failed to provision workflow instance: {error}"),
+                            format!("Failed to start a workflow instance: {error}"),
                         );
                         return accumulated;
                     }
@@ -1738,24 +1738,24 @@ impl KernelRuntimeOwnedState {
                         }
                         Ok(None) => accumulated,
                         Err(error) => {
-                            self.record_notice(
+                            self.record_error_notice(
                                 session_id,
                                 None,
                                 self.attachment_store
                                     .list_session_attachment_ids(session_id),
-                                format!("Failed to start queued Meta task: {error}"),
+                                format!("Could not start a waiting task: {error}"),
                             );
                             accumulated
                         }
                     };
                 }
                 Err(error) => {
-                    self.record_notice(
+                    self.record_error_notice(
                         session_id,
                         None,
                         self.attachment_store
                             .list_session_attachment_ids(session_id),
-                        format!("Failed to start queued workflow prompt: {error}"),
+                        format!("Could not start a waiting workflow message: {error}"),
                     );
                     return accumulated;
                 }
@@ -1838,15 +1838,12 @@ impl KernelRuntimeOwnedState {
         if let Some(watchdog_id) = queued_prompt.watchdog_id() {
             self.mark_workflow_watchdog_launch_failed(session_id, watchdog_id, error);
         }
-        self.record_notice(
+        self.record_error_notice(
             session_id,
             None,
             self.attachment_store
                 .list_session_attachment_ids(session_id),
-            format!(
-                "Queued workflow prompt `{}` failed: {error}",
-                queued_prompt.id()
-            ),
+            format!("A waiting workflow message failed: {error}"),
         );
     }
 

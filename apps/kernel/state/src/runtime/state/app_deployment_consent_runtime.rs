@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Protocol 367: `PrepareDeploymentApps` asks the owner once to deploy a
 //! workflow together with the Apps of its publication's pinned App plan. One
 //! kernel-operation interaction lists each App release with its capabilities

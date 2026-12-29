@@ -10,6 +10,10 @@ import { useChoiceMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { HttpTriggerFields, ScheduleTriggerFields } from "./workflows/endpoint-trigger.js"
+import { notificationMenuStyles } from "./notification-menu-styles.js"
+import { installNotificationMenuStyles } from "./shell-sheets.js"
+
+installNotificationMenuStyles(notificationMenuStyles)
 
 type Ask = (request: Record<string, unknown>) => Promise<unknown>
 

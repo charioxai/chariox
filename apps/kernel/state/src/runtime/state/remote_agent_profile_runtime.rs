@@ -17,7 +17,7 @@ impl KernelRuntimeState {
         // the worker's provider session command here.
         let agent = self.owned.agent_store.get_agent(agent_id)?;
         let notify = |message: String| {
-            self.owned.record_notice_for_agent(
+            self.owned.record_internal_notice_for_agent(
                 agent.session_id(),
                 None,
                 Some(agent_id),

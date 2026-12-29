@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { RoomBrowserBinding, RoomBrowserRegion } from "@chariox/kernel-transport/room-display-types"
 export type { RoomBrowserBinding, RoomBrowserRegion } from "@chariox/kernel-transport/room-display-types"
+import { formatRuntimeNoticeMessage } from "@chariox/kernel-client/runtime-notice"
 import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
 import { agentObligationRequiresResolution } from "@chariox/tool-display/agent-task-status"
 import { triggerRequestText } from "@chariox/kernel-client/trigger-request"
@@ -160,6 +161,8 @@ export interface RoomWaitEvent {
   readonly dueAtMs?: number
   /** The timer that ends this one event alone; absent for an event only the whole wait can end. */
   readonly cancelWakeId?: string
+  /** The question is shown separately. Ending this whole wait would also end the question. */
+  readonly sharesWaitWithCard?: boolean
 }
 /** A question or permission request a provider run holds for one agent; the kernel owns it and every client of the Room sees the same one. */
 export interface RoomInteraction {
@@ -417,14 +420,27 @@ function readAppRequest(item: Record<string, unknown>): Pick<RoomInteraction, "f
   }
 }
 
+// Cards whose text is strictly kernel-authored with no asker/agent/command words (only agent/account name):
+// usage-limit cards and agent-deadline-ended-* status cards. Access and sudo cards carry asker reasons/commands
+// and stay letter-for-letter unchanged. Decided strictly by id/kernel_operation_id, never by inspecting text.
+function isKernelAuthoredClockInteraction(raw: Record<string, unknown>): boolean {
+  if (raw.kind === "permission") return false
+  const id = text(raw.id), opId = text(raw.kernel_operation_id)
+  if (!opId || opId !== id) return false
+  return isStripeUsageLimitCard(id) || opId.startsWith("agent-deadline-ended-")
+}
+
 function readInteraction(item: Record<string, unknown>): RoomDecision {
   const custom = record(item.custom_choice), sudo = record(item.sudo_request), sudoRequest = sudoPresentation(item.sudo_request)
   const length = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null
+  const requestedAtMs = typeof item.requested_at_ms === "number" ? item.requested_at_ms : 0
+  const kernelClock = isKernelAuthoredClockInteraction(item)
+  const localText = (raw: unknown) => kernelClock ? formatRuntimeNoticeMessage(text(raw), { timestampMs: requestedAtMs > 0 ? requestedAtMs : undefined }) : text(raw)
   return {
     ...(text(item.related_agent_id) ? { agentId: text(item.related_agent_id) } : {}),
     ...(text(item.shown_in_agent_id) ? { shownInAgentId: text(item.shown_in_agent_id) } : {}),
     cardType: text(item.card_type),
-    id: text(item.id), title: text(item.title), message: text(item.message), freshPasskey: /^(?:sudo|access-grant|access-extension):/.test(text(item.kernel_operation_id)), requestedAtMs: typeof item.requested_at_ms === "number" ? item.requested_at_ms : 0,
+    id: text(item.id), title: localText(item.title), message: localText(item.message), freshPasskey: /^(?:sudo|access-grant|access-extension):/.test(text(item.kernel_operation_id)), requestedAtMs,
     choices: records(item.choices).flatMap<RoomDecision["choices"][number]>(choice => {
       const id = text(choice.id), label = text(choice.label), description = text(choice.description)
       if (!id || !label) return []
@@ -442,9 +458,13 @@ function readInteraction(item: Record<string, unknown>): RoomDecision {
 
 
 function readWaitEvents(raw: unknown): RoomWaitEvent[] {
-  return records(raw).flatMap(event => event.kind !== "card" && text(event.id) && text(event.label) && text(event.work_id) && typeof event.wait_started_at_ms === "number"
+  const events = records(raw)
+  const key = (event: Record<string, unknown>) => `${text(event.work_id)}@${event.wait_started_at_ms}`
+  const cards = new Set(events.filter(event => event.kind === "card").map(key))
+  return events.flatMap(event => event.kind !== "card" && text(event.id) && text(event.label) && text(event.work_id) && typeof event.wait_started_at_ms === "number"
     ? [{ id: text(event.id), label: text(event.label), taskId: text(event.work_id), waitStartedAtMs: event.wait_started_at_ms,
       ...(roomWaitKinds.includes(event.kind as RoomWaitKind) ? { kind: event.kind as RoomWaitKind } : {}), ...(typeof event.since_ms === "number" ? { sinceMs: event.since_ms } : {}), ...(typeof event.due_at_ms === "number" ? { dueAtMs: event.due_at_ms } : {}),
+      ...(cards.has(key(event)) ? { sharesWaitWithCard: true } : {}),
       ...(text(event.cancel_wake_id) ? { cancelWakeId: text(event.cancel_wake_id) } : {}) }] : [])
 }
 
@@ -492,7 +512,8 @@ function agentBanners(session: Record<string, unknown>, agent: Record<string, un
   if (!activityClearedQueue) {
     for (const queued of records(prompt?.queued_prompts)) {
       const control = record(record(activity?.queued_prompt_controls)?.[text(queued.id)])
-      const launchWait = text(queued.launch_wait) || heldFor
+      const rawLaunchWait = text(queued.launch_wait) || heldFor
+      const launchWait = rawLaunchWait ? formatRuntimeNoticeMessage(rawLaunchWait) : ""
       if (text(queued.prompt) && text(queued.id)) banners.push({
         id: `queue:${queued.id}`, label: "Queued", text: (queued.prompt_origin === "http" ? triggerRequestText(text(queued.prompt)) : null) ?? text(queued.prompt), queuedPromptId: text(queued.id),
         ...(launchWait ? { launchWait } : {}),
@@ -560,7 +581,7 @@ function agentBanners(session: Record<string, unknown>, agent: Record<string, un
     }
   }
   // Row 1256: every armed wait/wake (including detached process/terminal/timer wakes) is projected by the kernel into
-  // liveness.waiting_events and shown once in PinnedWaitRow inside the transcript, never duplicated as a RoomWork stripe.
+  // liveness.waiting_events and shown once in TranscriptWaitRow inside the transcript, never duplicated as a RoomWork stripe.
   const placement = record(agent.remote_execution)
   if (placement && placement.kind !== "local") add("placement", "Execution", text(placement.status) || text(placement.kind))
   return banners
@@ -587,7 +608,10 @@ export function readRoomOperationStatus(raw: Record<string, unknown>): RoomInter
 }
 
 function readInteractionPresentation(raw: Record<string, unknown>): RoomInteraction | null {
-  const id = text(raw.id), agentId = text(raw.agent_id) || null, message = text(raw.message)
+  const requestedAtMs = typeof raw.requested_at_ms === "number" ? raw.requested_at_ms : 0
+  const kernelClock = isKernelAuthoredClockInteraction(raw)
+  const localText = (value: unknown) => kernelClock ? formatRuntimeNoticeMessage(text(value), { timestampMs: requestedAtMs > 0 ? requestedAtMs : undefined }) : text(value)
+  const id = text(raw.id), agentId = text(raw.agent_id) || null, message = localText(raw.message)
   const choices = records(raw.choices).flatMap<RoomInteractionChoice>(choice => {
     const id = text(choice.id), label = text(choice.label), description = text(choice.description)
     if (!id || !label) return []
@@ -628,7 +652,7 @@ function readInteractionPresentation(raw: Record<string, unknown>): RoomInteract
       accept: Array.isArray(rawFileRequest.accept) ? rawFileRequest.accept.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : [],
     }
     : undefined
-  return { cardType: text(raw.card_type), id, agentId, shownInAgentId: text(raw.shown_in_agent_id) || agentId || text(raw.related_agent_id) || null, askerName: text(raw.asker_name) || null, kind: raw.kind === "permission" ? "permission" as const : "choice" as const, level, title: text(raw.title), message, requestedAtMs: typeof raw.requested_at_ms === "number" ? raw.requested_at_ms : 0, choices, customChoice, ...(call ? { call } : {}), ...(requester ? { requester } : {}), ...(browserRegion ? { browserRegion, ...(readRoomBrowserBinding(raw.view) ? { browserRoom: readRoomBrowserBinding(raw.view)! } : {}) } : {}), ...(browserTabId ? { browserTabId } : {}), ...(payment ? { payment } : {}), ...(appConfirmation ? { appConfirmation } : {}), ...(appInstall ? { appInstall } : {}), ...(sudoRequest ? { sudoRequest } : {}), ...(fileRequest ? { fileRequest } : {}), ...readAppRequest(raw) }
+  return { cardType: text(raw.card_type), id, agentId, shownInAgentId: text(raw.shown_in_agent_id) || agentId || text(raw.related_agent_id) || null, askerName: text(raw.asker_name) || null, kind: raw.kind === "permission" ? "permission" as const : "choice" as const, level, title: localText(raw.title), message, requestedAtMs, choices, customChoice, ...(call ? { call } : {}), ...(requester ? { requester } : {}), ...(browserRegion ? { browserRegion, ...(readRoomBrowserBinding(raw.view) ? { browserRoom: readRoomBrowserBinding(raw.view)! } : {}) } : {}), ...(browserTabId ? { browserTabId } : {}), ...(payment ? { payment } : {}), ...(appConfirmation ? { appConfirmation } : {}), ...(appInstall ? { appInstall } : {}), ...(sudoRequest ? { sudoRequest } : {}), ...(fileRequest ? { fileRequest } : {}), ...readAppRequest(raw) }
 }
 
 /** The live sudo windows of one Room from the kernel's access-grant list; a malformed entry is left out. */

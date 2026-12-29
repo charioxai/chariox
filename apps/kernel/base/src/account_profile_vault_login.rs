@@ -35,7 +35,7 @@ const SLOT_ROLLBACK_WAIT: Duration = Duration::from_secs(5);
 #[derive(Clone, Default)]
 pub struct VaultLoginSlots(Arc<Mutex<BTreeSet<(String, String, String)>>>);
 
-struct VaultLoginSlot<'a> {
+pub(super) struct VaultLoginSlot<'a> {
     slots: &'a VaultLoginSlots,
     key: (String, String, String),
 }
@@ -90,7 +90,40 @@ fn remove_managed_profile_roots(locator: &ProviderAccountLocator, managed_root: 
 }
 
 impl ProviderAccountProfileRegistry {
-    fn managed_profile_root(
+    pub(super) fn reserve_login(
+        &self,
+        owner: &str,
+        provider: &str,
+        id: &str,
+    ) -> Result<VaultLoginSlot<'_>, DaemonError> {
+        self.vault_login_slots
+            .reserve(owner, provider, id, Duration::ZERO)
+            .ok_or_else(|| {
+                registry_error(
+                    "change provider login",
+                    "This account is changing. Try again.",
+                )
+            })
+    }
+
+    /// Verification and unlocking can outlive a removal. Recheck the stable ID after
+    /// taking the same per-account reservation as removal, before writing the login.
+    pub fn with_registered_login<T>(
+        &self,
+        owner: &str,
+        provider: &str,
+        id: &str,
+        store: impl FnOnce() -> Result<T, DaemonError>,
+    ) -> Result<T, DaemonError> {
+        let provider = normalize_provider(provider)?;
+        let _slot = self.reserve_login(owner, provider, id)?;
+        if self.get(owner, provider, id)?.profile_id != id {
+            return Err(missing_account_profile(provider, id));
+        }
+        store()
+    }
+
+    pub(super) fn managed_profile_root(
         &self,
         owner_user_id: &str,
         provider: &str,
@@ -238,13 +271,17 @@ impl ProviderAccountProfileRegistry {
             })
         };
         // `Some(receipt)` when this same import already installed the login.
-        let check_slot_free = || match existing(&*self.read_document()?) {
-            Some(true) => Ok(Some(receipt.clone())),
-            Some(false) => Err(registry_error(
-                operation,
-                "refusing to replace an existing provider account profile",
-            )),
-            None => Ok(None),
+        let check_slot_free = || {
+            let document = self.read_document()?;
+            document.check_removal(owner_user_id, provider, profile_id)?;
+            match existing(&document) {
+                Some(true) => Ok(Some(receipt.clone())),
+                Some(false) => Err(registry_error(
+                    operation,
+                    "refusing to replace an existing provider account profile",
+                )),
+                None => Ok(None),
+            }
         };
         if let Some(receipt) = check_slot_free()? {
             return Ok(receipt);

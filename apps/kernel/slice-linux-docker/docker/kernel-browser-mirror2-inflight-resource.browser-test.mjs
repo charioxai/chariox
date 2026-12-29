@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // A streaming progressive JPEG must not be read mid-download via Page.getResourceContent
 // and cached as ok with truncated bytes. On real Chromium.
 import assert from "node:assert/strict";

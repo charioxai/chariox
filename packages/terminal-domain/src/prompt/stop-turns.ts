@@ -5,6 +5,7 @@
 import { promptStarting, StopScopeChanged, StopUnconfirmed, type PromptService, type StopScope } from "./prompt-service.js"
 import type { AgentRef } from "../prompt-target.js"
 import { agentsOfRoom, type AgentsState } from "../navigator/agents-store.js"
+import type { AssistantsState } from "../navigator/assistants-store.js"
 import { kernelConnectivity, type KernelsState } from "../navigator/kernels-store.js"
 import { createStore, type Store } from "../store.js"
 import type { KernelId } from "../platform/kernel-link.js"
@@ -43,6 +44,8 @@ export interface StopTurnsDeps {
   readonly request: (agent: AgentRef, scope: StopScope) => Promise<{ readonly startedNext: boolean; readonly cancelledPromptId: string | null }>
   readonly prompts: Pick<PromptService, "activePrompt" | "fail" | "failures" | "dismissFailure" | "pending">
   readonly agents: Store<AgentsState>
+  /** Assistants live in hidden Rooms absent from `agents`; pass their store so Stop settles when they go idle or start a new turn. */
+  readonly assistants?: Store<AssistantsState>
   readonly kernels: Store<KernelsState>
   readonly schedule: (run: () => void, delayMs: number) => () => void
   readonly ends: Store<StopEnds>
@@ -95,7 +98,19 @@ export function startStopTurns(deps: StopTurnsDeps): StopTurns {
   const attempts = new Map<string, Attempt>()
   const publish = () => turns.update(() => [...attempts.values()].map(({ agent, phase, linkDown }) => ({ agent, phase, linkDown })))
   const listed = (agent: AgentRef) => agentsOfRoom(agents.get(), agent.kernelId, agent.sessionId).find(candidate => candidate.id === agent.agentId)
-  const idle = (agent: AgentRef) => { const row = listed(agent); return row !== undefined && !row.working && !promptStarting(prompts.pending.get(), agent) }
+  const listedAssistant = (agent: AgentRef) =>
+    deps.assistants?.get()[agent.kernelId]?.find(
+      candidate => candidate.thread.session_id === agent.sessionId && candidate.thread.agent_id === agent.agentId,
+    )
+  const hasPendingTurn = (agent: AgentRef) =>
+    promptStarting(prompts.pending.get(), agent)
+    || prompts.pending.get().some(row => row.state === "accepted" && sameAgent(row.agent, agent))
+  const idle = (agent: AgentRef) => {
+    const row = listed(agent)
+    if (row !== undefined) return !row.working && !hasPendingTurn(agent)
+    const assistant = listedAssistant(agent)
+    return assistant !== undefined && assistant.activity !== "working" && !hasPendingTurn(agent)
+  }
   const linkDownFor = (agent: AgentRef) => { const kernel = kernels.get().byId[agent.kernelId]; return !kernel || kernel.link?.state !== "ready" || kernelConnectivity(kernel).state !== "connected" }
   const disarm = (mine: Attempt) => { mine.cancelTimer?.(); mine.cancelTimer = null }
   const arm = (mine: Attempt) => {
@@ -131,7 +146,9 @@ export function startStopTurns(deps: StopTurnsDeps): StopTurns {
     if (!open(mine)) return
     switch (result) {
       // The turn is over, but the Room list may still call the agent working: the attempt stays so a successor that starts before the list catches up is seen.
-      case "ended": disarm(mine); accept(mine); return
+      case "ended":
+        if (idle(mine.agent)) { end(mine); return }
+        disarm(mine); accept(mine); return
       case "successor": end(mine); return
       case "cancelling":
         if (!back) return fail(mine, "it took the Stop but this turn is still running")
@@ -143,14 +160,17 @@ export function startStopTurns(deps: StopTurnsDeps): StopTurns {
     if (mine.prompt === null) return
     void standing(mine).then(next => { if (next === "successor") end(mine) }, () => {})
   }
-  const stopListed = agents.subscribe(() => {
+  const reconcileListed = () => {
     for (const mine of [...attempts.values()]) {
       if (idle(mine.agent)) end(mine)
       else endIfSuccessor(mine)
     }
     // With the turn over and nothing left waiting, a Stop that did not take has nothing left to say.
     for (const failure of prompts.failures.get()) if (failure.action === "stop" && idle(failure.agent) && stopEndsOf(deps.ends.get(), failure.agent).length === 0) prompts.dismissFailure(failure.agent, "stop")
-  })
+  }
+  const stopListed = agents.subscribe(reconcileListed)
+  const stopAssistants = deps.assistants?.subscribe(reconcileListed)
+  const stopPending = prompts.pending.subscribe(reconcileListed)
   // The link decides when the outcome is read: nothing runs while it is down, and its return reads the turn once.
   const stopConnected = kernels.subscribe(() => {
     for (const mine of [...attempts.values()]) {
@@ -177,6 +197,7 @@ export function startStopTurns(deps: StopTurnsDeps): StopTurns {
         // No turn ran, so none is left to see end: the kernel ended what the agent waited on.
         if (startedNext || cancelledPromptId === null) { end(mine); return }
         mine.prompt = cancelledPromptId
+        if (idle(mine.agent)) { end(mine); return }
         accept(mine)
         endIfSuccessor(mine)
       }, error => {
@@ -199,6 +220,8 @@ export function startStopTurns(deps: StopTurnsDeps): StopTurns {
     },
     close() {
       stopListed()
+      stopAssistants?.()
+      stopPending()
       stopConnected()
       for (const mine of attempts.values()) disarm(mine)
       attempts.clear()

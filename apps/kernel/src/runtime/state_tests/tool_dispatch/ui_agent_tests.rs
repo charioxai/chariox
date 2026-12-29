@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Protocol 1025 (C0) through the real entry points: a person's `SubmitPrompt` through the router gives the
 //! turn its origin, and the agent's `chariox.ui_*` runtime tool calls reach that client's surface only.
 use std::time::Duration;
@@ -2750,7 +2753,7 @@ fn row_2572_stale_page_mismatch_tells_agent_to_reload_instead_of_no_screen_open(
                     name: "Mac · Chrome".into(),
                     kind: UiSurfaceKind::Desktop,
                     registrations: vec![stale_app_open],
-                    state: json!({"focused_at_ms": 1}),
+                    state: json!({"focused_at_ms": 1, "page_protocol": crate::local::LOCAL_DAEMON_PROTOCOL_VERSION - 1}),
                     resume_surface_id: None,
                 },
             )

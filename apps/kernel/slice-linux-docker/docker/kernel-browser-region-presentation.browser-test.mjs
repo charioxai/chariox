@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 532: on high-DPI pages, clipped/dense CDP screenshots temporarily paint the clipped
 // region at (0, 0) of Chrome's headed X11 window. Native capture must retire active leases
 // and stay fenced until Viz finishes restoring the frame (including scrolled DPR 2 clips).

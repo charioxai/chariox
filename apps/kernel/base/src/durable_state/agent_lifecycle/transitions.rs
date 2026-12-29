@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: transactional lifecycle policy.
 use super::*;
 /// Whether the only work left on `task` is finished sources whose outcome nobody acknowledged.
@@ -52,7 +55,16 @@ pub fn registration_by_id(
 fn end_registration(
     tx: &Transaction<'_>,
     holder: &AgentTaskExecution,
+    reg: Registration,
+) -> Result<(), DaemonError> {
+    end_registration_with_cancel(tx, holder, reg, false)
+}
+
+fn end_registration_with_cancel(
+    tx: &Transaction<'_>,
+    holder: &AgentTaskExecution,
     mut reg: Registration,
+    owner_cancelled: bool,
 ) -> Result<(), DaemonError> {
     reg.live = false;
     tx.execute(
@@ -65,6 +77,10 @@ fn end_registration(
         .as_ref()
         .is_some_and(|w| w.registration_ids.contains(&reg.id))
     {
+        let mut payload = serde_json::json!({"task_id":holder.task_id,"registration_id":reg.id});
+        if owner_cancelled {
+            payload["owner_cancelled"] = true.into();
+        }
         event(
             tx,
             occurrence(
@@ -73,7 +89,7 @@ fn end_registration(
                 &reg.source_id,
                 &format!("unsubscribe-{}-{}", reg.id, holder.revision),
                 "source_lost",
-                serde_json::json!({"task_id":holder.task_id,"registration_id":reg.id}),
+                payload,
             ),
         )?;
     }
@@ -585,20 +601,45 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             if !(reg.peer && reg.obligation_id.is_none()) && !is_delegate_wait {
                 return Err(error("only a follow of another agent can be ended alone"));
             }
+            let mut closed = false;
             if reg.live {
-                end_registration(tx, &holder, reg.clone())?;
+                end_registration_with_cancel(tx, &holder, reg.clone(), true)?;
                 if let Some(oid) = reg.obligation_id.as_deref().filter(|_| is_delegate_wait) {
                     if let Some(obligation) = holder.obligations.iter_mut().find(|o| o.id == oid) {
                         obligation.status = "cancelled".into();
                         obligation.dispatch_state = "cancelled".into();
                     }
+                }
+                closed = super::settled_waits::close_if_last_owner_cancel(tx, &mut holder)?;
+                if is_delegate_wait || closed {
                     holder.last_progress_at_ms =
                         crate::session::unix_epoch_ms().max(holder.last_progress_at_ms);
                     holder.revision += 1;
                     save(tx, &holder)?;
                 }
+                if closed {
+                    let notice = format!("The person cancelled your wait on `{}`", reg.source_id);
+                    event(
+                        tx,
+                        occurrence(
+                            &holder.room_id,
+                            &holder.agent_id,
+                            &reg.id,
+                            "owner-cancelled",
+                            "work_cancelled",
+                            serde_json::json!({
+                                "wait_work_id": holder.task_id,
+                                "wait": reg.source_id,
+                                "message": notice,
+                            }),
+                        ),
+                    )?;
+                }
             }
-            Ok(Outcome::Task(holder))
+            Ok(Outcome::OwnerFollowEnded {
+                task: holder,
+                closed,
+            })
         }
         Operation::Yield {
             task,

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 682: the owner's Room agent finds "Kernel presence" with its tools, subscribes itself and
 //! is told each change once, through the one notification path.
 use super::super::local_prompt_dispatch_runtime::tests::runtime_with_active_prompt_and_config;

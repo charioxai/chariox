@@ -1,25 +1,30 @@
-export type RuntimeNoticeKind = "status" | "error" | "internal"
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+import {
+  runtimeNoticeEffect,
+  runtimeNoticeEntryRole,
+  runtimeNoticeShouldRenderInAgentPane,
+  type RuntimeNoticeKind,
+  type TerminalRuntimeNoticeEffect,
+} from "@chariox/kernel-client"
 
-export type TerminalRuntimeNoticeEffect = "failure" | "info"
+export type { RuntimeNoticeKind, TerminalRuntimeNoticeEffect }
 
 export function terminalRuntimeNoticeEffect(noticeKind?: RuntimeNoticeKind): TerminalRuntimeNoticeEffect {
-  return noticeKind === "error" ? "failure" : "info"
+  return runtimeNoticeEffect(noticeKind)
 }
 
 export function terminalRuntimeNoticeShouldRenderInAgentPane(
   message: string,
   noticeKind?: RuntimeNoticeKind,
 ): boolean {
-  return typeof message === "string" && message.trim().length > 0 && noticeKind !== "internal"
+  return runtimeNoticeShouldRenderInAgentPane(message, noticeKind)
 }
 
 export function terminalRuntimeNoticeEntryRole(
   noticeKind?: RuntimeNoticeKind,
 ): "error" | "status" {
-  if (noticeKind === "error") {
-    return "error"
-  }
-  return "status"
+  return runtimeNoticeEntryRole(noticeKind)
 }
 
 export function terminalRuntimeNoticeEntryKey(agentId: string, providerRunId: string | null, message: string): string {

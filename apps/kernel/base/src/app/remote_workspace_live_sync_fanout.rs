@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use chariox_relay::protocol::ClientTarget;
 
 use crate::app::DaemonApp;
@@ -202,7 +204,7 @@ impl DaemonApp {
             })
         });
         let kind = if has_issue {
-            crate::history::RuntimeNoticeKind::Status
+            crate::history::RuntimeNoticeKind::Error
         } else {
             crate::history::RuntimeNoticeKind::Internal
         };

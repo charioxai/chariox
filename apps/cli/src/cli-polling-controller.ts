@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import type {
   RuntimeAttachment,
   RuntimeNoticeRecord,
@@ -15,7 +17,7 @@ import {
   sessionCanIgnoreMissingActiveProviderRun,
   sessionShouldRecoverMissingActiveProviderRun,
 } from "@chariox/kernel-client/provider-run-recovery"
-import { runtimeNoticeShouldRenderInAgentPane } from "./runtime-notice-filter.js"
+import { formatRuntimeNoticeForTerminal, runtimeNoticeShouldRenderInAgentPane } from "./runtime-notice-filter.js"
 import { workflowRuntimeSignature } from "./workflow-runtime-signature.js"
 
 type PollLoop = typeof defaultRunPollingLoop
@@ -152,10 +154,11 @@ export function createCliPollingController(deps: CliPollingControllerDeps) {
           if (!runtimeNoticeShouldRenderInAgentPane(notice)) {
             continue
           }
-          if (deps.consumeHydratedNotice?.(notice.message)) {
+          const formatted = formatRuntimeNoticeForTerminal(notice.message)
+          if (deps.consumeHydratedNotice?.(formatted) || deps.consumeHydratedNotice?.(notice.message)) {
             continue
           }
-          deps.appendNotice(notice.message)
+          deps.appendNotice(formatted)
         }
         deps.finishHydratedNoticeCatchup?.()
       },

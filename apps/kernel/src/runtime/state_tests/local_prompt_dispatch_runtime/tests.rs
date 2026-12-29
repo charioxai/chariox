@@ -12,7 +12,7 @@ mod workflow_retirement;
 
 use super::*;
 use crate::agent::CreateAgentRequest;
-use crate::app::KernelSessionService;
+use crate::app::{KernelAgentService, KernelSessionService};
 use crate::attachment::{AttachRequest, ClientCapabilityLevel};
 use crate::config::DaemonConfig;
 use crate::provider::LaunchProviderRequest;
@@ -3588,6 +3588,388 @@ async fn a_kernel_dispatch_error_stays_hidden_from_a_room_agent_owner() {
             failure,
             Some(serde_json::to_value(crate::provider::TurnOutcome::cancelled()).unwrap()),
             "the cancelled dispatch has one outcome without a provider error"
+        );
+    }
+}
+
+/// Row 2950: across all four prompt dispatch failure sites (`local_prompt_dispatch_runtime`,
+/// `prompt_activity_owned_state`, `prompt_lifecycle`, `submission`), a Room owner sees ONE safe
+/// line (classified provider outcome notice or plain words for a kernel failure), never raw inner
+/// error text, while the agent's failed request stays recorded.
+#[tokio::test]
+async fn row2950_failed_dispatch_shows_owner_one_safe_line_and_preserves_failed_request() {
+    const REFUSAL: &str = "Codex error [server_overloaded]: Selected model is at capacity. \
+             Please try a different model.";
+    const KERNEL_ERR: &str = "provider run actor queue rejected command for `run-1`: queue is full";
+    const KERNEL_PLAIN: &str = "The message did not reach the agent. Send it again to retry.";
+
+    // 1. `local_prompt_dispatch_runtime::fail_prompt_dispatch` — refusal and kernel error.
+    for is_refusal in [true, false] {
+        let (_worktree, runtime, session_id, agent_id, observer_id, provider_run_id, dispatch) =
+            runtime_with_admitted_prompt().await;
+        let mut config = runtime.owned.config_projection.snapshot();
+        config.room_agent_tools = true;
+        runtime.owned.config_projection.update(config);
+        let adapter_key = runtime
+            .owned
+            .provider_store
+            .get_run(&provider_run_id)
+            .unwrap()
+            .adapter_key()
+            .to_string();
+        let prompt_id = dispatch.prompt_id.clone();
+        let err = if is_refusal {
+            DaemonError::ProviderRefusal {
+                message: REFUSAL.to_string(),
+            }
+        } else {
+            DaemonError::LocalTransport {
+                operation: "submit Claude headless prompt",
+                message: KERNEL_ERR.to_string(),
+            }
+        };
+        runtime
+            .fail_prompt_dispatch(dispatch, err)
+            .await
+            .expect_err("dispatch failure should be returned");
+
+        let expected_line = if is_refusal {
+            crate::provider::TurnOutcome::classify(&adapter_key, REFUSAL).notice()
+        } else {
+            KERNEL_PLAIN.to_string()
+        };
+        let visible_errors: Vec<String> = runtime
+            .owned
+            .operational_history_store
+            .load_session_events(&session_id, Some(&agent_id))
+            .unwrap()
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event.kind,
+                    crate::history::HistoryEventKind::ProviderError
+                        | crate::history::HistoryEventKind::Notice
+                ) && !event.is_internal_dispatch_diagnostic()
+                    && event.metadata.get("notice_kind").and_then(|v| v.as_str())
+                        != Some("internal")
+            })
+            .filter_map(|event| event.content)
+            .collect();
+        assert_eq!(
+            visible_errors,
+            vec![expected_line.clone()],
+            "fail_prompt_dispatch (refusal={is_refusal}) must show exactly one safe line"
+        );
+        let notices = runtime
+            .owned
+            .terminal_stream
+            .drain_notice_records(&session_id, &observer_id);
+        assert!(
+            notices
+                .iter()
+                .all(|n| !n.message.contains("Codex error") && !n.message.contains(KERNEL_ERR)),
+            "raw inner error leaked to notice stream: {notices:?}"
+        );
+        let failed = runtime
+            .owned
+            .agent_store
+            .get_agent(&agent_id)
+            .unwrap()
+            .failed_requests()
+            .to_vec();
+        assert_eq!(
+            failed.len(),
+            1,
+            "agent failed request must be preserved: {failed:?}"
+        );
+        assert_eq!(failed[0].prompt_id, prompt_id);
+    }
+
+    // 2. `prompt_activity_owned_state::settle_failed_structured_prompt_submit` — refusal & kernel.
+    for is_refusal in [true, false] {
+        let (_worktree, runtime, session_id, agent_id, observer_id, provider_run_id, dispatch) =
+            runtime_with_admitted_prompt().await;
+        let mut config = runtime.owned.config_projection.snapshot();
+        config.room_agent_tools = true;
+        runtime.owned.config_projection.update(config);
+        let adapter_key = runtime
+            .owned
+            .provider_store
+            .get_run(&provider_run_id)
+            .unwrap()
+            .adapter_key()
+            .to_string();
+        let prompt_id = dispatch.prompt_id.clone();
+        let err = if is_refusal {
+            DaemonError::ProviderRefusal {
+                message: REFUSAL.to_string(),
+            }
+        } else {
+            DaemonError::LocalTransport {
+                operation: "submit Codex structured prompt",
+                message: KERNEL_ERR.to_string(),
+            }
+        };
+        runtime
+            .owned
+            .mark_active_prompt_delivery(
+                &session_id,
+                &agent_id,
+                &prompt_id,
+                crate::session::DurablePromptDeliveryPhase::Dispatching,
+                Some(provider_run_id.clone()),
+                None,
+            )
+            .expect("the structured acknowledgement belongs to this delivery");
+        let _ = runtime.owned.settle_failed_structured_prompt_submit(
+            crate::provider::FinishedProviderPromptSubmitJob {
+                session_id: session_id.clone(),
+                provider_run_id: provider_run_id.clone(),
+                agent_id: agent_id.clone(),
+                prompt_id: prompt_id.clone(),
+                result: Err(err),
+                settlement_retry_attempt: 0,
+                failure: crate::provider::DeliveryFailureReport::Unreported,
+            },
+        );
+        let settlement = runtime
+            .owned
+            .operational_history_store
+            .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+            .unwrap()
+            .expect("the structured submit settles");
+        let expected_outcome = if is_refusal {
+            crate::provider::TurnOutcome::classify(&adapter_key, REFUSAL)
+        } else {
+            crate::provider::TurnOutcome::cancelled()
+        };
+        assert_eq!(
+            settlement
+                .metadata
+                .get(crate::history::TURN_OUTCOME_METADATA_KEY),
+            Some(&serde_json::to_value(expected_outcome).unwrap())
+        );
+        let expected_line = if is_refusal {
+            crate::provider::TurnOutcome::classify(&adapter_key, REFUSAL).notice()
+        } else {
+            KERNEL_PLAIN.to_string()
+        };
+        let visible_errors: Vec<String> = runtime
+            .owned
+            .operational_history_store
+            .load_session_events(&session_id, Some(&agent_id))
+            .unwrap()
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event.kind,
+                    crate::history::HistoryEventKind::ProviderError
+                        | crate::history::HistoryEventKind::Notice
+                ) && !event.is_internal_dispatch_diagnostic()
+                    && event.metadata.get("notice_kind").and_then(|v| v.as_str())
+                        != Some("internal")
+            })
+            .filter_map(|event| event.content)
+            .collect();
+        assert_eq!(
+            visible_errors,
+            vec![expected_line],
+            "settle_failed_structured_prompt_submit (refusal={is_refusal}) must show one safe line"
+        );
+        let notices = runtime
+            .owned
+            .terminal_stream
+            .drain_notice_records(&session_id, &observer_id);
+        assert!(
+            notices
+                .iter()
+                .all(|n| !n.message.contains("Codex error") && !n.message.contains(KERNEL_ERR)),
+            "raw inner error leaked to structured notice stream: {notices:?}"
+        );
+        let failed = runtime
+            .owned
+            .agent_store
+            .get_agent(&agent_id)
+            .unwrap()
+            .failed_requests()
+            .to_vec();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].prompt_id, prompt_id);
+    }
+
+    // 3. `prompt_lifecycle::finish_kernel_prompt_dispatch` — refusal and kernel error.
+    for is_refusal in [true, false] {
+        let worktree = crate::test_support::TestWorktree::new("row2950-kernel-dispatch");
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let (session, agent) = KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .unwrap();
+        let observer = KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                session.id(),
+                "observer-kernel-dispatch",
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        let run = app
+            .launch_provider(
+                LaunchProviderRequest::new(
+                    session.id(),
+                    "dev-stub",
+                    "claude-code",
+                    "default",
+                    "sonnet",
+                )
+                .with_agent_id(agent.id()),
+            )
+            .unwrap();
+        app.update_provider_run_projection(run.clone());
+        let prompt_id = app.sessions_mut().reserve_prompt_id();
+        let prompt = PromptQueueItem::new(
+            &prompt_id,
+            observer.id(),
+            agent.id(),
+            "active prompt",
+            PromptStatus::Queued,
+        );
+        app.prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+            .unwrap();
+        app.mark_active_prompt_delivery(
+            session.id(),
+            agent.id(),
+            &prompt_id,
+            crate::session::DurablePromptDeliveryPhase::Dispatching,
+            Some(run.id().into()),
+            None,
+        )
+        .expect("the kernel acknowledgement belongs to this delivery");
+        let err = if is_refusal {
+            DaemonError::ProviderRefusal {
+                message: REFUSAL.to_string(),
+            }
+        } else {
+            DaemonError::LocalTransport {
+                operation: "submit kernel prompt",
+                message: KERNEL_ERR.to_string(),
+            }
+        };
+        app.finish_kernel_prompt_dispatch(
+            session.id().into(),
+            run.id().into(),
+            agent.id().into(),
+            prompt_id.clone(),
+            Err(err),
+        )
+        .expect_err("dispatch error should be returned");
+        let expected_line = if is_refusal {
+            crate::provider::TurnOutcome::classify(run.adapter_key(), REFUSAL).notice()
+        } else {
+            KERNEL_PLAIN.to_string()
+        };
+        let notices: Vec<String> = app
+            .terminal()
+            .drain_notice_records(session.id(), observer.id())
+            .into_iter()
+            .filter(|n| n.notice_kind == crate::history::RuntimeNoticeKind::Error)
+            .map(|n| n.message)
+            .collect();
+        assert_eq!(
+            notices,
+            vec![expected_line],
+            "finish_kernel_prompt_dispatch (refusal={is_refusal}) must emit one safe notice"
+        );
+        let failed = app
+            .agents()
+            .get_agent(agent.id())
+            .unwrap()
+            .failed_requests()
+            .to_vec();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].prompt_id, prompt_id);
+    }
+
+    // 4. `submission::finish_compat_prompt_dispatch` — a source from another session.
+    {
+        let worktree = crate::test_support::TestWorktree::new("row2950-compat-dispatch");
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let (session, agent) = KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .unwrap();
+        let observer = KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                session.id(),
+                "observer-compat-dispatch",
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        let run = app
+            .launch_provider(
+                LaunchProviderRequest::new(
+                    session.id(),
+                    "dev-stub",
+                    "claude-code",
+                    "default",
+                    "sonnet",
+                )
+                .with_agent_id(agent.id()),
+            )
+            .unwrap();
+        app.update_provider_run_projection(run.clone());
+        let submission = KernelAgentService::new(&mut app)
+            .submit_prepared_prompt_for_kernel(crate::app::KernelPreparedPromptSubmission {
+                session_id: session.id().to_string(),
+                prompt: PromptQueueItem::new(
+                    "prompt-compat-dispatch",
+                    observer.id(),
+                    agent.id(),
+                    "compat prompt",
+                    PromptStatus::Queued,
+                ),
+                force_queue: false,
+                refresh_projection: true,
+            })
+            .unwrap();
+        let mut dispatch = submission.dispatch.expect("admitted compat prompt");
+        let other = crate::test_support::TestWorktree::new("row2950-other-session");
+        let (other_session, _) = KernelSessionService::new(&mut app)
+            .create_session(other.session_request())
+            .unwrap();
+        let other_source = KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                other_session.id(),
+                "other-source",
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        dispatch.source_attachment_id = other_source.id().to_string();
+        let err = KernelAgentService::new(&mut app)
+            .finish_compat_prompt_dispatch(Some(dispatch))
+            .expect_err("the source belongs to a different session");
+        assert!(matches!(
+            &err,
+            DaemonError::AttachmentNotInSession { session_id, attachment_id }
+                if session_id == session.id() && attachment_id == other_source.id()
+        ));
+        let raw_err = err.to_string();
+        let notices: Vec<String> = app
+            .terminal()
+            .drain_notice_records(session.id(), observer.id())
+            .into_iter()
+            .filter(|n| n.notice_kind == crate::history::RuntimeNoticeKind::Error)
+            .map(|n| n.message)
+            .collect();
+        assert_eq!(
+            notices,
+            vec![KERNEL_PLAIN.to_string()],
+            "finish_compat_prompt_dispatch must emit one safe plain-word notice"
+        );
+        assert!(
+            !notices[0].contains(&raw_err),
+            "raw inner error `{raw_err}` leaked to compat owner notice: {notices:?}"
         );
     }
 }

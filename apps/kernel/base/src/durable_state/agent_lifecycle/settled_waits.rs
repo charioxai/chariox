@@ -205,6 +205,144 @@ pub fn close(
     Ok(())
 }
 
+/// Closes a non-goal waiting task quietly in the same transaction when an owner cancel
+/// (`CancelOwnerWake`, `EndOwnerFollow`, or supervisor confirmation of an owner-cancelled
+/// process/job) leaves nothing live in the wait: no live registration in `wait.registration_ids`,
+/// no open obligation requiring resolution, no non-terminal wake on the task, and no unread
+/// non-cancel outcome. Any still-pending owner-cancel `source_lost` receipts of the same wait
+/// (including from an earlier Stop of the person) are expired so the agent is not woken.
+pub fn close_if_last_owner_cancel(
+    tx: &Transaction<'_>,
+    task: &mut AgentTaskExecution,
+) -> Result<bool, DaemonError> {
+    if task.state != ExecutionState::Waiting
+        || task.goal.is_some()
+        || task.pending_prompt_id.is_some()
+        || task
+            .obligations
+            .iter()
+            .any(AgentObligation::requires_resolution)
+    {
+        return Ok(false);
+    }
+    let Some(wait) = task.wait.clone() else {
+        return Ok(false);
+    };
+    let regs = registrations(tx, &task.task_id)?;
+    if regs
+        .iter()
+        .any(|reg| reg.live && wait.registration_ids.contains(&reg.id))
+    {
+        return Ok(false);
+    }
+    let has_live_wake: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_wakes WHERE task_id=?1 \
+             AND CASE WHEN json_valid(payload) \
+                 THEN json_extract(payload,'$.state') NOT IN ('fired','exited','lost','cancelled') \
+                 ELSE 1 END)",
+            [&task.task_id],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    if has_live_wake {
+        return Ok(false);
+    }
+    let orphaned_sources = if wait
+        .registration_ids
+        .iter()
+        .any(|id| !regs.iter().any(|reg| &reg.id == id))
+    {
+        task.obligations
+            .iter()
+            .filter_map(AgentObligation::completion_source)
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let wait_reg_ids = encode(&wait.registration_ids)?;
+    let orphaned_json = encode(&orphaned_sources)?;
+    let owner_cancel_predicate = "json_extract(i.payload,'$.kind')='source_lost' \
+        AND json_extract(i.payload,'$.state')='pending' \
+        AND (json_extract(i.payload,'$.payload.public_answer.cancelled')=1 \
+             OR json_extract(i.payload,'$.payload.owner_cancelled')=1)";
+    let wait_match_predicate = "(json_extract(i.payload,'$.payload.task_id')=?3 \
+        OR EXISTS(SELECT 1 FROM json_each(json_extract(i.payload,'$.payload.task_ids')) WHERE value=?3) \
+        OR ((json_extract(i.payload,'$.payload.task_id') IS NULL \
+             OR json_extract(i.payload,'$.payload.task_id')=?3) \
+            AND (json_extract(i.payload,'$.payload.registration_id') IS NULL \
+                 OR json_extract(i.payload,'$.payload.registration_id') IN (SELECT value FROM json_each(?4))) \
+            AND (EXISTS(SELECT 1 FROM json_each(?5) WHERE value=i.source_id \
+                     OR value=json_extract(i.payload,'$.payload.child_task_id')) \
+                 OR EXISTS(SELECT 1 FROM agent_registrations r WHERE r.task_id=?3 \
+                     AND r.id IN (SELECT value FROM json_each(?4)) \
+                     AND (r.source_id=i.source_id \
+                          OR r.source_id=json_extract(i.payload,'$.payload.child_task_id'))))))";
+    let has_other_unread_outcome: bool = tx
+        .query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM agent_inbox i \
+                 WHERE i.room_id=?1 AND i.agent_id=?2 \
+                 AND CASE WHEN json_valid(i.payload) THEN \
+                     json_extract(i.payload,'$.state') NOT IN ('handled','expired','failed') \
+                     AND json_extract(i.payload,'$.kind') IN ('source_completed','source_lost','child_finished','peer_event') \
+                     AND {wait_match_predicate} \
+                     AND NOT ({owner_cancel_predicate}) \
+                 ELSE 1 END)"
+            ),
+            params![
+                task.room_id,
+                task.agent_id,
+                task.task_id,
+                wait_reg_ids,
+                orphaned_json
+            ],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    if has_other_unread_outcome {
+        return Ok(false);
+    }
+    let mut query = tx
+        .prepare(&format!(
+            "SELECT i.sequence FROM agent_inbox i \
+             WHERE i.room_id=?1 AND i.agent_id=?2 \
+             AND CASE WHEN json_valid(i.payload) THEN \
+                 {wait_match_predicate} \
+                 AND {owner_cancel_predicate} \
+             ELSE 0 END"
+        ))
+        .map_err(sql)?;
+    let cancel_sequences = query
+        .query_map(
+            params![
+                task.room_id,
+                task.agent_id,
+                task.task_id,
+                wait_reg_ids,
+                orphaned_json
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(sql)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql)?;
+    drop(query);
+    for sequence in cancel_sequences {
+        let sequence = u64::try_from(sequence).map_err(|_| error("corrupt inbox sequence"))?;
+        super::delivery::apply(
+            tx,
+            Operation::Expire {
+                room: task.room_id.clone(),
+                agent: task.agent_id.clone(),
+                sequence,
+            },
+        )?;
+    }
+    close(tx, task, CANCELLED_WAIT_REASON.into())?;
+    Ok(true)
+}
+
 /// The turn that ended is corrected once: that correction finishes what the turn handled, so the
 /// waits whose outcomes it handled stay open for it and take its answer.
 pub fn handling_goes_on(

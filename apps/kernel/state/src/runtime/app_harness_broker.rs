@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Kernel broker for `capabilities.harnesses` (`harnesses.launch`, `harnesses.wait`,
 //! `harnesses.cancel`).
 //!

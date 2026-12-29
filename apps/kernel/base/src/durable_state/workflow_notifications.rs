@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Kernel-owned workflow notification store on the existing single durable writer.
 //! Completion/outbox, ACK/inbox and queue/receipt each commit atomically.
 pub mod agent_lineage;

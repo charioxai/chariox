@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Exact worker-receipt validation, reconciliation, and durable settlement decisions.
 
 use super::remote_prompt_projection_drain_runtime::same_remote_prompt_worker_binding;
@@ -563,6 +566,7 @@ impl KernelRuntimeState {
                 Some(&dispatch.agent_id),
                 sentence,
             )
+            .with_notice_kind(crate::history::RuntimeNoticeKind::Error)
             .with_notice_reason(crate::history::SessionHistoryNoticeReason::PromptUnconfirmed),
             self.owned
                 .attachment_store

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Peers a room agent created in other rooms are deleted when that agent ends, on this kernel
 //! and on another; agents it only messaged are not. A kernel that is down or restarts in between
 //! only delays the delete.

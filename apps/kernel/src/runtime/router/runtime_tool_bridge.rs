@@ -265,11 +265,11 @@ impl CommandRouter {
         let paging = super::kernel_request_paging::parse_kernel_paging(&arguments)?;
         super::kernel_request_paging::validate_and_apply_request_paging(&mut request, &paging)?;
         let target = parse_kernel_target(&arguments)?;
-        self.hold_owner_agent_request(&reach, &request).await?;
         let response = match target {
             Some(target) => {
                 self.runtime_state
-                    .authorize_gateway_request(&reach.id, &request)?;
+                    .wait_and_authorize_reach(&reach.id, &request, true)
+                    .await?;
                 let origin = reach.origin();
                 let command_id = format!("{}:{}", reach.id, rand::random::<u64>());
                 match target {
@@ -364,31 +364,14 @@ impl CommandRouter {
     }
 
     /// One request on this kernel as the owner's agent `reach`, with the owner's authority.
-    pub(super) async fn hold_owner_agent_request(
-        &self,
-        reach: &crate::runtime::state::reach::ReachCaller,
-        request: &crate::local::LocalDaemonRequest,
-    ) -> Result<(), DaemonError> {
-        match self.runtime_state.reach_agent_session_id(&reach.agent_id) {
-            Some(session_id) => {
-                self.runtime_state
-                    .hold_request_until_unlocked(&session_id, &reach.agent_id, request)
-                    .await
-            }
-            None => Ok(()),
-        }
-    }
-
     pub(super) async fn dispatch_as_owner_agent(
         &self,
         reach: &crate::runtime::state::reach::ReachCaller,
         request: crate::local::LocalDaemonRequest,
     ) -> Result<serde_json::Value, DaemonError> {
         self.runtime_state
-            .authorize_reach_request_policy(&reach.id, &request)?;
-        self.hold_owner_agent_request(reach, &request).await?;
-        self.runtime_state
-            .authorize_reach_request(&reach.id, &request)?;
+            .wait_and_authorize_reach(&reach.id, &request, false)
+            .await?;
         let mut command = crate::runtime::command::KernelCommand::from_local_request(
             format!("{}:{}", reach.id, rand::random::<u64>()),
             None,

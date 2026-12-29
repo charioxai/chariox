@@ -42,6 +42,7 @@ const stepMessages: Readonly<Record<StoreInstallStep, string>> = {
 
 const incompatibleFailureCodes = new Set([
   "app_install_package_incompatible_contract",
+  "app_install_package_incompatible_contract_app_older",
   "app_install_package_incompatible_protocol",
   "app_install_package_incompatible_sdk",
   "app_install_package_unsupported_feature",
@@ -476,14 +477,15 @@ export function useAppContractUpdate({
         setState({ kind: "no-fitting-version", message: noCompatibleStoreVersionMessage(title) })
         return
       }
-      const raw = err instanceof Error ? err.message : String(err ?? "")
-      if (raw.includes("app_install_package_incompatible_contract")) {
+      const raw = (isRecord(err) && optStr(err.code)) || (err instanceof Error ? err.message : String(err ?? ""))
+      const contract = raw.match(/\bapp_install_package_incompatible_contract(?:_app_older|_app_newer)?\b/)?.[0]
+      if (contract && isIncompatibleFailure(contract)) {
         setState({ kind: "no-fitting-version", message: noCompatibleStoreVersionMessage(title) })
         return
       }
       setState({
         kind: "failed",
-        message: plainStoreErrorMessage(err, "install"),
+        message: contract ? installFailureMessage(contract) : plainStoreErrorMessage(err, "install"),
         version: targetVersion,
         appId: targetAppId,
       })

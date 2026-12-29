@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
 
@@ -78,7 +80,7 @@ test("cli polling controller keeps provider run on terminal-output miss while pr
 
 test("cli polling controller appends runtime notices", async () => {
   const harness = createHarness({
-    pollRuntimeNotices: async () => [{ message: "heads up" }],
+    pollRuntimeNotices: async () => [{ notice_kind: "error", message: "heads up" }],
   })
 
   await harness.controller.pollNotices()

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Narrow ports and bootstrap registration hook allowing upper `chariox-kernel` to attach its
 //! services (`RelayClientState`/`ConnectedRelays`, `AppControlService`, `KernelBrowserHost`,
 //! `PendingAgentContextHandoffStore`, and workflow publication tunnel restoration) to `DaemonApp`

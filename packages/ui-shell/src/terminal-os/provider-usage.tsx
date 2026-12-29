@@ -1,16 +1,15 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { BarButton } from "../design-system/BarButton.js"
-import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type { ClientStorage, Navigator } from "@chariox/terminal-domain"
+import { providerRank } from "@chariox/terminal-domain"
 import { Icon } from "./icon.js"
 import { ActionControl } from "./action-control.js"
+import { ProviderUsageMenu } from "./lazy-surfaces.js"
 import { ProviderIcon } from "./provider-icon.js"
-import { useMenuKeys } from "./use-choice-menu.js"
-import { providerRank, usageAge } from "@chariox/terminal-domain"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { useProviderUsage } from "./use-usage-reference.js"
-import { useHalfMinuteNow } from "./minute-tick.js"
 
 // The prototype's System bar has three provider buttons; until the kernel or an earlier visit says which ones, their room is kept.
 const placeholders = ["first", "second", "third"]
@@ -22,12 +21,11 @@ export const ProviderUsage = memo(function ProviderUsage({ principal, ...rest }:
   return principal === null ? (rest.compact ? null : <PendingSlots />) : <KnownProviderUsage principal={principal} {...rest} />
 })
 
-
 function KnownProviderUsage({ compact, navigator, storage, principal, onOpenChange }: { readonly compact?: boolean; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string; readonly onOpenChange?: (open: boolean) => void }) {
   const registryVersion = useProviderRegistry()
   const { reading: { providers, stale, pending }, setMenuOpen } = useProviderUsage(navigator, storage, principal)
   const [open, setOpen] = useState<string | null>(null)
-  const now = useHalfMinuteNow(open !== null)
+  const close = useCallback(() => setOpen(null), [])
   useEffect(() => {
     const isOpen = open !== null
     setMenuOpen(isOpen)
@@ -35,7 +33,6 @@ function KnownProviderUsage({ compact, navigator, storage, principal, onOpenChan
     return () => { setMenuOpen(false); onOpenChange?.(false) }
   }, [open, setMenuOpen, onOpenChange])
   const root = useRef<HTMLDivElement>(null)
-  useMenuKeys(open ? root.current?.querySelector<HTMLElement>(`[data-provider-usage='${open}']`) ?? null : null, root, () => setOpen(null), false)
   const orderedGroups = useMemo(() => {
     void registryVersion
     const groups = compact && providers.length ? [{ provider: "all", label: "Provider", accounts: providers.flatMap(group => group.accounts.map(account => ({ ...account, name: group.label + " · " + account.name }))) }] : providers
@@ -60,21 +57,10 @@ function KnownProviderUsage({ compact, navigator, storage, principal, onOpenChan
   if (pending) return compact ? null : <PendingSlots />
   return <div ref={root} className={`system-providers${stale ? " stale" : ""}`}>{orderedGroups.map(group => {
     const { provider, label } = group
+    const anchor = open === provider ? root.current?.querySelector<HTMLElement>(`[data-provider-usage='${provider}']`) ?? null : null
     return <span className={`provider-slot${open === provider ? " open" : ""}`} key={provider}>
       <ActionControl action="provider.usage"><BarButton className={`provider-button${open === provider ? " open" : ""}`} data-provider-usage={provider} aria-label={`${label} usage`} data-tooltip={`${label} usage`} data-tooltip-placement="bottom" aria-haspopup="true" aria-expanded={open === provider} onClick={() => setOpen(open === provider ? null : provider)}>{compact ? <Icon name="bolt" /> : <ProviderIcon provider={provider} />}</BarButton></ActionControl>
-      {open === provider ? <div className="provider-menu provider-usage-menu" role="menu" aria-label={`${label} accounts`}>
-        <div className="provider-account-list">{group.accounts.map(account => {
-          const meters = account.meters
-          return <div className="provider-account" key={account.key} title={[account.kernelName, account.statusTitle].filter(Boolean).join(" · ")}>
-            <span className="provider-account-copy"><span className="provider-account-name">{account.name}</span></span>
-            {meters.length === 0 ? <span className="provider-account-usage">{account.status}</span> : null}
-            {meters.map(meter => <Fragment key={meter.id}>
-              <span className="provider-account-usage" title={meter.title}>{meter.text} · updated {usageAge(meter.observedAtMs, now)}</span>
-              {meter.percent !== null ? <span className="provider-usage-track" aria-hidden="true"><span style={{ width: `${meter.percent}%` }} /></span> : null}
-            </Fragment>)}
-          </div>
-        })}</div>
-      </div> : null}
+      {open === provider ? <ProviderUsageMenu group={group} anchor={anchor} root={root} onClose={close} /> : null}
     </span>
   })}</div>
 }

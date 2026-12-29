@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The owner moves an agent in the agent tree, or an agent of the owner does with the owner's reach.
 use super::*;
 use crate::agent::AgentRef;

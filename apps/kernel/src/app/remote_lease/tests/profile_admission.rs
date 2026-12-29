@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::app::remote_lease::provider_run::LeasedProviderRunMatch;
 use crate::app::DaemonApp;
@@ -601,7 +603,11 @@ async fn assert_leased_claude_home_credential(environment_changed: bool) {
                 } = event;
                 deferrals += notices
                     .iter()
-                    .filter(|notice| notice.message.contains("Deferred queued prompt"))
+                    .filter(|notice| {
+                        notice
+                            .message
+                            .contains("Your message is still waiting; the provider could not start")
+                    })
                     .count();
             }
         }

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
 import assert from "node:assert/strict"
 import test from "node:test"
 import { renderMarkdownHtml } from "../markdown/markdown-renderer.js"
@@ -32,13 +34,16 @@ test("terminalRuntimeNoticeEffect follows kernel notice_kind and hashes astral c
   assert.notEqual(terminalRuntimeNoticeMessageHash("🚀"), terminalRuntimeNoticeMessageHash("🔥"))
 })
 
-test("row 2175: transcript-view shows user-facing kernel notices and suppresses internal plumbing", () => {
-  assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane("Agent worker's time limit ends in about 5 minutes."), true)
+test("row 2175 / row 2950: transcript-view shows error notices and suppresses status, internal, and missing kinds", () => {
+  assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane("Could not send your message.", "error"), true)
+  assert.equal(terminalRuntimeNoticeEntryRole("error"), "error")
   assert.equal(terminalRuntimeNoticeEntryRole("status"), "status")
+  assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane("Agent worker's time limit ends in about 5 minutes."), false)
+  assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane("Agent worker's time limit ends in about 5 minutes.", "status"), false)
   assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane("Attachment `att-1` queued prompt `p1` for agent `a1`.", "internal"), false)
   assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane("Agent inbox: event 7 from parent (message)", "internal"), false)
   assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane(42 as unknown as string), false)
-  assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane(42 as unknown as string, "status"), false)
+  assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane(42 as unknown as string, "error"), false)
 })
 
 test("renderMarkdownHtml ignores non-object visualize payloads without throwing", () => {

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::durable_state::worker_prompt_receipts::{
     WorkerPromptReceipt, WorkerPromptReceiptPhase, WorkerPromptReceiptRecord,
 };
@@ -2229,6 +2231,13 @@ mod receipt_tests {
         config.accept_remote_leases = true;
         let mut app = crate::app::DaemonApp::bootstrap(config.clone()).unwrap();
         let (leased, session, agent, _, run) = submit_cancellable_prompt(&mut app, "runs");
+        struct ReleaseLeasedRunOnDrop(String, String);
+        impl Drop for ReleaseLeasedRunOnDrop {
+            fn drop(&mut self) {
+                let _ = crate::hot_reload::release_leased_run(&self.0, &self.1);
+            }
+        }
+        let _release_leased = ReleaseLeasedRunOnDrop(session.clone(), agent.clone());
         let leased_agent = app.leased_agents.get(&leased).cloned().unwrap();
         let lease = app
             .execution_leases

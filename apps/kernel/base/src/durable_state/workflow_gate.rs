@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Entry ownership on the kernel's sole durable writer. Workers propose a result;
 //! only this journal can advance state or authorize an ordinary queue handoff.
 pub mod admission;

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Reads the files of `/proc` that hold a name somebody else chose: a process's name in `stat`,
 //! `status` and `comm`, a file's path in `maps` and `net/unix`. Such a name is any bytes (a name
 //! is cut after 15 of them, also in the middle of a letter), and a file read as text is refused

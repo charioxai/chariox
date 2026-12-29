@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Per-agent remote-prompt recovery claims and durable replay policy.
 
 use super::remote_prompt_receipt_reconciliation_runtime::remote_prompt_receipt_is_rejected;

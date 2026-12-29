@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! One current App tool projection for ordinary, Meta and remote/native agents.
 //! The same installation binding is intersected with actual activated owners;
 //! the metadata grants no authority to a later invocation.

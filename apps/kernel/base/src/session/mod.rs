@@ -99,6 +99,7 @@ pub use runtime_project::{
     ProjectCopyOrigin, RuntimeProject, RuntimeProjectKind, RuntimeProjectStatus,
     SessionProjectSelection,
 };
+pub(crate) use runtime_session::next_read_order;
 pub use runtime_session::{
     DurableWorkflowHotState, MachineApprovalReceipt, MachineApprovalReceiptState,
 };

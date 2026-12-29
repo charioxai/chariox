@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: bounded public task answer projection.
 use super::*;
 use crate::durable_state::agent_lifecycle::answer_excerpt::TurnAnswer;
@@ -430,7 +433,9 @@ pub fn prompt_turn_entries<'a>(
     let steered = crate::history::steering_prompt_merge_key(prompt);
     let resumed = crate::history::resumed_prompt_merge_key(prompt);
     let mut started = false;
+    let mut start_is_external = false;
     let mut inside = false;
+    let mut after_external_prompt = false;
     let mut turn = Vec::new();
     for entry in entries {
         if entry.kind == Kind::UserPrompt {
@@ -442,18 +447,30 @@ pub fn prompt_turn_entries<'a>(
                 || key == Some(steered.as_str())
                 || (started && key == Some(resumed.as_str()))
             {
+                if !started {
+                    start_is_external = entry.is_external_provider_observed();
+                }
                 started = true;
                 inside = true;
+                after_external_prompt = false;
                 continue;
             }
             if !key.is_some_and(|key| {
                 key.starts_with(crate::history::STEERING_PROMPT_MERGE_KEY_PREFIX)
             }) {
+                if !start_is_external && entry.is_external_provider_observed() {
+                    // Row 2855: an externally-observed user prompt echo imported mid-turn cannot
+                    // close a managed turn's own managed output, while still blocking any later
+                    // externally-observed native-TUI output from leaking into the managed turn.
+                    after_external_prompt = true;
+                    continue;
+                }
                 inside = false;
+                after_external_prompt = false;
                 continue;
             }
         }
-        if inside {
+        if inside && !(after_external_prompt && entry.is_external_provider_observed()) {
             turn.push(entry);
         }
     }
@@ -885,6 +902,58 @@ mod tests {
             TurnAnswer {
                 before: answer.trim().to_owned(),
                 last: "Done.".into()
+            }
+        );
+    }
+
+    #[test]
+    fn row2855_mid_turn_external_observed_prompt_keeps_managed_answer_and_excludes_native_reply() {
+        let entry = |kind: &str, key: &str, text: &str, observed: bool| {
+            serde_json::from_value(serde_json::json!({
+                "session_id": "room",
+                "kind": kind,
+                "merge_key": key,
+                "provider_run_id": "run-1",
+                "text": text,
+                "timestamp_ms": 1,
+                "source": if observed { Some("external_provider_observed") } else { None },
+            }))
+            .unwrap()
+        };
+        let entries = vec![
+            entry("user_prompt", "prompt:825445", "managed task", false),
+            entry(
+                "user_prompt",
+                "steering-prompt:825446",
+                "urgent steer",
+                false,
+            ),
+            entry(
+                "user_prompt",
+                "external:antigravity:conv-1:step-2158",
+                "spurious imported echo of handoff or steer",
+                true,
+            ),
+            entry(
+                "provider_output",
+                "antigravity:run-1:msg-1",
+                "Full managed answer stored before finish notice.",
+                false,
+            ),
+            entry(
+                "provider_output",
+                "external:antigravity:conv-1:step-2160",
+                "Native TUI reply that must not leak into managed turn.",
+                true,
+            ),
+            entry("user_prompt", "prompt:next", "later managed task", false),
+            entry("provider_output", "antigravity:run-1:msg-2", "later", false),
+        ];
+        assert_eq!(
+            final_answer(&entries, "825445", Some("run-1")),
+            TurnAnswer {
+                before: String::new(),
+                last: "Full managed answer stored before finish notice.".into(),
             }
         );
     }

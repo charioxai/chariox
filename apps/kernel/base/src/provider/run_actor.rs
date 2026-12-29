@@ -29,6 +29,7 @@ mod safe_point_tests;
 mod submit_probe;
 mod worker;
 pub use command_execution::run_room_commands_on_fresh_claude;
+pub use runtime_slots::BackgroundProcessLiveness;
 
 /// Why a run's provider is being stopped. Only the cleanup of a kernel that is handing over to
 /// its replacement may pass a running turn on; every other stop, an agent deletion during a
@@ -269,6 +270,19 @@ impl ProviderRunActorMailbox {
     pub fn claude_run_has_live_unparked_process(&self, run_id: &str) -> bool {
         self.runtime_registry
             .claude_run_has_live_unparked_process(run_id)
+    }
+
+    pub fn background_process_liveness(&self, run_id: &str) -> BackgroundProcessLiveness {
+        self.runtime_registry.background_process_liveness(run_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_empty_claude_slot_for_test(
+        &self,
+        run_id: &str,
+    ) -> runtime_slots::ClaudeRuntimeSlot {
+        self.runtime_registry
+            .insert_empty_claude_slot_for_test(run_id)
     }
 
     pub fn park_idle_claude_process(&self, run: &RuntimeProviderRun) -> bool {

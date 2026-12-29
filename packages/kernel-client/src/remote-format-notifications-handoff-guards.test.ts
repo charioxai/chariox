@@ -21,7 +21,7 @@ test("formatRelayStatus guards out-of-range next_retry_at_ms and remoteKernelRea
     },
   } as unknown as RelayStatus
   const formatted = formatRelayStatus(status)
-  assert.match(formatted, /Relay not registered/)
+  assert.match(formatted, /This machine could not connect to Chariox/)
   assert.doesNotMatch(formatted, /Next retry at/)
 
   const kernelWithProtoAccounts = Object.assign(

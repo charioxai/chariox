@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: opt-in native Chromium; no mocked DOM or Input dispatch.
 import test from "node:test";
 import assert from "node:assert/strict";

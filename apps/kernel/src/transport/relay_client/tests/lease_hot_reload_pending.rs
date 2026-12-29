@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 832 review: what a worker holds for a leased agent between the home's requests goes over
 //! its hot reload with the agent. An unacknowledged projection is answered again, a remote
 //! workflow turn still reaches its home, and a steer accepted for a turn held for capacity is

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 1012: what the device services report reaches the notification centre: events as
 //! occurrences of the machine's `device` source for the agents that follow it, and the
 //! conditions only the person can end as Inbox notices.

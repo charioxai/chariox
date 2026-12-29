@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The agent's terminal tools: thin calls into the Room terminal service,
 //! typed as the calling agent.
 

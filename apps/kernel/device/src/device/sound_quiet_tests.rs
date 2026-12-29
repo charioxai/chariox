@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 2449 tests against stand-in `pw-dump` and `wpctl` executables: verifies Browser-only stream
 //! quieting during dictation/double-press/live-voice, untouched kiosk UI & volume slider,
 //! preservation of user-muted streams, call-open refusal, new-film-while-quiet muting, and

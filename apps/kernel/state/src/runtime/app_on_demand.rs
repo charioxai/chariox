@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! On-demand activation and real memory-pressure LRU suspension, shared by runtime callers.
 use crate::{
     durable_state::DurableKernelStateStore, error::DaemonError,
@@ -72,6 +75,11 @@ fn authority_unavailable() -> DaemonError {
 fn format_app_start_failure(failure: Option<&str>, deferred: bool) -> String {
     let detail = failure.map(str::trim).filter(|value| !value.is_empty());
     match detail {
+        Some(
+            code @ ("app_install_package_incompatible_contract"
+            | "app_install_package_incompatible_contract_app_older"
+            | "app_install_package_incompatible_contract_app_newer"),
+        ) => super::store::app_install_failure_reason(code).into(),
         Some("app_worker_exited") => {
             if deferred {
                 "The App stopped unexpectedly and is waiting a moment before restarting. Try again."
@@ -101,6 +109,8 @@ fn format_app_start_failure(failure: Option<&str>, deferred: bool) -> String {
         None => "The App failed to start. Try again.".into(),
     }
 }
+
+const ACTIVE_CONTRACT_FAILURE: &str = "app_install_package_incompatible_contract";
 
 fn app_needs_update_error() -> DaemonError {
     DaemonError::RelayTransport {
@@ -276,18 +286,17 @@ impl OnDemandApps<'_> {
                         control.forget_app_dormant(owner, installation);
                         return Err(authority_unavailable());
                     }
-                    Err(LifecycleError::RestartDeferred) => {
+                    Err(
+                        error @ (LifecycleError::RestartDeferred | LifecycleError::Quarantined),
+                    ) => {
                         let status = self.app_worker_status(owner, installation).await;
+                        let failure = status.as_ref().and_then(|s| s.failure.as_deref());
+                        if failure == Some(ACTIVE_CONTRACT_FAILURE) {
+                            return Err(app_needs_update_error());
+                        }
                         return Err(unavailable_with_message(format_app_start_failure(
-                            status.as_ref().and_then(|s| s.failure.as_deref()),
-                            true,
-                        )));
-                    }
-                    Err(LifecycleError::Quarantined) => {
-                        let status = self.app_worker_status(owner, installation).await;
-                        return Err(unavailable_with_message(format_app_start_failure(
-                            status.as_ref().and_then(|s| s.failure.as_deref()),
-                            false,
+                            failure,
+                            matches!(error, LifecycleError::RestartDeferred),
                         )));
                     }
                     Err(other) => {
@@ -460,9 +469,7 @@ impl OnDemandApps<'_> {
         installation: &str,
         status: Option<&crate::durable_state::app_worker_lifecycle::WorkerStatus>,
     ) -> bool {
-        if status.is_some_and(|s| {
-            s.failure.as_deref() == Some("app_install_package_incompatible_contract")
-        }) {
+        if status.is_some_and(|s| s.failure.as_deref() == Some(ACTIVE_CONTRACT_FAILURE)) {
             return true;
         }
         let store = self.store.clone();
@@ -815,6 +822,28 @@ mod on_demand_tests {
             .contains("exited unexpectedly"));
         assert!(
             format_app_start_failure(Some("app_worker_memory_limit"), false).contains("memory")
+        );
+    }
+
+    #[test]
+    fn row_2412_start_failure_distinguishes_older_and_newer_app_contract() {
+        assert_eq!(
+            format_app_start_failure(
+                Some("app_install_package_incompatible_contract_app_older"),
+                false
+            ),
+            "This App needs an update before it works with this version of Chariox."
+        );
+        assert_eq!(
+            format_app_start_failure(
+                Some("app_install_package_incompatible_contract_app_newer"),
+                false
+            ),
+            "This App needs a newer version of Chariox. Update Chariox before installing it."
+        );
+        assert_eq!(
+            format_app_start_failure(Some("app_install_package_incompatible_contract"), false),
+            "This App isn't compatible with this version of Chariox. Update Chariox or choose a compatible App version."
         );
     }
 }

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::Value;
 

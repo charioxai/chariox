@@ -975,3 +975,71 @@ fn one_turns_rows_give_the_answer_the_whole_history_gives() {
         );
     }
 }
+
+#[test]
+fn row2855_load_prompt_turn_history_keeps_managed_answer_after_mid_turn_external_echo() {
+    use chariox_kernel_state::runtime::state::agent_task_projection as projection;
+    let worktree = crate::test_support::TestWorktree::new("row2855-mid-turn-external-echo");
+    let store = crate::history::OperationalHistoryStore::open(
+        worktree
+            .path()
+            .join("row2855-mid-turn-external-echo.sqlite"),
+    )
+    .unwrap();
+    let mut external_prompt = history_row(
+        "room",
+        "agent",
+        "user_prompt",
+        Some("external:antigravity:conv-1:step-2158".into()),
+        None,
+        "imported echo".into(),
+    );
+    external_prompt.source =
+        Some(crate::history::SessionHistoryEntrySource::ExternalProviderObserved);
+    external_prompt.external_provider = Some("antigravity".into());
+    external_prompt.external_provider_session_id = Some("conv-1".into());
+    external_prompt.external_provider_turn_id = Some("step-2158".into());
+    let rows = vec![
+        history_row(
+            "room",
+            "agent",
+            "user_prompt",
+            Some("prompt:825445".into()),
+            None,
+            "original task".into(),
+        ),
+        external_prompt,
+        history_row(
+            "room",
+            "agent",
+            "provider_output",
+            Some("antigravity:run-1:msg-1".into()),
+            Some("run-1"),
+            "Full answer stored at 04:33:33Z.".into(),
+        ),
+        history_row(
+            "room",
+            "agent",
+            "user_prompt",
+            Some("prompt:825601".into()),
+            None,
+            "next managed task".into(),
+        ),
+    ];
+    append_history(&store, &rows);
+
+    let scoped = store
+        .load_prompt_turn_history_entries("room", "agent", "825445")
+        .unwrap();
+    let whole = store
+        .load_session_history_entries("room", Some("agent"))
+        .unwrap();
+    assert_eq!(
+        projection::final_answer(&scoped, "825445", Some("run-1")),
+        projection::final_answer(&whole, "825445", Some("run-1"))
+    );
+    assert_eq!(
+        projection::final_answer(&scoped, "825445", Some("run-1")).last,
+        "Full answer stored at 04:33:33Z."
+    );
+}

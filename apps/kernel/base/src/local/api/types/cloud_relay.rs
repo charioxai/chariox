@@ -213,7 +213,7 @@ pub struct RelayRegistrationRefusal {
 impl RelayRegistrationRefusal {
     pub fn owner_message(&self) -> String {
         format!(
-            "Relay not registered: {}. Next step: {}.",
+            "This machine could not connect to Chariox: {}. Next step: {}.",
             self.reason, self.next_step
         )
     }

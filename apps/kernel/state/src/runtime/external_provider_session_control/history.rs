@@ -124,20 +124,96 @@ pub fn append_observed_external_turns_for_attached_target(
     let mut last_changed_entry = None;
     let candidate_turns =
         latest_observed_external_turns_by_merge_key(&read.turns, &provider, &provider_session_id);
+    let retained_prompt_events = app
+        .operational_history_store()
+        .load_latest_chariox_owned_user_prompt_events(
+            &read.target.session_id,
+            &read.target.agent_id,
+            None,
+            history_index.chariox_owned_prompts.len().max(1),
+        )?;
+    let max_retained_prompt_sequence = retained_prompt_events
+        .iter()
+        .map(|event| event.sequence)
+        .max();
+    let prior_observed_prompt_sequence = app
+        .attached_provider_transcript_cursor_store()
+        .observed_prompt_sequence(&read.target.session_id, &read.target.agent_id);
+    let (pre_cursor_retained_counts, fresh_post_cursor_counts) =
+        partition_retained_chariox_owned_prompt_counts(
+            &history_index.chariox_owned_prompts,
+            &retained_prompt_events,
+            prior_observed_prompt_sequence,
+            read.target.observed_cursor.last_observed_at_ms,
+        );
+    let active_and_queued_counts =
+        active_and_queued_chariox_owned_prompt_counts(active_prompt.as_ref(), &queued_prompts);
     let mut import_state = ObservedExternalTurnImportState::new(
         read.target.observed_cursor.clone(),
         &candidate_turns,
-        chariox_owned_prompt_text_counts(
-            &history_index.chariox_owned_prompts,
-            active_prompt.as_ref(),
-            &queued_prompts,
-        ),
+        pre_cursor_retained_counts,
+        fresh_post_cursor_counts,
+        active_and_queued_counts,
         active_prompt
             .as_ref()
             .is_some_and(PromptQueueItem::is_chariox_owned),
     );
-    for turn in &candidate_turns {
-        let observed = import_state.record_turn(turn, &provider, &provider_session_id);
+    let last_observed_index = read
+        .target
+        .observed_cursor
+        .last_observed_turn_id
+        .as_deref()
+        .and_then(|last_id| {
+            candidate_turns
+                .iter()
+                .rposition(|turn| turn.provider_turn_id_or_fallback() == last_id)
+        });
+    let cursor_floor_ms = read.target.observed_cursor.last_observed_at_ms;
+    let has_persisted_cursor = last_observed_index.is_some() || cursor_floor_ms.is_some();
+    let is_cursor_pre_watermark = |index: usize, turn: &ObservedExternalProviderTurn| -> bool {
+        if let Some(last) = last_observed_index {
+            index <= last
+                && cursor_floor_ms
+                    .is_none_or(|floor| turn.observed_at_ms.is_none_or(|ts| ts <= floor))
+        } else if let Some(floor) = cursor_floor_ms {
+            turn.observed_at_ms.is_some_and(|ts| ts < floor)
+        } else {
+            false
+        }
+    };
+    let is_chariox_owned_target = matches!(
+        read.target.cursor_source,
+        AttachedExternalObserverCursorSource::CharioxOwned(_)
+    );
+    let owned_user_indices = import_state.classify_user_turns(
+        &candidate_turns,
+        &provider,
+        &provider_session_id,
+        &existing_entries_by_merge_key,
+        is_cursor_pre_watermark,
+    );
+    let decisions = candidate_turns
+        .iter()
+        .enumerate()
+        .map(|(index, turn)| {
+            import_state.record_turn(
+                turn,
+                &provider,
+                &provider_session_id,
+                owned_user_indices.contains(&index),
+            )
+        })
+        .collect::<Vec<_>>();
+    // Only when no persisted cursor exists yet on a Chariox-owned run, avoid
+    // backfilling pruned turns older than the first matched Chariox-owned turn.
+    let first_chariox_owned_index = (is_chariox_owned_target && !has_persisted_cursor)
+        .then(|| {
+            decisions
+                .iter()
+                .position(|decision| decision.is_chariox_owned)
+        })
+        .flatten();
+    for (index, (turn, observed)) in candidate_turns.iter().zip(decisions.iter()).enumerate() {
         if turn.role == ObservedExternalProviderTurnRole::Compaction {
             let model = provider_run_id
                 .as_deref()
@@ -159,7 +235,15 @@ pub fn append_observed_external_turns_for_attached_target(
                 )?;
             continue;
         }
-        if observed.is_chariox_owned {
+        // Never backfill pruned turns that are already at/before the persisted
+        // observation watermark (for either Chariox-owned or imported targets)
+        // or before the first matched Chariox-owned turn on an uncursored
+        // Chariox-owned run. Turns strictly after `last_observed_index` are
+        // always post-watermark even under clock skew or later Chariox prompts.
+        let is_prior_pruned_turn = !existing_entries_by_merge_key.contains_key(&observed.merge_key)
+            && (is_cursor_pre_watermark(index, turn)
+                || first_chariox_owned_index.is_some_and(|first| index < first));
+        if observed.is_chariox_owned || is_prior_pruned_turn {
             continue;
         }
         let observed_at_ms = turn.observed_at_ms.or_else(|| {
@@ -224,6 +308,14 @@ pub fn append_observed_external_turns_for_attached_target(
     let cursor_changed = last_cursor != read.target.observed_cursor;
     if changed > 0 || cursor_changed {
         persist_attached_external_observer_cursor(app, &read.target, last_cursor.clone())?;
+    }
+    if let Some(sequence) = max_retained_prompt_sequence {
+        app.attached_provider_transcript_cursor_store()
+            .record_observed_prompt_sequence(
+                &read.target.session_id,
+                &read.target.agent_id,
+                sequence,
+            );
     }
     let external_active_prompt =
         if observation_contains_new_active_turn(&read.target, &candidate_turns) {
@@ -311,7 +403,9 @@ struct ObservedExternalTurnImportState {
     current_observed_turn_is_chariox_owned: bool,
     chariox_owned_provider_turn_ids: BTreeSet<String>,
     candidate_user_turn_ids: BTreeSet<String>,
-    chariox_owned_prompt_text_counts: BTreeMap<String, usize>,
+    pre_cursor_retained_prompt_counts: BTreeMap<String, usize>,
+    fresh_post_cursor_prompt_counts: BTreeMap<String, usize>,
+    active_and_queued_prompt_counts: BTreeMap<String, usize>,
     active_prompt_is_chariox_owned: bool,
 }
 
@@ -326,7 +420,9 @@ impl ObservedExternalTurnImportState {
     fn new(
         cursor: ExternalProviderObservedCursor,
         candidate_turns: &[ObservedExternalProviderTurn],
-        chariox_owned_prompt_text_counts: BTreeMap<String, usize>,
+        pre_cursor_retained_prompt_counts: BTreeMap<String, usize>,
+        fresh_post_cursor_prompt_counts: BTreeMap<String, usize>,
+        active_and_queued_prompt_counts: BTreeMap<String, usize>,
         active_prompt_is_chariox_owned: bool,
     ) -> Self {
         let candidate_user_turn_ids = candidate_turns
@@ -340,9 +436,93 @@ impl ObservedExternalTurnImportState {
             visible_provider_turn_id: None,
             current_observed_turn_is_chariox_owned: false,
             candidate_user_turn_ids,
-            chariox_owned_prompt_text_counts,
+            pre_cursor_retained_prompt_counts,
+            fresh_post_cursor_prompt_counts,
+            active_and_queued_prompt_counts,
             active_prompt_is_chariox_owned,
         }
+    }
+
+    /// Classify user turns before advancing cursor state:
+    /// 1) Pre-watermark turns already cached as Chariox-owned stay owned and
+    ///    consume only pre-cursor retained prompt credits so a pruned cached
+    ///    turn can never starve a fresh post-cursor or active Chariox prompt,
+    ///    while an unpruned cached turn still consumes its own retained credit
+    ///    so it cannot falsely suppress a newer identical outside turn.
+    /// 2) Remaining non-pre-watermark turns match newest-first across active/
+    ///    queued prompts, fresh post-cursor retained prompts, and any leftover
+    ///    pre-cursor retained prompts so an older repeated prompt never steals
+    ///    credit from the active/latest Chariox-owned turn.
+    fn classify_user_turns(
+        &mut self,
+        candidate_turns: &[ObservedExternalProviderTurn],
+        provider: &str,
+        provider_session_id: &str,
+        existing_entries_by_merge_key: &BTreeMap<String, ExternalImportHistoryEntry>,
+        is_cursor_pre_watermark: impl Fn(usize, &ObservedExternalProviderTurn) -> bool,
+    ) -> BTreeSet<usize> {
+        let policy = ExternalProviderObservationPolicy::for_provider(provider);
+        let can_trust_cached_owner = !policy.observed_user_turn_can_grow();
+        let mut owned_user_indices = BTreeSet::new();
+
+        for (index, turn) in candidate_turns.iter().enumerate() {
+            if turn.role != ObservedExternalProviderTurnRole::User
+                || !is_cursor_pre_watermark(index, turn)
+            {
+                continue;
+            }
+            let merge_turn_id = turn.provider_turn_id_or_fallback();
+            if self
+                .chariox_owned_provider_turn_ids
+                .contains(&merge_turn_id)
+            {
+                owned_user_indices.insert(index);
+                let _ = consume_chariox_owned_prompt_text_match(
+                    &mut self.pre_cursor_retained_prompt_counts,
+                    &turn.text,
+                );
+            }
+        }
+
+        for (index, turn) in candidate_turns.iter().enumerate().rev() {
+            if turn.role != ObservedExternalProviderTurnRole::User
+                || owned_user_indices.contains(&index)
+                || is_cursor_pre_watermark(index, turn)
+            {
+                continue;
+            }
+            let merge_key = turn.external_merge_key(provider, provider_session_id);
+            if existing_entries_by_merge_key.contains_key(&merge_key) {
+                continue;
+            }
+            let merge_turn_id = turn.provider_turn_id_or_fallback();
+            let is_owned = (can_trust_cached_owner
+                && self
+                    .chariox_owned_provider_turn_ids
+                    .contains(&merge_turn_id))
+                || (self.active_prompt_is_chariox_owned
+                    && policy.user_prompt_is_internal_control(&turn.text))
+                || consume_chariox_owned_prompt_text_match(
+                    &mut self.active_and_queued_prompt_counts,
+                    &turn.text,
+                )
+                || consume_chariox_owned_prompt_text_match(
+                    &mut self.fresh_post_cursor_prompt_counts,
+                    &turn.text,
+                )
+                || consume_chariox_owned_prompt_text_match(
+                    &mut self.pre_cursor_retained_prompt_counts,
+                    &turn.text,
+                );
+            if is_owned {
+                owned_user_indices.insert(index);
+                self.chariox_owned_provider_turn_ids.insert(merge_turn_id);
+            } else if !can_trust_cached_owner {
+                self.chariox_owned_provider_turn_ids.remove(&merge_turn_id);
+            }
+        }
+
+        owned_user_indices
     }
 
     fn record_turn(
@@ -350,29 +530,13 @@ impl ObservedExternalTurnImportState {
         turn: &ObservedExternalProviderTurn,
         provider: &str,
         provider_session_id: &str,
+        user_turn_is_chariox_owned: bool,
     ) -> ObservedExternalTurnImportDecision {
         let kind = turn.role.session_history_kind();
         let merge_turn_id = turn.provider_turn_id_or_fallback();
         if turn.role == ObservedExternalProviderTurnRole::User {
             self.visible_provider_turn_id = Some(merge_turn_id.clone());
-            let policy = ExternalProviderObservationPolicy::for_provider(provider);
-            let can_trust_cached_owner = !policy.observed_user_turn_can_grow();
-            self.current_observed_turn_is_chariox_owned = (can_trust_cached_owner
-                && self
-                    .chariox_owned_provider_turn_ids
-                    .contains(&merge_turn_id))
-                || (self.active_prompt_is_chariox_owned
-                    && policy.user_prompt_is_internal_control(&turn.text))
-                || consume_chariox_owned_prompt_text_match(
-                    &mut self.chariox_owned_prompt_text_counts,
-                    &turn.text,
-                );
-            if self.current_observed_turn_is_chariox_owned {
-                self.chariox_owned_provider_turn_ids
-                    .insert(merge_turn_id.clone());
-            } else if !can_trust_cached_owner {
-                self.chariox_owned_provider_turn_ids.remove(&merge_turn_id);
-            }
+            self.current_observed_turn_is_chariox_owned = user_turn_is_chariox_owned;
         }
         let provider_turn_id = self
             .visible_provider_turn_id
@@ -381,7 +545,11 @@ impl ObservedExternalTurnImportState {
         let merge_key = turn.external_merge_key(provider, provider_session_id);
         self.cursor.last_observed_merge_key = Some(merge_key.clone());
         self.cursor.last_observed_turn_id = Some(merge_turn_id);
-        self.cursor.last_observed_at_ms = turn.observed_at_ms.or(self.cursor.last_observed_at_ms);
+        self.cursor.last_observed_at_ms =
+            match (self.cursor.last_observed_at_ms, turn.observed_at_ms) {
+                (Some(previous), Some(current)) => Some(previous.max(current)),
+                (previous, current) => current.or(previous),
+            };
         self.cursor.chariox_owned_observed_prompt_turn_ids =
             observed_chariox_owned_user_turn_ids_in_window(
                 &self.chariox_owned_provider_turn_ids,
@@ -400,18 +568,59 @@ impl ObservedExternalTurnImportState {
     }
 }
 
-fn chariox_owned_prompt_text_counts(
+fn partition_retained_chariox_owned_prompt_counts(
     history_prompts: &[String],
+    retained_prompt_events: &[crate::history::HistoryEvent],
+    prior_observed_prompt_sequence: Option<u64>,
+    cursor_last_observed_at_ms: Option<u64>,
+) -> (BTreeMap<String, usize>, BTreeMap<String, usize>) {
+    let mut pre_cursor = BTreeMap::<String, usize>::new();
+    let mut fresh_post_cursor = BTreeMap::<String, usize>::new();
+    let mut accounted = BTreeMap::<String, usize>::new();
+    for event in retained_prompt_events {
+        let Some(text) = event
+            .content
+            .as_deref()
+            .and_then(normalized_observed_prompt_text)
+        else {
+            continue;
+        };
+        *accounted.entry(text.clone()).or_default() += 1;
+        let is_pre_cursor = if let Some(floor_seq) = prior_observed_prompt_sequence {
+            event.sequence <= floor_seq
+        } else {
+            cursor_last_observed_at_ms
+                .is_some_and(|cursor_ts| event.timestamp_ms > 0 && event.timestamp_ms <= cursor_ts)
+        };
+        if is_pre_cursor {
+            *pre_cursor.entry(text).or_default() += 1;
+        } else {
+            *fresh_post_cursor.entry(text).or_default() += 1;
+        }
+    }
+    // Preserve any steering or extra Chariox-owned prompts excluded by
+    // `load_latest_chariox_owned_user_prompt_events` as fresh credits.
+    let mut total_history = BTreeMap::<String, usize>::new();
+    for text in history_prompts
+        .iter()
+        .filter_map(|text| normalized_observed_prompt_text(text))
+    {
+        *total_history.entry(text).or_default() += 1;
+    }
+    for (text, total) in total_history {
+        let already = accounted.get(&text).copied().unwrap_or(0);
+        if let Some(extra) = total.checked_sub(already).filter(|extra| *extra > 0) {
+            *fresh_post_cursor.entry(text).or_default() += extra;
+        }
+    }
+    (pre_cursor, fresh_post_cursor)
+}
+
+fn active_and_queued_chariox_owned_prompt_counts(
     active_prompt: Option<&PromptQueueItem>,
     queued_prompts: &std::collections::VecDeque<PromptQueueItem>,
 ) -> BTreeMap<String, usize> {
-    let mut counts = history_prompts
-        .iter()
-        .filter_map(|text| normalized_observed_prompt_text(text))
-        .fold(BTreeMap::<String, usize>::new(), |mut counts, text| {
-            *counts.entry(text).or_default() += 1;
-            counts
-        });
+    let mut counts = BTreeMap::new();
     if let Some(active_prompt) = active_prompt {
         add_chariox_owned_prompt_text_count(&mut counts, active_prompt);
     }
@@ -536,7 +745,9 @@ pub fn consume_chariox_owned_prompt_text_match(
     counts: &mut BTreeMap<String, usize>,
     observed_text: &str,
 ) -> bool {
-    if observed_text.contains("<system_context>") {
+    if !observed_text.contains("<chariox_account_handoff")
+        && observed_text.contains("<system_context>")
+    {
         let segments = observed_prompt_segments_without_system_context(observed_text);
         if segments.len() > 1 {
             let mut staged = counts.clone();

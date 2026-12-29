@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { instant, moment, wall, systemZone } from './time.mjs';
 const el = (id) => document.getElementById(id);
 const dialog = el('editor');

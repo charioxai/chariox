@@ -16,6 +16,10 @@ pub const CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS: usize = 8;
 pub const CLAUDE_NATIVE_CONTEXT_CHUNK_BYTES: usize = 6_000;
 pub const CLAUDE_NATIVE_MAX_HIDDEN_CONTEXT_BYTES: usize =
     CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS * CLAUDE_NATIVE_CONTEXT_CHUNK_BYTES;
+/// Guaranteed UTF-8-safe capacity across all hook chunks (every chunk closes at most 3 bytes
+/// early to avoid splitting a 4-byte scalar).
+pub const CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES: usize =
+    CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS * (CLAUDE_NATIVE_CONTEXT_CHUNK_BYTES - 3);
 /// The timeout of the kernel interaction a Claude permission request raises.
 pub const CLAUDE_NATIVE_PERMISSION_TIMEOUT_SECS: u64 = 300;
 /// How long the hook waits for the kernel's decision (`deadline` in the
@@ -75,10 +79,19 @@ pub fn ensure_claude_native_hidden_context_fits(
 // MP-08 / MP-10 / MP-11: optional home replay is sized against the complete worker turn.
 pub fn fit_claude_native_hidden_context(
     provider_run_id: &str,
-    hidden_context: String,
+    mut hidden_context: String,
 ) -> Result<String, DaemonError> {
     if ensure_claude_native_hidden_context_fits(provider_run_id, &hidden_context).is_ok() {
         return Ok(hidden_context);
+    }
+    if let Some(fitted) = crate::prompt_assembly::fit_task_recovery_context_to_budget(
+        &hidden_context,
+        CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES,
+    ) {
+        hidden_context = fitted;
+        if ensure_claude_native_hidden_context_fits(provider_run_id, &hidden_context).is_ok() {
+            return Ok(hidden_context);
+        }
     }
     let open = crate::prompt_assembly::RECREATED_LEASE_CONTEXT_OPEN;
     let close = crate::prompt_assembly::RECREATED_LEASE_CONTEXT_CLOSE;
@@ -460,9 +473,10 @@ mod tests {
 
     use super::{
         claude_native_hidden_context_room, claude_native_hook_handler, claude_native_tui_args,
-        ensure_claude_native_hidden_context_fits, prepare_claude_native_tui_files,
-        ClaudeNativeTuiFiles, CLAUDE_NATIVE_CONTEXT_CHUNK_BYTES, CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS,
-        CLAUDE_NATIVE_MAX_HIDDEN_CONTEXT_BYTES, CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_SECS,
+        ensure_claude_native_hidden_context_fits, fit_claude_native_hidden_context,
+        prepare_claude_native_tui_files, ClaudeNativeTuiFiles, CLAUDE_NATIVE_CONTEXT_CHUNK_BYTES,
+        CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS, CLAUDE_NATIVE_MAX_HIDDEN_CONTEXT_BYTES,
+        CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_SECS, CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES,
     };
     use crate::error::DaemonError;
 
@@ -2166,6 +2180,45 @@ mod tests {
         assert!(
             events.contains("\"SessionStart\""),
             "SessionStart hook must record event in events.jsonl, got: {events}"
+        );
+    }
+    #[test]
+    fn fit_claude_native_hidden_context_trims_task_recovery_only_by_missing_bytes() {
+        let base = "m".repeat(32_000);
+        let head = "HEAD_20KB_FIT: ";
+        let tail = " :TAIL_20KB_FIT";
+        let original = format!(
+            "{head}{}{tail}",
+            "z".repeat(20_480 - head.len() - tail.len())
+        );
+        let recovery = crate::prompt_assembly::render_task_recovery_context(
+            &crate::prompt_assembly::TaskRecoveryInput {
+                agent_id: "agent-wake",
+                task_id: "prompt-wake",
+                original_event_ref: Some("evt-wake-20k"),
+                original_turn: Some(&original),
+                original_notes: None,
+                previous_yield_reason: "Waiting for timer",
+            },
+            None,
+        );
+        let combined = format!("{base}\n{recovery}");
+        assert!(ensure_claude_native_hidden_context_fits("run-1", &combined).is_err());
+
+        let fitted = fit_claude_native_hidden_context("run-1", combined).unwrap();
+        assert!(ensure_claude_native_hidden_context_fits("run-1", &fitted).is_ok());
+        assert!(fitted.contains(&base));
+        assert!(fitted.contains(crate::prompt_assembly::TASK_RECOVERY_OPEN));
+        assert!(fitted.contains("HEAD_20KB_FIT"));
+        assert!(fitted.contains("TAIL_20KB_FIT"));
+        assert!(fitted.contains("evt-wake-20k"));
+        assert!(fitted.contains("chariox.history.read"));
+        assert!(fitted.contains("chariox.history.turn"));
+        assert!(
+            fitted.len() >= CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES - 512,
+            "must trim only the missing bytes: {} vs {}",
+            fitted.len(),
+            CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES
         );
     }
 }

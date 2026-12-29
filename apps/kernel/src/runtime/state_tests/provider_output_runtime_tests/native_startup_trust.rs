@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08 / MP-10 / MP-11: startup trust settlement runs through the mailbox owner.
 use super::*;
 use crate::app::{startup_readiness_run, StartupTrustBridge};

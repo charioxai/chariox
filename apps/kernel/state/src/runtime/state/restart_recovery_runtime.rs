@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Startup reconciliation for durable prompt work left active by a previous kernel process.
 
 use super::prompt_cancellation_owned_state::PromptEnding;
@@ -734,7 +737,7 @@ impl KernelRuntimeState {
                         .owned
                         .attachment_store
                         .list_session_attachment_ids(&session_id);
-                    self.owned.record_notice_for_agent(
+                    self.owned.record_error_notice_for_agent(
                         &session_id,
                         None,
                         Some(&agent_id),

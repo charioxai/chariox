@@ -131,7 +131,7 @@ impl KernelRuntimeState {
                     }),
                 ))))?;
         }
-        self.owned.record_notice_for_agent(
+        self.owned.record_internal_notice_for_agent(
             &deadline.session_id,
             None,
             Some(&deadline.agent_id),
@@ -244,7 +244,8 @@ impl KernelRuntimeState {
                         "Agent {name}'s time limit ended at {}. {stopped} {children} To continue the same agent with its context, the owner or its parent sets a new limit with `agent deadline {name} <duration|none>`, then prompts it.",
                         clock(deadline.deadline_ms),
                     ),
-                );
+                )
+                .with_notice_kind(crate::history::RuntimeNoticeKind::Internal);
                 notice.notice_reason =
                     Some(crate::history::SessionHistoryNoticeReason::AgentDeadlineReached);
                 notice

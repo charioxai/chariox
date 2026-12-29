@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The Project Environment as the kernel answers it: read, save, a Secret's value, and Setup runs.
 use super::*;
 use crate::local::{

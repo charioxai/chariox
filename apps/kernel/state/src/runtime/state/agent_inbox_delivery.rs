@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: durable intent before official provider I/O.
 use super::*;
 use crate::durable_state::agent_lifecycle::{self as ledger, ExecutionState, Operation, Outcome};
@@ -237,7 +240,10 @@ impl KernelRuntimeState {
             let leased = target.remote_execution().is_some();
             // Row 554: a queued message waits for a next turn that nothing will start for an idle agent
             // with nothing armed, so it starts that turn.
-            self.owned.release_queued_for_stranded(room, agent)?;
+            if self.owned.release_queued_for_stranded(room, agent)? {
+                // Released messages left the queue, whatever this delivery does next.
+                self.publish_messages_read(room, agent);
+            }
             let tasks = self
                 .owned
                 .durable_state_store
@@ -490,11 +496,22 @@ impl KernelRuntimeState {
                     self.schedule_agent_lifecycle_sweep();
                     return Ok(InboxDeliveryOutcome::HandedOff);
                 }
+                // A settings change may have landed while we waited for the lane.
+                // Keep the words in the inbox instead of steering a retiring process.
+                if self
+                    .owned
+                    .provider_store
+                    .get_run(run.id())?
+                    .settings_stale()
+                {
+                    self.defer_inbox_steer(room, agent, event.sequence)?;
+                    return Ok(InboxDeliveryOutcome::Settled);
+                }
                 Some((run.id().to_owned(), lane))
             } else {
                 None
             };
-            let batch = self.delivery_batch(
+            let mut batch = self.delivery_batch(
                 room,
                 agent,
                 &event,
@@ -503,6 +520,17 @@ impl KernelRuntimeState {
                 active.is_some(),
                 work.as_deref(),
             )?;
+            let prompt_id = event.transport_prompt_id(leased);
+            if !self.bind_phone_inbox(
+                &event,
+                &mut batch,
+                work.as_deref(),
+                active.as_ref().map(|p| p.id()),
+                &prompt_id,
+            )? {
+                self.defer_inbox_steer(room, agent, event.sequence)?;
+                return Ok(InboxDeliveryOutcome::Settled);
+            }
             let through = batch.last().map_or(event.sequence, |last| last.sequence);
             let attachment = self.ensure_agent_message_attachment(room, &target)?;
             let WakeBatch {
@@ -514,7 +542,6 @@ impl KernelRuntimeState {
             let workflow_attachment = workflow.as_ref().map(|(run, _)| {
                 crate::scheduler::runtime::workflow_prompt_source_attachment_id(run)
             });
-            let prompt_id = event.transport_prompt_id(leased);
             let spoken = self.owned.device.spoken_turns();
             if work.as_deref().is_some_and(|work| spoken.has(work))
                 || std::iter::once(&event)
@@ -574,6 +601,7 @@ impl KernelRuntimeState {
                     &shown,
                 )
                 .await?;
+                self.publish_messages_read(room, agent);
                 return Ok(InboxDeliveryOutcome::Settled);
             }
             let steer = if let Some((run, _lane)) = &steer_lane {
@@ -741,6 +769,8 @@ impl KernelRuntimeState {
                 }
                 result?;
                 payment_binding.commit();
+                // A turn that was started publishes its snapshot; a steered one does not.
+                self.publish_messages_read(room, agent);
             } else {
                 let result = Box::pin(self.submit_prepared_prompt_with_queue_policy(
                     crate::app::KernelPreparedPromptSubmission {
@@ -1074,6 +1104,9 @@ impl KernelRuntimeState {
         work: Option<&str>,
     ) -> Result<Vec<ledger::InboxEvent>, DaemonError> {
         let stopped = tasks.last().is_some_and(|t| t.stopped_by_owner());
+        // Words of a guest or outside agent never travel in one turn with the owner's.
+        let lead_for_a_guest = self.is_from_a_guests_agent(lead)
+            || ledger::woken_task(tasks, lead).is_some_and(|task| task.for_a_guest);
         let mut batch = Vec::new();
         for next in self
             .owned
@@ -1081,6 +1114,13 @@ impl KernelRuntimeState {
             .agent_delivery_batch(lead, steer, work)?
         {
             if batch.len() >= MAX_WAKE_BATCH {
+                break;
+            }
+            let next_for_a_guest = self.is_from_a_guests_agent(&next)
+                || ledger::woken_task(tasks, &next).is_some_and(|task| task.for_a_guest);
+            if next_for_a_guest != lead_for_a_guest
+                || !self.owned.decision_can_join_batch(room, &next)
+            {
                 break;
             }
             if next.kind == "message" {
@@ -1153,18 +1193,26 @@ impl KernelRuntimeState {
         leased: bool,
         work: &Option<String>,
     ) -> Result<bool, DaemonError> {
-        if event.state == "pending"
-            && event.kind == super::decision_holder::CHILD_DECISION_EVENT
-            && !self.decision_open(room, event)
-        {
-            self.owned
-                .durable_state_store
-                .agent_lifecycle(Operation::Expire {
-                    room: room.into(),
-                    agent: agent.into(),
-                    sequence: event.sequence,
-                })?;
-            return Ok(true);
+        if event.state == "pending" && event.kind == super::decision_holder::CHILD_DECISION_EVENT {
+            match self.owned.decision_open_state(room, event) {
+                super::tool_dispatch::agent_inbox_read::DecisionOpen::Closed => {
+                    self.owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Expire {
+                            room: room.into(),
+                            agent: agent.into(),
+                            sequence: event.sequence,
+                        })?;
+                    return Ok(true);
+                }
+                super::tool_dispatch::agent_inbox_read::DecisionOpen::Unknown => {
+                    return Err(DaemonError::LocalTransport {
+                        operation: "agent.inbox.deliver",
+                        message: "decision holder state is unreadable; delivery deferred".into(),
+                    });
+                }
+                super::tool_dispatch::agent_inbox_read::DecisionOpen::Open => {}
+            }
         }
         // If this inbox event's deterministic transport prompt already settled into a
         // non-working task (e.g. interrupted_by_restart -> Blocked, Cancelled, or Done),
@@ -1350,7 +1398,7 @@ impl KernelRuntimeState {
                 now: crate::session::unix_epoch_ms(),
             })?;
         let name = self.agent_notice_name(agent);
-        self.owned.record_notice_for_agent(
+        self.owned.record_internal_notice_for_agent(
             room,
             None,
             Some(agent),
@@ -1387,7 +1435,7 @@ impl KernelRuntimeState {
                 sequence: front.sequence,
                 now: crate::session::unix_epoch_ms(),
             })?;
-        self.owned.record_notice_for_agent(
+        self.owned.record_internal_notice_for_agent(
             room,
             None,
             Some(agent),
@@ -1604,13 +1652,21 @@ impl KernelRuntimeState {
         // The open unlock card was announced when it opened: a retry against the same card says
         // nothing more, or an owner who is away fills the pane with notices.
         if !waits_on_owner {
-            self.owned.record_notice_for_agent(
+            let notice_kind = if failure.attempts
+                >= crate::durable_state::agent_lifecycle::start_failures::START_ATTEMPTS
+            {
+                crate::history::RuntimeNoticeKind::Error
+            } else {
+                crate::history::RuntimeNoticeKind::Internal
+            };
+            self.owned.record_notice_for_agent_with_kind(
                 room,
                 None,
                 Some(agent),
                 self.owned
                     .attachment_store
                     .list_session_attachment_ids(room),
+                notice_kind,
                 crate::durable_state::agent_lifecycle::start_failures::retry_notice(&failure),
             );
         }
@@ -1654,15 +1710,14 @@ impl KernelRuntimeState {
         }
         let (notice_kind, notice_text) = if state == "failed" {
             (
-                crate::history::RuntimeNoticeKind::Error,
+                crate::history::RuntimeNoticeKind::Internal,
                 ledger::opencode_steer_conflict_notice(event.sequence),
             )
         } else {
-            let kind = match event.state.as_str() {
-                "accepted" | "pending" => crate::history::RuntimeNoticeKind::Internal,
-                _ => crate::history::RuntimeNoticeKind::Status,
-            };
-            (kind, ledger::receipt_notice(&event))
+            (
+                crate::history::RuntimeNoticeKind::Internal,
+                ledger::receipt_notice(&event),
+            )
         };
         self.owned.record_notice_for_agent_with_kind(
             room,
@@ -1730,6 +1785,14 @@ impl KernelRuntimeState {
 }
 
 impl KernelRuntimeOwnedState {
+    // Keep a contiguous prefix. A closed or uncertain card must reach the
+    // front on its own, where we can expire it or retry the holder lookup.
+    fn decision_can_join_batch(&self, room: &str, event: &ledger::InboxEvent) -> bool {
+        event.kind != super::decision_holder::CHILD_DECISION_EVENT
+            || self.decision_open_state(room, event)
+                == super::tool_dispatch::agent_inbox_read::DecisionOpen::Open
+    }
+
     /// The queued notification owns this delivery opportunity. Ordinary rows
     /// still pending beside it join when the prompt is promoted, and the
     /// durable prompt commit reserves their receipts before provider I/O.
@@ -1767,10 +1830,15 @@ impl KernelRuntimeOwnedState {
                 protected.push(task.task_id.as_str());
             }
         }
+        let prompt_for_a_guest = started.a_guest_wrote();
         let eligible = |event: &ledger::InboxEvent| {
+            let wakes_guest_task =
+                ledger::woken_task(&tasks, event).is_some_and(|task| task.for_a_guest);
             event.state == "pending"
                 && event.kind != "message"
                 && !event.reply_requested
+                && self.decision_can_join_batch(room, event)
+                && wakes_guest_task == prompt_for_a_guest
                 && matches!(wake_disposition(event, &tasks), WakeDisposition::Deliver)
                 && !protected.iter().any(|task| names_task(event, task))
                 && (can_resume_task

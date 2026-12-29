@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 #[tokio::test]
@@ -1988,7 +1990,7 @@ async fn assert_unresponsive_abort_settles(
             .len()
     };
     const SLOW: &str = "Stopping the provider is taking longer than usual";
-    const FAILED: &str = "Provider cancellation cleanup failed";
+    const FAILED: &str = "Could not finish stopping the provider";
     if maintenance_tick {
         // The Stop fenced the PTY and its reap is pending; a maintenance tick runs between two
         // finisher attempts, just as the reap becomes possible.
@@ -2891,7 +2893,7 @@ fn count_session_notices(runtime: &KernelRuntimeState, session_id: &str, text: &
 #[tokio::test]
 async fn completed_prompt_abort_retries_pending_cleanup_quietly() {
     const SLOW: &str = "Stopping the provider is taking longer than usual";
-    const FAILED: &str = "Provider cancellation cleanup failed";
+    const FAILED: &str = "Could not finish stopping the provider";
     let (_worktree, _app, _cleanup, runtime, session_id, agent_id, dispatch, hold) =
         setup_completed_prompt_abort_cleanup_fixture("completed-abort-quiet").await;
 
@@ -2951,7 +2953,7 @@ async fn completed_prompt_abort_retries_pending_cleanup_quietly() {
 #[tokio::test]
 async fn completed_prompt_abort_reports_slow_cleanup_once_across_concurrent_finishers() {
     const SLOW: &str = "Stopping the provider is taking longer than usual";
-    const FAILED: &str = "Provider cancellation cleanup failed";
+    const FAILED: &str = "Could not finish stopping the provider";
     let (_worktree, _app, _cleanup, runtime, session_id, agent_id, dispatch, hold) =
         setup_completed_prompt_abort_cleanup_fixture("completed-abort-slow").await;
 
@@ -3002,7 +3004,7 @@ async fn completed_prompt_abort_reports_slow_cleanup_once_across_concurrent_fini
 #[tokio::test]
 async fn completed_prompt_abort_reports_non_retryable_cleanup_failure_once() {
     const SLOW: &str = "Stopping the provider is taking longer than usual";
-    const FAILED: &str = "Provider cancellation cleanup failed";
+    const FAILED: &str = "Could not finish stopping the provider";
     let (_worktree, _app, _cleanup, runtime, session_id, agent_id, dispatch, hold) =
         setup_completed_prompt_abort_cleanup_fixture("completed-abort-failed").await;
     hold.fail(true);
@@ -3050,7 +3052,7 @@ async fn completed_prompt_abort_reports_non_retryable_cleanup_failure_once() {
 #[tokio::test]
 async fn completed_prompt_abort_retries_pending_output_publication_quietly() {
     const SLOW: &str = "Stopping the provider is taking longer than usual";
-    const FAILED: &str = "Provider cancellation cleanup failed";
+    const FAILED: &str = "Could not finish stopping the provider";
     let (_worktree, _app, _cleanup, runtime, session_id, agent_id, dispatch, hold) =
         setup_completed_prompt_abort_cleanup_fixture("completed-abort-output-handoff").await;
     // Allow physical process retirement immediately while holding a pending output batch

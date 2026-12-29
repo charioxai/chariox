@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::vault_unlock_requests::{
     notify_vault_unlocked, room_unlock, vault_unlock_notifications,
     withdraw_room_unlock_if_unwaited, RoomUnlock, RoomUnlockEnd, RoomUnlockWaitGuard,
@@ -426,7 +428,7 @@ impl KernelRuntimeState {
         if card_open {
             return;
         }
-        self.owned.record_notice_for_agent(
+        self.owned.record_internal_notice_for_agent(
             session_id,
             None,
             Some(agent_id),

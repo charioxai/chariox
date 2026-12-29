@@ -1,6 +1,18 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Structured provider-output polling and batch application.
 
 use super::*;
+
+pub(super) const HISTORY_WRITE_FAILED_TURN_ENDED: &str =
+    "The turn finished, but some of its messages could not be saved to history.";
+pub(super) const HISTORY_WRITE_FAILED_TURN_UNFINISHED: &str =
+    "Some of this turn's messages could not be saved to history.";
+
+pub(super) fn history_write_failure_outcome(reason: &str) -> crate::provider::TurnOutcome {
+    crate::provider::TurnOutcome::new(crate::provider::TurnOutcomeKind::Other, false, reason)
+}
 
 impl KernelRuntimeState {
     /// How long after a poll that found nothing the run is read again: the busy rate while it
@@ -1059,11 +1071,7 @@ impl KernelRuntimeState {
                 .map(provider_notice_message),
         );
         recorded_notice_messages.extend(failure_notice);
-        let notice_kind = if poll_result.terminal_failure.is_some() {
-            crate::history::RuntimeNoticeKind::Error
-        } else {
-            crate::history::RuntimeNoticeKind::Status
-        };
+        let notice_kind = crate::history::RuntimeNoticeKind::Error;
         for notice in &poll_result.notices {
             let message = provider_notice_message(notice);
             if !recorded_notice_messages.insert(message.clone()) {
@@ -1232,12 +1240,44 @@ impl KernelRuntimeState {
             recipient_attachment_ids.clone(),
             terminal_outputs,
         );
+        let mut history_flush_failed = false;
         if !completions.is_empty()
             || prompt_completed
             || terminal_failure.is_some()
             || held_release.is_some()
         {
-            self.flush_provider_history(provider_run_id).await?;
+            if let Err(error) = self.flush_provider_history(provider_run_id).await {
+                if matches!(error, DaemonError::StorageFull { .. }) {
+                    return Err(error);
+                }
+                history_flush_failed = true;
+                crate::logging::warn_with_fields(
+                    "daemon.provider_output",
+                    "could not save provider output to history; continuing without leaking raw database error",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "provider_run_id": provider_run_id,
+                        "prompt_id": prompt_metadata.prompt_id,
+                        "prompt_completed": prompt_completed,
+                        "error": error.to_string(),
+                    }),
+                );
+                if prompt_completed || terminal_failure.is_some() {
+                    if terminal_failure.is_none() {
+                        let outcome =
+                            history_write_failure_outcome(HISTORY_WRITE_FAILED_TURN_ENDED);
+                        terminal_failure = Some(HISTORY_WRITE_FAILED_TURN_ENDED.to_string());
+                        failure = Some(outcome);
+                    }
+                } else {
+                    // Mid-turn write failure: keep the running turn alive in a separate marker so
+                    // only turn end turns it into a failed outcome (and Stop/failure clears it).
+                    owned.structured_output_records.note_lost_history_write(
+                        provider_run_id,
+                        prompt_metadata.prompt_id.clone(),
+                    );
+                }
+            }
         }
         let leased_notification_released = matches!(
             held_release,
@@ -1262,6 +1302,20 @@ impl KernelRuntimeState {
         // An empty follow-up poll must not erase a terminal result whose
         // settlement is held behind another prompt-owned publication.
         if settle_prompt {
+            if terminal_failure.is_some() {
+                let _ = owned
+                    .structured_output_records
+                    .take_lost_history_write(provider_run_id, &prompt_metadata.prompt_id);
+            } else if prompt_completed
+                && owned
+                    .structured_output_records
+                    .take_lost_history_write(provider_run_id, &prompt_metadata.prompt_id)
+            {
+                terminal_failure = Some(HISTORY_WRITE_FAILED_TURN_ENDED.to_string());
+                failure = Some(history_write_failure_outcome(
+                    HISTORY_WRITE_FAILED_TURN_ENDED,
+                ));
+            }
             if let Some(message) = terminal_failure.as_ref() {
                 owned.structured_output_records.retain_terminal_outcome(
                     provider_run_id,
@@ -1290,12 +1344,30 @@ impl KernelRuntimeState {
             .structured_output_records
             .terminal_outcome(provider_run_id, &prompt_metadata.prompt_id)
         {
+            let _ = owned
+                .structured_output_records
+                .take_lost_history_write(provider_run_id, &prompt_metadata.prompt_id);
             terminal_failure = Some(deferred.message);
             provider_termination = deferred.termination;
             failure = deferred.outcome;
         }
         if let Some(message) = terminal_failure {
-            self.flush_provider_history(provider_run_id).await?;
+            if !history_flush_failed {
+                if let Err(error) = self.flush_provider_history(provider_run_id).await {
+                    if matches!(error, DaemonError::StorageFull { .. }) {
+                        return Err(error);
+                    }
+                    crate::logging::warn_with_fields(
+                        "daemon.provider_output",
+                        "could not flush history before ending a failed turn; continuing settlement",
+                        serde_json::json!({
+                            "session_id": session_id,
+                            "provider_run_id": provider_run_id,
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+            }
             if !prompt_completed
                 && !owned.provider_run_has_bound_prompt(session_id, provider_run_id)?
             {

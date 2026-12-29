@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 1053: an agent call on a live voice model. The model talks with the caller directly (its own turn-taking and
 //! barge-in), the call agent supervises through the same [`AgentConversation`] as a cascade call: it reads what both
 //! sides said, steers the voice with `speak`, and answers the questions the voice asks it (`ask_chariox_agent`).

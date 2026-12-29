@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 1216: a card outlives the call that raised it.
 //!
 //! A blocking call that asks the person (a popup with `wait: true`, an App confirmation, an owner

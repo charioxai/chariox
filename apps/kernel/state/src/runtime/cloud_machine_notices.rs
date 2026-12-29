@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Reads the owner's machines from the connected service while one of them can still report an
 //! event, and raises each event in the person's Inbox (`person_inbox::cloud_machine`). The service
 //! never pushes to an idle kernel, so the kernel reads. With nothing that can report an event the

@@ -1402,3 +1402,1123 @@ async fn row1509_unresponsive_standin_tells_the_conversation_and_clears_running_
         "in-progress tool calls must be settled when an unresponsive turn ends"
     );
 }
+
+fn row3003_local_caller() -> crate::runtime::command::KernelCaller {
+    let mut caller = crate::runtime::command::KernelCaller::for_source(
+        &crate::runtime::command::KernelCommandSource::LocalCli,
+    )
+    .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+    caller.caller_id = "owner-client".into();
+    caller.client_id = Some("owner-client".into());
+    caller.user_id = Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+    caller
+}
+
+fn row3003_inbox_card_ids(runtime: &KernelRuntimeState) -> Vec<String> {
+    let response = crate::runtime::person_inbox::execute_person_inbox_request(
+        runtime,
+        &row3003_local_caller(),
+    )
+    .expect("GetPersonInbox must succeed");
+    let crate::local::LocalDaemonResponse::PersonInbox { cards, .. } = response else {
+        panic!("expected PersonInbox response, got {response:?}");
+    };
+    cards.into_iter().map(|card| card.card_id).collect()
+}
+
+struct Row3003RunningTurn<'a> {
+    room: &'a str,
+    agent_id: &'a str,
+    run_id: &'a str,
+    provider: &'a str,
+    account_profile: &'a str,
+    model: &'a str,
+    prompt_text: &'a str,
+}
+
+fn row3003_attach_running_turn(app: &mut DaemonApp, turn: Row3003RunningTurn<'_>) -> String {
+    let Row3003RunningTurn {
+        room,
+        agent_id,
+        run_id,
+        provider,
+        account_profile,
+        model,
+        prompt_text,
+    } = turn;
+    let request = crate::provider::LaunchProviderRequest::new(
+        room,
+        "dev-stub",
+        provider,
+        account_profile,
+        model,
+    )
+    .with_agent_id(agent_id);
+    let mut run = crate::provider::RuntimeProviderRun::new(
+        run_id,
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "test-row3003".to_string(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: std::collections::BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: Some(format!("test-row3003-{run_id}")),
+        },
+    );
+    run.mark_running();
+    app.providers_mut().insert_run_for_test(run.clone());
+    app.update_provider_run_projection(run);
+    let attachment = crate::app::KernelSessionService::new(app)
+        .attach(crate::attachment::AttachRequest::new(
+            room,
+            format!("client-{run_id}"),
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment should attach");
+    let prompt = crate::session::PromptQueueItem::new(
+        app.sessions_mut().reserve_prompt_id(),
+        attachment.id(),
+        agent_id,
+        prompt_text,
+        crate::session::PromptStatus::Queued,
+    );
+    app.prompt_owner_submit_prepared_prompt(room, prompt, false)
+        .expect("prompt should start");
+    app.prompt_owner_active_prompt_for_agent_snapshot(room, agent_id)
+        .expect("prompt state should load")
+        .expect("prompt should be active")
+        .id()
+        .to_string()
+}
+
+/// Row 3003 point 1: usage-over owner notices use plain words without any clock/UTC time or raw
+/// provider sentence (both with and without automatic restart, and on delayed parent escalation),
+/// while Room notices, agent failure payloads, and CLI/activity details stay unchanged.
+#[tokio::test]
+async fn row3003_usage_limit_owner_notice_uses_plain_words_without_time_while_agent_and_room_keep_reason(
+) {
+    let raw_limit =
+        "Claude StopFailure [rate_limit]: You've hit your usage limit · resets 5:30pm (UTC)";
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+
+    for (resume_policy, expected_body, expect_room_resumes) in [
+        (
+            crate::config::UsageLimitResume::Automatic,
+            "Usage is over on Work. It goes on by itself.",
+            true,
+        ),
+        (
+            crate::config::UsageLimitResume::Ask,
+            "Usage is over on Work.",
+            false,
+        ),
+    ] {
+        let worktree =
+            crate::test_support::TestWorktree::new(&format!("row3003-usage-{resume_policy:?}"));
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        config.user_config.agents.usage_limit_resume = Some(resume_policy);
+        let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
+        let profile = app
+            .provider_account_profile_registry()
+            .create_managed(owner, "claude", "Work")
+            .expect("Work profile should be created");
+        app.provider_account_profile_registry()
+            .set_default(owner, "claude", &profile.profile_id)
+            .expect("Work profile should become default");
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .expect("session should be created");
+        app.agents_mut()
+            .set_agent_runtime_profile_with_account_profile(
+                agent.id(),
+                "claude",
+                Some("claude-haiku-5-5".to_string()),
+                None,
+                Some(profile.profile_id.clone()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .expect("agent profile should update");
+        let prompt_id = row3003_attach_running_turn(
+            &mut app,
+            Row3003RunningTurn {
+                room: session.id(),
+                agent_id: agent.id(),
+                run_id: "run-row3003-usage",
+                provider: "claude",
+                account_profile: &profile.profile_id,
+                model: "claude-haiku-5-5",
+                prompt_text: "Check usage notice wording\n",
+            },
+        );
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        let outcome = crate::provider::TurnOutcome::new(
+            crate::provider::TurnOutcomeKind::UsageLimit,
+            true,
+            raw_limit,
+        );
+        fail_turn(&runtime, session.id(), agent.id(), &prompt_id, outcome).await;
+
+        let notices = owner_notices(&runtime, session.id());
+        assert_eq!(notices.len(), 1, "{resume_policy:?}: {notices:?}");
+        assert_eq!(
+            notices[0].title,
+            format!("{} stopped", runtime.agent_notice_name(agent.id()))
+        );
+        let body = notices[0].body.as_deref().unwrap_or_default();
+        assert_eq!(
+            body, expected_body,
+            "{resume_policy:?}: owner notice must use plain words without time or raw provider text"
+        );
+        assert!(
+            !body.contains("UTC")
+                && !body.contains("5:30")
+                && !body.contains("Resumes automatically"),
+            "{resume_policy:?}: owner notice must not carry a clock or raw provider text: {body:?}"
+        );
+
+        let room_notices = runtime.session_notices_for_test(session.id());
+        if expect_room_resumes {
+            assert!(
+                room_notices
+                    .iter()
+                    .any(|line| line.contains("Resumes automatically")),
+                "Room notice keeps automatic resume reason: {room_notices:?}"
+            );
+        } else {
+            assert!(
+                room_notices
+                    .iter()
+                    .any(|line| line.contains("resets 5:30pm (UTC)")),
+                "Room notice keeps raw usage limit reason: {room_notices:?}"
+            );
+        }
+        let session_state = runtime.owned.session_snapshot(session.id()).unwrap();
+        let activity = runtime.agent_activity_for_session(&session_state);
+        let recorded_reason = activity
+            .get(agent.id())
+            .and_then(|entry| entry.last_completed_turn.as_ref())
+            .and_then(|turn| turn.outcome.as_ref())
+            .map(|outcome| outcome.reason.as_str())
+            .unwrap_or_default();
+        assert!(
+            recorded_reason.contains("resets 5:30pm (UTC)"),
+            "CLI/activity failure reason stays unchanged: {recorded_reason:?}"
+        );
+    }
+
+    // Delayed escalation after a parent fails to act also uses the plain-word owner body,
+    // while the parent's `child_finished` event keeps the full provider reason.
+    let worktree = crate::test_support::TestWorktree::new("row3003-usage-escalate");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    config.user_config.agents.usage_limit_resume = Some(crate::config::UsageLimitResume::Automatic);
+    let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
+    let profile = app
+        .provider_account_profile_registry()
+        .create_managed(owner, "claude", "Work")
+        .expect("Work profile should be created");
+    app.provider_account_profile_registry()
+        .set_default(owner, "claude", &profile.profile_id)
+        .expect("Work profile should become default");
+    let (session, parent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+    crate::test_support::admit_room_test_turn(&mut app, session.id(), parent.id());
+    let child = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(session.id(), "claude")
+                .with_alias("worker")
+                .with_parent_agent_id(parent.id()),
+        )
+        .expect("child should spawn");
+    app.agents_mut()
+        .set_agent_runtime_profile_with_account_profile(
+            child.id(),
+            "claude",
+            Some("claude-haiku-5-5".to_string()),
+            None,
+            Some(profile.profile_id.clone()),
+            crate::provider::ProviderResumeState::default(),
+        )
+        .expect("child profile should update");
+    let child_prompt = row3003_attach_running_turn(
+        &mut app,
+        Row3003RunningTurn {
+            room: session.id(),
+            agent_id: child.id(),
+            run_id: "run-row3003-child-usage",
+            provider: "claude",
+            account_profile: &profile.profile_id,
+            model: "claude-haiku-5-5",
+            prompt_text: "Check escalated usage notice\n",
+        },
+    );
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    runtime
+        .owned
+        .parent_failure_escalation_grace_ms
+        .store(60, std::sync::atomic::Ordering::Relaxed);
+    let outcome = crate::provider::TurnOutcome::new(
+        crate::provider::TurnOutcomeKind::UsageLimit,
+        true,
+        raw_limit,
+    );
+    fail_turn(&runtime, session.id(), child.id(), &child_prompt, outcome).await;
+
+    let parent_events: Vec<_> = runtime
+        .owned
+        .durable_state_store
+        .agent_inbox(session.id(), parent.id(), 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "child_finished")
+        .collect();
+    assert_eq!(parent_events.len(), 1, "{parent_events:?}");
+    assert!(
+        parent_events[0].payload["outcome"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("resets 5:30pm (UTC)")),
+        "parent keeps full provider reason: {}",
+        parent_events[0].payload
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+    let escalated = owner_notices(&runtime, session.id());
+    assert_eq!(escalated.len(), 1, "{escalated:?}");
+    assert_eq!(
+        escalated[0].body.as_deref(),
+        Some("Usage is over on Work. It goes on by itself.")
+    );
+
+    // Non-plain tasks (with an open obligation -> `ExecutionState::Blocked` on failure):
+    // a matching usage-limit stop suppresses the blocked-task card, so both immediate and
+    // delayed parent-escalation owner notices must still fire, while an ordinary Blocked
+    // non-usage failure stays excluded (its blocked-task card stands for it).
+    {
+        let worktree = crate::test_support::TestWorktree::new("row3003-usage-blocked-immediate");
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        config.user_config.agents.usage_limit_resume =
+            Some(crate::config::UsageLimitResume::Automatic);
+        let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
+        let profile = app
+            .provider_account_profile_registry()
+            .create_managed(owner, "claude", "Work")
+            .expect("Work profile should be created");
+        app.provider_account_profile_registry()
+            .set_default(owner, "claude", &profile.profile_id)
+            .expect("Work profile should become default");
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .expect("session should be created");
+        app.agents_mut()
+            .set_agent_runtime_profile_with_account_profile(
+                agent.id(),
+                "claude",
+                Some("claude-haiku-5-5".to_string()),
+                None,
+                Some(profile.profile_id.clone()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .expect("agent profile should update");
+        let prompt_id = row3003_attach_running_turn(
+            &mut app,
+            Row3003RunningTurn {
+                room: session.id(),
+                agent_id: agent.id(),
+                run_id: "run-row3003-blocked-usage",
+                provider: "claude",
+                account_profile: &profile.profile_id,
+                model: "claude-haiku-5-5",
+                prompt_text: "Check blocked usage notice\n",
+            },
+        );
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+                owner: owner.into(),
+                room: session.id().into(),
+                agent: agent.id().into(),
+                prompt: prompt_id.clone(),
+                run: Some("run-row3003-blocked-usage".into()),
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap();
+        runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(
+                crate::durable_state::agent_lifecycle::Operation::RegisterObligation {
+                    owner: owner.into(),
+                    room: session.id().into(),
+                    agent: agent.id().into(),
+                    prompt: prompt_id.clone(),
+                    run: None,
+                    id: "owed-work".into(),
+                    kind: "message".into(),
+                    resource: None,
+                    now: crate::session::unix_epoch_ms(),
+                },
+            )
+            .unwrap();
+        let outcome = crate::provider::TurnOutcome::new(
+            crate::provider::TurnOutcomeKind::UsageLimit,
+            true,
+            raw_limit,
+        );
+        fail_turn(&runtime, session.id(), agent.id(), &prompt_id, outcome).await;
+
+        let task = runtime
+            .owned
+            .durable_state_store
+            .agent_turn_task(session.id(), agent.id(), &prompt_id)
+            .unwrap()
+            .expect("blocked task exists");
+        assert_eq!(
+            task.state,
+            crate::durable_state::agent_lifecycle::ExecutionState::Blocked,
+            "non-plain task settles Blocked on failure"
+        );
+        assert!(
+            !runtime.owned.blocked_task_is_open(&task).unwrap(),
+            "matching usage stop suppresses blocked-task owner card"
+        );
+        let notices = owner_notices(&runtime, session.id());
+        assert_eq!(
+            notices.len(),
+            1,
+            "blocked task with matching usage stop must emit owner notice: {notices:?}"
+        );
+        assert_eq!(
+            notices[0].body.as_deref(),
+            Some("Usage is over on Work. It goes on by itself.")
+        );
+    }
+
+    // Non-plain child task with matching usage stop: delayed escalation fires when parent ignores.
+    {
+        let worktree = crate::test_support::TestWorktree::new("row3003-usage-blocked-escalate");
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        config.user_config.agents.usage_limit_resume =
+            Some(crate::config::UsageLimitResume::Automatic);
+        let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
+        let profile = app
+            .provider_account_profile_registry()
+            .create_managed(owner, "claude", "Work")
+            .expect("Work profile should be created");
+        app.provider_account_profile_registry()
+            .set_default(owner, "claude", &profile.profile_id)
+            .expect("Work profile should become default");
+        let (session, parent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .expect("session should be created");
+        crate::test_support::admit_room_test_turn(&mut app, session.id(), parent.id());
+        let child = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(session.id(), "claude")
+                    .with_alias("blocked-worker")
+                    .with_parent_agent_id(parent.id()),
+            )
+            .expect("child should spawn");
+        app.agents_mut()
+            .set_agent_runtime_profile_with_account_profile(
+                child.id(),
+                "claude",
+                Some("claude-haiku-5-5".to_string()),
+                None,
+                Some(profile.profile_id.clone()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .expect("child profile should update");
+        let child_prompt = row3003_attach_running_turn(
+            &mut app,
+            Row3003RunningTurn {
+                room: session.id(),
+                agent_id: child.id(),
+                run_id: "run-row3003-child-blocked-usage",
+                provider: "claude",
+                account_profile: &profile.profile_id,
+                model: "claude-haiku-5-5",
+                prompt_text: "Check blocked child usage escalation\n",
+            },
+        );
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        runtime
+            .owned
+            .parent_failure_escalation_grace_ms
+            .store(60, std::sync::atomic::Ordering::Relaxed);
+        runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+                owner: owner.into(),
+                room: session.id().into(),
+                agent: child.id().into(),
+                prompt: child_prompt.clone(),
+                run: Some("run-row3003-child-blocked-usage".into()),
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap();
+        runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(
+                crate::durable_state::agent_lifecycle::Operation::RegisterObligation {
+                    owner: owner.into(),
+                    room: session.id().into(),
+                    agent: child.id().into(),
+                    prompt: child_prompt.clone(),
+                    run: None,
+                    id: "child-owed".into(),
+                    kind: "message".into(),
+                    resource: None,
+                    now: crate::session::unix_epoch_ms(),
+                },
+            )
+            .unwrap();
+        let outcome = crate::provider::TurnOutcome::new(
+            crate::provider::TurnOutcomeKind::UsageLimit,
+            true,
+            raw_limit,
+        );
+        fail_turn(&runtime, session.id(), child.id(), &child_prompt, outcome).await;
+        let task = runtime
+            .owned
+            .durable_state_store
+            .agent_turn_task(session.id(), child.id(), &child_prompt)
+            .unwrap()
+            .expect("blocked child task exists");
+        assert_eq!(
+            task.state,
+            crate::durable_state::agent_lifecycle::ExecutionState::Blocked
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+        let escalated = owner_notices(&runtime, session.id());
+        assert_eq!(
+            escalated.len(),
+            1,
+            "unhandled blocked child usage stop must escalate to owner Inbox: {escalated:?}"
+        );
+        assert_eq!(
+            escalated[0].body.as_deref(),
+            Some("Usage is over on Work. It goes on by itself.")
+        );
+    }
+
+    // Control: ordinary non-usage Blocked task still stays excluded (blocked-task card owns it).
+    {
+        let worktree = crate::test_support::TestWorktree::new("row3003-ordinary-blocked");
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .expect("session should be created");
+        let prompt_id = row3003_attach_running_turn(
+            &mut app,
+            Row3003RunningTurn {
+                room: session.id(),
+                agent_id: agent.id(),
+                run_id: "run-row3003-ordinary-blocked",
+                provider: "dev-stub",
+                account_profile: "default",
+                model: "room-model",
+                prompt_text: "Check ordinary blocked task\n",
+            },
+        );
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+                owner: owner.into(),
+                room: session.id().into(),
+                agent: agent.id().into(),
+                prompt: prompt_id.clone(),
+                run: Some("run-row3003-ordinary-blocked".into()),
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap();
+        runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(
+                crate::durable_state::agent_lifecycle::Operation::RegisterObligation {
+                    owner: owner.into(),
+                    room: session.id().into(),
+                    agent: agent.id().into(),
+                    prompt: prompt_id.clone(),
+                    run: None,
+                    id: "ordinary-owed".into(),
+                    kind: "message".into(),
+                    resource: None,
+                    now: crate::session::unix_epoch_ms(),
+                },
+            )
+            .unwrap();
+        fail_turn(&runtime, session.id(), agent.id(), &prompt_id, stall()).await;
+        let task = runtime
+            .owned
+            .durable_state_store
+            .agent_turn_task(session.id(), agent.id(), &prompt_id)
+            .unwrap()
+            .expect("ordinary blocked task exists");
+        assert_eq!(
+            task.state,
+            crate::durable_state::agent_lifecycle::ExecutionState::Blocked
+        );
+        assert!(runtime.owned.blocked_task_is_open(&task).unwrap());
+        assert!(
+            owner_notices(&runtime, session.id()).is_empty(),
+            "ordinary Blocked task keeps its owner card and must not duplicate turn_failed_*"
+        );
+    }
+
+    // Unnamed / "default" account uses the provider display name ("Claude"), never "default".
+    {
+        let worktree = crate::test_support::TestWorktree::new("row3003-usage-default-label");
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        config.user_config.agents.usage_limit_resume =
+            Some(crate::config::UsageLimitResume::Automatic);
+        let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .expect("session should be created");
+        app.agents_mut()
+            .set_agent_runtime_profile_with_account_profile(
+                agent.id(),
+                "claude",
+                Some("claude-haiku-5-5".to_string()),
+                None,
+                Some("unlisted-default".to_string()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .expect("agent profile should update");
+        let prompt_id = row3003_attach_running_turn(
+            &mut app,
+            Row3003RunningTurn {
+                room: session.id(),
+                agent_id: agent.id(),
+                run_id: "run-row3003-default-label",
+                provider: "claude",
+                account_profile: "unlisted-default",
+                model: "claude-haiku-5-5",
+                prompt_text: "Check default account label\n",
+            },
+        );
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        let outcome = crate::provider::TurnOutcome::new(
+            crate::provider::TurnOutcomeKind::UsageLimit,
+            true,
+            raw_limit,
+        );
+        fail_turn(&runtime, session.id(), agent.id(), &prompt_id, outcome).await;
+
+        let stop = runtime
+            .owned
+            .agent_store
+            .get_agent(agent.id())
+            .unwrap()
+            .usage_limit_stop()
+            .cloned()
+            .expect("usage limit stop recorded");
+        assert_eq!(
+            stop.account_label, "Claude",
+            "unnamed/default account must use provider display name, never 'default'"
+        );
+        let notices = owner_notices(&runtime, session.id());
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(
+            notices[0].body.as_deref(),
+            Some("Usage is over on Claude. It goes on by itself.")
+        );
+    }
+}
+
+/// Row 3003 point 2: when a later turn of the same agent ends well, the kernel takes back that
+/// agent's open `turn_failed_*` notices from strictly earlier turns by their exact IDs across all
+/// clients and across a kernel restart. Delayed settlement or replay of an older successful turn
+/// (A before B) must NOT retract newer failure B; another agent's notice, kernel-written
+/// non-`turn_failed_*` notices, and agent-written notices all stay.
+#[tokio::test]
+async fn row3003_successful_later_turn_retracts_same_agent_turn_failed_notices_across_restart_keeping_others(
+) {
+    let worktree = crate::test_support::TestWorktree::new("row3003-retract-restart");
+    let state_db_path = worktree.path().join("state.db");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    config.user_config.state.path = Some(state_db_path.display().to_string());
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+
+    // Phase 1: Turn A starts first on Agent A (held/unsettled); Turn B starts second on Agent A
+    // and fails (`turn_failed_{pB}`); Agent B fails (`turn_failed_{p_other}`). Agent A also has
+    // distinct non-`turn_failed_*` notices (agent-written, call summary, and kernel usage alert).
+    // Late settlement + replay of older Turn A and a person's Stop must NOT retract B.
+    let (
+        room_id,
+        agent_a_id,
+        agent_a_failed_card,
+        agent_b_failed_card,
+        agent_written_card,
+        call_notice_card,
+        usage_alert_card,
+    ) = {
+        let mut app =
+            DaemonApp::bootstrap(config.clone()).expect("daemon bootstrap should succeed");
+        let (session, agent_a) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .expect("session should be created");
+        let agent_b = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_alias("peer-agent"),
+            )
+            .expect("second root agent should spawn");
+        let prompt_a_failed = row3003_attach_running_turn(
+            &mut app,
+            Row3003RunningTurn {
+                room: session.id(),
+                agent_id: agent_a.id(),
+                run_id: "run-row3003-a1",
+                provider: "dev-stub",
+                account_profile: "default",
+                model: "room-model",
+                prompt_text: "second turn B on A that fails\n",
+            },
+        );
+        let prompt_b_failed = row3003_attach_running_turn(
+            &mut app,
+            Row3003RunningTurn {
+                room: session.id(),
+                agent_id: agent_b.id(),
+                run_id: "run-row3003-b1",
+                provider: "dev-stub",
+                account_profile: "default",
+                model: "room-model",
+                prompt_text: "first turn on B\n",
+            },
+        );
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+
+        // Seed older Turn A before Turn B fails (recording its `user_prompt` start time),
+        // simulating a held turn whose settlement arrives late after Turn B fails.
+        let prompt_a_earlier = "prompt-row3003-a-earlier".to_string();
+        let earlier_real_source = crate::session::PromptQueueItem::new(
+            prompt_a_earlier.clone(),
+            "client-earlier",
+            agent_a.id(),
+            "earlier turn A\n",
+            crate::session::PromptStatus::Completed,
+        );
+        runtime
+            .owned
+            .operational_history_store
+            .append_operational_event(
+                crate::history::HistoryEventKind::UserPrompt,
+                Some(crate::history::HistoryEventRole::User),
+                Some("earlier turn A\n".into()),
+                Default::default(),
+                crate::history::HistoryEventTurnContext {
+                    session_id: Some(session.id().into()),
+                    agent_id: Some(agent_a.id().into()),
+                    prompt_id: Some(prompt_a_earlier.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+                owner: owner.into(),
+                room: session.id().into(),
+                agent: agent_a.id().into(),
+                prompt: prompt_a_earlier.clone(),
+                run: Some("run-row3003-a1".into()),
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap();
+        // Also seed a withdrawn admission A_retry BEFORE Turn B fails, to prove retrying with
+        // the same prompt ID AFTER Turn B fails still retracts Turn B when it succeeds.
+        let prompt_a_withdrawn = "prompt-row3003-a-withdrawn-retry".to_string();
+        let crate::durable_state::agent_lifecycle::Outcome::Task(withdrawn_task) = runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+                owner: owner.into(),
+                room: session.id().into(),
+                agent: agent_a.id().into(),
+                prompt: prompt_a_withdrawn.clone(),
+                run: None,
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap()
+        else {
+            panic!("begun withdrawn admission");
+        };
+        runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Withdraw {
+                task: withdrawn_task.task_id,
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+        fail_turn(
+            &runtime,
+            session.id(),
+            agent_a.id(),
+            &prompt_a_failed,
+            stall(),
+        )
+        .await;
+        fail_turn(
+            &runtime,
+            session.id(),
+            agent_b.id(),
+            &prompt_b_failed,
+            stall(),
+        )
+        .await;
+
+        let live_session = runtime
+            .owned
+            .session_store
+            .get_session(session.id())
+            .unwrap();
+        let agent_written_card = crate::runtime::person_inbox::notify_person(
+            &runtime,
+            &live_session,
+            agent_a.id(),
+            owner,
+            crate::runtime::person_inbox::PersonNotice {
+                title: "Report ready".into(),
+                body: Some("Finished the audit.".into()),
+                link: None,
+                priority: crate::local::PersonInboxPriority::Normal,
+            },
+        )
+        .expect("agent notice should record");
+        let call_notice_card = crate::runtime::person_inbox::notify_person_of_call(
+            &runtime,
+            &live_session,
+            agent_a.id(),
+            owner,
+            "call-row3003",
+            crate::runtime::person_inbox::PersonNotice {
+                title: "Call summary".into(),
+                body: Some("Confirmed the appointment.".into()),
+                link: None,
+                priority: crate::local::PersonInboxPriority::Normal,
+            },
+        )
+        .expect("call summary notice should record");
+        let usage_alert_card = "usage_alert_row3003_agent_a".to_string();
+        runtime
+            .owned
+            .durable_state_store
+            .record_person_notice(crate::durable_state::StoredNotice {
+                card_id: usage_alert_card.clone(),
+                owner_user_id: owner.into(),
+                session_id: session.id().into(),
+                agent_id: agent_a.id().into(),
+                title: "Usage threshold reached".into(),
+                body: Some("80% of budget used.".into()),
+                link: None,
+                priority: crate::local::PersonInboxPriority::High,
+                created_at_ms: crate::session::unix_epoch_ms(),
+                read: false,
+                seen_at_ms: None,
+                folded: 0,
+            })
+            .expect("kernel usage alert notice should record");
+
+        let agent_a_failed_card = format!("turn_failed_{prompt_a_failed}");
+        let agent_b_failed_card = format!("turn_failed_{prompt_b_failed}");
+        let before = row3003_inbox_card_ids(&runtime);
+        for expected in [
+            &agent_a_failed_card,
+            &agent_b_failed_card,
+            &agent_written_card,
+            &call_notice_card,
+            &usage_alert_card,
+        ] {
+            assert!(
+                before.contains(expected),
+                "expected {expected} in PersonInbox before recovery: {before:?}"
+            );
+        }
+
+        // Reverse settlement order: older Turn A settles Done AFTER newer Turn B failed, and then
+        // its settlement replays (unchanged retry). Neither may retract Turn B's failure notice.
+        let crate::durable_state::agent_lifecycle::Outcome::Settled {
+            task: earlier_task,
+            correction,
+        } = runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Settle {
+                room: session.id().into(),
+                agent: agent_a.id().into(),
+                prompt: prompt_a_earlier.clone(),
+                run: "run-row3003-a1".into(),
+                has_answer: true,
+                cancelled: false,
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap()
+        else {
+            panic!("earlier turn A settles Done");
+        };
+        assert!(!correction);
+        let earlier_source = crate::session::PromptQueueItem::new(
+            prompt_a_earlier,
+            "kernel-supervisor",
+            agent_a.id(),
+            "",
+            crate::session::PromptStatus::Completed,
+        );
+        runtime
+            .finish_agent_task_settlement(Some((earlier_task.clone(), false)), &earlier_source)
+            .await
+            .unwrap();
+        let after_late_a = row3003_inbox_card_ids(&runtime);
+        assert!(
+            after_late_a.contains(&agent_a_failed_card),
+            "late supervisor settlement of older Turn A must NOT retract newer failed Turn B: {after_late_a:?}"
+        );
+        runtime
+            .finish_agent_task_settlement(Some((earlier_task, false)), &earlier_real_source)
+            .await
+            .unwrap();
+        let after_replay_a = row3003_inbox_card_ids(&runtime);
+        assert!(
+            after_replay_a.contains(&agent_a_failed_card),
+            "replayed settlement of older Turn A must NOT retract newer failed Turn B: {after_replay_a:?}"
+        );
+
+        // A person's Stop does NOT count as a later turn ending well: keep `turn_failed_{pB}`.
+        let stop_request = crate::provider::LaunchProviderRequest::new(
+            session.id(),
+            "dev-stub",
+            "dev-stub",
+            "default",
+            "room-model",
+        )
+        .with_agent_id(agent_a.id());
+        let mut stop_run = crate::provider::RuntimeProviderRun::new(
+            "run-row3003-a-stop",
+            &stop_request,
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::External,
+                process_label: "test-row3003".to_string(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: std::collections::BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: Some("test-row3003-run-row3003-a-stop".to_string()),
+            },
+        );
+        stop_run.mark_running();
+        runtime
+            .owned
+            .provider_store
+            .write()
+            .insert_run_for_test(stop_run);
+        let prompt_a_stop = {
+            let live_agent = runtime.owned.agent_store.get_agent(agent_a.id()).unwrap();
+            let attachment = runtime
+                .ensure_agent_message_attachment(session.id(), &live_agent)
+                .unwrap();
+            let prompt_id = runtime.owned.session_store.reserve_prompt_id();
+            let prompt = crate::session::PromptQueueItem::new(
+                prompt_id.clone(),
+                attachment,
+                agent_a.id(),
+                "stopped turn on A\n",
+                crate::session::PromptStatus::Queued,
+            );
+            let live_session = runtime
+                .owned
+                .session_store
+                .get_session(session.id())
+                .unwrap();
+            runtime
+                .owned
+                .prompt_state_owner
+                .submit_prepared_prompt(&live_session, prompt, false)
+                .unwrap();
+            prompt_id
+        };
+        fail_turn(
+            &runtime,
+            session.id(),
+            agent_a.id(),
+            &prompt_a_stop,
+            crate::provider::TurnOutcome::cancelled(),
+        )
+        .await;
+        let after_stop = row3003_inbox_card_ids(&runtime);
+        assert!(
+            after_stop.contains(&agent_a_failed_card),
+            "a person's Stop must not retract an earlier turn_failed_* notice: {after_stop:?}"
+        );
+
+        (
+            session.id().to_string(),
+            agent_a.id().to_string(),
+            agent_a_failed_card,
+            agent_b_failed_card,
+            agent_written_card,
+            call_notice_card,
+            usage_alert_card,
+        )
+    };
+
+    // Phase 2: Restart the kernel against the same durable state DB, then retry the withdrawn
+    // prompt ID (starting strictly after Turn B failed) and finish it cleanly. Only Agent A's
+    // earlier `turn_failed_*` notice leaves, clients are notified, and every other notice stays.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    {
+        let mut app = DaemonApp::bootstrap(config.clone()).expect("restarted daemon bootstrap");
+        let request = crate::provider::LaunchProviderRequest::new(
+            &room_id,
+            "dev-stub",
+            "dev-stub",
+            "default",
+            "room-model",
+        )
+        .with_agent_id(&agent_a_id);
+        let mut run = crate::provider::RuntimeProviderRun::new(
+            "run-row3003-a2",
+            &request,
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::External,
+                process_label: "test-row3003".to_string(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: std::collections::BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: Some("test-row3003-run-row3003-a2".to_string()),
+            },
+        );
+        run.mark_running();
+        app.providers_mut().insert_run_for_test(run.clone());
+        app.update_provider_run_projection(run);
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                &room_id,
+                "client-run-row3003-a2",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("attachment should attach");
+        let prompt_a_c = "prompt-row3003-a-withdrawn-retry".to_string();
+        let prompt = crate::session::PromptQueueItem::new(
+            prompt_a_c.clone(),
+            attachment.id(),
+            &agent_a_id,
+            "retried turn after restart\n",
+            crate::session::PromptStatus::Queued,
+        );
+        app.prompt_owner_submit_prepared_prompt(&room_id, prompt, false)
+            .expect("retried prompt should start");
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+
+        let after_restart = row3003_inbox_card_ids(&runtime);
+        assert!(
+            after_restart.contains(&agent_a_failed_card),
+            "turn_failed_* notice must survive restart before recovery: {after_restart:?}"
+        );
+
+        let crate::durable_state::agent_lifecycle::Outcome::Task(_) = runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+                owner: owner.into(),
+                room: room_id.clone(),
+                agent: agent_a_id.clone(),
+                prompt: prompt_a_c,
+                run: Some("run-row3003-a2".into()),
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap()
+        else {
+            panic!("begun task for recovery turn C");
+        };
+
+        let seq_before = runtime.person_inbox_change_sequence();
+        runtime
+            .end_agent_turn_for_tests(&room_id, &agent_a_id, false)
+            .await
+            .expect("later turn C on Agent A should end well");
+
+        assert!(
+            runtime.person_inbox_change_sequence() > seq_before,
+            "retracting open turn_failed_* notices must notify all clients via person_inbox_changes"
+        );
+        let after_success = row3003_inbox_card_ids(&runtime);
+        assert!(
+            !after_success.contains(&agent_a_failed_card),
+            "Agent A's open turn_failed_* notice must be retracted after later turn C ends well: {after_success:?}"
+        );
+        for kept in [
+            &agent_b_failed_card,
+            &agent_written_card,
+            &call_notice_card,
+            &usage_alert_card,
+        ] {
+            assert!(
+                after_success.contains(kept),
+                "unrelated notice {kept} must stay after Agent A recovers: {after_success:?}"
+            );
+        }
+    }
+
+    // Phase 3: Reopen the durable state DB again to prove retraction stays durable after restart.
+    let reopened = crate::durable_state::DurableKernelStateStore::open(state_db_path)
+        .expect("reopening durable state must succeed");
+    let persisted_ids: Vec<String> = reopened
+        .person_inbox_state(owner, crate::session::unix_epoch_ms())
+        .expect("reading persisted person inbox must succeed")
+        .notices
+        .into_iter()
+        .map(|notice| notice.card_id)
+        .collect();
+    assert!(
+        !persisted_ids.contains(&agent_a_failed_card),
+        "retracted turn_failed_* notice must not return after a second restart: {persisted_ids:?}"
+    );
+    for kept in [
+        &agent_b_failed_card,
+        &agent_written_card,
+        &call_notice_card,
+        &usage_alert_card,
+    ] {
+        assert!(
+            persisted_ids.contains(kept),
+            "kept notice {kept} must still be present after restart: {persisted_ids:?}"
+        );
+    }
+}

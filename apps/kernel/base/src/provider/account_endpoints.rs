@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Each provider's supervisor owns all account helper children. Request threads
 //! send commands and await bounded replies without retaining a shared guard.
 use std::collections::{BTreeMap, VecDeque};

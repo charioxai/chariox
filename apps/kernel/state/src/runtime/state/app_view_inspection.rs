@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Signed App release verification and confirmation framing for App view actions.
 use super::KernelRuntimeState;
 use crate::runtime::app_agent_decision::AppFacts;

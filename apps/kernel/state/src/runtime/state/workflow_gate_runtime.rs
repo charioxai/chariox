@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Entry adapters and bounded background work. No worker runs under the session
 //! or durable transition lock; only acceptance and committed queue release do.
 use super::*;

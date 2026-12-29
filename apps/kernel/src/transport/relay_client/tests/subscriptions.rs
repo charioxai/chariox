@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 #![allow(unused_imports)]
 use super::support::*;
 use crate::transport::relay_client::subscriptions::run_relay_subscription_loop;

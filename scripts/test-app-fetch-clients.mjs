@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Pinned client conformance only. No provider execution or live API account.
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';

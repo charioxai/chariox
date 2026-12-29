@@ -611,6 +611,21 @@ test("release and upload failures render their own messages; inherited keys fall
   for (const key of ["constructor", "toString", "__proto__"]) assert.equal(formatInstallFailure(key), "The kernel could not complete the App operation.")
 })
 
+test("row 2412: directional contract failures render distinct plain messages", () => {
+  assert.equal(
+    formatInstallFailure("app_install_package_incompatible_contract_app_older"),
+    "This App needs an update before it works with this version of Chariox.",
+  )
+  assert.equal(
+    formatInstallFailure("app_install_package_incompatible_contract_app_newer"),
+    "This App needs a newer version of Chariox. Update Chariox before installing it.",
+  )
+  assert.equal(
+    formatInstallFailure("app_install_package_incompatible_contract"),
+    "The App's declared contract is not supported by this kernel.",
+  )
+})
+
 // Both standalone CLI and /app in the TUI use this operation formatter.
 test("lifecycle update failures retain their kernel cause in operation output", () => {
   const preparation = formatInstallFailure("app_lifecycle_notification")

@@ -1016,6 +1016,51 @@ impl DurableKernelStateStore {
         text_lock::open_notices(&self.text_lock, &sealed, &mut notices);
         Ok(notices)
     }
+
+    /// Returns open (non-dismissed, within retention) notice `(card_id, created_at_ms)` pairs for
+    /// one agent whose `card_id` starts with `prefix`, without loading snoozes, mutes, app rules,
+    /// or sealed bodies.
+    pub fn open_person_notice_ids_for_agent(
+        &self,
+        owner_user_id: &str,
+        session_id: &str,
+        agent_id: &str,
+        prefix: &str,
+        now_ms: u64,
+    ) -> Result<Vec<(String, u64)>, DaemonError> {
+        let pattern = format!("{prefix}*");
+        let connection = self.lock_connection("person_inbox.open_ids_for_agent")?;
+        let mut stmt = connection
+            .prepare(
+                "SELECT card_id, created_at_ms
+                 FROM person_inbox_notices
+                 WHERE owner_user_id = ?1
+                   AND session_id = ?2
+                   AND agent_id = ?3
+                   AND dismissed = 0
+                   AND card_id GLOB ?4
+                   AND created_at_ms >= ?5
+                   AND (seen_at_ms IS NULL OR seen_at_ms >= ?6)
+                 ORDER BY created_at_ms ASC, card_id ASC",
+            )
+            .map_err(|error| error_for(error.to_string()))?;
+        let ids = stmt
+            .query_map(
+                params![
+                    owner_user_id,
+                    session_id,
+                    agent_id,
+                    pattern,
+                    now_ms.saturating_sub(RETENTION_MS) as i64,
+                    now_ms.saturating_sub(SEEN_NOTICE_RETENTION_MS) as i64,
+                ],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64)),
+            )
+            .map_err(|error| error_for(error.to_string()))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| error_for(error.to_string()))?;
+        Ok(ids)
+    }
 }
 
 fn read_notices(

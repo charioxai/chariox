@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08 / MP-09 / MP-10 / MP-11: both question modes share validation and cards.
 use super::*;
 use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};

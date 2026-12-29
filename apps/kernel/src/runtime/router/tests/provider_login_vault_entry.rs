@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A Vault entry typed into an opencode API-key login by the kernel, through
 //! the public requests and a fake official login program. The dummy key below
 //! must never show in a status, an answer or a log.

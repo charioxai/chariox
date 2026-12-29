@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { assertNotCancelled, raceNotCancelled } from "./browser-controller-actions.mjs";
 
 const DEFAULT_MAX_NODES = 5_000;

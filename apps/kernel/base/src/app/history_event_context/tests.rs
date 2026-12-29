@@ -110,3 +110,71 @@ fn history_context_requires_the_exact_local_session_agent_and_turn() {
         "the worker projection must match the home agent, not just the run ID"
     );
 }
+
+#[test]
+fn external_provider_observed_entry_does_not_inherit_active_chariox_prompt_id() {
+    let mut app =
+        crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(crate::session::CreateSessionRequest::new("home", "home"))
+        .unwrap();
+    let run = RuntimeProviderRun::new(
+        "provider-run-108",
+        &LaunchProviderRequest::new(
+            session.id(),
+            "antigravity",
+            "antigravity",
+            "default",
+            "default",
+        )
+        .with_agent_id(agent.id()),
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "history-context-ext-test".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: vec![],
+            pty_env: Default::default(),
+            pty_env_remove: vec![],
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    app.providers_mut().insert_run_for_test(run);
+    let resolver = HistoryEventContextResolver::new(
+        app.providers.clone(),
+        app.sessions.clone(),
+        app.prompt_state_owner(),
+        app.active_turn_store(),
+        app.agents.clone(),
+        app.provider_run_projection.clone(),
+    );
+    let active_turn = ActiveTurnState::new(
+        session.id().into(),
+        agent.id().into(),
+        "agent-event-active-821430".into(),
+        "provider-run-108".into(),
+    );
+    let observed = crate::history::SessionHistoryEntry::external_provider_observed_with_merge_key(
+        session.id(),
+        Some("provider-run-108"),
+        agent.id(),
+        crate::history::SessionHistoryEntryKind::ProviderOutput,
+        "Old answer from yesterday.",
+        "antigravity",
+        "conv-4d15",
+        Some("external:antigravity:conv-4d15:antigravity:conv-4d15:step:1567".into()),
+        Some("antigravity:conv-4d15:step:1551".into()),
+        Some(1_798_395_744_000),
+    );
+    let context =
+        resolver.resolve_with_overrides(&observed, Default::default(), Some(&active_turn));
+    assert_eq!(
+        context.turn_id.as_deref(),
+        Some("antigravity:conv-4d15:step:1551")
+    );
+    assert_eq!(
+        context.prompt_id, None,
+        "externally observed history entries must not be attributed to the currently active Chariox prompt"
+    );
+}

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use chariox_app_runtime::installation::{Installation, ReleaseMetadata, UpdateRecord};
 

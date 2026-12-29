@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11 Row 1449: an active Mirror2Wheel glide retains viewer scroll ownership across long frame stalls
 // so incoming kernel packets cannot snap back, stash stale deferred scrolls, or cancel remaining wheel travel.

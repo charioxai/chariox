@@ -9,7 +9,7 @@ import { kernelConnectivity, kernelPresenceValue, type KernelConnectivity, type 
 import type { OutlineKernel } from "../navigator/outline.js"
 import type { PersonInbox } from "../notification-center/person-inbox.js"
 import type { KernelId } from "../platform/kernel-link.js"
-import { formatWaitAge, type RoomWaitingOn } from "../room/wait-reason.js"
+import { formatWaitAge, isInternalWaitId, isSubAgentWait, waitTaskDisplayName, type RoomLiveness, type RoomWaitingOn } from "../room/wait-reason.js"
 
 /** Where an agent stands for the person. Working: a turn is active, whatever the agent does in it. Waiting: it ended its turn and is
  * registered for an event the kernel controls (a timer, a wake, a subscription, the person's answer on a card). Blocked: it ended in an
@@ -92,11 +92,30 @@ const stripWaitPrefix = (text: string, prefixes: readonly string[]): string => {
   return text
 }
 
-/** Plain-words wait status with elapsed time for the agents list: "Waiting for <what> · <age>", or "Waiting" when no detail is known. */
+/** Plain-words wait status for the Room sidebar: "Waiting" when waiting only on sub-agents, or "Waiting for <task> · <age>" matching the pane's Waiting row, never leaking internal IDs. */
+export function roomAgentWaitText(liveness: RoomLiveness | null | undefined, fallbackWaitingOn: RoomWaitingOn | null | undefined, now: number): string {
+  const on = liveness?.waitingOn ?? fallbackWaitingOn ?? null
+  if (on && (on.kind === "command_held" || on.kind === "command_paused")) {
+    return waitingForText(on, now)
+  }
+  const events = liveness?.events ?? []
+  if (events.length > 0) {
+    const taskEvents = events.filter(event => !isSubAgentWait(event))
+    if (taskEvents.length > 0) {
+      const first = taskEvents[0]!
+      return `Waiting for ${trimWaitLabel(waitTaskDisplayName(first))} · ${formatWaitAge(now - first.sinceMs)}`
+    }
+    return "Waiting"
+  }
+  return waitingForText(on, now)
+}
+
+/** Plain-words wait status with elapsed time for the agents list: "Waiting for <what> · <age>", or "Waiting" when waiting only on sub-agents or no detail is known. */
 export function waitingForText(waitingOn: RoomWaitingOn | null | undefined, now: number): string {
-  if (!waitingOn || waitingOn.kind === "provider") return "Waiting"
+  if (!waitingOn || waitingOn.kind === "provider" || waitingOn.kind === "sub_agent") return "Waiting"
   const age = formatWaitAge(now - waitingOn.sinceMs)
   const raw = waitingOn.detail?.trim() ?? ""
+  if (isInternalWaitId(raw)) return "Waiting"
   let what: string
   switch (waitingOn.kind) {
     case "background_command":
@@ -108,21 +127,30 @@ export function waitingForText(waitingOn: RoomWaitingOn | null | undefined, now:
     case "command_paused":
       what = `${trimWaitLabel(raw) || "command"} (paused for ${waitingOn.resource ?? "room"})`
       break
-    case "timer":
-      what = trimWaitLabel(stripWaitPrefix(raw, ["timer"])) || "timer"
+    case "timer": {
+      const cleaned = stripWaitPrefix(raw, ["timer"])
+      if (isInternalWaitId(cleaned)) return "Waiting"
+      what = trimWaitLabel(cleaned) || "timer"
       break
-    case "declared":
-      what = trimWaitLabel(stripWaitPrefix(raw, ["wait"])) || "event"
+    }
+    case "declared": {
+      const cleaned = stripWaitPrefix(raw, ["wait"])
+      if (isInternalWaitId(cleaned)) return "Waiting"
+      what = trimWaitLabel(cleaned) || "event"
       break
+    }
     case "card":
       what = trimWaitLabel(raw) || "approval"
       break
     case "tool":
       what = trimWaitLabel(raw) || "tool"
       break
-    case "source":
-      what = raw.startsWith("agent ") ? `reply from ${trimWaitLabel(raw.slice("agent ".length))}` : (trimWaitLabel(raw) || "event")
+    case "source": {
+      const cleaned = stripWaitPrefix(raw, ["watcher", "watch", "job", "task"])
+      if (isInternalWaitId(cleaned)) return "Waiting"
+      what = raw.startsWith("agent ") ? `reply from ${trimWaitLabel(raw.slice("agent ".length))}` : (trimWaitLabel(cleaned) || "event")
       break
+    }
   }
   return `Waiting for ${what} · ${age}`
 }
