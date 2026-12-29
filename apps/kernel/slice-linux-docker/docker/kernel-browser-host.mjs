@@ -4150,9 +4150,9 @@ export class KernelBrowserHost {
     }
     if (command.op === "snapshot") {
       const activeScroll = this.scrolling.get(tab.tab_id);
-      if (activeScroll && activeScroll.document_id === tab.document_id && activeScroll.until > performance.now()) {
+      if (activeScroll && !activeScroll.settled && activeScroll.document_id === tab.document_id && activeScroll.until > performance.now()) {
         await settleTabScroll(this.browser, tab, { signal });
-        this.scrolling.delete(tab.tab_id);
+        activeScroll.settled = true;
       }
       const snapshot = await this.browser.snapshot(binding);
       await rememberCardReferences(this, scope, tab, snapshot);
@@ -4302,7 +4302,7 @@ export class KernelBrowserHost {
         throw error;
       }
       const post = timestamp();
-      if (command.input.kind === 'scroll' && command._display_input === true) this.scrolling.set(tab.tab_id, { document_id: tab.document_id, until: performance.now() + 400 });
+      if (command.input.kind === 'scroll') this.scrolling.set(tab.tab_id, { document_id: tab.document_id, until: performance.now() + 400, settled: command._display_input !== true });
       // MP-08/MP-10: a person's wheel cannot add, close or retarget a Tab; the state events and the next state read do.
       // A viewer's key is the same: no input-lane reconcile (the lane serializes the next key behind it).
       if (historyKey) this.header.invalidate(tab.tab_id);

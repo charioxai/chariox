@@ -231,5 +231,51 @@ test("row 2990: wheel scroll settles before returning across 20 consecutive scro
     await evalJs("window.__keepScrolling = false;");
     assert.ok(capMs < 1500, `continuous scroll must return cleanly at upper limit, took ${Math.round(capMs)}ms`);
     console.log(`ROW2990_CAP_EXIT cap_ms=${Math.round(capMs)}`);
+
+    // 7. Background tab (tab 1 behind tab 2): wheel scroll and target scroll settle accurately without hitting the 500ms/750ms cap.
+    await evalJs("window.scrollTo({ top: 0, behavior: 'instant' });");
+    const tab2 = await host.request({ op: "open", url: "about:blank", ...agent });
+    assert.notEqual(tab2.tab_id, binding.tab_id, "second tab must be distinct so tab 1 is behind it");
+    const vis = await evalJs("({ hidden: document.hidden, state: document.visibilityState })");
+    snap = await host.request({ op: "snapshot", ...binding, ...agent });
+
+    const bgWheelTimes = [];
+    for (let trial = 1; trial <= 5; trial++) {
+      const t0 = performance.now();
+      await host.request({
+        op: "input", ...binding, ...agent, document_id: snap.snapshot.document_id,
+        input: { kind: "scroll", x: 180, y: 200, delta_x: 0, delta_y: 40 },
+      });
+      const elapsed = Math.round((performance.now() - t0) * 10) / 10;
+      bgWheelTimes.push(elapsed);
+      assert.ok(elapsed < 400, `background tab wheel trial ${trial} must not wait for upper limit, took ${elapsed}ms (vis=${JSON.stringify(vis)})`);
+
+      snap = await host.request({ op: "snapshot", ...binding, ...agent });
+      const found = findPoint(snap.snapshot, snap.page_size, refOf(snap.snapshot, "btn-a"));
+      const rect = await rectOf("btn-a");
+      assert.ok(found?.click, `background wheel trial ${trial}: btn-a must be in viewport (${JSON.stringify({ found, rect, vis })})`);
+      assert.ok(Math.abs(found.y - rect.y) <= 2, `background wheel trial ${trial}: find y=${found.y} vs rect y=${rect.y}`);
+      await evalJs("window.__clicked = []");
+      await host.request({ op: "input", ...binding, ...agent, document_id: snap.snapshot.document_id, input: { kind: "click", x: found.click.x, y: found.click.y } });
+      assert.deepEqual(await evalJs("window.__clicked"), ["btn-a"], `background wheel trial ${trial}: must click btn-a`);
+    }
+
+    // Background tab scroll-to-element (`target`)
+    const bgTargetStart = performance.now();
+    await host.request({
+      op: "input", ...binding, ...agent, document_id: snap.snapshot.document_id,
+      input: { kind: "scroll", target: refOf(snap.snapshot, "far-a") },
+    });
+    const bgTargetMs = Math.round((performance.now() - bgTargetStart) * 10) / 10;
+    assert.ok(bgTargetMs < 400, `background tab target scroll must not wait for upper limit, took ${bgTargetMs}ms`);
+    snap = await host.request({ op: "snapshot", ...binding, ...agent });
+    const bgFarFound = findPoint(snap.snapshot, snap.page_size, refOf(snap.snapshot, "far-a"));
+    const bgFarRect = await rectOf("far-a");
+    assert.ok(bgFarFound?.click, "background tab far-a must be clickable after target scroll");
+    assert.ok(Math.abs(bgFarFound.y - bgFarRect.y) <= 2, `background far-a: find y=${bgFarFound.y} vs rect y=${bgFarRect.y}`);
+    await evalJs("window.__clicked = []");
+    await host.request({ op: "input", ...binding, ...agent, document_id: snap.snapshot.document_id, input: { kind: "click", x: bgFarFound.click.x, y: bgFarFound.click.y } });
+    assert.deepEqual(await evalJs("window.__clicked"), ["far-a"]);
+    console.log(`ROW2990_BG_TAB vis=${JSON.stringify(vis)} wheel_ms=${JSON.stringify(bgWheelTimes)} target_ms=${bgTargetMs}`);
   });
 });
