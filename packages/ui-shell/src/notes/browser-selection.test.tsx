@@ -61,7 +61,8 @@ test("row 2925: NotesController.refresh(true) settles and captures even when has
   order.length = 0
   await controller.refresh(true)
   assert.deepEqual(order, ["settleSelection", "capture_selection"])
-  assert.equal(controller.selection?.anchor.quote.exact, "Headline text")
+  const second = controller.selection as { anchor: { quote: { exact: string } } } | null
+  assert.equal(second?.anchor.quote.exact, "Headline text")
 })
 
 test("row 2925: NotesOverlay refreshes immediately when hasSelection flips true or a mirrored iframe emits non-collapsed selectionchange", async t => {

@@ -240,6 +240,11 @@ export class Mirror2Wheel {
     }
     return false
   }
+  /** True while any wheel glide still has remaining travel. */
+  hasActive(): boolean {
+    for (const glide of this.glides.values()) if (glide.el.isConnected) return true
+    return false
+  }
   // Ends every glide at its target and names the scrollers it moved: a wheel step the kernel's page takes must find them where
   // the steps before it would have left them.
   settle(): Element[] {

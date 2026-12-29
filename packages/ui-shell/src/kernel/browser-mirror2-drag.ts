@@ -4,7 +4,7 @@
 export type MirrorPageDrag = { kind: 'drag'; x: number; y: number; to_x: number; to_y: number }
 
 const DRAG_CURSOR = /^(?:move|grab|grabbing|all-scroll|col-resize|row-resize|ns-resize|ew-resize|nesw-resize|nwse-resize|[ns]?[ew]-resize|[ns]-resize)$/
-const WIDGET_TARGET = 'canvas,img,video,[role="slider"],[role="scrollbar"]'
+const WIDGET_TARGET = 'button,canvas,img,video,[role="slider"],[role="scrollbar"]'
 const userSelect = (style: CSSStyleDeclaration | undefined): string => style?.userSelect || style?.getPropertyValue('-webkit-user-select') || ''
 
 const FOCUSABLE = 'a[href],area[href],button:not(:disabled),input:not(:disabled):not([type="hidden"]),select:not(:disabled),textarea:not(:disabled),details>summary:first-of-type,[contenteditable]:not([contenteditable="false"])'

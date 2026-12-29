@@ -402,7 +402,8 @@ test("row 2925: clearing a window selection does not dismiss that anchor when th
         selectNode(doc, "#note-line")
         doc.dispatchEvent(new doc.defaultView!.Event("selectionchange"))
         await new Promise(resolve => setTimeout(resolve, 10))
-        assert.equal(controller.selection?.anchor.quote.exact, "Repeatable line", "re-marking the same text with the keyboard must show Leave a note again")
+        const remarked = controller.selection as { anchor: { quote: { exact: string } } } | null
+        assert.equal(remarked?.anchor.quote.exact, "Repeatable line", "re-marking the same text with the keyboard must show Leave a note again")
       } finally {
         unmount()
         controller.dispose()

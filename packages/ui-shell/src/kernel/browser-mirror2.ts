@@ -1976,12 +1976,32 @@ export class BrowserMirror2Renderer {
       ? { kind: 'selection', anchor_id: last.id, anchor_offset: end, focus_id: first.id, focus_offset: start }
       : { kind: 'selection', anchor_id: first.id, anchor_offset: start, focus_id: last.id, focus_offset: end }
   }
+  private caretPointAt(doc: Document, x: number, y: number): { node: Node; offset: number } | null {
+    const roots = this.docShadowRoots(doc)
+    const caretDoc = doc as Document & {
+      caretPositionFromPoint?: (x: number, y: number, options?: { shadowRoots?: ShadowRoot[] }) => { offsetNode: Node | null; offset: number } | null
+    }
+    const pos = roots.length ? caretDoc.caretPositionFromPoint?.(x, y, { shadowRoots: roots }) : caretDoc.caretPositionFromPoint?.(x, y)
+    let node: Node | null | undefined = pos?.offsetNode
+    let offset = pos?.offset ?? 0
+    if (!node) {
+      const range = doc.caretRangeFromPoint?.(x, y)
+      node = range?.startContainer
+      offset = range?.startOffset ?? 0
+    }
+    if (!node || !node.isConnected || this.isMaskedNode(node)) return null
+    return { node, offset }
+  }
   private syncSelection(doc: Document | null, force = false): void {
     if (doc && this.kept.size > 0 && !this.materializeRequested && this.selectionNearDeferred(doc)) this.requestFullMirror()
     const action = this.selectedText(doc)
     if (!action) { this.selectionFailure = false; return }
     this.selectionDoc = doc
-    if (force || JSON.stringify(action) !== this.selectionSent) this.enqueue(action)
+    if (force || JSON.stringify(action) !== this.selectionSent) {
+      // Row 2925: flush pending local scroll in place (no jump) ahead of selection so the kernel captures the visible box.
+      if (this.scrollTargets.size > 0 || this.wheel.hasActive()) this.arrestLocalScroll()
+      this.enqueue(action)
+    }
   }
   private isMaskedNode(node: Node | null | undefined): boolean {
     for (let cur: Node | null | undefined = node, depth = 0; cur && depth < 512; depth++) {
@@ -2409,7 +2429,7 @@ export class BrowserMirror2Renderer {
     // A click that ends a text drag selects; it is not forwarded as a click.
     // its target's box is read at the press, while layout is clean from the press's hit test; read at
     // the click it forces the style and layout the press dirtied (focus, :active; 5-6 ms on a large page) ahead of the input.
-    let origin: { x: number; y: number } | null = null, dragged = false, pressed: { el: Element; box: DOMRect; interactive: Element | null } | null = null, nativePress: { x: number; y: number } | null = null, activePointerId: number | null = null
+    let origin: { x: number; y: number } | null = null, dragged = false, pressed: { el: Element; box: DOMRect; interactive: Element | null } | null = null, nativePress: { x: number; y: number } | null = null, activePointerId: number | null = null, linkDragAnchor: { node: Node; offset: number } | null = null
     let mousePress = false, mousePressTimer: ReturnType<typeof setTimeout> | undefined
     const clearMousePress = (): void => { if (mousePressTimer !== undefined) { clearTimeout(mousePressTimer); mousePressTimer = undefined }; mousePress = false }
     const flushPointerFocus = (): void => { const id = this.pointerFocus; this.pointerFocus = null; if (id && !this.disposed) { this.focusSent = id; this.enqueue({ kind: 'focus', node_id: id }) } else if (!this.disposed) this.settleFocus() }
@@ -2437,16 +2457,27 @@ export class BrowserMirror2Renderer {
       return !panX && !panY
     }
     const dragSlop = (e: PointerEvent): number => e.pointerType === 'touch' ? 12 : 4
+    const extendLinkDragSelection = (e: PointerEvent): void => {
+      if (!linkDragAnchor) return
+      const cur = this.caretPointAt(doc, e.clientX, e.clientY)
+      if (!cur || !linkDragAnchor.node.isConnected) return
+      try { doc.getSelection()?.setBaseAndExtent(linkDragAnchor.node, linkDragAnchor.offset, cur.node, cur.offset) } catch { /* detached/cross-doc */ }
+    }
     const finishPrimary = (e: PointerEvent): void => {
       activePointerId = null
       const from = nativePress; nativePress = null
       if (from && origin && Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > dragSlop(e)) {
         const to = pageDragPoint(doc, this.frame, e.clientX, e.clientY)
-        e.preventDefault(); dragged = true; pressed = null; this.pointerFocus = null; this.releasePointer(); origin = null
+        e.preventDefault(); dragged = true; pressed = null; this.pointerFocus = null; linkDragAnchor = null; this.releasePointer(); origin = null
         setTimeout(() => { dragged = false }, 0)
         if (to) this.enqueue({ kind: 'drag', x: from.x, y: from.y, to_x: to.x, to_y: to.y })
         return
       }
+      if (linkDragAnchor && origin && Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > dragSlop(e)) {
+        dragged = true
+        extendLinkDragSelection(e)
+      }
+      linkDragAnchor = null
       this.syncSelection(doc); this.syncRange(); this.releasePointer(); origin = null
       setTimeout(() => { dragged = false; if (!mousePress) flushPointerFocus() }, 0)
     }
@@ -2471,6 +2502,15 @@ export class BrowserMirror2Renderer {
       pressed = hit ? { el: hit.el, box: hit.el.getBoundingClientRect(), interactive: interactiveOf(hit.el) } : null
       const wantsDrag = hit && (e.pointerType === 'touch' ? touchDrags(hit.el) : forwardsDrag(doc, hit.el, e.clientX, e.clientY))
       nativePress = wantsDrag ? pageDragPoint(doc, this.frame, e.clientX, e.clientY) : null
+      // Row 2925: Chromium blocks native text selection on mousedown inside <a href> even with user-drag: none;
+      // remember the caret anchor so drags > dragSlop across a link select text while 0-3px clicks still open it.
+      linkDragAnchor = !nativePress && e.pointerType === 'mouse' && !e.shiftKey && hit
+        && composedClosest(hit.el, 'a[href]')
+        && !composedClosest(hit.el, 'input,textarea,select,button,[contenteditable]:not([contenteditable="false"])')
+        && doc.defaultView?.getComputedStyle(hit.el).userSelect !== 'none'
+        ? this.caretPointAt(doc, e.clientX, e.clientY)
+        : null
+      if (!nativePress && this.wheel.hasActive()) this.arrestLocalScroll()
       const place = e.pointerType === 'touch' || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey ? null : pageDragPoint(doc, this.frame, e.clientX, e.clientY)
       this.pressedAt = place ? { ...place, screenX: e.screenX, screenY: e.screenY, view: doc.defaultView } : undefined
       // Row 1448: the button is down and a click may follow. The kernel's page gets the pointer's place now, as an ordinary
@@ -2508,7 +2548,7 @@ export class BrowserMirror2Renderer {
       const e = event as PointerEvent, pid = e.pointerId ?? 0
       if (activePointerId !== null && pid !== activePointerId) return
       clearMousePress()
-      activePointerId = null; this.releasePointer(); origin = null; nativePress = null; this.pointerFocus = null; pressed = null; dragged = false
+      activePointerId = null; this.releasePointer(); origin = null; nativePress = null; this.pointerFocus = null; pressed = null; dragged = false; linkDragAnchor = null
     })
     const frameCursor = (e: PointerEvent, hit: ReturnType<typeof element>): void => {
       if (this.frameCursor) this.pointFrameCursor(hit && this.records.get(hit.id)?.tag === 'iframe' ? hit.el as HTMLElement : null, doc, e)
@@ -2525,7 +2565,10 @@ export class BrowserMirror2Renderer {
       frameCursor(e, hit)
       // Mouse button chord: releasing the primary button while another button stays held emits pointermove with buttons & 1 === 0.
       if (activePointerId !== null && pid === activePointerId && e.pointerType !== 'touch' && (e.buttons & 1) === 0) { finishPrimary(e); return }
-      if (activePointerId !== null && pid === activePointerId && origin && (e.buttons & 1) && Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > dragSlop(e)) dragged = true
+      if (activePointerId !== null && pid === activePointerId && origin && (e.buttons & 1) && Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > dragSlop(e)) {
+        dragged = true
+        if (linkDragAnchor) extendLinkDragSelection(e)
+      }
       hover(e, hit)
     })
     // Row 2564: when the page changes under a resting pointer outside active local wheel scrolling, Chrome reports
