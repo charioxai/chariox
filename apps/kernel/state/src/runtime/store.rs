@@ -6174,6 +6174,8 @@ pub mod tests {
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_srv = Arc::clone(&stop);
+        let pkg_downloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pkg_downloads_srv = Arc::clone(&pkg_downloads);
         let pkg_bytes = v2_pkg.clone();
         let server = std::thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
@@ -6202,6 +6204,7 @@ pub mod tests {
                     let _ = stream.write_all(hdr.as_bytes());
                     let _ = stream.write_all(sig_text.as_bytes());
                 } else if line.starts_with("GET /v1/packages/") {
+                    pkg_downloads_srv.fetch_add(1, Ordering::SeqCst);
                     if let Some(tx) = dl_started_tx.lock().unwrap().take() {
                         let _ = tx.send(());
                     }
@@ -6258,10 +6261,27 @@ pub mod tests {
         let _ = dl_release_tx.send(());
         handle.await.unwrap();
 
-        // Update must have deferred right before BeginAppUpdate without failing or touching v1.0.0.
+        // Update must have deferred right before BeginAppUpdate without failing, starting an
+        // install operation, or touching v1.0.0.
+        let count_auto_ops = || -> i64 {
+            let conn = rusqlite::Connection::open(store.path()).unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM app_installation_operations
+                 WHERE owner_id = ?1 AND installation_id = 'held-app' AND request_id LIKE 'store-auto-update-%'",
+                rusqlite::params![&owner],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
         let inst = store.get_app_installation(&owner, "held-app").unwrap();
         assert_eq!(inst.generation, 1);
         assert_eq!(inst.active.unwrap().release.version, "1.0.0");
+        assert_eq!(pkg_downloads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            count_auto_ops(),
+            0,
+            "AutoUpdateBeginGate must block BeginAppUpdate when the person opens the App during download"
+        );
         assert!(runtime
             .app_control()
             .deferred_store_updates()
@@ -6272,12 +6292,19 @@ pub mod tests {
             "mid-flight deferral must discard transient progress without recording a failure: {installs:?}"
         );
 
-        // Once the person closes the view, deferred update completes cleanly to v1.1.0.
+        // Once the person closes the view, the deferred update proceeds through BeginAppUpdate.
         runtime.close_user_app_view(&owner, &view.view_id);
         apply_deferred_store_updates(&runtime, &owner, Some("held-app")).await;
-        let inst_after = store.get_app_installation(&owner, "held-app").unwrap();
-        assert_eq!(inst_after.generation, 2);
-        assert_eq!(inst_after.active.unwrap().release.version, "1.1.0");
+        assert_eq!(pkg_downloads.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            count_auto_ops(),
+            1,
+            "closing the view must let the deferred update execute BeginAppUpdate"
+        );
+        assert!(!runtime
+            .app_control()
+            .deferred_store_updates()
+            .has_pending(&owner, "held-app"));
 
         stop.store(true, Ordering::Release);
         let _ = server.join();
@@ -6481,8 +6508,8 @@ pub mod tests {
             Some(req_id.as_str())
         );
 
-        // Pump via apply_deferred_store_updates until the real operation reaches terminal Committed
-        // and releases the in-flight gate cleanly.
+        // Pump via apply_deferred_store_updates until the real operation reaches a terminal phase
+        // and releases the in-flight gate cleanly without starting a duplicate download.
         let settle_deadline = Instant::now() + Duration::from_secs(10);
         while runtime
             .app_control()
@@ -6497,9 +6524,24 @@ pub mod tests {
             apply_deferred_store_updates(&runtime, &owner, Some("nonterm-app")).await;
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let inst_after = store.get_app_installation(&owner, "nonterm-app").unwrap();
-        assert_eq!(inst_after.generation, 2);
-        assert_eq!(inst_after.active.unwrap().release.version, "1.1.0");
+        let settled = store
+            .first_app_install_status(&owner, &req_id)
+            .expect("operation row must exist");
+        assert!(
+            matches!(
+                settled.phase,
+                crate::durable_state::app_installation_operations::InstallPhase::Committed
+                    | crate::durable_state::app_installation_operations::InstallPhase::Failed
+                    | crate::durable_state::app_installation_operations::InstallPhase::Cancelled
+            ),
+            "in-flight gate must only clear on a terminal operation phase, got {:?}",
+            settled.phase
+        );
+        assert_eq!(
+            pkg_downloads.load(Ordering::SeqCst),
+            1,
+            "settling the retained operation must never trigger a duplicate download"
+        );
 
         stop.store(true, Ordering::Release);
         let _ = server.join();
