@@ -35,7 +35,7 @@ import { BrowserContextMenu, type BrowserContextMenuActions, type BrowserContext
 const placeholderCounts = new WeakMap<HTMLElement, number>()
 
 /** Renders a `.kernel-browser-page-placeholder` and toggles `data-has-placeholder` on its enclosing `.kernel-browser-page` so styles avoid `:has()`. */
-export const BrowserPagePlaceholder = memo(function BrowserPagePlaceholder({ className, role, children }: { readonly className?: string; readonly role?: string; readonly children?: ReactNode }) {
+export const BrowserPagePlaceholder = memo(function BrowserPagePlaceholder({ className, role, heldAfterCrash, children }: { readonly className?: string; readonly role?: string; readonly heldAfterCrash?: boolean; readonly children?: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     const page = ref.current?.closest<HTMLElement>(".kernel-browser-page")
@@ -53,7 +53,7 @@ export const BrowserPagePlaceholder = memo(function BrowserPagePlaceholder({ cla
       }
     }
   }, [])
-  return <div ref={ref} className={className ? `kernel-browser-page-placeholder ${className}` : "kernel-browser-page-placeholder"} role={role}>{children}</div>
+  return <div ref={ref} className={className ? `kernel-browser-page-placeholder ${className}` : "kernel-browser-page-placeholder"} role={role} data-held-after-crash={heldAfterCrash ? "true" : undefined}>{children}</div>
 })
 
 // The native window takes even sizes (video needs them), so the mirror is laid out at that same even size.

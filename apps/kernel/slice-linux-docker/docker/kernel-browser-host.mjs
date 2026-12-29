@@ -1671,8 +1671,8 @@ export class KernelBrowserHost {
         ...this.header.read(tab),
         ...(this.deferredRestoreTabs.has(tab.tab_id) ? { url: this.deferredRestoreTabs.get(tab.tab_id).url, title: this.deferredRestoreTabs.get(tab.tab_id).title || this.deferredRestoreTabs.get(tab.tab_id).url } : {}),
         ...(this.webBotAuthRestoreUrls.has(tab.tab_id) ? { title: "Web Bot Auth restore requires an agent to resume this tab" } : {}),
-        ...(this.quarantinedRestoreUrls.has(tab.tab_id) ? { title: "Tab held back after browser crash (reload to restore)" } : {}),
-        ...(this.browser?.rendererRecovery?.isQuarantined?.(target_id) ? { title: "Tab crashed repeatedly (reload or navigate to restore)" } : {}),
+        ...(this.quarantinedRestoreUrls.has(tab.tab_id) ? { title: "Tab held back after browser crash (reload to restore)", held_after_crash: true } : {}),
+        ...(this.browser?.rendererRecovery?.isQuarantined?.(target_id) ? { title: "Tab crashed repeatedly (reload or navigate to restore)", held_after_crash: true } : {}),
       })), dialogs, viewport:this.viewport(), chrome_window: this.chromeWindow(),
       // MP-11: whether Chromium's managed policies apply, or only the kernel's CDP lockdown layer.
       browser_lockdown: this.chromium?.policy ?? null }, this.protection.values);
@@ -3818,7 +3818,7 @@ export class KernelBrowserHost {
     const hasAccelModifier = command.op === 'input' && typeof command.input?.modifiers === 'number' && (command.input.modifiers & 6) !== 0;
     const isReloadKey = inputKey === 'BrowserReload' || inputKey === 'F5'
       || (typeof inputKey === 'string' && inputKey.toLowerCase() === 'r' && hasAccelModifier);
-    const crashedTab = (command.op === 'navigate' || isReloadKey)
+    const crashedTab = (command.op === 'navigate' || command.op === 'snapshot' || isReloadKey)
       && command.generation === this.generation
       && this.tabs.has(command.tab_id)
       && this.browser?.rendererRecovery?.crashed?.has(this.tabs.get(command.tab_id).target_id);
@@ -4115,6 +4115,7 @@ export class KernelBrowserHost {
       const wasDeferred = this.webBotAuthRestoreUrls.delete(tab.tab_id);
       const wasDeferredBg = this.deferredRestoreTabs.delete(tab.tab_id);
       const wasQuarantined = this.quarantinedRestoreUrls.delete(tab.tab_id);
+      this.browser?.rendererRecovery?.clearQuarantine?.(tab.target_id);
       if (!(wasDeferredBg && requestedUrl === "about:blank")) this.savedFavicons.delete(tab.tab_id);
       this.pendingRestoreUrls.delete(tab.tab_id);
       if ((wasQuarantined || wasDeferredBg) && requestedUrl === "about:blank") {
@@ -4149,8 +4150,21 @@ export class KernelBrowserHost {
       return this.observe(await saveResource(this, tab, command, signal), tab, scope);
     }
     if (command.op === "snapshot") {
-      const snapshot = await this.browser.snapshot(binding);
-      await rememberCardReferences(this, scope, tab, snapshot);
+      const quarantinedRestore = this.quarantinedRestoreUrls.has(tab.tab_id);
+      const rendererQuarantined = Boolean(this.browser?.rendererRecovery?.isQuarantined?.(tab.target_id));
+      const heldAfterCrash = quarantinedRestore || rendererQuarantined;
+      const baseSnapshot = rendererQuarantined
+        ? { url: tab.url, title: "Tab crashed repeatedly (reload or navigate to restore)", document_id: tab.document_id, nodes: [] }
+        : await this.browser.snapshot(binding);
+      const snapshot = heldAfterCrash
+        ? {
+            ...baseSnapshot,
+            ...(quarantinedRestore ? { title: "Tab held back after browser crash (reload to restore)" } : {}),
+            held_after_crash: true,
+            message: "This page closed unexpectedly. Reload to open it again.",
+          }
+        : baseSnapshot;
+      if (!rendererQuarantined) await rememberCardReferences(this, scope, tab, snapshot);
       const page = this.pageSize(tab.tab_id);
       const openerLost = this.openerLostOnRestart(tab);
       const savedOpener = openerLost ? this.restoredOpenerId(tab.tab_id) : null;
@@ -4159,6 +4173,7 @@ export class KernelBrowserHost {
         tab_id: tab.tab_id,
         snapshot,
         page_size: { css_width: page.width, css_height: page.height },
+        ...(heldAfterCrash ? { held_after_crash: true } : {}),
         ...(openerLost ? {
           opener_lost_on_restart: true,
           ...(savedOpener && this.tabs.has(savedOpener) ? { opener_tab_id: savedOpener } : {}),
@@ -4180,6 +4195,7 @@ export class KernelBrowserHost {
       }
       if (isReloadKey && this.browser?.rendererRecovery?.crashed?.has(tab.target_id)) {
         await this.browser.manageHistory({ target_id: tab.target_id, document_id: tab.document_id, action: 'reload' }, { signal });
+        this.browser?.rendererRecovery?.clearQuarantine?.(tab.target_id);
         return this.observe(await this.reconcile(), null, scope);
       }
       const at = timestamp();

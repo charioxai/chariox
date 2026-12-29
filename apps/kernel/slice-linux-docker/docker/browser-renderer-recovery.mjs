@@ -23,6 +23,12 @@ export class BrowserRendererRecovery {
   isQuarantined(targetId) {
     return this.crashed.get(targetId)?.quarantined === true;
   }
+  clearQuarantine(targetId) {
+    const entry = this.crashed.get(targetId);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this.crashed.delete(targetId);
+  }
   quarantine(targetId, entry, reason) {
     clearTimeout(entry.timer);
     entry.timer = null;
