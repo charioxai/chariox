@@ -191,7 +191,7 @@ fn browser_password_save_rollback_preserves_shared_value_observation_protection(
                 .runtime_state()
                 .home_runtime_secret_service()
                 .unwrap();
-            let registry = router.runtime_state().home_credential_registry();
+            let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
             let existing_entry = crate::config::UserCredentialConfig {
                 id: existing_id.into(),
                 description: Some("other.example.test (alice)".into()),
@@ -205,7 +205,7 @@ fn browser_password_save_rollback_preserves_shared_value_observation_protection(
             };
             registry.upsert(existing_entry).unwrap();
             service
-                .put_vault_secret(existing_id, INVENTED_PASSWORD)
+                .set_vault_secret(existing_id, INVENTED_PASSWORD)
                 .unwrap();
 
             let scope = crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key(
@@ -290,7 +290,7 @@ fn browser_password_save_rollback_preserves_single_field_protection_with_differe
                 .runtime_state()
                 .home_runtime_secret_service()
                 .unwrap();
-            let registry = router.runtime_state().home_credential_registry();
+            let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
             let card_entry = crate::config::UserCredentialConfig {
                 id: card_id.into(),
                 description: Some("Payment card".into()),
@@ -304,7 +304,7 @@ fn browser_password_save_rollback_preserves_single_field_protection_with_differe
             };
             registry.upsert(card_entry).unwrap();
             service
-                .put_vault_secret(
+                .set_vault_secret(
                     card_id,
                     &format!(r#"{{"number":"4111-1111","holder":"{INVENTED_PASSWORD}"}}"#),
                 )
