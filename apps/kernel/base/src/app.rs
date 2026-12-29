@@ -1684,7 +1684,8 @@ mod tests {
         let outbound_root = config
             .private_runtime_state_root()
             .join("managed-context-outbound");
-        std::fs::create_dir_all(&outbound_root).expect("create outbound root");
+        crate::managed_context::outbound_service::create_private_directory(&outbound_root)
+            .expect("create outbound root");
         let unresolved = outbound_root.join("bad.entry");
         std::fs::write(&unresolved, b"keep-old-artifact").expect("seed unresolved entry");
 
