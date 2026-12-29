@@ -134,7 +134,7 @@ impl AppPackagePreparation {
             {
                 return NodeRuntime::open(&worker, &node)
                     .err()
-                    .map(|_| NodeRuntime::unavailable(&worker, true));
+                    .and_then(|err| NodeRuntime::unavailable_for_error(&err, &worker, true));
             }
         }
         NodeRuntime::unavailable_beside_kernel()

@@ -326,6 +326,7 @@ pub fn aot_error_code(error: &AotError) -> &'static str {
     match error {
         AotError::Integrity => "app_aot_integrity",
         AotError::Incompatible => "app_aot_incompatible",
+        AotError::Compile(stderr) if stderr.contains("APP_SANDBOX_") => "app_wasm_containment",
         AotError::Compile(_) => "app_aot_compile",
         AotError::Busy => "app_aot_busy",
         AotError::Limit => "app_aot_limit",
