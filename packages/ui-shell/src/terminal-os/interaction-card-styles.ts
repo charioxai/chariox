@@ -6,7 +6,7 @@ export const interactionCardStyles = `
 .terminal-os .signin-card-title { margin: 0 0 calc(var(--density-pad-block) * 0.75); font-weight: 600; line-height: 1.3; color: var(--ink); overflow-wrap: anywhere; }
 .terminal-os .signin-card-subtitle { margin: 0 0 calc(var(--density-gap) * 1.5); line-height: 1.45; color: var(--muted); overflow-wrap: anywhere; }
 .terminal-os .interaction-problem { margin: 0 0 var(--density-gap); color: var(--danger); font-weight: 500; line-height: 1.35; }
-.terminal-os .interaction-field-error { display: block; margin-top: 2px; color: var(--danger); font-weight: 500; line-height: 1.3; }
+.terminal-os .interaction-field-error { display: block; margin-top: calc(var(--density-pad-block) / 2); color: var(--danger); font-weight: 500; line-height: 1.3; }
 /* Row 655: a card's choices (Done, Cancel, Done in browser) never scroll out of view: long text scrolls inside the card. */
 .terminal-os [data-interaction-detail] :is(.dialog-actions, .work-editor-actions) { position: sticky; bottom: 0; z-index: var(--z-raised); background: var(--paper); }
 .terminal-os [data-interaction-detail][data-signin-card] .dialog-actions { background: transparent; border-top: 0; padding-top: var(--density-gap); }
