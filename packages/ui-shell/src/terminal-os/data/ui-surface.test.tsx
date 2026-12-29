@@ -304,3 +304,22 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
   assert.equal(dom.window.document.querySelector("[data-reload-notice]"), null, "notice clears once surface registers")
   assert.equal(dom.window.sessionStorage.getItem(guardKey), null, "reload guard clears once surface registers")
 })
+
+test("Row 2916: ReloadNotice marks its parent .shell with data-reload-notice while mounted and clears it on unmount", async t => {
+  const dom = new JSDOM('<!doctype html><html><body><div class="shell variant-a"></div></body></html>', { url: "https://chariox.test/" })
+  const prev = { window: globalThis.window, document: globalThis.document, HTMLElement: globalThis.HTMLElement }
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement })
+  const shell = dom.window.document.querySelector<HTMLDivElement>(".shell")!
+  const root = createRoot(shell)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    Object.assign(globalThis, prev)
+    dom.window.close()
+  })
+  await act(async () => { root.render(<ReloadNotice names="studio" onReload={() => {}} onDismiss={() => {}} />) })
+  assert.equal(shell.dataset.reloadNotice, "true", "mounting ReloadNotice inside .shell must open the dedicated notice row")
+  assert.ok(shell.querySelector(".reload-notice[data-reload-notice='true']"))
+  assert.equal(shell.querySelector(".toast"), null, "ReloadNotice must not render as an overlaying .toast")
+  await act(async () => { root.render(null) })
+  assert.equal(shell.dataset.reloadNotice, undefined, "unmounting ReloadNotice must clear data-reload-notice on .shell")
+})
