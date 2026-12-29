@@ -162,11 +162,17 @@ test("row 1814: provider account login input uses SecretKeyInput with one-tap Pa
   await act(async () => { toggleBtn!.click() })
   assert.equal(inputEl!.type, "text", "Show button reveals key")
 
-  const form = document.querySelector<HTMLFormElement>("[data-account-login] form.settings-account-input")!
-  await act(async () => { form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  const footer = document.querySelector<HTMLElement>("[data-account-login] footer.dialog-actions")
+  assert.ok(footer, "dialog actions footer rendered")
+  const footerLabels = [...footer!.querySelectorAll<HTMLButtonElement>("button")].map(btn => btn.textContent?.trim())
+  assert.deepEqual(footerLabels, ["Cancel", "Send"], "Cancel and Send must sit together in footer.dialog-actions in Cancel, Send order")
+  assert.equal(document.querySelector("[data-account-login] form.settings-account-input .settings-account-send"), null, "Send must not hang alone inside the input form")
+
+  const sendBtn = footer!.querySelector<HTMLButtonElement>(".settings-account-send")!
+  await act(async () => { sendBtn.click() })
   await settle()
 
-  assert.deepEqual(sentInputs, [longKey], "submitting sends the exact pasted key")
+  assert.deepEqual(sentInputs, [longKey], "clicking Send in footer sends the exact pasted key")
   assert.equal(inputEl!.value, "", "field clears after sending")
 
   assert.match(settingsAccountsStyles, /\.settings-account-input\s*\{[^}]*flex-wrap:\s*wrap;/, "settings-account-input wraps cleanly on phone")
