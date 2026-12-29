@@ -350,6 +350,11 @@ impl KernelRuntimeState {
                             ..
                         }
                 );
+                let _copy_cleanup_guard = if removed_workflow_publications.is_empty() {
+                    None
+                } else {
+                    Some(self.owned.deployment_copy_cleanup_lock.lock().await)
+                };
                 let event_store = owned.workflow_design_events.clone();
                 let mut result = owned
                     .workflow_apply_design_op(
@@ -364,7 +369,7 @@ impl KernelRuntimeState {
                     });
                 if result.is_ok() && !removed_workflow_publications.is_empty() {
                     if let Err(error) = Box::pin(
-                        super::workflow_publication_runtime_lifecycle::delete_deployment_copies_for_publications(
+                        super::workflow_publication_runtime_lifecycle::delete_deployment_copies_for_publications_locked(
                             &self,
                             &session_id,
                             &removed_workflow_publications,
@@ -375,6 +380,7 @@ impl KernelRuntimeState {
                         result = Err(error);
                     }
                 }
+                drop(_copy_cleanup_guard);
                 if result.is_ok() && wakes_queue {
                     self.spawn_workflow_prompt_dispatches(
                         owned.workflow_maybe_start_next_queued_prompt(&session_id),

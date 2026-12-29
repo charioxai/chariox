@@ -2263,17 +2263,41 @@ pub async fn delete_deployment_copies_for_publications(
     source_session_id: &str,
     publications: &[(String, String)],
 ) -> Result<(), DaemonError> {
+    let _guard = runtime_state
+        .owned
+        .deployment_copy_cleanup_lock
+        .lock()
+        .await;
+    delete_deployment_copies_for_publications_locked(runtime_state, source_session_id, publications)
+        .await
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+pub async fn delete_deployment_copies_for_publications_locked(
+    runtime_state: &KernelRuntimeState,
+    source_session_id: &str,
+    publications: &[(String, String)],
+) -> Result<(), DaemonError> {
     for (_, publication_id) in publications {
         let process_key = publication_runtime_process_key(source_session_id, publication_id);
         let _ = stop_publication_runtime(runtime_state, &process_key).await;
     }
     runtime_state
-        .delete_deployment_copies_for_publications(publications)
+        .delete_deployment_copies_for_publications_locked(publications)
         .await
 }
 
 #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub async fn delete_deployment_copies_for_publications(
+    _runtime_state: &KernelRuntimeState,
+    _source_session_id: &str,
+    _publications: &[(String, String)],
+) -> Result<(), DaemonError> {
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+pub async fn delete_deployment_copies_for_publications_locked(
     _runtime_state: &KernelRuntimeState,
     _source_session_id: &str,
     _publications: &[(String, String)],

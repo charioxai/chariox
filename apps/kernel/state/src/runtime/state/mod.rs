@@ -876,6 +876,12 @@ pub struct KernelRuntimeOwnedState {
     pub agent_trigger_gateways: agent_trigger_gateway::AgentTriggerGatewayStore,
     pub workflow_publication_runtimes:
         crate::runtime::state::workflow_publication_runtime_lifecycle::WorkflowPublicationRuntimeProcessStore,
+    /// Serializes explicit deployment-copy deletion against background orphan reconciliation so
+    /// the maintenance pump never races with `DeleteSession`, `DeleteProject`, or `WorkflowRemove`.
+    pub deployment_copy_cleanup_lock: Arc<tokio::sync::Mutex<()>>,
+    /// True at kernel start and whenever a deployment-copy storage purge fails; cleared once
+    /// startup/orphan reconciliation confirms no deleted deployment copy has remaining storage.
+    pub deleted_deployment_copy_purge_pending: Arc<std::sync::atomic::AtomicBool>,
     pub project_environment_setups: Arc<crate::project_environment::SetupRuns>,
     pub environment_operations: Arc<crate::project_environment::EnvironmentOperations>,
     pub environment_operation_changes: crate::project_environment::OperationChanges,
@@ -2015,6 +2021,10 @@ impl KernelRuntimeState {
                 agent_trigger_gateways: Default::default(),
                 workflow_publication_runtimes:
                     crate::runtime::state::workflow_publication_runtime_lifecycle::WorkflowPublicationRuntimeProcessStore::default(),
+                deployment_copy_cleanup_lock: Arc::new(tokio::sync::Mutex::new(())),
+                deleted_deployment_copy_purge_pending: Arc::new(
+                    std::sync::atomic::AtomicBool::new(true),
+                ),
                 project_environment_setups: crate::project_environment::SetupRuns::new(
                     &config.private_runtime_state_root(),
                     environment_operation_changes.clone(),

@@ -239,9 +239,58 @@ impl KernelRuntimeState {
         sources: &BTreeMap<(String, String), Option<String>>,
         existing_sources: &BTreeSet<(String, String)>,
     ) {
+        // Non-blocking try_lock: if an explicit delete (`DeleteSession`, `DeleteProject`, or
+        // `WorkflowRemove`) is already cleaning up deployment copies, skip this maintenance tick
+        // instead of racing on App uninstalls or copy sessions (and never block the pump).
+        let Ok(_guard) = self.owned.deployment_copy_cleanup_lock.try_lock() else {
+            return;
+        };
         let mut to_retire: BTreeSet<(String, String)> = BTreeSet::new();
         let mut deleted_source_publications: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut sessions = self.owned.session_store.read().list_all_sessions();
+        let collect_session =
+            |session: &crate::session::RuntimeSession,
+             to_retire: &mut BTreeSet<(String, String)>,
+             deleted_source_publications: &mut BTreeSet<(String, String)>| {
+                let owner = session.owner_user_id().to_owned();
+                let is_ended = session.status() == crate::session::SessionStatus::Ended;
+                for publication in session.workflow_publications() {
+                    let Some(materialization) = publication.runtime_materialization() else {
+                        continue;
+                    };
+                    let Some((deployment, _release)) = materialization
+                        .key
+                        .strip_prefix(COPY_KEY_PREFIX)
+                        .and_then(|rest| rest.rsplit_once(':'))
+                    else {
+                        continue;
+                    };
+                    let source_key = (owner.clone(), publication.id().to_owned());
+                    if !existing_sources.contains(&source_key) {
+                        deleted_source_publications.insert(source_key);
+                        continue;
+                    }
+                    if is_ended {
+                        continue;
+                    }
+                    let kept = match sources.get(&source_key) {
+                        Some(None) => true,
+                        Some(Some(bound)) => bound == deployment,
+                        None => false,
+                    };
+                    if !kept {
+                        to_retire.insert((owner.clone(), deployment.to_owned()));
+                    }
+                }
+            };
+        {
+            let store = self.owned.session_store.read();
+            for session in store
+                .all_session_refs()
+                .filter(|session| session.is_hidden())
+            {
+                collect_session(session, &mut to_retire, &mut deleted_source_publications);
+            }
+        }
         let ended = match self.owned.session_store.ended_sessions() {
             Ok(ended) => ended,
             Err(error) => {
@@ -255,42 +304,15 @@ impl KernelRuntimeState {
                 return;
             }
         };
-        sessions.extend(ended);
-        for session in sessions.into_iter().filter(|session| session.is_hidden()) {
-            let owner = session.owner_user_id().to_owned();
-            let is_ended = session.status() == crate::session::SessionStatus::Ended;
-            for publication in session.workflow_publications() {
-                let Some(materialization) = publication.runtime_materialization() else {
-                    continue;
-                };
-                let Some((deployment, _release)) = materialization
-                    .key
-                    .strip_prefix(COPY_KEY_PREFIX)
-                    .and_then(|rest| rest.rsplit_once(':'))
-                else {
-                    continue;
-                };
-                let source_key = (owner.clone(), publication.id().to_owned());
-                if !existing_sources.contains(&source_key) {
-                    deleted_source_publications.insert(source_key);
-                    continue;
-                }
-                if is_ended {
-                    continue;
-                }
-                let kept = match sources.get(&source_key) {
-                    Some(None) => true,
-                    Some(Some(bound)) => bound == deployment,
-                    None => false,
-                };
-                if !kept {
-                    to_retire.insert((owner.clone(), deployment.to_owned()));
-                }
-            }
+        for session in ended.iter().filter(|session| session.is_hidden()) {
+            collect_session(session, &mut to_retire, &mut deleted_source_publications);
         }
         if !deleted_source_publications.is_empty() {
             let pubs: Vec<(String, String)> = deleted_source_publications.into_iter().collect();
-            if let Err(error) = self.delete_deployment_copies_for_publications(&pubs).await {
+            if let Err(error) = self
+                .delete_deployment_copies_for_publications_locked(&pubs)
+                .await
+            {
                 crate::logging::warn_with_fields(
                     "daemon.publication_runtime",
                     "failed to delete deployment copies of deleted source publication",
@@ -315,6 +337,14 @@ impl KernelRuntimeState {
                 );
             }
         }
+        if self
+            .owned
+            .deleted_deployment_copy_purge_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.finish_incomplete_deleted_deployment_copy_purges()
+                .await;
+        }
     }
 
     /// Explicitly deletes every hidden deployment copy (both live and retired) belonging to any
@@ -324,41 +354,152 @@ impl KernelRuntimeState {
         &self,
         publications: &[(String, String)],
     ) -> Result<(), DaemonError> {
+        let _guard = self.owned.deployment_copy_cleanup_lock.lock().await;
+        self.delete_deployment_copies_for_publications_locked(publications)
+            .await
+    }
+
+    /// Caller must hold `self.owned.deployment_copy_cleanup_lock`.
+    /// Iterates through EVERY matching deployment and copy session (retired and live):
+    /// - A copy that is already gone (`SessionNotFound` for that copy) is not an error (any
+    ///   unpurged tombstone leftovers for it are still finished).
+    /// - A real failure on one copy does NOT skip the remaining copies; it is returned at the end
+    ///   so the caller never reports "done" when any copy could not be deleted.
+    pub(crate) async fn delete_deployment_copies_for_publications_locked(
+        &self,
+        publications: &[(String, String)],
+    ) -> Result<(), DaemonError> {
         if publications.is_empty() {
             return Ok(());
         }
         let target_set: BTreeSet<(String, String)> = publications.iter().cloned().collect();
         let mut copy_sessions: BTreeSet<String> = BTreeSet::new();
         let mut deployments_to_uninstall: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut sessions = self.owned.session_store.read().list_all_sessions();
-        sessions.extend(self.owned.session_store.ended_sessions()?);
-        for session in sessions.into_iter().filter(|session| session.is_hidden()) {
-            let owner = session.owner_user_id().to_owned();
-            for publication in session.workflow_publications() {
-                let Some(materialization) = publication.runtime_materialization() else {
-                    continue;
-                };
-                let Some((deployment, _release)) = materialization
-                    .key
-                    .strip_prefix(COPY_KEY_PREFIX)
-                    .and_then(|rest| rest.rsplit_once(':'))
-                else {
-                    continue;
-                };
-                if target_set.contains(&(owner.clone(), publication.id().to_owned())) {
-                    copy_sessions.insert(session.id().to_owned());
-                    deployments_to_uninstall.insert((owner.clone(), deployment.to_owned()));
+        let collect =
+            |session: &crate::session::RuntimeSession,
+             copy_sessions: &mut BTreeSet<String>,
+             deployments_to_uninstall: &mut BTreeSet<(String, String)>| {
+                let owner = session.owner_user_id().to_owned();
+                for publication in session.workflow_publications() {
+                    let Some(materialization) = publication.runtime_materialization() else {
+                        continue;
+                    };
+                    let Some((deployment, _release)) = materialization
+                        .key
+                        .strip_prefix(COPY_KEY_PREFIX)
+                        .and_then(|rest| rest.rsplit_once(':'))
+                    else {
+                        continue;
+                    };
+                    if target_set.contains(&(owner.clone(), publication.id().to_owned())) {
+                        copy_sessions.insert(session.id().to_owned());
+                        deployments_to_uninstall.insert((owner.clone(), deployment.to_owned()));
+                    }
+                }
+            };
+        {
+            let store = self.owned.session_store.read();
+            for session in store
+                .all_session_refs()
+                .filter(|session| session.is_hidden())
+            {
+                collect(session, &mut copy_sessions, &mut deployments_to_uninstall);
+            }
+        }
+        for session in self
+            .owned
+            .session_store
+            .ended_sessions()?
+            .iter()
+            .filter(|session| session.is_hidden())
+        {
+            collect(session, &mut copy_sessions, &mut deployments_to_uninstall);
+        }
+        let mut first_error: Option<DaemonError> = None;
+        let mut record_error = |label: &'static str, id: &str, error: DaemonError| {
+            crate::logging::warn_with_fields(
+                "daemon.publication_runtime",
+                label,
+                serde_json::json!({
+                    "id": id,
+                    "error": error.to_string(),
+                }),
+            );
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        };
+        for (owner, deployment_id) in deployments_to_uninstall {
+            if let Err(error) = self
+                .uninstall_deployment_app_installations(&owner, &deployment_id)
+                .await
+            {
+                record_error(
+                    "failed to uninstall deployment App copy during explicit delete",
+                    &deployment_id,
+                    error,
+                );
+            }
+        }
+        for session_id in copy_sessions {
+            match Box::pin(self.delete_session_id_with_reason(
+                &session_id,
+                crate::durable_state::session_purge::DEPLOYMENT_COPY_DELETE_REASON,
+            ))
+            .await
+            {
+                Ok(_) => {}
+                Err(DaemonError::SessionNotFound {
+                    session_id: missing,
+                }) if missing == session_id => {
+                    match self
+                        .owned
+                        .durable_state_store
+                        .deleted_session_tombstone(&session_id)
+                    {
+                        Ok(Some((tombstone, agent_ids))) => {
+                            if let Err(error) = self
+                                .purge_previously_deleted_session(
+                                    &session_id,
+                                    tombstone,
+                                    &agent_ids,
+                                )
+                                .await
+                            {
+                                self.owned
+                                    .deleted_deployment_copy_purge_pending
+                                    .store(true, std::sync::atomic::Ordering::Release);
+                                record_error(
+                                    "failed to finish purging already-deleted deployment copy",
+                                    &session_id,
+                                    error,
+                                );
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            record_error(
+                                "failed to inspect tombstone for missing deployment copy",
+                                &session_id,
+                                error,
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    record_error(
+                        "failed to delete deployment copy session",
+                        &session_id,
+                        error,
+                    );
                 }
             }
         }
-        for (owner, deployment_id) in deployments_to_uninstall {
-            self.uninstall_deployment_app_installations(&owner, &deployment_id)
-                .await?;
+        if let Some(error) = first_error {
+            Err(error)
+        } else {
+            Ok(())
         }
-        for session_id in copy_sessions {
-            Box::pin(self.delete_session_id(&session_id)).await?;
-        }
-        Ok(())
     }
 
     /// Removes the inbox routes of a deployment's copies; applying the copy

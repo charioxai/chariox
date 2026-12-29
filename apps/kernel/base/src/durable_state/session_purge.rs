@@ -48,6 +48,10 @@ fn exec_if_table(
     tx.execute(sql, params)
 }
 
+/// Durable `session.deleted` reason written when deleting a hidden deployment copy session.
+/// Used on startup to finish any copy purge that was interrupted or failed before completing.
+pub const DEPLOYMENT_COPY_DELETE_REASON: &str = "runtime_delete_deployment_copy";
+
 /// Deletes `person_inbox_snoozes` strictly for `session_id`'s notice `card_id`s (no whole-table
 /// `NOT IN` sweep). Must be called BEFORE inserting `session.deleted` (which fires the
 /// `person_inbox_session_deleted` trigger that deletes `person_inbox_notices`).
@@ -967,6 +971,116 @@ impl DurableKernelStateStore {
             message: error.to_string(),
         })?;
         Ok(owned.into_iter().collect())
+    }
+
+    /// Positive proof lookup of every deleted deployment copy session whose latest lifecycle event
+    /// is `session.deleted` (with `DEPLOYMENT_COPY_DELETE_REASON`) and which is no longer in
+    /// `retired_sessions`.
+    pub fn deleted_deployment_copy_tombstones(
+        &self,
+    ) -> Result<Vec<(String, RuntimeSession, Vec<String>)>, DaemonError> {
+        let session_ids = {
+            let connection =
+                self.lock_connection("durable_state.deleted_deployment_copy_tombstones")?;
+            let read_err = |error: rusqlite::Error| DaemonError::LocalTransport {
+                operation: "durable_state.deleted_deployment_copy_tombstones",
+                message: error.to_string(),
+            };
+            let mut stmt = connection
+                .prepare(
+                    "SELECT DISTINCT subject_id FROM durable_state_events
+                     WHERE kind = 'session.deleted'
+                       AND subject_id IS NOT NULL
+                       AND json_valid(payload_json)
+                       AND json_extract(payload_json, '$.reason') = ?1",
+                )
+                .map_err(read_err)?;
+            let rows = stmt
+                .query_map([DEPLOYMENT_COPY_DELETE_REASON], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(read_err)?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row.map_err(read_err)?);
+            }
+            ids
+        };
+        let mut tombstones = Vec::new();
+        for session_id in session_ids {
+            if let Some((tombstone, agent_ids)) = self.deleted_session_tombstone(&session_id)? {
+                tombstones.push((session_id, tombstone, agent_ids));
+            }
+        }
+        Ok(tombstones)
+    }
+
+    /// Returns true if any word-bearing row (other than the scrubbed `session.deleted` tombstone)
+    /// still exists in `state.db` for `session_id` or `agent_ids`.
+    pub fn has_unpurged_deleted_session_rows(
+        &self,
+        session_id: &str,
+        agent_ids: &[String],
+    ) -> Result<bool, DaemonError> {
+        let connection = self.lock_connection("durable_state.has_unpurged_deleted_session_rows")?;
+        let read_err = |error: rusqlite::Error| DaemonError::LocalTransport {
+            operation: "durable_state.has_unpurged_deleted_session_rows",
+            message: error.to_string(),
+        };
+        let has_other_events: bool = connection
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM durable_state_events
+                    WHERE subject_id = ?1 AND kind != 'session.deleted'
+                    LIMIT 1
+                )",
+                [session_id],
+                |row| row.get(0),
+            )
+            .map_err(read_err)?;
+        if has_other_events {
+            return Ok(true);
+        }
+        for (table, column) in [
+            ("agent_tasks", "room_id"),
+            ("agent_inbox", "room_id"),
+            ("person_inbox_notices", "session_id"),
+            ("retired_sessions", "session_id"),
+        ] {
+            if connection_table_exists(&connection, table).map_err(read_err)? {
+                let exists: bool = connection
+                    .query_row(
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM {table} WHERE {column} = ?1 LIMIT 1)"
+                        ),
+                        [session_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(read_err)?;
+                if exists {
+                    return Ok(true);
+                }
+            }
+        }
+        for agent_id in agent_ids {
+            for (table, column) in [("agent_tasks", "agent_id"), ("agent_inbox", "agent_id")] {
+                if connection_table_exists(&connection, table).map_err(read_err)? {
+                    let exists: bool = connection
+                        .query_row(
+                            &format!(
+                                "SELECT EXISTS(SELECT 1 FROM {table} WHERE {column} = ?1 LIMIT 1)"
+                            ),
+                            [agent_id.as_str()],
+                            |row| row.get(0),
+                        )
+                        .map_err(read_err)?;
+                    if exists {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Purges all word-bearing rows for one deleted conversation in `state.db` and truncates

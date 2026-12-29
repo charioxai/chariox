@@ -409,6 +409,29 @@ impl OperationalArtifactStore {
     /// same transaction that deletes `artifacts`, and each pending row is removed only after
     /// its blob file is unlinked (or already absent). If WAL truncation or unlink fails or is
     /// interrupted, deleting the conversation again by ID finishes removing the remaining blobs.
+    pub fn has_session_artifacts(&self, session_id: &str) -> Result<bool, DaemonError> {
+        let connection = self.connection.lock().map_err(|error| {
+            Self::artifact_error_for_session(
+                session_id,
+                "lock operational artifact store",
+                error.to_string(),
+            )
+        })?;
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM artifacts WHERE session_id = ?1 LIMIT 1)",
+                [session_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| {
+                Self::artifact_error_for_session(
+                    session_id,
+                    "check remaining session artifacts",
+                    error.to_string(),
+                )
+            })
+    }
+
     pub fn purge_session_artifacts(&self, session_id: &str) -> Result<usize, DaemonError> {
         let mut connection = self.connection.lock().map_err(|error| {
             Self::artifact_error_for_session(

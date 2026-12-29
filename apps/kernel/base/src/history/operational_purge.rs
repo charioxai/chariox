@@ -324,4 +324,52 @@ impl OperationalHistoryStore {
             deleted_auxiliary_rows,
         })
     }
+
+    /// Returns true if any word-bearing row remains in operational history for `session_id` or
+    /// `agent_ids`.
+    pub fn has_session_history_rows(
+        &self,
+        session_id: &str,
+        agent_ids: &[String],
+    ) -> Result<bool, DaemonError> {
+        let connection = self.connection.lock().map_err(|error| {
+            purge_error(
+                Some(session_id),
+                "lock operational history store",
+                error.to_string(),
+            )
+        })?;
+        let query_exists = |sql: &str, param: &str| -> Result<bool, DaemonError> {
+            connection
+                .query_row(sql, [param], |row| row.get(0))
+                .map_err(|error| {
+                    purge_error(
+                        Some(session_id),
+                        "check remaining operational history rows",
+                        error.to_string(),
+                    )
+                })
+        };
+        for sql in [
+            "SELECT EXISTS(SELECT 1 FROM history_events WHERE session_id = ?1 LIMIT 1)",
+            "SELECT EXISTS(SELECT 1 FROM public_history WHERE session_id = ?1 LIMIT 1)",
+            "SELECT EXISTS(SELECT 1 FROM history_agent_handoff_briefs WHERE session_id = ?1 LIMIT 1)",
+        ] {
+            if query_exists(sql, session_id)? {
+                return Ok(true);
+            }
+        }
+        for agent_id in agent_ids {
+            for sql in [
+                "SELECT EXISTS(SELECT 1 FROM history_events WHERE agent_id = ?1 LIMIT 1)",
+                "SELECT EXISTS(SELECT 1 FROM public_history WHERE agent_id = ?1 LIMIT 1)",
+                "SELECT EXISTS(SELECT 1 FROM history_agent_handoff_briefs WHERE agent_id = ?1 LIMIT 1)",
+            ] {
+                if query_exists(sql, agent_id)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
 }

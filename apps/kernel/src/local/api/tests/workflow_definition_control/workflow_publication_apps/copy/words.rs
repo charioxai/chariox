@@ -1059,8 +1059,22 @@ fn verify_explicit_delete_with_failure_and_next_start_recovery(
         );
         assert_words_gone(&setup.harness, &setup.config, &setup.written_live);
 
-        // Clear the obstacle and restart the kernel: next start finishes the incomplete purge.
+        // Clear the obstacle, leave a real leftover file for the failed retired copy, and restart
+        // the kernel: the next start must detect the incomplete deployment-copy purge and erase it.
         std::fs::remove_dir(&blocker).unwrap();
+        let leftover = setup
+            .config
+            .session_history_root()
+            .join(format!("{}-leftover.jsonl", setup.retired_copy_id));
+        std::fs::write(
+            &leftover,
+            format!(
+                "{{\"text\":\"Leftover: {}\"}}\n",
+                setup.written_retired.word
+            ),
+        )
+        .unwrap();
+        assert!(leftover.exists());
         let config = setup.config;
         let written_retired = setup.written_retired;
         let written_live = setup.written_live;
@@ -1073,6 +1087,10 @@ fn verify_explicit_delete_with_failure_and_next_start_recovery(
             .app_control()
             .fixture_app_storage();
         restarted.pump_transport_runtime();
+        assert!(
+            !leftover.exists(),
+            "next kernel start must finish purging the failed deployment copy's leftover words"
+        );
         assert_words_gone(&restarted, &config, &written_retired);
         assert_words_gone(&restarted, &config, &written_live);
         drop(restarted);
