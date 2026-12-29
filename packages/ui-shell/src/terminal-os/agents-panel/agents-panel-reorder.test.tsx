@@ -311,23 +311,13 @@ test("Row 1717: moving an agent across status groups animates without ever overl
   const desktopDown = await runScenario(t, { phone: false, reducedMotion: false, initial: initialDown, next: movedDown })
   const phoneDown = await runScenario(t, { phone: true, reducedMotion: false, initial: initialDown, next: movedDown })
 
+  // Worker2 has no room above the row that arrived below it, and the Blocked title belongs to an agent the list
+  // held: everything stands in its place at once, at desktop 1440 and phone 390 alike.
   for (const [label, run] of [["desktop-down", desktopDown], ["phone-down", phoneDown]] as const) {
-    assert.ok(run.capturedAtFlush.length > 0, `${label}: FLIP layout flush must run so motion is present`)
-    assertZeroOverlapEveryFrame(run.capturedAtFlush, label)
-
-    const movingRows = run.capturedAtFlush.filter(item => !item.isHeader && item.moving && !item.entering && item.dx === 0 && Math.abs(item.dy) >= 1)
-    const changed = run.capturedAtFlush.find(item => !item.isHeader && item.label.includes("a-w1"))!
-    assert.ok(!changed.moving && !changed.entering && changed.dx === 0 && changed.dy === 0 && changed.opacity === "", `${label}: changed-group row (Worker1) stands at its final place, fully drawn, from the first frame (row 2993)`)
-    // Worker2 has no room above the row that arrived below it: it stands at once instead of pushing that row down.
-    assert.equal(movingRows.length, 0, `${label}: a staying row without room must not slide`)
-    assert.equal(run.capturedAtFlush.filter(item => !item.isHeader && item.entering).length, 0, `${label}: no row only fades`)
+    assert.equal(run.capturedAtFlush.length, 0, `${label}: nothing slides, settles or fades`)
+    assert.ok(run.itemsAfter.some(element => itemName(element) === "title blocked"), `${label}: the new group's title is there`)
+    assert.deepEqual(run.itemsAfter.filter(element => element.style.opacity !== "" || element.style.transform !== ""), [], `${label}: every row and title is drawn in its place`)
   }
-
-  // Same animated agent-row count at desktop 1440 and phone 390.
-  assert.equal(
-    desktopDown.capturedAtFlush.filter(i => !i.isHeader && (i.moving || i.entering)).length,
-    phoneDown.capturedAtFlush.filter(i => !i.isHeader && (i.moving || i.entering)).length,
-  )
 
   // Moving UP across groups (Idle -> Working above Idle): headings are never covered and staying rows still slide.
   const movedUp = makeAgents([
