@@ -37,19 +37,19 @@ export const PromptAttachmentTiles = memo(function PromptAttachmentTiles({ attac
     <div className="prompt-files" data-prompt-attachments>
       {attachments.map((attachment, index) => {
         const name = nameOf(attachment)
-        const displayName = middleEllipsis(name)
         const picture = attachment.mime.startsWith("image/") && attachment.contents_base64 ? `data:${attachment.mime};base64,${attachment.contents_base64}` : null
         const kind = picture ? "image" : attachment.mime === noteMime ? "note" : "file"
+        const displayName = kind === "note" ? name : middleEllipsis(name)
         const content = picture ? <img src={picture} alt="" /> : <span className="prompt-file-glyph">{kind === "note" ? "NOTE" : extensionLabel(name)}</span>
         return (
-          <span key={attachment.url} className="prompt-file-tile" data-attachment-tile data-kind={kind} title={displayName !== name ? name : undefined}>
+          <span key={attachment.url} className="prompt-file-tile" data-attachment-tile data-kind={kind} title={kind === "note" || displayName !== name ? name : undefined}>
             {kind === "image" || kind === "note"
               ? onEdit
-                ? <button type="button" className="prompt-file-edit" data-action="edit-attachment" aria-label={`Edit ${name}`} onClick={event => onEdit(index, event.currentTarget.getBoundingClientRect())}>{content}</button>
+                ? <button type="button" className="prompt-file-edit" data-action="edit-attachment" aria-label={kind === "note" ? `Edit note: ${name}` : `Edit ${name}`} onClick={event => onEdit(index, event.currentTarget.getBoundingClientRect())}>{content}</button>
                 : content
               : content}
             <span className="prompt-file-name">{displayName}</span>
-            <ToolbarButton className="prompt-file-remove" data-action="remove-attachment" label={`Remove ${name}`} title={`Remove ${name}`} onClick={() => onRemove(index)}><Icon name="close" /></ToolbarButton>
+            <ToolbarButton className="prompt-file-remove" data-action="remove-attachment" label={kind === "note" ? `Remove note: ${name}` : `Remove ${name}`} title={kind === "note" ? `Remove note: ${name}` : `Remove ${name}`} onClick={() => onRemove(index)}><Icon name="close" /></ToolbarButton>
           </span>
         )
       })}
