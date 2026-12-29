@@ -223,6 +223,12 @@ export interface PromptService {
   removedNow(agent: AgentRef): boolean
   appliesAfterTurn(agent: AgentRef, field: PendingSettingField): boolean
   readonly pending: Store<readonly PendingUserPrompt[]>
+  /**
+   * Places a prompt in `pending` before its attachments finish reading so the person's prompt and
+   * file names stand in the transcript from Enter onward (Row 3026). Hand the returned `id` to
+   * `submit` to transition it in place, or call `release` if reading or sending aborts before `submit`.
+   */
+  stagePending?(agent: AgentRef, prompt: string, attachments: readonly PromptAttachment[]): { readonly id: string; readonly release: () => void } | null
   /** What the person's last request to each agent ran into; one entry per agent and action, until it is dismissed. */
   readonly failures: Store<readonly PromptFailure[]>
   fail(failure: PromptFailure): void
@@ -230,7 +236,7 @@ export interface PromptService {
   prepare(target: PromptTarget): Promise<{ readonly link: KernelLink; readonly attachmentId: string } | null>
   /** `dispatched` is called as the prompt leaves for the kernel: from then on the kernel may have it. */
   /** `selections` are the skills the person picked for `$name` references; a prompt with a `$name` or a selection goes through the kernel's Skills service. */
-  submit(target: PromptTarget, prompt: string, attachments: readonly PromptAttachment[], dispatched?: () => void, selections?: readonly SkillSelection[]): Promise<void>
+  submit(target: PromptTarget, prompt: string, attachments: readonly PromptAttachment[], dispatched?: () => void, selections?: readonly SkillSelection[], stagedPendingId?: string): Promise<void>
   pauseGoal(agent: AgentRef, goal?: { readonly id: string; readonly revision: number }): Promise<void>
   resumeGoal(agent: AgentRef, goal: { readonly id: string; readonly revision: number }): Promise<void>
   editGoal(agent: AgentRef, goal: { readonly id: string; readonly revision: number }, objective: string): Promise<void>
@@ -1004,6 +1010,16 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
     settingRefusals,
     dismissSettingRefusal: agent => settingRefusals.update(rows => rows.some(row => sameAgent(row.agent, agent)) ? rows.filter(row => !sameAgent(row.agent, agent)) : rows),
     pending,
+    stagePending(agent, prompt, attachments) {
+      if (promptSchedule(prompt)) return null
+      const localId = `prompt-${Date.now()}-${++sequence}`
+      const sentAtMs = Date.now()
+      pending.update(rows => [...rows, { id: localId, agent, text: prompt, attachments, state: "waiting", sentAtMs }])
+      return {
+        id: localId,
+        release: () => { pending.update(rows => rows.some(row => row.id === localId) ? rows.filter(row => row.id !== localId) : rows) },
+      }
+    },
     failures,
     fail: failure => failures.update(rows => {
       const held = rows.find(row => sameFailureSlot(row, failure.agent, failure.action))
@@ -1092,33 +1108,48 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
       const room = target.kind === "workflowNode" ? target.node : target.kind === "agent" || target.kind === "roomDefault" ? target.agent : null
       return room ? use(room.kernelId, link => attached(link, room.sessionId, async attachmentId => ({ link, attachmentId }))) : null
     },
-    async submit(target, prompt, attachments, dispatched, selections = []) {
-      if (target.kind === "none" || target.kind === "newRoom") return Promise.reject(new Error("Choose an agent or create a Room before sending."))
-      if (!prompt.trim() && attachments.length === 0) return Promise.reject(new Error("Write a prompt or attach a file first."))
+    async submit(target, prompt, attachments, dispatched, selections = [], stagedPendingId) {
+      const dropStaged = () => {
+        if (stagedPendingId) pending.update(rows => rows.some(row => row.id === stagedPendingId) ? rows.filter(row => row.id !== stagedPendingId) : rows)
+      }
+      if (target.kind === "none" || target.kind === "newRoom") { dropStaged(); return Promise.reject(new Error("Choose an agent or create a Room before sending.")) }
+      if (!prompt.trim() && attachments.length === 0) { dropStaged(); return Promise.reject(new Error("Write a prompt or attach a file first.")) }
       const schedule = promptSchedule(prompt)
       // `$name` is resolved by the kernel's Skills service, never by the plain prompt path.
       const skilled = selections.length > 0 || hasSkillReferences(prompt)
-      if (skilled && schedule) return Promise.reject(new Error("Scheduled prompts cannot use skills. Remove the $skill or send a normal prompt."))
-      if (schedule && attachments.length) return Promise.reject(new Error("Scheduled prompts cannot include attachments. Remove them or send a normal prompt."))
+      if (skilled && schedule) { dropStaged(); return Promise.reject(new Error("Scheduled prompts cannot use skills. Remove the $skill or send a normal prompt.")) }
+      if (schedule && attachments.length) { dropStaged(); return Promise.reject(new Error("Scheduled prompts cannot include attachments. Remove them or send a normal prompt.")) }
       const room = target.kind === "workflowNode" ? target.node : target.agent
       return use(room.kernelId, async (openedLink, openedFeed, opened) => {
         let link = openedLink, feed = openedFeed
         const agentId = target.kind === "workflowNode" ? await (await wf()).nodeAgent(link, target.node, session) : target.agent.agentId
-        if (!agentId) throw new Error("This target has no agent in the Room. Select another target.")
+        if (!agentId) { dropStaged(); throw new Error("This target has no agent in the Room. Select another target.") }
         if (schedule) {
+          dropStaged()
           dispatched?.()
           const reply = await link.send<Record<string, unknown>>({ CreateAgentTrigger: { session_id: room.sessionId, agent_id: agentId, ...schedule } })
           const created = record(reply.AgentTriggerCreated), returned = record(created?.trigger)
           if (record(created?.session)?.id !== room.sessionId || !text(returned?.id) || returned?.agent_id !== agentId) throw new Error("The machine did not confirm this scheduled prompt. Your draft is kept; check the Room before retrying.")
           return
         }
-        const localId = `prompt-${Date.now()}-${++sequence}`
+        const localId = stagedPendingId ?? `prompt-${Date.now()}-${++sequence}`
         let keepAccepted = false
         let currentConnection = opened
         const startedAtMs = Date.now()
         // A link whose last attempt failed is not up either: the prompt waits for a replacement, or for the evidence that ends the wait.
         const down = linkDown(link.status()) || link.status().state === "unreachable"
-        pending.update(rows => [...rows, { id: localId, agent: { ...room, agentId }, text: prompt, attachments, state: down ? "waiting" : "sending", sentAtMs: startedAtMs }])
+        pending.update(rows => {
+          const existing = stagedPendingId ? rows.find(row => row.id === localId) : undefined
+          const nextRow: PendingUserPrompt = {
+            id: localId,
+            agent: { ...room, agentId },
+            text: prompt,
+            attachments,
+            state: down ? "waiting" : "sending",
+            sentAtMs: existing?.sentAtMs ?? startedAtMs,
+          }
+          return existing ? rows.map(row => row.id === localId ? nextRow : row) : [...rows, nextRow]
+        })
         const waitForReadyLink = async () => {
           const ready = await linkReady(room.kernelId, currentConnection)
           currentConnection = ready; link = ready.link; feed = ready.feed
@@ -1188,6 +1219,9 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
           stoppedStarts.get(localId)?.("refused")
           stoppedStarts.delete(localId)
         }
+      }).catch(error => {
+        dropStaged()
+        throw error
       })
     },
     roomSetup: kernelId => use(kernelId, readRoomSetup),
