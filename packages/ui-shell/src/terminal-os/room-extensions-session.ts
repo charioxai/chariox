@@ -8,6 +8,7 @@ import {
   createStore,
   getPublicSnapshotRequest,
   grantAgentExtensionRequest,
+  isKernelAwayMessage,
   listConnectorsRequest,
   listCredentialsRequest,
   listEnvironmentsRequest,
@@ -63,6 +64,8 @@ export interface RoomExtensionsState {
   readonly draft: readonly string[]
   readonly search: string
   readonly applying: boolean
+  /** True when the machine could not be reached and remembered extensions are kept readable. */
+  readonly stale: boolean
   readonly notice: { readonly message: string; readonly phase: "ready" | "failed" } | null
 }
 
@@ -71,6 +74,7 @@ export interface RoomExtensionsSession {
   chooseAgent(agentId: string): void
   toggle(key: string): void
   search(text: string): void
+  holdReorder(holding: boolean): void
   apply(): Promise<void>
   retry(): void
   close(): void
@@ -80,6 +84,31 @@ const failure = (error: unknown, fallback: string) => { reportUiError("room-exte
 const loadFailure = (error: unknown) => failure(error, "The extensions could not be loaded. Try again.")
 const changeFailure = (error: unknown) => failure(error, "The extensions could not be changed. Try again.")
 const grantKey = (grant: Pick<AgentExtensionGrant, "kind" | "name">) => `${grant.kind}:${grant.name}`
+function isOfflineLoadError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error)
+  return isKernelAwayMessage(msg) || /\b(offline|disconnected|unreachable|not connected|connection (closed|lost|reset))\b/i.test(msg)
+}
+function revokeAlreadyGone(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error)
+  return /\b(not found|already revoked|does not exist|no such|missing)\b/i.test(msg)
+}
+function sameRows(a: readonly ExtensionRow[], b: readonly ExtensionRow[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!, y = b[i]!
+    if (x.key !== y.key || x.kind !== y.kind || x.name !== y.name || x.detail !== y.detail || x.credentialRequired !== y.credentialRequired || x.runtime !== y.runtime) return false
+  }
+  return true
+}
+function sameAgents(a: readonly { readonly id: string; readonly label: string }[], b: readonly { readonly id: string; readonly label: string }[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]!.id !== b[i]!.id || a[i]!.label !== b[i]!.label) return false
+  }
+  return true
+}
 const sameSet = (a: readonly string[], b: readonly string[]) => {
   if (a === b) return true
   if (a.length !== b.length) return false
@@ -95,19 +124,38 @@ export const extensionsChanged = (state: Pick<RoomExtensionsState, "applied" | "
 /** The data layer's copy of what each agent of the Room has: on screen while the machine is asked again, and replaced by every answer. */
 export interface RememberedExtensions {
   read(agentId: string): RoomExtensions | null
+  readAny?(): { readonly agentId: string; readonly extensions: RoomExtensions } | null
   save(agentId: string, extensions: RoomExtensions): void
 }
 
 /** `changed` runs when the kernel has accepted at least one grant or revoke. */
 export function startRoomExtensions(link: KernelLink, roomId: string, preferredAgentId: string | null, changed: () => void, fixedAgent = false, remembered?: RememberedExtensions): RoomExtensionsSession {
-  const before = preferredAgentId === null ? null : remembered?.read(preferredAgentId) ?? null
-  const state = createStore<RoomExtensionsState>({ phase: "loading", reason: "", agents: before?.agents ?? [], agentId: before ? preferredAgentId : null, rows: before?.rows ?? [], listed: before !== null, applied: before?.applied ?? [], draft: before?.applied ?? [], search: "", applying: false, notice: null })
+  const exactBefore = preferredAgentId === null ? null : remembered?.read(preferredAgentId) ?? null
+  const anyBefore = !exactBefore && !fixedAgent ? remembered?.readAny?.() ?? null : null
+  const before = exactBefore ?? anyBefore?.extensions ?? null
+  const seededAgentId = exactBefore ? preferredAgentId : anyBefore?.agentId ?? null
+  const state = createStore<RoomExtensionsState>({
+    phase: "loading",
+    reason: "",
+    agents: before?.agents ?? [],
+    agentId: seededAgentId,
+    rows: before?.rows ?? [],
+    listed: before !== null,
+    applied: before?.applied ?? [],
+    draft: before?.applied ?? [],
+    search: "",
+    applying: false,
+    stale: false,
+    notice: null,
+  })
   let closed = false
   let agents: readonly ScopeAgent[] = []
   let generation = 0
   let loadGeneration = 0
+  let pointerHolding = false
+  let pendingRows: { readonly agentId: string; readonly rows: readonly ExtensionRow[]; readonly draft: readonly string[] } | null = null
   /** The agent whose list the machine has not given yet: what the person ticks for it meanwhile stays, also when a read fails and is made again. */
-  let unanswered = before ? preferredAgentId : null
+  let unanswered = seededAgentId
   // Counts the times the link announced it is ready; a read that failed while one passed is read again.
   let readyAnnouncements = 0
   let environments: ReturnType<typeof extensionEnvironmentListFromResponse> = []
@@ -150,13 +198,27 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
         ...connectors.map((connector): ExtensionRow => ({ key: `connector:${connector.name}`, kind: "connector", name: connector.name, detail: connector.description ?? "", credentialRequired: connector.credential?.required === true, runtime: null })),
       ]
       // A tick on something that is no longer installed has no row any more and cannot be applied.
-      const { applied, draft } = state.get()
+      const { applied, draft, rows: previousRows } = state.get()
       unanswered = null
-      set({ phase: "ready", rows, listed: true, draft: draft.filter(key => applied.includes(key) || rows.some(row => row.key === key)) })
-      keep(agent.id)
+      const nextDraft = draft.filter(key => applied.includes(key) || rows.some(row => row.key === key))
+      const stableRows = sameRows(previousRows, rows) ? previousRows : rows
+      if (pointerHolding && state.get().listed && !sameRows(previousRows, rows)) {
+        pendingRows = { agentId: agent.id, rows: stableRows, draft: nextDraft }
+        set({ phase: "ready", stale: false })
+        remembered?.save(agent.id, { agents: state.get().agents, rows: stableRows, applied })
+      } else {
+        pendingRows = null
+        set({ phase: "ready", stale: false, rows: stableRows, listed: true, draft: nextDraft })
+        keep(agent.id)
+      }
     } catch (error) {
       if (closed || mine !== generation) return
-      set({ phase: "failed", reason: loadFailure(error) })
+      if (state.get().listed && (isOfflineLoadError(error) || (typeof link.status === "function" && link.status().state !== "ready"))) {
+        set({ phase: "ready", stale: true, reason: "" })
+        if (announced !== readyAnnouncements) void load()
+        return
+      }
+      set({ phase: "failed", stale: false, reason: loadFailure(error) })
       if (announced !== readyAnnouncements) void load()
     }
   }
@@ -175,16 +237,23 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
       const selected = agents.find(agent => agent.id === (state.get().agentId ?? preferredAgentId))
       // A node inspector hides the agent picker: its grants must never drift to another agent.
       if (fixedAgent && (!selected || selected.id !== preferredAgentId)) {
-        set({ agentId: null, rows: [], listed: false, applied: [], draft: [] })
+        set({ agentId: null, rows: [], listed: false, applied: [], draft: [], stale: false })
         throw new Error("This workflow node's agent is no longer in the Room. Reopen its workflow.")
       }
       const first = selected ?? agents[0] ?? null
-      set({ agents: agents.map(agent => ({ id: agent.id, label: agent.alias ?? agent.id })), agentId: first?.id ?? null })
+      const nextAgents = agents.map(agent => ({ id: agent.id, label: agent.alias ?? agent.id }))
+      const stableAgents = sameAgents(state.get().agents, nextAgents) ? state.get().agents : nextAgents
+      set({ agents: stableAgents, agentId: first?.id ?? null, stale: false })
       if (first) await listFor(first)
-      else set({ phase: "ready", rows: [], listed: true, applied: [], draft: [] })
+      else set({ phase: "ready", stale: false, rows: [], listed: true, applied: [], draft: [] })
     } catch (error) {
       if (closed || mine !== loadGeneration) return
-      set({ phase: "failed", reason: loadFailure(error) })
+      if (state.get().listed && (isOfflineLoadError(error) || (typeof link.status === "function" && link.status().state !== "ready"))) {
+        set({ phase: "ready", stale: true, reason: "" })
+        if (announced !== readyAnnouncements) void load()
+        return
+      }
+      set({ phase: "failed", stale: false, reason: loadFailure(error) })
       if (announced !== readyAnnouncements) void load()
     }
   }
@@ -242,11 +311,20 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
     try {
       let latest: Record<string, unknown> | null = null
       for (const operation of operations) {
-        latest = extensionAgentFromGrantResponse(await link.send<Record<string, unknown>>(operation.request), operation.action)
-        done += 1
+        try {
+          latest = extensionAgentFromGrantResponse(await link.send<Record<string, unknown>>(operation.request), operation.action)
+          done += 1
+        } catch (opError) {
+          // If an extension grant was already revoked elsewhere, treat the revoke quietly without an error banner.
+          if (operation.action === "revoke" && revokeAlreadyGone(opError)) {
+            done += 1
+            continue
+          }
+          throw opError
+        }
       }
       const after = latest ? readAgentExtensionGrants(latest).map(grantKey) : current.draft
-      agents = agents.map(candidate => candidate.id === agent.id ? { ...candidate, extensionGrants: readAgentExtensionGrants(latest) } : candidate)
+      if (latest) agents = agents.map(candidate => candidate.id === agent.id ? { ...candidate, extensionGrants: readAgentExtensionGrants(latest) } : candidate)
       set({ applying: false, applied: after, draft: after, notice: { message: `${done} change${done === 1 ? "" : "s"} applied to ${agent.alias ?? agent.id}.`, phase: "ready" } })
       if (state.get().agentId === agent.id) keep(agent.id)
       changed()
@@ -265,7 +343,7 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
   const stopStatus = link.onStatus(status => {
     if (closed || status.state !== "ready") return
     readyAnnouncements += 1
-    if (state.get().phase === "failed") void load()
+    if (state.get().phase === "failed" || state.get().stale) void load()
   })
   void load()
   return {
@@ -273,6 +351,7 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
     chooseAgent(agentId) {
       if (fixedAgent && agentId !== preferredAgentId) return
       if (agentId === state.get().agentId) return
+      pendingRows = null
       const agent = agents.find(candidate => candidate.id === agentId)
       if (agent) {
         loadGeneration += 1
@@ -287,8 +366,19 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
     },
     toggle(key) { set({ draft: state.get().draft.includes(key) ? state.get().draft.filter(candidate => candidate !== key) : [...state.get().draft, key], notice: null }) },
     search(text) { if (text !== state.get().search) set({ search: text }) },
+    holdReorder(holding) {
+      pointerHolding = holding
+      if (!holding && pendingRows && !closed) {
+        const queued = pendingRows
+        pendingRows = null
+        if (state.get().agentId === queued.agentId) {
+          set({ rows: queued.rows, listed: true, draft: queued.draft })
+          keep(queued.agentId)
+        }
+      }
+    },
     apply,
-    retry() { if (!closed && state.get().phase === "failed") void load() },
-    close() { closed = true; stopStatus() },
+    retry() { if (!closed && (state.get().phase === "failed" || state.get().stale)) void load() },
+    close() { closed = true; pendingRows = null; stopStatus() },
   }
 }
