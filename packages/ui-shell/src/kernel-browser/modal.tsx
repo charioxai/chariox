@@ -648,7 +648,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
         />
       {!phone && session}
     </form></>}
-    <div className="kernel-browser-page" ref={pageArea.ref} data-paint-mode={current ? (paintMode ?? "loading") : undefined} data-video-fallback={videoFallback || undefined} {...(native ? {} : { role: "tabpanel", "aria-labelledby": current ? `${panelId}-${current.tab.tab_id}` : undefined })} id={panelId}>
+    <div className="kernel-browser-page" ref={pageArea.ref} data-paint-mode={current ? (paintMode ?? "loading") : undefined} data-video-fallback={videoFallback || undefined} data-has-notice={notice || pageStopped ? "true" : undefined} {...(native ? {} : { role: "tabpanel", "aria-labelledby": current ? `${panelId}-${current.tab.tab_id}` : undefined })} id={panelId}>
       {/* The pages keep one place in the tree whether or not Chrome's band is shown: a band that gives up must not remount them. */}
       <div className={nativeBand ? "kernel-browser-native" : "kernel-browser-plain"} style={nativeBand ? native.box ?? { inset: 0 } : undefined}>
         {nativeBand ? <div className="kernel-browser-band-slot" style={native.box ? { height: native.band } : undefined}>

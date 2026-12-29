@@ -87,7 +87,7 @@ test("row 3071: isVideoFallback distinguishes whole-page video fallback from nav
   assert.equal(isVideoFallback("recovering", false), false)
   assert.equal(isVideoFallback(null, false), false)
   assert.doesNotMatch(browserStyles, /Video fallback/i)
-  assert.match(browserStyles, /\.kernel-browser-page:has\(> \.kernel-browser-notice\) \.kernel-browser-typing-lost/)
+  assert.match(browserStyles, /\.kernel-browser-page\[data-has-notice\] \.kernel-browser-typing-lost/)
 })
 
 test("row 3071: whole-page video fallback shows no visible plate, exposes state attributes, and keeps real failure notices", async t => {

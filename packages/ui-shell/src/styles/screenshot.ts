@@ -104,7 +104,7 @@ export const browserStyles = `
 .kernel-browser-notice { pointer-events: none; position: absolute; left: var(--ap-gap); bottom: var(--ap-gap); z-index: calc(var(--z-raised) + 2); max-width: min(40rem, calc(100% - var(--ap-gap) * 2)); margin: 0; padding: var(--density-gap) var(--ap-gap); border-radius: var(--agent-pane-radius); background: var(--surface-selected); color: var(--text); }
 .kernel-browser-notice-action { pointer-events: auto; }
 /* Stands above a page notice (failure, restarting, or stopped view) when one occupies the same corner. */
-.kernel-browser-page:has(> .kernel-browser-notice) .kernel-browser-typing-lost { bottom: calc(var(--ap-gap) * 2 + 2.5rem); }
+.kernel-browser-page[data-has-notice] .kernel-browser-typing-lost { bottom: calc(var(--ap-gap) * 2 + 2.5rem); }
 .screenshot-kernel-browser-surface { background: var(--paper); display: block; width: 100%; height: 100%; object-fit: contain; touch-action: none; touch-action: pinch-zoom; }
 .screenshot-kernel-browser-surface[data-anchor="top"] { object-position: 50% 0; }
 .screenshot-kernel-browser-surface[hidden] { display: none; }
