@@ -101,12 +101,28 @@ impl KernelRuntimeState {
             .and_then(Value::as_str)
             .ok_or_else(|| host_error("Save to Vault prompt is missing its site origin.".into()))?;
         let exact_origin = crate::config::vault_use::vault_origin(raw_origin)?;
-        let username = peek
-            .get("username")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
-        let default_prompt = peek.get("default_prompt").and_then(Value::as_str);
+        let username_masked = peek
+            .get("username_masked")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let default_prompt_masked = peek
+            .get("default_prompt_masked")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let label_inputs_masked = username_masked || default_prompt_masked;
+        let username = if username_masked {
+            ""
+        } else {
+            peek.get("username")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+        };
+        let default_prompt = if label_inputs_masked {
+            None
+        } else {
+            peek.get("default_prompt").and_then(Value::as_str)
+        };
         let password = zeroize::Zeroizing::new(
             peek.get("password")
                 .and_then(Value::as_str)
@@ -115,11 +131,24 @@ impl KernelRuntimeState {
         );
         validate_password(&password)?;
 
+        let scope = KernelBrowserHost::profile_key(&user);
+        let protection = &self.owned.kernel_browser_secret_observations;
+        let clean_prompt_text = match request.prompt_text.as_deref() {
+            Some(raw) => {
+                let scrubbed = protection.scrub(&scope, raw.to_owned())?;
+                if scrubbed != raw || (label_inputs_masked && scrubbed.contains("[redacted]")) {
+                    None
+                } else {
+                    Some(scrubbed)
+                }
+            }
+            None => None,
+        };
         let label = choose_label(
-            request.prompt_text.as_deref(),
+            clean_prompt_text.as_deref(),
             default_prompt,
             &exact_origin,
-            username,
+            if label_inputs_masked { "" } else { username },
             &password,
         );
         let credential_id =
@@ -130,8 +159,6 @@ impl KernelRuntimeState {
 
         let registry = crate::credential::CharioxCredentialRegistry::user()?;
         let service = self.home_runtime_secret_service()?;
-        let scope = KernelBrowserHost::profile_key(&user);
-        let protection = &self.owned.kernel_browser_secret_observations;
         let saved_label = {
             let _mutation = self.vault_observation_mutation_guard().await;
             let existing = registry.get(&credential_id)?;

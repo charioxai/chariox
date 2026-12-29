@@ -22,6 +22,8 @@ while IFS= read -r request; do
   *'"op":"peek_password_save"'*)
    if [ -f "$1/discarded" ]; then
      result='{"found":false}'
+   elif [ -f "$1/peek.json" ]; then
+     result=$(cat "$1/peek.json")
    else
      result='{"found":true,"dialog_id":"dlg-3005","target_id":"target-1","origin":"https://accounts.example.test","username":"alex@example.test","password":"InventedPass!3005-not-real","default_prompt":"accounts.example.test (alex@example.test)"}'
    fi ;;
@@ -65,13 +67,21 @@ fn unlocked_vault_config(root: &std::path::Path) -> DaemonConfig {
 }
 
 async fn accept_save_password(router: &CommandRouter) -> Result<Value, DaemonError> {
+    accept_save_password_dialog(router, "dlg-3005", None).await
+}
+
+async fn accept_save_password_dialog(
+    router: &CommandRouter,
+    dialog_id: &str,
+    prompt_text: Option<&str>,
+) -> Result<Value, DaemonError> {
     let command = KernelBrowserCommand::Dialog {
         tab_id: "host-tab-fixture".into(),
         generation: 1,
         document_id: "doc-1".into(),
-        dialog_id: "dlg-3005".into(),
+        dialog_id: dialog_id.into(),
         action: KernelBrowserDialogAction::Accept,
-        prompt_text: None,
+        prompt_text: prompt_text.map(str::to_owned),
     };
     let request = LocalDaemonRequest::KernelBrowser(KernelBrowserRequest { command });
     let response =
@@ -482,6 +492,315 @@ fn browser_password_save_reports_saved_when_discard_fails_and_second_press_is_id
                     .browser_secret_input_for_target_url(&cred_id, &format!("{INVENTED_ORIGIN}/ok"))
                     .unwrap(),
                 INVENTED_PASSWORD
+            );
+
+            router.runtime_state().shutdown_cleanup().await.unwrap();
+        })
+    });
+}
+
+#[test]
+fn browser_password_save_masks_protected_username_and_falls_back_to_site_alone() {
+    let _environment = crate::env_lock::lock();
+    run_test(|| {
+        Box::pin(async {
+            let temp = TestTempDir::new("row-3005-masked-username");
+            let root = temp.path().to_path_buf();
+            let config = unlocked_vault_config(&root);
+            let app = DaemonApp::bootstrap(config.clone()).unwrap();
+            let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+            let script = root.join("controller.sh");
+            std::fs::write(&script, CONTROLLER).unwrap();
+
+            let protected_user = "VaultProtectedUser!3005-not-real";
+            let different_pass = "DifferentPassA!3005-not-real";
+            let scope = crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            );
+            router
+                .runtime_state()
+                .owned
+                .kernel_browser_secret_observations
+                .register(&scope, protected_user)
+                .unwrap();
+
+            let peek = serde_json::json!({
+                "found": true,
+                "dialog_id": "dlg-3005-user",
+                "target_id": "target-1",
+                "origin": INVENTED_ORIGIN,
+                "username": protected_user,
+                "password": different_pass,
+                "default_prompt": format!("accounts.example.test ({protected_user})"),
+            });
+            std::fs::write(root.join("peek.json"), peek.to_string()).unwrap();
+
+            router.runtime_state().install_quiet_browser_fixture(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                &script,
+                &root,
+            );
+
+            // Simulate the UI echoing back the scrubbed default_prompt ("accounts.example.test ([redacted])").
+            let saved = accept_save_password_dialog(
+                &router,
+                "dlg-3005-user",
+                Some("accounts.example.test ([redacted])"),
+            )
+            .await
+            .expect("saving with a protected username must succeed");
+            let cred_id = saved["saved_to_vault"]["credential_id"]
+                .as_str()
+                .expect("saved_to_vault.credential_id");
+            let label = saved["saved_to_vault"]["label"]
+                .as_str()
+                .expect("saved_to_vault.label");
+
+            assert_eq!(
+                label, "accounts.example.test",
+                "masked username must fall back to the site alone, never to a masked placeholder"
+            );
+            assert!(!cred_id.contains(protected_user));
+            assert!(!saved.to_string().contains(protected_user));
+            assert!(!saved.to_string().contains(different_pass));
+
+            let creds = crate::credential::load_user_credentials().unwrap();
+            assert_eq!(creds.len(), 1);
+            assert_eq!(
+                creds[0].description.as_deref(),
+                Some("accounts.example.test")
+            );
+            let service = crate::secret::RuntimeSecretService::with_vault_config(
+                creds,
+                &config.user_config.credential_vault,
+            )
+            .unwrap();
+            let handles_json = serde_json::to_string(&service.list_handles()).unwrap();
+            assert!(
+                !handles_json.contains(protected_user) && !handles_json.contains("[redacted]"),
+                "credential handle list must not contain protected username or mask: {handles_json}"
+            );
+            assert_eq!(
+                service
+                    .browser_secret_input_for_target_url(cred_id, &format!("{INVENTED_ORIGIN}/ok"))
+                    .unwrap(),
+                different_pass,
+                "password bytes must be stored verbatim in Vault"
+            );
+
+            router.runtime_state().shutdown_cleanup().await.unwrap();
+        })
+    });
+}
+
+#[test]
+fn browser_password_save_masks_protected_suggested_text_and_falls_back_to_site_alone() {
+    let _environment = crate::env_lock::lock();
+    run_test(|| {
+        Box::pin(async {
+            let temp = TestTempDir::new("row-3005-masked-suggested");
+            let root = temp.path().to_path_buf();
+            let config = unlocked_vault_config(&root);
+            let app = DaemonApp::bootstrap(config.clone()).unwrap();
+            let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+            let script = root.join("controller.sh");
+            std::fs::write(&script, CONTROLLER).unwrap();
+
+            let protected_hint = "VaultProtectedHint!3005-not-real";
+            let different_pass = "DifferentPassB!3005-not-real";
+            let scope = crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            );
+            router
+                .runtime_state()
+                .owned
+                .kernel_browser_secret_observations
+                .register(&scope, protected_hint)
+                .unwrap();
+
+            let peek = serde_json::json!({
+                "found": true,
+                "dialog_id": "dlg-3005-hint",
+                "target_id": "target-1",
+                "origin": INVENTED_ORIGIN,
+                "username": "plain@example.test",
+                "password": different_pass,
+                "default_prompt": format!("accounts.example.test ({protected_hint})"),
+            });
+            std::fs::write(root.join("peek.json"), peek.to_string()).unwrap();
+
+            router.runtime_state().install_quiet_browser_fixture(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                &script,
+                &root,
+            );
+
+            let saved = accept_save_password_dialog(&router, "dlg-3005-hint", None)
+                .await
+                .expect("saving with a protected suggested text must succeed");
+            let cred_id = saved["saved_to_vault"]["credential_id"]
+                .as_str()
+                .expect("saved_to_vault.credential_id");
+            let label = saved["saved_to_vault"]["label"]
+                .as_str()
+                .expect("saved_to_vault.label");
+
+            assert_eq!(
+                label, "accounts.example.test",
+                "masked suggested text must fall back to the site alone, never to a masked placeholder"
+            );
+            assert!(!cred_id.contains(protected_hint));
+            assert!(!saved.to_string().contains(protected_hint));
+            assert!(!saved.to_string().contains(different_pass));
+
+            let creds = crate::credential::load_user_credentials().unwrap();
+            assert_eq!(creds.len(), 1);
+            let service = crate::secret::RuntimeSecretService::with_vault_config(
+                creds,
+                &config.user_config.credential_vault,
+            )
+            .unwrap();
+            let handles_json = serde_json::to_string(&service.list_handles()).unwrap();
+            assert!(
+                !handles_json.contains(protected_hint) && !handles_json.contains("[redacted]"),
+                "credential handle list must not contain protected suggested text or mask: {handles_json}"
+            );
+            assert_eq!(
+                service
+                    .browser_secret_input_for_target_url(cred_id, &format!("{INVENTED_ORIGIN}/ok"))
+                    .unwrap(),
+                different_pass
+            );
+
+            router.runtime_state().shutdown_cleanup().await.unwrap();
+        })
+    });
+}
+
+#[test]
+fn browser_password_save_keeps_two_protected_username_accounts_on_one_site_distinct() {
+    let _environment = crate::env_lock::lock();
+    run_test(|| {
+        Box::pin(async {
+            let temp = TestTempDir::new("row-3005-two-protected-accounts");
+            let root = temp.path().to_path_buf();
+            let config = unlocked_vault_config(&root);
+            let app = DaemonApp::bootstrap(config.clone()).unwrap();
+            let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+            let script = root.join("controller.sh");
+            std::fs::write(&script, CONTROLLER).unwrap();
+
+            let protected_user_1 = "VaultAcctOne!3005-not-real";
+            let protected_user_2 = "VaultAcctTwo!3005-not-real";
+            let pass_1 = "AcctOnePass!3005-not-real";
+            let pass_2 = "AcctTwoPass!3005-not-real";
+            let scope = crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            );
+            let obs = &router
+                .runtime_state()
+                .owned
+                .kernel_browser_secret_observations;
+            obs.register(&scope, protected_user_1).unwrap();
+            obs.register(&scope, protected_user_2).unwrap();
+
+            router.runtime_state().install_quiet_browser_fixture(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                &script,
+                &root,
+            );
+
+            // Account 1 on https://accounts.example.test
+            std::fs::write(
+                root.join("peek.json"),
+                serde_json::json!({
+                    "found": true,
+                    "dialog_id": "dlg-3005-acct-1",
+                    "target_id": "target-1",
+                    "origin": INVENTED_ORIGIN,
+                    "username": protected_user_1,
+                    "password": pass_1,
+                    "default_prompt": format!("accounts.example.test ({protected_user_1})"),
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let saved_1 = accept_save_password_dialog(&router, "dlg-3005-acct-1", None)
+                .await
+                .expect("account 1 save must succeed");
+            let cred_id_1 = saved_1["saved_to_vault"]["credential_id"]
+                .as_str()
+                .expect("cred_id_1")
+                .to_owned();
+            assert_eq!(saved_1["saved_to_vault"]["label"], "accounts.example.test");
+
+            // Account 2 on the SAME site https://accounts.example.test with a second protected username
+            let _ = std::fs::remove_file(root.join("discarded"));
+            std::fs::write(
+                root.join("peek.json"),
+                serde_json::json!({
+                    "found": true,
+                    "dialog_id": "dlg-3005-acct-2",
+                    "target_id": "target-1",
+                    "origin": INVENTED_ORIGIN,
+                    "username": protected_user_2,
+                    "password": pass_2,
+                    "default_prompt": format!("accounts.example.test ({protected_user_2})"),
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let saved_2 = accept_save_password_dialog(&router, "dlg-3005-acct-2", None)
+                .await
+                .expect("account 2 save must succeed");
+            let cred_id_2 = saved_2["saved_to_vault"]["credential_id"]
+                .as_str()
+                .expect("cred_id_2")
+                .to_owned();
+            assert_eq!(saved_2["saved_to_vault"]["label"], "accounts.example.test");
+
+            assert_ne!(
+                cred_id_1, cred_id_2,
+                "two protected-username accounts on one site must produce two distinct credential IDs"
+            );
+            assert!(!cred_id_1.contains(protected_user_1) && !cred_id_1.contains(protected_user_2));
+            assert!(!cred_id_2.contains(protected_user_1) && !cred_id_2.contains(protected_user_2));
+
+            let creds = crate::credential::load_user_credentials().unwrap();
+            assert_eq!(
+                creds.len(),
+                2,
+                "second protected-username account must not overwrite the first"
+            );
+            let service = crate::secret::RuntimeSecretService::with_vault_config(
+                creds,
+                &config.user_config.credential_vault,
+            )
+            .unwrap();
+            let handles_json = serde_json::to_string(&service.list_handles()).unwrap();
+            assert!(
+                !handles_json.contains(protected_user_1)
+                    && !handles_json.contains(protected_user_2)
+                    && !handles_json.contains("[redacted]"),
+                "credential list must not contain either protected username or mask: {handles_json}"
+            );
+            assert_eq!(
+                service
+                    .browser_secret_input_for_target_url(
+                        &cred_id_1,
+                        &format!("{INVENTED_ORIGIN}/ok")
+                    )
+                    .unwrap(),
+                pass_1
+            );
+            assert_eq!(
+                service
+                    .browser_secret_input_for_target_url(
+                        &cred_id_2,
+                        &format!("{INVENTED_ORIGIN}/ok")
+                    )
+                    .unwrap(),
+                pass_2
             );
 
             router.runtime_state().shutdown_cleanup().await.unwrap();

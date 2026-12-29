@@ -150,11 +150,8 @@ impl KernelRuntimeState {
                                 | "display_input"
                         )
                     )));
-        let vault_secret_read = method == "host.secret"
-            && matches!(
-                params["op"].as_str(),
-                Some("capture" | "peek_password_save")
-            );
+        let vault_secret_capture = method == "host.secret" && params["op"] == "capture";
+        let peek_password_save = method == "host.secret" && params["op"] == "peek_password_save";
         let chosen_clipboard = method == "host.computer" && params["op"] == "clipboard_read";
         let tab = params["tab_id"].as_str().map(str::to_owned);
         if model_mutation && self.handoff_model_write_blocked(user, tab.as_deref()) {
@@ -254,11 +251,42 @@ impl KernelRuntimeState {
         .map_err(|_| host_error("MD-5: browser task failed".into()))?
         .map_err(|message| protection.scrub_error(&scope, message.into_daemon("kernel_browser")))?;
         crate::transport::kernel_browser_display::timing("protected_host_ipc", at);
-        // Capture and pending password-save reads carry the secret straight to the Vault
-        // and never to any model or client: scrubbing them would store the redaction marker
-        // when the value is already protected in this Browser profile.
-        if !protect || vault_secret_read {
+        // `host.secret` `capture` returns only `{ value }` straight to the Vault and never
+        // to any model or client: scrubbing it would store the redaction marker when the
+        // value is already protected in this Browser profile.
+        if !protect || vault_secret_capture {
             return Ok(result);
+        }
+        if peek_password_save {
+            // Keep only the pending password bytes exact on their way into the Vault.
+            // Every other field (origin, username, default_prompt, etc.) passes the same
+            // observation masking as every other browser reply; when masking alters username
+            // or default_prompt, clear them and flag the masking so the caller falls back
+            // to the site alone rather than storing a label containing the redaction marker.
+            let mut result = result;
+            let raw_password = result
+                .as_object_mut()
+                .and_then(|map| map.remove("password"));
+            let orig_username = result.get("username").cloned();
+            let orig_default_prompt = result.get("default_prompt").cloned();
+            let mut scrubbed = protection.scrub(&scope, result)?;
+            if let Some(map) = scrubbed.as_object_mut() {
+                let username_masked = orig_username.as_ref() != map.get("username");
+                let default_prompt_masked =
+                    orig_default_prompt.as_ref() != map.get("default_prompt");
+                if username_masked {
+                    map.insert("username".to_string(), Value::String(String::new()));
+                    map.insert("username_masked".to_string(), Value::Bool(true));
+                }
+                if default_prompt_masked {
+                    map.remove("default_prompt");
+                    map.insert("default_prompt_masked".to_string(), Value::Bool(true));
+                }
+                if let Some(password) = raw_password {
+                    map.insert("password".to_string(), password);
+                }
+            }
+            return Ok(scrubbed);
         }
         // The agent explicitly chose to read its copied text. Field observations
         // remain masked; masks do not follow the value into the clipboard.
