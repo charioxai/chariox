@@ -171,7 +171,21 @@ const watchOverlayMovement = (element: Element, rootDoc: Document, owner: Docume
 // Elements whose child video needs a positioned containing block, and for those the author's `position` we
 // overrode (to restore).
 const active = new WeakSet<Element>()
-const clippedVideo = new WeakSet<Element>()
+type ClippedVideoEntry = { width: number; height: number; byViewport: boolean }
+const clippedVideo = new WeakMap<Element, ClippedVideoEntry>()
+const layeredClippedVideo = new WeakMap<Element, ClippedVideoEntry>()
+const isViewportClipped = (element: Element, doc: Document): { rect: DOMRect | null; clipped: boolean } => {
+  const rect = element.getBoundingClientRect?.() ?? null
+  if (!rect) return { rect: null, clipped: false }
+  const view = doc.defaultView
+  const vw = view?.innerWidth, vh = view?.innerHeight
+  const rx = rect.left ?? rect.x
+  const ry = rect.top ?? rect.y
+  const rr = rect.right ?? rx + rect.width
+  const rb = rect.bottom ?? ry + rect.height
+  const clipped = rx < 0 || ry < 0 || (Number.isFinite(vw) && rr > vw!) || (Number.isFinite(vh) && rb > vh!)
+  return { rect, clipped }
+}
 const positioned = new WeakMap<Element, { value: string; priority: string }>()
 const position = (element: HTMLElement) => {
   positioned.set(element, { value: element.style.getPropertyValue('position'), priority: element.style.getPropertyPriority('position') })
@@ -473,8 +487,21 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
   const maxSide = composited ? 16_777_216 : 4096
   if (!Number.isFinite(width) || width <= 0 || width > maxSide || !Number.isFinite(height) || height <= 0 || height > maxSide || !composited && width * height > 4_194_304) throw Error('opaque surface exceeds paint bounds')
   const driver = owner.createElement('canvas'), paint = owner.createElement('canvas'), doc = element.ownerDocument
-  const overlay = composited || element.localName === 'canvas'
   const originalVideo = element.localName === 'video' ? element as HTMLVideoElement : undefined
+  const { rect: videoRect, clipped: clippedAtOpen } = originalVideo && !composited ? isViewportClipped(element, doc) : { rect: null, clipped: false }
+  // Clear sticky clipped state once the video is back inside the viewport or resized (e.g. scroll-back or fullscreen).
+  if (originalVideo && videoRect && !clippedAtOpen) {
+    const prevLayered = layeredClippedVideo.get(element)
+    if (prevLayered && (prevLayered.byViewport || prevLayered.width !== width || prevLayered.height !== height)) layeredClippedVideo.delete(element)
+    const prevClipped = clippedVideo.get(element)
+    if (prevClipped && (prevClipped.byViewport || prevClipped.width !== width || prevClipped.height !== height)) clippedVideo.delete(element)
+  }
+  // Viewport-clipped <video> elements only use a top-layer root overlay after confirming `g.layered === true`
+  // (kernel pixels already include page controls/menus/banners). Raw DirectVideoCapture streams (`!g.layered`)
+  // stay on `originalVideo` in DOM stacking order so controls, subtitles, menus, and cookie banners stay visible.
+  const clippedVideoOverlay = Boolean(originalVideo && !composited && layeredClippedVideo.has(element))
+  const overlay = composited || element.localName === 'canvas' || clippedVideoOverlay
+  const croppedOverlay = composited || clippedVideoOverlay
   const iframe = element.localName === 'iframe' ? element as HTMLIFrameElement : undefined
   let video: HTMLVideoElement, stream: MediaStream | undefined, off = () => {}, closed = false
   let writer: ReturnType<typeof regionVideoWriter>
@@ -484,8 +511,8 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
   let rejectFailure!: (error:Error)=>void
   const failed=new Promise<never>((_,reject)=>{rejectFailure=reject});void failed.catch(()=>{})
   let shadow: ShadowRoot | undefined
-  const previous = originalVideo ? { muted: originalVideo.muted, autoplay: originalVideo.autoplay, controls: originalVideo.controls } : undefined
-  const previousRendering = originalVideo?.style?.getPropertyValue ? { value: originalVideo.style.getPropertyValue('image-rendering'), priority: originalVideo.style.getPropertyPriority('image-rendering') } : undefined
+  const previous = originalVideo && !overlay ? { muted: originalVideo.muted, autoplay: originalVideo.autoplay, controls: originalVideo.controls } : undefined
+  const previousRendering = originalVideo && !overlay && originalVideo.style?.getPropertyValue ? { value: originalVideo.style.getPropertyValue('image-rendering'), priority: originalVideo.style.getPropertyPriority('image-rendering') } : undefined
   let crispRendering = false
   const restoreImageRendering = (target: HTMLElement) => {
     if (!target.style?.setProperty) return
@@ -589,6 +616,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     VideoFrame?: new (source: CanvasImageSource, options: { timestamp: number }) => VideoFrame
     MediaStreamTrackGenerator?: new (options: { kind: 'video' }) => MediaStreamTrack & { writable: WritableStream<VideoFrame> }
     MediaStream?: typeof MediaStream
+    OffscreenCanvas?: typeof OffscreenCanvas
     Worker?: typeof Worker
   } | null
   let workerCallbackRegistered = false
@@ -646,15 +674,9 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     }
     return nextTrack.writable
   }
-  const view = doc.defaultView
-  const videoRect = video === element ? element.getBoundingClientRect?.() : null
-  const vw = view?.innerWidth, vh = view?.innerHeight
-  const rx = videoRect ? (videoRect.left ?? videoRect.x) : -1
-  const ry = videoRect ? (videoRect.top ?? videoRect.y) : -1
-  const rr = videoRect ? (videoRect.right ?? rx + videoRect.width) : Infinity
-  const rb = videoRect ? (videoRect.bottom ?? ry + videoRect.height) : Infinity
-  const unclippedVideo = video === element && !clippedVideo.has(element) && !!videoRect && rx >= 0 && ry >= 0 && (!Number.isFinite(vw) || rr <= vw!) && (!Number.isFinite(vh) || rb <= vh!)
-  if ((overlay || unclippedVideo) && ownerApi?.Worker && ownerApi.MediaStreamTrackGenerator && ownerApi.MediaStream && ownerApi.VideoFrame) {
+  const unclippedVideo = video === element && !clippedVideo.has(element) && !!videoRect && !clippedAtOpen
+  const canPadWorkerTrack = Boolean(originalVideo && !overlay && typeof ownerApi?.OffscreenCanvas === 'function')
+  if ((overlay || unclippedVideo || canPadWorkerTrack) && ownerApi?.Worker && ownerApi.MediaStreamTrackGenerator && ownerApi.MediaStream && ownerApi.VideoFrame) {
     try {
       initialWorkerWritable = attachWorkerTrack()
     } catch {
@@ -664,6 +686,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       initialWorkerWritable = undefined
     }
   }
+  const sinkSlotSize = workerTrack && canPadWorkerTrack ? ([width, height] as const) : undefined
   const sinkFactory = workerTrack
     ? (): WritableStream<VideoFrame> => {
       if (closed) throw Error('region surface retired')
@@ -678,7 +701,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
   // The patch tracks the element's current on-screen rect in the root document (it scrolls with it); its own rect
   // corrects whatever offset the containing block adds. Avoid forcing synchronous layout on every video frame:
   // re-place only on initial mount, geometry change, scroll, or element resize.
-  let placed = false, validPlacement = false, clip: Mirror2RegionGeometry | undefined, placeDirty = true, lastClipKey = '', lastPlaceKey = '', lastPlacedAt = 0, holdVideoStill = false
+  let placed = false, validPlacement = false, clip: Mirror2RegionGeometry | undefined, placeDirty = true, lastClipKey = '', lastPlaceKey = '', lastPlacedAt = 0, holdVideoStill = false, suppressHold = false
   let shownAt: Mirror2RegionGeometry | undefined
   const hole = originalVideo ? filmHole(element, owner, () => video, () => closed ? undefined : shownAt) : undefined
   let lastSource: HTMLCanvasElement | undefined, paintHasFrame = false, lastVideoFrame: VideoFrame | undefined
@@ -749,7 +772,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       return box.shown ? { doc: r.doc, box } : null
     }
     // Asked before a picture is captured and encoded: a region that retires off-screen, clipped away, or covered by fullscreen needs none.
-    const hold = !coveredByFullscreen(element, owner) && (holdDirectVideo || (overlay && stream && validPlacement)) ? heldBox() : null
+    const hold = !suppressHold && !coveredByFullscreen(element, owner) && (holdDirectVideo || (overlay && stream && validPlacement)) ? heldBox() : null
     const willHold = Boolean(hold || (shadow && element === element.ownerDocument.body && stream))
     // Capture retirement still BEFORE detaching video.srcObject / stopping tracks so drawImage(video) can read live decoded pixels when snapshot() returns false.
     if (willHold && lastSnapshot && lastWidth > 0 && lastHeight > 0) {
@@ -791,7 +814,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     delete video.dataset.charioxRegionTransport
     delete video.dataset.charioxDisplaySubId
     if(writer)writer.close();else for (const track of stream?.getTracks() ?? []) track.stop()
-    if (originalVideo) {
+    if (originalVideo && !overlay) {
       Object.assign(originalVideo, previous)
       if (crispRendering) { crispRendering = false; restoreImageRendering(originalVideo) }
       // The picture that stays in a retiring mirror keeps its filter too.
@@ -861,12 +884,13 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     failed,
     composited,
     ...(sinkFactory ? { sinkFactory } : {}),
+    ...(sinkSlotSize ? { sinkSlotSize } : {}),
     ...(beforeAck ? { beforeAck } : {}),
     ...(hole ? { hole } : {}),
     present(source: HTMLCanvasElement, g: Mirror2RegionGeometry, presentation) {
       if (closed || !element.isConnected) return
-      // A composited box can span a huge clipped SVG canvas. Allocate only the kernel-admitted visible crop.
-      const w = Math.ceil((composited ? g.width : width) * g.scale), h = Math.ceil((composited ? g.height : height) * g.scale)
+      // A composited or clipped-video overlay box can span a huge clipped canvas/video. Allocate only the kernel-admitted visible crop.
+      const w = Math.ceil((croppedOverlay ? g.width : width) * g.scale), h = Math.ceil((croppedOverlay ? g.height : height) * g.scale)
       if (!Number.isSafeInteger(w) || w <= 0 || !Number.isSafeInteger(h) || h <= 0 || w * h > 16_777_216 || source.width !== g.width * g.scale || source.height !== g.height * g.scale) throw Error('opaque surface geometry mismatch')
       lastSource = source
       shownAt = g
@@ -874,28 +898,55 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       // Borrow the presenter's retained VideoFrame without cloning per frame; close() materializes from the sink snapshot on demand.
       lastVideoFrame = vf
       lastSnapshot = presentation?.snapshot
-      if (workerTrack) {
+      const paddedWorker = Boolean(workerTrack && !croppedOverlay && !fitsUnclippedVideo(g, width, height))
+      if (workerTrack && !paddedWorker) {
         lastWidth = Math.ceil(g.width * g.scale)
         lastHeight = Math.ceil(g.height * g.scale)
       } else {
         lastWidth = w
         lastHeight = h
       }
-      if (composited || workerTrack) {
+      if (croppedOverlay || (workerTrack && !paddedWorker)) {
         lastOffsetX = 0
         lastOffsetY = 0
       } else {
         lastOffsetX = g.x * g.scale
         lastOffsetY = g.y * g.scale
       }
+      if (clippedVideoOverlay && g.layered !== true) {
+        layeredClippedVideo.delete(element)
+        clippedVideo.set(element, { width, height, byViewport: isViewportClipped(element, doc).clipped })
+        suppressHold = true; close()
+        rejectFailure(Object.assign(Error('unlayered clipped video cannot use top-layer overlay'), { localSurfaceReopen: true }))
+        return
+      }
+      if (clippedVideoOverlay && fitsUnclippedVideo(g, width, height)) {
+        layeredClippedVideo.delete(element)
+        clippedVideo.delete(element)
+        holdVideoStill = true; close()
+        rejectFailure(Object.assign(Error('unclipped video returns to in-place surface'), { localSurfaceReopen: true }))
+        return
+      }
+      if (!overlay && originalVideo && !fitsUnclippedVideo(g, width, height) && (g.layered === true || (workerTrack && !sinkSlotSize))) {
+        const entry = { width, height, byViewport: isViewportClipped(element, doc).clipped }
+        if (g.layered === true) {
+          layeredClippedVideo.set(element, entry)
+          clippedVideo.delete(element)
+        } else {
+          clippedVideo.set(element, entry)
+          layeredClippedVideo.delete(element)
+        }
+        holdVideoStill = true; close()
+        rejectFailure(Object.assign(Error(g.layered === true ? 'layered clipped video uses root overlay' : 'clipped video requires offset surface'), { localSurfaceReopen: true }))
+        return
+      }
+      if (!overlay && originalVideo && !workerTrack && fitsUnclippedVideo(g, width, height)) {
+        clippedVideo.delete(element)
+        layeredClippedVideo.delete(element)
+      }
       takeLayersOut(g.layered)
       syncImageRendering(presentation?.exact ?? (presentation?.writtenAt === undefined && presentation?.videoFrame === undefined), g.scale)
       if (workerTrack) {
-        if (!overlay && !fitsUnclippedVideo(g, width, height)) {
-          clippedVideo.add(element); holdVideoStill = true; close()
-          rejectFailure(Object.assign(Error('clipped video requires offset surface'), { localSurfaceReopen: true }))
-          return
-        }
         paintHasFrame = false
         if (overlay) {
           const key = `${g.x},${g.y},${g.width},${g.height}`
@@ -918,7 +969,17 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
           // would advance lastPresentedMediaTimestamp ahead of subsequent decoded frames).
           const floor = Number.isSafeInteger(lastPresentedMediaTimestamp) ? lastPresentedMediaTimestamp : 0
           workerLastTimestamp = Math.max(workerLastTimestamp, floor) + 1
-          try { presentation.writeFrame(new ownerApi.VideoFrame(vf ?? source, { timestamp: workerLastTimestamp })) } catch { /* frame closed */ }
+          let repairInput: CanvasImageSource = vf ?? source
+          if (paddedWorker) {
+            if (paint.width !== w || paint.height !== h) { paint.width = w; paint.height = h }
+            const context = paint.getContext('2d')
+            if (context) {
+              context.clearRect(0, 0, w, h)
+              context.drawImage(repairInput, g.x * g.scale, g.y * g.scale, source.width, source.height)
+              repairInput = paint
+            }
+          }
+          try { presentation.writeFrame(new ownerApi.VideoFrame(repairInput, { timestamp: workerLastTimestamp })) } catch { /* frame closed */ }
         }
         if (overlay && (placeDirty || !placed || !video.isConnected || performance.now() - lastPlacedAt >= 120)) place()
       else if (originalVideo && held.has(element)) release(element)
@@ -936,17 +997,17 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       }
       const frameInput: CanvasImageSource = vf ?? source
       // Skip redundant full-frame 2D canvas blit when the track generator can wrap the decoded VideoFrame or `source` directly.
-      const directFrame = !!writer && (composited || fitsUnclippedVideo(g, width, height))
+      const directFrame = !!writer && (croppedOverlay || fitsUnclippedVideo(g, width, height))
       if (!directFrame) {
         if (paint.width !== w || paint.height !== h) { paint.width = w; paint.height = h }
         const context = paint.getContext('2d')!
         // A headless/Mac screencast encodes motion at 1x CSS size while paint is sized to DPR (source.width x source.height).
-        context.clearRect(0, 0, w, h); context.drawImage(frameInput, composited ? 0 : g.x * g.scale, composited ? 0 : g.y * g.scale, source.width, source.height)
+        context.clearRect(0, 0, w, h); context.drawImage(frameInput, croppedOverlay ? 0 : g.x * g.scale, croppedOverlay ? 0 : g.y * g.scale, source.width, source.height)
         paintHasFrame = true
       } else {
         paintHasFrame = false
       }
-      if (composited) {
+      if (croppedOverlay) {
         const key = `${g.x},${g.y},${g.width},${g.height}`
         if (key !== lastClipKey) { lastClipKey = key; placeDirty = true }
         clip = g

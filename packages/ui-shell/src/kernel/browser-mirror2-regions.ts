@@ -33,6 +33,8 @@ export type Mirror2RegionSurface = {
   readonly composited?:boolean
   /** Optional rebindable MediaStreamTrackGenerator writable factory for worker-direct video writes. */
   readonly sinkFactory?:()=>WritableStream<VideoFrame>
+  /** Optional full CSS slot size [width, height] so the decode worker pads cropped frames off the main thread. */
+  readonly sinkSlotSize?: readonly [number, number]
   /** Optional compositor backpressure hook for high-density pushed region streams. */
   readonly beforeAck?:()=>Promise<void>|void
   /** Row 1363: the hole through which a film below the page shows, in place of this surface. */
@@ -93,7 +95,7 @@ export class Mirror2RegionConsumer {
   private displayless = false
   private displaylessDocuments = new Set<string>()
   private motion: Mirror2VideoMotion
-  constructor(private tab: BrowserBinding, private attach: (binding: BrowserBinding, canvas: HTMLCanvasElement, presented: (binding?: Mirror2RegionBinding, presentation?:Mirror2RegionPresentation) => void, sinkFactory?: () => WritableStream<VideoFrame>, beforeAck?: () => Promise<void> | void) => Promise<RegionDisplay>, private failure: (error: unknown) => void = () => {}, videoMoves: (moving: boolean) => void = () => {}) { this.motion = new Mirror2VideoMotion(videoMoves) }
+  constructor(private tab: BrowserBinding, private attach: (binding: BrowserBinding, canvas: HTMLCanvasElement, presented: (binding?: Mirror2RegionBinding, presentation?:Mirror2RegionPresentation) => void, sinkFactory?: () => WritableStream<VideoFrame>, beforeAck?: () => Promise<void> | void, sinkSlotSize?: readonly [number, number]) => Promise<RegionDisplay>, private failure: (error: unknown) => void = () => {}, videoMoves: (moving: boolean) => void = () => {}) { this.motion = new Mirror2VideoMotion(videoMoves) }
   private backoffKey(slot: Mirror2RegionSlot): string { return `${slot.document_id}:${slot.region_id}` }
   private documentBlocked(slot: Mirror2RegionSlot): boolean { return this.displaylessDocuments.has(slot.document_id) }
   private slotSignature(slot: Mirror2RegionSlot): string {
@@ -207,7 +209,7 @@ export class Mirror2RegionConsumer {
         entry.surface!.present(entry.surface!.canvas, entry.geometry,presentation)
         if (slot.video) this.motion.frame(slot, entry.geometry)
         entry.film?.presented()
-      }, entry.surface.sinkFactory, slot.device_scale_factor > 1 ? entry.surface.beforeAck : undefined)
+      }, entry.surface.sinkFactory, slot.device_scale_factor > 1 ? entry.surface.beforeAck : undefined, entry.surface.sinkSlotSize)
       attaching = false
       if (!this.current(entry)) return
       entry.geometry = geometry(entry.display.region, entry, this.tab)

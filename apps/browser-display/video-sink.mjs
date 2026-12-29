@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: whole video goes to the compositor; repairs keep an
 // canvas overlay until the next complete decoded video image (key or delta).
 // No producer or protection-policy changes.
@@ -5,12 +7,13 @@ const SUSTAINED_FRAMES=8,SUSTAINED_MS=250,SUSTAINED_WAITING=3,FIRST_PRESENT_MS=2
 export class VideoSink {
  constructor(canvas,onTiming,{direct=false,paced=false,offscreen=false,skipDraw=false,sinkWritable=null,sinkFactory=null}={}){
   this.canvas=canvas;this.onTiming=onTiming;this.overlayRevision=0;this.direct=direct;this.paced=paced&&direct;this.offscreen=Boolean(offscreen)&&direct&&!this.paced;this.workerCanvas=false;this.skipDraw=Boolean(skipDraw);this.sinkWritable=sinkWritable??null;this.sinkFactory=typeof sinkFactory==='function'?sinkFactory:null;this.externalSink=false;this.canvasFull=false;this.skippedDraw=false;this.frameDrawn=false;this.pending=[];this.closed=false;this.overlayActive=false;this.presentationJobs=new Map();this.presentationMarks=new Map();this.lastPresentedTimestamp=-Infinity;
-  this.visibility=()=>{if(canvas.ownerDocument?.hidden){if(this.raf!==undefined)this.cancelRaf?.(this.raf);this.endFrame();this.commitPending(false);}};
+  this.visibility=()=>{const hidden=Boolean(canvas.ownerDocument?.hidden);this.decoder?.setHidden?.(hidden);if(hidden){if(this.raf!==undefined)this.cancelRaf?.(this.raf);this.endFrame();this.commitPending(false);}};
   canvas.ownerDocument?.addEventListener?.('visibilitychange',this.visibility);
  }
  setup(decoder){
   if(this.decoder===decoder)return Boolean(this.track||this.externalSink);
   this.freeze();this.stopTrack();this.decoder=decoder;
+  decoder?.setHidden?.(Boolean(this.canvas.ownerDocument?.hidden));
   const writable=this.sinkFactory?this.sinkFactory():this.sinkWritable;
   if(!this.sinkFactory)this.sinkWritable=null;
   if(writable){

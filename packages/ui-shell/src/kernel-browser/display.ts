@@ -132,7 +132,7 @@ const blankProbeCache = new WeakMap<Document, { readonly context: CanvasRenderin
 export type BrowserDisplayResume = { hint: unknown }
 /** use the shared worker video sink and atomic repair overlay.
  * Native capture, masking, codec dependencies and exact repairs stay in kernel. */
-export async function attachBrowserDisplay(client:UserAppKernelClient,binding:BrowserBinding,canvas:HTMLCanvasElement,loadPresenter?:()=>Promise<PresenterModule>,callbacks?:{watched?:Watched;presented?(binding?:Mirror2RegionBinding,presentation?:Mirror2RegionPresentation):void;presentedSize?(viewport:BrowserViewport):void;resume?:BrowserDisplayResume;keptInDark?():boolean;tabDisplay?:boolean;sinkFactory?:()=>WritableStream<VideoFrame>;beforeAck?:()=>Promise<void>|void}){
+export async function attachBrowserDisplay(client:UserAppKernelClient,binding:BrowserBinding,canvas:HTMLCanvasElement,loadPresenter?:()=>Promise<PresenterModule>,callbacks?:{watched?:Watched;presented?(binding?:Mirror2RegionBinding,presentation?:Mirror2RegionPresentation):void;presentedSize?(viewport:BrowserViewport):void;resume?:BrowserDisplayResume;keptInDark?():boolean;tabDisplay?:boolean;sinkFactory?:()=>WritableStream<VideoFrame>;beforeAck?:()=>Promise<void>|void;sinkSlotSize?:readonly [number, number]}){
  if(binding.target?.kind==='region'&&(client.localDaemonProtocolVersion??0)<pageRegionMinimumProtocolVersion)throw Error(`Page display regions require machine protocol ${pageRegionMinimumProtocolVersion}`)
  if(binding.target?.kind==="browser_window"&&(client.localDaemonProtocolVersion??0)<browserWindowDisplayMinimumProtocol)throw Error(`Browser window display requires machine protocol ${browserWindowDisplayMinimumProtocol}`)
  if(binding.target&&(client.localDaemonProtocolVersion??0)<519)throw Error("Browser display regions require machine protocol 519")
@@ -172,6 +172,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
   deviceScaleFactor:binding.device_scale_factor,bitrate:8_000_000,creditWindow:regionDirectVideo?10:5,
   ...(regionDirectVideo?{skipDraw:true}:{}),
   ...(callbacks?.sinkFactory?{sinkFactory:callbacks.sinkFactory}:{}),
+  ...(callbacks?.sinkSlotSize?{sinkSlotSize:callbacks.sinkSlotSize}:{}),
   ...(callbacks?.beforeAck?{beforeAck:callbacks.beforeAck}:{}),
   ...(callbacks?.watched?{watched:callbacks.watched}:{}),
   ...(binding.target?{target:binding.target}:{}),
