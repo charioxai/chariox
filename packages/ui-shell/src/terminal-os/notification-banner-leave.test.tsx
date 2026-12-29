@@ -656,4 +656,105 @@ test("row 2602: minimised Inbox, Inbox behind another window, Inbox on another d
     )
     assert.deepEqual(page.titles(), ["Behind phone window"], "Inbox behind another window on phone never swallows banner")
   })
+
+  await t.test("wide and phone: scrolled-off question still banners, clears once buttons scroll into view, stays gone after scrolling away, and updates on resize", async st => {
+    const store = createDataStore({ principal: "person-1", persistence: null })
+    const makeRect = (top: number, bottom: number, left = 0, right = 360): DOMRect => ({
+      x: left,
+      y: top,
+      top,
+      bottom,
+      left,
+      right,
+      width: Math.max(0, right - left),
+      height: Math.max(0, bottom - top),
+      toJSON: () => ({}),
+    } as DOMRect)
+
+    for (const compact of [false, true]) {
+      await st.test(compact ? "phone" : "wide", async sst => {
+        const page = await cardAndBanners(sst, compact)
+        const viewWidth = compact ? 390 : 1200
+        let viewportBottom = 600
+        const cardTops = new Map<string, number>()
+
+        const origRect = window.HTMLElement.prototype.getBoundingClientRect
+        const origInnerW = Object.getOwnPropertyDescriptor(window, "innerWidth")
+        const origInnerH = Object.getOwnPropertyDescriptor(window, "innerHeight")
+        Object.defineProperty(window, "innerWidth", { configurable: true, get: () => viewWidth })
+        Object.defineProperty(window, "innerHeight", { configurable: true, get: () => viewportBottom })
+        Object.defineProperty(window.HTMLElement.prototype, "getBoundingClientRect", {
+          configurable: true,
+          value(this: HTMLElement) {
+            if (this === document.documentElement || this === document.body) return makeRect(0, viewportBottom, 0, viewWidth)
+            if (this.hasAttribute("data-notification-center") || this.classList.contains("center-view")) {
+              return makeRect(60, viewportBottom, 0, viewWidth)
+            }
+            const cardEl = this.hasAttribute("data-interaction-id") ? this : this.closest<HTMLElement>("[data-interaction-id]")
+            if (cardEl) {
+              const id = cardEl.getAttribute("data-interaction-id")!
+              const top = cardTops.get(id) ?? 100
+              if (this === cardEl) return makeRect(top, top + 200, 16, viewWidth - 16)
+              if (this.classList.contains("center-card-actions") || this.classList.contains("center-card-foot")) {
+                return makeRect(top + 150, top + 190, 16, viewWidth - 16)
+              }
+            }
+            return makeRect(0, 0, 0, 0)
+          },
+        })
+        sst.after(() => {
+          Object.defineProperty(window.HTMLElement.prototype, "getBoundingClientRect", { configurable: true, value: origRect })
+          if (origInnerW) Object.defineProperty(window, "innerWidth", origInnerW)
+          if (origInnerH) Object.defineProperty(window, "innerHeight", origInnerH)
+        })
+
+        const renderInbox = (entries: readonly InboxEntry[]) => (
+          <DataProvider store={store}>
+            <NotificationCenterWindow navigator={nav} kernels={[kernel as never]} machines={undefined} entries={entries} openRoom={() => {}} openPage={() => {}} openTurn={() => {}} roomBrowser={undefined} notify={() => {}} active={true} />
+          </DataProvider>
+        )
+
+        // 1. Existing card visible inside scroll area suppresses its banner, and stays gone if scrolled away later.
+        const qVis = question("scroll-vis", "Already visible question")
+        cardTops.set("scroll-vis", 100)
+        await page.draw(renderInbox([qVis]), [qVis])
+        assert.deepEqual(page.titles(), [], "visible card with answer buttons in view suppresses banner")
+
+        // Scroll down so qVis is now off-screen above, and a brand-new question arrives at top (also scrolled above).
+        cardTops.set("scroll-vis", -900)
+        const qOffTop = question("scroll-off-top", "New top question while scrolled down")
+        cardTops.set("scroll-off-top", -600)
+        await page.draw(renderInbox([qOffTop, qVis]), [qOffTop, qVis])
+        assert.equal(Boolean(document.querySelector('[data-interaction-id="scroll-off-top"]')), true, "card is mounted in DOM")
+        assert.deepEqual(page.titles(), ["New top question while scrolled down"], "scrolled-off new question MUST still banner and already-seen qVis stays gone")
+
+        // 2. Scroll up so qOffTop and its answer buttons enter the visible scroll area -> standing banner clears!
+        cardTops.set("scroll-off-top", 120)
+        await act(async () => {
+          document.querySelector("[data-notification-center]")!.dispatchEvent(new window.Event("scroll"))
+        })
+        assert.deepEqual(page.titles(), [], "scrolling the card's answer buttons into view clears its banner")
+
+        // 3. Scroll back down -> once seen in view, its banner stays gone.
+        cardTops.set("scroll-off-top", -600)
+        await act(async () => {
+          document.querySelector("[data-notification-center]")!.dispatchEvent(new window.Event("scroll"))
+        })
+        assert.deepEqual(page.titles(), [], "banner that was held back/cleared while visible stays gone after scrolling away")
+
+        // 4. Card whose top is visible (top=440) but answer buttons are clipped below bottom (440+190=630 > 600) MUST banner;
+        //    resizing the viewport taller brings the answer buttons into view and clears the banner!
+        const qClipped = question("scroll-clipped", "Buttons clipped below fold")
+        cardTops.set("scroll-clipped", 440)
+        await page.draw(renderInbox([qClipped, qOffTop, qVis]), [qClipped, qOffTop, qVis])
+        assert.deepEqual(page.titles(), ["Buttons clipped below fold"], "card whose answer buttons are below the scroll viewport still banners")
+
+        viewportBottom = 720
+        await act(async () => {
+          window.dispatchEvent(new window.Event("resize"))
+        })
+        assert.deepEqual(page.titles(), [], "resizing the viewport so answer buttons are visible clears its banner")
+      })
+    }
+  })
 })
