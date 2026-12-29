@@ -378,6 +378,7 @@ test("row 2602: no duplicate banner while the same question stands with its butt
   const nav = {
     kernels: { get: () => ({ byId: {}, order: [] }), subscribe: () => () => {} },
     watchKernelResource: () => () => {},
+    requestKernel: async () => ({}),
   } as unknown as Parameters<typeof NotificationCenterWindow>[0]["navigator"]
 
   for (const compact of [false, true]) {
@@ -441,4 +442,218 @@ test("row 2602: no duplicate banner while the same question stands with its butt
       assert.deepEqual(page.titles(), [], "switching back to Inbox clears standing duplicate banner")
     })
   }
+})
+
+test("row 2602: minimised Inbox, Inbox behind another window, Inbox on another desktop, and undrawn questions never swallow banners", async t => {
+  const { createDataStore } = await import("@chariox/terminal-domain")
+  const { initialShellState, openWindow, minimizeWindow, toggleWindowMaximized, addDesk, switchDesk } = await import("@chariox/terminal-os-model")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { Desktop, isWindowCovered } = await import("./desktop.js")
+  const { NotificationCenterWindow } = await import("./notification-center/notification-center-window.js")
+  const { emptyFavoriteEntries } = await import("./favorite-entries.js")
+  const question = (id: string, title = `Question ${id}`) => ({
+    key: `k1:${id}`,
+    kernel: { id: "k1", name: "studio", availability: { listed: true, reachable: true } },
+    answerable: true,
+    card: {
+      kind: "needs_you", id, cardId: id, snoozedUntilMs: null, roomId: "room-1",
+      origin: { kind: "assistant", label: "Assistant 14", appId: null, appName: null, agentId: "a1", agentName: "Assistant 14", roomTitle: null, itemTarget: null },
+      interaction: {
+        id, kind: "choice", cardType: "Question", title, message: "Pick a colour", askerName: "Assistant 14",
+        requestedAtMs: 1_700_000_000_000,
+        choices: [{ id: "blue", label: "Blue", style: "primary", requiresPasskey: false, unlock: null }, { id: "green", label: "Green", style: null, requiresPasskey: false, unlock: null }],
+        customChoice: null,
+      },
+    },
+  }) as unknown as InboxEntry
+  const kernel = { id: "k1" as KernelId, name: "studio", availability: { listed: true, reachable: true }, connectivity: { state: "connected" }, projects: [] }
+  const nav = {
+    kernels: { get: () => ({ byId: {}, order: [] }), subscribe: () => () => {} },
+    watchKernelResource: () => () => {},
+    requestKernel: async () => ({}),
+  } as unknown as Parameters<typeof NotificationCenterWindow>[0]["navigator"]
+  const noopDesktopActions = {
+    popOutWindow: () => {},
+    setFloatRect: () => {},
+    focusWindow: () => {},
+    selectTab: () => {},
+    closeTab: () => {},
+    closeWindow: () => {},
+    maximizeWindow: () => {},
+    minimizeWindow: () => {},
+    arrangeTabs: () => {},
+    swapWindows: () => {},
+    resizeSplit: () => {},
+    moveTab: () => {},
+    detachTab: () => {},
+  }
+  const noopBuiltins = { kept: [], badges: {}, open: () => {}, menu: () => {}, beginDrag: () => {} }
+  const noopFavoriteActions = {} as Parameters<typeof Desktop>[0]["favoriteActions"]
+
+  await t.test("desktop: minimised, behind maximized window, behind floating window, on another desktop", async st => {
+    const store = createDataStore({ principal: "person-1", persistence: null })
+    const page = await cardAndBanners(st, false)
+    const renderDesks = (shell: ReturnType<typeof initialShellState>, entries: readonly InboxEntry[]) => (
+      <DataProvider store={store}>
+        {shell.desks.map(desk => {
+          const deskActive = desk.id === shell.activeDeskId
+          return (
+            <Desktop
+              key={desk.id}
+              favorites={emptyFavoriteEntries}
+              favoriteActions={noopFavoriteActions}
+              apps={[]}
+              openApp={() => {}}
+              builtins={noopBuiltins}
+              desk={desk}
+              active={deskActive}
+              compact={false}
+              actions={noopDesktopActions}
+              tabLabel={tab => String(tab.title ?? tab.id)}
+              tabStatus={() => null}
+              renderTab={(tab, _winId, _focused, tabActive = true, covered = false) =>
+                tab.kind === "feature" && (tab.feature as { id?: string } | undefined)?.id === "notifications"
+                  ? <NotificationCenterWindow navigator={nav} kernels={[kernel as never]} machines={undefined} entries={entries} openRoom={() => {}} openPage={() => {}} openTurn={() => {}} roomBrowser={undefined} notify={() => {}} active={deskActive && tabActive && !covered} />
+                  : <div data-other-window={tab.id} />
+              }
+            />
+          )
+        })}
+      </DataProvider>
+    )
+
+    // Base state: Notifications window open on Desk 1 alongside another window.
+    let shell = openWindow(initialShellState(), { id: "tab-inbox", title: "Notifications", kind: "feature", feature: { id: "notifications" } })
+    const inboxWinId = shell.desks[0]!.windows[0]!.id
+    shell = openWindow(shell, { id: "tab-other", title: "Settings", kind: "feature", feature: { id: "settings" } })
+    const otherWinId = shell.desks[0]!.windows.find(w => w.id !== inboxWinId)!.id
+
+    // Visible beside Settings: no duplicate banner.
+    const q0 = question("vis-0", "Visible beside Settings")
+    await page.draw(renderDesks(shell, [q0]), [q0])
+    assert.deepEqual(page.titles(), [], "uncovered Inbox beside Settings suppresses duplicate banner")
+
+    // 1. Minimised Inbox: new question DOES banner.
+    const minimizedShell = minimizeWindow(shell, inboxWinId)
+    const qMin = question("vis-min", "Minimised Inbox question")
+    await page.draw(renderDesks(minimizedShell, [q0, qMin]), [q0, qMin])
+    assert.deepEqual(page.titles(), ["Minimised Inbox question"], "minimised Inbox never swallows banner")
+    await page.close()
+
+    // 2a. Behind another maximized window: new question DOES banner.
+    const maxOtherShell = toggleWindowMaximized(shell, otherWinId)
+    const qMax = question("vis-max", "Behind maximized window")
+    await page.draw(renderDesks(maxOtherShell, [q0, qMin, qMax]), [q0, qMin, qMax])
+    assert.deepEqual(page.titles(), ["Behind maximized window"], "Inbox behind maximized window never swallows banner")
+    await page.close()
+
+    // 2b. Behind a floating window covering Inbox's rect: new question DOES banner.
+    const desk0 = shell.desks[0]!
+    const coveredByFloatShell = {
+      ...shell,
+      desks: [{
+        ...desk0,
+        windows: desk0.windows.map(frame => frame.id === otherWinId
+          ? { ...frame, float: { x: 0, y: 0, w: 0.7, h: 0.8 }, z: 5 }
+          : frame),
+      }, ...shell.desks.slice(1)] as typeof shell.desks,
+    }
+    const qFloat = question("vis-float", "Behind floating window")
+    await page.draw(renderDesks(coveredByFloatShell, [q0, qMin, qMax, qFloat]), [q0, qMin, qMax, qFloat])
+    assert.deepEqual(page.titles(), ["Behind floating window"], "Inbox behind overlapping floating window never swallows banner")
+
+    // Moving the float away (non-overlapping right half while Inbox is on left) clears the standing banner.
+    assert.equal(isWindowCovered({ id: "a", rect: { x: 0, y: 0, w: 0.5, h: 1 }, z: 0 }, [{ id: "b", rect: { x: 0.5, y: 0, w: 0.5, h: 1 }, z: 2 }], false), false)
+    assert.equal(isWindowCovered({ id: "a", rect: { x: 0, y: 0, w: 0.5, h: 1 }, z: 0 }, [{ id: "b", rect: { x: 0.4, y: 0, w: 0.5, h: 1 }, z: 2 }], false), true)
+    await page.draw(renderDesks(shell, [q0, qMin, qMax, qFloat]), [q0, qMin, qMax, qFloat])
+    assert.deepEqual(page.titles(), [], "uncovering Inbox clears the standing duplicate banner")
+
+    // 3. On another desktop: switching to Desk 2 lets new question banner; switching back to Desk 1 clears it.
+    let twoDesks = addDesk(shell)
+    const desk2Id = twoDesks.desks[1]!.id
+    twoDesks = switchDesk(twoDesks, desk2Id)
+    const qDesk = question("vis-desk", "Other desktop question")
+    await page.draw(renderDesks(twoDesks, [q0, qMin, qMax, qFloat, qDesk]), [q0, qMin, qMax, qFloat, qDesk])
+    assert.deepEqual(page.titles(), ["Other desktop question"], "Inbox on inactive desktop never swallows banner")
+
+    const backOnDesk1 = switchDesk(twoDesks, shell.desks[0]!.id)
+    await page.draw(renderDesks(backOnDesk1, [q0, qMin, qMax, qFloat, qDesk]), [q0, qMin, qMax, qFloat, qDesk])
+    assert.deepEqual(page.titles(), [], "switching back to Inbox desktop clears standing banner")
+  })
+
+  await t.test("phone: behind another window & question not yet drawn in Inbox list", async st => {
+    const { compactScreen } = await import("./use-compact.js")
+    const prevMatchMedia = window.matchMedia
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: (query: string) => ({
+        matches: query === compactScreen,
+        media: query,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
+    })
+    st.after(() => {
+      if (prevMatchMedia) Object.defineProperty(window, "matchMedia", { configurable: true, value: prevMatchMedia })
+      else delete (window as { matchMedia?: unknown }).matchMedia
+    })
+    const store = createDataStore({ principal: "person-1", persistence: null })
+    const page = await cardAndBanners(st, true)
+    // Simulate a question arriving in NotificationBanners before NotificationCenterWindow has drawn it
+    // (for example, trimmed beyond INITIAL_PHONE_CARDS=6 or before the list re-renders with the new entry).
+    const initialSix = Array.from({ length: 6 }, (_, i) => question(`p-${i}`, `Card ${i}`))
+    const seventh = question("p-7", "Seventh undrawn question")
+    const inboxOnly = (entries: readonly InboxEntry[], active: boolean) => (
+      <DataProvider store={store}>
+        <NotificationCenterWindow navigator={nav} kernels={[kernel as never]} machines={undefined} entries={entries} openRoom={() => {}} openPage={() => {}} openTurn={() => {}} roomBrowser={undefined} notify={() => {}} active={active} />
+      </DataProvider>
+    )
+    // All 6 fit in INITIAL_PHONE_CARDS and are drawn -> 0 banners.
+    await page.draw(inboxOnly(initialSix, true), initialSix)
+    assert.deepEqual(page.titles(), [], "first 6 drawn questions suppress duplicate banners")
+
+    // 7th arrives while phone list has only drawn the first 6 (not yet drawn in DOM) -> banner MUST show!
+    await page.draw(inboxOnly([...initialSix, seventh], true), [...initialSix, seventh])
+    assert.equal(Boolean(document.querySelector('[data-interaction-id="p-7"]')), false, "7th card is not drawn yet")
+    assert.deepEqual(page.titles(), ["Seventh undrawn question"], "question not yet drawn in Inbox list still banners")
+    await page.close()
+
+    // Also test a newly arrived question that NotificationBanners sees before Inbox list has rendered it at all.
+    const arrived = question("p-arrived", "Just arrived undrawn")
+    await page.draw(inboxOnly(initialSix, true), [...initialSix, arrived])
+    assert.deepEqual(page.titles(), ["Just arrived undrawn"], "newly arrived question not yet in Inbox list still banners")
+    // Once Inbox renders it (e.g. list updates with it at top), the standing banner clears.
+    await page.draw(inboxOnly([arrived, ...initialSix], true), [arrived, ...initialSix])
+    assert.equal(Boolean(document.querySelector('[data-interaction-id="p-arrived"]')), true, "newly arrived card is now drawn")
+    assert.deepEqual(page.titles(), [], "drawing the question in Inbox clears its standing banner")
+
+    // On phone, another window focused in front hides Inbox via Desktop (`hidden=true`, `active=false`) -> banner shows!
+    let phoneShell = openWindow(initialShellState(), { id: "tab-inbox", title: "Notifications", kind: "feature", feature: { id: "notifications" } })
+    phoneShell = openWindow(phoneShell, { id: "tab-front", title: "Settings", kind: "feature", feature: { id: "settings" } })
+    const qBehindPhone = question("p-behind", "Behind phone window")
+    await page.draw(
+      <DataProvider store={store}>
+        <Desktop
+          favorites={emptyFavoriteEntries}
+          favoriteActions={noopFavoriteActions}
+          apps={[]}
+          openApp={() => {}}
+          builtins={noopBuiltins}
+          desk={phoneShell.desks[0]!}
+          active
+          compact
+          actions={noopDesktopActions}
+          tabLabel={tab => String(tab.title ?? tab.id)}
+          tabStatus={() => null}
+          renderTab={(tab, _winId, focused, tabActive = true, covered = false) =>
+            tab.kind === "feature" && (tab.feature as { id?: string } | undefined)?.id === "notifications"
+              ? <NotificationCenterWindow navigator={nav} kernels={[kernel as never]} machines={undefined} entries={[qBehindPhone]} openRoom={() => {}} openPage={() => {}} openTurn={() => {}} roomBrowser={undefined} notify={() => {}} active={tabActive && !covered && focused} />
+              : <div data-other-window={tab.id} />
+          }
+        />
+      </DataProvider>,
+      [qBehindPhone],
+    )
+    assert.deepEqual(page.titles(), ["Behind phone window"], "Inbox behind another window on phone never swallows banner")
+  })
 })

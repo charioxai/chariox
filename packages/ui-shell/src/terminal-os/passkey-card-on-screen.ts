@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The approval card this page shows and the requests that wait in it, so that on a phone no banner lies over what the person has to read
 // before Approve (Row 1912). The card and the banner are two chunks that load on their own; this is all they share.
-import { useLayoutEffect, useRef } from "react"
+import { useLayoutEffect, useRef, type RefObject } from "react"
 import { createStore, type PasskeyPopupEntry } from "@chariox/terminal-domain"
 import type { InboxEntry } from "./data/use-person-inbox.js"
 
@@ -49,14 +49,34 @@ function publishInboxQuestions(): void {
   )
 }
 
-/** Reports which `needs_you` question cards currently stand visible with their buttons in this Inbox view (Row 2602). */
-export function useInboxQuestionsOnScreen(keys: readonly string[]): void {
+export interface InboxQuestionItem {
+  readonly key: string
+  readonly interactionId: string
+}
+
+/** Reports which `needs_you` question cards currently stand visible and drawn in this Inbox view (Row 2602). */
+export function useInboxQuestionsOnScreen(
+  containerRef: RefObject<HTMLElement | null>,
+  items: readonly InboxQuestionItem[],
+): void {
   const owner = useRef<symbol | null>(null)
-  const signature = keys.join("\n")
+  const signature = items.map(item => `${item.key}\0${item.interactionId}`).join("\n")
   useLayoutEffect(() => {
     const token = (owner.current ??= Symbol("inbox-questions"))
-    if (keys.length === 0) inboxQuestionSets.delete(token)
-    else inboxQuestionSets.set(token, new Set(keys))
+    const root = containerRef.current
+    if (items.length === 0 || !root || !root.isConnected || root.closest("[hidden], [inert]") !== null) {
+      inboxQuestionSets.delete(token)
+    } else {
+      const rendered = new Set<string>()
+      for (const card of root.querySelectorAll<HTMLElement>("[data-interaction-id]")) {
+        if (card.closest("[hidden], [inert]") !== null) continue
+        const id = card.getAttribute("data-interaction-id")
+        if (id) rendered.add(id)
+      }
+      const visible = items.filter(item => rendered.has(item.interactionId)).map(item => item.key)
+      if (visible.length === 0) inboxQuestionSets.delete(token)
+      else inboxQuestionSets.set(token, new Set(visible))
+    }
     publishInboxQuestions()
     return () => {
       inboxQuestionSets.delete(token)

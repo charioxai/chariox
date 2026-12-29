@@ -528,17 +528,20 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     }
   }, [effectiveRenderLimit, needsYou, appCards, information, reconnecting])
 
-  const visibleQuestionKeys = useMemo(() => {
-    if (!active || tab !== "inbox") return [] as readonly string[]
+  const visibleQuestionItems = useMemo(() => {
+    if (!active || tab !== "inbox") return [] as readonly { readonly key: string; readonly interactionId: string }[]
     return shownNeedsYou
       .filter(entry =>
         entry.card.kind === "needs_you"
         && entry.answerable
         && (!phone || !grouped || !folded.has(inboxGroupKey(entry))),
       )
-      .map(entry => entry.key)
+      .map(entry => ({
+        key: entry.key,
+        interactionId: entry.card.kind === "needs_you" ? entry.card.interaction.id : "",
+      }))
   }, [active, tab, shownNeedsYou, phone, grouped, folded])
-  useInboxQuestionsOnScreen(visibleQuestionKeys)
+  useInboxQuestionsOnScreen(viewRef, visibleQuestionItems)
 
   // Row 1386: unlocking from a lock-screen notification card without an external app/room target
   // opens Notifications focused directly on that card rather than the top of Inbox.
