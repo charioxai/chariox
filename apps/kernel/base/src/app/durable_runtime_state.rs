@@ -1870,6 +1870,384 @@ mod tests {
         );
     }
 
+    #[test]
+    fn restores_agent_error_state_from_latest_failed_settlement_across_restart() {
+        let config = crate::config::DaemonConfig::for_tests();
+        let workspace = config.test_state_dir().join("ws");
+        std::fs::create_dir_all(&workspace).expect("workspace dir should exist");
+        let workspace_id = workspace.display().to_string();
+        let project = crate::session::RuntimeProject::new(
+            "project-restart-error",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            &workspace_id,
+            "restart-error",
+            crate::session::RuntimeProjectKind::Default,
+        );
+        let mut session = RuntimeSession::new(
+            "session-restart-error",
+            crate::session::ProjectId::new(project.id()).expect("project id should be valid"),
+            Some("restart-error".to_string()),
+            &workspace_id,
+            &workspace_id,
+            config.host_machine_id.clone(),
+            config.daemon_id.clone(),
+        );
+        let named_agent = |id: &str| {
+            crate::agent::AgentInstance::new(
+                id,
+                id,
+                session.id(),
+                Some(id.to_string()),
+                "dev-stub",
+                None,
+                None,
+                None,
+                crate::agent::GridPosition::new(0, 0, 1, 1),
+            )
+        };
+        let agent_failed = named_agent("agent-failed");
+        let agent_recovered = named_agent("agent-recovered");
+        let agent_cancelled = named_agent("agent-cancelled");
+        let agent_started_again = named_agent("agent-started-again");
+        let mut agent_archived_failed = named_agent("agent-archived-failed");
+        agent_archived_failed.set_archived(true);
+        let agent_idle = named_agent("agent-idle");
+        session.set_focused_agent(Some(agent_failed.id().to_string()));
+        let session_id = session.id().to_string();
+
+        let event_seq_before;
+        let snapshot_seq_before;
+        {
+            let app = DaemonApp::bootstrap(config.clone()).expect("initial daemon should boot");
+            app.durable_state_store()
+                .append_event(
+                    "project.created",
+                    Some(project.id().to_string()),
+                    serde_json::json!({ "project": project }),
+                )
+                .expect("project should persist");
+            app.durable_state_store()
+                .append_event(
+                    "session.created",
+                    Some(session_id.clone()),
+                    serde_json::json!({
+                        "session": session,
+                        "default_agent": agent_failed,
+                        "project": project,
+                    }),
+                )
+                .expect("session should persist");
+            for agent in [
+                &agent_recovered,
+                &agent_cancelled,
+                &agent_started_again,
+                &agent_archived_failed,
+                &agent_idle,
+            ] {
+                app.durable_state_store()
+                    .append_event(
+                        "agent.created",
+                        Some(agent.id().to_string()),
+                        serde_json::json!({ "agent": agent }),
+                    )
+                    .expect("agent should persist");
+            }
+            let history = app.operational_history_store();
+            history.record_prompt_settlement(
+                false,
+                &session_id,
+                "agent-failed",
+                "prompt-failed-1",
+                Some("run-1"),
+                1_000,
+                "failed",
+                None,
+            );
+            history.record_prompt_settlement(
+                false,
+                &session_id,
+                "agent-recovered",
+                "prompt-rec-1",
+                Some("run-2"),
+                1_000,
+                "failed",
+                None,
+            );
+            history.record_prompt_settlement(
+                false,
+                &session_id,
+                "agent-recovered",
+                "prompt-rec-2",
+                Some("run-2"),
+                2_000,
+                "completed",
+                None,
+            );
+            history.record_prompt_settlement(
+                false,
+                &session_id,
+                "agent-cancelled",
+                "prompt-can-1",
+                Some("run-3"),
+                1_000,
+                "failed",
+                None,
+            );
+            history.record_prompt_settlement(
+                false,
+                &session_id,
+                "agent-cancelled",
+                "prompt-can-2",
+                Some("run-3"),
+                2_000,
+                "cancelled",
+                None,
+            );
+            history.record_prompt_settlement(
+                false,
+                &session_id,
+                "agent-started-again",
+                "prompt-again-1",
+                Some("run-4"),
+                1_000,
+                "failed",
+                None,
+            );
+            history
+                .append_operational_event(
+                    crate::history::HistoryEventKind::UserPrompt,
+                    Some(crate::history::HistoryEventRole::User),
+                    Some("try again".to_string()),
+                    BTreeMap::new(),
+                    crate::history::HistoryEventTurnContext {
+                        session_id: Some(session_id.clone()),
+                        agent_id: Some("agent-started-again".to_string()),
+                        turn_id: Some("prompt-again-2".to_string()),
+                        prompt_id: Some("prompt-again-2".to_string()),
+                        ..crate::history::HistoryEventTurnContext::default()
+                    },
+                )
+                .expect("newer user prompt should persist");
+            history.record_prompt_settlement(
+                false,
+                &session_id,
+                "agent-archived-failed",
+                "prompt-arch-1",
+                Some("run-5"),
+                1_000,
+                "failed",
+                None,
+            );
+            event_seq_before = app
+                .durable_state_store()
+                .latest_event_sequence()
+                .expect("event sequence should read");
+            snapshot_seq_before = app
+                .durable_state_store()
+                .latest_snapshot_sequence()
+                .expect("snapshot sequence should read");
+        }
+
+        let mut restored = DaemonApp::bootstrap(config).expect("restarted daemon should boot");
+        assert_eq!(
+            restored
+                .agents()
+                .get_agent("agent-failed")
+                .expect("failed agent should restore")
+                .state(),
+            crate::agent::AgentState::Error,
+            "an agent whose last settled turn failed must restore to Error after restart"
+        );
+        assert_eq!(
+            restored
+                .sessions()
+                .get_session(&session_id)
+                .expect("session should restore")
+                .focused_agent_id(),
+            Some("agent-failed"),
+            "restoring Error must preserve the Room's focused agent"
+        );
+        let projection = crate::runtime::projection::SessionSnapshotProjection::from_daemon_app(
+            &mut restored,
+            &session_id,
+            3_000,
+        )
+        .expect("snapshot projection should build");
+        assert_eq!(
+            projection
+                .agent_activity
+                .get("agent-failed")
+                .expect("failed agent activity should project")
+                .status,
+            crate::runtime::projection::AgentRuntimeStatus::Error
+        );
+        for non_error_id in [
+            "agent-recovered",
+            "agent-cancelled",
+            "agent-started-again",
+            "agent-archived-failed",
+            "agent-idle",
+        ] {
+            assert_ne!(
+                restored
+                    .agents()
+                    .get_agent(non_error_id)
+                    .expect("agent should restore")
+                    .state(),
+                crate::agent::AgentState::Error,
+                "{non_error_id} must not restore as Error"
+            );
+        }
+        for visible_non_error in [
+            "agent-recovered",
+            "agent-cancelled",
+            "agent-started-again",
+            "agent-idle",
+        ] {
+            assert_ne!(
+                projection
+                    .agent_activity
+                    .get(visible_non_error)
+                    .expect("visible agent activity should project")
+                    .status,
+                crate::runtime::projection::AgentRuntimeStatus::Error,
+                "{visible_non_error} must not project Error"
+            );
+        }
+        assert_eq!(
+            restored
+                .durable_state_store()
+                .latest_event_sequence()
+                .expect("event sequence should read"),
+            event_seq_before,
+            "restoring Error from stored history must not write new durable events"
+        );
+        assert_eq!(
+            restored
+                .durable_state_store()
+                .latest_snapshot_sequence()
+                .expect("snapshot sequence should read"),
+            snapshot_seq_before,
+            "restoring Error from stored history must not write a new durable snapshot"
+        );
+    }
+
+    #[test]
+    fn clearing_restored_error_and_completing_next_turn_stays_idle_across_next_restart() {
+        let config = crate::config::DaemonConfig::for_tests();
+        let workspace = config.test_state_dir().join("ws-clear");
+        std::fs::create_dir_all(&workspace).expect("workspace dir should exist");
+        let workspace_id = workspace.display().to_string();
+        let project = crate::session::RuntimeProject::new(
+            "project-restart-clear",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            &workspace_id,
+            "restart-clear",
+            crate::session::RuntimeProjectKind::Default,
+        );
+        let mut session = RuntimeSession::new(
+            "session-restart-clear",
+            crate::session::ProjectId::new(project.id()).expect("project id should be valid"),
+            Some("restart-clear".to_string()),
+            &workspace_id,
+            &workspace_id,
+            config.host_machine_id.clone(),
+            config.daemon_id.clone(),
+        );
+        let agent = crate::agent::AgentInstance::new(
+            "agent-retry",
+            "agent-retry",
+            session.id(),
+            Some("agent-retry".to_string()),
+            "dev-stub",
+            None,
+            None,
+            None,
+            crate::agent::GridPosition::new(0, 0, 1, 1),
+        );
+        session.set_focused_agent(Some(agent.id().to_string()));
+        let session_id = session.id().to_string();
+
+        {
+            let app = DaemonApp::bootstrap(config.clone()).expect("initial daemon should boot");
+            app.durable_state_store()
+                .append_event(
+                    "project.created",
+                    Some(project.id().to_string()),
+                    serde_json::json!({ "project": project }),
+                )
+                .expect("project should persist");
+            app.durable_state_store()
+                .append_event(
+                    "session.created",
+                    Some(session_id.clone()),
+                    serde_json::json!({
+                        "session": session,
+                        "default_agent": agent,
+                        "project": project,
+                    }),
+                )
+                .expect("session should persist");
+            app.operational_history_store().record_prompt_settlement(
+                false,
+                &session_id,
+                "agent-retry",
+                "prompt-1",
+                Some("run-1"),
+                1_000,
+                "failed",
+                None,
+            );
+        }
+
+        {
+            let restored = DaemonApp::bootstrap(config.clone()).expect("first restart should boot");
+            assert_eq!(
+                restored
+                    .agents()
+                    .get_agent("agent-retry")
+                    .expect("agent should restore")
+                    .state(),
+                crate::agent::AgentState::Error
+            );
+            assert!(restored
+                .agents()
+                .clear_local_prompt_error("agent-retry")
+                .expect("clearing restored error should succeed"));
+            assert_eq!(
+                restored
+                    .agents()
+                    .get_agent("agent-retry")
+                    .expect("agent should exist")
+                    .state(),
+                crate::agent::AgentState::Idle
+            );
+            restored
+                .operational_history_store()
+                .record_prompt_settlement(
+                    false,
+                    &session_id,
+                    "agent-retry",
+                    "prompt-2",
+                    Some("run-2"),
+                    2_000,
+                    "completed",
+                    None,
+                );
+        }
+
+        let second_restart = DaemonApp::bootstrap(config).expect("second restart should boot");
+        assert_ne!(
+            second_restart
+                .agents()
+                .get_agent("agent-retry")
+                .expect("agent should restore")
+                .state(),
+            crate::agent::AgentState::Error,
+            "after a later turn completes, a subsequent restart must not restore Error"
+        );
+    }
+
     fn default_agent_for_session(
         session: &crate::session::RuntimeSession,
         agent_id: &str,
