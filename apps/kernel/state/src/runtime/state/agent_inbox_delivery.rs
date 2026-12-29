@@ -1166,6 +1166,20 @@ impl KernelRuntimeState {
                 })?;
             return Ok(true);
         }
+        if event.state == "pending"
+            && event.kind == super::failed_turn_told::MESSAGE_TURN_FAILED
+            && event.payload["wait_alive"].as_bool() == Some(true)
+            && self.stopped_reply_recipient_moved_on(event)
+        {
+            self.owned
+                .durable_state_store
+                .agent_lifecycle(Operation::Expire {
+                    room: room.into(),
+                    agent: agent.into(),
+                    sequence: event.sequence,
+                })?;
+            return Ok(true);
+        }
         // If this inbox event's deterministic transport prompt already settled into a
         // non-working task (e.g. interrupted_by_restart -> Blocked, Cancelled, or Done),
         // reconcile it and continue so a later urgent message still wakes this idle agent.

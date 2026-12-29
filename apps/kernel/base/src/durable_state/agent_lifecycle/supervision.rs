@@ -644,7 +644,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 now,
             )?;
             replies::reconcile_source(tx, &room, &source)?;
-            if !success {
+            if !success && !id.starts_with("task-terminal-") {
                 replies::recipient_lost(tx, &room, &source, now, public_answer.as_ref())?;
             }
             Ok(Outcome::Saved)

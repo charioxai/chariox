@@ -2428,15 +2428,15 @@ impl KernelRuntimeState {
                             deadline: false,
                         })?;
                 }
-                Ok(recipient) if recipient.state() == crate::agent::AgentState::Error => {
-                    self.owned.durable_state_store.agent_lifecycle(
-                        Operation::DelegateUnavailable {
+                Ok(recipient) if recipient.archived() => {
+                    self.owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::RetireWakes {
                             room,
-                            agent,
-                            reason: ledger::DelegateGoneReason::SourceLost,
+                            agent: Some(agent),
                             now,
-                        },
-                    )?;
+                            deadline: false,
+                        })?;
                 }
                 Err(error) => return Err(error),
                 _ => {}
@@ -2833,13 +2833,38 @@ impl KernelRuntimeState {
                                     *success
                                 }),
                         ),
-                        _ if !self.owned.agent_store.get_agent(source).is_ok_and(|agent| {
-                            agent.state() != crate::agent::AgentState::Error
-                        }) =>
+                        _ if !self
+                            .owned
+                            .agent_store
+                            .get_agent(source)
+                            .is_ok_and(|agent| !agent.archived()) =>
                         {
                             Some(false)
                         }
                         (Some(_), None) => None,
+                        // Row 3053: a live child stopped on a provider error with a resumable
+                        // Blocked reply task is not gone; only an agent in Error with no such
+                        // task reports source loss on an unbound delegate obligation.
+                        _ if self.owned.agent_store.get_agent(source).is_ok_and(|agent| {
+                            agent.state() == crate::agent::AgentState::Error
+                                && !self
+                                    .owned
+                                    .durable_state_store
+                                    .agent_tasks(Some(agent.session_id()), Some(source))
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .any(|child| {
+                                        child.state == ExecutionState::Blocked
+                                            && self
+                                                .owned
+                                                .durable_state_store
+                                                .agent_task_owes_reply(child)
+                                                .unwrap_or(false)
+                                    })
+                        }) =>
+                        {
+                            Some(false)
+                        }
                         // The child's bound task is gone, so nothing will ever end it: the
                         // delegated work is lost.
                         (None, _) if obligation.completion_task_id.is_some() => Some(false),

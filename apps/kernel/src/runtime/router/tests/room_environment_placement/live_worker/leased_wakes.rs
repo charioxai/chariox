@@ -2877,7 +2877,29 @@ async fn leased_provider_error_keeps_reply_wait_alive_and_delivers_once_after_re
     let (child, _) = spawn_leased(&mut fixture, &room, "native-tui-idle").await;
     let parent = local_agent(&fixture, &room, &child).await;
     let store = store(&fixture).await;
-    let task = delegator_waiting_on(&store, &room, &parent, &child);
+    let owner = fixture
+        .home
+        .runtime_state
+        .owned
+        .session_store
+        .get_session(&room)
+        .unwrap()
+        .owner_user_id()
+        .to_owned();
+    let Outcome::Task(parent_task) = store
+        .agent_lifecycle(Operation::Begin {
+            owner,
+            room: room.clone(),
+            agent: parent.clone(),
+            prompt: "a10-delegator-turn".into(),
+            run: None,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("delegator task admitted")
+    };
+    let task = parent_task.task_id;
 
     let mut request = ledger::occurrence(
         &room,
@@ -2907,6 +2929,13 @@ async fn leased_provider_error_keeps_reply_wait_alive_and_delivers_once_after_re
         .deliver_agent_inbox_for_test(&room, &child)
         .await
         .unwrap();
+    eventually("leased delivery accepted", || {
+        store
+            .agent_event_for_prompt(&room, &child, &reply_source)
+            .unwrap()
+            .filter(|event| is_delivered(&event.state))
+    })
+    .await;
     leased_run(&fixture, &room, &child).await;
 
     // Fail the running turn on the real worker kernel with a provider error.
@@ -2941,13 +2970,20 @@ async fn leased_provider_error_keeps_reply_wait_alive_and_delivers_once_after_re
         .unwrap();
     assert!(ended, "worker run had an active prompt to fail");
 
-    // Wait for home to settle the failed remote turn.
+    // Wait for home to finish settling the failed remote turn (including telling waiters).
     eventually("home settles failed leased turn", || {
         let state = store.agent_task(&reply_source).ok().flatten()?.state;
-        matches!(
-            state,
-            ledger::ExecutionState::Blocked | ledger::ExecutionState::Cancelled
-        )
+        let settlement_done = !fixture
+            .home
+            .runtime_state
+            .owned
+            .agent_has_pending_remote_prompt_settlement(&room, &child)
+            .unwrap_or(true);
+        (settlement_done
+            && matches!(
+                state,
+                ledger::ExecutionState::Blocked | ledger::ExecutionState::Cancelled
+            ))
         .then_some(state)
     })
     .await;

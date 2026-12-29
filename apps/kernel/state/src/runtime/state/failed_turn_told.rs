@@ -53,6 +53,63 @@ impl KernelRuntimeState {
             });
         let name = self.agent_notice_name(&task.agent_id);
         let failed_at_ms = crate::session::unix_epoch_ms();
+        let occurrence = format!("turn-failed-{}", prompt.id());
+        let mut told_waiters: Vec<(String, String)> = Vec::new();
+        // Row 3053: when a resumable provider error stops a turn that owes a reply, tell every
+        // waiting requester once (even when the stopped agent has a parent) with one plain
+        // sentence while leaving its reply wait alive and writing no new notice to the person.
+        if task.state == ExecutionState::Blocked
+            && !self.stopped_reply_recipient_moved_on_task(task, prompt.id())
+        {
+            let reference = agent.alias().unwrap_or(agent.agent_ref());
+            let plain_reason = one_line_plain_reason(reason);
+            let note = format!(
+                "{name} stopped ({plain_reason}) and can be resumed with `agent resume {reference}`; your reply wait stays open until it continues."
+            );
+            let resume_command = format!("agent resume {reference}");
+            for (room, sender, sequences) in self.unsettled_reply_waiters(task)? {
+                told_waiters.push((room.clone(), sender.clone()));
+                if self
+                    .owned
+                    .durable_state_store
+                    .agent_inbox_occurrence(&room, &sender, &occurrence)?
+                    .iter()
+                    .any(|event| event.source_id == task.agent_id)
+                {
+                    continue;
+                }
+                let mut event = ledger::occurrence(
+                    &room,
+                    &sender,
+                    &task.agent_id,
+                    &occurrence,
+                    MESSAGE_TURN_FAILED,
+                    serde_json::json!({
+                        "agent_id": task.agent_id,
+                        "agent_alias": agent.alias(),
+                        "room_id": task.room_id,
+                        "prompt_id": prompt.id(),
+                        "agent_task_id": task.task_id,
+                        "message_sequences": sequences,
+                        "outcome": failure,
+                        "reason": reason,
+                        "resumable": true,
+                        "wait_alive": true,
+                        "resume_command": resume_command,
+                        "note": note,
+                        "summary": note,
+                    }),
+                );
+                event.urgent = true;
+                self.owned
+                    .durable_state_store
+                    .agent_lifecycle(ledger::Operation::Occur(event))?;
+                if let Err(error) = Box::pin(self.deliver_agent_inbox(&room, &sender)).await {
+                    tracing::warn!(%error, room_id=%room, agent_id=%sender,
+                        "row 3053: a stopped reply recipient's waiter is woken by the periodic delivery sweep");
+                }
+            }
+        }
         let parent = agent
             .parent_agent_id()
             .and_then(|parent| self.owned.agent_store.get_agent(parent).ok())
@@ -70,16 +127,21 @@ impl KernelRuntimeState {
             }
             return Ok(());
         }
-        let mut told = false;
-        let mut notified_agents: Vec<(String, String)> = Vec::new();
-        let occurrence = format!("turn-failed-{}", prompt.id());
+        let mut told = !told_waiters.is_empty();
+        let mut notified_agents: Vec<(String, String)> = told_waiters;
         let mut recipients = self.turn_starters(task, prompt.id())?;
-        if recipients.is_empty() && !agent.answers_visitor() {
+        if recipients.is_empty() && !told && !agent.answers_visitor() {
             if let Some(coordinator) = self.recent_coordinator_for_agent(task, &agent)? {
                 recipients.push(coordinator);
             }
         }
         for (room, sender, sequences) in recipients {
+            if notified_agents
+                .iter()
+                .any(|(r, s)| *r == room && *s == sender)
+            {
+                continue;
+            }
             told = true;
             notified_agents.push((room.clone(), sender.clone()));
             // Told already: a settlement that runs again tells nobody twice.
@@ -330,6 +392,101 @@ impl KernelRuntimeState {
         Ok(starters)
     }
 
+    /// Live agents on this kernel with an unsettled `reply_requested` wait bound to `task`.
+    fn unsettled_reply_waiters(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<Vec<(String, String, Vec<u64>)>, DaemonError> {
+        let mut waiters: Vec<(String, String, Vec<u64>)> = Vec::new();
+        for event in self
+            .owned
+            .durable_state_store
+            .agent_unsettled_reply_events_for_task(&task.room_id, &task.agent_id, &task.task_id)?
+        {
+            if event.kind != "message" || !event.payload["sender_kernel_id"].is_null() {
+                continue;
+            }
+            let room = event.payload["sender_room_id"]
+                .as_str()
+                .unwrap_or(&event.room_id)
+                .to_owned();
+            let live = self.owned.session_store.get_session(&room).is_ok()
+                && self
+                    .owned
+                    .agent_store
+                    .get_agent(&event.source_id)
+                    .is_ok_and(|sender| !sender.archived() && sender.session_id() == room);
+            if !live {
+                continue;
+            }
+            match waiters
+                .iter_mut()
+                .find(|(r, sender, _)| *r == room && *sender == event.source_id)
+            {
+                Some((_, _, sequences)) => sequences.push(event.sequence),
+                None => waiters.push((room, event.source_id, vec![event.sequence])),
+            }
+        }
+        Ok(waiters)
+    }
+
+    /// True if the stopped reply recipient has already gone on (resumed, auto-repeated, switched
+    /// account, answered, or gone away) so a pending stop notice should not be delivered.
+    pub(super) fn stopped_reply_recipient_moved_on(&self, event: &ledger::InboxEvent) -> bool {
+        let Some(task_id) = event.payload["agent_task_id"].as_str() else {
+            return false;
+        };
+        let Some(prompt_id) = event.payload["prompt_id"].as_str() else {
+            return false;
+        };
+        let Ok(Some(task)) = self.owned.durable_state_store.agent_task(task_id) else {
+            return true;
+        };
+        self.stopped_reply_recipient_moved_on_task(&task, prompt_id)
+    }
+
+    fn stopped_reply_recipient_moved_on_task(
+        &self,
+        task: &AgentTaskExecution,
+        failed_prompt_id: &str,
+    ) -> bool {
+        let Ok(agent) = self.owned.agent_store.get_agent(&task.agent_id) else {
+            return true;
+        };
+        if agent.archived() {
+            return true;
+        }
+        let Ok(session) = self.owned.session_store.get_session(&task.room_id) else {
+            return true;
+        };
+        if session.status() == crate::session::SessionStatus::Ended {
+            return true;
+        }
+        if self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &task.agent_id)
+            .is_some_and(|prompt| prompt.id() != failed_prompt_id)
+            || session
+                .queued_prompts_for_agent(&task.agent_id)
+                .is_some_and(|queue| !queue.is_empty())
+        {
+            return true;
+        }
+        let current = match self.owned.durable_state_store.agent_task(&task.task_id) {
+            Ok(Some(current)) => current,
+            _ => return true,
+        };
+        if current.state != ExecutionState::Blocked || current.prompt_id != failed_prompt_id {
+            return true;
+        }
+        !self
+            .owned
+            .durable_state_store
+            .agent_task_owes_reply(&current)
+            .unwrap_or(false)
+    }
+
     fn notify_owner_of_failed_turn(
         &self,
         task: &AgentTaskExecution,
@@ -356,5 +513,16 @@ impl KernelRuntimeState {
         )?;
         self.record_person_inbox_change();
         Ok(())
+    }
+}
+
+fn one_line_plain_reason(reason: &str) -> String {
+    let cleaned = crate::terminal::public_task_failure_reason(reason);
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        "provider error".to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }

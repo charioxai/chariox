@@ -25,6 +25,9 @@ pub struct InlineWake {
 }
 
 /// What the agent reads of an event: a message is its text, any other event its payload.
+/// A `child_finished` or `message_turn_failed` notice with a `note` leads with that single
+/// plain line before the JSON, and drops the duplicate field from the JSON body so there is
+/// never a second line for it.
 fn body(event: &InboxEvent) -> String {
     if event.kind == "message" {
         if let Some(message) = event.payload["message"].as_str() {
@@ -32,10 +35,25 @@ fn body(event: &InboxEvent) -> String {
         }
     }
     let mut payload = ledger::work_payload(event.payload.clone());
+    let top_note = if matches!(
+        event.kind.as_str(),
+        "child_finished" | super::failed_turn_told::MESSAGE_TURN_FAILED
+    ) {
+        payload
+            .as_object_mut()
+            .and_then(|fields| fields.remove("note"))
+            .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
+            .filter(|note| !note.is_empty())
+    } else {
+        None
+    };
     if let Some(fields) = payload.as_object_mut() {
         fields.remove("attachments");
     }
-    payload.to_string()
+    match top_note {
+        Some(note) => format!("{note}\n{payload}"),
+        None => payload.to_string(),
+    }
 }
 
 /// The text another agent wrote in `event`, without the kernel's fields around it.

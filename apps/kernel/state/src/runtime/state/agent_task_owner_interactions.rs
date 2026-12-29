@@ -181,6 +181,14 @@ impl KernelRuntimeOwnedState {
             || self
                 .durable_state_store
                 .agent_deletion_recorded(&task.agent_id)?
+            || self
+                .durable_state_store
+                .agent_task(&format!(
+                    "{}{}",
+                    crate::app::TURN_REPEAT_PREFIX,
+                    task.task_id
+                ))?
+                .is_some()
         {
             return Ok(false);
         }

@@ -939,6 +939,12 @@ pub enum Operation {
         sequence: u64,
         now: u64,
     },
+    BindReplyRepeat {
+        room: String,
+        agent: String,
+        original_task: String,
+        repeat_task: String,
+    },
     Send {
         task: String,
         prompt: String,

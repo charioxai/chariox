@@ -1346,8 +1346,15 @@ impl KernelRuntimeState {
                     .remove_queued_prompt(&session, agent_id, &repeat_id);
             }
             owned.withdraw_agent_task(&repeat_id)?;
+            return stored.map(|_| ());
         }
-        stored.map(|_| ())
+        owned.durable_state_store.agent_bind_reply_repeat(
+            session_id,
+            agent_id,
+            unanswered.id(),
+            &repeat_id,
+        )?;
+        Ok(())
     }
 }
 

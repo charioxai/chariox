@@ -349,6 +349,15 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             replies::withdraw(tx, &room, &agent, sequence, now)?;
             Ok(Outcome::Saved)
         }
+        Operation::BindReplyRepeat {
+            room,
+            agent,
+            original_task,
+            repeat_task,
+        } => {
+            replies::bind_repeat(tx, &room, &agent, &original_task, &repeat_task)?;
+            Ok(Outcome::Saved)
+        }
         Operation::Occur(e) => Ok(Outcome::Event(event(tx, e)?)),
         Operation::Attempt {
             room,

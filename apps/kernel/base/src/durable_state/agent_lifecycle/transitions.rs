@@ -990,6 +990,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         }
         op @ (Operation::Send { .. }
         | Operation::WithdrawReply { .. }
+        | Operation::BindReplyRepeat { .. }
         | Operation::Occur(_)
         | Operation::Attempt { .. }
         | Operation::Expire { .. }

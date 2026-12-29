@@ -1527,6 +1527,83 @@ impl DurableKernelStateStore {
         })
         .collect()
     }
+    /// Unsettled `reply_requested` messages owed by `task_id` (either started by the request
+    /// directly as `agent-event-<agent>-<seq>` or bound in `agent_reply_turns`).
+    pub fn agent_unsettled_reply_events_for_task(
+        &self,
+        room: &str,
+        agent: &str,
+        task_id: &str,
+    ) -> Result<Vec<InboxEvent>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.task_replies")?;
+        let mut q = db
+            .prepare(
+                "SELECT i.sequence,i.source_id,i.occurrence_id,i.payload
+                 FROM agent_inbox i
+                 WHERE i.room_id=?1
+                   AND i.agent_id=?2
+                   AND json_valid(i.payload)
+                   AND json_extract(i.payload,'$.reply_requested')=1
+                   AND (
+                       EXISTS(
+                           SELECT 1 FROM agent_reply_turns l
+                           WHERE l.sequence=i.sequence AND l.task_id=?3
+                       )
+                       OR (
+                           'agent-event-' || i.agent_id || '-' || i.sequence = ?3
+                           AND NOT EXISTS(
+                               SELECT 1 FROM agent_reply_turns l
+                               WHERE l.sequence=i.sequence
+                           )
+                       )
+                   )
+                   AND NOT EXISTS(
+                       SELECT 1 FROM agent_source_occurrences o
+                       WHERE o.room_id=i.room_id
+                         AND o.source_id='agent-event-' || i.agent_id || '-' || i.sequence
+                   )
+                 ORDER BY i.sequence",
+            )
+            .map_err(sql)?;
+        let rows = q
+            .query_map(params![room, agent, task_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(sql)?;
+        rows.map(|row| {
+            let (seq, source, id, payload) = row.map_err(sql)?;
+            decode_inbox(seq, room, agent, &source, &id, &payload)
+        })
+        .collect()
+    }
+    /// Whether `task` still owes an unsettled `reply_requested` answer to another agent.
+    pub fn agent_task_owes_reply(&self, task: &AgentTaskExecution) -> Result<bool, DaemonError> {
+        Ok(!self
+            .agent_unsettled_reply_events_for_task(&task.room_id, &task.agent_id, &task.task_id)?
+            .is_empty())
+    }
+    /// Binds any unsettled reply requests of `original_task_id` to an automatic repeat task so
+    /// the repeat delivers the answer once when it finishes.
+    pub fn agent_bind_reply_repeat(
+        &self,
+        room: &str,
+        agent: &str,
+        original_task_id: &str,
+        repeat_task_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.agent_lifecycle(Operation::BindReplyRepeat {
+            room: room.to_owned(),
+            agent: agent.to_owned(),
+            original_task: original_task_id.to_owned(),
+            repeat_task: repeat_task_id.to_owned(),
+        })
+        .map(|_| ())
+    }
     /// The send boundary's cut of this prompt's batch (row 619), rebuilt from the rows it wrote:
     /// the rows the batch was admitted with (those it still carries and the cut ones) and the
     /// tasks it gave their waits back, as they are now. `None` when nothing was cut out of the
@@ -3228,8 +3305,35 @@ pub fn is_plain(tx: &Transaction<'_>, task: &AgentTaskExecution) -> Result<bool,
     }
     let owes_reply: bool = tx
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_reply_turns WHERE task_id=?1 AND started_by_request=1)",
-            [&task.task_id],
+            "SELECT EXISTS(
+                 SELECT 1 FROM agent_reply_turns l
+                 JOIN agent_inbox i ON i.sequence=l.sequence
+                 WHERE l.task_id=?1
+                   AND i.room_id=?2
+                   AND l.started_by_request=1
+                   AND NOT EXISTS(
+                       SELECT 1 FROM agent_source_occurrences o
+                       WHERE o.room_id=i.room_id
+                         AND o.source_id='agent-event-' || i.agent_id || '-' || i.sequence
+                   )
+             ) OR EXISTS(
+                 SELECT 1 FROM agent_inbox i
+                 WHERE i.room_id=?2
+                   AND i.agent_id=?3
+                   AND json_valid(i.payload)
+                   AND json_extract(i.payload,'$.reply_requested')=1
+                   AND 'agent-event-' || i.agent_id || '-' || i.sequence = ?1
+                   AND NOT EXISTS(
+                       SELECT 1 FROM agent_reply_turns l
+                       WHERE l.sequence=i.sequence
+                   )
+                   AND NOT EXISTS(
+                       SELECT 1 FROM agent_source_occurrences o
+                       WHERE o.room_id=i.room_id
+                         AND o.source_id='agent-event-' || i.agent_id || '-' || i.sequence
+                   )
+             )",
+            params![task.task_id, task.room_id, task.agent_id],
             |r| r.get(0),
         )
         .map_err(sql)?;
