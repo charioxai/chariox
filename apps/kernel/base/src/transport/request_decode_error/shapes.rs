@@ -475,7 +475,7 @@ fn diagnose_struct_fields(
                 if extra_allowed == Some(key.as_str()) {
                     continue;
                 }
-                if !allowed.iter().any(|name| *name == key.as_str()) {
+                if !allowed.contains(&key.as_str()) {
                     path.push(key.clone());
                     let p = join_path(path);
                     path.pop();
