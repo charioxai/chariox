@@ -311,6 +311,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
   },
   ...(display.film?{film:(spot?:FilmSpot)=>display.film!(spot)}:{}),
   blank:()=>{const sink=display.presenter?.videoSink;return !!sink&&canvasIsBlank(canvas,context=>sink.snapshot(context))},
+  snapshot:(context:CanvasRenderingContext2D)=>{const sink=display.presenter?.videoSink;return !!sink&&sink.snapshot(context)===true},
   close(options?:{preserveFrame?:boolean;suspend?:boolean;skipRemote?:boolean}){
    return closing ??= (async()=>{
     closed=true;skipRemoteClose=options?.skipRemote===true;abort.abort();wake();unregisterComposed()

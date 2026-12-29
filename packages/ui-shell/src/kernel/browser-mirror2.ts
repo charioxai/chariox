@@ -20,7 +20,7 @@ import { browserTabShortcut, browserTabShortcutEvent } from '../kernel-browser/t
 import { supportsPointerCursor } from '../kernel-browser/mirror-policy.js'
 import { focusBeyond, isPaneKey, leavePageByPaneKey, pageKeyExit } from '../kernel-browser/page-key-exit.js'
 import { getCurrentMirrorKeyboardTarget, isPhoneFieldDictating, isPhoneKeyboardActive, notifyBrowserHardwareKey, notifyBrowserKeyboardContextChange, notifyBrowserKeyboardFocus, notifyBrowserKeyboardTap, type BrowserDictationKey, type BrowserKeyboardTarget } from '../kernel-browser/phone-keyboard-sink.js'
-import { hideViewerControls, isRegionOverlay, keepRegionSurfaceLayout, raisePatches, syncFullscreenPatches } from './browser-mirror2-region-surface.js'
+import { hideViewerControls, isRegionOverlay, keepRegionSurfaceLayout, raisePatches, releasePatch, syncFullscreenPatches } from './browser-mirror2-region-surface.js'
 import { isTileInk, paddingOrigin, paintTileInk, tileOutsideBox } from './browser-mirror2-tile-ink.js'
 import type { Mirror2RegionSend, Mirror2RegionSlot } from './browser-mirror2-regions.js'
 import { Mirror2Wheel } from './browser-mirror2-wheel.js'
@@ -323,7 +323,6 @@ export class BrowserMirror2Renderer {
   private tileSwaps = 0
   /** Row 488: the shown still kept beneath a new one until that has painted; every repaint of the tile draws it. */
   private tileUnder = new Map<string, { url: string; box: Pick<Mirror2Tile, "x" | "y" | "width" | "height"> }>()
-  private placeholderTiles = new WeakSet<Element>() // tiles showing the black placeholder (neither still nor poster)
   private tileBoxes = new Map<string, Pick<Mirror2Tile, "x" | "y" | "width" | "height">>()
   // YM-C1: tiles whose still is the kernel's clear still (a canvas proven clear): present (no placeholder), nothing painted.
   private clearTiles = new Set<string>()
@@ -3395,13 +3394,14 @@ export class BrowserMirror2Renderer {
       const fsBox = Boolean(record.state?.fullscreen) && element !== element.ownerDocument?.documentElement
       style.setProperty('box-sizing', 'border-box', 'important'); style.setProperty('width', fsBox ? '100%' : `${width}px`, 'important'); style.setProperty('height', fsBox ? '100%' : `${height}px`, 'important')
       style.setProperty('overflow', 'hidden', 'important'); style.setProperty('color', 'transparent', 'important')
-      // The black placeholder stands for protected masks and non-canvas HTML tiles without a still or poster;
-      // unpainted HTML <canvas> tiles keep the author's own background (transparent by default) like Chrome.
-      const needsPlaceholder = record.kind === 'mask' || (!this.tileUrls.has(record.id) && !this.posterUrl(record) && !(record.tag === 'canvas' && !record.ns))
-      if (needsPlaceholder) { style.setProperty('background-color', record.kind === 'tile' && element.namespaceURI === NS.svg ? 'transparent' : 'black', 'important'); this.placeholderTiles.add(element) }
-      else this.placeholderTiles.delete(element)
-      // A mask keeps the protected box: inline/contents boxes become inline blocks of the source size.
-      if (record.kind === 'mask') { style.setProperty('display', record.display === 'none' ? 'none' : !record.display || ['inline', 'contents'].includes(record.display) ? 'inline-block' : record.display, 'important'); style.setProperty('background-image', 'none', 'important'); element.setAttribute('aria-label', 'Protected content') }
+      // Only protected masks take a solid black cover; ordinary tiles (including <video> and <canvas>)
+      // keep the page's own background (or a video's poster) while waiting for a still or live region frame, never plain black.
+      if (record.kind === 'mask') {
+        style.setProperty('background-color', 'black', 'important')
+        style.setProperty('display', record.display === 'none' ? 'none' : !record.display || ['inline', 'contents'].includes(record.display) ? 'inline-block' : record.display, 'important')
+        style.setProperty('background-image', 'none', 'important')
+        element.setAttribute('aria-label', 'Protected content')
+      }
       if (record.kind === 'tile') { if (element.localName === 'iframe') element.setAttribute('sandbox', ''); else if (element.localName === 'video') this.tilePoster(record, element as HTMLElement); this.paintTile(record.id, element as HTMLElement) }
     }
   }
@@ -3594,9 +3594,6 @@ export class BrowserMirror2Renderer {
   private tilePoster(record: Mirror2Record, element: HTMLElement): void {
     const url = this.posterUrl(record)
     if (url) element.setAttribute('poster', url); else element.removeAttribute('poster')
-    // A poster that comes after the placeholder replaces it with the page's own background; one that goes brings the placeholder back.
-    if (url && this.placeholderTiles.has(element)) this.restoreAuthored(record, element)
-    else if (!url && !this.tileUrls.has(record.id) && !this.placeholderTiles.has(element)) this.opaqueLayout(record, element)
   }
   // The author's inline style again (shorthand and variable backgrounds included), then the tile's layout and paint over it.
   private restoreAuthored(record: Mirror2Record, element: HTMLElement): void {
@@ -4463,6 +4460,75 @@ export class BrowserMirror2Renderer {
       // Remove the placeholder (or a poster's) by restoring author CSS.
       this.restoreAuthored(record, element)
     } else this.paintTile(tile.node_id, element)
+    if (element.dataset.mirrorRegionMode !== 'video') releasePatch(element)
+  }
+  /** Row 2780: crop the live navigation preview picture (composited via VideoSink snapshot when present,
+   * falling back to `previewCanvas`) into each visible unbacked <video> tile right before hiding the
+   * preview on handover, avoiding an empty/black flash until the first region-video frame arrives. */
+  seedVideoTilesFromPreview(previewCanvas: HTMLCanvasElement, snapshotPreview?: (context: CanvasRenderingContext2D) => boolean): number {
+    if (this.disposed || !this.doc) return 0
+    const canvasW = previewCanvas.width, canvasH = previewCanvas.height
+    const [viewW, viewH] = this.currentSize
+    if (!(canvasW > 0 && canvasH > 0 && viewW > 0 && viewH > 0)) return 0
+    const ownerDoc = previewCanvas.ownerDocument ?? this.container.ownerDocument
+    if (!ownerDoc) return 0
+    const scaleX = canvasW / viewW, scaleY = canvasH / viewH
+    let seeded = 0
+    let source: HTMLCanvasElement | null = null
+    const resolveSource = (): HTMLCanvasElement => {
+      if (source) return source
+      if (snapshotPreview) {
+        try {
+          const surface = ownerDoc.createElement('canvas')
+          surface.width = canvasW; surface.height = canvasH
+          const sctx = surface.getContext('2d')
+          if (sctx && snapshotPreview(sctx)) {
+            source = surface
+            return source
+          }
+          surface.width = 0; surface.height = 0
+        } catch { /* fall back to previewCanvas */ }
+      }
+      source = previewCanvas
+      return source
+    }
+    try {
+      for (const [id, record] of this.records) {
+        if (record.kind !== 'tile' || record.tag !== 'video' || record.ns) continue
+        if (this.tileUrls.has(id) || this.posterUrl(record)) continue
+        const element = this.dom.get(id) as HTMLElement | undefined
+        if (!element || !element.isConnected || element.dataset.mirrorRegionMode === 'video' || typeof element.getBoundingClientRect !== 'function') continue
+        const box = element.getBoundingClientRect()
+        if (!(box.width >= 2 && box.height >= 2)) continue
+        let viewX = box.left, viewY = box.top
+        for (let frame = element.ownerDocument?.defaultView?.frameElement as HTMLElement | null | undefined; frame && frame !== this.frame; frame = frame.ownerDocument?.defaultView?.frameElement as HTMLElement | null | undefined) {
+          const outer = frame.getBoundingClientRect(), style = frame.ownerDocument?.defaultView?.getComputedStyle(frame)
+          viewX += outer.left + frame.clientLeft + (parseFloat(style?.paddingLeft ?? '') || 0)
+          viewY += outer.top + frame.clientTop + (parseFloat(style?.paddingTop ?? '') || 0)
+        }
+        const visLeft = Math.max(0, viewX), visTop = Math.max(0, viewY)
+        const visRight = Math.min(viewW, viewX + box.width), visBottom = Math.min(viewH, viewY + box.height)
+        const visW = visRight - visLeft, visH = visBottom - visTop
+        if (!(visW >= 2 && visH >= 2)) continue
+        const sx = visLeft * scaleX, sy = visTop * scaleY, sw = visW * scaleX, sh = visH * scaleY
+        const dw = Math.max(1, Math.round(sw)), dh = Math.max(1, Math.round(sh))
+        try {
+          const crop = ownerDoc.createElement('canvas')
+          crop.width = dw; crop.height = dh
+          const ctx = crop.getContext('2d')
+          if (!ctx) continue
+          ctx.drawImage(resolveSource(), sx, sy, sw, sh, 0, 0, dw, dh)
+          const url = crop.toDataURL('image/png')
+          if (!url.startsWith('data:image/png;base64,')) continue
+          this.showTile({ node_id: id, x: visLeft - viewX, y: visTop - viewY, width: visW, height: visH, data_base64: '' }, element, url)
+          seeded++
+        } catch { /* tainted or unavailable canvas context leaves existing tile untouched */ }
+      }
+    } finally {
+      const scratch = source as HTMLCanvasElement | null
+      if (scratch && scratch !== previewCanvas) { scratch.width = 0; scratch.height = 0 }
+    }
+    return seeded
   }
   private paintTile(id: string, element: HTMLElement): void {
     const tile = this.tileBoxes.get(id), url = this.tileUrls.get(id), under = this.tileUnder.get(id); if (!tile || !url) return

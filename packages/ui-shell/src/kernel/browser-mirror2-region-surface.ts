@@ -31,6 +31,55 @@ const notifyFullscreenHooks = (doc: Document) => {
 export const releasePatch = (element: Element) => { const old = held.get(element); if (!old) return; held.delete(element); clearTimeout(old.timer); old.cleanup?.(); old.node.remove() }
 const release = releasePatch
 
+// Row 2842: paint a cropped region frame with integer-snapped seams and edge-clamp only narrow H.264
+// even-dimension rounding margins (<= 2 CSS px) so padded opaque video frames never expose 1-2 px black bars
+// while larger off-crop margins are never smeared into streaks.
+function paintClampedCrop(
+  context: CanvasRenderingContext2D,
+  input: CanvasImageSource,
+  srcW: number,
+  srcH: number,
+  dx: number,
+  dy: number,
+  dw: number,
+  dh: number,
+  w: number,
+  h: number,
+  scale: number,
+  clampEdges: boolean,
+): void {
+  context.clearRect(0, 0, w, h)
+  context.drawImage(input, dx, dy, dw, dh)
+  if (!clampEdges || !(srcW > 0 && srcH > 0)) return
+  const maxClamp = Math.ceil(2 * scale)
+  const rightGap = w - (dx + dw)
+  const bottomGap = h - (dy + dh)
+  const topClamp = dy > 0 && dy <= maxClamp ? dy : 0
+  const bottomClamp = bottomGap > 0 && bottomGap <= maxClamp ? bottomGap : 0
+  const leftClamp = dx > 0 && dx <= maxClamp ? dx : 0
+  const rightClamp = rightGap > 0 && rightGap <= maxClamp ? rightGap : 0
+  if (topClamp > 0) context.drawImage(input, 0, 0, srcW, 1, dx, 0, dw, topClamp)
+  if (bottomClamp > 0) context.drawImage(input, 0, srcH - 1, srcW, 1, dx, dy + dh, dw, bottomClamp)
+  if (leftClamp > 0) context.drawImage(input, 0, 0, 1, srcH, 0, dy, leftClamp, dh)
+  if (rightClamp > 0) context.drawImage(input, srcW - 1, 0, 1, srcH, dx + dw, dy, rightClamp, dh)
+  if (leftClamp > 0 && topClamp > 0) context.drawImage(input, 0, 0, 1, 1, 0, 0, leftClamp, topClamp)
+  if (rightClamp > 0 && topClamp > 0) context.drawImage(input, srcW - 1, 0, 1, 1, dx + dw, 0, rightClamp, topClamp)
+  if (leftClamp > 0 && bottomClamp > 0) context.drawImage(input, 0, srcH - 1, 1, 1, 0, dy + dh, leftClamp, bottomClamp)
+  if (rightClamp > 0 && bottomClamp > 0) context.drawImage(input, srcW - 1, srcH - 1, 1, 1, dx + dw, dy + dh, rightClamp, bottomClamp)
+}
+
+const isScrollPinnedBackdrop = (element: Element): boolean => {
+  const view = element.ownerDocument?.defaultView
+  if (!view?.getComputedStyle) return false
+  for (let cur: Element | null = element, depth = 0; cur && depth < 16; depth++) {
+    const pos = view.getComputedStyle(cur).position
+    if (pos === 'fixed' || (pos === 'sticky' && element.localName !== 'video')) return true
+    const root = cur.getRootNode?.() as (Node & { host?: Element }) | undefined
+    cur = cur.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null)
+  }
+  return false
+}
+
 const isComposedInside = (ancestor: Element, node: Element): boolean => {
   for (let cur: Element | null = node, depth = 0; cur && depth < 64; depth++) {
     if (cur === ancestor) return true
@@ -815,7 +864,13 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       writePatchBox(snap, hold.box)
       release(element); patchBackdrop(doc); doc.documentElement.append(snap); raisePatch(snap)
       correctPatchBox(snap, hold.box)
+      const startScrollX = doc.defaultView?.scrollX ?? 0, startScrollY = doc.defaultView?.scrollY ?? 0
+      const pinnedBackdrop = isScrollPinnedBackdrop(element)
       const follow = () => {
+        const view = doc.defaultView
+        // A retired position:fixed/sticky viewport backdrop's native capture includes page content at its retirement scroll offset;
+        // once the viewport scrolls away, release the frozen frame immediately so it never covers later sections.
+        if (pinnedBackdrop && view && (Math.abs((view.scrollX ?? 0) - startScrollX) >= 16 || Math.abs((view.scrollY ?? 0) - startScrollY) >= 16)) { release(element); return }
         const next = snap.isConnected && !coveredByFullscreen(element, owner) ? heldBox() : null
         if (!next) { release(element); return }
         if (next.box.key === key) return
@@ -941,7 +996,9 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
         if (paint.width !== w || paint.height !== h) { paint.width = w; paint.height = h }
         const context = paint.getContext('2d')!
         // A headless/Mac screencast encodes motion at 1x CSS size while paint is sized to DPR (source.width x source.height).
-        context.clearRect(0, 0, w, h); context.drawImage(frameInput, composited ? 0 : g.x * g.scale, composited ? 0 : g.y * g.scale, source.width, source.height)
+        const dx = composited ? 0 : Math.round(g.x * g.scale)
+        const dy = composited ? 0 : Math.round(g.y * g.scale)
+        paintClampedCrop(context, frameInput, vf?.displayWidth ?? source.width, vf?.displayHeight ?? source.height, dx, dy, source.width, source.height, w, h, g.scale, !composited)
         paintHasFrame = true
       } else {
         paintHasFrame = false
