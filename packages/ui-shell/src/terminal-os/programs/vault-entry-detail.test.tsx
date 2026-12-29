@@ -273,3 +273,60 @@ test("Row 2989: revealed Username row uses its own two-column track (field + nat
     "@media (max-width: 700px) phone detail must keep [data-vault-username-row] as a two-column grid",
   )
 })
+
+test("row 2989: Vault Use address stays single-line with ellipsis and full host on hover (never breaks mid-word)", async t => {
+  const dom = new JSDOM("<!doctype html><html><head></head><body><div class='terminal-os'><div id='app'></div></div></body></html>", { url: "https://chariox.test/", pretendToBeVisual: true })
+  const win = dom.window as unknown as Window & typeof globalThis
+  const doc = win.document
+  const styleEl = doc.createElement("style")
+  styleEl.textContent = vaultStyles
+  doc.head.append(styleEl)
+  const prevWindow = globalThis.window, prevDocument = globalThis.document, prevNode = globalThis.Node, prevHTMLElement = globalThis.HTMLElement, prevHTMLInputElement = globalThis.HTMLInputElement
+  Object.assign(globalThis, { window: win, document: doc, Node: win.Node, HTMLElement: win.HTMLElement, HTMLInputElement: win.HTMLInputElement })
+  const host = doc.getElementById("app")!
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    Object.assign(globalThis, { window: prevWindow, document: prevDocument, Node: prevNode, HTMLElement: prevHTMLElement, HTMLInputElement: prevHTMLInputElement })
+    dom.window.close()
+  })
+
+  const longHost = "very-long-subdomain-for-release-verification.portal.example.com"
+  const entry: VaultEntry = {
+    id: "cred-long-host",
+    name: "Demo Portal",
+    kind: "Password",
+    usage: longHost,
+    hosts: [longHost],
+    uses: ["browser"],
+    creator: null,
+    provider: null,
+    roomId: null,
+    createdAt: null,
+    updatedAt: null,
+    vaultKey: "k-demo",
+    ownerCreated: false,
+    commandVariable: null,
+    editableUse: null,
+    paymentCard: null,
+  }
+  const kernel = { projects: [] } as unknown as OutlineKernel
+  const model = {
+    reveal: async () => ({ ok: true as const, value: "pw", username: "user" }),
+    replace: async () => ({ ok: true as const }),
+    update: async () => ({ ok: true as const }),
+    activity: async () => ({ ok: true as const, entries: [] }),
+    delete: async () => ({ ok: true as const }),
+  } as unknown as VaultEntriesModel
+
+  await act(async () => root.render(<VaultEntryDetail entry={entry} model={model} kernel={kernel} busy={false} onLocked={() => {}} />))
+  const useEl = doc.querySelector<HTMLElement>("[data-vault-use-value]")
+  assert.ok(useEl, "detail Use value element rendered with data-vault-use-value")
+  assert.equal(useEl.textContent, longHost)
+  assert.equal(useEl.getAttribute("title"), longHost, "full Use value exposed on hover")
+  const cs = win.getComputedStyle(useEl)
+  assert.equal(cs.whiteSpace, "nowrap", "detail Use value never wraps mid-word")
+  assert.equal(cs.overflow, "hidden", "detail Use value clips overflow cleanly")
+  assert.equal(cs.textOverflow, "ellipsis", "detail Use value ends with ellipsis when too long")
+  assert.match(vaultStyles, /\[data-vault-table\]\s+\.vault-use-cell\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/, "table Use cell truncates with ellipsis instead of breaking mid-word")
+})

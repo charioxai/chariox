@@ -16,6 +16,7 @@ export const vaultStyles = `
 .terminal-os .vault-table-scroll { max-width: 100%; overflow: auto; }
 .terminal-os [data-vault-table] th:first-child { padding-left: var(--density-pad-block); }
 .terminal-os [data-vault-table] tbody td:is(:nth-child(5), :nth-child(6)) { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.terminal-os [data-vault-table] .vault-use-cell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os [data-vault-table] tbody tr:not(.vault-detail-row):not(.vault-new-row) td:last-child { padding-right: var(--density-pad-block); text-align: right; }
 .terminal-os [data-vault-table] [data-vault-menu] { width: var(--density-row-compact); height: var(--density-row-compact); color: color-mix(in srgb, var(--ink) 84%, var(--muted)); opacity: 1; }
 .terminal-os [data-vault-table] [data-vault-menu]:hover, .terminal-os [data-vault-table] [data-vault-menu]:focus-visible { opacity: 1; background: var(--surface-hover); }
@@ -37,6 +38,7 @@ export const vaultStyles = `
 .terminal-os .vault-entry-detail dl > div:last-child, .terminal-os .vault-delete-confirm dl > div:last-child { border-bottom: 0; }
 .terminal-os .vault-entry-detail dt, .terminal-os .vault-delete-confirm dt { color: var(--muted); }
 .terminal-os .vault-entry-detail dd, .terminal-os .vault-delete-confirm dd { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); line-height: 1.45; overflow-wrap: anywhere; }
+.terminal-os .vault-entry-detail .vault-use-value { display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .vault-secret-line { display: grid; grid-template-columns: minmax(0, 1fr) var(--density-row-compact) repeat(4, auto); grid-template-rows: auto; min-width: 0; align-items: center; gap: var(--density-pad-block) var(--density-gap); padding-top: calc(var(--density-gap) * 1.25); border-top: var(--rule); text-align: left; }
 .terminal-os .vault-secret-line[data-vault-editing="true"] { grid-template-columns: minmax(0, 1fr) repeat(3, auto); }
 .terminal-os .vault-secret-line[data-vault-username-row] { grid-template-columns: minmax(0, 1fr) auto; padding-bottom: calc(var(--density-gap) * 1.25); }
@@ -97,7 +99,7 @@ export const vaultStyles = `
   .terminal-os [data-vault-table] > tbody > tr > td:last-child { display: block; border: 0; }
   .terminal-os [data-vault-table] > tbody > .vault-new-row, .terminal-os [data-vault-table] > tbody > tr.vault-detail-row { display: block; border-bottom: 0; }
   .terminal-os [data-vault-table] > tbody > tr.vault-detail-row > td, .terminal-os [data-vault-table] > tbody > .vault-new-row > td { display: block; }
-  .terminal-os .vault-phone-meta { display: block; color: var(--muted); font-weight: 400; margin-top: calc(var(--density-pad-block) / 2); }
+  .terminal-os .vault-phone-meta { display: block; color: var(--muted); font-weight: 400; margin-top: calc(var(--density-pad-block) / 2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .terminal-os [data-vault-table] [data-vault-menu] { position: relative; }
   .terminal-os [data-vault-table] [data-vault-menu]::after { content: ""; position: absolute; inset: calc(var(--density-pad-block) * -1); }
   .terminal-os .vault-entry-detail .vault-change-use { margin-left: auto; }

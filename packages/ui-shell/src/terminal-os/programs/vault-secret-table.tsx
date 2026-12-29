@@ -141,8 +141,10 @@ export const VaultSecretTable = memo(function VaultSecretTable({ entries, kernel
     }}
     renderRow={entry => {
       const open = expanded === entry.id
+      const useText = useOf(entry)
+      const phoneMeta = `${kindOf(entry)}${useText !== "—" ? ` · ${useText}` : ""}`
       return <Fragment key={entry.id}>
-        <tr aria-selected={open}><th scope="row"><button type="button" className="vault-entry" data-vault-entry={entry.id} aria-expanded={open} onClick={() => pick(entry.id, "details")}><span>{entry.name}</span><span className="vault-phone-meta">{kindOf(entry)}{entry.usage || entry.hosts.length ? ` · ${entry.usage ?? entry.hosts.join(", ")}` : ""}</span></button></th><td>{kindOf(entry)}</td><td>{useOf(entry)}</td><td>{creatorOf(entry)}</td><td data-numeric="true">{date(entry.createdAt)}</td><td data-numeric="true">—</td><td><RowActions entry={entry} choose={action => pick(entry.id, action)} /></td></tr>
+        <tr aria-selected={open}><th scope="row"><button type="button" className="vault-entry" data-vault-entry={entry.id} aria-expanded={open} onClick={() => pick(entry.id, "details")}><span>{entry.name}</span><span className="vault-phone-meta" title={useText !== "—" ? useText : undefined}>{phoneMeta}</span></button></th><td>{kindOf(entry)}</td><td className="vault-use-cell" title={useText !== "—" ? useText : undefined}>{useText}</td><td>{creatorOf(entry)}</td><td data-numeric="true">{date(entry.createdAt)}</td><td data-numeric="true">—</td><td><RowActions entry={entry} choose={action => pick(entry.id, action)} /></td></tr>
         {!phone && (open || closing === entry.id) ? <DetailRow open={open} onGone={() => setClosing(current => current === entry.id ? null : current)}>{detail(entry)}</DetailRow> : null}
       </Fragment>
     }}

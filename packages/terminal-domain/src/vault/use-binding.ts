@@ -78,14 +78,18 @@ function target(binding: unknown): VaultUseTarget | null {
   return (binding.target as VaultUseTarget | undefined) ?? null
 }
 
-/** The full use of an entry: "CLOUDFLARE_API_TOKEN for https://api.cloudflare.com", "stdin for https://…", a site or a file path. */
+function originHost(value: string): string {
+  try { return new URL(value).host || value } catch { return value }
+}
+
+/** The full use of an entry: "CLOUDFLARE_API_TOKEN for api.cloudflare.com", "stdin for …", a site host or a file path. */
 export function vaultUseLabel(binding: unknown): string | null {
   const use = target(binding)
   switch (use?.kind) {
     case "wifi": return typeof use.ssid === "string" ? `Wi-Fi · ${use.ssid}` : null
-    case "site": case "totp": case "web_authn": return typeof use.origin === "string" ? use.origin : null
-    case "command_stdin": return typeof use.origin === "string" ? `stdin for ${use.origin}` : null
-    case "command_environment": return typeof use.name === "string" && typeof use.origin === "string" ? `${use.name} for ${use.origin}` : null
+    case "site": case "totp": case "web_authn": return typeof use.origin === "string" ? originHost(use.origin) : null
+    case "command_stdin": return typeof use.origin === "string" ? `stdin for ${originHost(use.origin)}` : null
+    case "command_environment": return typeof use.name === "string" && typeof use.origin === "string" ? `${use.name} for ${originHost(use.origin)}` : null
     case "file": return typeof use.path === "string" ? use.path : null
     default: return null
   }
