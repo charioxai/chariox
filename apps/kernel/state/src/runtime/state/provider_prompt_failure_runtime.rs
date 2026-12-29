@@ -175,7 +175,7 @@ impl KernelRuntimeState {
         }
         let safe_message = failure.notice();
         let resume_notice = self.usage_limit_resume_notice(&agent_id, &active_prompt, &failure);
-        let failed_attempt = FailedProviderAttempt {
+        let mut failed_attempt = FailedProviderAttempt {
             provider_run: &provider_run,
             agent_id: &agent_id,
             message,
@@ -243,6 +243,18 @@ impl KernelRuntimeState {
                 SubstituteRerun::Started => return Ok(true),
                 SubstituteRerun::Exhausted => attempt_recorded = true,
                 SubstituteRerun::NotApplicable => {}
+            }
+            if !attempt_recorded && failed_attempt.project_failure_output {
+                owned.record_provider_failure_notice(
+                    session_id,
+                    provider_run_id,
+                    &agent_id,
+                    failed_attempt
+                        .resume_notice
+                        .clone()
+                        .unwrap_or_else(|| failed_attempt.failure.notice()),
+                );
+                failed_attempt.project_failure_output = false;
             }
             let completion = match self.fail_turn_of_provider_run(
                 session_id,
@@ -319,6 +331,18 @@ impl KernelRuntimeState {
                 SubstituteRerun::Started => return Ok(true),
                 SubstituteRerun::Exhausted => attempt_recorded = true,
                 SubstituteRerun::NotApplicable => {}
+            }
+            if !attempt_recorded && failed_attempt.project_failure_output {
+                owned.record_provider_failure_notice(
+                    session_id,
+                    provider_run_id,
+                    &agent_id,
+                    failed_attempt
+                        .resume_notice
+                        .clone()
+                        .unwrap_or_else(|| failed_attempt.failure.notice()),
+                );
+                failed_attempt.project_failure_output = false;
             }
             active_prompt
         };
@@ -1397,6 +1421,7 @@ impl KernelRuntimeState {
             matches!(
                 chunk.kind,
                 crate::terminal::TerminalOutputKind::ProviderOutput
+                    | crate::terminal::TerminalOutputKind::ProviderReasoning
                     | crate::terminal::TerminalOutputKind::ProviderTool
             )
         });
@@ -1548,7 +1573,7 @@ impl KernelRuntimeState {
             }
         }
 
-        match launched {
+        let replay_dispatch = match launched {
             Ok(fresh_run_id) => {
                 let _ = self.owned.clear_prompt_activity(failed_run.id());
                 if let Ok(fresh_run) = self.owned.provider_store.get_run(&fresh_run_id) {
@@ -1560,8 +1585,13 @@ impl KernelRuntimeState {
                         Some(fresh_run.model()),
                     );
                 }
-                let dispatch =
-                    self.turn_rerun_dispatch(session_id, &fresh_run_id, active_prompt)?;
+                self.turn_rerun_dispatch(session_id, &fresh_run_id, active_prompt)
+                    .map(|dispatch| (fresh_run_id, dispatch))
+            }
+            Err(error) => Err(error),
+        };
+        match replay_dispatch {
+            Ok((fresh_run_id, dispatch)) => {
                 if let Err(error) = self.enqueue_prompt_dispatch(&dispatch).await {
                     let _ = self.fail_prompt_dispatch(dispatch, error).await;
                 }
@@ -1686,6 +1716,7 @@ impl KernelRuntimeOwnedState {
                         && matches!(
                             event.kind,
                             crate::history::HistoryEventKind::ProviderOutput
+                                | crate::history::HistoryEventKind::ProviderReasoning
                                 | crate::history::HistoryEventKind::ProviderTool
                         )
                 })
@@ -1734,6 +1765,7 @@ mod row3039_opencode_recovery_tests {
         KernelRuntimeState,
         String,
         String,
+        String,
         crate::test_support::TestTempDir,
     ) {
         let dir = crate::test_support::TestTempDir::new("row3039-recovery");
@@ -1747,6 +1779,14 @@ mod row3039_opencode_recovery_tests {
             .expect("create session");
         let session_id = session.id().to_string();
         let agent_id = agent.id().to_string();
+        let attachment = app
+            .attach(crate::attachment::AttachRequest::new(
+                &session_id,
+                "client-row3039",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("attach test client");
+        let attachment_id = attachment.id().to_string();
         let app = Arc::new(tokio::sync::Mutex::new(app));
         let (
             config_projection,
@@ -1817,10 +1857,10 @@ mod row3039_opencode_recovery_tests {
             metaagent_events,
             workspace_coordinator,
         );
-        (state, session_id, agent_id, dir)
+        (state, session_id, agent_id, attachment_id, dir)
     }
 
-    fn opencode_run(session_id: &str, agent_id: &str) -> RuntimeProviderRun {
+    fn opencode_run_with_id(run_id: &str, session_id: &str, agent_id: &str) -> RuntimeProviderRun {
         let request = LaunchProviderRequest::new(
             session_id,
             "opencode",
@@ -1833,7 +1873,7 @@ mod row3039_opencode_recovery_tests {
             "ses-poisoned",
         ));
         RuntimeProviderRun::new(
-            "run-poisoned",
+            run_id,
             &request,
             ProviderLaunchResult {
                 endpoint_mode: AgentEndpointMode::Managed,
@@ -1849,9 +1889,53 @@ mod row3039_opencode_recovery_tests {
         )
     }
 
+    fn opencode_run(session_id: &str, agent_id: &str) -> RuntimeProviderRun {
+        opencode_run_with_id("run-poisoned", session_id, agent_id)
+    }
+
+    fn start_poisoned_opencode_turn(
+        state: &KernelRuntimeState,
+        session_id: &str,
+        agent_id: &str,
+        attachment_id: &str,
+        run_id: &str,
+        prompt_id: &str,
+    ) -> (RuntimeProviderRun, String) {
+        let mut run = opencode_run_with_id(run_id, session_id, agent_id);
+        run.mark_running();
+        state
+            .owned
+            .provider_store
+            .write()
+            .insert_run_for_test(run.clone());
+        state.owned.provider_run_projection.update(run.clone());
+        let prepared = crate::app::KernelPreparedPromptSubmission {
+            session_id: session_id.to_string(),
+            prompt: PromptQueueItem::new(
+                prompt_id,
+                attachment_id,
+                agent_id,
+                "hello after 1mb file",
+                PromptStatus::Queued,
+            ),
+            force_queue: false,
+            refresh_projection: false,
+        };
+        let submission = state
+            .owned
+            .submit_local_prepared_prompt_for_provider_run(&prepared, Some(run.id()), None)
+            .expect("submit prompt onto poisoned run")
+            .expect("prompt should submit locally");
+        let admitted_prompt_id = match submission.outcome {
+            crate::session::PromptSubmissionOutcome::Started { prompt }
+            | crate::session::PromptSubmissionOutcome::Queued { prompt } => prompt.id().to_string(),
+        };
+        (run, admitted_prompt_id)
+    }
+
     #[tokio::test]
     async fn row3039_silent_replay_only_when_untouched_once_and_never_on_healthy_overflow() {
-        let (state, session_id, agent_id, _dir) = test_runtime_state().await;
+        let (state, session_id, agent_id, _attachment_id, _dir) = test_runtime_state().await;
         let run = opencode_run(&session_id, &agent_id);
         let prompt = PromptQueueItem::new(
             "prompt-row3039",
@@ -1946,5 +2030,334 @@ mod row3039_opencode_recovery_tests {
         assert!(state
             .owned
             .has_replayed_opencode_compaction_prompt("prompt-once"));
+    }
+
+    #[tokio::test]
+    async fn row3039_thinking_text_plus_compaction_error_in_one_batch_ends_visibly_without_replay()
+    {
+        let (state, session_id, agent_id, attachment_id, _dir) = test_runtime_state().await;
+        let (run, prompt_id) = start_poisoned_opencode_turn(
+            &state,
+            &session_id,
+            &agent_id,
+            &attachment_id,
+            "run-thinking-poison",
+            "prompt-thinking-plus-poison",
+        );
+        let poison_msg = "OpenCode error: Compaction summary did not match the required template";
+        let batch = crate::provider::ProviderPromptSignalBatch {
+            chunks: vec![
+                ProviderPromptChunk {
+                    kind: TerminalOutputKind::ProviderReasoning,
+                    merge_key: Some("reason-1".into()),
+                    bytes: b"Thinking about the attached file...".to_vec(),
+                },
+                ProviderPromptChunk {
+                    kind: TerminalOutputKind::ProviderError,
+                    merge_key: None,
+                    bytes: poison_msg.as_bytes().to_vec(),
+                },
+            ],
+            prompt_completed: true,
+            terminal_failure: Some(poison_msg.to_string()),
+            explicit_provider_error: true,
+            ..Default::default()
+        };
+        state
+            .apply_owned_structured_output_batch(&session_id, run.id(), vec![attachment_id], batch)
+            .await
+            .expect("apply thinking + compaction error batch");
+
+        assert!(
+            !state
+                .owned
+                .has_replayed_opencode_compaction_prompt(&prompt_id),
+            "thinking text in the same batch must disqualify silent replay"
+        );
+        let session = state
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .expect("session");
+        assert!(
+            state
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &agent_id)
+                .is_none(),
+            "turn must settle visibly instead of staying active"
+        );
+        let events = state
+            .owned
+            .operational_history_store
+            .load_session_events(&session_id, Some(&agent_id))
+            .expect("history events");
+        let reasoning_count = events
+            .iter()
+            .filter(|e| {
+                e.prompt_id.as_deref() == Some(prompt_id.as_str())
+                    && e.kind == crate::history::HistoryEventKind::ProviderReasoning
+            })
+            .count();
+        let error_count = events
+            .iter()
+            .filter(|e| {
+                e.prompt_id.as_deref() == Some(prompt_id.as_str())
+                    && e.kind == crate::history::HistoryEventKind::ProviderError
+            })
+            .count();
+        assert_eq!(reasoning_count, 1, "thinking text must stay recorded once");
+        assert_eq!(
+            error_count, 1,
+            "turn must end visibly with exactly one error entry (no silent loss, no duplicate): {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn row3039_repeat_failure_and_failed_fresh_launch_both_end_visibly_once() {
+        // Case A: fresh launch fails during silent replay -> turn ends visibly with 1 error.
+        let (state, session_id, agent_id, attachment_id, _dir) = test_runtime_state().await;
+        let (run_a, prompt_a) = start_poisoned_opencode_turn(
+            &state,
+            &session_id,
+            &agent_id,
+            &attachment_id,
+            "run-launch-fails",
+            "prompt-launch-fails",
+        );
+        let poison_msg = "OpenCode error: Compaction summary did not match the required template";
+        let batch_a = crate::provider::ProviderPromptSignalBatch {
+            chunks: vec![ProviderPromptChunk {
+                kind: TerminalOutputKind::ProviderError,
+                merge_key: None,
+                bytes: poison_msg.as_bytes().to_vec(),
+            }],
+            prompt_completed: true,
+            terminal_failure: Some(poison_msg.to_string()),
+            explicit_provider_error: true,
+            ..Default::default()
+        };
+        state
+            .apply_owned_structured_output_batch(
+                &session_id,
+                run_a.id(),
+                vec![attachment_id.clone()],
+                batch_a,
+            )
+            .await
+            .expect("apply untouched compaction error batch when fresh launch fails");
+
+        assert!(
+            state
+                .owned
+                .has_replayed_opencode_compaction_prompt(&prompt_a),
+            "untouched turn should attempt silent replay once"
+        );
+        let session = state
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .expect("session");
+        assert!(
+            state
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &agent_id)
+                .is_none(),
+            "failed replay launch must settle the turn"
+        );
+        let events_a = state
+            .owned
+            .operational_history_store
+            .load_session_events(&session_id, Some(&agent_id))
+            .expect("history events");
+        let errors_a = events_a
+            .iter()
+            .filter(|e| {
+                e.prompt_id.as_deref() == Some(prompt_a.as_str())
+                    && e.kind == crate::history::HistoryEventKind::ProviderError
+            })
+            .count();
+        assert_eq!(
+            errors_a, 1,
+            "failed fresh replay launch must surface exactly one visible error: {events_a:?}"
+        );
+
+        // Case B: repeat attempt itself fails with compaction error -> ends visibly once, no loop.
+        let (run_b, prompt_b) = start_poisoned_opencode_turn(
+            &state,
+            &session_id,
+            &agent_id,
+            &attachment_id,
+            "run-repeat-fails",
+            "prompt-repeat-fails",
+        );
+        assert!(state.owned.claim_opencode_compaction_replay(&prompt_b));
+        let batch_b = crate::provider::ProviderPromptSignalBatch {
+            chunks: vec![ProviderPromptChunk {
+                kind: TerminalOutputKind::ProviderError,
+                merge_key: None,
+                bytes: poison_msg.as_bytes().to_vec(),
+            }],
+            prompt_completed: true,
+            terminal_failure: Some(poison_msg.to_string()),
+            explicit_provider_error: true,
+            ..Default::default()
+        };
+        state
+            .apply_owned_structured_output_batch(
+                &session_id,
+                run_b.id(),
+                vec![attachment_id],
+                batch_b,
+            )
+            .await
+            .expect("apply repeat failure batch");
+
+        let session = state
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .expect("session");
+        assert!(
+            state
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &agent_id)
+                .is_none(),
+            "failed repeat must settle the turn instead of looping"
+        );
+        let events_b = state
+            .owned
+            .operational_history_store
+            .load_session_events(&session_id, Some(&agent_id))
+            .expect("history events");
+        let errors_b = events_b
+            .iter()
+            .filter(|e| {
+                e.prompt_id.as_deref() == Some(prompt_b.as_str())
+                    && e.kind == crate::history::HistoryEventKind::ProviderError
+            })
+            .count();
+        assert_eq!(
+            errors_b, 1,
+            "failed repeat must surface exactly one visible error: {events_b:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn row3039_prior_output_before_compaction_error_never_replays_and_never_duplicates() {
+        let poison_msg = "OpenCode error: Compaction summary did not match the required template";
+        for track_prompt_activity in [true, false] {
+            let (state, session_id, agent_id, attachment_id, _dir) = test_runtime_state().await;
+            let (run, prompt_id) = start_poisoned_opencode_turn(
+                &state,
+                &session_id,
+                &agent_id,
+                &attachment_id,
+                if track_prompt_activity {
+                    "run-prior-output-tracked"
+                } else {
+                    "run-prior-output-flushed"
+                },
+                "prompt-prior-output",
+            );
+            if track_prompt_activity {
+                state.owned.prompt_activity.write().insert(
+                    run.id().to_string(),
+                    crate::app::ActivePromptState {
+                        prompt_id: Some(prompt_id.clone()),
+                        ..Default::default()
+                    },
+                );
+            }
+            // Batch 1: visible assistant text already shown to the person.
+            let batch_1 = crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![ProviderPromptChunk {
+                    kind: TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("msg-1".into()),
+                    bytes: b"Partial answer already shown.".to_vec(),
+                }],
+                ..Default::default()
+            };
+            state
+                .apply_owned_structured_output_batch(
+                    &session_id,
+                    run.id(),
+                    vec![attachment_id.clone()],
+                    batch_1,
+                )
+                .await
+                .expect("apply initial output batch");
+
+            // Batch 2: compaction error arrives after output was already shown.
+            let batch_2 = crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![ProviderPromptChunk {
+                    kind: TerminalOutputKind::ProviderError,
+                    merge_key: None,
+                    bytes: poison_msg.as_bytes().to_vec(),
+                }],
+                prompt_completed: true,
+                terminal_failure: Some(poison_msg.to_string()),
+                explicit_provider_error: true,
+                ..Default::default()
+            };
+            state
+                .apply_owned_structured_output_batch(
+                    &session_id,
+                    run.id(),
+                    vec![attachment_id],
+                    batch_2,
+                )
+                .await
+                .expect("apply compaction error batch after prior output");
+
+            assert!(
+                !state
+                    .owned
+                    .has_replayed_opencode_compaction_prompt(&prompt_id),
+                "prior output must disqualify silent replay so nothing is said twice (tracked={track_prompt_activity})"
+            );
+            let session = state
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .expect("session");
+            assert!(
+                state
+                    .owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, &agent_id)
+                    .is_none(),
+                "turn must settle after error (tracked={track_prompt_activity})"
+            );
+            let events = state
+                .owned
+                .operational_history_store
+                .load_session_events(&session_id, Some(&agent_id))
+                .expect("history events");
+            let output_count = events
+                .iter()
+                .filter(|e| {
+                    e.prompt_id.as_deref() == Some(prompt_id.as_str())
+                        && e.kind == crate::history::HistoryEventKind::ProviderOutput
+                })
+                .count();
+            let error_count = events
+                .iter()
+                .filter(|e| {
+                    e.prompt_id.as_deref() == Some(prompt_id.as_str())
+                        && e.kind == crate::history::HistoryEventKind::ProviderError
+                })
+                .count();
+            assert_eq!(
+                output_count, 1,
+                "prior output must appear once, never twice (tracked={track_prompt_activity})"
+            );
+            assert_eq!(
+                error_count, 1,
+                "error must appear visibly once, never lost and never duplicated (tracked={track_prompt_activity}): {events:?}"
+            );
+        }
     }
 }

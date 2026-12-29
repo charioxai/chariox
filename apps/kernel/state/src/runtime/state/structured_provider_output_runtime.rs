@@ -1037,17 +1037,33 @@ impl KernelRuntimeState {
                 })
                 .unwrap_or_else(|| failure.notice())
         });
-        let suppress_opencode_compaction_replay = active_prompt
-            .as_ref()
-            .zip(native_error.as_deref())
-            .is_some_and(|(prompt, message)| {
-                self.can_silently_replay_opencode_compaction_poison(
-                    &provider_run_snapshot,
-                    prompt,
-                    message,
-                    &poll_result.chunks,
-                )
-            });
+        if settle_prompt
+            && failure
+                .as_ref()
+                .is_some_and(crate::provider::TurnOutcome::is_error)
+            && native_error.as_deref().is_some_and(|message| {
+                crate::app::is_opencode_compaction_poison_failure(&provider_run_snapshot, message)
+            })
+        {
+            // Flush any earlier output batches into durable history before deciding whether
+            // this turn is untouched and eligible for silent compaction-poison replay.
+            self.flush_provider_history(provider_run_id).await?;
+        }
+        let suppress_opencode_compaction_replay = settle_prompt
+            && failure
+                .as_ref()
+                .is_some_and(crate::provider::TurnOutcome::is_error)
+            && active_prompt
+                .as_ref()
+                .zip(native_error.as_deref())
+                .is_some_and(|(prompt, message)| {
+                    self.can_silently_replay_opencode_compaction_poison(
+                        &provider_run_snapshot,
+                        prompt,
+                        message,
+                        &poll_result.chunks,
+                    )
+                });
         if suppress_opencode_compaction_replay
             || active_prompt
                 .as_ref()
@@ -1286,6 +1302,7 @@ impl KernelRuntimeState {
                     message.clone(),
                     provider_termination.clone(),
                     failure.clone(),
+                    suppress_opencode_compaction_replay,
                 );
             }
             if prompt_completed
@@ -1303,6 +1320,7 @@ impl KernelRuntimeState {
         {
             return Ok(records);
         }
+        let mut suppressed_failure_output = suppress_opencode_compaction_replay;
         if let Some(deferred) = owned
             .structured_output_records
             .terminal_outcome(provider_run_id, &prompt_metadata.prompt_id)
@@ -1310,6 +1328,7 @@ impl KernelRuntimeState {
             terminal_failure = Some(deferred.message);
             provider_termination = deferred.termination;
             failure = deferred.outcome;
+            suppressed_failure_output = deferred.suppressed_failure_output;
         }
         if let Some(message) = terminal_failure {
             self.flush_provider_history(provider_run_id).await?;
@@ -1329,7 +1348,7 @@ impl KernelRuntimeState {
                 session_id,
                 provider_run_id,
                 &message,
-                false,
+                suppressed_failure_output,
                 prompt_metadata.prompt_id.as_deref(),
                 provider_termination,
                 failure,

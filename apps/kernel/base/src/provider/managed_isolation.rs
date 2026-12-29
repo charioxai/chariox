@@ -1310,6 +1310,21 @@ pub fn apply_managed_provider_isolation(
         let mut protected_directories = protected_namespace_roots.clone();
         protected_directories.push(provider_home.clone());
         protected_directories.extend(account_bindings.iter().map(|(source, _)| source.clone()));
+        // Shared browser upload staging (`~/.cache/chariox-prompt-attachments`) holds files for
+        // all Rooms and agents; hide it from every provider run and expose only files staged into
+        // the target agent's own `<session>/<agent>` attachment folder.
+        if let Some(home) = runtime_user_home.as_deref() {
+            let upload_cache =
+                crate::provider::prompt_attachments::prompt_upload_cache_root_for_home(home);
+            if let Ok(validated) = validate_boundary_directory(&upload_cache, "prompt upload cache")
+            {
+                protected_directories.push(validated);
+            } else if let Ok(canonical) = std::fs::canonicalize(&upload_cache) {
+                if canonical.is_dir() && canonical != Path::new("/") {
+                    protected_directories.push(canonical);
+                }
+            }
+        }
         append_managed_protected_namespace_file_parent_anchors(
             &mut args,
             &protected_namespace_files,
@@ -1372,16 +1387,6 @@ pub fn apply_managed_provider_isolation(
             append_managed_trusted_read_only_paths(
                 &mut args,
                 &[workflow_instructions],
-                &mut created_directories,
-            );
-        }
-        if let Some(upload_cache) =
-            managed_prompt_upload_cache_root(runtime_user_home.as_deref(), &protected_directories)
-        {
-            append_read_only_bind(
-                &mut args,
-                &upload_cache,
-                &upload_cache,
                 &mut created_directories,
             );
         }
@@ -1913,6 +1918,9 @@ fn managed_namespace_args_with_process_temp_root(
 fn managed_prompt_attachment_root(
     request: &LaunchProviderRequest,
 ) -> Result<Option<PathBuf>, DaemonError> {
+    if request.session_id == "provider-account" {
+        return Ok(None);
+    }
     let Some(agent_id) = request.agent_id.as_deref() else {
         return Ok(None);
     };
@@ -1961,38 +1969,6 @@ fn managed_prompt_attachment_root(
         ));
     }
     Ok(Some(root))
-}
-
-#[cfg(target_os = "linux")]
-fn managed_prompt_upload_cache_root(
-    runtime_user_home: Option<&Path>,
-    protected_directories: &[PathBuf],
-) -> Option<PathBuf> {
-    let home = runtime_user_home?;
-    let root = crate::provider::prompt_attachments::prompt_upload_cache_root_for_home(home);
-    if !root.is_absolute() {
-        return None;
-    }
-    if let Some(parent) = root.parent() {
-        if !parent.exists() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-    }
-    if crate::agent_temp::ensure_private_directory(&root).is_err() {
-        return None;
-    }
-    let metadata = std::fs::symlink_metadata(&root).ok()?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return None;
-    }
-    let canonical = root.canonicalize().ok()?;
-    if protected_directories
-        .iter()
-        .any(|protected| canonical.starts_with(protected))
-    {
-        return None;
-    }
-    Some(canonical)
 }
 
 #[cfg(target_os = "linux")]
@@ -6660,6 +6636,22 @@ printf 'managed account environment probe passed\n'
                 && window[1] == global_root.to_string_lossy()
                 && window[2] == global_root.to_string_lossy()
         }));
+
+        // Sign-in / account-check runs (`provider-account`) must NEVER receive an attachment root.
+        let account_request = LaunchProviderRequest::new(
+            "provider-account",
+            "opencode",
+            "opencode",
+            "default",
+            "opencode/big-pickle",
+        )
+        .with_agent_id("agent:two");
+        assert_eq!(
+            managed_prompt_attachment_root(&account_request)
+                .expect("provider-account attachment root lookup should succeed"),
+            None,
+            "provider-account runs must never bind any prompt attachment directory"
+        );
     }
 
     #[cfg(unix)]

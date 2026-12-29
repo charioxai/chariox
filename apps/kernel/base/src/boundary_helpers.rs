@@ -295,6 +295,7 @@ fn picture_media_type(header: &[u8]) -> Option<&'static str> {
 pub mod prompt_attachment_materialization {
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use base64::Engine as _;
 
@@ -303,10 +304,27 @@ pub mod prompt_attachment_materialization {
 
     pub const INLINE_PROMPT_ATTACHMENT_DIR: &str = "chariox-terminal-prompt-attachments";
 
+    static NEXT_STAGED_ATTACHMENT_SEQ: AtomicU64 = AtomicU64::new(0);
+
     pub fn materialize_inline_prompt_attachments(
         session_id: &str,
         agent_id: &str,
         attachments: Vec<PromptAttachment>,
+    ) -> Result<Vec<PromptAttachment>, DaemonError> {
+        let upload_cache_root = crate::provider::prompt_attachments::prompt_upload_cache_root();
+        materialize_prompt_attachments_with_upload_cache_root(
+            session_id,
+            agent_id,
+            attachments,
+            upload_cache_root.as_deref(),
+        )
+    }
+
+    pub fn materialize_prompt_attachments_with_upload_cache_root(
+        session_id: &str,
+        agent_id: &str,
+        attachments: Vec<PromptAttachment>,
+        upload_cache_root: Option<&Path>,
     ) -> Result<Vec<PromptAttachment>, DaemonError> {
         attachments
             .into_iter()
@@ -316,6 +334,17 @@ pub mod prompt_attachment_materialization {
                     return Ok(attachment);
                 }
                 let Some(contents_base64) = attachment.contents_base64() else {
+                    if let Some(cache_root) = upload_cache_root {
+                        if let Some(staged) = stage_uploaded_prompt_attachment_from_root(
+                            session_id,
+                            agent_id,
+                            index,
+                            &attachment,
+                            cache_root,
+                        )? {
+                            return Ok(staged);
+                        }
+                    }
                     return Ok(attachment);
                 };
                 let bytes = base64::engine::general_purpose::STANDARD
@@ -351,6 +380,81 @@ pub mod prompt_attachment_materialization {
                 ))
             })
             .collect()
+    }
+
+    fn stage_uploaded_prompt_attachment_from_root(
+        session_id: &str,
+        agent_id: &str,
+        index: usize,
+        attachment: &PromptAttachment,
+        upload_cache_root: &Path,
+    ) -> Result<Option<PromptAttachment>, DaemonError> {
+        let Some(local_path) =
+            crate::provider::prompt_attachments::resolve_local_attachment_path(attachment.url())
+        else {
+            return Ok(None);
+        };
+        let Ok(canonical_cache_root) = fs::canonicalize(upload_cache_root) else {
+            return Ok(None);
+        };
+        if !canonical_cache_root.is_dir() {
+            return Ok(None);
+        }
+        let source = Path::new(&local_path);
+        let Ok(source_meta) = fs::symlink_metadata(source) else {
+            return Ok(None);
+        };
+        if source_meta.file_type().is_symlink() {
+            if source.starts_with(upload_cache_root) || source.starts_with(&canonical_cache_root) {
+                return Err(DaemonError::LocalTransport {
+                    operation: "stage uploaded prompt attachment",
+                    message: "symlinked uploaded prompt attachments are not permitted".to_string(),
+                });
+            }
+            return Ok(None);
+        }
+        if !source_meta.is_file() {
+            return Ok(None);
+        }
+        let Ok(canonical_source) = fs::canonicalize(source) else {
+            return Ok(None);
+        };
+        if !canonical_source.starts_with(&canonical_cache_root)
+            || canonical_source == canonical_cache_root
+            || !canonical_source.is_file()
+        {
+            return Ok(None);
+        }
+        let filename = attachment
+            .filename()
+            .or_else(|| canonical_source.file_name().and_then(|name| name.to_str()))
+            .map(sanitize_attachment_filename)
+            .unwrap_or_else(|| format!("attachment-{index}"));
+        let root = ensure_inline_prompt_attachment_root(session_id, agent_id).map_err(|error| {
+            DaemonError::LocalTransport {
+                operation: "create inline prompt attachment directory",
+                message: error.to_string(),
+            }
+        })?;
+        let seq = NEXT_STAGED_ATTACHMENT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dest = root.join(format!(
+            "{}-{}-{}-{}",
+            crate::session::unix_epoch_ms(),
+            index,
+            seq,
+            filename
+        ));
+        if fs::hard_link(&canonical_source, &dest).is_err() {
+            fs::copy(&canonical_source, &dest).map_err(|error| DaemonError::LocalTransport {
+                operation: "stage uploaded prompt attachment",
+                message: error.to_string(),
+            })?;
+        }
+        Ok(Some(PromptAttachment::new(
+            format!("file://{}", dest.display()),
+            attachment.mime().to_string(),
+            Some(filename),
+        )))
     }
 
     #[cfg(any(test, feature = "test-support"))]

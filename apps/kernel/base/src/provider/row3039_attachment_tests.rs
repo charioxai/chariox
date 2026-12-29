@@ -430,6 +430,53 @@ fn opencode_session_rules_allow_reading_attachment_roots_while_keeping_writes_pr
         }),
         "OpenCode session rules must allow reading inline attachment root: {entries:?}"
     );
+    if let Some(upload_cache) = crate::provider::prompt_attachments::prompt_upload_cache_root() {
+        let shared_cache_str = upload_cache.display().to_string();
+        assert!(
+            !entries.iter().any(|rule| {
+                rule["permission"] == "external_directory"
+                    && rule["pattern"]
+                        .as_str()
+                        .is_some_and(|pattern| pattern.starts_with(&shared_cache_str))
+            }),
+            "OpenCode session rules must NOT allow reading shared ~/.cache/chariox-prompt-attachments: {entries:?}"
+        );
+    }
+    let account_request = LaunchProviderRequest::new(
+        "provider-account",
+        "opencode",
+        "opencode",
+        "default",
+        "opencode/big-pickle",
+    )
+    .with_agent_id("agent-rules-row3039")
+    .with_permission_level(crate::provider::AgentPermissionLevel::Required);
+    let account_run = RuntimeProviderRun::new(
+        "run-account-row3039",
+        &account_request,
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "opencode".to_string(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: std::collections::BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    let account_rules = crate::provider::opencode_binding::session_rules(&account_run, &[]);
+    let account_entries = account_rules.as_array().expect("account rules array");
+    assert!(
+        !account_entries.iter().any(|rule| {
+            rule["permission"] == "external_directory"
+                && rule["pattern"]
+                    .as_str()
+                    .is_some_and(|pattern| pattern.contains("prompt-attachments"))
+        }),
+        "provider-account OpenCode runs must not receive attachment external_directory rules: {account_entries:?}"
+    );
     assert!(
         entries.iter().any(|rule| {
             rule["permission"] == "write" && rule["pattern"] == "*" && rule["action"] == "ask"
@@ -560,4 +607,108 @@ fn attachment_paths_are_readable_through_state_guard_and_remote_lease_and_histor
         Some(SENTINEL_BODY.len() as u64)
     );
     assert!(entry.attachments[0].contents_base64.is_none());
+}
+
+#[test]
+fn uploaded_cache_attachments_stage_into_target_agent_only_and_reject_symlinks() {
+    let dir = TestTempDir::new("row3039-upload-isolation");
+    let upload_cache = dir.path().join(".cache/chariox-prompt-attachments");
+    let upload_dir = upload_cache.join("upload-uuid-1");
+    std::fs::create_dir_all(&upload_dir).expect("create upload dir");
+    let uploaded_file = upload_dir.join("large report.txt");
+    std::fs::write(&uploaded_file, SENTINEL_BODY).expect("write uploaded file");
+
+    let session_a = format!("row3039-iso-a-{}", std::process::id());
+    let session_b = format!("row3039-iso-b-{}", std::process::id());
+    let root_a =
+        crate::boundary_helpers::prompt_attachment_materialization::inline_prompt_attachment_root(
+            &session_a, "agent-a",
+        );
+    let root_other_agent =
+        crate::boundary_helpers::prompt_attachment_materialization::inline_prompt_attachment_root(
+            &session_a, "agent-b",
+        );
+    let root_other_room =
+        crate::boundary_helpers::prompt_attachment_materialization::inline_prompt_attachment_root(
+            &session_b, "agent-a",
+        );
+    let _cleanup_a = crate::test_support::TestTempPath::in_shared_directory(
+        root_a.parent().expect("session a parent").to_path_buf(),
+    );
+    let _cleanup_b = crate::test_support::TestTempPath::in_shared_directory(
+        root_other_room
+            .parent()
+            .expect("session b parent")
+            .to_path_buf(),
+    );
+
+    let attachment = PromptAttachment::new(
+        format!(
+            "file://{}",
+            uploaded_file.display().to_string().replace(' ', "%20")
+        ),
+        "text/plain",
+        Some("large report.txt".to_string()),
+    );
+    let staged = crate::boundary_helpers::prompt_attachment_materialization::materialize_prompt_attachments_with_upload_cache_root(
+        &session_a,
+        "agent-a",
+        vec![attachment],
+        Some(&upload_cache),
+    )
+    .expect("stage uploaded file into target agent folder");
+    let staged_path =
+        crate::provider::prompt_attachments::resolve_local_attachment_path(staged[0].url())
+            .expect("staged local path");
+    let staged_path = std::path::PathBuf::from(staged_path);
+    assert!(
+        staged_path.starts_with(&root_a),
+        "uploaded file must stage into target agent's own attachment root ({root_a:?}): {staged_path:?}"
+    );
+    assert!(
+        !staged_path.starts_with(&upload_cache),
+        "staged URL must no longer point into the shared upload cache: {staged_path:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&staged_path).expect("read staged file"),
+        SENTINEL_BODY
+    );
+    assert!(
+        !root_other_agent.exists() && !root_other_room.exists(),
+        "staging for agent-a must never place files into another agent's or Room's folder"
+    );
+
+    // Re-running materialization on an already-staged attachment is idempotent.
+    let restaged = crate::boundary_helpers::prompt_attachment_materialization::materialize_prompt_attachments_with_upload_cache_root(
+        &session_a,
+        "agent-a",
+        staged.clone(),
+        Some(&upload_cache),
+    )
+    .expect("idempotent re-materialization");
+    assert_eq!(restaged[0].url(), staged[0].url());
+
+    // A symlink inside the shared upload cache pointing outside must be rejected.
+    #[cfg(unix)]
+    {
+        let outside = dir.path().join("outside-secret.txt");
+        std::fs::write(&outside, "secret").expect("write outside");
+        let symlink_path = upload_dir.join("escape.txt");
+        std::os::unix::fs::symlink(&outside, &symlink_path).expect("create symlink");
+        let symlink_attachment = PromptAttachment::new(
+            format!("file://{}", symlink_path.display()),
+            "text/plain",
+            Some("escape.txt".to_string()),
+        );
+        let result = crate::boundary_helpers::prompt_attachment_materialization::materialize_prompt_attachments_with_upload_cache_root(
+            &session_a,
+            "agent-a",
+            vec![symlink_attachment],
+            Some(&upload_cache),
+        );
+        assert!(
+            result.is_err(),
+            "symlink inside upload cache must be rejected"
+        );
+    }
 }

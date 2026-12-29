@@ -257,35 +257,33 @@ pub fn session_rules(run: &RuntimeProviderRun, allowed: &[serde_json::Value]) ->
 fn opencode_prompt_attachment_external_directory_rules(
     run: &RuntimeProviderRun,
 ) -> Vec<serde_json::Value> {
-    let mut roots = Vec::new();
-    if let Some(agent_id) = run.agent_instance_id() {
-        if let Ok(root) =
-            crate::boundary_helpers::prompt_attachment_materialization::ensure_inline_prompt_attachment_root(
-                run.session_id(),
-                agent_id,
-            )
-        {
-            roots.push(root);
-        }
+    if run.session_id() == "provider-account" {
+        return Vec::new();
     }
-    if let Some(upload_cache) = crate::provider::prompt_attachments::prompt_upload_cache_root() {
-        roots.push(upload_cache);
-    }
-    let mut rules = Vec::with_capacity(roots.len() * 2);
-    for root in roots {
-        let dir = root.display().to_string();
-        rules.push(serde_json::json!({
+    let Some(agent_id) = run.agent_instance_id() else {
+        return Vec::new();
+    };
+    let Ok(root) =
+        crate::boundary_helpers::prompt_attachment_materialization::ensure_inline_prompt_attachment_root(
+            run.session_id(),
+            agent_id,
+        )
+    else {
+        return Vec::new();
+    };
+    let dir = root.display().to_string();
+    vec![
+        serde_json::json!({
             "permission": "external_directory",
             "pattern": dir,
             "action": "allow"
-        }));
-        rules.push(serde_json::json!({
+        }),
+        serde_json::json!({
             "permission": "external_directory",
             "pattern": format!("{}/*", root.display()),
             "action": "allow"
-        }));
-    }
-    rules
+        }),
+    ]
 }
 
 fn opencode_session_permission_rules(run: &RuntimeProviderRun) -> serde_json::Value {
