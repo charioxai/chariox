@@ -27,6 +27,20 @@ async function harness(t) {
   await chmod(stubs, 0o700)
   const realPath = process.env.PATH
   await stub("systemctl", `echo "$*" >> "${base}/systemctl.log"
+write_pidfile() {
+  if [ -e "${base}/nondumpable" ] && [ -f "${base}/main_pid" ]; then
+    mkdir -p "${home}/.chariox/state/kernel-pid"
+    tmp="${home}/.chariox/state/kernel-pid/.19999.pid.tmp.$$"
+    cat "${base}/main_pid" > "$tmp"
+    mv -f "$tmp" "${home}/.chariox/state/kernel-pid/19999.pid"
+  fi
+}
+record_running_exe() {
+  if [ -f "${home}/.local/bin/chariox-kernel" ]; then
+    /usr/bin/env PATH="${realPath}" stat -L -c '%d:%i' -- "${home}/.local/bin/chariox-kernel" > "${base}/running_exe_id"
+    /usr/bin/env PATH="${realPath}" realpath -e -- "${home}/.local/bin/chariox-kernel" > "${base}/running_exe_path"
+  fi
+}
 case "$*" in
   *is-active*|*is-enabled*) [ -e "${base}/active" ] ;;
   *"show --property MainPID --value"*)
@@ -41,41 +55,45 @@ case "$*" in
     fi
     if [ -e "${base}/fail_reload" ]; then exit 1; fi
     if [ -e "${base}/refuse_reload" ]; then exit 0; fi
-    if [ -f "${home}/.local/bin/chariox-kernel" ]; then
-      /usr/bin/env PATH="${realPath}" stat -L -c '%d:%i' -- "${home}/.local/bin/chariox-kernel" > "${base}/running_exe_id"
-    fi
+    record_running_exe
+    write_pidfile
     rm -f "${home}/.chariox/state/hot-reload-request.json" "${home}/.chariox/kernels"/*/hot-reload-request.json 2>/dev/null || true
     ;;
   *"restart chariox-kernel.service"*)
     touch "${base}/active"
     echo 424243 > "${base}/main_pid"
-    if [ -f "${home}/.local/bin/chariox-kernel" ]; then
-      /usr/bin/env PATH="${realPath}" stat -L -c '%d:%i' -- "${home}/.local/bin/chariox-kernel" > "${base}/running_exe_id"
-    fi
+    record_running_exe
+    write_pidfile
     ;;
   *"start chariox-kernel.service"*)
     touch "${base}/active"
     echo 424242 > "${base}/main_pid"
-    if [ -f "${home}/.local/bin/chariox-kernel" ]; then
-      /usr/bin/env PATH="${realPath}" stat -L -c '%d:%i' -- "${home}/.local/bin/chariox-kernel" > "${base}/running_exe_id"
-    fi
+    record_running_exe
+    write_pidfile
     ;;
   *"disable --now"*)
-    rm -f "${base}/active" "${base}/main_pid" "${base}/running_exe_id"
+    rm -f "${base}/active" "${base}/main_pid" "${base}/running_exe_id" "${base}/running_exe_path"
     ;;
 esac`)
   await stub("readlink", `for last; do :; done
 if [ -f "${base}/main_pid" ]; then
   pid=$(cat "${base}/main_pid")
   if [ "$last" = "/proc/$pid/exe" ]; then
-    cur=$(/usr/bin/env PATH="${realPath}" stat -L -c '%d:%i' -- "${home}/.local/bin/chariox-kernel" 2>/dev/null || true)
-    run_id=$(cat "${base}/running_exe_id" 2>/dev/null || true)
-    if [ -n "$run_id" ] && [ "$run_id" = "$cur" ]; then
-      printf '%s\\n' "${home}/.local/bin/chariox-kernel"
-    else
-      printf '%s (deleted)\\n' "${home}/.local/bin/chariox-kernel"
+    if [ -e "${base}/nondumpable" ]; then
+      exit 1
     fi
-    exit 0
+    run_id=$(cat "${base}/running_exe_id" 2>/dev/null || true)
+    run_path=$(cat "${base}/running_exe_path" 2>/dev/null || true)
+    if [ -n "$run_path" ] && [ -n "$run_id" ]; then
+      path_id=$(/usr/bin/env PATH="${realPath}" stat -L -c '%d:%i' -- "$run_path" 2>/dev/null || true)
+      if [ "$path_id" = "$run_id" ]; then
+        printf '%s\\n' "$run_path"
+      else
+        printf '%s (deleted)\\n' "$run_path"
+      fi
+      exit 0
+    fi
+    exit 1
   fi
 fi
 exec /usr/bin/env PATH="${realPath}" readlink "$@"`)
@@ -83,6 +101,9 @@ exec /usr/bin/env PATH="${realPath}" readlink "$@"`)
 if [ -f "${base}/main_pid" ]; then
   pid=$(cat "${base}/main_pid")
   if [ "$last" = "/proc/$pid/exe" ]; then
+    if [ -e "${base}/nondumpable" ]; then
+      exit 1
+    fi
     cat "${base}/running_exe_id"
     exit 0
   fi
@@ -444,11 +465,12 @@ exec /usr/bin/env PATH="${process.env.PATH}" mv "$@"
   assert.equal(await readlink(cliPath), customCliTarget)
   assert.equal(existsSync(kernelInstalled), false, "newly installed kernel must be removed on rollback")
 
-  // 2. Complete a normal v1 install, then fail both final publish and restoring chariox-kernel:
+  // 2. Complete a normal v1 install, then fail both final publish and restoring the current symlink:
   //    rollback must emit an explicit warning to stderr instead of swallowing the restore error.
   await rm(mvStub)
   const v1 = run("install", "--kernel", kernel)
   assert.equal(v1.status, 0, v1.stderr)
+  const currentLink = join(home, ".local/lib/chariox/current")
 
   await writeFile(kernel, "#!/bin/sh\necho upgraded-v2-kernel\n")
   await chmod(kernel, 0o755)
@@ -470,7 +492,7 @@ if [ "$last" = "${nodeEnvFile}" ]; then
 fi
 case "$prev" in
   *.chariox-restore.*)
-    if [ "$last" = "${kernelInstalled}" ]; then
+    if [ "$last" = "${currentLink}" ]; then
       echo "simulated restore mv failure" >&2
       exit 1
     fi
@@ -483,7 +505,7 @@ exec /usr/bin/env PATH="${process.env.PATH}" mv "$@"
 
   const failedRestore = run("install", "--kernel", kernel, "--node", nodeV2)
   assert.notEqual(failedRestore.status, 0)
-  assert.match(failedRestore.stderr, /rollback warning: failed to restore .*chariox-kernel/)
+  assert.match(failedRestore.stderr, /rollback warning: failed to restore .*current/)
 })
 
 test("row 1288: binary-only upgrade hot-reloads chariox-kernel to preserve unlocked Vault, while env/unit changes cold-restart and reload failure falls back to restart", async t => {
@@ -614,4 +636,161 @@ test("row 1288: when SIGUSR2 reload delivery succeeds but kernel refuses prepara
   const codecRetryLog = await readLog()
   assert.ok(codecRetryLog.includes("--user reload chariox-kernel.service"), `codec-only retry must re-issue reload: ${codecRetryLog}`)
   assert.equal(codecRetryLog.includes("--user restart chariox-kernel.service"), false)
+})
+
+test("row 2953: upgrade keeps the running kernel's release intact while reload is refused, then prunes old releases only after takeover", async t => {
+  const { base, home, bundle, bundleCodecs, runWith } = await harness(t)
+  const kernel = join(bundle, "chariox-kernel")
+  const releasesDir = join(home, ".local/lib/chariox/releases")
+  const currentLink = join(home, ".local/lib/chariox/current")
+  const runFast = (...args) => runWith({ CHARIOX_INSTALL_RELOAD_TIMEOUT_SECS: "1" }, ...args)
+
+  // 1. Fresh v1 install creates one versioned release and points current + facades at it.
+  const v1 = runFast("install", "--kernel", kernel)
+  assert.equal(v1.status, 0, v1.stderr)
+  const v1Target = await readlink(currentLink)
+  assert.match(v1Target, /^releases\/[0-9a-f]{32}$/)
+  const v1RelDir = join(home, ".local/lib/chariox", v1Target)
+  const v1RunningPath = (await readFile(join(base, "running_exe_path"), "utf8")).trim()
+  assert.equal(v1RunningPath, join(v1RelDir, "bin/chariox-kernel"))
+  assert.equal(await mode(join(v1RelDir, "bin/chariox-app-wasm-worker")), 0o555)
+  assert.equal(await mode(join(v1RelDir, "bin/chariox-app-node-worker")), 0o555)
+  assert.equal(await mode(join(v1RelDir, "lib/chariox/display-codecs/libavcodec.so.61")), 0o644)
+
+  // 2. Upgrade to v2 while reload is refused: v1 release MUST stay intact (not unlinked / not "(deleted)").
+  await writeFile(join(base, "refuse_reload"), "1\n")
+  await writeFile(kernel, "#!/bin/sh\necho upgraded-kernel-v2\n")
+  await chmod(kernel, 0o755)
+  await writeFile(join(bundle, "chariox-app-wasm-worker"), "#!/bin/sh\necho upgraded-wasm-v2\n")
+  await chmod(join(bundle, "chariox-app-wasm-worker"), 0o755)
+  await writeFile(join(bundleCodecs, "libavcodec.so.61"), "CODEC-v2\n")
+  const v2Refused = runFast("install", "--kernel", kernel)
+  assert.notEqual(v2Refused.status, 0)
+  const v2Target = await readlink(currentLink)
+  assert.notEqual(v2Target, v1Target)
+  assert.equal(existsSync(join(v1RelDir, "bin/chariox-kernel")), true, "running kernel's v1 binary must stay on disk while reload is pending")
+  assert.equal(await readFile(join(v1RelDir, "bin/chariox-kernel"), "utf8"), "#!/bin/sh\necho chariox-kernel\n")
+  assert.equal(await readFile(join(v1RelDir, "bin/chariox-app-wasm-worker"), "utf8"), "#!/bin/sh\necho chariox-app-wasm-worker\n")
+  assert.equal(await readFile(join(v1RelDir, "lib/chariox/display-codecs/libavcodec.so.61"), "utf8"), "CODEC-libavcodec.so.61\n")
+  assert.equal(await readFile(join(home, ".local/bin/chariox-kernel"), "utf8"), "#!/bin/sh\necho upgraded-kernel-v2\n")
+
+  // 3. A second consecutive upgrade to v3 while reload is still refused STILL keeps v1 intact.
+  await writeFile(kernel, "#!/bin/sh\necho upgraded-kernel-v3\n")
+  await chmod(kernel, 0o755)
+  const v3Refused = runFast("install", "--kernel", kernel)
+  assert.notEqual(v3Refused.status, 0)
+  const v3Target = await readlink(currentLink)
+  assert.notEqual(v3Target, v2Target)
+  assert.equal(existsSync(join(v1RelDir, "bin/chariox-kernel")), true, "v1 must remain on disk across consecutive refused upgrades")
+  assert.equal((await readdir(releasesDir)).length, 3)
+
+  // 4. Once reload is allowed and v3 takes over, BOTH v1 and v2 are pruned and only v3 remains.
+  await rm(join(base, "refuse_reload"))
+  const v3TakenOver = runFast("install", "--kernel", kernel)
+  assert.equal(v3TakenOver.status, 0, v3TakenOver.stderr)
+  const remaining = await readdir(releasesDir)
+  assert.deepEqual(remaining, [v3Target.replace(/^releases\//, "")])
+  const v3RunningPath = (await readFile(join(base, "running_exe_path"), "utf8")).trim()
+  assert.equal(v3RunningPath, join(home, ".local/lib/chariox", v3Target, "bin/chariox-kernel"))
+})
+
+test("row 2953: non-dumpable kernel (EACCES on /proc/pid/exe) detects reload refusal, retries takeover via kernel-pid file, and prunes only after takeover", async t => {
+  const { base, home, bundle, runWith } = await harness(t)
+  const kernel = join(bundle, "chariox-kernel")
+  const releasesDir = join(home, ".local/lib/chariox/releases")
+  const currentLink = join(home, ".local/lib/chariox/current")
+  const logFile = join(base, "systemctl.log")
+  const readLog = async () => (await readFile(logFile, "utf8")).trim().split("\n").filter(Boolean)
+  const runFast = (...args) => runWith({ CHARIOX_INSTALL_RELOAD_TIMEOUT_SECS: "1" }, ...args)
+
+  // Simulate PR_SET_DUMPABLE(0): /proc/$pid/exe returns EACCES to ordinary user.
+  await writeFile(join(base, "nondumpable"), "1\n")
+
+  // 1. Fresh v1 install starts service, records running release, and writes kernel-pid file.
+  const v1 = runFast("install", "--kernel", kernel)
+  assert.equal(v1.status, 0, v1.stderr)
+  const v1Id = (await readlink(currentLink)).replace(/^releases\//, "")
+
+  // 2. Idempotent re-run on non-dumpable kernel must NOT falsely reload.
+  await writeFile(logFile, "")
+  const noop = runFast("install", "--kernel", kernel)
+  assert.equal(noop.status, 0, noop.stderr)
+  assert.equal((await readLog()).some(l => l.includes("reload") || l.includes("restart")), false)
+
+  // 3. Upgrade v1 -> v2 while reload is refused: fails without cold restart and keeps v1 intact.
+  await writeFile(join(base, "refuse_reload"), "1\n")
+  await writeFile(kernel, "#!/bin/sh\necho nondumpable-v2\n")
+  await chmod(kernel, 0o755)
+  const refused = runFast("install", "--kernel", kernel)
+  assert.notEqual(refused.status, 0)
+  const v2Id = (await readlink(currentLink)).replace(/^releases\//, "")
+  assert.notEqual(v2Id, v1Id)
+  assert.deepEqual((await readdir(releasesDir)).sort(), [v1Id, v2Id].sort(), "v1 must stay on disk when non-dumpable reload is refused")
+
+  // 4. Retry v2 once reload is allowed: detects stale non-dumpable kernel, reloads, sees new pidfile inode, and prunes v1.
+  await rm(join(base, "refuse_reload"))
+  await writeFile(logFile, "")
+  const retried = runFast("install", "--kernel", kernel)
+  assert.equal(retried.status, 0, retried.stderr)
+  assert.ok((await readLog()).includes("--user reload chariox-kernel.service"))
+  assert.deepEqual(await readdir(releasesDir), [v2Id])
+
+  // 5. Re-run v2 once settled is a clean no-op.
+  await writeFile(logFile, "")
+  const settled = runFast("install", "--kernel", kernel)
+  assert.equal(settled.status, 0, settled.stderr)
+  assert.equal((await readLog()).some(l => l.includes("reload") || l.includes("restart")), false)
+})
+
+test("row 2953: upgrading from a legacy flat install transitions to versioned releases and failed publish cleans up the staged release", async t => {
+  const { stubs, home, bundle, run } = await harness(t)
+  const kernel = join(bundle, "chariox-kernel")
+  const binDir = join(home, ".local/bin")
+  const codecDir = join(home, ".local/lib/chariox/display-codecs")
+  const releasesDir = join(home, ".local/lib/chariox/releases")
+  const currentLink = join(home, ".local/lib/chariox/current")
+  const nodeEnvFile = join(home, ".config/chariox/node-runtime.env")
+
+  // 1. Seed a legacy flat install (regular files, no releases/ or current).
+  await mkdir(binDir, { recursive: true })
+  await mkdir(codecDir, { recursive: true })
+  for (const name of ["chariox", "chariox-kernel", "chariox-app-wasm-worker", "chariox-app-node-worker"]) {
+    await writeFile(join(binDir, name), `#!/bin/sh\necho legacy-${name}\n`)
+    await chmod(join(binDir, name), name.includes("worker") ? 0o555 : 0o755)
+  }
+  await writeFile(join(codecDir, "libavcodec.so.61"), "LEGACY-CODEC\n")
+
+  // 2. Running install migrates cleanly to versioned release + facade symlinks.
+  const migrated = run("install", "--kernel", kernel)
+  assert.equal(migrated.status, 0, migrated.stderr)
+  assert.equal((await lstat(currentLink)).isSymbolicLink(), true)
+  assert.equal((await lstat(join(binDir, "chariox-kernel"))).isSymbolicLink(), true)
+  assert.equal((await lstat(join(codecDir, "libavcodec.so.61"))).isSymbolicLink(), true)
+  const v1Rel = (await readlink(currentLink)).replace(/^releases\//, "")
+  assert.deepEqual(await readdir(releasesDir), [v1Rel])
+
+  // 3. A failed v2 publish rolls back current AND removes the unused staged v2 release directory.
+  await writeFile(kernel, "#!/bin/sh\necho v2-rolled-back\n")
+  await chmod(kernel, 0o755)
+  const nodeV2 = join(stubs, "node-v2")
+  await writeFile(nodeV2, '#!/bin/sh\ncase "$1" in --version|-v) echo v24.12.0 ;; esac\n')
+  await chmod(nodeV2, 0o755)
+  const mvStub = join(stubs, "mv")
+  await writeFile(mvStub, `#!/bin/sh
+for last; do :; done
+if [ "$last" = "${nodeEnvFile}" ]; then exit 1; fi
+exec /usr/bin/env PATH="${process.env.PATH}" mv "$@"
+`)
+  await chmod(mvStub, 0o755)
+  const failed = run("install", "--kernel", kernel, "--node", nodeV2)
+  assert.notEqual(failed.status, 0)
+  assert.equal(await readlink(currentLink), `releases/${v1Rel}`)
+  assert.deepEqual(await readdir(releasesDir), [v1Rel], "rolled-back v2 release directory must be removed")
+  await rm(mvStub)
+
+  // 4. Uninstall cleans up releases/, current, facades, and running-release.env.
+  assert.equal(run("uninstall").status, 0)
+  assert.equal(existsSync(releasesDir), false)
+  assert.equal(existsSync(currentLink), false)
+  assert.equal(existsSync(join(home, ".local/share/chariox/running-release.env")), false)
 })
