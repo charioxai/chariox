@@ -48,7 +48,8 @@ import {
   assistantKey, defaultAssistantOf, dictationSetupKey, isKernelAwayMessage, isCreationDraftId, newRoomDraftId, rememberCreationDraft, forgetCreationDraft, recoverCreationDrafts, agentsOfRoom, agentContextView, insertDictatedWords, promptTargetKernel, kernelConnectivity, roomsOf, noteFile, noteMime, readNote, promptHistoryKey, promptDraftId, readPromptDraft, resolvePromptTarget, savePromptDraft, holdUnsentPrompt, markUnsentPromptDispatched, refuseUnsentPrompt, releaseUnsentPrompt, recoverUnsentPrompts, PreparedRoomCreationError,
   type KernelId, type NewRoomOptions, type AgentRef, type ClientStorage, type ClientStorageKey, type DictationRecorder, type KernelLink, type Navigator, type PersonAssistantRow, type PromptDraft, type PromptTarget,
 } from "@chariox/terminal-domain"
-import { activeDesk, shouldFocusPromptForKey, shouldSelectPromptForKey, shellCreatingRoom, shellPromptContext, type CreatingRoom, type ShellState } from "@chariox/terminal-os-model"
+import { activeDesk, activeTabForFrame, shouldFocusPromptForKey, shouldSelectPromptForKey, shellCreatingRoom, shellPromptContext, type CreatingRoom, type ShellState } from "@chariox/terminal-os-model"
+import { featureId } from "./programs/open-program.js"
 import type { PromptCaptureHost } from "../platform/prompt-capture.js"
 import { ScreenshotVersions, type ScreenshotVersion } from "../screenshot/editor/version.js"
 import { useCarryAgent } from "./carry-state.js"
@@ -507,7 +508,14 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     // Only hold a removed Room when it has an unsent draft (Row 1135); an empty composer follows the closed window back to the desk (Row 1657).
     if (changed && fixed && before.kind === "shell" && before.pin && roomGone(before.pin) && hasPinnedRoomDraft(before.pin)) holding.current = true
     const keepTouchedDraft = fixed && last !== null && inFront.startsWith("desk:") && (last.startsWith("desk:") || before.kind === "shell" && before.pin?.kind === "agent" && before.pin.source === "remembered" && (!roomGone(before.pin) || hasPinnedRoomDraft(before.pin)))
-    const moved = picked || changed && (person.acting || !holding.current && !keepTouchedDraft)
+    const focusedWindow = desk.windows.find(frame => frame.id === desk.focusedWindowId && !frame.minimized)
+    const focusedStandaloneBrowser = Boolean(focusedWindow && featureId(activeTabForFrame(focusedWindow)) === "browser")
+    // Row 1810: when an agent opens or focuses a standalone Browser without the person navigating, keep the current agent recipient and draft intact.
+    const keepAgentBrowserTarget = fixed && last !== null && focusedStandaloneBrowser && (
+      before.kind === "assistant"
+      || (before.kind === "shell" && (before.pin?.kind === "agent" || before.pin?.kind === "roomDefault") && !roomGone(before.pin))
+    )
+    const moved = picked || changed && (person.acting || !holding.current && !keepTouchedDraft && !keepAgentBrowserTarget)
     if (moved) holding.current = false
     recipientState.current = stepRecipient(recipientState.current, { kind: moved ? "navigated" : "listsChanged", focus: recipientFocus, live: recipientLive })
     lastInFront.current = inFront

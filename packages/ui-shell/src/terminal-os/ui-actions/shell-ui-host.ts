@@ -27,7 +27,7 @@ export interface ShellUiHostDeps {
   readonly schedule?: (run: () => void, delayMs: number) => () => void
 }
 
-const surfaceOpeningActions = new Set(["app.open", "app.open_installed", "room.open", "project.open", "window.focus"])
+const surfaceOpeningActions = new Set(["app.open", "app.open_installed", "browser.tab_show", "room.open", "project.open", "window.focus"])
 
 const wait = (delayMs: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
   if (signal.aborted) { reject(cancelled()); return }
@@ -139,7 +139,7 @@ export function createShellUiHost(deps: ShellUiHostDeps): UiSurfaceHost {
       const rect = element && targetControl ? rectOf(element) : null
       const context = deps.context()
       if (!context) throw new UiActionFailure("shell_not_ready", "The shell is still loading; try again in a moment")
-      const result = runShellUiAction(context, call.action, call.input)
+      const result = await runShellUiAction({ ...context, root: context.root ?? deps.root }, call.action, call.input)
       deps.onSurfaceOpened?.()
       if (rect && targetControl) await playOverlappedTap(call.agent, targetControl, rect, signal)
       return result

@@ -853,6 +853,19 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const parkPhoneAssistant = useCallback(() => {
     setPhoneAssistant(current => current ? { ...current, parkSequence: current.parkSequence + 1 } : current)
   }, [])
+  // Row 1810: when a surface opens on the phone, drop the keyboard unless the focused field holds unsent text.
+  const onPhoneSurfaceOpened = useCallback(() => {
+    parkPhoneAssistant()
+    const doc = host.ownerDocument
+    const view = doc.defaultView
+    const active = doc.activeElement
+    if (!view || !(active instanceof view.HTMLElement)) return
+    if (active instanceof view.HTMLTextAreaElement || active instanceof view.HTMLInputElement) {
+      if (active.value.length === 0) active.blur()
+    } else if (active.isContentEditable && (active.textContent ?? "").length === 0) {
+      active.blur()
+    }
+  }, [parkPhoneAssistant, host])
   const rebindRef = useRef<((action: Parameters<typeof useShortcuts>[0]["handlers"] extends never ? never : import("@chariox/terminal-os-model").ShortcutAction, binding: string) => Rebind) | null>(null)
   const carryRef = useRef<CarryControls | null>(null)
   // Automation reads the shown notice; UiSurface adds the Room notice, so a Room notice does not render the shell root.
@@ -879,7 +892,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     desktopApps: machineApps,
   } : null, [readyState, uiSurfaceOutline, dock.preferences.kept, dock.preferences.hidden, dock.reveal.revealed, badges, agentsPanel.open, agentsPanel.controls.pinned, agentsPanel.controls.width, uiSurfaceTheme, compact, totals, topBarAutoHide, headersHidden, fullscreen.active, shownNotice, machineApps])
   const uiSurface = <UiSurface ReloadNotice={ReloadNotice} host={host} navigator={navigator} outline={kernelChoicesOutline} enabled={session.status === "ready" && !popouts.child} presence={uiPresence} panelShows={panelShows}
-    onSurfaceOpened={floating ? parkPhoneAssistant : undefined}
+    onSurfaceOpened={floating ? onPhoneSurfaceOpened : undefined}
     context={session.status === "ready" && change ? {
       state: session.state, change: edit => flushSync(() => change(edit)), outline, currentKernel: selectedMachine.kernel, openers: actions,
       installedApps: machineApps, openInstalledApp: app => openShellAppView(app.kernelId, app.installationId, app.name, app.windowMode),
@@ -1080,7 +1093,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     if (!roomBrowser || !change || session.status !== "ready" || !selectedMachine.kernel) return false
     setOverlay(null)
     if (compact && agentsPanel.open) agentsPanel.setOpen(false)
-    if (floating) { focusOverlay(false); parkPhoneAssistant() }
+    if (floating) { focusOverlay(false); onPhoneSurfaceOpened() }
     popouts.changeWindows({ kind: "program", launch: { programId: "browser", kernelId: selectedMachine.kernel.id, show: { url: url.href, nonce: ++browserLinkNonce.current } } })
     return true
   }
@@ -1088,9 +1101,9 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     if (!roomBrowser || !change || session.status !== "ready") return
     setOverlay(null)
     if (compact && agentsPanel.open) agentsPanel.setOpen(false)
-    if (floating) { focusOverlay(false); parkPhoneAssistant() }
+    if (floating) { focusOverlay(false); onPhoneSurfaceOpened() }
     popouts.changeWindows({ kind: "program", launch: { programId: "browser", kernelId, show: { tabId, nonce: ++browserLinkNonce.current } } })
-  }, [roomBrowser, change, session.status, compact, agentsPanel, floating, parkPhoneAssistant, popouts])
+  }, [roomBrowser, change, session.status, compact, agentsPanel, floating, onPhoneSurfaceOpened, popouts])
   useLayoutEffect(() => { focusOverlay(false) }, [desk?.id, phoneFrame?.id, phoneFrame?.activeTabId])
   // The person chose a Room (Start, the agents panel): it is in front of the composer now, even the one already behind the
   // floating assistant. A Room the Prompt bar created opens through openRoom and leaves the person's choice alone.

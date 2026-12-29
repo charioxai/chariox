@@ -14,6 +14,7 @@ import RoomBrowser from "../room-browser.js"
 import { getBrowserChromeState, sendBrowserCommand, sendBrowserRegionCommand } from "./browser-commands.js"
 import { browserUiControl, runBrowserUiAction, validateBrowserUrl, type BrowserUiContext } from "./browser-ui-actions.js"
 import { runShellUiAction } from "./shell-ui-actions.js"
+import { createShellUiHost } from "./shell-ui-host.js"
 import { shellUiState } from "./shell-ui-state.js"
 
 function setupDom(t: { after(fn: () => void | Promise<void>): void }) {
@@ -487,4 +488,70 @@ test("browser.* answers what the Browser really did: refused browser_busy while 
     mock.stopStreams()
     await act(async () => { root.unmount(); await new Promise(resolve => setTimeout(resolve, 20)) })
   }
+})
+
+test("row 1810: assistant browser.tab_show opens standalone Browser with zero Rooms, parks floating phone assistant, and closes unpinned panel", async t => {
+  const dom = setupDom(t)
+  const phoneKernel = {
+    id: "k-phone" as KernelId,
+    name: "Phone",
+    machineName: null,
+    lastSeenAt: null,
+    connectivity: { state: "connected", protocol: 1060 },
+    connectivityLabel: "",
+    machinePresence: "online",
+    availability: { listed: true },
+    roomList: "ready",
+    unreadAgentCount: 0,
+    projects: [],
+  } as unknown as OutlineKernel
+  const shell = makeContext(initialShellState(), () => dom.document, [phoneKernel])
+  let panelOpen = true
+  let surfaced = 0
+  const uiHost = createShellUiHost({
+    context: () => ({
+      ...shell.context(),
+      panel: {
+        ...shell.context().panel,
+        open: panelOpen,
+        pinned: false,
+        setOpen: next => { panelOpen = next },
+      },
+    }),
+    root: () => dom.document,
+    presence: createStore({ pointer: null, ring: null, using: [] }),
+    onSurfaceOpened: () => { surfaced += 1 },
+    wait: async () => {},
+    schedule: () => () => {},
+  })
+
+  const opened = await uiHost.run({
+    kernelId: "k-phone" as KernelId,
+    callId: "row-1810-open",
+    action: "browser.tab_show",
+    input: { tab_id: "tab-assistant-1", machine: "k-phone" },
+    agent: { id: "assistant-1", name: "Assistant", colour: "blue" },
+  }, new AbortController().signal)
+  assert.deepEqual(opened, { opened: "browser", machine: "Phone", tab_id: "tab-assistant-1" })
+  const browserFrame = activeDesk(shell.state()).windows.find(frame => featureId(frame.tabs?.[0] ?? frame) === "browser")
+  assert.ok(browserFrame, "standalone Browser window opens with zero user Rooms")
+  const tab = browserFrame!.tabs?.[0] ?? browserFrame!
+  assert.equal(tab.kernel, "k-phone")
+  const shown = browserShow(tab)
+  assert.equal(shown && "tabId" in shown ? shown.tabId : undefined, "tab-assistant-1")
+  assert.equal(surfaced, 1, "browser.tab_show must trigger onSurfaceOpened so the floating phone assistant parks aside")
+  assert.equal(panelOpen, false, "browser.tab_show must close an open unpinned phone Start/Agents panel")
+
+  // Refused browser.tab_show must not falsely park the phone assistant.
+  await assert.rejects(
+    () => uiHost.run({
+      kernelId: "k-phone" as KernelId,
+      callId: "row-1810-invalid",
+      action: "browser.tab_show",
+      input: {},
+      agent: { id: "assistant-1", name: "Assistant", colour: "blue" },
+    }, new AbortController().signal),
+    { code: "invalid_input" },
+  )
+  assert.equal(surfaced, 1, "failed browser.tab_show must not trigger onSurfaceOpened")
 })
