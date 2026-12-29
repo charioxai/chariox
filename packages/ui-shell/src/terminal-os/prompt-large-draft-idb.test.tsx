@@ -281,3 +281,59 @@ test("Row 3024: multiple files exceeding 2 MB survive reload, isolate by princip
   assert.equal(attachments[1]?.contents_base64, Buffer.from(secondBytes).toString("base64"))
   await until("IndexedDB cleans up all offloaded blobs", () => idb.rows("attachments").size === 0)
 })
+
+test("Row 3024: double-Send and typing during delayed IndexedDB hydration never duplicate sends or wipe new typing", async t => {
+  const idb = installFakeIndexedDb(t)
+  const storage = quotaStorage()
+  const payload = makePatternBytes(EIGHT_MB, 55)
+  const expectedBase64 = Buffer.from(payload).toString("base64")
+
+  // Seed page 1 with an 8 MB draft and dispose (simulating reload).
+  const first = await openRoomPage(t, storage)
+  await pasteFile(first.doc, new File([payload], "slow-idb-8mb.bin", { type: "application/octet-stream" }))
+  await until("8 MB tile renders on page 1", () => first.doc.querySelectorAll("[data-attachment-tile]").length === 1)
+  await typeText(first.doc, "send once")
+  await until("IndexedDB stores slow-idb-8mb.bin", () => idb.rows("attachments").size === 1)
+  await first.dispose()
+
+  // Wrap globalThis.indexedDB so open() pauses until explicitly released, simulating slow hydration on reload.
+  const underlyingFactory = globalThis.indexedDB
+  let releaseOpen: (() => void) | null = null
+  const openPaused = new Promise<void>(resolve => { releaseOpen = resolve })
+  const gatedFactory = {
+    open(name: string, version?: number) {
+      const proxy: { result?: IDBDatabase; error?: unknown; onupgradeneeded?: () => void; onsuccess?: () => void; onerror?: () => void; onblocked?: () => void } = {}
+      void openPaused.then(() => {
+        const real = underlyingFactory.open(name, version)
+        real.onupgradeneeded = () => { proxy.result = real.result; proxy.onupgradeneeded?.() }
+        real.onsuccess = () => { proxy.result = real.result; proxy.onsuccess?.() }
+        real.onerror = () => { proxy.error = real.error; proxy.onerror?.() }
+        real.onblocked = () => { proxy.onblocked?.() }
+      })
+      return proxy as unknown as IDBOpenDBRequest
+    },
+  } as unknown as IDBFactory
+  Object.defineProperty(globalThis, "indexedDB", { value: gatedFactory, configurable: true, writable: true })
+
+  // Page 2 (reload): hydration is paused; press Enter twice AND start typing new text while paused.
+  const second = await openRoomPage(t, storage)
+  second.kernel.startedPromptId = "prompt-slow-idb"
+  await until("8 MB stub tile shows immediately before hydration completes", () => second.doc.querySelectorAll("[data-attachment-tile]").length === 1)
+  await second.press({ key: "Enter" }, "[data-prompt-input]")
+  await second.press({ key: "Enter" }, "[data-prompt-input]")
+  await typeText(second.doc, "typed during hydration")
+
+  // Release IndexedDB open: exactly ONE SubmitPrompt leaves, and the newly typed text is preserved!
+  releaseOpen!()
+  await until("exactly one SubmitPrompt arrives after hydration finishes", () => submittedPrompts(second.kernel).length === 1)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.equal(submittedPrompts(second.kernel).length, 1, "double-Enter while hydrating must never send twice")
+  assert.equal(submittedPrompts(second.kernel)[0]?.prompt, "send once")
+  assert.equal(submittedPrompts(second.kernel)[0]?.attachments?.[0]?.contents_base64, expectedBase64)
+  assert.equal(
+    second.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.value,
+    "typed during hydration",
+    "typing during hydration must not be wiped when the pending send clears",
+  )
+})
+

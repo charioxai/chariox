@@ -932,11 +932,13 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const sourceBlobs = useRef(new Map<string, Blob>())
   const pendingBlobWrites = useRef(new Set<string>())
   const blobHydrations = useRef(new Map<string, Promise<PromptDraft>>())
+  const preparingSends = useRef(new Set<string>())
   useEffect(() => {
     storedBlobUrls.current.clear()
     sourceBlobs.current.clear()
     pendingBlobWrites.current.clear()
     blobHydrations.current.clear()
+    preparingSends.current.clear()
   }, [storage, principal])
   const rememberBlobDraft = (draftId: string) => {
     const key = blobDraftsIndexKey(principal)
@@ -1588,103 +1590,122 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     sourceWindowKey: string = promptWindowKeyRef.current(),
   ) => {
     const key = submittedAssistant ? assistantDraftId(submittedAssistant) : promptDraftId(target)
-    let readySent = sent
-    if (readySent.attachments.some(isExternalDraftAttachment)) {
-      const hydratedDraft = await hydrateDraft(key)
-      const byUrl = new Map(hydratedDraft.attachments.map(attachment => [attachment.url, attachment]))
-      const stillMissing = readySent.attachments
-        .filter(attachment => isExternalDraftAttachment(attachment) && !byUrl.get(attachment.url)?.contents_base64)
-        .map(attachment => attachment.url)
-      const directLoaded = stillMissing.length > 0
-        ? await import("./prompt-draft-blobs.js").then(blobs => blobs.readDraftAttachmentBlobs(principal, stillMissing)).catch(() => new Map())
-        : new Map()
-      readySent = {
-        ...readySent,
-        attachments: readySent.attachments.map(attachment => {
-          if (!isExternalDraftAttachment(attachment)) return attachment
-          const fromDraft = byUrl.get(attachment.url)
-          if (fromDraft && !isExternalDraftAttachment(fromDraft)) return fromDraft
-          const fromDb = directLoaded.get(attachment.url)
-          return fromDb ? { ...attachment, contents_base64: fromDb.contents_base64 } : attachment
-        }),
-      }
-      if (readySent.attachments.some(isExternalDraftAttachment)) {
-        const cleaned = { ...readySent, attachments: readySent.attachments.filter(attachment => !isExternalDraftAttachment(attachment)) }
-        put(key, cleaned)
-        reportUiError("prompt-bar.draft-blob-missing", "Attached file is no longer in browser storage.")
-        notify("An attached file is no longer in browser storage. Attach it again.")
-        return
-      }
-    }
+    if (!preserveDraft && preparingSends.current.has(key)) return
     const edits = draftEdits.current.get(key) ?? 0
-    const restoredSends = [...restored.current.get(key) ?? []]
+    if (!preserveDraft) preparingSends.current.add(key)
+    let readySent = sent
+    let keepsCopy = false
+    let sendId = ""
+    let shouldClearDraft = false
+    let clearedSaved = false
+    let cleared = edits
+    let dispatchFailed = false
+    let dispatch: () => void = () => {}
+    let selections: ReturnType<typeof skills.selections>
+    let sentChips: ReturnType<typeof skills.take>
     const targetAgent = target.kind === "agent" || target.kind === "roomDefault" ? target.agent : null
     const targetKernelId = targetAgent?.kernelId ?? (target.kind === "workflowNode" ? target.node.kernelId : null)
     const targetKernel = targetKernelId ? navigator.kernels.get().byId[targetKernelId] : undefined
     const targetAway = targetKernel ? kernelConnectivity(targetKernel) : null
-    const restoreEarly = () => {
-      if (!preserveDraft) {
-        const current = drafts.current.get(key)
-        if (current && (current.text || current.attachments.length > 0)) persist(key, current)
-        return
+    try {
+      if (readySent.attachments.some(isExternalDraftAttachment)) {
+        const hydratedDraft = await hydrateDraft(key)
+        const byUrl = new Map(hydratedDraft.attachments.map(attachment => [attachment.url, attachment]))
+        const stillMissing = readySent.attachments
+          .filter(attachment => isExternalDraftAttachment(attachment) && !byUrl.get(attachment.url)?.contents_base64)
+          .map(attachment => attachment.url)
+        const directLoaded = stillMissing.length > 0
+          ? await import("./prompt-draft-blobs.js").then(blobs => blobs.readDraftAttachmentBlobs(principal, stillMissing)).catch(() => new Map())
+          : new Map()
+        readySent = {
+          ...readySent,
+          attachments: readySent.attachments.map(attachment => {
+            if (!isExternalDraftAttachment(attachment)) return attachment
+            const fromDraft = byUrl.get(attachment.url)
+            if (fromDraft && !isExternalDraftAttachment(fromDraft)) return fromDraft
+            const fromDb = directLoaded.get(attachment.url)
+            return fromDb ? { ...attachment, contents_base64: fromDb.contents_base64 } : attachment
+          }),
+        }
+        const missingUrls = new Set(readySent.attachments.filter(isExternalDraftAttachment).map(attachment => attachment.url))
+        if (missingUrls.size > 0) {
+          if (!preserveDraft) {
+            const latestDraft = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
+            if (latestDraft.attachments.some(attachment => missingUrls.has(attachment.url))) {
+              put(key, { ...latestDraft, attachments: latestDraft.attachments.filter(attachment => !missingUrls.has(attachment.url)) })
+            }
+          }
+          reportUiError("prompt-bar.draft-blob-missing", "Attached file is no longer in browser storage.")
+          notify("An attached file is no longer in browser storage. Attach it again.")
+          return
+        }
       }
-      const now = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
-      const empty = !now.text && now.attachments.length === 0
-      put(key, empty ? readySent : { text: [readySent.text, now.text].filter(Boolean).join("\n\n"), attachments: [...readySent.attachments, ...now.attachments] })
-    }
-    if (targetKernel && targetAway && (targetAway.state === "offline" || targetAway.state === "unreachable" || targetAway.state === "access-expired" || targetAway.state === "needs-update")) {
-      restoreEarly()
-      const cause = promptFailureCause(targetAway, undefined)
-      if (targetAgent) navigator.prompts.fail({ agent: targetAgent, action: "send", cause, kernelName: targetKernel.name })
-      else if (target.kind === "workflowNode") notify(await workflowSendFailureNotice(targetKernel.name, cause))
-      return
-    }
-    // Until it leaves for the kernel the send is kept in storage too, so a reload while it waits behind another puts it back in the Prompt bar.
-    if (!preserveDraft) cancelPendingPersist(key)
-    const preservedDraft = preserveDraft ? (drafts.current.get(key) ?? readPromptDraft(storage, principal, key)) : null
-    const sendId = crypto.randomUUID()
-    const { stored: storedSent, offloaded: offloadedSent } = splitPromptDraftAttachments(readySent)
-    const storedInIdb = offloadedSent.length === 0 ? true : await ensureBlobsStored(offloadedSent)
-    const draftToHold = storedInIdb ? storedSent : readySent
-    const held = holdUnsentPrompt(storage, principal, { sendId, draftId: key, draft: draftToHold }, restoredSends)
-    if (held.saved && draftToHold.attachments.some(isExternalDraftAttachment)) rememberBlobDraft(key)
-    // Row 302 (decided 11-21, UX first): a browser that denies storage outright still sends; only the reload-recovery copy is skipped,
-    // and the Prompt bar says once that drafts do not survive a reload here. A reachable storage that refuses (full) keeps the not-sent state.
-    const keepsCopy = held.saved
-    if (!held.saved) {
-      reportUiError("prompt-bar.unsent-save", held.reason)
-      if (!held.unavailable) {
-        // Nothing was sent, so the draft stays; the pane says so, like any prompt that did not go, and Try again sends it as it is now.
+      const restoredSends = [...restored.current.get(key) ?? []]
+      const restoreEarly = () => {
+        if (!preserveDraft) {
+          const current = drafts.current.get(key)
+          if (current && (current.text || current.attachments.length > 0)) persist(key, current)
+          return
+        }
+        const now = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
+        const empty = !now.text && now.attachments.length === 0
+        put(key, empty ? readySent : { text: [readySent.text, now.text].filter(Boolean).join("\n\n"), attachments: [...readySent.attachments, ...now.attachments] })
+      }
+      if (targetKernel && targetAway && (targetAway.state === "offline" || targetAway.state === "unreachable" || targetAway.state === "access-expired" || targetAway.state === "needs-update")) {
         restoreEarly()
-        if (targetAgent && targetKernel) navigator.prompts.fail({ agent: targetAgent, action: "send", cause: { kind: "unsaved" }, kernelName: targetKernel.name, retry: () => { void sendLatest.current() } })
-        else notify(await workflowSendFailureNotice(targetKernel?.name ?? "", { kind: "unsaved" }))
+        const cause = promptFailureCause(targetAway, undefined)
+        if (targetAgent) navigator.prompts.fail({ agent: targetAgent, action: "send", cause, kernelName: targetKernel.name })
+        else if (target.kind === "workflowNode") notify(await workflowSendFailureNotice(targetKernel.name, cause))
         return
       }
-      setStorageUnavailable(true)
-    }
-    restored.current.delete(key)
-    let dispatchFailed = false
-    const dispatch = () => {
-      if (!keepsCopy) return
-      const marked = markUnsentPromptDispatched(storage, principal, sendId)
-      if (!marked.saved) { dispatchFailed = true; throw new Error(marked.reason) }
-    }
-    // The Prompt bar empties at once, as in any chat; a refused send puts the message back unless the person has typed since.
-    if (!preserveDraft && partialAnchor.current?.id === key) partialAnchor.current = null
-    if (!preserveDraft && dictationAnchor.current?.id === key) dictationAnchor.current = null
-    const shouldClearDraft = !preserveDraft && (draftEdits.current.get(key) ?? 0) === edits
-    const clearedSaved = shouldClearDraft && put(key, { text: "", attachments: [] }, false)
-    if (shouldClearDraft) resetPromptHeight(sourceWindowKey)
-    if (preserveDraft) {
-      const kept = drafts.current.get(key) ?? preservedDraft
-      if (kept && (kept.text || kept.attachments.length > 0)) {
-        drafts.current.set(key, kept)
-        persist(key, kept)
+      // Until it leaves for the kernel the send is kept in storage too, so a reload while it waits behind another puts it back in the Prompt bar.
+      if (!preserveDraft) cancelPendingPersist(key)
+      const preservedDraft = preserveDraft ? (drafts.current.get(key) ?? readPromptDraft(storage, principal, key)) : null
+      sendId = crypto.randomUUID()
+      const { stored: storedSent, offloaded: offloadedSent } = splitPromptDraftAttachments(readySent)
+      const storedInIdb = offloadedSent.length === 0 ? true : await ensureBlobsStored(offloadedSent)
+      const draftToHold = storedInIdb ? storedSent : readySent
+      const held = holdUnsentPrompt(storage, principal, { sendId, draftId: key, draft: draftToHold }, restoredSends)
+      if (held.saved && draftToHold.attachments.some(isExternalDraftAttachment)) rememberBlobDraft(key)
+      // Row 302 (decided 11-21, UX first): a browser that denies storage outright still sends; only the reload-recovery copy is skipped,
+      // and the Prompt bar says once that drafts do not survive a reload here. A reachable storage that refuses (full) keeps the not-sent state.
+      keepsCopy = held.saved
+      if (!held.saved) {
+        reportUiError("prompt-bar.unsent-save", held.reason)
+        if (!held.unavailable) {
+          // Nothing was sent, so the draft stays; the pane says so, like any prompt that did not go, and Try again sends it as it is now.
+          restoreEarly()
+          if (targetAgent && targetKernel) navigator.prompts.fail({ agent: targetAgent, action: "send", cause: { kind: "unsaved" }, kernelName: targetKernel.name, retry: () => { void sendLatest.current() } })
+          else notify(await workflowSendFailureNotice(targetKernel?.name ?? "", { kind: "unsaved" }))
+          return
+        }
+        setStorageUnavailable(true)
       }
+      restored.current.delete(key)
+      dispatch = () => {
+        if (!keepsCopy) return
+        const marked = markUnsentPromptDispatched(storage, principal, sendId)
+        if (!marked.saved) { dispatchFailed = true; throw new Error(marked.reason) }
+      }
+      // The Prompt bar empties at once, as in any chat; a refused send puts the message back unless the person has typed since.
+      if (!preserveDraft && partialAnchor.current?.id === key) partialAnchor.current = null
+      if (!preserveDraft && dictationAnchor.current?.id === key) dictationAnchor.current = null
+      shouldClearDraft = !preserveDraft && (draftEdits.current.get(key) ?? 0) === edits
+      clearedSaved = shouldClearDraft && put(key, { text: "", attachments: [] }, false)
+      if (shouldClearDraft) resetPromptHeight(sourceWindowKey)
+      if (preserveDraft) {
+        const kept = drafts.current.get(key) ?? preservedDraft
+        if (kept && (kept.text || kept.attachments.length > 0)) {
+          drafts.current.set(key, kept)
+          persist(key, kept)
+        }
+      }
+      cleared = draftEdits.current.get(key) ?? 0
+      selections = skills.selections(key)
+      sentChips = skills.take(key)
+    } finally {
+      if (!preserveDraft) preparingSends.current.delete(key)
     }
-    const cleared = draftEdits.current.get(key) ?? 0
-    const selections = skills.selections(key)
-    const sentChips = skills.take(key)
     // A typed question follows the single speaker button: if double-press deferred idle read_aloud so the kernel's
     // press_to_talk watcher stays unblocked between presses, release that defer as the typed prompt is submitted.
     setDeferReadAloudAfterDoublePress(false)
