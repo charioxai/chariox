@@ -229,7 +229,44 @@ const CREDIT_SLACK_MS = 3_000;
 const QUEUED_CREDIT_MS = 250; // a page that answers has ended every queued wait long before
 // A hung renderer still ends: the one snapshot in flight is abandoned after this.
 const SNAPSHOT_MS = 120_000;
-export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
+export const paintHoldExpression = (ms, firstPaintOnly = false) => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const hit = entry => entry.name === 'first-contentful-paint'${firstPaintOnly ? " || entry.name === 'first-paint'" : ''}; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(hit) || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(hit)) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
+// Exact mirror of observer.mjs RESOURCE_BUDGET + resource() FNV-1a key allocation so reset=1 cross-origin
+// stylesheets resolve identical r<n> keys off-page and piggyback sheetKeys() sync onto the next observer RPC.
+const OBSERVER_RESOURCE_BUDGET = 4096;
+const OBSERVER_DATA_RESOURCE_RE = /^data:(image\/(png|apng|jpeg|jpg|pjpeg|gif|webp|avif|svg\+xml|bmp|x-icon|vnd\.microsoft\.icon)|font\/|application\/(font|x-font)|application\/octet-stream)/i;
+const NEEDS_SHEET_KEYS_FLUSH = /^(?:drain|waitDrain|sheetKeys|activeFontKeys|loaded|nearImages|usedCss|fullSheet|applyConstructedSources|flushAll)\(/;
+function computeLocalSheetKeys(parts, seed) {
+  const urlKeys = new Map();
+  const usedKeys = new Set();
+  for (const entry of seed) {
+    if (!entry || typeof entry.key !== 'string' || typeof entry.url !== 'string') continue;
+    const slot = entry.kind === 'sprite' ? `sprite:${entry.url}` : entry.url;
+    urlKeys.set(slot, entry.key);
+    usedKeys.add(entry.key);
+  }
+  const added = [];
+  const resolveOne = (raw, base, kind) => {
+    let url;
+    try { url = new URL(String(raw), String(base)); } catch { return null; }
+    if (!['http:', 'https:', 'data:'].includes(url.protocol) || url.href.length > 4 * 1024 * 1024) return null;
+    if (url.protocol === 'data:' && !OBSERVER_DATA_RESOURCE_RE.test(url.href)) return null;
+    const slot = kind === 'sprite' ? `sprite:${url.href}` : url.href;
+    const known = urlKeys.get(slot);
+    if (known) return known;
+    if (usedKeys.size >= 999999) return null;
+    let number = 2166136261;
+    for (let i = 0; i < slot.length; i++) number = Math.imul(number ^ slot.charCodeAt(i), 16777619);
+    number = (number >>> 0) % 999999 + 1;
+    while (usedKeys.has(`r${number}`)) number = number % 999999 + 1;
+    const key = `r${number}`;
+    usedKeys.add(key);
+    urlKeys.set(slot, key);
+    added.push({ key, url: url.href, kind });
+    return key;
+  };
+  const flatKeys = parts.map(part => part.urls.map(([value, base, kind]) => resolveOne(value, base, String(kind))));
+  return { flatKeys, added };
+}
 // A page busy with its own work answers one question per pause: this many sources are asked for at once, not one after another.
 const READS_AT_ONCE = 8;
 const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
@@ -1074,7 +1111,7 @@ export class Mirror2 {
     if (world.snapshotPending?.policy !== policy) world.snapshotPending = null;
     const args = options ? `${JSON.stringify(known)},${JSON.stringify(options)}` : known.length ? JSON.stringify(known) : '';
     // The sheets this snapshot tells the page the viewer retains (its usedCss answers null for them): the kernel skips asking.
-    if (!world.snapshotPending) world.retainedSheets = new Set(known);
+    if (!world.snapshotPending) { world.retainedSheets = new Set(known); world.pendingSheetKeys = []; }
     const pending = world.snapshotPending ??= { policy, promise: this.evaluate(world, `${world.ref}.snapshot(${args})`, false, SNAPSHOT_MS, true) };
     pending.promise.catch(() => { if (world.snapshotPending === pending) world.snapshotPending = null; }); // a failed snapshot is not kept
     return pending;
@@ -1087,6 +1124,11 @@ export class Mirror2 {
       const snap = await Promise.race([pending.promise, late]);
       if (world.snapshotPending === pending) world.snapshotPending = null;
       if (typeof snap?.document_mode === 'string') world.quirks = snap.document_mode === 'quirks';
+      if (Array.isArray(snap?.resources)) {
+        const seen = world.seenResourceKeys ??= new Set();
+        for (const entry of snap.resources) if (typeof entry?.key === 'string') seen.add(entry.key);
+        if (seen.size >= OBSERVER_RESOURCE_BUDGET) world.localKeysUnsafe = true;
+      }
       return snap;
     }
     finally { clearTimeout(timer); }
@@ -1096,7 +1138,19 @@ export class Mirror2 {
   async evaluate(world, expression, awaitPromise = false, timeoutMs, json = false) {
     const asked = world.asked?.answers.get(expression);
     if (asked) return asked;
-    const reply = await world.connection.send('Runtime.evaluate', { expression: json ? `JSON.stringify(${expression})` : expression, ...worldContext(world), returnByValue: true, awaitPromise }, world.sessionId, { timeoutMs: timeoutMs ?? world.patience?.() });
+    let evalExpr = expression;
+    let flushedKeys = null;
+    if (world.pendingSheetKeys?.length && world.ref && expression.startsWith(`${world.ref}.`) && NEEDS_SHEET_KEYS_FLUSH.test(expression.slice(world.ref.length + 1))) {
+      flushedKeys = world.pendingSheetKeys.splice(0);
+      evalExpr = `(${world.ref}.sheetKeys(${JSON.stringify(flushedKeys)}),${expression})`;
+    }
+    let reply;
+    try {
+      reply = await world.connection.send('Runtime.evaluate', { expression: json ? `JSON.stringify(${evalExpr})` : evalExpr, ...worldContext(world), returnByValue: true, awaitPromise }, world.sessionId, { timeoutMs: timeoutMs ?? world.patience?.() });
+    } catch (error) {
+      if (flushedKeys) (world.pendingSheetKeys ??= []).unshift(...flushedKeys);
+      throw error;
+    }
     if (reply.exceptionDetails) {
       const label = /mirror2:([a-z_]+)/.exec(reply.exceptionDetails.exception?.description ?? '')?.[1];
       const error = new Error('MP-11: mirror observation unavailable'); error.mirrorReason = label ?? mirrorExceptionReason(reply.exceptionDetails.exception?.description); throw error;
@@ -1643,7 +1697,7 @@ export class Mirror2 {
     const previewHold = stream.previewDocument === tab.document_id && stream.document_id && stream.document_id !== tab.document_id && hasPreview;
     if (!staleBudgetFallback && (previewHold || stream.previewDocument !== tab.document_id && (stream.document_id && stream.document_id !== tab.document_id || !stream.document_id && world.holdInitialPaint))) {
       const budget = previewHold ? PREVIEW_PAINT_HOLD_MS : PAINT_HOLD_MS;
-      await this.evaluate(world, paintHoldExpression(Math.max(0, budget - (world.navigatedAt ? timestamp() - world.navigatedAt : 0))), true).catch(() => {});
+      await this.evaluate(world, paintHoldExpression(Math.max(0, budget - (world.navigatedAt ? timestamp() - world.navigatedAt : 0)), previewHold), true).catch(() => {});
       mark('paint_hold');
       assertNotCancelled(signal);
     }
@@ -1760,7 +1814,8 @@ export class Mirror2 {
         // main thread and the CDP round trips in turn (a page full of custom elements took 0.5 s to inspect before its sheets began).
         const sheetsAt = timestamp();
         stream.deliveredSheets = new Map();
-        const sheetsDone = this.sheetOps(world, snap.sheets, true, true, stream.deliveredSheets).then(ops => { this.host.timing?.('mirror2_sheets', sheetsAt); return ops; });
+        const localSeed = !(snap.lossy_roots?.length) && Array.isArray(snap.resources) ? snap.resources : null;
+        const sheetsDone = this.sheetOps(world, snap.sheets, true, true, stream.deliveredSheets, localSeed).then(ops => { this.host.timing?.('mirror2_sheets', sheetsAt); return ops; });
         const framesDone = (async () => {
           await this.markClosedHosts(world, snap);
           await this.resolveLossyAdopted(world, snap);
@@ -2875,7 +2930,7 @@ export class Mirror2 {
   // `reuseSource` (reset only): same-document resets reuse cached sheetSources; delta reloads always read the latest response.
   // `delivered`: per-stream map of sheet id -> raw source signature already delivered in this epoch; a repeat <link> load
   // event with identical raw response bytes skips re-sanitizing, re-pruning, and re-sending the sheet.
-  async sheetOps(world, sheets = [], firstPaint = false, reuseSource = firstPaint, delivered = null) {
+  async sheetOps(world, sheets = [], firstPaint = false, reuseSource = firstPaint, delivered = null, localSeed = null) {
     if (!sheets.length) return [];
     const ops = [], reads = new Map();
     // A page may link one sheet several times (github.com: a 330 KB sheet six times). A first paint prunes it against its
@@ -2931,7 +2986,7 @@ export class Mirror2 {
     }
     const ready = unique.filter(slot => slot.prepared !== null);
     if (ready.length) {
-      const finished = await this.finishCrossOriginSheets(world, ready.map(slot => slot.prepared), true)
+      const finished = await this.finishCrossOriginSheets(world, ready.map(slot => slot.prepared), true, localSeed)
         .catch(error => { if (error?.mirrorReason === 'css_incomplete') throw error; return null; });
       if (finished) ready.forEach((slot, i) => { slot.text = finished[i]; });
     }
@@ -3047,7 +3102,7 @@ export class Mirror2 {
     const prunes = usedBy !== null && draft.length >= FIRST_PAINT_SHEET;
     return { drafts, parts, usedBy, mayBeRetained, prunes, delivery, deliveredSig };
   }
-  async finishCrossOriginSheets(world, preparedList, isolateErrors = false) {
+  async finishCrossOriginSheets(world, preparedList, isolateErrors = false, localSeed = null) {
     const partNeedsKeys = part => Boolean(part.urls.length || part.imageSets || part.densityMedia || part.values.length);
     const neededParts = [], partRefs = [];
     const keysByPrepared = preparedList.map(item => item.parts.map(() => []));
@@ -3079,7 +3134,25 @@ export class Mirror2 {
       return promise;
     });
     if (neededParts.length) {
-      const flatKeys = await this.evaluate(world, `${world.ref}.sheetKeys(${JSON.stringify(neededParts)})`);
+      const totalUrls = neededParts.reduce((n, part) => n + part.urls.length, 0);
+      const canLocal = Array.isArray(localSeed)
+        && world.localKeysUnsafe !== true
+        && !(world.pendingSheetKeys?.length)
+        && neededParts.every(part => !part.imageSets && !part.densityMedia)
+        && (Math.max(localSeed.length, world.seenResourceKeys?.size ?? 0) + totalUrls < OBSERVER_RESOURCE_BUDGET);
+      let flatKeys;
+      if (canLocal) {
+        const local = computeLocalSheetKeys(neededParts, localSeed);
+        flatKeys = local.flatKeys;
+        if (local.added.length) {
+          localSeed.push(...local.added);
+          const seen = world.seenResourceKeys ??= new Set();
+          for (const entry of local.added) seen.add(entry.key);
+        }
+        (world.pendingSheetKeys ??= []).push(...neededParts);
+      } else {
+        flatKeys = await this.evaluate(world, `${world.ref}.sheetKeys(${JSON.stringify(neededParts)})`);
+      }
       for (let n = 0; n < partRefs.length; n++) {
         const [i, j] = partRefs[n];
         keysByPrepared[i][j] = flatKeys?.[n] ?? [];
