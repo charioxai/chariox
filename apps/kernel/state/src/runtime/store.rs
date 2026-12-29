@@ -5017,8 +5017,8 @@ pub mod tests {
                 }]
             }))
             .unwrap();
-            let sig = base64::engine::general_purpose::STANDARD
-                .encode(signing.sign(&bytes).to_bytes());
+            let sig =
+                base64::engine::general_purpose::STANDARD.encode(signing.sign(&bytes).to_bytes());
             (bytes, sig)
         };
         let (v2_catalog, v2_sig) = make_catalog("1.1.0", &v2_sha, v2_pkg.len());
