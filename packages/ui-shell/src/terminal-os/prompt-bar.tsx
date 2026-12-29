@@ -1282,12 +1282,20 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   useEffect(() => {
     const route = (event: KeyboardEvent) => {
       const active = document.activeElement as HTMLElement | null
-      if (active?.closest("[data-room-browser], .screenshot-capture-overlay, dialog[open], [role=menu], [role=listbox]")) return
+      const inProtectedSurface = Boolean(
+        active?.closest(
+          "[data-room-browser], [data-room-browser-pages], .kernel-browser-window, [data-room-bound-page], [data-room-terminal], [data-room-terminal-screen], .terminal-screen, .xterm, [data-notes-overlay], .notes-overlay, [data-note-editor], [data-screenshot-overlay], .screenshot-capture-overlay, dialog[open], [role=dialog], [role=alertdialog], [role=menu], [role=listbox], [role=grid], [role=slider], [role=separator], [role=spinbutton]",
+        )
+        || active?.matches?.('canvas[aria-label="Screenshot editing canvas"]'),
+      )
       const activeFacts = {
         tagName: active?.tagName,
         inputType: active?.getAttribute("type") ?? undefined,
         isContentEditable: active?.isContentEditable,
-        inTextRole: !!active?.closest("[role=textbox], [role=combobox], [contenteditable=true]"),
+        inTextRole: !!active?.closest("[role=textbox], [role=searchbox], [role=combobox], [role=spinbutton], [contenteditable]:not([contenteditable='false'])"),
+        role: active?.getAttribute("role") ?? undefined,
+        hasHref: active?.hasAttribute("href") ?? false,
+        inProtectedSurface,
       }
       const context = { modalOpen: document.querySelector("[aria-modal=true]") !== null }
       const element = input.current

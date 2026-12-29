@@ -11,7 +11,7 @@ const input = { tagName: "INPUT", inputType: "text" }
 test("typing and editing outside text fields targets the prompt", () => {
   assert.equal(shouldFocusPromptForKey({ key: "a" }, button), true)
   assert.equal(shouldFocusPromptForKey({ key: "?" }, button), true)
-  assert.equal(shouldFocusPromptForKey({ key: " " }, button), true)
+  assert.equal(shouldFocusPromptForKey({ key: " " }, { tagName: "DIV" }), true)
   assert.equal(shouldFocusPromptForKey({ key: "Backspace" }, button), true)
   assert.equal(shouldFocusPromptForKey({ key: "v", metaKey: true }, button), true)
   assert.equal(shouldFocusPromptForKey({ key: "Dead", altKey: true }, button), true)
@@ -40,4 +40,39 @@ test("other text fields and editing controls keep their keys", () => {
   assert.equal(shouldFocusPromptForKey({ key: "ArrowLeft" }, button), false)
   assert.equal(shouldFocusPromptForKey({ key: "k", metaKey: true }, button), false)
   assert.equal(shouldFocusPromptForKey({ key: "Enter" }, button), false)
+})
+
+test("row 2924: five live leaks and non-prompt controls never hijack keys to the prompt", () => {
+  // 1. Space on a dock/top-bar button stays with the button (printable letter outside Space still types when button isn't a text field).
+  assert.equal(shouldFocusPromptForKey({ key: " " }, { tagName: "BUTTON" }), false)
+  assert.equal(shouldFocusPromptForKey({ key: " " }, { tagName: "A", hasHref: true }), false)
+  assert.equal(shouldFocusPromptForKey({ key: " " }, { tagName: "DIV" }), true)
+  // 2. Settings switch (<input type=checkbox role=switch>) & radio/range/color keep all keys.
+  assert.equal(shouldFocusPromptForKey({ key: " " }, { tagName: "INPUT", inputType: "checkbox", role: "switch" }), false)
+  assert.equal(shouldFocusPromptForKey({ key: "x" }, { tagName: "INPUT", inputType: "checkbox", role: "switch" }), false)
+  assert.equal(shouldFocusPromptForKey({ key: "x" }, { tagName: "INPUT", inputType: "range" }), false)
+  // 3. File input (<input type=file>) keeps all keys.
+  assert.equal(shouldFocusPromptForKey({ key: "x" }, { tagName: "INPUT", inputType: "file" }), false)
+  assert.equal(shouldFocusPromptForKey({ key: " " }, { tagName: "INPUT", inputType: "file" }), false)
+  // 4. Resize handle (<div role=separator tabIndex=0>) and sliders/spinbuttons keep all keys.
+  assert.equal(shouldFocusPromptForKey({ key: "x" }, { tagName: "DIV", role: "separator" }), false)
+  assert.equal(shouldFocusPromptForKey({ key: " " }, { tagName: "DIV", role: "separator" }), false)
+  assert.equal(shouldFocusPromptForKey({ key: "x" }, { tagName: "DIV", role: "slider" }), false)
+  assert.equal(shouldFocusPromptForKey({ key: "x" }, { tagName: "DIV", role: "searchbox" }), false)
+  assert.equal(shouldFocusPromptForKey({ key: "x" }, { tagName: "DIV", role: "spinbutton" }), false)
+  // 5. Terminal screen / browser surface / notes / screenshot editor / embedded iframes keep all keys.
+  assert.equal(shouldFocusPromptForKey({ key: "x" }, { tagName: "DIV", inProtectedSurface: true }), false)
+  assert.equal(shouldFocusPromptForKey({ key: " " }, { tagName: "DIV", inProtectedSurface: true }), false)
+  assert.equal(shouldFocusPromptForKey({ key: "a" }, { tagName: "IFRAME" }), false)
+  assert.equal(shouldFocusPromptForKey({ key: "a" }, { tagName: "EMBED" }), false)
+  assert.equal(shouldFocusPromptForKey({ key: "a" }, { tagName: "OBJECT" }), false)
+  // Navigation & Escape never open prompt; Backspace/Delete/Cmd+A never open a hidden empty prompt.
+  assert.equal(shouldFocusPromptForKey({ key: "Escape" }, { tagName: "DIV" }), false)
+  assert.equal(shouldFocusPromptForKey({ key: "PageDown" }, { tagName: "DIV" }), false)
+  assert.equal(shouldFocusPromptForKey({ key: "Backspace" }, { tagName: "DIV" }, { hiddenEmpty: true }), false)
+  assert.equal(shouldFocusPromptForKey({ key: "Delete" }, { tagName: "DIV" }, { hiddenEmpty: true }), false)
+  assert.equal(shouldSelectPromptForKey({ key: "a", ctrlKey: true }, { tagName: "DIV" }, { hiddenEmpty: true }), false)
+  // IME Process & Dead keys still target the prompt outside protected surfaces.
+  assert.equal(shouldFocusPromptForKey({ key: "Process" }, { tagName: "DIV" }), true)
+  assert.equal(shouldFocusPromptForKey({ key: "Dead" }, { tagName: "DIV" }), true)
 })
