@@ -356,12 +356,16 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
   // MP-08/MP-10/MP-11: crops, Chrome UI and Tab navigation previews paint into their actual canvas.
   // Avoid an intermediate media-track compositor and another rAF for interactive displays.
   const tabDisplay = Boolean(options.tabDisplay) || binding.tab_display === true;
+  // Row 3030: whole-page video fallback omits tabDisplay so the kernel keeps document-bound
+  // retirement (row 2123) and DPR=2 viewer-density stills (row 341). Still paint it on the
+  // worker-owned OffscreenCanvas without main-thread rAF pacing, matching Tab displays.
+  const visiblePage = !options.desktop && !options.target && binding.source_kind === 'region';
   const presenter = new BrowserDisplayPresenter(canvas, binding, onTiming, warmDecoder,
     {direct:!options.desktop&&(tabDisplay||binding.source_kind==='region'||['region','browser_chrome','browser_auxiliary'].includes(options.target?.kind)),
-     // Interactive Tab displays and Chrome UI bands draw immediately (no 3-frame rAF FIFO queue);
-     // only embedded mirror region crops and legacy non-Tab visible page crops stay paced.
-     paced:!options.desktop&&!tabDisplay&&(options.target?options.target.kind==='region':binding.source_kind==='region'),
-     offscreen:!options.desktop&&tabDisplay,
+     // Interactive whole-page displays and Chrome UI bands draw immediately (no 3-frame rAF FIFO queue);
+     // only embedded mirror region crops stay paced.
+     paced:!options.desktop&&!tabDisplay&&!visiblePage&&(options.target?options.target.kind==='region':binding.source_kind==='region'),
+     offscreen:!options.desktop&&(tabDisplay||visiblePage),
      skipDraw:options.skipDraw===true,
      ...(options.sinkWritable?{sinkWritable:options.sinkWritable}:{}),
      ...(options.sinkFactory?{sinkFactory:options.sinkFactory}:{})});

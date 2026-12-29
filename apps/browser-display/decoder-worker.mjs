@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: one worker, eight repair chains and a <=3 video queue.
 /** Row 1448: without a graphics card the browser turns a video picture into RGB only with the help of the page's main thread,
  * and right after a click that is busy replacing the page copy. This does it in the worker alone. Rows like those of the
@@ -45,6 +47,37 @@ const inWorker=typeof WorkerGlobalScope!=='undefined'&&globalThis instanceof Wor
 if(inWorker){
  const channels=new Map();let writer=null,offscreen=null,offscreenCtx=null,writing=Promise.resolve(),lastTimestamp=0,lastSinkFrame=null,lastWriteAt=-Infinity;
  const recentWrites=[];
+ // Row 3030: bounded 1-refresh vsync guard for OffscreenCanvas during sustained motion. Sparse
+ // updates (typing, clicks, handover reveal) draw immediately; sustained motion waits at most one
+ // native screen refresh (60 Hz, 120 Hz, VRR — never assuming 60 Hz) so arrival jitter does not
+ // overwrite an uncomposited frame. Queue buildup, hidden/locked tabs, stopped rAF, resize,
+ // format change, reset, or target changes end any open wait immediately.
+ let vsyncWait=null,vsyncWake=null,queuedDraws=0,hidden=false,rafStopped=false,rafProbePending=false;
+ const wakeVsync=()=>{const wake=vsyncWake;vsyncWake=null;vsyncWait=null;wake?.();};
+ const armVsync=()=>{
+  if(vsyncWait||hidden||rafStopped||typeof self.requestAnimationFrame!=='function')return;
+  vsyncWait=new Promise(resolve=>{
+   let done=false,rafId;
+   const finish=timedOut=>{
+    if(done)return;
+    done=true;clearTimeout(timer);
+    if(rafId!==undefined)self.cancelAnimationFrame?.(rafId);
+    if(vsyncWake===wakeNow){vsyncWake=null;vsyncWait=null;}
+    if(timedOut){
+     rafStopped=true;
+     if(!rafProbePending&&typeof self.requestAnimationFrame==='function'){
+      rafProbePending=true;
+      self.requestAnimationFrame(()=>{rafProbePending=false;rafStopped=false;});
+     }
+    }else rafStopped=false;
+    resolve();
+   };
+   const wakeNow=()=>finish(false);
+   vsyncWake=wakeNow;
+   const timer=setTimeout(()=>finish(true),22);
+   rafId=self.requestAnimationFrame(wakeNow);
+  });
+ };
  // Row 1448: the front canvas lies over the page copy for a moment after a click, empty. The first picture the kernel sends
  // for its own switch to video goes there straight from here; the page takes over with the sink canvas a little later.
  let front=null,frontOn=false,frontShown=false,own=null,drawing=Promise.resolve();
@@ -57,11 +90,12 @@ if(inWorker){
  };
  const now=()=>globalThis.performance?performance.timeOrigin+performance.now():Date.now();
  const mono=()=>globalThis.performance?performance.now():Date.now();
- const retire=channel=>{const state=channels.get(channel);channels.delete(channel);if(state?.decoder?.state!=='closed')state?.decoder?.close();return state;};
+ const retire=channel=>{const state=channels.get(channel);channels.delete(channel);if(state?.decoder?.state!=='closed')state?.decoder?.close();lastWriteAt=-Infinity;recentWrites.length=0;wakeVsync();return state;};
  const fail=channel=>{const state=retire(channel);for(const job of state?.pending?.values()??[])self.postMessage({id:job.id,error:'MD-DISPLAY: worker decode failed'});};
  self.onmessage=({data})=>{
-  if(data.op==='sink'){lastSinkFrame?.close();lastSinkFrame=null;lastWriteAt=-Infinity;recentWrites.length=0;offscreen=null;offscreenCtx=null;writer=data.writable.getWriter();return;}
-  if(data.op==='canvas'){lastSinkFrame?.close();lastSinkFrame=null;writer=null;offscreen=data.canvas??null;offscreenCtx=offscreen?offscreen.getContext('2d',data.options??{alpha:false}):null;return;}
+  if(data.op==='hidden'){hidden=data.hidden===true;if(hidden)wakeVsync();else rafStopped=false;return;}
+  if(data.op==='sink'){lastSinkFrame?.close();lastSinkFrame=null;lastWriteAt=-Infinity;recentWrites.length=0;offscreen=null;offscreenCtx=null;writer=data.writable.getWriter();wakeVsync();return;}
+  if(data.op==='canvas'){lastSinkFrame?.close();lastSinkFrame=null;lastWriteAt=-Infinity;recentWrites.length=0;writer=null;offscreen=data.canvas??null;offscreenCtx=offscreen?offscreen.getContext('2d',data.options??{alpha:false}):null;wakeVsync();return;}
   if(data.op==='front'){
    if(data.canvas){
     front=data.canvas.getContext('2d');
@@ -69,6 +103,7 @@ if(inWorker){
     try{const gl=new OffscreenCanvas(1,1).getContext('webgl',{failIfMajorPerformanceCaveat:true});own=gl?null:new OwnColours();gl?.getExtension('WEBGL_lose_context')?.loseContext();}catch{own=null;}
    }
    frontOn=data.on===true;frontShown=false;
+   if(frontOn)wakeVsync();
    if(front&&!data.canvas){
     // Its full size now, while the click is still on its way: a canvas that grows with its first picture reaches the screen a frame later.
     const {canvas}=front,full=frontOn&&lastSinkFrame&&offscreen?offscreen:{width:1,height:1};
@@ -108,21 +143,34 @@ if(inWorker){
       let image=frame,writtenAt;
       try{
        if(job.sink&&offscreenCtx&&!writer){
+        const at=mono();
+        const sustained=recentWrites.length>=6&&at-recentWrites[0]<150;
+        const resized=offscreen.width!==job.width||offscreen.height!==job.height;
+        if(sustained&&!hidden&&!rafStopped&&!frontOn&&!resized&&queuedDraws<=1&&vsyncWait){
+         await vsyncWait;
+         if(channels.get(channel)!==current){frame.close();return;}
+        }
+       }
+       if(job.sink&&offscreenCtx&&!writer){
         if(offscreen.width!==job.width)offscreen.width=job.width;
         if(offscreen.height!==job.height)offscreen.height=job.height;
         const context=offscreenCtx;let rgb=null;
         if(frontOn&&own?.accepts(frame,job.width,job.height)){
          rgb=await own.convert(frame,job.width,job.height).catch(()=>null);
-         if(channels.get(channel)!==current||offscreenCtx!==context){frame.close();return;}
+         if(channels.get(channel)!==current){frame.close();return;}
         }
-        if(rgb)context.putImageData(rgb,0,0);else context.drawImage(frame,0,0,job.width,job.height);
-        toFront(job.reveal,job.width,job.height);
-        const committedAt=now();
-        lastSinkFrame?.close();lastSinkFrame=frame.clone();
-        frame.close();
-        current.pending.delete(timestamp);
-        self.postMessage({id:job.id,frame:null,decodedAt,committedAt,timestamp});
-        return;
+        if(offscreenCtx===context&&!writer){
+         if(rgb)context.putImageData(rgb,0,0);else context.drawImage(frame,0,0,job.width,job.height);
+         toFront(job.reveal,job.width,job.height);
+         const committedAt=now();
+         lastWriteAt=mono();recentWrites.push(lastWriteAt);if(recentWrites.length>6)recentWrites.shift();
+         if(recentWrites.length>=6&&lastWriteAt-recentWrites[0]<150&&queuedDraws<=1)armVsync();
+         lastSinkFrame?.close();lastSinkFrame=frame.clone();
+         frame.close();
+         current.pending.delete(timestamp);
+         self.postMessage({id:job.id,frame:null,decodedAt,committedAt,timestamp});
+         return;
+        }
        }
        if(job.sink&&writer){
         if(job.noReturn){
@@ -148,14 +196,15 @@ if(inWorker){
        }
        if(channels.get(channel)!==current){image.close();return;}
        current.pending.delete(timestamp);
-       self.postMessage({id:job.id,frame:image,decodedAt,writtenAt},[image]);
+       if(job.noReturn){image.close();self.postMessage({id:job.id,frame:null,decodedAt,committedAt:now(),timestamp});}
+       else self.postMessage({id:job.id,frame:image,decodedAt,writtenAt},[image]);
       }catch{if(!job.noReturn||image!==frame)image.close();fail(channel);}
       finally{if(job.noReturn||image!==frame)frame.close();}
      };
      // Track writes remain source-ordered even when writable backpressure waits.
      if(job.sink&&writer){writing=writing.then(deliver,deliver);}
-     // A picture that is still being turned into RGB is not overtaken by the next one.
-     else if(job.sink&&own)drawing=drawing.then(deliver,deliver);else void deliver();
+     // A picture being converted or paced onto the worker canvas is never overtaken by the next one.
+     else if(job.sink&&(own||offscreenCtx)){queuedDraws++;if(queuedDraws>1)wakeVsync();const run=()=>deliver().finally(()=>{queuedDraws--;});drawing=drawing.then(run,run);}else void deliver();
     },error:()=>{if(channels.get(channel)===current){if(current.pending.size===0)self.postMessage({id:null,error:'MD-DISPLAY: worker decode failed'});fail(channel);}}});
     const colorSpace=codec.startsWith('avc1.')?{primaries:'bt709',transfer:'bt709',matrix:'smpte170m',fullRange:false}:codec==='vp8'?{primaries:'bt709',transfer:'bt709',matrix:'bt709',fullRange:false}:undefined;
     state.decoder.configure({codec,codedWidth:width,codedHeight:height,optimizeForLatency:true,...(colorSpace?{colorSpace}:{})});
@@ -180,6 +229,7 @@ export class WorkerVideoDecoder {
  setCanvas(canvas,options){this.worker.postMessage({op:'canvas',canvas,options},canvas?[canvas]:[]);}
  setFront(canvas){this.worker.postMessage({op:'front',canvas,on:false},[canvas]);}
  showFront(on){if(!this.closed)this.worker.postMessage({op:'front',on});}
+ setHidden(hidden){if(!this.closed)this.worker.postMessage({op:'hidden',hidden:Boolean(hidden)});}
  writeSink(frame){if(!this.closed)this.worker.postMessage({op:'write',frame},[frame]);else frame?.close?.();}
  lastSinkFrame(){
   if(this.closed)return Promise.resolve(null);
