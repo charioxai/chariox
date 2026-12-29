@@ -46,22 +46,25 @@ export const LiveVoiceRow = memo(function LiveVoiceRow({
   readonly lastCallFailure?: string | null | undefined
 }) {
   const source = useMemo(() => ({ status: (id: KernelId) => readLiveVoice(navigator, id, scope) }), [navigator, scope])
-  const { status, setStatus, pause, refresh } = useSpeechStatus<LiveVoiceStatus & { readonly model?: never }>(source, kernelId, "voice.status")
+  const { status, setStatus, captureEpoch, pause, refresh } = useSpeechStatus<LiveVoiceStatus & { readonly model?: never }>(source, kernelId, "voice.status", navigator, scope)
   const [predicted, setPredicted] = useState<Mode | null>(null)
   const alive = useRef(true)
   useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
   const saved = useRef(status)
   saved.current = status
-  const choose = useOptimisticAction<[LiveVoiceChoice], LiveVoiceChoice>("voice.setup", {
+  const choose = useOptimisticAction<[LiveVoiceChoice], { readonly kept: LiveVoiceChoice; readonly epoch: number }>("voice.setup", {
     apply: next => {
       pause()
       setPredicted(next.mode)
       return () => { if (alive.current) { setPredicted(null); refresh() } }
     },
-    send: next => saveLiveVoice(navigator, kernelId, next, scope),
-    onConfirmed: kept => {
+    send: async next => {
+      const epoch = captureEpoch()
+      return { kept: await saveLiveVoice(navigator, kernelId, next, scope), epoch }
+    },
+    onConfirmed: ({ kept, epoch }) => {
+      setStatus(previous => previous && { ...previous, choice: kept }, epoch)
       if (!alive.current) return
-      setStatus(previous => previous && { ...previous, choice: kept })
       setPredicted(null)
       refresh()
     },
