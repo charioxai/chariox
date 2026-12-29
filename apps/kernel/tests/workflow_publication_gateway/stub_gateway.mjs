@@ -39,6 +39,20 @@ if (tokenPath) {
   const token = readFileSync(tokenPath, 'utf8').trim();
   unlinkSync(tokenPath);
   const kernel = new URL(kernelUrl);
+  // Mirror packages/kernel-client/src/ipc.ts requireCanonicalLoopbackKernelEndpoint:
+  // credentials read from CHARIOX_KERNEL_LOCAL_AUTH_TOKEN_FILE require a bare loopback origin without `/kernel`.
+  if (
+    (kernel.protocol !== 'ws:' && kernel.protocol !== 'wss:') ||
+    (kernel.hostname !== '127.0.0.1' && kernel.hostname !== '[::1]') ||
+    kernel.pathname !== '/' ||
+    kernel.search !== '' ||
+    kernel.hash !== ''
+  ) {
+    process.stderr.write(
+      `kernel local auth credentials require an exact canonical loopback kernel endpoint (got ${kernelUrl})\n`,
+    );
+    process.exit(14);
+  }
   const wsSocket = createConnection({ host: kernel.hostname, port: Number(kernel.port) });
   await new Promise((resolve, reject) => {
     wsSocket.once('error', reject);

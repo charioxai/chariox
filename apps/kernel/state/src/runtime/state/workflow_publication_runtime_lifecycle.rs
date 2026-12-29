@@ -1938,11 +1938,12 @@ pub fn publication_runtime_kernel_url(
             (!trimmed.is_empty()).then_some(trimmed.to_string())
         })
         .unwrap_or_else(|| {
+            // Local auth credentials bind to the canonical loopback origin without `/kernel`.
             runtime_state
                 .owned
                 .config_projection
                 .snapshot()
-                .kernel_websocket_url()
+                .agent_cli_endpoint()
         })
 }
 

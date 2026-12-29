@@ -548,6 +548,25 @@ async fn no_ingress_gateway_waits_for_auth_token_consumption_before_reporting_st
     );
 }
 
+#[test]
+fn publication_runtime_kernel_url_defaults_to_canonical_loopback_origin_without_path() {
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.kernel_websocket_host = "0.0.0.0".into();
+    config.kernel_websocket_port = 43210;
+    let app = crate::DaemonApp::bootstrap(config).expect("daemon app");
+    let state = crate::runtime::router::CommandRouter::with_interactive_capacity(
+        std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+        1,
+    )
+    .runtime_state();
+    let url = super::publication_runtime_kernel_url(&state, None);
+    assert_eq!(url, "ws://127.0.0.1:43210");
+    assert!(
+        !url.ends_with("/kernel"),
+        "CHARIOX_KERNEL_URL must omit /kernel so consumeKernelLocalAuthTokenFromEnv accepts it: {url}"
+    );
+}
+
 #[tokio::test]
 async fn gateway_exits_when_its_kernel_releases_the_parent_pipe() {
     // Stands in for the gateway: honours the parent-pipe contract by
