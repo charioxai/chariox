@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { listProviderAccountCopyOffersRequest, copyProviderAccountFromKernelRequest, type ProviderAccountCopyOffer, type ProviderAccountCopyReceipt, type ProviderAccountCopyWait, type ProviderAccountCopyProgress } from "@chariox/kernel-client"
 import {
   normalizeRuntimeSession,

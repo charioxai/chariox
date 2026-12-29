@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 682: a grant of the kernel's owner lists and follows "Kernel presence" through the real
 //! router and reads each change once; a grant of anyone else neither lists nor receives it.
 use super::outside_agent_tests::{dispatch, refusal, wait};

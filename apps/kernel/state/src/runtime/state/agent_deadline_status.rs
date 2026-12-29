@@ -143,7 +143,7 @@ impl KernelRuntimeState {
                     .set_agent_deadline_inner(&owner, request, Some(deadline.deadline_ms))
                     .await
                 {
-                    state.owned.record_notice_for_agent(
+                    state.owned.record_error_notice_for_agent(
                         &deadline.session_id,
                         None,
                         Some(&deadline.agent_id),

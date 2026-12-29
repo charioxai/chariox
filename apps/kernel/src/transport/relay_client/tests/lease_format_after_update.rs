@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 2087: an agent's binding keeps the connection format its worker spoke when the lease was
 //! made. Once both machines are updated the worker speaks the current one, and the next message
 //! must reach the agent, on the lease the worker kept or on a new one.

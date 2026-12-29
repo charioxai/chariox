@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The process table as Linux keeps it in /proc: one stat file per process, read
 //! on the sampler's own thread. Starting `ps` five times a second cost the kernel
 //! 11-14 s of CPU a minute with 12 watched commands on a host of 2800

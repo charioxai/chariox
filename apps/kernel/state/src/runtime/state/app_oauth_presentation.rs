@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Kernel-owned interactive presentation and owner binding handoff for App OAuth 2.0 PKCE flows.
 //!
 //! Reuses existing registered card types only (`popup_browser_region` Cancel-only during sign-in,

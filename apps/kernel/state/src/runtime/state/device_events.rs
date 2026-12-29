@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! This machine's device events in the notification centre. The device services watch the
 //! machine's own system services (`device::events`); what they report becomes occurrences of
 //! one notification source, `device`, that the owner's agents and workflows subscribe to like

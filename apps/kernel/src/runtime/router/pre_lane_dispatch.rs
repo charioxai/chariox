@@ -219,6 +219,12 @@ impl CommandRouter {
                 .await
                 .map(Some);
         }
+        if let LocalDaemonRequest::GetClientCatalogSnapshot(snapshot_request) = request {
+            self.maybe_record_owner_time_zone(
+                command,
+                snapshot_request.client_time_zone.as_deref(),
+            );
+        }
         // MP-08 / MP-10 / MP-11: poll only the selected request handler.
         // A missing provider projection still falls through to ordinary dispatch.
         if let Some(handler) =

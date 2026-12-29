@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08 / MP-10: after a worker restart on the same ports the home's remote agent holds
 //! a lease the worker no longer knows. Skills requests recover it like a plain prompt does.
 //! Real local relay and worker kernel with the supplementary managed-dev-stub provider.

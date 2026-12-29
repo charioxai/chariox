@@ -23,11 +23,13 @@ test("MP-08/MP-10/MP-11 A04 the sudo band shows the kernel deadline with Extend 
     revoke: (w) => clicked.push(`revoke ${w.entry_id}`),
   })
   band.assign(box)
+  const previous = process.env.TZ
   try {
+    process.env.TZ = "Asia/Tokyo"
     band.render([window], Date.parse("2026-10-07T13:58:00Z"), () => "builder")
     await harness.renderOnce()
     const frame = harness.captureCharFrame()
-    assert.match(frame, /sudo · builder · 7m left \(until 14:05 UTC\) · expiring soon · sudo:00aa/)
+    assert.match(frame, /sudo · builder · 7m left \(until 23:05\) · expiring soon · sudo:00aa/)
     assert.match(frame, /\[Extend\]/)
     assert.match(frame, /\[Revoke\]/)
     const row = frame.split("\n").findIndex((line) => line.includes("[Extend]"))
@@ -37,7 +39,11 @@ test("MP-08/MP-10/MP-11 A04 the sudo band shows the kernel deadline with Extend 
     band.render([], Date.now(), () => "builder")
     await harness.renderOnce()
     assert.equal(box.visible, false)
-  } finally { harness.renderer.destroy() }
+  } finally {
+    if (previous === undefined) delete process.env.TZ
+    else process.env.TZ = previous
+    harness.renderer.destroy()
+  }
 })
 
 test("MP-08/MP-10/MP-11 A04 cached rendering restores visibility after layout mount", async () => {

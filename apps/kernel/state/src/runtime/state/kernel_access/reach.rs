@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Reach: the kernel owner's agents act with the owner's authority on the owner's rooms and
 //! kernels (row 405). The identity is the agent's own live provider run, never a token the
 //! agent holds. Payments and secrets go through the person; those requests are refused to

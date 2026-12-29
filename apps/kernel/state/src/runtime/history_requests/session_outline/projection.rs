@@ -624,7 +624,7 @@ mod tests {
     // MP-08 / MP-10 / MP-11: a hydrated failure must still explain itself.
     #[test]
     fn mp08_mp11_grouped_error_blob_retains_exit_cause_and_recovery() {
-        let cause = "Provider exited before the prompt was delivered: provider process exited with status 143. Retry the prompt to start a new provider run.";
+        let cause = "Your message did not reach the agent: provider process exited with status 143. Send it again.";
         let event = |sequence, text: &str| {
             HistoryEvent::transcript(
                 sequence,
@@ -643,15 +643,11 @@ mod tests {
         let second = event(2, "Request not carried out; it was dropped.");
         let blob = outline_blob_from_event_group(&[&first, &second]).unwrap();
         assert!(blob.summary.contains("status 143"), "{}", blob.summary);
-        assert!(
-            blob.summary.contains("Retry the prompt"),
-            "{}",
-            blob.summary
-        );
+        assert!(blob.summary.contains("Send it again."), "{}", blob.summary);
         assert_eq!(blob.entry_count, 2);
         assert!(blob.summary.chars().count() <= 240);
         let single = outline_blob_from_event(&first).unwrap();
-        assert!(single.summary.contains("Retry the prompt"));
+        assert!(single.summary.contains("Send it again."));
     }
 
     #[test]

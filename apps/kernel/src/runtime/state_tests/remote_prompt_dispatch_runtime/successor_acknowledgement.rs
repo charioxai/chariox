@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A successor started right after a leased turn's ending is dispatched like any other queued
 //! prompt: the turn it starts is followed, a refusal ends it, a lost answer is asked for again.
 //! Review P2s (#1850, #1869 r9): it is acknowledged like any other dispatch, its delivery and the agent state it leaves in one

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Loaded <link rel="stylesheet"> and <style> elements with pending @import sub-sheets
 // must wait briefly before the first Mirror2 snapshot so imported CSS arrives on frame 1
 // instead of causing a post-paint layout shift (e.g. debian.org debhome.css -> @import debian.css).

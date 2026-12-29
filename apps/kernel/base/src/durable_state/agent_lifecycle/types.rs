@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: shared task projection and writer commands.
 use super::DaemonError;
 use serde::{Deserialize, Serialize};
@@ -1396,6 +1399,12 @@ pub enum Outcome {
     OwnerCancelled {
         wakes: Vec<AgentWake>,
         notice: bool,
+    },
+    /// Exact result of `Operation::EndOwnerFollow`: `closed` is `true` iff this transaction closed
+    /// the waiting task quietly.
+    OwnerFollowEnded {
+        task: AgentTaskExecution,
+        closed: bool,
     },
     PeerFollowed(super::peer_follows::PeerFollowed),
     /// Whether the link was new, or an earlier attempt of the same spawn had written it.

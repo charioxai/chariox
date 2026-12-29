@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A turn bound to a reply request settles it once when the turn ends.
 use super::*;
 

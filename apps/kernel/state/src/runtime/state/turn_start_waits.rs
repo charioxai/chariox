@@ -69,15 +69,18 @@ impl KernelRuntimeState {
         for wake in wakes.iter().filter(|wake| {
             matches!(wake.state.as_str(), "scheduled" | "starting" | "running") && ends(wake)
         }) {
-            if wake.kind == adopted::KIND {
-                if let Some(driver) = self.adopted_process_wake_driver.as_ref() {
-                    let _ = driver.cancel(wake);
-                }
-            }
+            // The sweep must see a settled ledger entry before the watch disappears.
             match store.agent_lifecycle(Operation::SettleSupersededWake {
                 id: wake.id.clone(),
             }) {
-                Ok(_) => ended = true,
+                Ok(_) => {
+                    if wake.kind == adopted::KIND {
+                        if let Some(driver) = self.adopted_process_wake_driver.as_ref() {
+                            let _ = driver.cancel(wake);
+                        }
+                    }
+                    ended = true;
+                }
                 Err(error) => tracing::warn!(%error, wake = %wake.id,
                     "row 868: a wait the new turn ended could not be settled"),
             }

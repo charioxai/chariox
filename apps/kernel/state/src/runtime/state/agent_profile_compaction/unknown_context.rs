@@ -127,7 +127,7 @@ impl super::super::KernelRuntimeOwnedState {
         ) {
             return Ok(false);
         }
-        self.record_notice(session_id, run.map(RuntimeProviderRun::id),
+        self.record_internal_notice(session_id, run.map(RuntimeProviderRun::id),
             self.attachment_store.list_session_attachment_ids(session_id),
             "Claude's current context size is unknown. The smaller model will start a fresh native session with the protected conversation handoff.");
         Ok(true)

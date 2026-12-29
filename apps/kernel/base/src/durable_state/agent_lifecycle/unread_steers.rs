@@ -81,7 +81,7 @@ pub fn revert_late_receipt(
                 ExecutionState::Done | ExecutionState::Cancelled | ExecutionState::Waiting
             )
         });
-    if settled && !shown(tx, event.sequence)? {
+    if settled && (event.kind == "child_decision" || !shown(tx, event.sequence)?) {
         revert(tx, event)?;
     }
     Ok(())

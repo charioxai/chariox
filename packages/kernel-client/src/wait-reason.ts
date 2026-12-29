@@ -1,6 +1,7 @@
 // Row 524: what a waiting agent waits on, in plain words and its age. One wording for the agent tree node, the agent
 // pane and the CLI listing, read from the kernel's `liveness`: nothing here guesses a reason the kernel did not give.
 import type { AgentLiveness, AgentTreeNode, AgentWaitEvent, AgentWaitingOn } from "./kernel-types-runtime.js"
+import { clockTime } from "./local-clock.js"
 
 export interface WaitReasonOptions {
   /** The zone a timer's due time is shown in; the runtime's own by default. */
@@ -29,16 +30,9 @@ const short = (command: string): string => {
   return one.length > COMMAND_WIDTH ? `${one.slice(0, COMMAND_WIDTH - 1)}…` : one
 }
 
-const MAX_DATE_MS = 8.64e15
-
 const clock = (at: number, options: WaitReasonOptions): string | null => {
-  if (!Number.isFinite(at) || Math.abs(at) > MAX_DATE_MS) return null
-  const date = new Date(at)
-  try {
-    return new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", ...(options.timeZone ? { timeZone: options.timeZone } : {}) }).format(date)
-  } catch {
-    return new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "UTC" }).format(date)
-  }
+  const formatted = clockTime(at, options.timeZone)
+  return formatted || null
 }
 
 /** The first thing the agent waits on: the oldest listed event, else the oldest `waiting_on`. */
@@ -91,6 +85,7 @@ function sentence(wait: Wait, now: number, options: WaitReasonOptions): string {
       return since === null ? `${wait.text} (${age})` : `${wait.text} since ${since} (${age})`
     }
     case "source": return wait.text.startsWith("agent ") ? `reply from ${wait.text.slice("agent ".length)} (${age})` : `${wait.text} (${age})`
+    case "sub_agent": return `${wait.text} (${age})`
     case "provider": return age
   }
 }

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { clearClientViews } from "./client-view-cache.js"
 import { CloudClientCollaboration } from "./cloud-client-collaboration.js"
 import type { CloudControlProfile } from "./cloud-control-auth.js"

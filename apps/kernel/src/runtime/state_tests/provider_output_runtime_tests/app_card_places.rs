@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A person has four cards of Apps at a time. Whatever ends one of them calls the pass that
 //! shows the next, after the place is free; else an idle machine shows it seconds later.
 use super::file_pick_revocation::seed_active_app_installation;

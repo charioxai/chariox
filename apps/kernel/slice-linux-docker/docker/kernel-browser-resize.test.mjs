@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: the ordinary controller entry uses this layout mutation.
 import test from 'node:test';import assert from 'node:assert/strict';
 import {resizeBrowserPage} from './kernel-browser-resize.mjs';

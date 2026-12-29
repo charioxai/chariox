@@ -285,13 +285,19 @@ impl KernelRuntimeState {
             }
         };
         if confirmed {
-            self.owned.record_notice_for_agent(
+            let notice_kind = if status == "refused" {
+                crate::history::RuntimeNoticeKind::Error
+            } else {
+                crate::history::RuntimeNoticeKind::Internal
+            };
+            self.owned.record_notice_for_agent_with_kind(
                 &session,
                 None,
                 Some(&agent_id),
                 self.owned
                     .attachment_store
                     .list_session_attachment_ids(&session),
+                notice_kind,
                 message.clone(),
             );
         }

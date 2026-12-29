@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Owner-scoped App control over the shared kernel command path. Blocking
 //! SQLite work has bounded admission and never holds the runtime coordinator.
 

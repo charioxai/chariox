@@ -212,21 +212,28 @@ test('provisioner runtime_source_revision ignores staged prebuilt files and pass
   assert.equal(after.status, 0, after.stderr);
   assert.equal(after.stdout.trim(), cleanRevision, 'staged prebuilt binaries must not change runtime_source_revision');
 
-  // Provisioner passes CHARIOX_SOURCE_COMMIT in CHARIOX_PREBUILT_RUNTIME=1 builds.
+  // Provisioner passes CHARIOX_SOURCE_COMMIT and CHARIOX_RELEASE_VERSION in both prebuilt and source builds.
   assert.match(
     provisioner,
-    /--build-arg "CHARIOX_PREBUILT_RUNTIME=1"[\s\S]*?--build-arg "CHARIOX_SOURCE_COMMIT=\$\{CHARIOX_SOURCE_COMMIT:-\}"/,
+    /--build-arg "CHARIOX_PREBUILT_RUNTIME=1"[\s\S]*?--build-arg "CHARIOX_SOURCE_COMMIT=\$\{CHARIOX_SOURCE_COMMIT:-\}"[\s\S]*?--build-arg "CHARIOX_RELEASE_VERSION=\$\{CHARIOX_RELEASE_VERSION:-\}"/,
+  );
+  assert.match(
+    provisioner,
+    /--build-arg "CHARIOX_CARGO_BUILD_JOBS=\$cargo_jobs"[\s\S]*?--build-arg "CHARIOX_SOURCE_COMMIT=\$\{CHARIOX_SOURCE_COMMIT:-\}"[\s\S]*?--build-arg "CHARIOX_RELEASE_VERSION=\$\{CHARIOX_RELEASE_VERSION:-\}"/,
   );
 });
 
-test('release-bundle.yml and Dockerfile keep glibc, source-commit, runtime checks, amd64 prebuilt reuse and arm64 source build', async () => {
+test('release-bundle.yml and Dockerfile keep glibc, source-commit, release-version, runtime checks, amd64 prebuilt reuse and arm64 source build', async () => {
   const workflow = await readFile(join(REPO_ROOT, '.github/workflows/release-bundle.yml'), 'utf8');
+  const buildJob = workflow.slice(workflow.indexOf('\n  build:'), workflow.indexOf('\n  slice-image:'));
+  assert.match(buildJob, /test "\$\(unsigned\/bin\/chariox-kernel --version\)" = "chariox-kernel \$VERSION"/);
   const sliceJob = workflow.slice(workflow.indexOf('\n  slice-image:'), workflow.indexOf('\n  linux:'));
   assert.match(sliceJob, /^\s+needs: \[prepare, build\]$/m);
+  assert.match(sliceJob, /^\s+VERSION: \$\{\{ needs\.prepare\.outputs\.version \}\}$/m);
   assert.match(sliceJob, /Free disk space and add swap for the image build\n\s+if: matrix\.architecture == 'arm64'/);
   assert.match(sliceJob, /Download prebuilt Linux x64 runtime from this run\n\s+if: matrix\.architecture == 'amd64'/);
   assert.match(sliceJob, /stage-prebuilt-slice-runtime\.mjs stage[\s\S]*?--commit "\$COMMIT"[\s\S]*?--run-id "\$\{\{ github\.run_id \}\}"/);
-  assert.match(sliceJob, /CHARIOX_SOURCE_COMMIT="\$COMMIT" "\$RUNNER_TEMP\/slice-build-context\/apps\/kernel\/slice-linux-docker\/provision-linux-docker-slice\.sh" build-source-image/);
+  assert.match(sliceJob, /CHARIOX_RELEASE_VERSION="\$VERSION" CHARIOX_SOURCE_COMMIT="\$COMMIT" "\$RUNNER_TEMP\/slice-build-context\/apps\/kernel\/slice-linux-docker\/provision-linux-docker-slice\.sh" build-source-image/);
 
   const dockerfile = await readFile(join(REPO_ROOT, 'apps/kernel/slice-linux-docker/docker/Dockerfile'), 'utf8');
   assert.match(dockerfile, /check-prebuilt-glibc\.sh \/opt\/chariox-prebuilt\/chariox-kernel \/opt\/chariox-prebuilt\/chariox-relay/);

@@ -14,9 +14,9 @@ impl KernelRuntimeState {
             .entry(turn.entry_id.clone())
             .or_insert_with(|| (turn.clone(), reason.to_owned()));
         if self.try_sudo_end_wake(turn, reason).is_err() {
-            self.owned.record_notice_for_agent(&turn.session_id, None, Some(&turn.agent_id),
+            self.owned.record_internal_notice_for_agent(&turn.session_id, None, Some(&turn.agent_id),
                 self.owned.attachment_store.list_session_attachment_ids(&turn.session_id),
-                "Alert: sudo authority ended, but its waiting-work wake could not be persisted. The kernel will retry; elevation remains unavailable.");
+                "Sudo authority ended, but its waiting-work wake could not be saved. Retrying automatically; elevation remains unavailable.");
         }
     }
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Protocol 359: the owner lets an installation act through one of their
 //! event generator connections. The router checked the connection with its
 //! generator; here the App's signed manifest must declare that generator.

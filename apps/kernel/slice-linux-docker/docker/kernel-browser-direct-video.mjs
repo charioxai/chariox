@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1218: zero-copy direct VideoFrame(video|canvas) + WebCodecs H.264 capture inside the private Mirror2 isolated world.
 // Eliminates full-page Page.startScreencast JPEG encode, 15 MB/s CDP round-trip through Node, main-thread atob() loops,
 // full-page JPEG decode and crop copies for unprotected <video>/<canvas> regions while preserving all MP-11 fences.

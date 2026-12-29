@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The ledger's decisions on observed commands, without processes: what a
 //! pass holds, pauses and resumes given the room it is shown.
 use super::super::submissions::Submissions;

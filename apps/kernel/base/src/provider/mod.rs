@@ -82,7 +82,7 @@ mod registry;
 pub mod renewal_failure;
 mod reported_transcript_file;
 pub mod run_actor;
-pub use run_actor::RunEnding;
+pub use run_actor::{BackgroundProcessLiveness, RunEnding};
 mod runtime_run;
 mod turn_outcome;
 mod usage_limit_reset;
@@ -131,8 +131,9 @@ pub use claude::{prepare_claude_launch_state, trusted_workspace_notice, CLAUDE_S
 pub mod process_owner;
 pub use claude::{
     claude_native_hidden_context_room, ensure_claude_native_hidden_context_fits,
-    fit_claude_native_hidden_context, CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS,
-    CLAUDE_NATIVE_PERMISSION_TIMEOUT_SECS,
+    fit_claude_native_hidden_context, CLAUDE_NATIVE_MAX_HIDDEN_CONTEXT_BYTES,
+    CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS, CLAUDE_NATIVE_PERMISSION_TIMEOUT_SECS,
+    CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES,
 };
 pub use claude::{claude_provider_catalog, plan_claude_launch, resolve_claude_executable};
 pub use claude::{

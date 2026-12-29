@@ -440,6 +440,13 @@ impl ProviderProcessServiceStore {
         self.read().claude_run_has_live_unparked_process(run_id)
     }
 
+    pub fn background_process_liveness(
+        &self,
+        run_id: &str,
+    ) -> crate::provider::BackgroundProcessLiveness {
+        self.read().background_process_liveness(run_id)
+    }
+
     pub fn park_idle_claude_process(&self, run: &RuntimeProviderRun) -> bool {
         self.read().park_idle_claude_process(run)
     }

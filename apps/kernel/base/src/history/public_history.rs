@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08 / MP-10 / MP-11, A09: sanitized source and rebuildable room-scoped FTS.
 //! No raw-history backfill. Only the runtime projection can create public rows.
 use super::*;
@@ -240,7 +243,9 @@ impl OperationalHistoryStore {
             }
             changed = true;
             let mut connection = self.connection.lock().map_err(|_| invalid_search())?;
-            let tx = connection.transaction().map_err(public_error)?;
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(public_error)?;
             for sequence in removed {
                 tx.execute(
                     "INSERT INTO public_history_revision(session_id,revision)
@@ -317,7 +322,9 @@ impl OperationalHistoryStore {
     pub fn invalidate_public_history_locked(&self, room: Option<&str>) -> Result<(), DaemonError> {
         self.flush_public_history_appends_locked()?;
         let mut connection = self.connection.lock().map_err(|_| invalid_search())?;
-        let tx = connection.transaction().map_err(public_error)?;
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(public_error)?;
         tx.execute(
             "DELETE FROM public_history WHERE (?1 IS NULL OR session_id=?1)",
             [room],
@@ -568,14 +575,18 @@ impl OperationalHistoryStore {
     pub fn begin_public_history_rebuild(&self) -> Result<(), DaemonError> {
         let _guard = self.lock_public_history()?;
         let mut connection = self.connection.lock().map_err(|_| invalid_search())?;
-        let tx = connection.transaction().map_err(public_error)?;
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(public_error)?;
         tx.execute_batch("INSERT INTO public_history_fts(public_history_fts) VALUES('delete-all'); UPDATE public_history_build SET cursor=0,complete=0,epoch=epoch+1;").map_err(public_error)?;
         tx.commit().map_err(public_error)
     }
 
     pub fn advance_public_history_rebuild_locked(&self, limit: usize) -> Result<(), DaemonError> {
         let mut connection = self.connection.lock().map_err(|_| invalid_search())?;
-        let tx = connection.transaction().map_err(public_error)?;
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(public_error)?;
         let (cursor, complete): (u64, bool) = tx
             .query_row(
                 "SELECT cursor,complete FROM public_history_build",
@@ -967,7 +978,11 @@ fn retire_internal_public_history(connection: &Connection) -> Result<(), DaemonE
         };
         let Some((last, _)) = rows.last() else { break };
         through = *last;
-        let tx = connection.unchecked_transaction().map_err(public_error)?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            connection,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(public_error)?;
         for (sequence, json) in rows {
             let event: HistoryEvent = serde_json::from_str(&json).map_err(|_| invalid_search())?;
             if is_internal_protocol_event(&event) {
@@ -1022,7 +1037,11 @@ pub fn initialize_public_history(connection: &Connection) -> Result<(), DaemonEr
         }
         // Earlier versions lack trustworthy provenance. Never repopulate them
         // from raw history; versions 4 and 5 need only the internal-turn retirement.
-        let tx = connection.unchecked_transaction().map_err(public_error)?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            connection,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(public_error)?;
         if !retire_only {
             tx.execute_batch("DELETE FROM public_history; DELETE FROM public_history_member; UPDATE public_history_revision SET revision=revision+1; UPDATE public_history_build SET cursor=0,complete=0,epoch=epoch+1;").map_err(public_error)?;
         }

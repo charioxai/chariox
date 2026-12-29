@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Protocol 354 file picks and exports: each pending App file request or file
 //! offer is shown to its owner as a trusted kernel prompt. The owner answers
 //! from a terminal with `GrantAppFile` (the chosen files' bytes) or

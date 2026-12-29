@@ -114,6 +114,19 @@ impl KernelRuntimeState {
         still: &StillCommand,
         action: RecoveryAction,
     ) -> Result<(), DaemonError> {
+        if action == RecoveryAction::KeepWaiting {
+            self.owned
+                .silenced_still_commands
+                .lock()
+                .unwrap()
+                .insert(SilencedStillCommand {
+                    room: notice.room.clone(),
+                    agent: notice.agent.clone(),
+                    prompt: notice.prompt.clone(),
+                    process_id: still.process_id.clone(),
+                });
+            return Ok(());
+        }
         let Some(run) = notice
             .run
             .clone()

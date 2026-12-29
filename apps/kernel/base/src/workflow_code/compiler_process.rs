@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Bounded serialized compiler I/O and supervision, shared by isolation backends.
 use super::*;
 use crate::runtime::bounded_process::BoundedChildExt as _;

@@ -53,3 +53,39 @@ test("row 1509: a provider that stopped answering is named, and the card asks fo
   const reason = "OpenCode stopped responding, so Chariox stopped this reply."
   assert.deepEqual(turnOutcomeExplanation({ kind: "stream_ended", retryable: true, reason }), { headline: "The provider stopped responding.", reason })
 })
+
+test("row 2950: usage-over turn outcome renders directly in local time without repeating a generic headline", () => {
+  const explained = turnOutcomeExplanation({
+    kind: "usage_limit",
+    retryable: true,
+    reason: "Usage is over on Work. Goes on at 13:21 UTC.",
+  })
+  assert.match(explained.headline, /^Usage is over on Work\. Goes on at \d{2}:\d{2}\.$/)
+  assert.doesNotMatch(explained.headline, /\bUTC\b/)
+  assert.equal(explained.reason, "")
+})
+
+test("row 2950: turnOutcomeExplanation uses the turn's own time across midnight and DST changes, never Date.now()", () => {
+  const prevTz = process.env.TZ
+  process.env.TZ = "Europe/Madrid"
+  try {
+    // Yesterday 23:50 local (CET, UTC+1) -> 22:50 UTC; reset 30 min later at 23:20 UTC = Dec 28 00:20 local.
+    const yesterday2350 = Date.UTC(2026, 11, 27, 22, 50, 0)
+    const acrossMidnight = turnOutcomeExplanation(
+      { kind: "usage_limit", retryable: true, reason: "Usage is over on Work. Goes on at 23:20 UTC." },
+      yesterday2350,
+    )
+    assert.match(acrossMidnight.headline, /Dec 28 00:20\.$/, `expected next-day local date across midnight, got: ${acrossMidnight.headline}`)
+
+    // 2026-10-24 23:50 local (CEST, UTC+2, before Oct 25 DST fallback) -> 21:50 UTC; reset 30 min later at 22:20 UTC = Oct 25 00:20 local (NOT 23:20 from winter CET Date.now()).
+    const beforeDst2350 = Date.UTC(2026, 9, 24, 21, 50, 0)
+    const acrossDst = turnOutcomeExplanation(
+      { kind: "usage_limit", retryable: true, reason: "Usage is over on Work. Goes on at 22:20 UTC." },
+      beforeDst2350,
+    )
+    assert.match(acrossDst.headline, /Oct 25 00:20\.$/, `expected CEST offset from turn time, got: ${acrossDst.headline}`)
+  } finally {
+    if (prevTz === undefined) delete process.env.TZ
+    else process.env.TZ = prevTz
+  }
+})

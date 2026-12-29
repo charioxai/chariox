@@ -292,12 +292,15 @@ impl DaemonApp {
             .filter(|run| crate::boundary_helpers::run_profile_is_stale_for_agent(run, &agent))
         {
             // A background command is a child of this process, and the provider's notification
-            // turn for it comes from the same process: ending it would end both. The turn that
-            // starts runs on the old settings, and the change applies once the command ended.
-            let background_command_runs = crate::app::background_calls(
+            // turn for it comes from the same process: ending it would end both. A command whose
+            // process is already gone does not hold the stale run (row 2882).
+            let background_command_runs = !crate::app::live_running_background_calls(
                 self.operational_history_store()
                     .load_provider_tool_entries_for_run(session_id, stale_run.id())?,
-            ) == crate::app::BackgroundCalls::Running;
+                &self.providers,
+                stale_run.id(),
+            )
+            .is_empty();
             if !self.provider_run_has_active_prompt(session_id, &stale_run)?
                 && !background_command_runs
             {

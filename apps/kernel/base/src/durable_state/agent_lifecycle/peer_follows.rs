@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Peers across kernels, receiving side: the agents of other kernels that follow an agent here,
 //! and the outcomes owed to them. An outcome row is written in the same transaction as the
 //! settlement it reports, so a turn end is never lost between the ledger and the outbox.

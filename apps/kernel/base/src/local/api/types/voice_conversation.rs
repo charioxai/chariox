@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Live voice conversations (row 1248): a person talks with an agent, a live voice model answers aloud and the
 //! agent does the work through normal turns in its pane. Calls and conversations share one engine.
 use super::*;

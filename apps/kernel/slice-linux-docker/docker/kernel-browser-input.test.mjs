@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-11: authority-sensitive native dispatch, without page values.
 import test from "node:test";
 import assert from "node:assert/strict";

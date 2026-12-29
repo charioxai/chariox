@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+
 # Config Command Audit
 
 Date: 2026-04-27

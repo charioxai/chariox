@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Kernel storage full. A full disk refuses durable writes; it does not stop
 //! the writer.
 //!
@@ -171,7 +174,7 @@ impl DurableWriterCondition {
         match self {
             Self::Writable => "Kernel storage has space again. The kernel is saving changes again.",
             Self::StorageFull => {
-                "Kernel storage is full. New messages are not saved until you free space. \
+                "Storage on this machine is full. New messages are not saved until you free space. \
                  App changes, updates and logs also need space. Saving resumes automatically."
             }
             Self::Stopped => {

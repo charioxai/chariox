@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
@@ -21,9 +23,18 @@ class RelayOnlyIpcClient extends LocalIpcClient {
 }
 
 type Family = { clientId: string; key: string; access: string; refresh: string; revoked: boolean }
+type FixtureContractError = {
+  source: "cloud" | "relay"
+  operation: string
+  atIso: string
+  elapsedMs: number
+  detail?: string | undefined
+  message: string
+}
 const ACCESS_LIFETIME_MS = 2_800
 const GRANT_LIFETIME_MS = 2_000
 async function fixture(options: { accessLifetimeMs?: number; grantLifetimeMs?: number } = {}) {
+  const startedAt = Date.now()
   const accessLifetimeMs = options.accessLifetimeMs ?? ACCESS_LIFETIME_MS
   const grantLifetimeMs = options.grantLifetimeMs ?? GRANT_LIFETIME_MS
   const daemon = createTestRelayIdentity()
@@ -33,12 +44,21 @@ async function fixture(options: { accessLifetimeMs?: number; grantLifetimeMs?: n
   assert.ok(address && typeof address === "object")
   const relayUrl = `ws://127.0.0.1:${address.port}`
   const families = new Map<string, Family>(), devices = new Map<string, Family>()
-  const grants = new Map<string, { family: Family; target: string; expiry: number }>()
+  const grants = new Map<string, { family: Family; target: string; jti: string; issuedAt: number; expiry: number }>()
   const socketFamilies = new Map<WebSocket, Family>(), expiries = new Map<WebSocket, ReturnType<typeof setTimeout>>()
+  const closingSockets = new Set<WebSocket>()
   const streams = new Set<ReturnType<typeof setInterval>>()
   const metrics = { starts: 0, refreshes: 0, grants: 0, connections: 0, subscriptions: 0, logouts: 0, requests: 0 }
-  const paths: string[] = [], errors: unknown[] = []
-  let sequence = 0, wrongKey = false, failLogout = false, invalidEnrollment = false, signedOut = false, holdSignedOut: Promise<void> | undefined
+  const paths: string[] = [], errors: FixtureContractError[] = []
+  const recordError = (source: "cloud" | "relay", operation: string, error: unknown, detail?: string) => {
+    const now = Date.now()
+    const message = error instanceof Error ? error.message : String(error)
+    errors.push({ source, operation, atIso: new Date(now).toISOString(), elapsedMs: now - startedAt, detail, message })
+  }
+  const formatErrors = () => errors.map((entry, index) =>
+    `[${index + 1}/${errors.length}] ${entry.source} ${entry.operation} at ${entry.atIso} (+${entry.elapsedMs}ms): ${entry.message}${entry.detail ? ` (${entry.detail})` : ""}`,
+  ).join("\n")
+  let sequence = 0, socketSequence = 0, wrongKey = false, failLogout = false, invalidEnrollment = false, signedOut = false, holdSignedOut: Promise<void> | undefined
   const targets = [
     { daemonId: "remote-a", daemonAlias: "Work", machineId: "host-a", machineAlias: "Laptop", status: "ONLINE" as const },
     { daemonId: "remote-b", daemonAlias: "Build", machineId: "host-b", machineAlias: "Builder", status: "ONLINE" as const },
@@ -46,16 +66,27 @@ async function fixture(options: { accessLifetimeMs?: number; grantLifetimeMs?: n
   ]
   const rotate = (family: Family) => { family.access = `synthetic-access-${++sequence}`; family.refresh = `synthetic-refresh-${sequence}` }
   const active = (access: unknown) => [...families.values()].find(f => f.access === access && !f.revoked)
+  // Match apps/relay/src/server/connection.rs: once the relay sends close for revocation or
+  // expiry and begins closing a socket, it breaks out of its read loop and handles no later frames.
+  const closeRelaySocket = (socket: WebSocket, reason?: string) => {
+    if (closingSockets.has(socket)) return
+    closingSockets.add(socket)
+    clearTimeout(expiries.get(socket))
+    if (reason && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ kind: "close", reason }))
+    }
+    socket.close()
+  }
   const revoke = (family: Family) => {
     family.revoked = true
     for (const [socket, owner] of socketFamilies) if (owner === family && socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({ kind: "close", reason: "relay token revoked" }))
-      socket.close()
+      closeRelaySocket(socket, "relay token revoked")
     }
   }
   const api = createServer((request, response) => {
+    const path = new URL(request.url!, "http://localhost").pathname
+    let detail = ""
     void (async () => {
-      const path = new URL(request.url!, "http://localhost").pathname
       paths.push(path)
       const chunks: Buffer[] = []
       for await (const chunk of request) chunks.push(Buffer.from(chunk))
@@ -63,6 +94,7 @@ async function fixture(options: { accessLifetimeMs?: number; grantLifetimeMs?: n
       const send = (value: unknown, status = 200) => { response.writeHead(status, { "content-type": "application/json" }); response.end(JSON.stringify(value)) }
       const deny = (code: string) => send({ error: { code } }, 401)
       if (path === "/auth/device/start") {
+        detail = `enrollmentKind=${String(body.enrollmentKind)} clientId=${String(body.clientId)}`
         assert.equal(body.enrollmentKind, "CLIENT")
         assert.equal(body.machineId, undefined); assert.equal(body.kernelId, undefined)
         assert.ok(/^[0-9a-f]{64}$/.test(body.publicKeyThumbprint))
@@ -77,6 +109,7 @@ async function fixture(options: { accessLifetimeMs?: number; grantLifetimeMs?: n
       } else if (path === "/auth/client/refresh") {
         const family = families.get(body.clientId)
         if (!family || family.revoked) return deny("client_revoked")
+        detail = `clientId=${family.clientId} expectedRefresh=${family.refresh} gotRefresh=${String(body.refreshCredential)} rotationId=${String(body.rotationId)}`
         assert.ok(family.refresh === body.refreshCredential, "one profile serializes current-family rotation")
         assert.equal(body.publicKeyThumbprint, family.key)
         assert.ok(/^[0-9a-f]{64}$/.test(body.rotationId))
@@ -89,44 +122,59 @@ async function fixture(options: { accessLifetimeMs?: number; grantLifetimeMs?: n
       } else if (path === "/relay/token") {
         const family = active(body.sessionToken)
         if (!family) return deny("session_invalid")
+        detail = `subject=${String(body.subject)} allowedTargets=${JSON.stringify(body.allowedTargets)}`
         assert.equal(body.subjectKind, "client"); assert.equal(body.subject, family.clientId)
         assert.equal(body.machineId, undefined); assert.equal(body.publicKeyThumbprint, family.key)
         assert.ok(body.allowedTargets.length === 1 && targets.some(t => t.daemonId === body.allowedTargets[0] && t.status === "ONLINE"))
-        const expiry = Date.now()+grantLifetimeMs
-        const payload = { public_key_thumbprint: wrongKey ? "b".repeat(64) : family.key, allowed_targets: body.allowedTargets, jti: `grant-${++metrics.grants}` }
+        const issuedAt = Date.now()
+        const expiry = issuedAt + grantLifetimeMs
+        const jti = `grant-${++metrics.grants}`
+        const payload = { public_key_thumbprint: wrongKey ? "b".repeat(64) : family.key, allowed_targets: body.allowedTargets, jti }
         const token = `fixture.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.fixture`
-        grants.set(token, { family, target: body.allowedTargets[0], expiry })
+        grants.set(token, { family, target: body.allowedTargets[0], jti, issuedAt, expiry })
         send({ token, expiresAt: new Date(expiry).toISOString() })
       } else if (path === "/auth/logout") {
         if (failLogout) return send({ error: { code: "fixture_outage" } }, 503)
         const family = active(body.sessionToken)
         if (!family) return deny("session_invalid")
+        detail = `clientId=${String(body.clientId)} revokeClient=${String(body.revokeClient)}`
         assert.equal(body.clientId, family.clientId); assert.equal(body.revokeClient, true); assert.equal(body.revokeMachine, undefined)
         metrics.logouts++; revoke(family); send(null)
       } else throw new Error("unexpected Cloud runtime/proxy path")
-    })().catch(error => { errors.push(error); response.writeHead(500); response.end() })
+    })().catch(error => { recordError("cloud", `${request.method ?? "?"} ${path}`, error, detail); response.writeHead(500); response.end() })
   })
   await new Promise<void>(resolve => api.listen(0, "127.0.0.1", resolve))
   const apiAddress = api.address(); assert.ok(apiAddress && typeof apiAddress === "object")
   relay.on("connection", socket => {
+    const socketId = ++socketSequence
     metrics.connections++
     socket.on("message", raw => {
+      if (closingSockets.has(socket) || socket.readyState !== WebSocket.OPEN) return
+      let frameKind = "unknown"
+      let detail = `socket=#${socketId}`
       try {
         const frame = JSON.parse(String(raw))
+        frameKind = typeof frame?.kind === "string" ? frame.kind : "unknown"
         if (frame.kind === "client_connect") {
+          const now = Date.now()
           const grant = grants.get(frame.auth_token)
-          assert.ok(grant && !grant.family.revoked && grant.expiry > Date.now())
+          detail = grant
+            ? `socket=#${socketId} jti=${grant.jti} issued=+${grant.issuedAt - startedAt}ms expiry=+${grant.expiry - startedAt}ms now=+${now - startedAt}ms remainingMs=${grant.expiry - now} revoked=${grant.family.revoked} target=${String(frame.target?.daemon_id)} expectedTarget=${grant.target}`
+            : `socket=#${socketId} grant=missing target=${String(frame.target?.daemon_id)}`
+          assert.ok(grant && !grant.family.revoked && grant.expiry > now, "client_connect must present an active unexpired grant")
           assert.equal(frame.target.daemon_id, grant.target)
           clearTimeout(expiries.get(socket))
-          expiries.set(socket, setTimeout(() => socket.close(), Math.max(0, grant.expiry-Date.now())))
+          expiries.set(socket, setTimeout(() => closeRelaySocket(socket), Math.max(0, grant.expiry - Date.now())))
           socketFamilies.set(socket, grant.family)
           socket.send(JSON.stringify({ kind: "client_connected", target: frame.target, daemon_public_key: daemon.publicKeyBase64 }))
         } else if (frame.kind === "client_request") {
+          detail = `socket=#${socketId} requestId=${String(frame.request_id)} hasFamily=${Boolean(socketFamilies.get(socket))}`
           assert.equal(createHash("sha256").update(frame.encrypted_request.sender_public_key).digest("hex"), socketFamilies.get(socket)!.key)
           daemon.decrypt(frame.encrypted_request)
           metrics.requests++
           socket.send(JSON.stringify({ kind: "client_response", request_id: frame.request_id, encrypted_response: daemon.encrypt(frame.encrypted_request.sender_public_key, JSON.stringify({ accepted: true })), error: null }))
         } else if (frame.kind === "client_subscribe") {
+          detail = `socket=#${socketId} requestId=${String(frame.request_id)} hasFamily=${Boolean(socketFamilies.get(socket))}`
           assert.equal(createHash("sha256").update(frame.client_public_key).digest("hex"), socketFamilies.get(socket)!.key)
           metrics.subscriptions++
           socket.send(JSON.stringify({ kind: "client_response", request_id: frame.request_id, encrypted_response: daemon.encrypt(frame.client_public_key, "null"), error: null }))
@@ -134,18 +182,23 @@ async function fixture(options: { accessLifetimeMs?: number; grantLifetimeMs?: n
           const stream = setInterval(() => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ kind: "client_event", subscription_id: frame.subscription_id, event_id: ++eventId, encrypted_event: daemon.encrypt(frame.client_public_key, JSON.stringify({ event: "runtime_notices", notices: [{ message: "continuing" }] })) })) }, 30)
           streams.add(stream); socket.once("close", () => clearInterval(stream))
         }
-      } catch (error) { errors.push(error); socket.terminate() }
+      } catch (error) { closingSockets.add(socket); recordError("relay", frameKind, error, detail); socket.terminate() }
     })
   })
-  return { apiUrl: `http://127.0.0.1:${apiAddress.port}`, metrics, paths, families,
+  return { apiUrl: `http://127.0.0.1:${apiAddress.port}`, relayUrl, metrics, paths, families, errors,
     setInvalidEnrollment: () => { invalidEnrollment = true }, setWrongKey: () => { wrongKey = true }, setFailLogout: (value: boolean) => { failLogout = value }, setSignedOut: () => { signedOut = true }, holdSignedOutAnswers: () => { let release!: () => void; holdSignedOut = new Promise<void>(resolve => { release = resolve }); return release }, revoke,
-    async close() {
+    async close(primaryError?: unknown) {
       for (const timer of expiries.values()) clearTimeout(timer)
       for (const timer of streams) clearInterval(timer)
       for (const socket of relay.clients) socket.terminate()
       await new Promise<void>(resolve => relay.close(() => resolve()))
       await new Promise<void>(resolve => api.close(() => resolve()))
-      assert.equal(errors.length, 0, "fixture must preserve the Cloud/relay contract")
+      if (primaryError !== undefined) {
+        if (errors.length === 0) return
+        const primaryText = primaryError instanceof Error ? primaryError.stack ?? primaryError.message : String(primaryError)
+        throw new Error(`test failed before close:\n${primaryText}\n\nfixture collected ${errors.length} Cloud/relay contract error(s):\n${formatErrors()}`, { cause: primaryError })
+      }
+      assert.equal(errors.length, 0, `fixture must preserve the Cloud/relay contract:\n${formatErrors()}`)
     },
   }
 }
@@ -162,6 +215,7 @@ test("detached client-only login survives process resume and several access/gran
   const root = await mkdtemp(join(tmpdir(), "kauth-detached-")), cloud = await fixture({ accessLifetimeMs: 11_200, grantLifetimeMs: 8_000 })
   const first = profile(root), notices: string[] = []
   const resumed = profile(root)
+  let testError: unknown
   try {
     const publicProfile = await first.client.login(cloud.apiUrl, verification => { notices.push(verification.userCode); assert.ok(!("deviceCode" in verification)) })
     assert.equal(publicProfile.machineId, undefined); assert.equal(publicProfile.kernelId, undefined)
@@ -197,13 +251,14 @@ test("detached client-only login survives process resume and several access/gran
     const stopped = events
     await new Promise(resolve => setTimeout(resolve, 100))
     assert.equal(events, stopped); assert.equal(cloud.metrics.connections, 2)
-  } finally { first.client.stop(); resumed.client.stop(); await cloud.close(); await rm(root, { recursive: true, force: true }) }
+  } catch (error) { testError = error; throw error } finally { first.client.stop(); resumed.client.stop(); await cloud.close(testError); await rm(root, { recursive: true, force: true }) }
 })
 
 test("MP-08 / MP-11: background client revocation remains explicit on later control requests", async () => {
   const root = await mkdtemp(join(tmpdir(), "kauth-background-revocation-")), cloud = await fixture()
   const terminal = profile(root)
   let deadline: ReturnType<typeof setTimeout> | undefined
+  let testError: unknown
   try {
     const linked = await terminal.client.login(cloud.apiUrl, () => {})
     let revoked!: () => void
@@ -217,10 +272,13 @@ test("MP-08 / MP-11: background client revocation remains explicit on later cont
     assert.equal(await terminal.store.load(), null)
     await assert.rejects(terminal.client.directory(), authCode("client_revoked"))
     await assert.rejects(terminal.client.issue("remote-a"), authCode("client_revoked"))
+  } catch (error) {
+    testError = error
+    throw error
   } finally {
     clearTimeout(deadline)
     terminal.client.stop()
-    await cloud.close()
+    await cloud.close(testError)
     await rm(root, { recursive: true, force: true })
   }
 })
@@ -229,6 +287,7 @@ test("MP-08 / MP-11 BY-03: a Cloud answer that the login ended signs this termin
   const root = await mkdtemp(join(tmpdir(), "kauth-signed-out-")), cloud = await fixture()
   const terminal = profile(root)
   let revoked = 0
+  let testError: unknown
   try {
     await terminal.client.login(cloud.apiUrl, () => {})
     await terminal.client.resume(() => { revoked++ })
@@ -239,9 +298,12 @@ test("MP-08 / MP-11 BY-03: a Cloud answer that the login ended signs this termin
     assert.equal(revoked, 1)
     await assert.rejects(terminal.client.directory(), error => error instanceof CloudClientAuthError)
     assert.equal(revoked, 1)
+  } catch (error) {
+    testError = error
+    throw error
   } finally {
     terminal.client.stop()
-    await cloud.close()
+    await cloud.close(testError)
     await rm(root, { recursive: true, force: true })
   }
 })
@@ -250,6 +312,7 @@ test("MP-08 / MP-11 BY-03: a late signed-out answer for an old login cannot clea
   const root = await mkdtemp(join(tmpdir(), "kauth-signed-out-stale-")), cloud = await fixture()
   const terminal = profile(root)
   let revoked = 0
+  let testError: unknown
   try {
     await terminal.client.login(cloud.apiUrl, () => {})
     await terminal.client.resume(() => { revoked++ })
@@ -265,9 +328,12 @@ test("MP-08 / MP-11 BY-03: a late signed-out answer for an old login cannot clea
     assert.equal(revoked, 0)
     await terminal.store.clear({ loginId: old.loginId })
     assert.equal((await terminal.store.load())?.accessToken, "synthetic-fresh-access", "a clear bound to the old login leaves the new one")
+  } catch (error) {
+    testError = error
+    throw error
   } finally {
     terminal.client.stop()
-    await cloud.close()
+    await cloud.close(testError)
     await rm(root, { recursive: true, force: true })
   }
 })
@@ -276,6 +342,7 @@ test("MP-08 / MP-11 BY-03: a profile another terminal signed out is noticed on t
   const root = await mkdtemp(join(tmpdir(), "kauth-signed-out-elsewhere-")), cloud = await fixture()
   const terminal = profile(root)
   let revoked = 0
+  let testError: unknown
   try {
     await terminal.client.login(cloud.apiUrl, () => {})
     await terminal.client.resume(() => { revoked++ })
@@ -284,9 +351,12 @@ test("MP-08 / MP-11 BY-03: a profile another terminal signed out is noticed on t
     assert.equal(await terminal.client.profile(), null)
     assert.equal(await terminal.client.profile(), null)
     assert.equal(revoked, 1)
+  } catch (error) {
+    testError = error
+    throw error
   } finally {
     terminal.client.stop()
-    await cloud.close()
+    await cloud.close(testError)
     await rm(root, { recursive: true, force: true })
   }
 })
@@ -295,6 +365,7 @@ test("MP-08 / MP-11: missing active client authority settles revocation before t
   const root = await mkdtemp(join(tmpdir(), "kauth-revocation-race-")), cloud = await fixture()
   const terminal = profile(root)
   let revoked = 0
+  let testError: unknown
   try {
     await terminal.client.login(cloud.apiUrl, () => {})
     await terminal.client.resume(() => { revoked++ })
@@ -304,9 +375,12 @@ test("MP-08 / MP-11: missing active client authority settles revocation before t
     await assert.rejects(terminal.client.directory(), authCode("client_revoked"))
     await assert.rejects(terminal.client.issue("remote-a"), authCode("client_revoked"))
     assert.equal(revoked, 1)
+  } catch (error) {
+    testError = error
+    throw error
   } finally {
     terminal.client.stop()
-    await cloud.close()
+    await cloud.close(testError)
     await rm(root, { recursive: true, force: true })
   }
 })
@@ -314,6 +388,7 @@ test("MP-08 / MP-11: missing active client authority settles revocation before t
 test("detached profiles are independent; logout waits for acknowledgement and cannot revoke kernels", async () => {
   const root = await mkdtemp(join(tmpdir(), "kauth-detached-profiles-")), cloud = await fixture()
   const a = profile(join(root, "a")), b = profile(join(root, "b"))
+  let testError: unknown
   try {
     const first = await a.client.login(cloud.apiUrl, () => {})
     const second = await b.client.login(cloud.apiUrl, () => {})
@@ -328,12 +403,13 @@ test("detached profiles are independent; logout waits for acknowledgement and ca
     assert.equal(cloud.metrics.logouts, 1)
     assert.ok(cloud.families.get(first.clientId!)!.revoked && !cloud.families.get(second.clientId!)!.revoked)
     await b.client.directory()
-  } finally { a.client.stop(); b.client.stop(); await cloud.close(); await rm(root, { recursive: true, force: true }) }
+  } catch (error) { testError = error; throw error } finally { a.client.stop(); b.client.stop(); await cloud.close(testError); await rm(root, { recursive: true, force: true }) }
 })
 
 test("detached bootstrap denies profile account conflicts and grants bound to another key", async () => {
   const root = await mkdtemp(join(tmpdir(), "kauth-detached-negative-")), cloud = await fixture()
   const a = profile(join(root, "a")), conflicting = profile(join(root, "conflict")), invalid = profile(join(root, "invalid"))
+  let testError: unknown
   try {
     await assert.rejects(conflicting.client.login(cloud.apiUrl, () => {}, "other-account"), authCode("profile_conflict"))
     assert.equal(await conflicting.store.load(), null); assert.equal(cloud.metrics.logouts, 1)
@@ -345,7 +421,7 @@ test("detached bootstrap denies profile account conflicts and grants bound to an
     cloud.setInvalidEnrollment()
     await assert.rejects(invalid.client.login(cloud.apiUrl, () => {}), authCode("invalid_client_enrollment"))
     assert.equal(await invalid.store.load(), null)
-  } finally { a.client.stop(); conflicting.client.stop(); invalid.client.stop(); await cloud.close(); await rm(root, { recursive: true, force: true }) }
+  } catch (error) { testError = error; throw error } finally { a.client.stop(); conflicting.client.stop(); invalid.client.stop(); await cloud.close(testError); await rm(root, { recursive: true, force: true }) }
 })
 
 
@@ -355,6 +431,7 @@ test("Cloud pairing bootstrap uses the receiving client profile and refuses a fo
   process.env.CHARIOX_HOME = root
   const identity = createCliRelayIdentityStore().getOrCreate()
   const client = new CloudClient()
+  let testError: unknown
   try {
     await assert.rejects(issueCloudPairingBootstrapToken("ws://fixture", "remote-a", identity), authCode("login_required"))
     const publicProfile = await client.login(cloud.apiUrl, () => {})
@@ -367,9 +444,96 @@ test("Cloud pairing bootstrap uses the receiving client profile and refuses a fo
     assert.equal(payload.public_key_thumbprint, identity.publicKeyThumbprint)
     assert.equal(cloud.metrics.grants, 1)
     assert.equal(cloud.metrics.starts, 1)
+  } catch (error) {
+    testError = error
+    throw error
   } finally {
     client.stop()
     if (previous === undefined) delete process.env.CHARIOX_HOME; else process.env.CHARIOX_HOME = previous
-    await cloud.close(); await rm(root, { recursive: true, force: true })
+    await cloud.close(testError); await rm(root, { recursive: true, force: true })
+  }
+})
+
+test("stand-in relay ignores frames after revoke begins closing a socket while still rejecting revoked or expired grants on open sockets", async () => {
+  const root = await mkdtemp(join(tmpdir(), "kauth-standin-close-race-")), cloud = await fixture({ grantLifetimeMs: 600 })
+  const terminal = profile(root)
+  const openSocket = async (token: string) => {
+    const socket = new WebSocket(cloud.relayUrl)
+    await new Promise<void>((resolve, reject) => { socket.once("open", resolve); socket.once("error", reject) })
+    const connected = new Promise<void>((resolve, reject) => {
+      socket.once("message", raw => {
+        const frame = JSON.parse(String(raw))
+        if (frame.kind === "client_connected") resolve()
+        else reject(new Error(`unexpected relay frame: ${String(raw)}`))
+      })
+      socket.once("close", () => reject(new Error("relay closed before client_connected")))
+    })
+    socket.send(JSON.stringify({ kind: "client_connect", auth_token: token, target: { daemon_id: "remote-a" } }))
+    await connected
+    return socket
+  }
+  let testError: unknown
+  try {
+    const linked = await terminal.client.login(cloud.apiUrl, () => {})
+    const firstGrant = await terminal.client.issue("remote-a")
+    const renewedGrant = await terminal.client.issue("remote-a")
+    const existing = await openSocket(firstGrant.token)
+    const existingClosed = new Promise<void>(resolve => existing.once("close", () => resolve()))
+    // Mirror the real race: revoke begins closing the existing socket while an in-flight
+    // client_connect for a grant issued before revoke is already on the wire.
+    cloud.revoke(cloud.families.get(linked.clientId!)!)
+    existing.send(JSON.stringify({ kind: "client_connect", auth_token: renewedGrant.token, target: { daemon_id: "remote-a" } }))
+    await existingClosed
+    assert.equal(cloud.errors.length, 0, "closing socket must ignore post-revoke in-flight frames like apps/relay")
+
+    // A new open socket presenting that revoked grant must still fail the contract with diagnostics.
+    const lateSocket = new WebSocket(cloud.relayUrl)
+    await new Promise<void>((resolve, reject) => { lateSocket.once("open", resolve); lateSocket.once("error", reject) })
+    const lateClosed = new Promise<void>(resolve => lateSocket.once("close", () => resolve()))
+    lateSocket.send(JSON.stringify({ kind: "client_connect", auth_token: renewedGrant.token, target: { daemon_id: "remote-a" } }))
+    await lateClosed
+    assert.equal(cloud.errors.length, 1)
+    assert.equal(cloud.errors[0]!.source, "relay")
+    assert.equal(cloud.errors[0]!.operation, "client_connect")
+    assert.match(cloud.errors[0]!.detail ?? "", /jti=grant-2 .*revoked=true/)
+
+    // An open socket presenting an expired grant for an active family must also still fail the contract.
+    const second = profile(join(root, "second"))
+    try {
+      await second.client.login(cloud.apiUrl, () => {})
+      const expiringGrant = await second.client.issue("remote-a")
+      await new Promise(resolve => setTimeout(resolve, 650))
+      const expiredSocket = new WebSocket(cloud.relayUrl)
+      await new Promise<void>((resolve, reject) => { expiredSocket.once("open", resolve); expiredSocket.once("error", reject) })
+      const expiredClosed = new Promise<void>(resolve => expiredSocket.once("close", () => resolve()))
+      expiredSocket.send(JSON.stringify({ kind: "client_connect", auth_token: expiringGrant.token, target: { daemon_id: "remote-a" } }))
+      await expiredClosed
+      assert.equal(cloud.errors.length, 2)
+      assert.equal(cloud.errors[1]!.source, "relay")
+      assert.equal(cloud.errors[1]!.operation, "client_connect")
+      assert.match(cloud.errors[1]!.detail ?? "", /jti=grant-3 .*remainingMs=-(?:\d+)|jti=grant-3 .*remainingMs=0\b/)
+      assert.match(cloud.errors[1]!.detail ?? "", /revoked=false/)
+    } finally {
+      second.client.stop()
+    }
+  } catch (error) {
+    testError = error
+    throw error
+  } finally {
+    terminal.client.stop()
+    if (testError === undefined) {
+      const primary = new Error("primary test assertion")
+      await assert.rejects(
+        () => cloud.close(primary),
+        error => error instanceof Error
+          && error.cause === primary
+          && error.message.includes("primary test assertion")
+          && error.message.includes("relay client_connect")
+          && error.message.includes("revoked=true"),
+      )
+    } else {
+      await cloud.close(testError)
+    }
+    await rm(root, { recursive: true, force: true })
   }
 })

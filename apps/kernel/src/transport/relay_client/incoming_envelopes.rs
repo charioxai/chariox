@@ -529,7 +529,8 @@ async fn handle_parsed_incoming_envelope_inner(
             let router = Arc::clone(router);
             let state = Arc::clone(state);
             tokio::spawn(async move {
-                if let Err(error) = handle_daemon_peer_event(
+                if let Err(error) = super::peer_events::receive_event(
+                    true,
                     &router,
                     &state,
                     &from_daemon_id,

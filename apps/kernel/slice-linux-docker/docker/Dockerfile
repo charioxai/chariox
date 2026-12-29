@@ -77,6 +77,7 @@ ARG CARGO_PROFILE_RELEASE_OPT_LEVEL=3
 ARG CHARIOX_RUNTIME_BUILD_PROFILE=release
 ARG CHARIOX_CARGO_BUILD_JOBS=1
 ARG CHARIOX_SOURCE_COMMIT=""
+ARG CHARIOX_RELEASE_VERSION=""
 RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-codecs \
   && case "$CHARIOX_CARGO_BUILD_JOBS" in 1|2) ;; *) echo "Cargo jobs must be 1 or 2" >&2; exit 2 ;; esac \
   && if [ -n "$CHARIOX_SOURCE_COMMIT" ]; then \
@@ -88,6 +89,12 @@ RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-c
     else \
       unset CHARIOX_SOURCE_COMMIT; \
     fi \
+  && if [ -n "$CHARIOX_RELEASE_VERSION" ]; then \
+      { [ "$(printf '%s' "$CHARIOX_RELEASE_VERSION" | wc -l)" -eq 0 ] && printf '%s\n' "$CHARIOX_RELEASE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; } || { echo "CHARIOX_RELEASE_VERSION must be a semantic version" >&2; exit 2; }; \
+      export CHARIOX_RELEASE_VERSION; \
+    else \
+      unset CHARIOX_RELEASE_VERSION; \
+    fi \
   && if [ "$CHARIOX_PREBUILT_RUNTIME" = "1" ]; then \
       test -x /opt/chariox-prebuilt/chariox-kernel \
       && test -x /opt/chariox-prebuilt/chariox-relay \
@@ -97,10 +104,20 @@ RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-c
         && [ "$actual_commit" = "$CHARIOX_SOURCE_COMMIT" ] \
         || { echo "prebuilt chariox-kernel --source-commit ($actual_commit) did not match CHARIOX_SOURCE_COMMIT ($CHARIOX_SOURCE_COMMIT)" >&2; exit 2; }; \
       fi \
+      && if [ -n "${CHARIOX_RELEASE_VERSION:-}" ]; then \
+        actual_version="$(/opt/chariox-prebuilt/chariox-kernel --version)" \
+        && [ "$actual_version" = "chariox-kernel $CHARIOX_RELEASE_VERSION" ] \
+        || { echo "prebuilt chariox-kernel --version ($actual_version) did not match CHARIOX_RELEASE_VERSION ($CHARIOX_RELEASE_VERSION)" >&2; exit 2; }; \
+      fi \
       && install -m 0755 /opt/chariox-prebuilt/chariox-kernel /opt/chariox-runtime-bin/chariox-kernel \
       && install -m 0755 /opt/chariox-prebuilt/chariox-relay /opt/chariox-runtime-bin/chariox-relay \
       && if [ -e /opt/chariox-prebuilt/chariox ]; then \
         bash apps/kernel/slice-linux-docker/docker/check-prebuilt-glibc.sh /opt/chariox-prebuilt/chariox \
+        && if [ -n "${CHARIOX_RELEASE_VERSION:-}" ]; then \
+          actual_cli_version="$(/opt/chariox-prebuilt/chariox --version)" \
+          && [ "$actual_cli_version" = "chariox $CHARIOX_RELEASE_VERSION" ] \
+          || { echo "prebuilt chariox --version ($actual_cli_version) did not match CHARIOX_RELEASE_VERSION ($CHARIOX_RELEASE_VERSION)" >&2; exit 2; }; \
+        fi \
         && install -m 0755 /opt/chariox-prebuilt/chariox /opt/chariox-runtime-bin/chariox; \
       fi \
       && if [ -f /opt/chariox-prebuilt/libavcodec.so.61 ] && [ -f /opt/chariox-prebuilt/libavutil.so.59 ]; then \
@@ -150,6 +167,11 @@ RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-c
         || { echo "built chariox-kernel --source-commit ($actual_commit) did not match CHARIOX_SOURCE_COMMIT ($CHARIOX_SOURCE_COMMIT)" >&2; exit 2; }; \
         printf '%s\n' "$actual_commit" > "target/$profile_dir/chariox-kernel.source-commit"; \
       fi \
+      && expected_release_version="${CHARIOX_RELEASE_VERSION:-$(awk -F '"' '/^version = / {print $2; exit}' apps/kernel/Cargo.toml)}" \
+      && actual_version="$("target/$profile_dir/chariox-kernel" --version)" \
+      && { [ "$actual_version" = "chariox-kernel $expected_release_version" ] \
+        || { echo "built chariox-kernel --version ($actual_version) did not match expected release version (chariox-kernel $expected_release_version)" >&2; exit 2; }; } \
+      && printf '%s\n' "$expected_release_version" > "target/$profile_dir/chariox-kernel.release-version" \
       && install -m 0755 "target/$profile_dir/chariox-kernel" /opt/chariox-runtime-bin/chariox-kernel \
       && install -m 0755 "target/$profile_dir/chariox-relay" /opt/chariox-runtime-bin/chariox-relay \
       && install -m 0644 /opt/chariox-display-codecs/lib/libavcodec.so.61 /opt/chariox-runtime-lib/chariox/display-codecs/libavcodec.so.61 \
@@ -166,10 +188,14 @@ FROM node:22.17.1-bookworm@sha256:37ff334612f77d8f999c10af8797727b731629c26f2e83
 # The artifact builder supplies the full, immutable repository checkout.
 # Slice image builds consume the resulting prebuilt CLI from their signed context.
 ARG TARGETARCH
+ARG CHARIOX_RELEASE_VERSION=""
 WORKDIR /opt/chariox-source
 RUN npm install --global bun@1.4.2 pnpm@9.15.0
 RUN --mount=type=bind,from=cli-source,target=/src \
-    case "${TARGETARCH:-$(uname -m)}" in \
+    if [ -n "$CHARIOX_RELEASE_VERSION" ]; then \
+      { [ "$(printf '%s' "$CHARIOX_RELEASE_VERSION" | wc -l)" -eq 0 ] && printf '%s\n' "$CHARIOX_RELEASE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; } || { echo "CHARIOX_RELEASE_VERSION must be a semantic version" >&2; exit 2; }; \
+    fi \
+    && case "${TARGETARCH:-$(uname -m)}" in \
       amd64|x86_64) cli_target="linux-x64"; expected_e_machine=62 ;; \
       arm64|aarch64) cli_target="linux-arm64"; expected_e_machine=183 ;; \
       *) echo "unsupported CLI target architecture: ${TARGETARCH:-$(uname -m)}" >&2; exit 2 ;; \
@@ -177,16 +203,19 @@ RUN --mount=type=bind,from=cli-source,target=/src \
     && cp -a /src/. . \
     && pnpm install --frozen-lockfile \
     && pnpm --filter @chariox/cli run build \
-    && version="$(awk -F '"' '/^version = / {print $2; exit}' apps/kernel/Cargo.toml)" \
+    && version="${CHARIOX_RELEASE_VERSION:-$(awk -F '"' '/^version = / {print $2; exit}' apps/kernel/Cargo.toml)}" \
     && bun apps/cli/scripts/compile.mjs --target "$cli_target" --outfile /out/chariox --version "$version" \
     && node -e 'const fs=require("fs");const b=fs.readFileSync("/out/chariox");if(b.subarray(0,4).toString("hex")!=="7f454c46"||b.readUInt16LE(18)!==Number(process.argv[1])){console.error("unexpected CLI ELF machine:", b.readUInt16LE(18), "expected:", process.argv[1]);process.exit(1)}' "$expected_e_machine" \
-    && test "$(/out/chariox --version)" = "chariox $version"
+    && test "$(/out/chariox --version)" = "chariox $version" \
+    && printf '%s\n' "$version" > /out/chariox.release-version
 
 FROM scratch AS managed-release-artifacts
 COPY --from=cli-builder /out/chariox /chariox
+COPY --from=cli-builder /out/chariox.release-version /chariox.release-version
 COPY --from=rust-builder /opt/chariox-source/target/release/chariox-kernel /chariox-kernel
 # Recorded by running the kernel inside this Linux build, so the caller never executes the Linux binary.
 COPY --from=rust-builder /opt/chariox-source/target/release/chariox-kernel.source-commit /chariox-kernel.source-commit
+COPY --from=rust-builder /opt/chariox-source/target/release/chariox-kernel.release-version /chariox-kernel.release-version
 COPY --from=rust-builder /opt/chariox-source/target/release/chariox-managed-bootstrap /chariox-managed-bootstrap
 COPY --from=rust-builder /opt/chariox-source/target/release/chariox-relay /chariox-relay
 COPY --from=rust-builder /opt/chariox-source/target/release/chariox-app-package /chariox-app-package

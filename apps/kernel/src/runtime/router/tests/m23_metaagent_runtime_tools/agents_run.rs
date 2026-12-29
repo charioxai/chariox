@@ -453,7 +453,7 @@ async fn blocked_caller_waits_on_workers(label: &'static str, who: &'static str)
         let (labels, waiting_on) = read_waits(&world, &caller).await;
         assert_eq!(labels, vec!["sub-agent w1", "sub-agent w2"]);
         let waiting_on = waiting_on.expect("the caller waits on something");
-        assert_eq!(waiting_on.kind, AgentWaitKind::Source, "{waiting_on:?}");
+        assert_eq!(waiting_on.kind, AgentWaitKind::SubAgent, "{waiting_on:?}");
         assert_eq!(waiting_on.detail, "sub-agent w1");
 
         world

@@ -4,6 +4,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { createStore } from "../store.js"
 import type { AgentsState, AgentSummary } from "../navigator/agents-store.js"
+import type { AssistantsState } from "../navigator/assistants-store.js"
 import type { KernelItem, KernelsState } from "../navigator/kernels-store.js"
 import { kernelId } from "../navigator/test-support.js"
 import type { AgentRef } from "../prompt-target.js"
@@ -328,4 +329,88 @@ test("UX-STOP-TURN row 868 a view that takes no action on a changed scope gets a
   assert.deepEqual(h.said(), ["what this agent is doing changed again before the machine took the Stop, so nothing was stopped"])
   h.list(true)
   assert.equal(h.said().length, 1, "it stays while the turn runs")
+})
+
+test("row 2951 an Assistant absent from the Room list clears accepted on idle and allows Stop on fresh prompts (2nd, 3rd, and on another machine)", async () => {
+  const k2 = kernelId("k2")
+  const asst1: AgentRef = { kernelId: k1, sessionId: "hidden-1", agentId: "helper-1" }
+  const asst2: AgentRef = { kernelId: k2, sessionId: "hidden-1", agentId: "helper-1" }
+  const agents = createStore<AgentsState>({})
+  const assistants = createStore<AssistantsState>({
+    [k1]: [{ assistant_id: "a1", name: "Alpha", provider: "claude", is_default: true, thread: { session_id: "hidden-1", agent_id: "helper-1" }, created_at_ms: 1, activity: "working" }],
+    [k2]: [{ assistant_id: "a2", name: "Remote", provider: "claude", is_default: true, thread: { session_id: "hidden-1", agent_id: "helper-1" }, created_at_ms: 2, activity: "working" }],
+  })
+  const kernels = createStore<KernelsState>({
+    order: [k1, k2],
+    byId: { [k1]: kernelItem(true), [k2]: { ...kernelItem(true), id: k2, name: "Kernel two" } },
+  })
+  const failures = createStore<readonly PromptFailure[]>([])
+  const pending = createStore<readonly PendingUserPrompt[]>([])
+  const requests: { readonly agent: AgentRef; readonly resolve: (receipt: Receipt) => void }[] = []
+  const activeByKernel: Record<string, { id: string; status: string } | null> = { [k1]: { id: "p-1", status: "Cancelling" }, [k2]: { id: "r-1", status: "Cancelling" } }
+  const stops = startStopTurns({
+    request: agent => new Promise<Receipt>(resolve => { requests.push({ agent, resolve }) }),
+    prompts: {
+      failures, pending,
+      activePrompt: async agent => activeByKernel[agent.kernelId] ?? null,
+      fail: failure => failures.update(rows => [...rows, failure]),
+      dismissFailure: (agent, action) => failures.update(rows => rows.filter(row => !(row.agent.kernelId === agent.kernelId && row.agent.agentId === agent.agentId && (action === undefined || row.action === action)))),
+    },
+    agents, assistants, kernels,
+    schedule: () => () => {},
+    ends: createStore({}),
+  })
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve))
+  const phase = (agent: AgentRef) => stopTurnOf(stops.turns.get(), agent)?.phase ?? null
+  const setActivity = (k: typeof k1, activity: "working" | "idle") => assistants.update(state => ({
+    ...state,
+    [k]: state[k]!.map(row => ({ ...row, activity })),
+  }))
+
+  // 1st Stop on k1: accepted while assistant still working, clears as soon as assistant becomes idle.
+  stops.stop(asst1, turnOnlyStop)
+  requests[0]!.resolve({ startedNext: false, cancelledPromptId: "p-1" })
+  await flush()
+  assert.equal(phase(asst1), "accepted")
+  setActivity(k1, "idle")
+  await flush()
+  assert.equal(phase(asst1), null, "idle assistant clears accepted so fresh prompt can be stopped")
+
+  // 2nd prompt & Stop on k1 (fresh prompt starts working, Stop works again; clears via successor without idle snapshot).
+  activeByKernel[k1] = { id: "p-2", status: "Cancelling" }
+  setActivity(k1, "working")
+  stops.stop(asst1, turnOnlyStop)
+  assert.equal(requests.length, 2, "2nd Stop is sent for fresh prompt")
+  requests[1]!.resolve({ startedNext: false, cancelledPromptId: "p-2" })
+  await flush()
+  assert.equal(phase(asst1), "accepted")
+  activeByKernel[k1] = { id: "p-3", status: "Running" }
+  setActivity(k1, "working")
+  await flush()
+  assert.equal(phase(asst1), null, "successor on working assistant clears accepted")
+
+  // 3rd Stop on k1.
+  activeByKernel[k1] = { id: "p-3", status: "Cancelling" }
+  stops.stop(asst1, turnOnlyStop)
+  assert.equal(requests.length, 3, "3rd Stop is sent")
+  requests[2]!.resolve({ startedNext: false, cancelledPromptId: "p-3" })
+  await flush()
+  setActivity(k1, "idle")
+  await flush()
+  assert.equal(phase(asst1), null)
+
+  // Assistant on another machine (k2) with identical hidden thread id clears independently while k1 stays working.
+  setActivity(k1, "working")
+  stops.stop(asst2, turnOnlyStop)
+  requests[3]!.resolve({ startedNext: false, cancelledPromptId: "r-1" })
+  await flush()
+  assert.equal(phase(asst2), "accepted")
+  setActivity(k2, "idle")
+  await flush()
+  assert.equal(phase(asst2), null, "remote assistant clears accepted independently of k1")
+  activeByKernel[k2] = { id: "r-2", status: "Running" }
+  setActivity(k2, "working")
+  stops.stop(asst2, turnOnlyStop)
+  assert.equal(requests.length, 5, "remote assistant accepts Stop on its fresh prompt")
+  stops.close()
 })

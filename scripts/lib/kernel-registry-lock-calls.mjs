@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { closing, inside, lineOf } from './rust-scan.mjs'
 
 const processResources = 'apps/kernel/base/src/runtime/process_resources.rs'

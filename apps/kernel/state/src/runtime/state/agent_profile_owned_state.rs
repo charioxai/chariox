@@ -75,6 +75,74 @@ pub struct ValidatedAgentProfile {
 }
 
 impl KernelRuntimeOwnedState {
+    /// Covers belong to the old process. Report only public identifiers,
+    /// without copying access files or keys.
+    pub(super) fn terminate_run_for_profile_change(
+        &self,
+        session_id: &str,
+        run_id: &str,
+    ) -> Result<crate::provider::RuntimeProviderRun, DaemonError> {
+        use crate::durable_state::agent_lifecycle::{occurrence, Operation};
+
+        let jobs: Vec<_> = self
+            .kernel_access
+            .lock()
+            .expect("access state poisoned")
+            .reach_covered_jobs
+            .get(run_id)
+            .into_iter()
+            .flatten()
+            .map(|job| job.name.clone())
+            .collect();
+        let ended = self
+            .provider_store
+            .terminate_run_provider_only(session_id, run_id)?
+            .into_run();
+        // Provider process cleanup runs off the request path. Revoke covers
+        // synchronously once termination succeeds, even if PTY removal stalls.
+        let processes = self
+            .provider_process_tracking
+            .write()
+            .agent_covered
+            .remove(run_id)
+            .unwrap_or_default();
+        let pids: Vec<_> = processes
+            .iter()
+            .filter(|p| !p.exited())
+            .map(|p| p.pid)
+            .collect();
+        if let Some(agent_id) = ended
+            .agent_instance_id()
+            .filter(|_| !pids.is_empty() || !jobs.is_empty())
+        {
+            let event = occurrence(
+                session_id,
+                agent_id,
+                "kernel-access",
+                &format!("access-ended-{run_id}"),
+                "access_ended",
+                serde_json::json!({
+                    "summary": "Your provider settings changed. These processes and jobs lost kernel access. Check which still need it before using chariox access cover again.",
+                    "pids": pids,
+                    "jobs": jobs,
+                }),
+            );
+            // The run has already ended. A failed notice must not interrupt
+            // removal of its process or leave a stale active-run pointer.
+            if let Err(error) = self
+                .durable_state_store
+                .agent_lifecycle(Operation::Occur(event))
+            {
+                crate::logging::warn_with_fields(
+                    "daemon.provider",
+                    "could not save the notice that kernel access ended after a profile change",
+                    serde_json::json!({"provider_run_id": run_id, "error": error.to_string()}),
+                );
+            }
+        }
+        Ok(ended)
+    }
+
     /// MP-08 / MP-10 / MP-11: selections and resolved run identities compare in
     /// the same namespace before deciding whether a native session survives.
     pub fn agent_profile_source_account(&self, agent: &crate::agent::AgentInstance) -> String {
@@ -310,13 +378,11 @@ impl KernelRuntimeOwnedState {
                     crate::provider::ProviderRunState::Starting
                     | crate::provider::ProviderRunState::Running
                     | crate::provider::ProviderRunState::Parked => {
-                        let outcome = self
-                            .provider_store
-                            .terminate_run_provider_only(session_id, run.id())?;
-                        let ended_id = outcome.run().id().to_string();
+                        let ended = self.terminate_run_for_profile_change(session_id, run.id())?;
+                        let ended_id = ended.id().to_string();
                         terminated_run_ids.push(ended_id.clone());
                         self.clear_active_provider_run_session_pointer(session_id, &ended_id)?;
-                        self.provider_run_projection.update(outcome.into_run());
+                        self.provider_run_projection.update(ended);
                     }
                     crate::provider::ProviderRunState::Ended => {
                         self.provider_store.clear_runtime(run.id());
@@ -450,7 +516,7 @@ impl KernelRuntimeOwnedState {
             };
             self.persist_agent_profile_record(&updated)?;
             let _ = self.session_snapshot(session_id);
-            self.record_notice_for_agent(
+            self.record_error_notice_for_agent(
                 session_id,
                 None,
                 Some(agent_id),

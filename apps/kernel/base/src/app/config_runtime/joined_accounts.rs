@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 1900: one person's accounts on this kernel become one. Looking changes nothing.
 //! The order makes a copy and is noted; the next start carries it out before anybody can
 //! connect, so nothing runs during the change. Accounts of two people are never joined.

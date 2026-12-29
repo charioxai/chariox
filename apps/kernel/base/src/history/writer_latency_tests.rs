@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Queue policy and worker release; absolute latency belongs to the live drill.
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};

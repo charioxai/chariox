@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Emergency numbers and the numbers a person may dial.
 //!
 //! An agent never dials an emergency number; the person's own call to one is never blocked. The SIM of the

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Namespace routing on the worker's one existing SDK channel. Identity and
 //! data descriptors come from the actual process, never from request fields.
 use super::{

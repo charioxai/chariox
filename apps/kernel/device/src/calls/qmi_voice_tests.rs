@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Focused unit tests for direct Qualcomm QMI VOICE incoming-call rejection (Row 1289).
 
 use std::collections::BTreeMap;

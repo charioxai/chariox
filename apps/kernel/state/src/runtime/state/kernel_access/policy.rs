@@ -77,6 +77,18 @@ impl KernelRuntimeState {
         grant_id: &str,
         request: &LocalDaemonRequest,
     ) -> Result<(), DaemonError> {
+        self.gateway_policy(grant_id, request)?;
+        if grant_id.starts_with(super::reach::REACH_PREFIX) {
+            self.check_reach_lock(grant_id, request)?;
+        }
+        Ok(())
+    }
+
+    fn gateway_policy(
+        &self,
+        grant_id: &str,
+        request: &LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
         if carries_passkey(request) {
             return Err(Refusal::HumanOnly.error());
         }
@@ -108,7 +120,7 @@ impl KernelRuntimeState {
             return Err(refusal.error());
         }
         if grant_id.starts_with(super::reach::REACH_PREFIX) {
-            return self.authorize_reach_request(grant_id, request);
+            return self.authorize_reach_request_policy(grant_id, request);
         }
         let owner = if grant_id.starts_with("sudo:") {
             self.sudo_window_bound(grant_id)?.owner_user_id
@@ -194,6 +206,58 @@ impl KernelRuntimeState {
         request: &LocalDaemonRequest,
     ) -> Result<(), DaemonError> {
         self.authorize_reach_request_policy(id, request)?;
+        self.check_reach_lock(id, request)
+    }
+
+    /// The phone answers for this call alone. Recheck authority without asking
+    /// the nonwaiting entry point to spend a second approval on the same action.
+    pub async fn wait_and_authorize_reach(
+        &self,
+        id: &str,
+        request: &LocalDaemonRequest,
+        gateway: bool,
+    ) -> Result<(), DaemonError> {
+        let check = || {
+            if gateway {
+                self.gateway_policy(id, request)?;
+            } else {
+                self.authorize_reach_request_policy(id, request)?;
+            }
+            self.reach_for_id(id)
+                .ok_or_else(|| error("reach ended: the agent's run is no longer live"))
+        };
+        let caller = check()?;
+        if !crate::runtime::state::locked_turn::request_waits(request) {
+            return Ok(());
+        }
+        let room = self
+            .reach_agent_session_id(&caller.agent_id)
+            .ok_or_else(|| error("the agent no longer has a Room"))?;
+        let turn = self.active_spoken_prompt(&room, &caller.agent_id);
+        let origin = if let Some(prompt) = &turn {
+            self.hold_spoken_action(&room, &caller.agent_id, prompt)
+                .await?
+        } else {
+            None
+        };
+        let current = check()?;
+        if caller.agent_id != current.agent_id
+            || caller.run_id != current.run_id
+            || caller.owner_user_id != current.owner_user_id
+            || self.reach_agent_session_id(&current.agent_id).as_ref() != Some(&room)
+            || self.active_spoken_prompt(&room, &current.agent_id) != turn
+        {
+            return Err(error(
+                "the agent or turn changed while waiting for the phone",
+            ));
+        }
+        if let Some(prompt) = turn {
+            self.check_spoken_action(&prompt, origin.as_deref())?;
+        }
+        Ok(())
+    }
+
+    fn check_reach_lock(&self, id: &str, request: &LocalDaemonRequest) -> Result<(), DaemonError> {
         let caller = self
             .reach_for_id(id)
             .ok_or_else(|| error("reach ended: the agent's run is no longer live"))?;

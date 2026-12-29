@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A PTY that outlives one kernel program: its reader can be held at a chunk
 //! boundary for a hot reload, and the next program adopts the master and the
 //! child it inherited.

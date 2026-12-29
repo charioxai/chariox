@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The code and message an App tool call's caller sees when it fails, the same
 //! for a view and for an agent: the App's own error passes through; a result
 //! that breaks the tool's declared output, a missed call deadline, a worker

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 /* MP-08/MP-10/MP-11: native software stripes with identical input/output
  * masking gates. Codec dependencies remain private until admitted delivery. */
 #ifndef _GNU_SOURCE

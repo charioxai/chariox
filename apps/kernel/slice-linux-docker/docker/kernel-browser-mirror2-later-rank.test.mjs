@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Regression tests for serializeTree's `later` queue ranking invariant (flushThen / reprioritize / hasInBand / Row 2134).
 import test from 'node:test';
 import assert from 'node:assert/strict';

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Workflow completion, cancellation, and failure state transitions.
 //!
 //! This module owns provider-turn settlement for workflow prompts, completion snapshots,
@@ -493,9 +496,7 @@ impl KernelRuntimeOwnedState {
                     provider_run_id,
                     self.attachment_store
                         .list_session_attachment_ids(session_id),
-                    format!(
-                        "Workflow run `{workflow_run_id}` failed after provider turn failure: {provider_diagnostic}"
-                    ),
+                    format!("Workflow failed after a turn error: {provider_diagnostic}"),
                 );
                 self.workflow_maybe_start_next_queued_prompt(session_id);
                 return Ok(WorkflowPromptDispatches::default());
@@ -576,8 +577,8 @@ impl KernelRuntimeOwnedState {
                 provider_run_id.map(str::to_string),
                 crate::history::RuntimeNoticeKind::Error,
                 format!(
-                    "Workflow run `{workflow_run_id}` failed handoff validation on edge `{}`: {}",
-                    failure.edge_id, failure.message
+                    "The workflow stopped: a step's result could not be passed on: {}",
+                    failure.message
                 ),
             ));
         }
@@ -596,7 +597,7 @@ impl KernelRuntimeOwnedState {
                 provider_run_id.map(str::to_string),
                 crate::history::RuntimeNoticeKind::Error,
                 format!(
-                    "Workflow run `{workflow_run_id}` failed final output validation: {}",
+                    "The workflow stopped: the final result was not usable: {}",
                     failure.message
                 ),
             ));
@@ -615,9 +616,7 @@ impl KernelRuntimeOwnedState {
             completion_notices.push((
                 provider_run_id.map(str::to_string),
                 crate::history::RuntimeNoticeKind::Error,
-                format!(
-                    "Workflow run `{workflow_run_id}` failed because the provider produced no structured output."
-                ),
+                "The workflow stopped: a step gave no usable result.".to_string(),
             ));
         }
         if update.validation_warnings.is_empty()

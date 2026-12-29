@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! F4: Claude's folder-trust question on a native terminal is one card for every client of the
 //! Room; an answer from any client is typed into Claude, and an answer in the terminal ends it.
 use super::*;

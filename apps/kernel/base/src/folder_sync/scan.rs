@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Safe local folder scanner: walks a synced folder without following symlinks or special files,
 //! skips staging files and ignore patterns, computes SHA-256 digests, and detects 1-to-1 renames.
 use std::collections::{BTreeMap, HashMap};

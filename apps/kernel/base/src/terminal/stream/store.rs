@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use std::hash::{Hash, Hasher};
 
@@ -388,16 +390,42 @@ impl TerminalStreamStore {
         notice_kind: crate::history::RuntimeNoticeKind,
         message: impl Into<String>,
     ) -> RuntimeNoticeRecord {
+        self.record_notice_with_kind_and_sequence(
+            session_id,
+            provider_run_id,
+            agent_id,
+            recipient_attachment_ids,
+            notice_kind,
+            None,
+            message,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserves record_notice_with_kind arguments plus optional operational-history sequence"
+    )]
+    pub fn record_notice_with_kind_and_sequence(
+        &self,
+        session_id: &str,
+        provider_run_id: Option<&str>,
+        agent_id: Option<&str>,
+        recipient_attachment_ids: Vec<String>,
+        notice_kind: crate::history::RuntimeNoticeKind,
+        history_sequence: Option<u64>,
+        message: impl Into<String>,
+    ) -> RuntimeNoticeRecord {
         let record = self
             .shard(session_id)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record_notice_with_kind(
+            .record_notice_with_kind_and_sequence(
                 session_id,
                 provider_run_id,
                 agent_id,
                 recipient_attachment_ids,
                 notice_kind,
+                history_sequence,
                 message,
             );
         self.record_change_for_notice(&record);
@@ -543,6 +571,28 @@ impl TerminalStreamStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain_notice_records(session_id, attachment_id)
+    }
+
+    pub fn drain_notice_records_with_sequences(
+        &self,
+        session_id: &str,
+        attachment_id: &str,
+    ) -> Vec<(Option<u64>, RuntimeNoticeRecord)> {
+        self.shard(session_id)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain_notice_records_with_sequences(session_id, attachment_id)
+    }
+
+    pub fn pending_notice_records(
+        &self,
+        session_id: &str,
+        attachment_id: &str,
+    ) -> Vec<(Option<u64>, RuntimeNoticeRecord)> {
+        self.shard(session_id)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending_notice_records(session_id, attachment_id)
     }
 
     pub fn remove_session(&self, session_id: &str) {

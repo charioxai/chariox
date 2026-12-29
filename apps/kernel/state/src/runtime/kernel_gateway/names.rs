@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! What a user calls a kernel: the name the relay or Cloud directory shows for it
 //! (the computer's name, `-2`, `-3` for further kernels on that computer), or its kernel id.
 use chariox_relay::protocol::RelayKernelPresence;

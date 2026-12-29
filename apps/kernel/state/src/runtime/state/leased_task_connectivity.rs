@@ -125,7 +125,7 @@ impl KernelRuntimeState {
                 .iter()
                 .filter(|task| task.room_id == room_id && task.agent_id == agent_id)
                 .find_map(|task| task.provider_run_id.as_deref());
-            self.owned.record_notice_for_agent(
+            self.owned.record_internal_notice_for_agent(
                 &room_id,
                 provider_run_id,
                 Some(&agent_id),

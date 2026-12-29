@@ -1,4 +1,6 @@
 /** What a Room's machine approval became after its card left: the kernel keeps one receipt per approval. */
+import { clockTimeWithSeconds } from "./local-clock.js"
+
 export type MachineApprovalReceipt = {
   id: string
   shown_in_agent_id: string | null
@@ -49,7 +51,7 @@ export function machineApprovalLinesForAgent(
       && validDateTimestamp(receipt.expires_at_ms)
       && now - receipt.expires_at_ms < EXPIRED_VISIBLE_MS
     ) {
-      return [`${receipt.message} — Expired at ${new Date(receipt.expires_at_ms).toISOString().replace(/\.\d+Z$/, "Z")}`]
+      return [`${receipt.message} — Expired at ${clockTimeWithSeconds(receipt.expires_at_ms)}`]
     }
     return []
   })

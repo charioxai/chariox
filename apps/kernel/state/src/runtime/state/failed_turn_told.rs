@@ -9,6 +9,8 @@ use crate::provider::TurnOutcome;
 
 /// The inbox kind a sender gets when the turn its message started failed.
 pub const MESSAGE_TURN_FAILED: &str = "message_turn_failed";
+/// Card ID prefix for kernel-owned failed-turn owner Inbox notices.
+pub const TURN_FAILED_NOTICE_PREFIX: &str = "turn_failed_";
 /// Row 1477: grace period before escalating a parent/coordinator-notified turn failure to the
 /// person's Inbox if nobody acts (2 minutes; overridable in tests).
 pub const DEFAULT_PARENT_FAILURE_ESCALATION_GRACE_MS: u64 = 120_000;
@@ -52,18 +54,28 @@ impl KernelRuntimeState {
                 conversation.has_agent_failed() || conversation.is_retrying_turn()
             });
         let name = self.agent_notice_name(&task.agent_id);
+        let owner_body = self.owner_failed_turn_body(&agent, prompt, failure, reason);
+        // A matching usage-limit stop suppresses the blocked-task owner card, so it must still
+        // reach the owner's Inbox even when the failed turn had a goal, obligation, or owed reply.
+        let matching_usage_stop = failure.kind == crate::provider::TurnOutcomeKind::UsageLimit
+            && agent
+                .usage_limit_stop()
+                .is_some_and(|stop| stop.prompt_id == prompt.id());
+        let owner_notice_allowed = changed
+            && (task.state != ExecutionState::Blocked || matching_usage_stop)
+            && !active_call_failed;
         let failed_at_ms = crate::session::unix_epoch_ms();
         let parent = agent
             .parent_agent_id()
             .and_then(|parent| self.owned.agent_store.get_agent(parent).ok())
             .filter(|parent| !parent.archived() && !agent.answers_visitor());
         if let Some(parent) = parent {
-            if changed && task.state != ExecutionState::Blocked && !active_call_failed {
+            if owner_notice_allowed {
                 self.spawn_parent_failure_person_escalation(
                     task.clone(),
                     prompt.id().to_owned(),
                     name,
-                    reason.to_owned(),
+                    owner_body,
                     vec![(parent.session_id().to_owned(), parent.id().to_owned())],
                     failed_at_ms,
                 );
@@ -124,20 +136,21 @@ impl KernelRuntimeState {
                     "row 1272: a failed turn's sender is woken by the periodic delivery sweep");
             }
         }
-        // A blocked task's owner card already asks the person, and an active call's failure
-        // already hands the call over with its own plain-word Inbox notice.
-        if changed && task.state != ExecutionState::Blocked && !active_call_failed {
+        // A blocked task's owner card already asks the person (except a matching usage-limit stop,
+        // which suppresses that card), and an active call's failure already hands the call over
+        // with its own plain-word Inbox notice.
+        if owner_notice_allowed {
             if told {
                 self.spawn_parent_failure_person_escalation(
                     task.clone(),
                     prompt.id().to_owned(),
                     name,
-                    reason.to_owned(),
+                    owner_body,
                     notified_agents,
                     failed_at_ms,
                 );
             } else {
-                self.notify_owner_of_failed_turn(task, prompt.id(), &name, reason)?;
+                self.notify_owner_of_failed_turn(task, prompt.id(), &name, &owner_body)?;
             }
         }
         Ok(())
@@ -330,6 +343,112 @@ impl KernelRuntimeState {
         Ok(starters)
     }
 
+    fn owner_failed_turn_body(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        prompt: &crate::session::PromptQueueItem,
+        failure: &TurnOutcome,
+        reason: &str,
+    ) -> String {
+        if failure.kind != crate::provider::TurnOutcomeKind::UsageLimit {
+            return reason.to_owned();
+        }
+        let recorded = agent
+            .usage_limit_stop()
+            .filter(|stop| stop.prompt_id == prompt.id());
+        let account = recorded
+            .map(|stop| stop.account_label.trim())
+            .filter(|label| !label.is_empty() && !label.eq_ignore_ascii_case("default"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                self.owned
+                    .account_label(agent, agent.provider_account_profile())
+            });
+        let automatic = recorded.is_some_and(|stop| {
+            matches!(stop.state, crate::agent::UsageLimitStopState::Armed { .. })
+        });
+        if automatic {
+            format!("Usage is over on {account}. It goes on by itself.")
+        } else {
+            format!("Usage is over on {account}.")
+        }
+    }
+
+    /// Takes back any open kernel-written `turn_failed_*` owner Inbox notices for `(room_id, agent_id)`
+    /// written strictly before the good turn `succeeded_prompt_id` started, by their exact card IDs.
+    pub fn retract_failed_turn_notices(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        succeeded_prompt_id: &str,
+        source: &crate::session::PromptQueueItem,
+    ) -> Result<(), DaemonError> {
+        let session = match self.owned.session_store.get_session(room_id) {
+            Ok(session) => session,
+            Err(DaemonError::SessionNotFound { .. }) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let now_ms = crate::session::unix_epoch_ms();
+        let session_owner = session.owner_user_id().to_owned();
+        let authority_owner = self.provider_account_authority_owner_user_id(&session_owner);
+        let mut owners = vec![session_owner.clone()];
+        if authority_owner != session_owner {
+            owners.push(authority_owner);
+        }
+        let mut open_by_owner = Vec::new();
+        for owner in owners {
+            let notices = self
+                .owned
+                .durable_state_store
+                .open_person_notice_ids_for_agent(
+                    &owner,
+                    room_id,
+                    agent_id,
+                    TURN_FAILED_NOTICE_PREFIX,
+                    now_ms,
+                )?;
+            if !notices.is_empty() {
+                open_by_owner.push((owner, notices));
+            }
+        }
+        if open_by_owner.is_empty() {
+            return Ok(());
+        }
+        // Only retract notices written before this good turn actually started. Synthetic supervisor
+        // recovery prompts carry settlement time in `created_at_ms`, so they rely strictly on the
+        // stored `user_prompt` history timestamp; if no start time is stored, leave the notice.
+        let started_at_ms = self
+            .owned
+            .operational_history_store
+            .prompt_turn_started_at_ms(room_id, agent_id, succeeded_prompt_id)?
+            .or_else(|| {
+                (source.source_attachment_id() != "kernel-supervisor"
+                    && source.id() == succeeded_prompt_id)
+                    .then(|| source.created_at_ms())
+            });
+        let Some(started_at_ms) = started_at_ms else {
+            return Ok(());
+        };
+        let mut removed = false;
+        for (owner, notices) in open_by_owner {
+            for (card_id, created_at_ms) in notices {
+                if card_id.strip_prefix(TURN_FAILED_NOTICE_PREFIX) == Some(succeeded_prompt_id)
+                    || created_at_ms >= started_at_ms
+                {
+                    continue;
+                }
+                self.owned
+                    .durable_state_store
+                    .remove_person_notice(&owner, &card_id)?;
+                removed = true;
+            }
+        }
+        if removed {
+            self.record_person_inbox_change();
+        }
+        Ok(())
+    }
+
     fn notify_owner_of_failed_turn(
         &self,
         task: &AgentTaskExecution,
@@ -340,7 +459,7 @@ impl KernelRuntimeState {
         let session = self.owned.session_store.get_session(&task.room_id)?;
         self.owned.durable_state_store.record_person_notice(
             crate::durable_state::StoredNotice {
-                card_id: format!("turn_failed_{prompt}"),
+                card_id: format!("{TURN_FAILED_NOTICE_PREFIX}{prompt}"),
                 owner_user_id: session.owner_user_id().to_owned(),
                 session_id: task.room_id.clone(),
                 agent_id: task.agent_id.clone(),

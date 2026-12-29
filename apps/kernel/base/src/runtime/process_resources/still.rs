@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A command that stands still: none of its processes has run for a while, or it has produced
 //! no output while doing no real processor or storage work (row 2548).
 //!
@@ -128,18 +131,36 @@ impl Watch {
         for (command, pids) in commands {
             // A process that cannot be read, or that deliberately sleeps for a set long time,
             // says nothing. Short sleeps in a polling loop (`while :; do sleep 1; done`) do not
-            // exempt the command from low-work tracking.
+            // exempt the command from low-work tracking, and a short-lived child exiting between
+            // sampling and reading `/proc/<pid>/stat` must not evict the parent command or reset
+            // its quiet clock (row 2820).
             let sleeps = samples.iter().any(|sample| {
                 pids.contains(&sample.pid)
                     && sample.command == "sleep"
                     && is_deliberate_long_sleep(sample.pid)
             });
-            let read = pids
-                .iter()
-                .map(|pid| ran(*pid).map(|ran| (*pid, ran)))
-                .collect::<Option<BTreeMap<_, _>>>()
-                .filter(|_| !sleeps);
-            let Some(ran) = read else { continue };
+            if sleeps {
+                continue;
+            }
+            let Some(top_ran) = ran(command) else {
+                continue;
+            };
+            let mut ran_map = BTreeMap::from([(command, top_ran)]);
+            let mut child_vanished = false;
+            for &pid in &pids {
+                if pid == command {
+                    continue;
+                }
+                match ran(pid) {
+                    Some(stats) => {
+                        ran_map.insert(pid, stats);
+                    }
+                    None => {
+                        child_vanished = true;
+                    }
+                }
+            }
+            let ran = ran_map;
             let cpu_ticks: u64 = ran.values().map(Ran::total_time).sum();
             let (written_bytes, io_bytes) = pids.iter().fold((0u64, 0u64), |(w, io), pid| {
                 if let Some(sample) = samples.iter().find(|s| s.pid == *pid) {
@@ -165,7 +186,7 @@ impl Watch {
                 });
             let since_ms = prev
                 .as_ref()
-                .filter(|seen| seen.ran == ran)
+                .filter(|seen| !child_vanished && seen.ran == ran)
                 .map_or(now_ms, |seen| seen.since_ms);
             let (quiet_since_ms, quiet_cpu_ticks, quiet_written_bytes, quiet_io_bytes) = match prev
             {
@@ -888,6 +909,62 @@ mod tests {
             !still.command.contains("while :; do :; done"),
             "silent busy build must never be reported: {:?}",
             still
+        );
+    }
+
+    /// Row 2820: a hung polling loop spawning short-lived children (such as `sleep 1` or `curl`)
+    /// must not lose its `Watch` entry or reset `quiet_since_ms` when a child exits between
+    /// sampling and reading `/proc/<child>/stat`.
+    #[test]
+    fn row2820_vanished_short_lived_child_does_not_reset_quiet_clock() {
+        let mut samples = [
+            sample(10, "sh"),
+            sample(11, "curl"),
+            sample(12, "curl"),
+            sample(40, "gone"),
+        ];
+        let mut watch = Watch::default();
+        let start = look_every_ms();
+        let step_ms = 60_000u64;
+        let mut last_seen = BTreeMap::new();
+        for step in 0..=16u64 {
+            let now = start + step * step_ms;
+            for s in &mut samples {
+                s.sampled_at_ms = now;
+                s.age_ms = now - start;
+            }
+            // On odd steps, short-lived child 11/12 vanished right before `ran(pid)` ran.
+            let child_pid = if step % 2 == 0 { 11 } else { 12 };
+            let commands = BTreeMap::from([(10, vec![10, child_pid]), (40, vec![40])]);
+            last_seen = watch.look(commands, &samples, now, |pid| match pid {
+                10 => Some(Ran {
+                    time: 5 + step,
+                    children_time: step,
+                    switches: 10 + step * 4,
+                }),
+                11 if step % 2 == 0 => Some(Ran {
+                    time: 1,
+                    children_time: 0,
+                    switches: 2,
+                }),
+                // Child 12 vanished before `/proc/12/stat` was read; top PID 40 is unreadable.
+                _ => None,
+            });
+        }
+        assert!(
+            !last_seen.contains_key(&40),
+            "unreadable top PID must still be skipped"
+        );
+        let seen = &last_seen[&10];
+        let end = start + 16 * step_ms;
+        assert_eq!(
+            seen.quiet_since_ms, start,
+            "vanished short-lived child must not reset quiet_since_ms"
+        );
+        assert!(end - seen.quiet_since_ms >= QUIET_AFTER_MS);
+        assert_eq!(
+            seen.since_ms, end,
+            "vanished child marks the command as not dead-still"
         );
     }
 }

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 #[path = "profile_compaction/queue_head_review.rs"]
 mod queue_head_review;

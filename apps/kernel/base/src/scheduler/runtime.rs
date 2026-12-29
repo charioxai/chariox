@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::BTreeSet;
 
 use crate::app::DaemonApp;
@@ -101,11 +103,7 @@ pub fn schedule_workflow_dispatches(
                     session_id,
                     None,
                     app.attachments().list_session_attachment_ids(session_id),
-                    format!(
-                        "Workflow run `{workflow_run_id}` could not prepare downstream node `{}`: {}",
-                        dispatch.node_run.node_id(),
-                        error
-                    ),
+                    format!("Workflow could not prepare the next step: {error}"),
                 );
                 continue;
             }
@@ -123,11 +121,7 @@ pub fn schedule_workflow_dispatches(
                 session_id,
                 None,
                 app.attachments().list_session_attachment_ids(session_id),
-                format!(
-                    "Workflow run `{workflow_run_id}` could not schedule downstream node `{}`: {}",
-                    dispatch.node_run.node_id(),
-                    error
-                ),
+                format!("Workflow could not schedule the next step: {error}"),
             );
             fail_workflow_node_after_schedule_error(
                 app,
@@ -243,7 +237,7 @@ fn dispatch_prepared_workflow_node_prompt(
                 workflow_node_run_id,
                 error.workspace_claim_holding_run_id(),
             );
-            app.record_notice(
+            app.record_internal_notice(
                 session_id,
                 None,
                 app.attachments().list_session_attachment_ids(session_id),
@@ -325,7 +319,7 @@ pub fn retry_blocked_workflow_claims(app: &mut DaemonApp) -> BTreeSet<String> {
             &node_id,
             &prompt,
         ) {
-            app.record_notice(
+            app.record_internal_notice(
                 &session_id,
                 None,
                 app.attachments().list_session_attachment_ids(&session_id),
@@ -541,7 +535,7 @@ fn fail_workflow_node_after_schedule_error(
                 session_id,
                 None,
                 app.attachments().list_session_attachment_ids(session_id),
-                format!("Failed to start queued workflow prompt: {error}"),
+                format!("Could not start a waiting workflow message: {error}"),
             );
         }
     }

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Streaming dictation partial hypotheses, LocalAgreement-2 prefix stabilization,
 //! and PCM16 voice activity / barge-in detection.
 use std::collections::HashMap;

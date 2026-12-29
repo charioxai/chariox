@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::agent::AgentServiceStore;
 use crate::app::ActiveTurnStore;
 use crate::app::DaemonApp;
@@ -563,20 +565,27 @@ impl ProviderOutputFanout {
         );
         let recipient_attachment_ids =
             self.with_metaagent_trace_recipient_ids(session_id, agent_id, recipient_attachment_ids);
-        let record = self.terminal.record_notice_with_kind(
+        // History first so a notice is durably stored before entering live streams and carries its sequence.
+        let history_sequence = match self.append_history_entry(
+            session_id,
+            SessionHistoryEntry::notice(session_id, provider_run_id, agent_id, message.clone())
+                .with_notice_kind(notice_kind),
+        ) {
+            StoredHistoryRow::Appended(sequence) => Some(sequence),
+            StoredHistoryRow::Replaced
+            | StoredHistoryRow::KeptInTurnOf(_)
+            | StoredHistoryRow::NotStored => None,
+        };
+        let record = self.terminal.record_notice_with_kind_and_sequence(
             session_id,
             provider_run_id,
             agent_id,
             recipient_attachment_ids,
             notice_kind,
-            message.clone(),
+            history_sequence,
+            message,
         );
         self.notify_metaagent_trace_activity(session_id, agent_id);
-        self.append_history_entry(
-            session_id,
-            SessionHistoryEntry::notice(session_id, provider_run_id, agent_id, message)
-                .with_notice_kind(notice_kind),
-        );
         record
     }
 

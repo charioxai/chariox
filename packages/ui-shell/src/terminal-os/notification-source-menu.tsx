@@ -10,6 +10,10 @@ import { reportBackgroundReadError, reportUiError } from "./ui-error.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
+import { notificationMenuStyles } from "./notification-menu-styles.js"
+import { installNotificationMenuStyles } from "./shell-sheets.js"
+
+installNotificationMenuStyles(notificationMenuStyles)
 
 /** The same rows serve the entry-point Add button and the prompt's Notifications submenu. */
 export const NotificationSourceMenu = memo(function NotificationSourceMenu({ anchor, load, choose, close, beside = false, label, returnFocus }: { readonly anchor: HTMLElement; readonly load: () => Promise<readonly NotificationSource[]>; readonly choose: (source: NotificationSource) => Promise<void>; readonly close: () => void; readonly beside?: boolean; readonly label?: (source: NotificationSource) => string; readonly returnFocus?: HTMLElement | null }) {

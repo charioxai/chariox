@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Generic Linux thermal guard for the live camera viewfinder.
 //!
 //! Reads `/sys/class/thermal/thermal_zone*/temp` (millidegrees Celsius, injectable for tests) and

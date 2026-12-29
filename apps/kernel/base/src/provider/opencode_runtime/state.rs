@@ -20,6 +20,7 @@ pub struct OpenCodeEventDrainResult {
     pub terminal_failure: Option<String>,
     pub explicit_provider_error: bool,
     pub notices: Vec<String>,
+    pub internal_notices: Vec<String>,
     pub resolved_model: Option<String>,
     pub resolved_model_source: Option<&'static str>,
     pub resolved_variant: Option<String>,

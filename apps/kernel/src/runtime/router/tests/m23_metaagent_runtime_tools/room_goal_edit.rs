@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::subtree::{world, World};
 use super::*;
 use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};

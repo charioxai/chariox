@@ -60,20 +60,30 @@ impl HistoryEventContextResolver {
                 .as_ref()
                 .and_then(|run| run.agent_instance_id().map(str::to_string))
         });
+        // Externally observed transcript rows belong to their external turn,
+        // never to whatever Chariox prompt happens to be active when polled.
+        let is_external_observed = entry.is_external_provider_observed();
         // Worker counters may collide with local counters. Never inherit another
         // agent's active turn merely because its raw provider-run ID matches.
-        let active_turn = active_turn.filter(|turn| {
-            turn.session_id == entry.session_id
-                && agent_id.as_deref() == Some(turn.agent_id.as_str())
-                && entry.provider_run_id.as_deref() == Some(turn.provider_run_id.as_str())
-        });
+        let active_turn = (!is_external_observed)
+            .then_some(active_turn)
+            .flatten()
+            .filter(|turn| {
+                turn.session_id == entry.session_id
+                    && agent_id.as_deref() == Some(turn.agent_id.as_str())
+                    && entry.provider_run_id.as_deref() == Some(turn.provider_run_id.as_str())
+            });
         let session = self.sessions.get_session(&entry.session_id).ok();
-        let active_prompt = session.as_ref().and_then(|session| {
-            agent_id.as_deref().and_then(|agent_id| {
-                self.prompt_state_owner
-                    .active_prompt_for_agent(session, agent_id)
+        let active_prompt = (!is_external_observed)
+            .then(|| {
+                session.as_ref().and_then(|session| {
+                    agent_id.as_deref().and_then(|agent_id| {
+                        self.prompt_state_owner
+                            .active_prompt_for_agent(session, agent_id)
+                    })
+                })
             })
-        });
+            .flatten();
         let prompt_id = overrides
             .prompt_id
             .map(str::to_string)

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Provider output pumping and terminal snapshot orchestration.
 //!
 //! These methods bridge owned runtime state with provider processes/endpoints and translate

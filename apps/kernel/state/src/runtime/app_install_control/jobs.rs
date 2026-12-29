@@ -74,6 +74,12 @@ fn preparation(error: PreparationError) -> Error {
             Error::Storage
         }
         PreparationError::PackageRejected(code) => Error::Failed(package_failure(code)),
+        PreparationError::AppContractOlder => {
+            Error::Failed("app_install_package_incompatible_contract_app_older")
+        }
+        PreparationError::AppContractNewer => {
+            Error::Failed("app_install_package_incompatible_contract_app_newer")
+        }
         PreparationError::LegacyNodePackage => {
             Error::Failed("app_install_node_package_requires_rebuild")
         }

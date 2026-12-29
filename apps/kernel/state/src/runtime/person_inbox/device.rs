@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Conditions of the kernel's own machine that only the person can end (a battery that runs low,
 //! a SIM that waits for its PIN, calls that stopped ringing, a web too old to connect it) are
 //! Inbox notices for as long as they last: raised when the condition begins, removed when it

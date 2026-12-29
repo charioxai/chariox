@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Who answers for a workflow: who may name them, and the kernel-kept trigger that carries a
 //! run's needs to a responsible agent as an ordinary prompt of its own Room. The trigger lives
 //! on the agent's kernel and follows the workflow's "run finished" source like any other

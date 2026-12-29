@@ -172,27 +172,37 @@ async fn provider_failure_reason_from_managed_cli_stderr_is_redacted_and_not_rep
     assert!(!outcome.reason.contains(SYNTHETIC_API_KEY));
     assert!(!outcome.reason.contains(SYNTHETIC_TOKEN));
 
-    let terminal_records = runtime
-        .owned
-        .terminal_stream
-        .drain_output_records(session.id(), attachment.id());
-    let terminal_errors = terminal_records
-        .iter()
-        .filter(|record| record.kind == crate::terminal::TerminalOutputKind::ProviderError)
-        .collect::<Vec<_>>();
-    assert_eq!(terminal_errors.len(), 2, "{terminal_records:?}");
-    let failure_notice = String::from_utf8_lossy(&terminal_errors[1].bytes);
-    assert!(failure_notice.starts_with("Request not carried out: "));
-    assert!(failure_notice.ends_with("It was dropped; send it again to retry."));
-    assert!(!failure_notice.contains(SYNTHETIC_API_KEY));
-    assert!(!failure_notice.contains(SYNTHETIC_TOKEN));
+    let advice = outcome.notice();
+    assert!(advice.ends_with("Change the request or choose another model."));
+    let check_exit = || {
+        crate::runtime::state::assert_exit_lines(
+            &runtime,
+            session.id(),
+            agent.id(),
+            run.id(),
+            &[&advice],
+        );
+    };
+    check_exit();
     let failed = runtime.owned.agent_store.get_agent(agent.id()).unwrap();
     assert_eq!(failed.failed_requests().len(), 1);
     assert!(!failed.failed_requests()[0]
         .reason
         .contains(SYNTHETIC_API_KEY));
     assert!(!failed.failed_requests()[0].reason.contains(SYNTHETIC_TOKEN));
-    let terminal_error = String::from_utf8_lossy(&terminal_errors[0].bytes);
+    let notices = runtime.owned.terminal_stream.notice_records();
+    let terminal_error = &notices
+        .iter()
+        .find(|notice| {
+            notice.provider_run_id.as_deref() == Some(run.id())
+                && notice
+                    .recipient_attachment_ids
+                    .iter()
+                    .any(|id| id == attachment.id())
+                && notice.notice_kind == crate::history::RuntimeNoticeKind::Error
+        })
+        .expect("the exit advice should reach the live stream")
+        .message;
     assert!(
         terminal_error.contains(SAFE_DIAGNOSTIC_CONTEXT),
         "{terminal_error}"
@@ -228,19 +238,20 @@ async fn provider_failure_reason_from_managed_cli_stderr_is_redacted_and_not_rep
         1,
         "the prompt must not be replayed: {history:?}"
     );
-    let provider_errors = history
+    let entries = runtime
+        .owned
+        .operational_history_store
+        .load_session_history_entries(session.id(), Some(agent.id()))
+        .unwrap();
+    let provider_error = &entries
         .iter()
-        .filter(|event| event.kind == crate::history::HistoryEventKind::ProviderError)
-        .collect::<Vec<_>>();
-    assert_eq!(provider_errors.len(), 2, "{history:?}");
-    assert_eq!(
-        provider_errors[1].content.as_deref(),
-        Some(failure_notice.as_ref())
-    );
-    let provider_error = provider_errors[0]
-        .content
-        .as_deref()
-        .expect("provider error history should have content");
+        .find(|entry| {
+            entry.provider_run_id.as_deref() == Some(run.id())
+                && entry.notice_kind == Some(crate::history::RuntimeNoticeKind::Error)
+        })
+        .expect("the exit advice should survive reopening")
+        .text;
+    assert_eq!(terminal_error, provider_error);
     assert!(
         provider_error.contains(SAFE_DIAGNOSTIC_CONTEXT),
         "{provider_error}"
@@ -284,12 +295,5 @@ async fn provider_failure_reason_from_managed_cli_stderr_is_redacted_and_not_rep
         1,
         "repeated exit observation must not replay the prompt"
     );
-    assert_eq!(
-        repeated_history
-            .iter()
-            .filter(|event| event.kind == crate::history::HistoryEventKind::ProviderError)
-            .count(),
-        2,
-        "repeated exit observation must not duplicate the diagnostic or failed-request notice"
-    );
+    check_exit();
 }

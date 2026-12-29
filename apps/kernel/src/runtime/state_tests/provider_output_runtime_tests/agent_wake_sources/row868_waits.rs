@@ -1101,3 +1101,213 @@ fn row2319_commands_left_running_beside_and_below_opencodes_daemon_still_count()
         }
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2846_recover_a_handed_over_command_once_and_only_with_its_start_time() {
+    use crate::runtime::state::wake_driver::{Recovery, WakeDriver};
+    for ended_during_restart in [false, true] {
+        let team = team_with("recover-handover", None, false).await;
+        let scratch = crate::test_support::TestWorktree::new("recover-handover");
+        let done = scratch.path().join("release");
+        let mut command = command_of_run(&team, &format!(
+            "for i in $(seq 1 400); do if test -f {done:?}; then exit 7; fi; sleep 0.05; done; exit 99"
+        ));
+        let answer = team
+            .runtime
+            .adopt_handed_over_process(
+                &team.task,
+                &run(&team),
+                command.id(),
+                "the long build".into(),
+            )
+            .unwrap();
+        let wake_id = answer["wake_id"].as_str().unwrap();
+        let wake = wakes(&team)
+            .into_iter()
+            .find(|wake| wake.id == wake_id)
+            .unwrap();
+        let driver = team.runtime.adopted_process_wake_driver.as_ref().unwrap();
+        driver.cancel(&wake).unwrap(); // Only the in-memory watch went away.
+        let mut reused = wake.clone();
+        let mut detail = adopted::AdoptedProcessDriver::detail(&wake).unwrap();
+        detail.start_ticks = detail.start_ticks.wrapping_add(1);
+        reused.detail = serde_json::to_value(detail).unwrap();
+        let wrong = driver.recover(&reused);
+        if ended_during_restart {
+            std::fs::write(&done, b"").unwrap();
+            let timeout = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while adopted::identity::stat(command.id()).is_some_and(|stat| !stat.ended) {
+                if std::time::Instant::now() > timeout {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+        // The liveness sweep can find a persisted running wake with no local
+        // watcher. A second sweep must not admit another end.
+        for _ in 0..2 {
+            team.runtime
+                .sweep_driver_liveness(crate::session::unix_epoch_ms())
+                .unwrap();
+        }
+        std::fs::write(&done, b"").unwrap();
+        let ended = until_ended(&team, wake_id).await;
+        assert_eq!(command.wait().unwrap().code(), Some(7));
+        assert!(
+            matches!(wrong, Recovery::EndedUnwatched(_)),
+            "reused PID: {wrong:?}"
+        );
+        assert_eq!(
+            ended.exit_code,
+            Some(7),
+            "down at exit = {ended_during_restart}: {ended:?}"
+        );
+        let receipts: Vec<_> = team
+            .runtime
+            .owned
+            .durable_state_store
+            .agent_inbox(&team.room, &team.child, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.source_id == wake_id)
+            .collect();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].payload["public_answer"]["exit_code"], 7);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2846_unwatched_exit_during_a_sweep_or_after_cancellation() {
+    use crate::durable_state::agent_lifecycle::Operation;
+    use crate::runtime::state::wake_driver::{Liveness, WakeDriver};
+    struct ReapedChild(Option<std::process::Child>);
+    impl ReapedChild {
+        fn id(&self) -> u32 {
+            self.0.as_ref().expect("child still running").id()
+        }
+        fn kill_and_wait(&mut self) {
+            let mut child = self.0.take().expect("child still running");
+            let killed = child.kill();
+            let waited = child.wait();
+            killed.unwrap();
+            waited.unwrap();
+        }
+    }
+    impl Drop for ReapedChild {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    for (cancel, gone) in [(true, false), (true, true), (false, true)] {
+        let team = team_with("stale-sweep", None, false).await;
+        let mut command = ReapedChild(Some(command_of_run(&team, "exec sleep 30")));
+        let answer = team
+            .runtime
+            .adopt_handed_over_process(&team.task, &run(&team), command.id(), "stale sweep".into())
+            .unwrap();
+        let wake = wakes(&team)
+            .into_iter()
+            .find(|w| w.id == answer["wake_id"].as_str().unwrap())
+            .unwrap();
+        let driver = team.runtime.adopted_process_wake_driver.as_ref().unwrap();
+        if cancel {
+            team.runtime
+                .owned
+                .durable_state_store
+                .agent_lifecycle(Operation::SettleSupersededWake {
+                    id: wake.id.clone(),
+                })
+                .unwrap();
+        }
+        driver.cancel(&wake).unwrap();
+        if gone {
+            command.kill_and_wait();
+        }
+        let recovery = driver.recover(&wake);
+        team.runtime
+            .report_ended_wake(&wake, crate::session::unix_epoch_ms(), recovery)
+            .unwrap();
+        if !gone {
+            command.kill_and_wait();
+        }
+        assert!(!matches!(driver.liveness(&wake), Liveness::Live));
+        let notices = team
+            .runtime
+            .owned
+            .operational_history_store
+            .load_session_history_entries(&team.room, Some(&team.child))
+            .unwrap()
+            .into_iter()
+            .filter(|e| {
+                e.kind == crate::history::SessionHistoryEntryKind::Notice
+                    && e.text.contains("Wake alert")
+                    && e.text.contains("stale sweep")
+            })
+            .map(|e| e.text)
+            .collect::<Vec<_>>();
+        if cancel {
+            assert!(notices.is_empty(), "{notices:?}");
+        } else {
+            assert_eq!(notices.len(), 1);
+            assert!(
+                notices[0].contains("ended while it was not watched"),
+                "{notices:?}"
+            );
+            assert!(!notices[0].contains("kernel was down"));
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2846_the_same_exited_pid_keeps_its_watch_and_its_status() {
+    use crate::runtime::state::wake_driver::{Recovery, WakeDriver};
+    for adoption in [Adoption::LeftRunning, Adoption::BelowProvider] {
+        let team = team_with("retained-status", None, false).await;
+        let mut command = command_of_run(&team, "exec sleep 30");
+        let handover = || {
+            team.runtime.adopt_handed_over_process(
+                &team.task,
+                &run(&team),
+                command.id(),
+                "retained status".into(),
+            )
+        };
+        let answer = handover().unwrap();
+        let mut wake = wakes(&team)
+            .into_iter()
+            .find(|w| w.id == answer["wake_id"].as_str().unwrap())
+            .unwrap();
+        let driver = team.runtime.adopted_process_wake_driver.as_ref().unwrap();
+        driver.cancel(&wake).unwrap();
+        let mut detail = adopted::AdoptedProcessDriver::detail(&wake).unwrap();
+        detail.adoption = adoption;
+        wake.detail = serde_json::to_value(detail).unwrap();
+        command.kill().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while adopted::identity::stat(command.id()).is_some_and(|stat| !stat.ended)
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let again = team.runtime.adopt_handed_over_process(
+            &team.task,
+            &run(&team),
+            command.id(),
+            "same command".into(),
+        );
+        let recovery = driver.recover(&wake);
+        command.wait().unwrap();
+        assert_eq!(again.unwrap()["already_watching"], true);
+        assert!(matches!(recovery, Recovery::Reattached));
+        assert_eq!(
+            until_ended(&team, &wake.id).await.exit_code,
+            Some(adopted::identity::decode_status(libc::SIGKILL))
+        );
+    }
+}

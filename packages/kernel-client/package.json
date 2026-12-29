@@ -39,6 +39,8 @@
     "./trigger-request": "./dist/trigger-request.js",
     "./prompt-history": "./dist/prompt-history.js",
     "./prompt-meta": "./dist/prompt-meta.js",
+    "./runtime-notice": "./dist/runtime-notice.js",
+    "./local-clock": "./dist/local-clock.js",
     "./prompt-provider-selection": "./dist/prompt-provider-selection.js",
     "./prompt-surface-state": "./dist/prompt-surface-state.js",
     "./prompt-submission": "./dist/prompt-submission.js",

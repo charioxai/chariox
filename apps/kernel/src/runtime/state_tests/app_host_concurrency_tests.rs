@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08/MP-10/MP-11 #992: host offers share the ordinary App writer/grant boundary.
 use super::*;
 

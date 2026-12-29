@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { validateSliceDiskQuotaIdentity } from "./slice-disk-quota-contract.mjs"
 import { dockerObjectNotFound } from "./slice-disk-quota-admission.mjs"
 

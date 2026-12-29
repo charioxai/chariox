@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Local provider prompt dispatch and abort execution.
 //!
 //! This module owns writing admitted prompts or cancellation signals to local provider runtimes,
@@ -1605,19 +1608,18 @@ impl KernelRuntimeState {
             // A kernel-side error has no provider outcome and stays an internal
             // diagnostic, except a turn that could not be prepared: its reason is
             // written for the person, so the turn fails with it.
-            let failure = if failed_prompt_matches {
-                owned
-                    .record_dispatch_failure_output(
-                        &dispatch.session_id,
-                        &dispatch.provider_run_id,
-                        &dispatch.agent_id,
-                        &adapter_key,
-                        &error,
-                    )
-                    .or(unprepared)
+            let provider_output_failure = if failed_prompt_matches {
+                owned.record_dispatch_failure_output(
+                    &dispatch.session_id,
+                    &dispatch.provider_run_id,
+                    &dispatch.agent_id,
+                    &adapter_key,
+                    &error,
+                )
             } else {
                 None
             };
+            let failure = provider_output_failure.clone().or(unprepared);
             let shown_failure = crate::terminal::user_facing_dispatch_failure(&error);
             let provider_name = owned
                 .provider_store
@@ -1742,15 +1744,29 @@ impl KernelRuntimeState {
             }
             advance_queued_prompt_after_failure = should_advance;
             let _ = owned.session_snapshot(&dispatch.session_id);
-            let recipients = owned
-                .attachment_store
-                .list_session_attachment_ids(&dispatch.session_id);
-            owned.record_error_notice(
-                &dispatch.session_id,
-                Some(&dispatch.provider_run_id),
-                recipients,
-                format!("Prompt dispatch failed after acknowledgement: {error}"),
+            crate::logging::warn_with_fields(
+                "daemon.prompt_delivery",
+                "prompt dispatch failed",
+                serde_json::json!({
+                    "session_id": dispatch.session_id,
+                    "agent_id": dispatch.agent_id,
+                    "prompt_id": dispatch.prompt_id,
+                    "provider_run_id": dispatch.provider_run_id,
+                }),
             );
+            // When `record_dispatch_failure_output` already wrote the classified provider outcome,
+            // do not append a second notice line for the same failure.
+            if provider_output_failure.is_none() {
+                let recipients = owned
+                    .attachment_store
+                    .list_session_attachment_ids(&dispatch.session_id);
+                owned.record_error_notice(
+                    &dispatch.session_id,
+                    Some(&dispatch.provider_run_id),
+                    recipients,
+                    crate::terminal::dispatch_failure_owner_notice(failure.as_ref(), &error),
+                );
+            }
             if released_claim {
                 self.spawn_workflow_prompt_dispatches(owned.workflow_retry_blocked_claims());
             }
@@ -1856,14 +1872,14 @@ impl KernelRuntimeState {
                             "metaagent_task_start_failed",
                         );
                     }
-                    state.owned.record_notice(
+                    state.owned.record_error_notice(
                         &session_id,
                         None,
                         state
                             .owned
                             .attachment_store
                             .list_session_attachment_ids(&session_id),
-                        format!("Queued Meta task `{}` failed to start: {error}", task.id()),
+                        format!("Could not start a waiting task: {error}"),
                     );
                 }
             });
@@ -1961,7 +1977,7 @@ impl KernelRuntimeState {
             .owned
             .persist_workflow_runtime_session(&session_id, "metaagent_task_started")
         {
-            self.owned.record_notice(
+            self.owned.record_internal_notice(
                 &session_id,
                 None,
                 self.owned
@@ -2422,7 +2438,7 @@ impl KernelRuntimeState {
                 }
                 Err(error) => {
                     let error = crate::terminal::user_facing_dispatch_failure(&error);
-                    self.owned.record_notice(
+                    self.owned.record_error_notice(
                         &dispatch.session_id,
                         Some(&dispatch.provider_run_id),
                         self.owned

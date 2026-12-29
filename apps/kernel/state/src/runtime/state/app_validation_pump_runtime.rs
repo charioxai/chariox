@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Shows each pending App validation as a trusted kernel approval (outside App
 //! content and the agent-operated Environment) and records the human decision.
 //! An App can only request; neither App code, an App view click nor an agent

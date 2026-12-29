@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 682: what a kernel can tell its owner about the kernels of the owner, itself included.
 //!
 //! A change about another kernel comes from this kernel's own remote-inventory projection; a

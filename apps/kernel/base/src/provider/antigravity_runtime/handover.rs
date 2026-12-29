@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Live hot-reload handover for an in-flight Antigravity ACP turn.
 //! The `agy acp` process stays running with its stdio pipes open across `exec`;
 //! the next kernel adopts the pipes and turn state without re-sending `session/prompt`.

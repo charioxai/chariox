@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Let Claude's one-hour cache expire before spending a turn on shortening.
 //! The regular process sweep also sees parked sessions, which resume on submit.
 use super::{

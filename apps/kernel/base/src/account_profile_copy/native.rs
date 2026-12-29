@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Native Codex, OpenCode, and Antigravity credentials are checked in an isolated staging profile before publication.
 use super::*;
 

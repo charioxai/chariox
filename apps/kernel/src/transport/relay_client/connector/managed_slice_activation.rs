@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08/MP-10/MP-11: owned confirmation on a connected, reauthenticated relay.
 use crate::runtime::router::CommandRouter;
 use crate::transport::relay_client::connection_state::ManagedSliceActivationSignal;

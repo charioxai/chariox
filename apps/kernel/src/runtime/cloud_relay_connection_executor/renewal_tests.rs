@@ -575,8 +575,9 @@ async fn removed_cloud_kernel_keeps_its_owner_identity() {
         projection.snapshot().cloud_relay.is_some(),
         "the owner identity must not disappear when Cloud removes the kernel"
     );
+    let expected_unlinked = crate::runtime::cloud_relay_control::CLOUD_KERNEL_UNLINKED_MESSAGE;
     assert!(
-        result.unwrap_err().to_string().contains("/cloud link"),
+        result.unwrap_err().to_string().contains(expected_unlinked),
         "the refusal should tell the owner how to re-link"
     );
     let saved = projection.snapshot();
@@ -589,7 +590,7 @@ async fn removed_cloud_kernel_keeps_its_owner_identity() {
         "cloud-owner"
     );
     let second = ensure_cloud_relay_connection(&router.runtime_state(), &projection).await;
-    assert!(second.unwrap_err().to_string().contains("/cloud link"));
+    assert!(second.unwrap_err().to_string().contains(expected_unlinked));
     let (invoked, _) = router
         .runtime_state()
         .execute_workflow_request(
@@ -607,7 +608,7 @@ async fn removed_cloud_kernel_keeps_its_owner_identity() {
             None,
         )
         .await;
-    assert!(invoked.unwrap_err().to_string().contains("/cloud link"));
+    assert!(invoked.unwrap_err().to_string().contains(expected_unlinked));
     let log = app
         .lock()
         .await
@@ -617,7 +618,7 @@ async fn removed_cloud_kernel_keeps_its_owner_identity() {
         log.iter()
             .filter(
                 |entry| entry.kind == crate::history::SessionHistoryEntryKind::Notice
-                    && entry.text.contains("/cloud link")
+                    && entry.text.contains(expected_unlinked)
             )
             .count(),
         1,

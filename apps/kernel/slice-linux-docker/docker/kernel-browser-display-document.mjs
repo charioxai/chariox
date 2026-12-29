@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import {captureDocumentOwner} from './browser-controller-frames.mjs';
 import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
 // MP-08/MP-10/MP-11: event-bound native display documents. Known page

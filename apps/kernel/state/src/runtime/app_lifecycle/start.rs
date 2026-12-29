@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Restart-time package verification and physical worker preparation. All paths
 //! derive from kernel/installer state; no client may choose a native program.
 use super::*;

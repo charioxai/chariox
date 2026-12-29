@@ -26,6 +26,15 @@ test("the notification rules the Settings switch rows and the prompt bar use are
   const unmount = mountShellSheets(document)
   assert.ok(styled(".notification-exit-switch label"), "Bluetooth, Sound and Mobile switch rows keep their layout")
   assert.ok(styled(".notification-menu-label"), "the prompt bar's Triggers heading is styled")
+  assert.equal(styled(".notification-source-menu"), false, "notification source and trigger popover styles load lazily")
+  unmount()
+})
+
+test("notification source and trigger popovers bring their own late sheet", async () => {
+  const unmount = mountShellSheets(document)
+  await import("./notification-source-menu.js")
+  assert.ok(styled(".notification-source-menu"), "notification source menu rules install when its chunk loads")
+  assert.ok(styled(".agent-trigger-menu"), "agent trigger menu rules install in the same late sheet")
   unmount()
 })
 

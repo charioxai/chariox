@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // The slice pulls what it copies from its home. It has no Cloud profile to discover the home
 // with, so the home it is provisioned to is the one kernel it can name as a source.
 #[tokio::test]

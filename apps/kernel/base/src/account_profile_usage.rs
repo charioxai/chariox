@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Public account references contain identity and status, never native profile locations.
 use super::*;
 use crate::local::ProviderUsageAccount;

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Running terminals across a hot reload: the old kernel program holds their
 //! output and hands them over; the new program adopts them by terminal id.
 

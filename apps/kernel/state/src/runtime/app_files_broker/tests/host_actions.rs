@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Actual BackendBroker dispatch over the worker SDK wire, with the durable
 //! writer and verified native-worker fixture. Host helpers record their inputs.
 use super::*;

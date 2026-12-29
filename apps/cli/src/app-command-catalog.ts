@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Every `app` command of the standalone CLI (`chariox app …`) and the TUI
  * (`/app …`): the source of both help texts and of the parity test. A command

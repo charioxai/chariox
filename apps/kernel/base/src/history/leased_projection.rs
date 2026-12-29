@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Leased projection bookkeeping: the worker's drain cursors and the home's last applied
 //! projection sequence per leased agent. No fields here are part of the relay protocol.
 mod tools;
@@ -71,6 +74,14 @@ const LEASED_PROJECTION_HISTORY_SQL: &str = "SELECT committed_sequence, event_js
              WHERE session_id = ?1 AND agent_id = ?2 AND kind = 'user_prompt' AND provider_run_id IS NOT ?3 AND committed_sequence > ?4
              ORDER BY committed_sequence";
 
+const LEASED_PROJECTION_NOTICES_SQL: &str =
+    "SELECT committed_sequence, event_json FROM history_events
+             WHERE session_id = ?1
+               AND kind = 'notice'
+               AND (agent_id IS NULL OR agent_id = ?2)
+               AND committed_sequence > ?3
+             ORDER BY committed_sequence ASC";
+
 fn operational_history_error(
     operation: &'static str,
     error: impl std::fmt::Display,
@@ -134,6 +145,7 @@ pub fn migrate(connection: &mut rusqlite::Connection) -> Result<(), DaemonError>
          END;
          CREATE INDEX IF NOT EXISTS idx_history_projection_commit ON history_events(session_id, agent_id, provider_run_id, committed_sequence);
          CREATE INDEX IF NOT EXISTS idx_history_projection_prompt_commit ON history_events(session_id, agent_id, kind, committed_sequence);
+         CREATE INDEX IF NOT EXISTS idx_history_projection_notice_commit ON history_events(session_id, committed_sequence) WHERE kind = 'notice';
          CREATE INDEX IF NOT EXISTS idx_history_projection_tool_identity ON history_events(session_id, agent_id, provider_run_id, leased_projection_tool_identity, committed_sequence) WHERE kind = 'provider_tool';
          CREATE INDEX IF NOT EXISTS idx_history_projection_stream ON history_events(leased_projection_stream_key);
          CREATE INDEX IF NOT EXISTS idx_history_projection_snapshot ON history_events(leased_projection_snapshot_key);
@@ -223,6 +235,47 @@ impl OperationalHistoryStore {
         })
         .transpose()
         .map(|cursor| cursor.unwrap_or_default())
+    }
+
+    pub fn latest_session_committed_sequence(&self, session_id: &str) -> Result<u64, DaemonError> {
+        self.ensure_leased_projection_schema()?;
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let sequence: i64 = connection
+            .query_row(
+                "SELECT COALESCE(MAX(committed_sequence), 0) FROM history_events WHERE session_id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| operational_history_error("read latest session committed sequence", e))?;
+        Ok(sequence.max(0) as u64)
+    }
+
+    pub fn load_leased_projection_notices(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        after_committed_sequence: u64,
+    ) -> Result<Vec<(u64, HistoryEvent)>, DaemonError> {
+        self.ensure_leased_projection_schema()?;
+        self.delay_read_if_configured();
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let mut statement = connection
+            .prepare(LEASED_PROJECTION_NOTICES_SQL)
+            .map_err(|e| operational_history_error("prepare leased projection notices", e))?;
+        let rows = statement
+            .query_map(
+                params![session_id, agent_id, after_committed_sequence as i64],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .map_err(|e| operational_history_error("load leased projection notices", e))?;
+        rows.map(|row| {
+            let (sequence, json) =
+                row.map_err(|e| operational_history_error("read leased projection notices", e))?;
+            let event = serde_json::from_str(&json)
+                .map_err(|e| operational_history_error("decode leased projection notices", e))?;
+            Ok((sequence as u64, event))
+        })
+        .collect()
     }
 
     pub fn load_leased_projection_history(
@@ -483,7 +536,7 @@ impl OperationalHistoryStore {
             .lock()
             .map_err(|e| operational_history_error("lock projection cleanup", e))?;
         let transaction = connection
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| operational_history_error("begin projection cleanup", e))?;
         for table in [
             "leased_projection_tools",
