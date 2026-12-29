@@ -367,6 +367,10 @@ pub struct NodeRuntime {
     identity: NodeRuntimeIdentity,
 }
 
+fn is_unusable_node_probe(stderr: &str) -> bool {
+    stderr.contains("APP_NODE_PROBE_UNUSABLE:")
+}
+
 impl NodeRuntime {
     /// Open and verify an installed `chariox-app-node-worker` binary together
     /// with a pinned Node.js LTS executable.
@@ -434,7 +438,7 @@ impl NodeRuntime {
         let output =
             match compile::run(&verified, &["identity", "--node", node_arg], &[], 16 * 1024) {
                 Ok(output) => output,
-                Err(AotError::Compile(stderr)) if !stderr.contains("APP_SANDBOX_") => {
+                Err(AotError::Compile(stderr)) if is_unusable_node_probe(&stderr) => {
                     record_probe_cache(cache_key, ProbeCacheEntry::Incompatible);
                     return Err(AotError::Incompatible);
                 }
@@ -477,13 +481,20 @@ impl NodeRuntime {
         let candidates = collect_trusted_node_candidates(parent, path_env);
 
         let mut last_error = AotError::Runtime;
+        let mut sandbox_error = None;
         for candidate in candidates {
             match Self::open(&worker, &candidate) {
                 Ok(runtime) => return Ok(runtime),
-                Err(error) => last_error = error,
+                Err(error) => {
+                    if Self::is_sandbox_error(&error) && sandbox_error.is_none() {
+                        sandbox_error = Some(error);
+                    } else {
+                        last_error = error;
+                    }
+                }
             }
         }
-        Err(last_error)
+        Err(sandbox_error.unwrap_or(last_error))
     }
 
     /// Returns whether a `node --version` output string satisfies the minimum supported major version (`>= 22`).
@@ -527,9 +538,32 @@ impl NodeRuntime {
         Self::open_beside_dir(parent, None, joined.as_deref())
     }
 
-    /// What to repair on this machine, or `None` when `beside_kernel` opens.
+    /// Returns whether an `AotError` reflects an OS containment failure rather than a missing
+    /// or unusable Node.js executable.
+    pub fn is_sandbox_error(error: &AotError) -> bool {
+        matches!(error, AotError::Compile(stderr) if stderr.contains("APP_SANDBOX_"))
+    }
+
+    /// What to repair on this machine for an already-computed `AotError`, returning `None`
+    /// when OS containment itself failed (which callers report as `app_wasm_containment`).
+    pub fn unavailable_for_error(
+        error: &AotError,
+        worker: &Path,
+        configured: bool,
+    ) -> Option<NodeUnavailable> {
+        if Self::is_sandbox_error(error) {
+            return None;
+        }
+        Some(Self::unavailable(worker, configured))
+    }
+
+    /// What to repair on this machine, or `None` when `beside_kernel` opens or when the failure
+    /// came from OS containment rather than Node.js availability.
     pub fn unavailable_beside_kernel() -> Option<NodeUnavailable> {
-        Self::beside_kernel().err()?;
+        let error = Self::beside_kernel().err()?;
+        if Self::is_sandbox_error(&error) {
+            return None;
+        }
         let worker = std::env::current_exe()
             .ok()
             .and_then(|kernel| Some(kernel.parent()?.join("chariox-app-node-worker")));
@@ -537,6 +571,37 @@ impl NodeRuntime {
         Some(worker.map_or(NodeUnavailable::Worker, |worker| {
             Self::unavailable(&worker, configured)
         }))
+    }
+
+    /// Map a `NodeRuntime::open` / `NodeRuntime::beside_kernel` failure to the user-facing App
+    /// lifecycle error code so wrapper-only `PATH`, configured wrapper, missing worker, and
+    /// unavailable OS containment each surface their exact plain message.
+    pub fn open_error_code(
+        error: &AotError,
+        worker: Option<&Path>,
+        configured: bool,
+    ) -> &'static str {
+        if Self::is_sandbox_error(error) {
+            return "app_wasm_containment";
+        }
+        if matches!(error, AotError::Incompatible | AotError::Runtime) {
+            return match worker.map_or(NodeUnavailable::Worker, |worker| {
+                Self::unavailable(worker, configured)
+            }) {
+                NodeUnavailable::Worker => "app_wasm_runtime",
+                NodeUnavailable::Configured => "app_install_node_configured_unusable",
+                NodeUnavailable::NotFound => "app_install_node_runtime_unavailable",
+            };
+        }
+        super::wasm::aot_error_code(error)
+    }
+
+    pub fn open_error_code_beside_kernel(error: &AotError) -> &'static str {
+        let worker = std::env::current_exe()
+            .ok()
+            .and_then(|kernel| Some(kernel.parent()?.join("chariox-app-node-worker")));
+        let configured = std::env::var_os("CHARIOX_NODE_BIN").is_some_and(|node| !node.is_empty());
+        Self::open_error_code(error, worker.as_deref(), configured)
     }
 
     /// Why a refused runtime is refused; `configured`: one Node.js was named and nothing else tried.
@@ -930,5 +995,59 @@ alice:x:1000:
         assert!(trusted_owner_and_dir_mode(
             0, 0, 0o1777, euid, egid, true, true
         ));
+    }
+
+    #[test]
+    fn non_node_failures_are_not_cached_as_unusable_and_preserve_containment_error() {
+        use super::{is_unusable_node_probe, AotError, NodeRuntime};
+        use std::path::Path;
+        assert!(is_unusable_node_probe(
+            "APP_NODE_PROBE_UNUSABLE: Permission denied (os error 13)"
+        ));
+        assert!(!is_unusable_node_probe(
+            "offline compilation timed out; retry with the current runtime"
+        ));
+        assert!(!is_unusable_node_probe("compiler output reader stopped"));
+        assert!(!is_unusable_node_probe(
+            "APP_SANDBOX_LANDLOCK: host kernel lacks Landlock ABI"
+        ));
+        assert!(!is_unusable_node_probe(
+            "APP_SANDBOX_APPLY: Operation not permitted"
+        ));
+
+        let sandbox_err = AotError::Compile("APP_SANDBOX_LANDLOCK: unavailable".into());
+        let apply_err = AotError::Compile("APP_SANDBOX_APPLY: EPERM".into());
+        let timeout_err = AotError::Compile(
+            "offline compilation timed out; retry with the current runtime".into(),
+        );
+        let fake_worker = Path::new("/nonexistent/chariox-app-node-worker");
+
+        assert!(NodeRuntime::is_sandbox_error(&sandbox_err));
+        assert!(NodeRuntime::is_sandbox_error(&apply_err));
+        assert!(!NodeRuntime::is_sandbox_error(&timeout_err));
+        assert_eq!(
+            NodeRuntime::unavailable_for_error(&sandbox_err, fake_worker, false),
+            None
+        );
+        assert_eq!(
+            NodeRuntime::unavailable_for_error(&apply_err, fake_worker, true),
+            None
+        );
+        assert_eq!(
+            NodeRuntime::open_error_code(&sandbox_err, Some(fake_worker), false),
+            "app_wasm_containment"
+        );
+        assert_eq!(
+            NodeRuntime::open_error_code(&apply_err, Some(fake_worker), true),
+            "app_wasm_containment"
+        );
+        assert_eq!(
+            NodeRuntime::open_error_code(&timeout_err, Some(fake_worker), false),
+            "app_aot_compile"
+        );
+        assert_eq!(
+            NodeRuntime::open_error_code(&AotError::Incompatible, Some(fake_worker), false),
+            "app_wasm_runtime"
+        );
     }
 }

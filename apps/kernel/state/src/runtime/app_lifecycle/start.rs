@@ -322,13 +322,31 @@ fn spawn(
                             chariox_app_runtime::worker_process::node::NodeRuntime::open(
                                 worker, node,
                             )
+                            .map_err(|error| {
+                                (
+                                    node_runtime_open_error_code(
+                                        &error,
+                                        Some(worker.as_path()),
+                                        true,
+                                    ),
+                                    error,
+                                )
+                            })
                         }
                         None => {
                             chariox_app_runtime::worker_process::node::NodeRuntime::beside_kernel()
+                                .map_err(|error| {
+                                    (
+                                        chariox_app_runtime::worker_process::node::NodeRuntime::open_error_code_beside_kernel(
+                                            &error,
+                                        ),
+                                        error,
+                                    )
+                                })
                         }
                     }
                 }
-                .map_err(|error| {
+                .map_err(|(code, error)| {
                     log_start_refusal(
                         &package.manifest().app_id,
                         &package.manifest().version,
@@ -337,9 +355,7 @@ fn spawn(
                         "node_runtime",
                         &format!("{error:?}"),
                     );
-                    LifecycleError::Wasm(chariox_app_runtime::worker_process::wasm::aot_error_code(
-                        &error,
-                    ))
+                    LifecycleError::Wasm(code)
                 })?;
                 chariox_app_runtime::worker_process::PreparedWorker::prepare_node_update(
                     runtime,
@@ -499,6 +515,16 @@ fn registration_failure(error: crate::runtime::app_worker::AppWorkerError) -> Li
     }
 }
 
+fn node_runtime_open_error_code(
+    error: &chariox_app_runtime::release_store::aot_cache::AotError,
+    worker: Option<&std::path::Path>,
+    configured: bool,
+) -> &'static str {
+    chariox_app_runtime::worker_process::node::NodeRuntime::open_error_code(
+        error, worker, configured,
+    )
+}
+
 fn wasm_preparation_error(
     error: chariox_app_runtime::worker_process::WorkerError,
 ) -> LifecycleError {
@@ -563,6 +589,55 @@ mod registration_failure_tests {
         assert_eq!(
             registration_failure(AppWorkerError::Invalid).to_string(),
             "app_lifecycle_registration"
+        );
+    }
+
+    #[test]
+    fn node_runtime_start_refusals_map_to_plain_node_and_containment_codes() {
+        use chariox_app_runtime::release_store::aot_cache::AotError;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::TestTempDir::new("start-node-error-codes");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let worker = dir.path().join("chariox-app-node-worker");
+        std::fs::write(&worker, b"worker-placeholder").unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        assert_eq!(
+            LifecycleError::Wasm(node_runtime_open_error_code(
+                &AotError::Incompatible,
+                Some(&worker),
+                false
+            ))
+            .to_string(),
+            "app_install_node_runtime_unavailable"
+        );
+        assert_eq!(
+            LifecycleError::Wasm(node_runtime_open_error_code(
+                &AotError::Incompatible,
+                Some(&worker),
+                true
+            ))
+            .to_string(),
+            "app_install_node_configured_unusable"
+        );
+        assert_eq!(
+            LifecycleError::Wasm(node_runtime_open_error_code(
+                &AotError::Compile("APP_SANDBOX_LANDLOCK: unavailable".into()),
+                Some(&worker),
+                false
+            ))
+            .to_string(),
+            "app_wasm_containment"
+        );
+        assert_eq!(
+            LifecycleError::Wasm(node_runtime_open_error_code(
+                &AotError::Runtime,
+                Some(&dir.path().join("missing-worker")),
+                false
+            ))
+            .to_string(),
+            "app_wasm_runtime"
         );
     }
 }

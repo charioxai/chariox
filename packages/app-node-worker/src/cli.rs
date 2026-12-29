@@ -9,7 +9,7 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     os::{
-        fd::FromRawFd,
+        fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{net::UnixStream, process::CommandExt},
     },
     path::{Path, PathBuf},
@@ -109,11 +109,28 @@ fn resolve_node_candidates(explicit: Option<&str>) -> io::Result<Vec<PathBuf>> {
     Ok(candidates)
 }
 
+fn create_cloexec_pipe() -> io::Result<(File, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let read = unsafe { File::from_raw_fd(fds[0]) };
+    let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [read.as_raw_fd(), write.as_raw_fd()] {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok((read, write))
+}
+
 /// Probe `node --version` inside the worker's own OS containment so wrapper scripts
 /// and shims that cannot execute inside the App sandbox are rejected here rather than
 /// failing silently at App startup.
 fn probe_contained_node_version(node_path: &Path) -> io::Result<String> {
     let prepared = containment::PreparedContainment::prepare_probe(node_path)?;
+    let (mut sandbox_read, sandbox_write) = create_cloexec_pipe()?;
+    let sandbox_write_fd = sandbox_write.as_raw_fd();
     let mut cmd = Command::new(node_path);
     cmd.arg("--version")
         .env_clear()
@@ -123,16 +140,41 @@ fn probe_contained_node_version(node_path: &Path) -> io::Result<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // SAFETY: `apply_in_child` performs only async-signal-safe syscalls
-    // using data pre-allocated before `fork()`.
+    // SAFETY: `apply_in_child` and `libc::write` perform only async-signal-safe
+    // syscalls using data pre-allocated before `fork()`.
     unsafe {
-        cmd.pre_exec(move || prepared.apply_in_child());
+        cmd.pre_exec(move || {
+            if let Err(err) = prepared.apply_in_child() {
+                let marker = b'S';
+                let _ = libc::write(
+                    sandbox_write_fd,
+                    (&marker as *const u8).cast::<libc::c_void>(),
+                    1,
+                );
+                return Err(err);
+            }
+            Ok(())
+        });
     }
-    let out = cmd.output()?;
-    if !out.status.success() {
-        return Err(io::Error::other("node --version failed inside containment"));
+    let spawn_result = cmd.spawn();
+    drop(sandbox_write);
+    let mut marker = [0u8; 1];
+    let sandbox_apply_failed = sandbox_read.read(&mut marker).unwrap_or(0) > 0;
+    match spawn_result {
+        Err(err) if sandbox_apply_failed => {
+            Err(io::Error::other(format!("APP_SANDBOX_APPLY: {err}")))
+        }
+        Err(err) => Err(io::Error::other(format!("APP_NODE_PROBE_UNUSABLE: {err}"))),
+        Ok(child) => {
+            let out = child.wait_with_output()?;
+            if !out.status.success() {
+                return Err(io::Error::other(
+                    "APP_NODE_PROBE_UNUSABLE: node --version failed inside containment",
+                ));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        }
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 fn print_identity(explicit_node: Option<&str>) -> io::Result<()> {
@@ -143,6 +185,14 @@ fn print_identity(explicit_node: Option<&str>) -> io::Result<()> {
     for node_path in candidates {
         match probe_contained_node_version(&node_path) {
             Ok(node_version) => {
+                if explicit_node.is_none()
+                    && !chariox_app_runtime::worker_process::node::NodeRuntime::is_supported_node_version(&node_version)
+                {
+                    last_error = Some(io::Error::other(format!(
+                        "APP_NODE_PROBE_UNUSABLE: unsupported Node.js version {node_version}"
+                    )));
+                    continue;
+                }
                 let node_sha256 = sha256_file(&node_path)?;
                 let identity = NodeRuntimeIdentity {
                     worker_build,

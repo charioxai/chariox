@@ -2560,18 +2560,32 @@ export default {
         "App tool call must succeed: {res:?}"
     );
 
-    // 2. Wrapper only on PATH: fails closed (and reports NotFound); running App stays healthy.
+    // 2. Wrapper only on PATH: fails closed, reports NotFound + app_install_node_runtime_unavailable;
+    //    running App stays healthy.
     let wrapper_only = std::env::join_paths([&wrapper_dir]).unwrap();
-    assert!(
-        matches!(
-            NodeRuntime::open_beside_dir(&app.worker_bin_dir, None, Some(wrapper_only.as_os_str())),
-            Err(AotError::Incompatible)
-        ),
-        "wrapper-only PATH must be rejected by the contained probe"
+    let wrapper_only_err =
+        NodeRuntime::open_beside_dir(&app.worker_bin_dir, None, Some(wrapper_only.as_os_str()))
+            .err()
+            .expect("wrapper-only PATH must be rejected by the contained probe");
+    assert!(matches!(wrapper_only_err, AotError::Incompatible));
+    assert_eq!(
+        NodeRuntime::unavailable_for_error(&wrapper_only_err, &app.worker_bin, false),
+        Some(NodeUnavailable::NotFound)
     );
     assert_eq!(
-        NodeRuntime::unavailable(&app.worker_bin, false),
-        NodeUnavailable::NotFound
+        NodeRuntime::open_error_code(&wrapper_only_err, Some(&app.worker_bin), false),
+        "app_install_node_runtime_unavailable"
+    );
+    let probe_out = std::process::Command::new(&app.worker_bin)
+        .args(["identity", "--node"])
+        .arg(&wrapper_node)
+        .output()
+        .expect("worker identity probe should run");
+    assert!(!probe_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&probe_out.stderr).contains("APP_NODE_PROBE_UNUSABLE:"),
+        "wrapper refusal must carry explicit APP_NODE_PROBE_UNUSABLE marker, got: {}",
+        String::from_utf8_lossy(&probe_out.stderr)
     );
     let still_ok = invoke_tool(&peer, "ping", json!({}), Duration::from_secs(5)).await;
     assert!(
@@ -2580,21 +2594,22 @@ export default {
     );
 
     // 3. Explicit CHARIOX_NODE_BIN pointing at the wrapper fails closed even when real Node is
-    //    on PATH (must never silently fall back), reporting Configured.
-    assert!(
-        matches!(
-            NodeRuntime::open_beside_dir(
-                &app.worker_bin_dir,
-                Some(wrapper_node.as_os_str()),
-                Some(wrapper_then_real.as_os_str()),
-            ),
-            Err(AotError::Incompatible)
-        ),
-        "explicit CHARIOX_NODE_BIN wrapper must fail closed without falling back to PATH"
+    //    on PATH (must never silently fall back), reporting Configured + app_install_node_configured_unusable.
+    let configured_err = NodeRuntime::open_beside_dir(
+        &app.worker_bin_dir,
+        Some(wrapper_node.as_os_str()),
+        Some(wrapper_then_real.as_os_str()),
+    )
+    .err()
+    .expect("explicit CHARIOX_NODE_BIN wrapper must fail closed without falling back to PATH");
+    assert!(matches!(configured_err, AotError::Incompatible));
+    assert_eq!(
+        NodeRuntime::unavailable_for_error(&configured_err, &app.worker_bin, true),
+        Some(NodeUnavailable::Configured)
     );
     assert_eq!(
-        NodeRuntime::unavailable(&app.worker_bin, true),
-        NodeUnavailable::Configured
+        NodeRuntime::open_error_code(&configured_err, Some(&app.worker_bin), true),
+        "app_install_node_configured_unusable"
     );
 
     // 4. Replacing the wrapper at the same path with a real Node (and back) invalidates any
