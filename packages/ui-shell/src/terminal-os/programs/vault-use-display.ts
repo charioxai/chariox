@@ -6,7 +6,9 @@ function shortenHttpsOrigin(value: string): string {
   try {
     const parsed = new URL(value)
     if (parsed.protocol === "https:") return parsed.host || value
-  } catch {}
+  } catch {
+    // Non-URL usage labels (e.g. plain host lists or App names) display verbatim.
+  }
   return value
 }
 

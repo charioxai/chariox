@@ -8,6 +8,7 @@ import { createRoot } from "react-dom/client"
 import { respondToInteractionRequest, type RoomInteraction } from "@chariox/terminal-domain"
 import { InteractionCards } from "./interaction-cards.js"
 import { interactionCardStyles } from "./interaction-card-styles.js"
+import { loadPhoneSheetControls } from "./phone-sheet.js"
 import { renderCenterInteractionCard } from "./notification-center/center-interaction-card.js"
 import { prototypeStyles } from "./prototype-styles.js"
 import type { InteractionActions } from "./interaction-stripes.js"
@@ -257,4 +258,86 @@ test("row 2989: non-sign-in textarea keeps Shift+Enter newline without submittin
 
   assert.doesNotMatch(interactionCardStyles, /\bfont-size\s*:/, "interactionCardStyles must not define ad-hoc font-size rules")
   assert.match(prototypeStyles, /\.signin-card-subtitle[\s\S]*\.interaction-problem[\s\S]*\.interaction-field-error/)
+})
+
+test("row 2989: sign-in card focuses the first empty input on every desktop open, and avoids autofocusing inputs on compact phone", async t => {
+  const actions: InteractionActions = {
+    answer: async () => {},
+    sudo: async () => {},
+    passkey: () => false,
+  }
+  const origMatchMedia = window.matchMedia
+  let isPhone = false
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width") ? isPhone : false,
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    window.matchMedia = origMatchMedia
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+
+  // 1. Desktop (wide): 5 consecutive open/close cycles must place focus in Username every single time.
+  await act(async () => {
+    root.render(<InteractionCards roomId="room-1" interactions={[signInInteraction()]} actions={actions} agentName="Coder" />)
+  })
+  for (let i = 0; i < 5; i += 1) {
+    const openBtn = host.querySelector<HTMLButtonElement>('button[data-action="reply-interaction"]')!
+    await act(async () => { openBtn.click() })
+    const userInput = document.querySelector<HTMLInputElement>("[data-signin-username]")!
+    assert.ok(userInput, `open #${i + 1}: username input rendered`)
+    assert.equal(document.activeElement, userInput, `open #${i + 1}: desktop sign-in card must focus Username on open`)
+    await act(async () => {
+      document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
+    })
+    assert.equal(document.querySelector('[data-signin-card="true"]'), null, `open #${i + 1}: Escape closed card`)
+  }
+
+  // 2. Desktop with prefilled username: must focus Password immediately.
+  const prefilled = signInInteraction({
+    id: "secret-signin-prefilled",
+    customChoice: {
+      ...signInInteraction().customChoice!,
+      username: { ...signInInteraction().customChoice!.username!, value: "alex@example.com" },
+    },
+  })
+  await act(async () => {
+    root.render(<InteractionCards roomId="room-1" interactions={[prefilled]} actions={actions} agentName="Coder" />)
+  })
+  await act(async () => { host.querySelector<HTMLButtonElement>('button[data-action="reply-interaction"]')!.click() })
+  const passInput = document.querySelector<HTMLInputElement>("[data-signin-password]")!
+  assert.equal(document.activeElement, passInput, "desktop sign-in card with prefilled username must focus Password")
+  await act(async () => {
+    document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
+  })
+
+  // 3. Compact phone: must NOT put data-autofocus on text inputs (matching VaultUnlockPopup so the software keyboard never jumps up on open).
+  await loadPhoneSheetControls()
+  isPhone = true
+  await act(async () => {
+    root.render(<InteractionCards key="phone" roomId="room-1" interactions={[signInInteraction({ id: "secret-signin-phone" })]} actions={actions} agentName="Coder" />)
+  })
+  await act(async () => { host.querySelector<HTMLButtonElement>('button[data-action="reply-interaction"]')!.click() })
+  // Flush deferred rAF / transition fallback focus
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 450)) })
+  const phoneUser = document.querySelector<HTMLInputElement>("[data-signin-username]")!
+  const phonePass = document.querySelector<HTMLInputElement>("[data-signin-password]")!
+  const backBtn = document.querySelector<HTMLButtonElement>("[data-sheet-back]")!
+  assert.ok(backBtn, "phone sheet Back button rendered")
+  assert.equal(phoneUser.hasAttribute("data-autofocus"), false, "phone sign-in card must not set data-autofocus on Username")
+  assert.equal(phonePass.hasAttribute("data-autofocus"), false, "phone sign-in card must not set data-autofocus on Password")
+  assert.equal(document.activeElement, backBtn, "phone sign-in sheet must focus Back rather than raising the software keyboard on an input")
+  assert.notEqual(document.activeElement, phoneUser, "phone sign-in card must not auto-focus Username input on open")
+  assert.notEqual(document.activeElement, phonePass, "phone sign-in card must not auto-focus Password input on open")
 })
