@@ -1416,7 +1416,7 @@ export async function migrate(_from, _to, { state }) {
     assert_eq!(failed_entry.step, crate::local::StoreInstallStep::Failed);
     assert_eq!(
         failed_entry.failure.as_deref(),
-        Some("app_update_migration_failed_NOTES_BAD_MIGRATION")
+        Some("app_lifecycle_registration")
     );
     assert_eq!(
         call_tool("list", json!({}), "r2350-list-after-fail"),
