@@ -8573,6 +8573,195 @@ test("Row 2520: staggered async form mount keeps unmatched fields pending across
   assert.equal(host.formDrafts.pendingFor(opened.tab_id), null, "pending queue clears once every staggered field has restored");
 }));
 
+test("Row 3067: deferred background tab keeps form draft past 30s and across a second restart, restores on wake, and drops on close or address change", { timeout: 10000 }, async (t) => using(async ({ host, connection, pages }, root) => {
+  const fgUrl = "https://reading.example.test/article";
+  const bgUrl = "https://notes.example.test/bg-draft";
+  const otherUrl = "https://other.example.test/elsewhere";
+  const draftText = "Half-written note in background tab";
+  const draftFields = [
+    { tag: "textarea", type: "", id: "draft-field", name: "", formIndex: -1, index: 0, defaultValue: "", value: draftText },
+  ];
+
+  const restoreCalls = [];
+  const applied = [];
+  const origSend = connection.send;
+  connection.send = async (method, params, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params?.expression === "string") {
+      const targetId = typeof sessionId === "string" ? sessionId.replace(/^session-/, "") : "";
+      const liveUrl = pages.get(targetId)?.url ?? "about:blank";
+      if (params.expression.includes("return { url: location.href, readyState: document.readyState, fields }")) {
+        if (liveUrl === bgUrl) return { result: { value: { url: bgUrl, readyState: "complete", fields: draftFields } } };
+        return { result: { value: { url: liveUrl, readyState: "complete", fields: [] } } };
+      }
+      if (params.expression.includes("const DRAFT = ")) {
+        restoreCalls.push({ targetId, liveUrl });
+        const match = /const DRAFT = (\{.*?\});/s.exec(params.expression);
+        const parsed = match ? JSON.parse(match[1]) : { url: "", fields: [] };
+        if (liveUrl !== parsed.url) {
+          return { result: { value: { status: "url_mismatch", currentUrl: liveUrl, readyState: "complete" } } };
+        }
+        for (const f of parsed.fields) applied.push([f.id, f.value]);
+        return { result: { value: { status: "applied", restored: parsed.fields.length, matched: parsed.fields.length, matchedIndices: parsed.fields.map((_, i) => i), readyState: "complete" } } };
+      }
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // Seed two tabs: background tab with form draft, then foreground tab active.
+  const bg = await host.request({ op: "open", url: bgUrl });
+  const fg = await host.request({ op: "open", url: fgUrl });
+  await host.stop();
+  const savedBefore = JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8"));
+  assert.equal(savedBefore.tabs.find(x => x.tab_id === bg.tab_id)?.form_draft?.fields?.[0]?.value, draftText);
+
+  // 1. Restart #1: background tab stays deferred on about:blank. Advance 35s (>30s) with intermediate reconciles & saves.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    await host.start();
+    assert.equal(host.deferredRestoreTabs.has(bg.tab_id), true, "background tab must restore lazily as deferred");
+    assert.equal(host.formDraftRestoreTasks.has(bg.tab_id), false, "unloaded background tab must not start form-draft restore timer");
+    for (let s = 0; s < 35; s++) {
+      t.mock.timers.tick(1000);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    await host.reconcile({ readOnly: true });
+    await host.save();
+    assert.equal(restoreCalls.filter(c => c.liveUrl === "about:blank").length, 0, "must never poll form-draft restore against unloaded about:blank");
+    assert.equal(host.formDrafts.pendingFor(bg.tab_id)?.fields?.[0]?.value, draftText, "pending draft survives >30s while background tab stays unloaded");
+    assert.equal(
+      JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs.find(x => x.tab_id === bg.tab_id)?.form_draft?.fields?.[0]?.value,
+      draftText,
+      "tabs.json keeps form_draft across >30s while background tab stays unloaded",
+    );
+
+    // 2. Restart #2 before the background tab is ever opened: draft survives a second restart intact.
+    await host.stop();
+    assert.equal(
+      JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs.find(x => x.tab_id === bg.tab_id)?.form_draft?.fields?.[0]?.value,
+      draftText,
+      "stop() before opening background tab preserves form_draft in tabs.json",
+    );
+    await host.start();
+    assert.equal(host.deferredRestoreTabs.has(bg.tab_id), true, "background tab stays deferred after second restart");
+    assert.equal(host.formDraftRestoreTasks.has(bg.tab_id), false, "second restart still does not start timer before wake");
+    for (let s = 0; s < 35; s++) {
+      t.mock.timers.tick(1000);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    assert.equal(host.formDrafts.pendingFor(bg.tab_id)?.fields?.[0]?.value, draftText, "pending draft survives second restart + >30s");
+
+    // Wake the background tab via show_tab -> timer starts only now and restores the draft!
+    await host.request({ op: "show_tab", tab_id: bg.tab_id, generation: host.generation });
+    for (let i = 0; i < 10 && applied.length === 0; i++) {
+      t.mock.timers.tick(100);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    assert.deepEqual(applied, [["draft-field", draftText]], "opening deferred tab after second restart + >30s restores draft");
+    assert.equal(host.formDrafts.pendingFor(bg.tab_id), null, "pending draft clears once restored");
+
+    // 3. Tab closed while still unloaded -> text gone.
+    await host.request({ op: "show_tab", tab_id: fg.tab_id, generation: host.generation });
+    await host.stop();
+    await host.start();
+    assert.equal(host.deferredRestoreTabs.has(bg.tab_id), true);
+    assert.equal(host.formDrafts.pendingFor(bg.tab_id)?.fields?.[0]?.value, draftText);
+    await host.request({ op: "close", tab_id: bg.tab_id, generation: host.generation });
+    assert.equal(host.formDrafts.pendingFor(bg.tab_id), null, "closing deferred tab clears pending draft");
+    assert.equal(host.formDrafts.tabs.has(bg.tab_id), false, "closing deferred tab removes draft entry");
+    await host.save();
+    assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs.find(x => x.tab_id === bg.tab_id), undefined);
+
+    // 4. Deferred tab navigated to a different address -> old draft dropped, as today.
+    const bg2 = await host.request({ op: "open", url: bgUrl });
+    await host.request({ op: "show_tab", tab_id: fg.tab_id, generation: host.generation });
+    await host.stop();
+    await host.start();
+    assert.equal(host.deferredRestoreTabs.has(bg2.tab_id), true);
+    assert.equal(host.formDrafts.pendingFor(bg2.tab_id)?.fields?.[0]?.value, draftText);
+    await host.request({ op: "navigate", tab_id: bg2.tab_id, generation: host.generation, url: otherUrl });
+    await host.save();
+    assert.equal(host.formDrafts.pendingFor(bg2.tab_id), null, "navigating deferred tab to another address drops old draft");
+    assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs.find(x => x.tab_id === bg2.tab_id)?.form_draft, undefined);
+
+    // 5. Protected Vault value stays excluded even while deferred across restart.
+    host.protection = { values: [draftText], unknown: false };
+    assert.equal(host.formDrafts.restoreTab("host-tab-vault-check", { form_draft: { url: bgUrl, fields: draftFields } }, host.protection.values), false, "protected Vault value stays excluded");
+  } finally {
+    t.mock.timers.reset();
+  }
+}));
+
+test("Row 3067: quarantined and web_bot_auth held-back tabs keep form drafts until resumed, then restore on load", { timeout: 10000 }, async (t) => using(async ({ host, connection, pages }, root) => {
+  const qUrl = "https://quarantine.example.test/form";
+  const wbaUrl = "https://wba.example.test/form";
+  const qDraft = [{ tag: "textarea", type: "", id: "q-box", name: "", formIndex: -1, index: 0, defaultValue: "", value: "Quarantined draft" }];
+  const wbaDraft = [{ tag: "textarea", type: "", id: "wba-box", name: "", formIndex: -1, index: 0, defaultValue: "", value: "WBA draft" }];
+  const applied = [];
+  const origSend = connection.send;
+  connection.send = async (method, params, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params?.expression === "string") {
+      const targetId = typeof sessionId === "string" ? sessionId.replace(/^session-/, "") : "";
+      const liveUrl = pages.get(targetId)?.url ?? "about:blank";
+      if (params.expression.includes("return { url: location.href, readyState: document.readyState, fields }")) {
+        return { result: { value: { url: liveUrl, readyState: "complete", fields: [] } } };
+      }
+      if (params.expression.includes("const DRAFT = ")) {
+        const match = /const DRAFT = (\{.*?\});/s.exec(params.expression);
+        const parsed = match ? JSON.parse(match[1]) : { url: "", fields: [] };
+        if (liveUrl !== parsed.url) return { result: { value: { status: "url_mismatch", currentUrl: liveUrl, readyState: "complete" } } };
+        for (const f of parsed.fields) applied.push([f.id, f.value]);
+        return { result: { value: { status: "applied", restored: parsed.fields.length, matched: parsed.fields.length, matchedIndices: parsed.fields.map((_, i) => i), readyState: "complete" } } };
+      }
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  await host.stop();
+  await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+    generation: 2,
+    active_tab_id: "host-tab-q1",
+    last_crash_at_ms: Date.now(),
+    rapid_crashes: 1,
+    tabs: [
+      { tab_id: "host-tab-q1", url: qUrl, title: "Q", form_draft: { url: qUrl, fields: qDraft } },
+      { tab_id: "host-tab-wba1", url: wbaUrl, title: "WBA", web_bot_auth: true, web_bot_auth_project_id: "proj-1", form_draft: { url: wbaUrl, fields: wbaDraft } },
+    ],
+  }));
+  host.pendingCrashExit = { cause: "browser_crashed_sigsegv", signal: "SIGSEGV" };
+
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    await host.start();
+    assert.equal(host.quarantinedRestoreUrls.has("host-tab-q1"), true);
+    assert.equal(host.webBotAuthRestoreUrls.has("host-tab-wba1"), true);
+    assert.equal(host.formDraftRestoreTasks.has("host-tab-q1"), false);
+    assert.equal(host.formDraftRestoreTasks.has("host-tab-wba1"), false);
+    for (let s = 0; s < 35; s++) {
+      t.mock.timers.tick(1000);
+      await Promise.resolve();
+    }
+    assert.equal(host.formDrafts.pendingFor("host-tab-q1")?.fields?.[0]?.value, "Quarantined draft");
+    assert.equal(host.formDrafts.pendingFor("host-tab-wba1")?.fields?.[0]?.value, "WBA draft");
+
+    await host.resumeQuarantinedRestore("host-tab-q1");
+    await host.resumeWebBotAuthRestore("host-tab-wba1", { allowUnsigned: true });
+    for (let i = 0; i < 10 && applied.length < 2; i++) {
+      t.mock.timers.tick(100);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    assert.deepEqual(applied.sort((a, b) => a[0].localeCompare(b[0])), [
+      ["q-box", "Quarantined draft"],
+      ["wba-box", "WBA draft"],
+    ]);
+  } finally {
+    t.mock.timers.reset();
+  }
+}));
+
 test("Row 2372: background <video> pauses and freezes while an in-flight foreground request keeps host.running > 0, and background <audio> keeps playing", () => using(async ({ host, sent, connection }) => {
   const prevMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
   process.env.CHARIOX_KERNEL_BROWSER_MIRROR = "1";

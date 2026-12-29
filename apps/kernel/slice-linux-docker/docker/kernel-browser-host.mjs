@@ -840,7 +840,7 @@ export class KernelBrowserHost {
       }
       await this.save();
       for (const tab of restoreTabs) {
-        if (quarantineIds.has(tab.tab_id) || this.webBotAuthRestoreUrls.has(tab.tab_id) || this.isDeferredUnloaded(tab.tab_id)) continue;
+        if (quarantineIds.has(tab.tab_id) || this.isDraftRestoreHeld(tab.tab_id)) continue;
         if (this.formDrafts.pendingFor(tab.tab_id)) this.scheduleFormDraftRestore(tab.tab_id, this.generation);
       }
       this.recovery.watch(connection);
@@ -1473,7 +1473,7 @@ export class KernelBrowserHost {
   }
   async snapshotTabFormDraft(tab, browser = this.browser) {
     if (!tab || !browser || !this.isBrowserLive(browser) || this.restoring || this.protection.unknown) return false;
-    if (this.quarantinedRestoreUrls.has(tab.tab_id) || this.webBotAuthRestoreUrls.has(tab.tab_id)) return false;
+    if (this.isDraftRestoreHeld(tab.tab_id)) return false;
     if (this.secretFilledDocs.get(tab.tab_id) === tab.document_id) {
       return this.formDrafts.delete(tab.tab_id);
     }
@@ -1520,8 +1520,15 @@ export class KernelBrowserHost {
     timer.unref?.();
     this.formDraftTimers.set(tabId, timer);
   }
+  schedulePendingFormDraftRestore(tabId, url) {
+    if (this.restoring || this.isDraftRestoreHeld(tabId)) return;
+    const pending = this.formDrafts?.pendingFor(tabId);
+    if (pending && normalizeDraftUrl(url) === pending.url) {
+      this.scheduleFormDraftRestore(tabId, this.generation);
+    }
+  }
   scheduleFormDraftRestore(tabId, generation) {
-    if (!tabId || this.formDraftRestoreTasks.has(tabId) || this.isDeferredUnloaded(tabId)) return;
+    if (!tabId || this.formDraftRestoreTasks.has(tabId) || this.isDraftRestoreHeld(tabId)) return;
     this.formDraftRestoreTasks.add(tabId);
     const pause = ms => new Promise(resolve => {
       const timer = setTimeout(() => { this.formDraftRestoreTimers.delete(timer); resolve(); }, ms);
@@ -1532,7 +1539,7 @@ export class KernelBrowserHost {
       const waits = [50, 100, 150, 250, 400, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500];
       let completeNoMatch = 0;
       for (const waitMs of waits) {
-        if (this.generation !== generation || this.stopping || !this.isBrowserLive() || this.protection.unknown) return;
+        if (this.generation !== generation || this.stopping || !this.isBrowserLive() || this.protection.unknown || this.isDraftRestoreHeld(tabId)) return;
         const draft = this.formDrafts.pendingFor(tabId);
         const tab = this.tabs.get(tabId);
         if (!draft || !tab) return;
@@ -1573,7 +1580,7 @@ export class KernelBrowserHost {
         }
         await pause(waitMs);
       }
-      if (this.generation === generation) this.formDrafts.clearPendingRestore(tabId);
+      if (this.generation === generation && !this.isDraftRestoreHeld(tabId)) this.formDrafts.clearPendingRestore(tabId);
     };
     void run().finally(() => { this.formDraftRestoreTasks.delete(tabId); });
   }
@@ -1952,13 +1959,9 @@ export class KernelBrowserHost {
     }
     let formDraftsChanged = false;
     for (const tab of this.tabs.values()) {
+      if (this.isDraftRestoreHeld(tab.tab_id)) continue;
       if (this.formDrafts?.noteLiveTab(tab.tab_id, tab.url, tab.document_id)) formDraftsChanged = true;
-      if (!this.restoring && !this.quarantinedRestoreUrls?.has(tab.tab_id) && !this.webBotAuthRestoreUrls?.has(tab.tab_id) && !this.isDeferredUnloaded(tab.tab_id)) {
-        const pending = this.formDrafts?.pendingFor(tab.tab_id);
-        if (pending && normalizeDraftUrl(tab.url) === pending.url) {
-          this.scheduleFormDraftRestore(tab.tab_id, this.generation);
-        }
-      }
+      this.schedulePendingFormDraftRestore(tab.tab_id, tab.url);
     }
     if (formDraftsChanged && !this.restoring) void this.save().catch(() => {});
     // A surviving Tab keeps its committed page size; only retired Tabs drop theirs.
@@ -2377,6 +2380,7 @@ export class KernelBrowserHost {
     await sendNavigation(connection, deferred.url, sessionId);
     this.webBotAuthRestoreUrls.delete(tabId);
     tab.url = deferred.url;
+    this.schedulePendingFormDraftRestore(tabId, tab.url);
     this.stateSignal.notify();
   }
   isDeferredUnloaded(tabId) {
@@ -2397,6 +2401,13 @@ export class KernelBrowserHost {
     const liveDoc = this.browser?.documentIdsByTarget?.get?.(liveTab.target_id) ?? liveTab.document_id;
     if (deferred.blankDocId && liveDoc && liveDoc !== deferred.blankDocId) return false;
     return true;
+  }
+  isDraftRestoreHeld(tabId) {
+    return Boolean(
+      this.quarantinedRestoreUrls?.has(tabId)
+      || this.webBotAuthRestoreUrls?.has(tabId)
+      || this.isDeferredUnloaded(tabId),
+    );
   }
   async waitForDeferredCommit(tabId, signal, timeoutMs = this.deferredCommitWaitMs) {
     assertNotCancelled(signal);
@@ -2510,7 +2521,7 @@ export class KernelBrowserHost {
       }
       const live = this.tabs.get(tabId) ?? tab;
       live.url = deferred.url;
-      if (this.formDrafts?.pendingFor(tabId)) this.scheduleFormDraftRestore(tabId, this.generation);
+      this.schedulePendingFormDraftRestore(tabId, live.url);
       this.stateSignal.notify();
       return { resumed: true, committed };
     })().finally(() => { this.resumingRestoreTabs?.delete(tabId); });
@@ -2535,6 +2546,7 @@ export class KernelBrowserHost {
     const sent = await sendNavigation(connection, url, sessionId);
     this.quarantinedRestoreUrls.delete(tabId);
     tab.url = url;
+    this.schedulePendingFormDraftRestore(tabId, tab.url);
     await this.save().catch(() => {});
     this.stateSignal.notify();
     return sent;
@@ -4033,6 +4045,7 @@ export class KernelBrowserHost {
       this.restoredOpeners.delete(tab.tab_id);
       this.quarantinedRestoreUrls.delete(tab.tab_id);
       this.deferredRestoreTabs.delete(tab.tab_id);
+      this.formDrafts.delete(tab.tab_id);
       this.savedFavicons.delete(tab.tab_id);
       this.pendingRestoreUrls.delete(tab.tab_id);
       for (const observed of this.observedDocuments.values()) observed.delete(tab.tab_id);
@@ -4210,6 +4223,8 @@ export class KernelBrowserHost {
       }
       this.header.invalidate(tab.tab_id);
       this.restoredOpeners.delete(tab.tab_id);
+      if (this.formDrafts?.noteLiveTab(tab.tab_id, targetUrl, navigated?.document_id ?? null)) void this.save().catch(() => {});
+      this.schedulePendingFormDraftRestore(tab.tab_id, targetUrl);
       const stored = this.tabs.get(tab.tab_id);
       // Reading the pages waits for the same server: answer with what is known, later state reads bring the new document.
       if (navigated?.still_loading) {
