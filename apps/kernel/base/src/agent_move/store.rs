@@ -103,6 +103,24 @@ impl AgentMoveStore {
         self.fresh_agents.clone()
     }
 
+    pub(crate) fn note_fresh_leased_agent(&self, leased_agent_id: &str) {
+        if let Some(fresh) = &self.fresh_agents {
+            fresh
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(leased_agent_id.to_owned());
+        }
+    }
+
+    fn is_fresh_agent(&self, id: &str) -> bool {
+        self.fresh_agents.as_ref().is_some_and(|fresh| {
+            fresh
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(id)
+        })
+    }
+
     pub fn agent_paused(&self, agent: &str) -> bool {
         self.affected.contains_agent(agent)
             || self.fresh_agents.as_ref().is_some_and(|ids| {
@@ -759,6 +777,9 @@ impl AgentMoveStore {
     }
 
     pub fn retire_backing(&self, leased_agent_id: &str) -> Result<(), DaemonError> {
+        if self.is_fresh_agent(leased_agent_id) {
+            return Ok(());
+        }
         self.require_move_journal()?;
         let mut cleanup = Vec::new();
         {
@@ -829,6 +850,9 @@ impl AgentMoveStore {
     }
 
     pub fn expire_backing(&self, leased_agent_id: &str) -> Result<(), DaemonError> {
+        if self.is_fresh_agent(leased_agent_id) {
+            return Ok(());
+        }
         self.require_move_journal()?;
         let mut cleanup = Vec::new();
         {
@@ -875,6 +899,9 @@ impl AgentMoveStore {
         backing_session_id: &str,
         backing_agent_id: &str,
     ) -> Result<(), DaemonError> {
+        if self.is_fresh_agent(backing_agent_id) {
+            return Ok(());
+        }
         self.require_move_agent(backing_agent_id)?;
         let mut cleanup = Vec::new();
         {

@@ -1041,6 +1041,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 .leased_agent_callers
                 .insert(agent.id.clone(), caller.clone());
         }
+        self.app.agent_moves.note_fresh_leased_agent(&agent.id);
         self.app.leased_agents.insert(agent_id, agent.clone());
         self.retain_leased_agent_binding(
             &agent.id,

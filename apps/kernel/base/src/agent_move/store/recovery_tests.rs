@@ -288,3 +288,80 @@ fn row2907_a_torn_source_cannot_revive_an_older_home_or_mask_an_unknown_move() {
     assert!(reopened.dispatch_fenced(other.session_id(), other.id()));
     assert!(reopened.save_source(source("elsewhere", true)).is_err());
 }
+
+#[test]
+fn row2907_fresh_leased_agent_can_be_destroyed_and_expired_during_journal_recovery() {
+    use crate::app::RemoteLeaseRuntime;
+    use crate::config::KernelRuntimeRole;
+
+    let mut config = DaemonConfig::for_tests();
+    config.accept_remote_leases = true;
+    config.kernel_runtime_role = KernelRuntimeRole::RemoteLeaseWorker;
+    config.remote_lease_capacity = Some(4);
+    let move_root = config.private_runtime_state_root().join("agent-moves");
+    let seed = AgentMoveStore::open(move_root);
+    fs::write(seed.record_path("unknown", "home"), b"{").unwrap();
+
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+
+    // 1) A fresh ordinary remote leased agent can be created and explicitly destroyed.
+    let lease_destroy = RemoteLeaseRuntime::new(&mut app)
+        .create_execution_lease("home-destroy", "session-d", "agent-d", false, "user")
+        .unwrap();
+    let fresh_destroy = RemoteLeaseRuntime::new(&mut app)
+        .create_leased_agent(
+            &lease_destroy.id,
+            "managed-dev-stub",
+            "default",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    RemoteLeaseRuntime::new(&mut app)
+        .destroy_leased_agent(&fresh_destroy.id)
+        .expect("destroying a fresh unrelated leased agent must succeed during journal recovery");
+    assert!(app.leased_agents.get(&fresh_destroy.id).is_none());
+
+    // 2) A fresh ordinary remote leased agent can also be cleaned up when its lease expires.
+    let lease_expire = RemoteLeaseRuntime::new(&mut app)
+        .create_execution_lease("home-expire", "session-e", "agent-e", false, "user")
+        .unwrap();
+    let fresh_expire = RemoteLeaseRuntime::new(&mut app)
+        .create_leased_agent(
+            &lease_expire.id,
+            "managed-dev-stub",
+            "default",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let expired = RemoteLeaseRuntime::new(&mut app)
+        .reconcile_expired_execution_leases(u64::MAX)
+        .expect("expiring a fresh unrelated leased agent must succeed during journal recovery");
+    assert!(expired.contains(&lease_expire.id));
+    assert!(app.leased_agents.get(&fresh_expire.id).is_none());
+
+    // 3) Pre-boot / non-fresh leased backings remain paused until the damaged journal is repaired.
+    assert!(app
+        .agent_moves
+        .retire_backing("leased-agent-preboot")
+        .is_err());
+    assert!(app
+        .agent_moves
+        .expire_backing("leased-agent-preboot")
+        .is_err());
+    assert!(app
+        .agent_moves
+        .retire_backing_for_agent("session-preboot", "agent-preboot")
+        .is_err());
+}
