@@ -282,8 +282,17 @@ pub(crate) async fn execute_create_terminal_pairing_link_request(
     approved_by: Option<String>,
     request: CreateTerminalPairingLinkRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    let terminal_type = request.terminal_type.unwrap_or(TerminalType::Cli);
     let config = config_projection.snapshot();
+    if crate::runtime::cloud_relay_control::cloud_relay_transport_selected(&config)
+        && !matches!(request.terminal_type, Some(TerminalType::Cli))
+    {
+        return Err(DaemonError::LocalTransport {
+            operation: "create terminal pairing link",
+            message: "This machine is in Chariox Cloud and needs no pairing link. Open Chariox in the other browser and sign in with the same account."
+                .to_string(),
+        });
+    }
+    let terminal_type = request.terminal_type.unwrap_or(TerminalType::Cli);
     let relay_url = config
         .relay_url
         .clone()
