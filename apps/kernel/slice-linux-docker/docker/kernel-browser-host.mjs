@@ -1756,13 +1756,14 @@ export class KernelBrowserHost {
       const value = reply?.result?.value;
       if (!value || typeof value !== "object") return false;
       const pageUrl = typeof value.url === "string" && value.url ? value.url : tab.url;
-      // Do not overwrite a still-pending scroll restore while the document is blank, loading, an error page,
-      // or still at (0, 0) waiting to finish restoring (an intentional user scroll clears pending first).
-      if (this.scrollPositions.pendingFor(tab.tab_id) && (
-        isTransientDraftPageUrl(pageUrl)
-        || value.readyState === "loading"
-        || (value.x === 0 && value.y === 0)
-      )) {
+      // Never let a blank or Chrome error page (e.g. failed reload while server is down) wipe a saved scroll position.
+      if (isTransientDraftPageUrl(pageUrl)) return false;
+      // Do not overwrite a still-pending scroll restore while the document is loading or still at (0, 0) waiting to restore.
+      if (this.scrollPositions.pendingFor(tab.tab_id) && (value.readyState === "loading" || (value.x === 0 && value.y === 0))) {
+        return false;
+      }
+      // Do not overwrite a settled scroll position while a same-URL reload is still mid-load at (0, 0).
+      if (value.readyState === "loading" && value.x === 0 && value.y === 0 && this.scrollPositions.tabs.has(tab.tab_id)) {
         return false;
       }
       return this.scrollPositions.observe(tab.tab_id, pageUrl, { x: value.x, y: value.y }, {

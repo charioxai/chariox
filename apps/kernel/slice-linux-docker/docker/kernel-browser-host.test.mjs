@@ -8917,6 +8917,32 @@ test("Row 3068: reading scroll position survives restart in isolated world witho
     host.browser.onDocumentLoaded?.(offTarget, "live-s1", `session-${offTarget}`);
     await advanceMs(400);
     assert.deepEqual(scrollByTarget.get(offTarget), { x: 0, y: 1800 }, "reload after offline error page restores 1800px");
+    assert.equal(host.scrollPositions.pendingFor("host-tab-scroll-offline"), null, "scroll restore is now settled");
+
+    // 3b. Review #4901 P2: already-settled 1800px position -> failed reload while server is down -> stop/start must preserve 1800px!
+    pagePhaseByUrl.set(articleUrl, { url: errorUrl, readyState: "complete", maxY: 0 });
+    scrollByTarget.set(offTarget, { x: 0, y: 0 });
+    frames.set(offTarget, { connection, sessionId: `session-${offTarget}`, frame: { id: "frame-1", loaderId: "err-settled-1", url: errorUrl, unreachableUrl: articleUrl } });
+    host.browser.onDocumentCommitted?.(offTarget, "err-settled-1", `session-${offTarget}`, errorUrl);
+    await host.stop();
+    assert.deepEqual(
+      JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs.find(x => x.tab_id === "host-tab-scroll-offline")?.scroll_position,
+      { url: articleUrl, x: 0, y: 1800 },
+      "settled scroll_position must survive failed reload into chrome-error:// across stop/start",
+    );
+    pagePhaseByUrl.set(articleUrl, { url: articleUrl, readyState: "complete", maxY: 4000 });
+    scrollByTarget.clear();
+    await host.start();
+    await advanceMs(400);
+    assert.deepEqual(scrollByTarget.get(host.tabs.get("host-tab-scroll-offline").target_id), { x: 0, y: 1800 }, "restart after failed reload of settled tab restores 1800px when server returns");
+    // Real matching document intentionally scrolled back to top (0, 0) clears the settled position.
+    scrollByTarget.set(host.tabs.get("host-tab-scroll-offline").target_id, { x: 0, y: 0 });
+    await host.stop();
+    assert.equal(
+      JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs.find(x => x.tab_id === "host-tab-scroll-offline")?.scroll_position,
+      undefined,
+      "intentionally scrolling real matching page back to (0, 0) clears saved scroll_position",
+    );
 
     // 4. stopNow() during a pending restore on an interactive y=0 page must NOT wipe scroll_position from tabs.json.
     await host.stop();
