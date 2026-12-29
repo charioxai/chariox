@@ -231,7 +231,7 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
   const allRestartable = host ? kernels.filter(kernel => !kernel.shared && kernelSupportsBrowserRestart(kernel)) : []
   const restartable = allRestartable.filter(kernel => kernel.id === selected?.id)
   const siteKernels = restartable.filter(kernelSupportsBrowserSignedInSites)
-  const { byKernel, signingOut, refresh, signOut } = useBrowserSignedInSites(host, siteKernels.map(kernel => kernel.id), navigator)
+  const { byKernel, signingOut, holdReorder, refresh, signOut } = useBrowserSignedInSites(host, siteKernels.map(kernel => kernel.id), navigator)
 
   useEffect(() => {
     const previous = prevSitesStatusRef.current
@@ -292,7 +292,17 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
                   <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="restart-browser" disabled={action.busy} aria-label={action.ariaLabel} onClick={() => { void runBrowserAction(kernel, action.mode).catch(() => {}) }}>{action.label}</button></ActionControl>
                 </div>
                 {supportsSites ? (
-                  <div className="settings-kernels" data-settings-browser-sites={kernel.id} aria-label="Signed-in sites">
+                  <div
+                    className="settings-kernels"
+                    data-settings-browser-sites={kernel.id}
+                    aria-label="Signed-in sites"
+                    onPointerDown={() => holdReorder(true)}
+                    onPointerUp={() => holdReorder(false)}
+                    onPointerCancel={() => holdReorder(false)}
+                  >
+                    {sitesState?.stale && (sitesState.status === "ready" || sitesState.status === "stopped") ? (
+                      <small className="nav-row-count" role="status" data-signed-in-sites-stale="true">Offline — showing last known signed-in sites.</small>
+                    ) : null}
                     {!sitesState || sitesState.status === "loading" ? <small className="nav-row-count" data-signed-in-sites-loading>Checking signed-in sites…</small>
                       : sitesState.status === "stopped" ? <small className="nav-row-count" data-signed-in-sites-stopped>Start the browser to view signed-in sites.</small>
                       : sitesState.status === "error" ? (
