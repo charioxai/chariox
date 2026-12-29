@@ -7,6 +7,7 @@ import { createRoot } from "react-dom/client"
 import { JSDOM } from "jsdom"
 import type { OutlineKernel, VaultEntriesModel, VaultEntry } from "@chariox/terminal-domain"
 import { VaultEntryDetail } from "./vault-entry-detail.js"
+import { vaultStyles } from "./vault-styles.js"
 
 test("Row 1697: pressing Replace on a Vault entry offers Cancel beside Save and exits replace mode cleanly", async t => {
   const dom = new JSDOM("<!doctype html><html><body><div id='app'></div></body></html>", { url: "https://chariox.test/", pretendToBeVisual: true })
@@ -167,4 +168,108 @@ test("Row 2989: revealing a site sign-in Vault entry shows and copies username s
   await act(async () => root.unmount())
   assert.equal(userBeforeUnmount.value, "", "retained username node must be cleared on direct unmount")
   assert.equal(passBeforeUnmount.value, "", "retained password node must be cleared on direct unmount")
+})
+
+function extractBlock(css: string, header: string): string {
+  const start = css.indexOf(header)
+  assert.notEqual(start, -1, `missing stylesheet block: ${header}`)
+  const open = css.indexOf("{", start)
+  assert.notEqual(open, -1, `missing opening brace for ${header}`)
+  let depth = 0
+  for (let i = open; i < css.length; i++) {
+    if (css[i] === "{") depth += 1
+    else if (css[i] === "}") {
+      depth -= 1
+      if (depth === 0) return css.slice(open + 1, i)
+    }
+  }
+  assert.fail(`unclosed stylesheet block: ${header}`)
+}
+
+test("Row 2989: revealed Username row uses its own two-column track (field + natural Copy width) across desktop, narrow window, and phone", async t => {
+  const dom = new JSDOM("<!doctype html><html><head></head><body><div class='terminal-os'><div id='app'></div></div></body></html>", { url: "https://chariox.test/", pretendToBeVisual: true })
+  const win = dom.window, doc = win.document
+  const style = doc.createElement("style")
+  style.textContent = vaultStyles
+  doc.head.appendChild(style)
+  const names = ["window", "document", "HTMLElement", "Node", "Element", "IS_REACT_ACT_ENVIRONMENT"] as const
+  const prev = names.map(name => (globalThis as Record<string, unknown>)[name])
+  Object.assign(globalThis, { window: win, document: doc, HTMLElement: win.HTMLElement, Node: win.Node, Element: win.Element, IS_REACT_ACT_ENVIRONMENT: true })
+  const root = createRoot(doc.querySelector("#app")!)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    Object.assign(globalThis, Object.fromEntries(names.map((name, i) => [name, prev[i]])))
+    win.close()
+  })
+
+  const model = {
+    replace: async () => ({ ok: true }),
+    update: async () => ({ ok: true }),
+    delete: async () => ({ ok: true }),
+    refresh: async () => {},
+    activity: async () => [],
+    reveal: async () => ({ ok: true, value: "Cal1-Demo-Pass!94", username: "cal1-demo-user" }),
+  } as unknown as VaultEntriesModel
+
+  const entry: VaultEntry = {
+    id: "vault-entry-signin-layout",
+    name: "Demo Portal login",
+    kind: "Browser credential",
+    usage: "http://127.0.0.1:40601",
+    hosts: ["127.0.0.1"],
+    uses: ["browser"],
+    creator: null,
+    provider: null,
+    roomId: null,
+    createdAt: null,
+    updatedAt: null,
+    vaultKey: "k-demo",
+    ownerCreated: false,
+    commandVariable: null,
+    editableUse: null,
+    paymentCard: null,
+  }
+  const kernel = { projects: [] } as unknown as OutlineKernel
+
+  await act(async () => root.render(<VaultEntryDetail entry={entry} model={model} kernel={kernel} busy={false} onLocked={() => {}} />))
+  await act(async () => doc.querySelector<HTMLButtonElement>("[data-vault-reveal]")!.click())
+
+  const usernameRow = doc.querySelector<HTMLElement>("[data-vault-username-row]")
+  const copyUserBtn = doc.querySelector<HTMLButtonElement>("[data-vault-copy-username]")
+  const copyPassBtn = doc.querySelector<HTMLButtonElement>("[data-vault-copy]")
+  assert.ok(usernameRow, "username row rendered after reveal")
+  assert.ok(copyUserBtn, "username Copy button rendered")
+  assert.ok(copyPassBtn, "password Copy button rendered")
+
+  // Desktop (> 704px): Username row gets field + natural-width Copy button, never the 1-icon eye-button track.
+  assert.equal(
+    win.getComputedStyle(usernameRow).gridTemplateColumns,
+    "minmax(0, 1fr) auto",
+    "desktop username row must give field 1fr and Copy its natural auto width",
+  )
+  // Username Copy button shares the exact primary action fill/border/label styling with Password Copy.
+  assert.equal(win.getComputedStyle(copyUserBtn).background, win.getComputedStyle(copyPassBtn).background)
+  assert.equal(win.getComputedStyle(copyUserBtn).color, win.getComputedStyle(copyPassBtn).color)
+  assert.equal(win.getComputedStyle(copyUserBtn).border, win.getComputedStyle(copyPassBtn).border)
+
+  // Narrow Vault window at 1440px (@container max-width: 704px): override must also keep minmax(0, 1fr) auto after .vault-secret-line.
+  const narrow704 = extractBlock(vaultStyles, "@container (max-width: 704px)")
+  const baseSecretLineIdx = narrow704.indexOf(".vault-secret-line {")
+  const usernameNarrowMatch = /\.terminal-os\s+\.vault-secret-line\[data-vault-username-row\]\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto\s*;/.exec(narrow704)
+  assert.ok(usernameNarrowMatch, "@container (max-width: 704px) must set minmax(0, 1fr) auto for [data-vault-username-row]")
+  assert.ok(usernameNarrowMatch.index > baseSecretLineIdx, "username row override must come after .vault-secret-line in @container (max-width: 704px)")
+
+  // Very narrow window (<= 560px) and phone (<= 700px): Username row stays a two-column grid (field + natural Copy).
+  const narrow560 = extractBlock(vaultStyles, "@container (max-width: 560px)")
+  assert.match(
+    narrow560,
+    /\.terminal-os\s+\.vault-secret-line\[data-vault-username-row\]\s*\{[^}]*display:\s*grid\s*;[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto\s*;/,
+    "@container (max-width: 560px) must keep [data-vault-username-row] as a two-column grid",
+  )
+  const phone700 = extractBlock(vaultStyles, "@media (max-width: 700px)")
+  assert.match(
+    phone700,
+    /\.terminal-os\s+\.vault-phone-detail\s+\.vault-secret-line\[data-vault-username-row\]\s*\{[^}]*display:\s*grid\s*;[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto\s*;/,
+    "@media (max-width: 700px) phone detail must keep [data-vault-username-row] as a two-column grid",
+  )
 })

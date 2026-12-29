@@ -39,9 +39,10 @@ export const vaultStyles = `
 .terminal-os .vault-entry-detail dd, .terminal-os .vault-delete-confirm dd { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); line-height: 1.45; overflow-wrap: anywhere; }
 .terminal-os .vault-secret-line { display: grid; grid-template-columns: minmax(0, 1fr) var(--density-row-compact) repeat(4, auto); grid-template-rows: auto; min-width: 0; align-items: center; gap: var(--density-pad-block) var(--density-gap); padding-top: calc(var(--density-gap) * 1.25); border-top: var(--rule); text-align: left; }
 .terminal-os .vault-secret-line[data-vault-editing="true"] { grid-template-columns: minmax(0, 1fr) repeat(3, auto); }
+.terminal-os .vault-secret-line[data-vault-username-row] { grid-template-columns: minmax(0, 1fr) auto; padding-bottom: calc(var(--density-gap) * 1.25); }
 .terminal-os .vault-secret-line > label { color: var(--muted); grid-column: 1 / -1; text-align: left; }
 .terminal-os .vault-secret-line > button:not(.vault-reveal) { height: var(--density-row-compact); min-height: var(--density-row-compact); padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block)); border-radius: var(--density-radius); white-space: nowrap; font-weight: 500; }
-.terminal-os .vault-secret-line > [data-vault-copy] { background: var(--action-fill); border: var(--px) solid var(--action-fill); color: var(--action-label); }
+.terminal-os .vault-secret-line > :is([data-vault-copy], [data-vault-copy-username]) { background: var(--action-fill); border: var(--px) solid var(--action-fill); color: var(--action-label); }
 .terminal-os .vault-entry-detail :is(.vault-change-use, [data-vault-activity], [data-vault-replace]) { background: transparent; border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); color: var(--ink); font-weight: 500; }
 .terminal-os .vault-entry-detail :is(.vault-change-use, [data-vault-activity], [data-vault-replace]):hover:not(:disabled) { background: var(--surface-hover); }
 .terminal-os .vault-value-field { flex: 1 1 calc(var(--px) * 144); min-width: 0; min-height: var(--density-row-compact); display: flex; align-items: center; }
@@ -107,6 +108,7 @@ export const vaultStyles = `
   .terminal-os .vault-new-actions > [data-vault-create-save] { order: 3; }
   .terminal-os .vault-secret-line { grid-template-columns: minmax(0, 1fr) var(--density-row-compact) repeat(4, auto); gap: var(--density-pad-block); }
   .terminal-os .vault-secret-line[data-vault-editing="true"] { grid-template-columns: minmax(0, 1fr) repeat(3, auto); }
+  .terminal-os .vault-secret-line[data-vault-username-row] { grid-template-columns: minmax(0, 1fr) auto; }
   .terminal-os .vault-secret-line > button:not(.vault-reveal) { padding-inline: var(--density-pad-inline); }
 }
 @container (max-width: 560px) {
@@ -118,6 +120,7 @@ export const vaultStyles = `
   .terminal-os .vault-secret-line > .vault-value-field { flex: 1 1 calc(100% - var(--density-row-compact) - var(--density-gap)); min-width: 0; }
   .terminal-os .vault-secret-line > .vault-reveal { flex: 0 0 var(--density-row-compact); }
   .terminal-os .vault-secret-line > button:not(.vault-reveal) { flex: 1 1 auto; justify-content: center; padding-inline: var(--density-pad-inline); }
+  .terminal-os .vault-secret-line[data-vault-username-row] { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
 }
 @media (max-width: 700px) {
   .terminal-os .vault-window-body[data-cached-window=vault] { box-sizing: border-box; }
@@ -132,6 +135,7 @@ export const vaultStyles = `
   .terminal-os .vault-phone-detail .vault-new-form { grid-template-columns: minmax(0, 1fr); }
   .terminal-os .vault-phone-detail .vault-new-form > * { grid-column: 1; }
   .terminal-os .vault-phone-detail .vault-secret-line { display: flex; flex-wrap: wrap; }
+  .terminal-os .vault-phone-detail .vault-secret-line[data-vault-username-row] { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
   .terminal-os .vault-phone-detail .vault-secret-line > .vault-value-field { flex: 1 1 calc(100% - var(--touch-target) - var(--density-gap)); min-height: var(--touch-target); }
   .terminal-os .vault-phone-detail .vault-secret-line[data-vault-editing="true"] > .vault-value-field { flex-basis: 100%; }
   .terminal-os .vault-phone-detail .vault-secret-line > .vault-value-field > input { min-width: 0; flex: 1 1 100%; height: var(--touch-target); }
