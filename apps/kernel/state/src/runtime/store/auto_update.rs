@@ -27,8 +27,8 @@ use chariox_app_runtime::installation::channel::AcquisitionSource;
 use sha2::{Digest, Sha256};
 
 use super::{
-    load_installed_map, resolve_package_url, resolve_verified_catalog, InstalledAppInfo,
-    StoreInstall,
+    load_installed_map, resolve_package_url, resolve_verified_catalog, store_error,
+    InstalledAppInfo, StoreInstall,
 };
 use crate::config::DaemonConfig;
 use crate::durable_state::app_installation_operations::InstallPhase;
@@ -47,6 +47,8 @@ const SEQUENTIAL_SETTLE_POLL: Duration = Duration::from_millis(25);
 
 const AUTO_UPDATE_REQUEST_PREFIX: &str = "store-auto-update-";
 const CONTRACT_UPDATE_REQUEST_PREFIX: &str = "store-contract-update-";
+const AUTO_UPDATE_DEFERRED_CODE: &str = "auto_update_deferred";
+const AUTO_UPDATE_STALE_CODE: &str = "auto_update_stale";
 
 pub(crate) fn is_auto_update_request_id(request_id: &str) -> bool {
     request_id.starts_with(AUTO_UPDATE_REQUEST_PREFIX)
@@ -178,13 +180,84 @@ struct FailedAttempt {
     check_epoch: u64,
 }
 
+#[derive(Clone)]
+struct InFlightAutoUpdate {
+    update: PendingStoreUpdate,
+    request_id: String,
+    was_running: bool,
+}
+
+enum SettleOutcome {
+    Committed,
+    TerminalFailed,
+    StillPending,
+}
+
+enum CandidateValidity {
+    Valid {
+        current: InstalledAppInfo,
+        needs_contract_update: bool,
+    },
+    Stale,
+    ReadFailed,
+}
+
+pub(super) struct AutoUpdateBeginGate {
+    owner: String,
+    pending: PendingStoreUpdate,
+    deferred: DeferredStoreUpdates,
+}
+
+impl AutoUpdateBeginGate {
+    pub(super) async fn check(&self, runtime: &KernelRuntimeState) -> Result<(), DaemonError> {
+        if runtime.is_shutting_down() {
+            return Err(store_error(
+                AUTO_UPDATE_DEFERRED_CODE,
+                "kernel is shutting down",
+            ));
+        }
+        match revalidate_candidate(runtime, &self.owner, &self.pending).await {
+            CandidateValidity::Stale => Err(store_error(
+                AUTO_UPDATE_STALE_CODE,
+                "App changed while update was being prepared",
+            )),
+            CandidateValidity::ReadFailed => Err(store_error(
+                AUTO_UPDATE_DEFERRED_CODE,
+                "Could not verify App state before beginning update",
+            )),
+            CandidateValidity::Valid {
+                needs_contract_update,
+                ..
+            } => {
+                if should_defer_now(
+                    runtime,
+                    &self.owner,
+                    &self.pending.installation_id,
+                    needs_contract_update,
+                    &self.deferred,
+                )
+                .await
+                {
+                    return Err(store_error(
+                        AUTO_UPDATE_DEFERRED_CODE,
+                        "App became busy before update started",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 struct AutoUpdateState {
     boot_nonce: u64,
     check_epoch: u64,
     last_auto_check: Option<Instant>,
     deferred: BTreeMap<(String, String), DeferredEntry>,
+    in_flight: BTreeMap<(String, String), InFlightAutoUpdate>,
     failed: BTreeMap<(String, String), FailedAttempt>,
     max_defer: Duration,
+    settle_limit: Duration,
 }
 
 impl Default for AutoUpdateState {
@@ -194,8 +267,10 @@ impl Default for AutoUpdateState {
             check_epoch: 0,
             last_auto_check: None,
             deferred: BTreeMap::new(),
+            in_flight: BTreeMap::new(),
             failed: BTreeMap::new(),
             max_defer: ALWAYS_IN_USE_MAX_DEFER,
+            settle_limit: SEQUENTIAL_SETTLE_LIMIT,
         }
     }
 }
@@ -250,28 +325,83 @@ impl DeferredStoreUpdates {
         state.check_epoch
     }
 
-    /// True when `(owner, installation_id)` has a deferred Store update waiting for idle/close.
+    /// True when `(owner, installation_id)` has a deferred or non-terminal in-flight Store update.
     pub fn has_pending(&self, owner: &str, installation_id: &str) -> bool {
-        self.lock()
-            .deferred
-            .contains_key(&(owner.to_owned(), installation_id.to_owned()))
+        let state = self.lock();
+        let key = (owner.to_owned(), installation_id.to_owned());
+        state.deferred.contains_key(&key) || state.in_flight.contains_key(&key)
     }
 
-    /// True when `owner` has any deferred Store update waiting.
+    /// True when `owner` has any deferred or non-terminal in-flight Store update waiting.
     pub fn has_any_pending(&self, owner: &str) -> bool {
-        self.lock()
+        let state = self.lock();
+        state
             .deferred
             .keys()
+            .chain(state.in_flight.keys())
             .any(|(entry_owner, _)| entry_owner == owner)
     }
 
     /// Clears deferred and failed cooldown entries when the user/agent explicitly retries or
-    /// installs the App manually.
+    /// installs the App manually. Retained non-terminal `in_flight` operations stay gated until
+    /// their durable status settles to terminal.
     pub fn clear_app(&self, owner: &str, installation_id: &str) {
         let mut state = self.lock();
         let key = (owner.to_owned(), installation_id.to_owned());
         state.deferred.remove(&key);
         state.failed.remove(&key);
+    }
+
+    fn record_in_flight(&self, owner: &str, entry: InFlightAutoUpdate) {
+        let mut state = self.lock();
+        let key = (owner.to_owned(), entry.update.installation_id.clone());
+        state.deferred.remove(&key);
+        state.in_flight.insert(key, entry);
+    }
+
+    fn get_in_flight(&self, owner: &str, installation_id: &str) -> Option<InFlightAutoUpdate> {
+        self.lock()
+            .in_flight
+            .get(&(owner.to_owned(), installation_id.to_owned()))
+            .cloned()
+    }
+
+    fn in_flight_installations(&self, owner: &str, only_installation: Option<&str>) -> Vec<String> {
+        self.lock()
+            .in_flight
+            .keys()
+            .filter(|(entry_owner, inst)| {
+                entry_owner == owner && only_installation.is_none_or(|only| only == inst)
+            })
+            .map(|(_, inst)| inst.clone())
+            .collect()
+    }
+
+    fn finish_in_flight_committed(&self, owner: &str, installation_id: &str) {
+        let mut state = self.lock();
+        let key = (owner.to_owned(), installation_id.to_owned());
+        state.in_flight.remove(&key);
+        state.deferred.remove(&key);
+        state.failed.remove(&key);
+    }
+
+    fn finish_in_flight_failed(&self, owner: &str, update: &PendingStoreUpdate) {
+        let mut state = self.lock();
+        let key = (owner.to_owned(), update.installation_id.clone());
+        state.in_flight.remove(&key);
+        state.deferred.remove(&key);
+        state.failed.insert(
+            key,
+            FailedAttempt {
+                generation: update.generation,
+                package_sha256: update.package_sha256.clone(),
+                check_epoch: update.check_epoch,
+            },
+        );
+    }
+
+    fn settle_limit(&self) -> Duration {
+        self.lock().settle_limit
     }
 
     fn defer(&self, owner: &str, update: PendingStoreUpdate) {
@@ -348,6 +478,23 @@ impl DeferredStoreUpdates {
     pub fn set_max_defer_for_test(&self, max_defer: Duration) {
         self.lock().max_defer = max_defer;
     }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_settle_limit_for_test(&self, limit: Duration) {
+        self.lock().settle_limit = limit;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn in_flight_request_id_for_test(
+        &self,
+        owner: &str,
+        installation_id: &str,
+    ) -> Option<String> {
+        self.lock()
+            .in_flight
+            .get(&(owner.to_owned(), installation_id.to_owned()))
+            .map(|entry| entry.request_id.clone())
+    }
 }
 
 fn auto_update_epoch_request_id(
@@ -410,7 +557,7 @@ pub(crate) async fn is_app_actively_busy(
         if let Some(scheduled) = control.scheduled_events_if_present() {
             if scheduled
                 .has_due_or_pending_work(&owner_owned, &inst_owned, now_ms as i64)
-                .unwrap_or(false)
+                .unwrap_or(true)
             {
                 return true;
             }
@@ -458,6 +605,15 @@ pub async fn auto_update_store_apps(
         return;
     };
 
+    // Reconcile any retained non-terminal auto-update operations before scanning for new work.
+    for inst in deferred.in_flight_installations(owner, None) {
+        if runtime.is_shutting_down() {
+            return;
+        }
+        let _apply_guard = deferred.applying.lock().await;
+        let _ = reconcile_in_flight_locked(runtime, owner, &inst, &deferred).await;
+    }
+
     let Ok(installed) = load_installed_map(runtime, owner).await else {
         return;
     };
@@ -489,6 +645,15 @@ pub async fn auto_update_store_apps(
     })
     .await
     .unwrap_or_default();
+
+    let eligible: Vec<_> = eligible
+        .into_iter()
+        .filter(|(_, info, _)| {
+            deferred
+                .get_in_flight(owner, &info.installation_id)
+                .is_none()
+        })
+        .collect();
 
     if eligible.is_empty() {
         return;
@@ -623,13 +788,23 @@ pub async fn apply_deferred_store_updates(
     if !has_any {
         return;
     }
+    for inst in deferred.in_flight_installations(owner, only_installation) {
+        if runtime.is_shutting_down() {
+            return;
+        }
+        let _apply_guard = deferred.applying.lock().await;
+        let _ = reconcile_in_flight_locked(runtime, owner, &inst, &deferred).await;
+    }
     let (entries, max_defer) = deferred.snapshot_deferred(owner, only_installation);
     for entry in entries {
         if runtime.is_shutting_down() {
             return;
         }
-        let now_ms = crate::session::unix_epoch_ms();
         let inst = &entry.update.installation_id;
+        if deferred.get_in_flight(owner, inst).is_some() {
+            continue;
+        }
+        let now_ms = crate::session::unix_epoch_ms();
         if is_app_in_use(runtime, owner, inst, now_ms).await {
             let past_ceiling = entry.first_deferred_at.elapsed() >= max_defer;
             if !past_ceiling || is_app_actively_busy(runtime, owner, inst, now_ms).await {
@@ -637,6 +812,161 @@ pub async fn apply_deferred_store_updates(
             }
         }
         apply_single_store_update(runtime, owner, entry.update).await;
+    }
+}
+
+async fn should_defer_now(
+    runtime: &KernelRuntimeState,
+    owner: &str,
+    installation_id: &str,
+    needs_contract_update: bool,
+    deferred: &DeferredStoreUpdates,
+) -> bool {
+    if needs_contract_update {
+        return false;
+    }
+    let now_ms = crate::session::unix_epoch_ms();
+    if !is_app_in_use(runtime, owner, installation_id, now_ms).await {
+        return false;
+    }
+    let (snapshot, max_defer) = deferred.snapshot_deferred(owner, Some(installation_id));
+    let past_ceiling = snapshot
+        .first()
+        .is_some_and(|item| item.first_deferred_at.elapsed() >= max_defer);
+    !past_ceiling || is_app_actively_busy(runtime, owner, installation_id, now_ms).await
+}
+
+async fn revalidate_candidate(
+    runtime: &KernelRuntimeState,
+    owner: &str,
+    pending: &PendingStoreUpdate,
+) -> CandidateValidity {
+    let Ok(installed) = load_installed_map(runtime, owner).await else {
+        return CandidateValidity::ReadFailed;
+    };
+    let Some(current) = installed
+        .get(&pending.app_id)
+        .filter(|info| info.installation_id == pending.installation_id)
+        .cloned()
+    else {
+        return CandidateValidity::Stale;
+    };
+    if current.generation != pending.generation
+        || current.pending_update
+        || current.package_digest == pending.package_sha256
+        || !is_newer_semver(&pending.target_version, &current.version)
+        || current.publisher_id != pending.verified_key.publisher_id
+    {
+        return CandidateValidity::Stale;
+    }
+    let store = runtime.durable_state_store().clone();
+    let owner_owned = owner.to_owned();
+    let inst_owned = current.installation_id.clone();
+    let pub_owned = current.publisher_id.clone();
+    let key_owned = pending.verified_key.key_id.clone();
+    let Ok((source, trusted, needs_contract_update)) = tokio::task::spawn_blocking(move || {
+        let source = store.latest_committed_app_install_source(&owner_owned, &inst_owned);
+        let trusted = store
+            .trusted_app_publisher(&owner_owned, &pub_owned, &key_owned)
+            .is_ok();
+        let needs_contract_update = store.active_app_needs_update(&owner_owned, &inst_owned);
+        (source, trusted, needs_contract_update)
+    })
+    .await
+    else {
+        return CandidateValidity::ReadFailed;
+    };
+    if source != Some(AcquisitionSource::Library) || !trusted {
+        return CandidateValidity::Stale;
+    }
+    CandidateValidity::Valid {
+        current,
+        needs_contract_update,
+    }
+}
+
+async fn sync_store_installs(runtime: &KernelRuntimeState, owner: &str) {
+    let sync_store = runtime.durable_state_store().clone();
+    let sync_installs = runtime.app_control().store_installs().clone();
+    let sync_owner = owner.to_owned();
+    let _ = tokio::task::spawn_blocking(move || sync_installs.read(&sync_store, &sync_owner)).await;
+}
+
+async fn restart_worker_after_terminal_rollback(
+    runtime: &KernelRuntimeState,
+    owner: &str,
+    installation_id: &str,
+    was_running: bool,
+) {
+    // Condition 5: if a terminal failed update drained a running worker before rolling back
+    // (for example a failing migration), restore the old active worker so it goes on running
+    // with its rolled-back data immediately.
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    if was_running
+        && runtime
+            .app_control()
+            .active_app_lease(owner, installation_id)
+            .is_none()
+    {
+        let lifecycle = runtime.app_control().lifecycle().clone();
+        let restart_owner = owner.to_owned();
+        let restart_inst = installation_id.to_owned();
+        let handle = tokio::runtime::Handle::current();
+        let _ = tokio::task::spawn_blocking(move || {
+            lifecycle.start_on_demand_blocking(&restart_owner, &restart_inst, handle)
+        })
+        .await;
+    }
+    #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+    let _ = (runtime, owner, installation_id, was_running);
+}
+
+/// Checks a retained non-terminal auto-update operation under the sequential apply lock.
+/// Returns `true` while the operation is still non-terminal and must continue gating the App.
+async fn reconcile_in_flight_locked(
+    runtime: &KernelRuntimeState,
+    owner: &str,
+    installation_id: &str,
+    deferred: &DeferredStoreUpdates,
+) -> bool {
+    let Some(entry) = deferred.get_in_flight(owner, installation_id) else {
+        return false;
+    };
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    runtime.app_control().installs().pump(runtime).await;
+
+    let store = runtime.durable_state_store().clone();
+    let owner_owned = owner.to_owned();
+    let req_owned = entry.request_id.clone();
+    let phase = tokio::task::spawn_blocking(move || {
+        store
+            .first_app_install_status(&owner_owned, &req_owned)
+            .ok()
+            .map(|op| op.phase)
+    })
+    .await
+    .ok()
+    .flatten();
+    match phase {
+        Some(InstallPhase::Committed) => {
+            deferred.finish_in_flight_committed(owner, installation_id);
+            sync_store_installs(runtime, owner).await;
+            false
+        }
+        Some(InstallPhase::Failed | InstallPhase::Cancelled) => {
+            deferred.finish_in_flight_failed(owner, &entry.update);
+            sync_store_installs(runtime, owner).await;
+            restart_worker_after_terminal_rollback(
+                runtime,
+                owner,
+                installation_id,
+                entry.was_running,
+            )
+            .await;
+            false
+        }
+        // Still running or status read failed: keep the operation retained and gated.
+        _ => true,
     }
 }
 
@@ -648,43 +978,36 @@ async fn apply_single_store_update(
     let deferred = runtime.app_control().deferred_store_updates().clone();
     let _apply_guard = deferred.applying.lock().await;
 
-    // Re-read current installation state under the sequential apply lock so we never act on a
-    // stale generation or an App that was manually updated, uninstalled, or became busy.
-    let Ok(installed) = load_installed_map(runtime, owner).await else {
-        return;
-    };
-    let Some(current) = installed
-        .get(&pending.app_id)
-        .filter(|info| info.installation_id == pending.installation_id)
-        .cloned()
-    else {
-        deferred.clear_app(owner, &pending.installation_id);
-        return;
-    };
-    if current.pending_update
-        || current.package_digest == pending.package_sha256
-        || !is_newer_semver(&pending.target_version, &current.version)
-        || current.publisher_id != pending.verified_key.publisher_id
-    {
-        deferred.clear_app(owner, &pending.installation_id);
+    if reconcile_in_flight_locked(runtime, owner, &pending.installation_id, &deferred).await {
         return;
     }
 
-    let now_ms = crate::session::unix_epoch_ms();
-    if !pending.needs_contract_update
-        && is_app_in_use(runtime, owner, &current.installation_id, now_ms).await
+    // Re-read current installation state (generation, source, trust, contract status) under the
+    // sequential apply lock so we never overwrite a file-installed or manually updated App.
+    let (current, needs_contract_update) =
+        match revalidate_candidate(runtime, owner, &pending).await {
+            CandidateValidity::Valid {
+                current,
+                needs_contract_update,
+            } => (current, needs_contract_update),
+            CandidateValidity::Stale => {
+                deferred.clear_app(owner, &pending.installation_id);
+                return;
+            }
+            CandidateValidity::ReadFailed => return,
+        };
+
+    if should_defer_now(
+        runtime,
+        owner,
+        &current.installation_id,
+        needs_contract_update,
+        &deferred,
+    )
+    .await
     {
-        let (snapshot, max_defer) =
-            deferred.snapshot_deferred(owner, Some(&current.installation_id));
-        let past_ceiling = snapshot
-            .first()
-            .is_some_and(|item| item.first_deferred_at.elapsed() >= max_defer);
-        if !past_ceiling
-            || is_app_actively_busy(runtime, owner, &current.installation_id, now_ms).await
-        {
-            deferred.defer(owner, pending);
-            return;
-        }
+        deferred.defer(owner, pending);
+        return;
     }
 
     let request_id = auto_update_epoch_request_id(
@@ -697,15 +1020,30 @@ async fn apply_single_store_update(
     let lookup_store = runtime.durable_state_store().clone();
     let lookup_owner = owner.to_owned();
     let lookup_req_id = request_id.clone();
-    let already_started = tokio::task::spawn_blocking(move || {
+    let prior_phase = tokio::task::spawn_blocking(move || {
         lookup_store
             .first_app_install_status(&lookup_owner, &lookup_req_id)
-            .is_ok()
+            .ok()
+            .map(|op| op.phase)
     })
     .await
-    .unwrap_or(false);
-    if already_started {
-        deferred.mark_failed(owner, &pending);
+    .ok()
+    .flatten();
+    if let Some(phase) = prior_phase {
+        match phase {
+            InstallPhase::Committed => deferred.clear_app(owner, &pending.installation_id),
+            InstallPhase::Failed | InstallPhase::Cancelled => deferred.mark_failed(owner, &pending),
+            _ => {
+                deferred.record_in_flight(
+                    owner,
+                    InFlightAutoUpdate {
+                        update: pending,
+                        request_id,
+                        was_running: false,
+                    },
+                );
+            }
+        }
         return;
     }
 
@@ -714,6 +1052,8 @@ async fn apply_single_store_update(
         .app_control()
         .active_app_lease(owner, &current.installation_id)
         .is_some();
+    #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+    let was_running = false;
 
     let install = StoreInstall {
         owner: owner.to_owned(),
@@ -726,6 +1066,11 @@ async fn apply_single_store_update(
         target_session: String::new(),
         owner_turn_consent: None,
         enroll_publisher: false,
+        auto_update_gate: Some(AutoUpdateBeginGate {
+            owner: owner.to_owned(),
+            pending: pending.clone(),
+            deferred: deferred.clone(),
+        }),
     };
     let run = runtime.app_control().store_installs().begin(
         owner,
@@ -735,47 +1080,50 @@ async fn apply_single_store_update(
     );
     match install.run(runtime, &run).await {
         Ok(_) => {
+            deferred.record_in_flight(
+                owner,
+                InFlightAutoUpdate {
+                    update: pending.clone(),
+                    request_id: request_id.clone(),
+                    was_running,
+                },
+            );
             run.handed_over();
-            let phase = await_update_terminal(runtime, owner, &request_id).await;
-            // Synchronize StoreInstalls immediately so agents and Settings > Apps read the
-            // terminal outcome right away.
-            let sync_store = runtime.durable_state_store().clone();
-            let sync_installs = runtime.app_control().store_installs().clone();
-            let sync_owner = owner.to_owned();
-            let _ =
-                tokio::task::spawn_blocking(move || sync_installs.read(&sync_store, &sync_owner))
-                    .await;
-            match phase {
-                Some(InstallPhase::Committed) => {
-                    deferred.clear_app(owner, &pending.installation_id);
+            let outcome =
+                await_update_terminal(runtime, owner, &request_id, deferred.settle_limit()).await;
+            sync_store_installs(runtime, owner).await;
+            match outcome {
+                SettleOutcome::Committed => {
+                    deferred.finish_in_flight_committed(owner, &pending.installation_id);
                 }
-                _ => {
-                    deferred.mark_failed(owner, &pending);
-                    // Condition 5: if a failed update drained a running worker before rolling back
-                    // (for example a failing migration), restore the old active worker so it goes
-                    // on running with its rolled-back data immediately.
-                    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-                    if was_running
-                        && runtime
-                            .app_control()
-                            .active_app_lease(owner, &pending.installation_id)
-                            .is_none()
-                    {
-                        let lifecycle = runtime.app_control().lifecycle().clone();
-                        let restart_owner = owner.to_owned();
-                        let restart_inst = pending.installation_id.clone();
-                        let handle = tokio::runtime::Handle::current();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            lifecycle.start_on_demand_blocking(
-                                &restart_owner,
-                                &restart_inst,
-                                handle,
-                            )
-                        })
-                        .await;
-                    }
+                SettleOutcome::TerminalFailed => {
+                    deferred.finish_in_flight_failed(owner, &pending);
+                    restart_worker_after_terminal_rollback(
+                        runtime,
+                        owner,
+                        &pending.installation_id,
+                        was_running,
+                    )
+                    .await;
+                }
+                SettleOutcome::StillPending => {
+                    // Timeout, shutdown, or transient status read failure: keep the in-flight
+                    // operation retained so subsequent passes wait for terminal status and never
+                    // start a second update or restart the worker prematurely.
                 }
             }
+        }
+        Err(DaemonError::LocalTransport { operation, .. })
+            if operation == AUTO_UPDATE_DEFERRED_CODE =>
+        {
+            run.discard();
+            deferred.defer(owner, pending);
+        }
+        Err(DaemonError::LocalTransport { operation, .. })
+            if operation == AUTO_UPDATE_STALE_CODE =>
+        {
+            run.discard();
+            deferred.clear_app(owner, &pending.installation_id);
         }
         Err(DaemonError::LocalTransport { operation, message }) => {
             run.failed(operation);
@@ -811,9 +1159,13 @@ async fn await_update_terminal(
     runtime: &KernelRuntimeState,
     owner: &str,
     request_id: &str,
-) -> Option<InstallPhase> {
-    let deadline = Instant::now() + SEQUENTIAL_SETTLE_LIMIT;
+    settle_limit: Duration,
+) -> SettleOutcome {
+    let deadline = Instant::now() + settle_limit;
     loop {
+        if runtime.is_shutting_down() || Instant::now() >= deadline {
+            return SettleOutcome::StillPending;
+        }
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         runtime.app_control().installs().pump(runtime).await;
 
@@ -830,16 +1182,14 @@ async fn await_update_terminal(
         .ok()
         .flatten();
         match phase {
-            Some(
-                terminal @ (InstallPhase::Committed
-                | InstallPhase::Failed
-                | InstallPhase::Cancelled),
-            ) => return Some(terminal),
-            None => return None,
-            Some(_) => {}
+            Some(InstallPhase::Committed) => return SettleOutcome::Committed,
+            Some(InstallPhase::Failed | InstallPhase::Cancelled) => {
+                return SettleOutcome::TerminalFailed;
+            }
+            Some(_) | None => {}
         }
         if runtime.is_shutting_down() || Instant::now() >= deadline {
-            return phase;
+            return SettleOutcome::StillPending;
         }
         tokio::time::sleep(SEQUENTIAL_SETTLE_POLL).await;
     }

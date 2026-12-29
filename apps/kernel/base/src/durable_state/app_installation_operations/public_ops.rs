@@ -230,15 +230,28 @@ impl DurableKernelStateStore {
             .optional()
             .ok()?;
         let (request_id, recorded_input) = row?;
-        if request_id.starts_with("builtin-") {
-            return Some(chariox_app_runtime::installation::channel::AcquisitionSource::Library);
+        match recorded_input {
+            Some(json) => {
+                let input = serde_json::from_str::<InstallInput>(&json).ok()?;
+                // Internal built-in upgrade path sets session_id = "builtin" (never reachable
+                // through caller-supplied BeginAppInstall/BeginAppUpdate, which require a real
+                // session membership). Never override an ordinary LocalFile record by request_id.
+                if input.session_id == "builtin" && request_id.starts_with("builtin-") {
+                    return Some(
+                        chariox_app_runtime::installation::channel::AcquisitionSource::Library,
+                    );
+                }
+                Some(input.source)
+            }
+            None => {
+                // Genuine built-in bootstrap (`begin_first_app_install`) stores no input_json.
+                if request_id.starts_with("builtin-") {
+                    Some(chariox_app_runtime::installation::channel::AcquisitionSource::Library)
+                } else {
+                    None
+                }
+            }
         }
-        let json = recorded_input?;
-        let input = serde_json::from_str::<InstallInput>(&json).ok()?;
-        if input.session_id == "builtin" {
-            return Some(chariox_app_runtime::installation::channel::AcquisitionSource::Library);
-        }
-        Some(input.source)
     }
 }
 /// The capabilities digest of the installation's active release.

@@ -1277,6 +1277,7 @@ pub async fn auto_update_incompatible_apps(
             target_session: String::new(),
             owner_turn_consent: None,
             enroll_publisher: true,
+            auto_update_gate: None,
         };
         let run = runtime.app_control().store_installs().begin(
             owner,
@@ -1637,6 +1638,7 @@ async fn execute_with_consent(
                 target_session,
                 owner_turn_consent,
                 enroll_publisher: true,
+                auto_update_gate: None,
             };
             let run = runtime.app_control().store_installs().begin(
                 &owner,
@@ -1698,6 +1700,7 @@ struct StoreInstall {
     target_session: String,
     owner_turn_consent: Option<crate::durable_state::app_installation_operations::OwnerTurnConsent>,
     enroll_publisher: bool,
+    auto_update_gate: Option<auto_update::AutoUpdateBeginGate>,
 }
 
 impl StoreInstall {
@@ -1717,6 +1720,7 @@ impl StoreInstall {
             target_session,
             owner_turn_consent,
             enroll_publisher,
+            auto_update_gate,
         } = self;
         let max_bytes = usize::try_from(MAX_UPLOAD_ARCHIVE_BYTES).unwrap_or(64 * 1024 * 1024);
         let on_received = run.meter(package_bytes);
@@ -1864,6 +1868,7 @@ impl StoreInstall {
             &install_cmd,
             &install_req,
             owner_turn_consent,
+            auto_update_gate.as_ref(),
             STORE_BUSY_WAIT_LIMIT,
             "App install rejected",
         )
@@ -1939,12 +1944,16 @@ async fn execute_install_step_with_busy_wait(
     command: &KernelCommand,
     request: &LocalDaemonRequest,
     owner_turn_consent: Option<crate::durable_state::app_installation_operations::OwnerTurnConsent>,
+    auto_update_gate: Option<&auto_update::AutoUpdateBeginGate>,
     wait_limit: Duration,
     rejected_prefix: &str,
 ) -> Result<AppInstallOperationSummary, DaemonError> {
     let deadline = Instant::now() + wait_limit;
     let mut backoff = STORE_BUSY_INITIAL_BACKOFF;
     loop {
+        if let Some(gate) = auto_update_gate {
+            gate.check(runtime).await?;
+        }
         match runtime
             .app_control()
             .installs()
@@ -5395,7 +5404,8 @@ pub mod tests {
         let runtime = build_store_test_runtime(&config);
         let store = runtime.durable_state_store();
 
-        // File-installed (`LocalFile`), downgrade target, and different-publisher Store App.
+        // File-installed (`LocalFile`) — even with a caller-chosen `builtin-` request_id — plus
+        // downgrade target and different-publisher Store App must all be skipped.
         row2350_install_release(
             store,
             "alice",
@@ -5403,7 +5413,12 @@ pub mod tests {
             &file_v1,
             &publisher,
             Some(AcquisitionSource::LocalFile),
-            "local-file-init",
+            "builtin-local-file-init",
+        );
+        assert_eq!(
+            store.latest_committed_app_install_source("alice", "file-app"),
+            Some(AcquisitionSource::LocalFile),
+            "a caller-chosen builtin- request_id must never override an explicit LocalFile source"
         );
         row2350_install_release(
             store,
@@ -5805,6 +5820,655 @@ pub mod tests {
                 .is_empty(),
             "update must never auto-grant any agent permission"
         );
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn row_2350_deferred_candidate_revalidates_generation_and_source_and_discards_stale() {
+        use crate::durable_state::app_installation_staging::AppVerifiedInstallationMutation;
+        use crate::durable_state::apps::{AppRegistryMutation, AppRegistryOutcome};
+        use std::sync::atomic::AtomicUsize;
+
+        let _guard = crate::env_lock::lock();
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let signing = SigningKey::from_bytes(&[106u8; 32]);
+        let publisher = TrustedPublisher {
+            publisher_id: "com.example.reval".into(),
+            key_id: "k1".into(),
+            public_key: signing.verifying_key(),
+        };
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+        let pub_json = serde_json::json!({ "id": publisher.publisher_id, "keyId": publisher.key_id, "name": "Pub" });
+
+        let v1_pkg = crate::runtime::app_package_preparation::test_package::archive_signed(
+            106,
+            "com.example.reval.app",
+            "1.0.0",
+            pub_json.clone(),
+            serde_json::json!({}),
+        );
+        let local_v1_1_pkg = crate::runtime::app_package_preparation::test_package::archive_signed(
+            106,
+            "com.example.reval.app",
+            "1.1.0",
+            pub_json.clone(),
+            serde_json::json!({}),
+        );
+        let store_v1_2_pkg = crate::runtime::app_package_preparation::test_package::archive_signed(
+            106,
+            "com.example.reval.app",
+            "1.2.0",
+            pub_json,
+            serde_json::json!({}),
+        );
+        let v1_2_sha = format!("sha256:{:x}", Sha256::digest(&store_v1_2_pkg));
+        let catalog_bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "apps": [{
+                "appId": "com.example.reval.app",
+                "name": "Reval App",
+                "summary": "revalidation test",
+                "version": "1.2.0",
+                "minKernelProtocol": 1,
+                "publisher": { "id": publisher.publisher_id, "keyId": publisher.key_id, "name": "Pub" },
+                "packageUrl": "packages/app-1.2.0.tar.gz",
+                "packageSha256": v1_2_sha,
+                "packageBytes": store_v1_2_pkg.len()
+            }]
+        }))
+        .unwrap();
+        let sig_text = base64::engine::general_purpose::STANDARD
+            .encode(signing.sign(&catalog_bytes).to_bytes());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let pkg_downloads = Arc::new(AtomicUsize::new(0));
+        let pkg_downloads_srv = Arc::clone(&pkg_downloads);
+        let pkg_bytes = store_v1_2_pkg.clone();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                if line.starts_with("GET /v1/catalog.json") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        catalog_bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&catalog_bytes);
+                } else if line.starts_with("GET /v1/catalog.sig") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        sig_text.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(sig_text.as_bytes());
+                } else if line.starts_with("GET /v1/packages/") {
+                    pkg_downloads_srv.fetch_add(1, Ordering::SeqCst);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        pkg_bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&pkg_bytes);
+                }
+            }
+        });
+
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.store = UserStoreConfig {
+            url: Some(format!("http://{addr}")),
+            publisher_id: Some(publisher.publisher_id.clone()),
+            key_id: Some(publisher.key_id.clone()),
+            public_key_base64: Some(pub_b64),
+        };
+        let runtime = build_store_test_runtime(&config);
+        let store = runtime.durable_state_store();
+
+        row2350_install_release(
+            store,
+            "alice",
+            "reval-app",
+            &v1_pkg,
+            &publisher,
+            Some(AcquisitionSource::Library),
+            "store-reval-init",
+        );
+
+        // Open view -> v1.2.0 candidate is deferred while remembering generation 1.
+        runtime
+            .app_control()
+            .register_client_app_view("client-1", "alice", "reval-app", "v1");
+        auto_update_store_apps(&config, &runtime, "alice", true).await;
+        assert!(runtime
+            .app_control()
+            .deferred_store_updates()
+            .has_pending("alice", "reval-app"));
+
+        // While deferred, the owner replaces the same installation from a local file (generation 2,
+        // same publisher, still lower version 1.1.0 < 1.2.0).
+        let verified_local = chariox_app_package::verify_app(
+            &local_v1_1_pkg,
+            &chariox_app_package::VerificationPolicy::new(
+                crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+                vec![publisher.clone()],
+            ),
+        )
+        .unwrap();
+        chariox_app_runtime::release_store::ReleaseStore::open_or_create(store.path())
+            .unwrap()
+            .stage(
+                &verified_local,
+                &local_v1_1_pkg,
+                chariox_app_runtime::release_store::StageBudget {
+                    max_stage_bytes: 4 * 1024 * 1024,
+                    reserved_bytes: 4 * 1024 * 1024,
+                    host_reserve_bytes: 4 * 1024 * 1024,
+                },
+            )
+            .unwrap();
+        let trust = store
+            .trusted_app_publisher("alice", &publisher.publisher_id, &publisher.key_id)
+            .unwrap();
+        let candidate = chariox_app_runtime::installation::VerifiedInstallCandidate::from_verified(
+            &verified_local,
+            &trust,
+        )
+        .unwrap();
+        let AppRegistryOutcome::Update(staged) = store
+            .mutate_verified_app_installation(
+                "alice",
+                AppVerifiedInstallationMutation::StageUpdate {
+                    installation_id: "reval-app".into(),
+                    expected_generation: 1,
+                    candidate,
+                    now_ms: 20,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected staged local-file update");
+        };
+        store
+            .mutate_app_installation(
+                "alice",
+                AppRegistryMutation::Decide {
+                    token: staged.token.clone(),
+                    decision: chariox_app_runtime::installation::CapabilityDecision::Approved {
+                        approval: chariox_app_runtime::installation::CapabilityApproval {
+                            decision_id: "approve-local-file-v1-1".into(),
+                            authority_ref: "kernel-test".into(),
+                        },
+                    },
+                    now_ms: 21,
+                },
+            )
+            .unwrap();
+        store
+            .mutate_app_installation(
+                "alice",
+                AppRegistryMutation::Quiesce {
+                    token: staged.token.clone(),
+                    now_ms: 22,
+                },
+            )
+            .unwrap();
+        store
+            .mutate_app_installation(
+                "alice",
+                AppRegistryMutation::MarkPrepared {
+                    token: staged.token.clone(),
+                    now_ms: 23,
+                },
+            )
+            .unwrap();
+        store
+            .mutate_verified_app_installation(
+                "alice",
+                AppVerifiedInstallationMutation::Commit {
+                    token: staged.token,
+                    now_ms: 24,
+                },
+            )
+            .unwrap();
+        {
+            let conn = rusqlite::Connection::open(store.path()).unwrap();
+            let input_json = serde_json::to_string(
+                &crate::durable_state::app_installation_operations::InstallInput {
+                    source: AcquisitionSource::LocalFile,
+                    expected_upload_digest: None,
+                    session_id: "test-session".into(),
+                    upload_handle: "u-local-v1-1".into(),
+                    update: None,
+                    deployment: None,
+                    owner_turn_consent: None,
+                },
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO app_installation_operations
+                 (owner_id, request_id, installation_id, package_digest, phase, created_ms, updated_ms, base_generation, generation, input_json)
+                 VALUES (?1, ?2, ?3, ?4, 'committed', 20, 24, 1, 2, ?5)",
+                rusqlite::params![
+                    "alice",
+                    "local-file-v1-1",
+                    "reval-app",
+                    format!("sha256:{:x}", Sha256::digest(&local_v1_1_pkg)),
+                    input_json,
+                ],
+            )
+            .unwrap();
+        }
+
+        // Closing the view runs apply_deferred_store_updates: stale generation + LocalFile source
+        // must discard the deferred candidate without downloading or overwriting v1.1.0.
+        runtime
+            .app_control()
+            .unregister_client_app_view("client-1", "alice", "reval-app", "v1");
+        apply_deferred_store_updates(&runtime, "alice", Some("reval-app")).await;
+        assert!(
+            !runtime
+                .app_control()
+                .deferred_store_updates()
+                .has_pending("alice", "reval-app"),
+            "stale deferred candidate must be discarded"
+        );
+        assert_eq!(pkg_downloads.load(Ordering::SeqCst), 0);
+        let inst = store
+            .load_app_installation("alice", "reval-app")
+            .unwrap()
+            .unwrap();
+        assert_eq!(inst.generation, 2);
+        assert_eq!(inst.active.unwrap().release.version, "1.1.0");
+
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn row_2350_held_download_defers_when_person_opens_app_before_begin_update() {
+        let _guard = crate::env_lock::lock();
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let signing = SigningKey::from_bytes(&[107u8; 32]);
+        let publisher = TrustedPublisher {
+            publisher_id: "com.example.held".into(),
+            key_id: "k1".into(),
+            public_key: signing.verifying_key(),
+        };
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+        let pub_json = serde_json::json!({ "id": publisher.publisher_id, "keyId": publisher.key_id, "name": "Pub" });
+
+        let v1_pkg = crate::runtime::app_package_preparation::test_package::archive_signed(
+            107,
+            "com.example.held.app",
+            "1.0.0",
+            pub_json.clone(),
+            serde_json::json!({}),
+        );
+        let v2_pkg = crate::runtime::app_package_preparation::test_package::archive_signed(
+            107,
+            "com.example.held.app",
+            "1.1.0",
+            pub_json,
+            serde_json::json!({}),
+        );
+        let v2_sha = format!("sha256:{:x}", Sha256::digest(&v2_pkg));
+        let catalog_bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "apps": [{
+                "appId": "com.example.held.app",
+                "name": "Held App",
+                "summary": "held download test",
+                "version": "1.1.0",
+                "minKernelProtocol": 1,
+                "publisher": { "id": publisher.publisher_id, "keyId": publisher.key_id, "name": "Pub" },
+                "packageUrl": "packages/app-1.1.0.tar.gz",
+                "packageSha256": v2_sha,
+                "packageBytes": v2_pkg.len()
+            }]
+        }))
+        .unwrap();
+        let sig_text = base64::engine::general_purpose::STANDARD
+            .encode(signing.sign(&catalog_bytes).to_bytes());
+
+        let (dl_started_tx, dl_started_rx) = std::sync::mpsc::channel::<()>();
+        let (dl_release_tx, dl_release_rx) = std::sync::mpsc::channel::<()>();
+        let dl_started_tx = Arc::new(Mutex::new(Some(dl_started_tx)));
+        let dl_release_rx = Arc::new(Mutex::new(Some(dl_release_rx)));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let pkg_bytes = v2_pkg.clone();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                if line.starts_with("GET /v1/catalog.json") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        catalog_bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&catalog_bytes);
+                } else if line.starts_with("GET /v1/catalog.sig") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        sig_text.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(sig_text.as_bytes());
+                } else if line.starts_with("GET /v1/packages/") {
+                    if let Some(tx) = dl_started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = dl_release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(10));
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        pkg_bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&pkg_bytes);
+                }
+            }
+        });
+
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.store = UserStoreConfig {
+            url: Some(format!("http://{addr}")),
+            publisher_id: Some(publisher.publisher_id.clone()),
+            key_id: Some(publisher.key_id.clone()),
+            public_key_base64: Some(pub_b64),
+        };
+        let runtime = build_store_test_runtime(&config);
+        let store = runtime.durable_state_store();
+
+        row2350_install_release(
+            store,
+            "alice",
+            "held-app",
+            &v1_pkg,
+            &publisher,
+            Some(AcquisitionSource::Library),
+            "store-held-init",
+        );
+
+        let task_cfg = config.clone();
+        let task_rt = runtime.clone();
+        let handle = tokio::spawn(async move {
+            auto_update_store_apps(&task_cfg, &task_rt, "alice", true).await;
+        });
+
+        // Wait until download has begun (while App was idle), then open the App before BeginAppUpdate!
+        dl_started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("package download must start");
+        runtime
+            .app_control()
+            .register_client_app_view("client-1", "alice", "held-app", "v1");
+        let _ = dl_release_tx.send(());
+        handle.await.unwrap();
+
+        // Update must have deferred right before BeginAppUpdate without failing or touching v1.0.0.
+        let inst = store
+            .load_app_installation("alice", "held-app")
+            .unwrap()
+            .unwrap();
+        assert_eq!(inst.generation, 1);
+        assert_eq!(inst.active.unwrap().release.version, "1.0.0");
+        assert!(runtime
+            .app_control()
+            .deferred_store_updates()
+            .has_pending("alice", "held-app"));
+        let installs = runtime.app_control().store_installs().read(store, "alice");
+        assert!(
+            installs.is_empty(),
+            "mid-flight deferral must discard transient progress without recording a failure: {installs:?}"
+        );
+
+        // Once the person closes the view, deferred update completes cleanly to v1.1.0.
+        runtime
+            .app_control()
+            .unregister_client_app_view("client-1", "alice", "held-app", "v1");
+        apply_deferred_store_updates(&runtime, "alice", Some("held-app")).await;
+        let inst_after = store
+            .load_app_installation("alice", "held-app")
+            .unwrap()
+            .unwrap();
+        assert_eq!(inst_after.generation, 2);
+        assert_eq!(inst_after.active.unwrap().release.version, "1.1.0");
+
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn row_2350_nonterminal_operation_stays_retained_and_gates_subsequent_updates() {
+        use std::sync::atomic::AtomicUsize;
+
+        let _guard = crate::env_lock::lock();
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let signing = SigningKey::from_bytes(&[108u8; 32]);
+        let publisher = TrustedPublisher {
+            publisher_id: "com.example.nonterm".into(),
+            key_id: "k1".into(),
+            public_key: signing.verifying_key(),
+        };
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+        let pub_json = serde_json::json!({ "id": publisher.publisher_id, "keyId": publisher.key_id, "name": "Pub" });
+
+        let v1_pkg = crate::runtime::app_package_preparation::test_package::archive_signed(
+            108,
+            "com.example.nonterm.app",
+            "1.0.0",
+            pub_json.clone(),
+            serde_json::json!({}),
+        );
+        let v2_pkg = crate::runtime::app_package_preparation::test_package::archive_signed(
+            108,
+            "com.example.nonterm.app",
+            "1.1.0",
+            pub_json,
+            serde_json::json!({}),
+        );
+        let v2_sha = format!("sha256:{:x}", Sha256::digest(&v2_pkg));
+        let catalog_bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "apps": [{
+                "appId": "com.example.nonterm.app",
+                "name": "NonTerm App",
+                "summary": "nonterminal test",
+                "version": "1.1.0",
+                "minKernelProtocol": 1,
+                "publisher": { "id": publisher.publisher_id, "keyId": publisher.key_id, "name": "Pub" },
+                "packageUrl": "packages/app-1.1.0.tar.gz",
+                "packageSha256": v2_sha,
+                "packageBytes": v2_pkg.len()
+            }]
+        }))
+        .unwrap();
+        let sig_text = base64::engine::general_purpose::STANDARD
+            .encode(signing.sign(&catalog_bytes).to_bytes());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let pkg_downloads = Arc::new(AtomicUsize::new(0));
+        let pkg_downloads_srv = Arc::clone(&pkg_downloads);
+        let pkg_bytes = v2_pkg.clone();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                if line.starts_with("GET /v1/catalog.json") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        catalog_bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&catalog_bytes);
+                } else if line.starts_with("GET /v1/catalog.sig") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        sig_text.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(sig_text.as_bytes());
+                } else if line.starts_with("GET /v1/packages/") {
+                    pkg_downloads_srv.fetch_add(1, Ordering::SeqCst);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        pkg_bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&pkg_bytes);
+                }
+            }
+        });
+
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.store = UserStoreConfig {
+            url: Some(format!("http://{addr}")),
+            publisher_id: Some(publisher.publisher_id.clone()),
+            key_id: Some(publisher.key_id.clone()),
+            public_key_base64: Some(pub_b64),
+        };
+        let runtime = build_store_test_runtime(&config);
+        let store = runtime.durable_state_store();
+
+        row2350_install_release(
+            store,
+            "alice",
+            "nonterm-app",
+            &v1_pkg,
+            &publisher,
+            Some(AcquisitionSource::Library),
+            "store-nonterm-init",
+        );
+
+        // Force await_update_terminal to time out immediately before pumping so the operation is
+        // genuinely non-terminal (`Preparing`).
+        runtime
+            .app_control()
+            .deferred_store_updates()
+            .set_settle_limit_for_test(Duration::ZERO);
+        auto_update_store_apps(&config, &runtime, "alice", true).await;
+
+        let req_id = runtime
+            .app_control()
+            .deferred_store_updates()
+            .in_flight_request_id_for_test("alice", "nonterm-app")
+            .expect("non-terminal operation must be retained in_flight");
+        assert_eq!(pkg_downloads.load(Ordering::SeqCst), 1);
+        assert!(runtime
+            .app_control()
+            .deferred_store_updates()
+            .has_pending("alice", "nonterm-app"));
+        let progress = runtime.app_control().store_installs().read(store, "alice");
+        assert!(
+            progress
+                .iter()
+                .all(|item| item.step != crate::local::StoreInstallStep::Failed),
+            "non-terminal timeout must never be classified as Failed: {progress:?}"
+        );
+
+        // Hold the operation non-terminal (`awaiting_approval`, unapproved) so pumping leaves it
+        // non-terminal and verify a subsequent forced auto-update check stays gated (no second download).
+        {
+            let conn = rusqlite::Connection::open(store.path()).unwrap();
+            conn.execute(
+                "UPDATE app_installation_operations SET phase = 'awaiting_approval', approved = 0 WHERE owner_id = 'alice' AND request_id = ?1",
+                rusqlite::params![&req_id],
+            )
+            .unwrap();
+        }
+        auto_update_store_apps(&config, &runtime, "alice", true).await;
+        assert_eq!(
+            pkg_downloads.load(Ordering::SeqCst),
+            1,
+            "retained non-terminal op must gate subsequent auto-updates"
+        );
+        assert_eq!(
+            runtime
+                .app_control()
+                .deferred_store_updates()
+                .in_flight_request_id_for_test("alice", "nonterm-app")
+                .as_deref(),
+            Some(req_id.as_str())
+        );
+
+        // Once the operation transitions to terminal (`preparing` -> pumped to `committed`),
+        // reconciliation clears in_flight and finishes the update cleanly.
+        {
+            let conn = rusqlite::Connection::open(store.path()).unwrap();
+            conn.execute(
+                "UPDATE app_installation_operations SET phase = 'preparing' WHERE owner_id = 'alice' AND request_id = ?1",
+                rusqlite::params![&req_id],
+            )
+            .unwrap();
+        }
+        apply_deferred_store_updates(&runtime, "alice", Some("nonterm-app")).await;
+        assert_eq!(
+            runtime
+                .app_control()
+                .deferred_store_updates()
+                .in_flight_request_id_for_test("alice", "nonterm-app"),
+            None,
+            "terminal commit must release the in-flight gate"
+        );
+        let inst_after = store
+            .load_app_installation("alice", "nonterm-app")
+            .unwrap()
+            .unwrap();
+        assert_eq!(inst_after.generation, 2);
+        assert_eq!(inst_after.active.unwrap().release.version, "1.1.0");
+
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
     }
 
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]

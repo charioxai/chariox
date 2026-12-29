@@ -1491,7 +1491,9 @@ mod grant_reconciliation_tests {
             .has_due_or_pending_work("alice", "inst-1", 61_001)
             .unwrap());
         // Acking the outbox row clears waiting work until the next due slot.
-        assert!(store.ack_occurrence(&due[0].occurrence_id, 61_002).unwrap());
+        assert!(store
+            .ack_occurrence("alice", "inst-1", &due[0].occurrence_id, 61_002)
+            .unwrap());
         assert!(!store
             .has_due_or_pending_work("alice", "inst-1", 61_002)
             .unwrap());

@@ -263,6 +263,16 @@ impl StoreInstallRun {
         self.fail(code);
     }
 
+    /// Quietly removes a transient progress entry (for example when an automatic update defers
+    /// mid-flight or discards a stale candidate before handing over to the install service).
+    pub fn discard(mut self) {
+        self.settled = true;
+        self.installs
+            .lock()
+            .entries
+            .retain(|entry| entry.run != self.run);
+    }
+
     fn fail(&self, code: &str) {
         self.installs.update(self.run, |entry| {
             entry.progress.step = StoreInstallStep::Failed;
