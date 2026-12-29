@@ -195,6 +195,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .agents-panel[data-phone-start-panel] .assistant-menu-row ~ .room-agent-menu-trigger { left: auto; right: var(--density-pad-block); top: 50%; transform: translateY(-50%); width: var(--touch-target); height: var(--touch-target); opacity: 1; pointer-events: auto; }
   .terminal-os .agents-panel[data-phone-start-panel] .room-agent-item:is(:hover, :focus-within, .menu-open) .room-agent-state { visibility: visible; }
   .terminal-os .agents-panel[data-phone-start-panel] .room-agent-primary[data-idle-dot="true"] { --room-agent-state-width: var(--density-row-compact); }
+  .terminal-os .agents-panel[data-phone-start-panel] .room-agent-state[data-has-time="true"] { width: auto; min-width: var(--density-row-compact); flex: none; }
   .terminal-os .agents-panel[data-phone-start-panel] .room-agent-state .agent-dot.idle,
   .terminal-os .phone-assistant-menu .room-agent-state .agent-dot.idle { display: inline-block; background: var(--status-idle); }
   .terminal-os .agents-panel[data-phone-start-panel] [data-start-back] { touch-action: none; }
@@ -202,7 +203,8 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .agents-panel[data-phone-start-panel] .agents-section-action { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
   .terminal-os .agents-panel[data-phone-start-panel] .agents-section-header { height: auto; min-height: var(--touch-target); }
   .terminal-os .agents-panel[data-phone-start-panel] .agents-section-toggle { min-height: var(--touch-target); padding-inline-end: var(--density-gap); }
-  .terminal-os .agents-panel[data-phone-start-panel] .agents-item { content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 60); }
+  /* Only defer off-screen rows beyond PHONE_INITIAL_ROWS so the first visible rows always paint on Frame 1 with their section header. */
+  .terminal-os .agents-panel[data-phone-start-panel] .agents-item:nth-child(n + 9) { content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 60); }
   .terminal-os .shell > .provider-menu { z-index: calc(var(--z-toast) * 4); }
   .terminal-os .phone-room-menu-list { min-height: 0; overflow: auto; overscroll-behavior: contain; }
   .terminal-os .phone-room-menu .nav-row { width: 100%; min-height: var(--touch-target); height: auto; white-space: normal; overflow-wrap: anywhere; }
