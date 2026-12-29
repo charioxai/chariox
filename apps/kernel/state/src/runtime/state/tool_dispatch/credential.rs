@@ -928,7 +928,20 @@ impl KernelRuntimeState {
                     } => service.browser_secret_input_for_target_url(&credential_id, &target_url),
                     crate::transport::relay_peer::RemoteCredentialSecretInjection::BrowserUsername {
                         target_url,
-                    } => service.browser_username_input_for_target_url(&credential_id, &target_url),
+                    } => {
+                        let login = service
+                            .browser_site_login_for_target_url(&credential_id, &target_url)?;
+                        if login.username() == login.password() {
+                            self.owned.room_secret_observations.register_credential_source(
+                                &context.home_session_id,
+                                service.credential_vault_key(&credential_id)?,
+                            )?;
+                            self.owned
+                                .room_secret_observations
+                                .register(&context.home_session_id, login.password())?;
+                        }
+                        Ok(login.username().to_owned())
+                    }
                     crate::transport::relay_peer::RemoteCredentialSecretInjection::Pty => {
                         service.terminal_secret_input(&credential_id)
                     }

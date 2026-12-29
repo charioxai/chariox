@@ -1022,6 +1022,18 @@ impl RuntimeSecretService {
         Ok(credential)
     }
 
+    /// Row 2989: resolves a `SiteLogin` pair bound to `target_url` so callers can detect when
+    /// username equals password and protect the filled value before browser insertion.
+    pub fn browser_site_login_for_target_url(
+        &self,
+        credential_id: &str,
+        target_url: &str,
+    ) -> Result<crate::config::SiteLogin, DaemonError> {
+        let credential =
+            self.validate_browser_username_input_for_target_url(credential_id, target_url)?;
+        self.resolve_site_login(credential)
+    }
+
     /// Row 2989: resolves only the encrypted username for a `SiteLogin` entry bound to `target_url`.
     /// Entries without a saved username refuse cleanly and never fall back to the password.
     pub fn browser_username_input_for_target_url(
@@ -1029,9 +1041,7 @@ impl RuntimeSecretService {
         credential_id: &str,
         target_url: &str,
     ) -> Result<String, DaemonError> {
-        let credential =
-            self.validate_browser_username_input_for_target_url(credential_id, target_url)?;
-        let login = self.resolve_site_login(credential)?;
+        let login = self.browser_site_login_for_target_url(credential_id, target_url)?;
         Ok(login.username().to_owned())
     }
 

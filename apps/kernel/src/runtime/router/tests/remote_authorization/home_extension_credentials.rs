@@ -533,7 +533,7 @@ async fn row_2989_forwarded_browser_username_resolves_only_site_login_and_refuse
     let (_, password) = router
         .runtime_state
         .resolve_forwarded_home_credential_secret(
-            context,
+            context.clone(),
             "github_login".into(),
             crate::transport::relay_peer::RemoteCredentialSecretInjection::Browser {
                 target_url: "https://github.com/login".into(),
@@ -542,4 +542,66 @@ async fn row_2989_forwarded_browser_username_resolves_only_site_login_and_refuse
         .await
         .expect("site_login password should resolve on bound origin");
     assert_eq!(password, "demo-gh-pass");
+
+    // 3. Forwarded BrowserUsername in a fresh home Room: distinct username stays readable,
+    // while an equal username==password entry protects the value in room_secret_observations
+    // BEFORE it is returned for insertion.
+    assert_eq!(
+        router
+            .runtime_state
+            .owned
+            .room_secret_observations
+            .scrub_text_or_withhold(&session_id, "signed in as demo-gh-user"),
+        "signed in as demo-gh-user",
+        "distinct username must remain readable in the home Room"
+    );
+
+    let equal_pair =
+        crate::config::SiteLogin::new("same-forwarded-2989", "same-forwarded-2989").unwrap();
+    seed_service
+        .set_vault_secret("github_equal_login", equal_pair.canonical().as_str())
+        .unwrap();
+    registry
+        .upsert(crate::config::UserCredentialConfig {
+            id: "github_equal_login".into(),
+            description: None,
+            source: crate::config::UserCredentialSourceConfig::Vault {
+                key: "github_equal_login".into(),
+            },
+            allowed_hosts: vec!["github.com".into()],
+            allowed_uses: vec![crate::config::UserCredentialUse::Browser],
+            injection: crate::config::UserCredentialInjectionConfig::Browser,
+            metadata: Some(crate::config::UserCredentialMetadataConfig {
+                use_binding: Some(crate::config::VaultUseBinding {
+                    target: crate::config::VaultUseTarget::Site {
+                        origin: "https://github.com".into(),
+                    },
+                    extra_targets: Vec::new(),
+                    value_kind: crate::config::VaultValueKind::SiteLogin,
+                }),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+    let (_, eq_user) = router
+        .runtime_state
+        .resolve_forwarded_home_credential_secret(
+            context.clone(),
+            "github_equal_login".into(),
+            crate::transport::relay_peer::RemoteCredentialSecretInjection::BrowserUsername {
+                target_url: "https://github.com/login".into(),
+            },
+        )
+        .await
+        .expect("equal-pair username should resolve on bound origin");
+    assert_eq!(eq_user, "same-forwarded-2989");
+    assert_eq!(
+        router
+            .runtime_state
+            .owned
+            .room_secret_observations
+            .scrub_text_or_withhold(&session_id, "echo same-forwarded-2989"),
+        "echo [redacted]",
+        "equal-pair forwarded username-first fill must protect the password before insertion"
+    );
 }

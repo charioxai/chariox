@@ -1507,3 +1507,156 @@ async fn row_2989_username_stays_visible_in_room_history_and_observations_while_
     assert!(!yaml.contains(browser_user), "{yaml}");
     assert!(!yaml.contains(browser_pass), "{yaml}");
 }
+
+#[tokio::test]
+async fn row_2989_fresh_scope_equal_pair_username_fill_protects_before_insert_while_distinct_stays_readable(
+) {
+    const EQUAL_VAL: &str = "same-fresh-scope-2989";
+    const DISTINCT_USER: &str = "carol@example.com";
+    const DISTINCT_PASS: &str = "Carol-Secret-2989!";
+
+    let fixture = request_fixture("r2989-fresh-scope-equal").await;
+    let runtime = &fixture.room.runtime;
+
+    // Seed both SiteLogin entries directly into Vault/registry (never saved in `fresh_room` or
+    // `fresh_browser_scope`).
+    let equal_pair = crate::config::SiteLogin::new(EQUAL_VAL, EQUAL_VAL).unwrap();
+    let distinct_pair = crate::config::SiteLogin::new(DISTINCT_USER, DISTINCT_PASS).unwrap();
+    for (id, pair) in [
+        ("fresh_equal", &equal_pair),
+        ("fresh_distinct", &distinct_pair),
+    ] {
+        fixture
+            .service
+            .set_vault_secret(id, pair.canonical().as_str())
+            .unwrap();
+        fixture
+            .registry
+            .upsert(crate::config::UserCredentialConfig {
+                id: id.into(),
+                description: None,
+                source: crate::config::UserCredentialSourceConfig::Vault { key: id.into() },
+                allowed_hosts: vec!["github.com".into()],
+                allowed_uses: vec![crate::config::UserCredentialUse::Browser],
+                injection: crate::config::UserCredentialInjectionConfig::Browser,
+                metadata: Some(crate::config::UserCredentialMetadataConfig {
+                    use_binding: Some(crate::config::VaultUseBinding {
+                        target: crate::config::VaultUseTarget::Site {
+                            origin: "https://github.com".into(),
+                        },
+                        extra_targets: Vec::new(),
+                        value_kind: crate::config::VaultValueKind::SiteLogin,
+                    }),
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+    }
+    let service = runtime.home_runtime_secret_service().unwrap();
+
+    // Fresh Room B and fresh kernel browser scope neither saved nor saw either entry yet.
+    let fresh_room = "room-fresh-b-2989";
+    let fresh_browser =
+        crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key("other");
+
+    // 1. Distinct username-first fill keeps username readable in both fresh scopes.
+    let got_distinct_room = runtime
+        .owned
+        .room_secret_observations
+        .resolve_and_protect_browser_username_fill(
+            fresh_room,
+            &service,
+            "fresh_distinct",
+            "https://github.com/login",
+            "target-b",
+            "doc-b",
+            "backend:11",
+        )
+        .unwrap();
+    assert_eq!(got_distinct_room.as_str(), DISTINCT_USER);
+    assert_eq!(
+        runtime
+            .owned
+            .room_secret_observations
+            .scrub_text_or_withhold(fresh_room, &format!("signed in as {DISTINCT_USER}")),
+        format!("signed in as {DISTINCT_USER}")
+    );
+
+    let got_distinct_browser = runtime
+        .owned
+        .kernel_browser_secret_observations
+        .resolve_and_protect_browser_username_fill(
+            &fresh_browser,
+            &service,
+            "fresh_distinct",
+            "https://github.com/login",
+            "target-kb",
+            "doc-kb",
+            "backend:12",
+        )
+        .unwrap();
+    assert_eq!(got_distinct_browser.as_str(), DISTINCT_USER);
+    assert_eq!(
+        runtime
+            .owned
+            .kernel_browser_secret_observations
+            .scrub_text_or_withhold(&fresh_browser, &format!("signed in as {DISTINCT_USER}")),
+        format!("signed in as {DISTINCT_USER}")
+    );
+
+    // 2. Equal username==password username-first fill protects value and target BEFORE insertion
+    // in both fresh Room B and fresh kernel browser scope.
+    let got_equal_room = runtime
+        .owned
+        .room_secret_observations
+        .resolve_and_protect_browser_username_fill(
+            fresh_room,
+            &service,
+            "fresh_equal",
+            "https://github.com/login",
+            "target-b",
+            "doc-b",
+            "backend:21",
+        )
+        .unwrap();
+    assert_eq!(got_equal_room.as_str(), EQUAL_VAL);
+    assert!(runtime
+        .owned
+        .room_secret_observations
+        .uses_vault_key(fresh_room, "fresh_equal")
+        .unwrap());
+    assert_eq!(
+        runtime
+            .owned
+            .room_secret_observations
+            .scrub_text_or_withhold(fresh_room, &format!("echo {EQUAL_VAL}")),
+        "echo [redacted]"
+    );
+
+    let got_equal_browser = runtime
+        .owned
+        .kernel_browser_secret_observations
+        .resolve_and_protect_browser_username_fill(
+            &fresh_browser,
+            &service,
+            "fresh_equal",
+            "https://github.com/login",
+            "target-kb",
+            "doc-kb",
+            "backend:22",
+        )
+        .unwrap();
+    assert_eq!(got_equal_browser.as_str(), EQUAL_VAL);
+    assert!(runtime
+        .owned
+        .kernel_browser_secret_observations
+        .uses_vault_key(&fresh_browser, "fresh_equal")
+        .unwrap());
+    assert_eq!(
+        runtime
+            .owned
+            .kernel_browser_secret_observations
+            .scrub_text_or_withhold(&fresh_browser, &format!("echo {EQUAL_VAL}")),
+        "echo [redacted]"
+    );
+}

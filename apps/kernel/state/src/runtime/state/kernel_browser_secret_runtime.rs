@@ -638,13 +638,23 @@ impl KernelRuntimeState {
             .ok_or_else(|| host_error("MD-5: missing target identity".into()))?;
         let is_username =
             args.field == crate::transport::runtime_tools::BrowserCredentialField::Username;
-        let secret = zeroize::Zeroizing::new(if is_username {
-            service
-                .browser_username_input_for_target_url(&args.credential_id, &context.approval_url)?
-        } else {
-            service
-                .browser_secret_input_for_target_url(&args.credential_id, &context.approval_url)?
-        });
+        let secret =
+            if is_username {
+                protection.resolve_and_protect_browser_username_fill(
+                    &scope,
+                    service,
+                    &args.credential_id,
+                    &context.approval_url,
+                    target,
+                    &args.document_id,
+                    &args.node_ref,
+                )?
+            } else {
+                zeroize::Zeroizing::new(service.browser_secret_input_for_target_url(
+                    &args.credential_id,
+                    &context.approval_url,
+                )?)
+            };
         let action = BrowserLocatorAction::Fill {
             text: secret.to_string(),
             append: false,

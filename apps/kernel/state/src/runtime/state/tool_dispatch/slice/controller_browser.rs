@@ -127,26 +127,50 @@ impl KernelRuntimeState {
         let (service, _vault_observation_guard) = self
             .room_secret_input_service(session_id, &args.credential_id)
             .await?;
-        let secret =
-            if is_username {
-                service.validate_browser_username_input_for_target_url(
+        let secret = if is_username {
+            service.validate_browser_username_input_for_target_url(
+                &args.credential_id,
+                &target_document_url,
+            )?;
+            let element = self
+                    .resolve_room_environment_element_reference(session_id, &element_ref)
+                    .map_err(|error| {
+                        crate::runtime::state::browser_controller_runtime_state::environment_runtime_error(
+                            "runtime_tool_paste_secret_to_slice",
+                            error,
+                        )
+                    })?;
+            let binding = self
+                    .room_environment_controller_tab_binding(session_id, &element.tab_id)
+                    .map_err(|error| {
+                        crate::runtime::state::browser_controller_runtime_state::environment_runtime_error(
+                            "runtime_tool_paste_secret_to_slice",
+                            error,
+                        )
+                    })?;
+            self.owned
+                .room_secret_observations
+                .resolve_and_protect_browser_username_fill(
+                    session_id,
+                    &service,
                     &args.credential_id,
                     &target_document_url,
-                )?;
-                zeroize::Zeroizing::new(service.browser_username_input_for_target_url(
+                    &binding.runtime_target_id,
+                    &binding.document_id,
+                    &element.controller_node_ref,
+                )?
+        } else {
+            service.validate_browser_secret_input_for_target_url(
+                &args.credential_id,
+                &target_document_url,
+            )?;
+            zeroize::Zeroizing::new(
+                service.browser_secret_input_for_target_url(
                     &args.credential_id,
                     &target_document_url,
-                )?)
-            } else {
-                service.validate_browser_secret_input_for_target_url(
-                    &args.credential_id,
-                    &target_document_url,
-                )?;
-                zeroize::Zeroizing::new(service.browser_secret_input_for_target_url(
-                    &args.credential_id,
-                    &target_document_url,
-                )?)
-            };
+                )?,
+            )
+        };
         let result = self
             .perform_browser_environment_locator_action_as_agent(
                 session_id,
