@@ -1191,7 +1191,7 @@ export class Mirror2 {
   }
   stream(stream) {
     this.host.timing?.(`mirror2_subscribe ${this.service.streams.size}`, timestamp());
-    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, fallback: null, frames: new Map(), frameSlots: new Map(), deferredFrames: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, scrollInputSlot: 0, scrollDirY: 0, scrollDirX: 0, lastScrollPos: null, lastElementScrollPos: new Map(), scrollRebalancePending: false, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
+    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, fallback: null, frames: new Map(), frameSlots: new Map(), deferredFrames: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, scrollInputSlot: 0, scrollDirY: 0, scrollDirX: 0, lastScrollPos: null, lastElementScrollPos: new Map(), scrollRebalancePending: false, scrollRebalanceDeferredSince: 0, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
     return stream;
   }
   // Closed shadow roots (owner decision: opaque regions): inspect only hosts
@@ -1650,7 +1650,7 @@ export class Mirror2 {
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
-      stream.deferredFrames?.clear(); stream.scrollDirY = 0; stream.scrollDirX = 0; stream.lastScrollPos = null; stream.lastElementScrollPos?.clear(); stream.scrollRebalancePending = false;
+      stream.deferredFrames?.clear(); stream.scrollDirY = 0; stream.scrollDirX = 0; stream.lastScrollPos = null; stream.lastElementScrollPos?.clear(); stream.scrollRebalancePending = false; stream.scrollRebalanceDeferredSince = 0;
       stream.pushedDeltas = this.pushedSince(world, stream, tab.document_id); stream.leavingNeedsResync = false; stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); stream.lastFocused = null; stream.hoverScrollEpoch = 0; stream.lastPointer = null;
     }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
@@ -1851,14 +1851,29 @@ export class Mirror2 {
           resources.push(...(frames.resources ?? []));
         } else ops.push(op);
       }
+      const scrollPacket = scrolled || ops.some(op => op.op === 'scroll');
+      if (scrolled && stream.deferredFrames?.size > 0) stream.scrollRebalancePending = true;
       let rebalanced = null;
-      if (stream.deferredFrames?.size > 0 && typeof this.frames.rebalance === 'function' && (scrolled || stream.scrollRebalancePending)) {
-        stream.scrollRebalancePending = false;
-        rebalanced = await this.frames.rebalance(stream, maskPolicy(stream, policy), tab, holdBulk);
-        if (rebalanced.ops?.length) ops.push(...rebalanced.ops);
-        if (rebalanced.sheetOps?.length) childSheets.push(...rebalanced.sheetOps);
-        if (rebalanced.resources?.length) resources.push(...rebalanced.resources);
-        if (rebalanced.opaqueGrew) { stream.tilesPending = true; stream.tilesAt = 0; }
+      if (stream.deferredFrames?.size > 0 && typeof this.frames.rebalance === 'function' && stream.scrollRebalancePending) {
+        const rebalanceNow = Date.now();
+        // Let the scroll-answer packet ship first; run deferred-frame rebalance after the burst
+        // (matching skipChildDrain), bounded by SCROLL_ECHO_MS so continuous scrolling never starves.
+        const deferRebalance = !this.rebalanceCapExpired(stream, rebalanceNow)
+          && (scrollPacket || this.rebalanceDeferred(stream, ops.length, rebalanceNow));
+        if (deferRebalance) {
+          if (!stream.scrollRebalanceDeferredSince) stream.scrollRebalanceDeferredSince = rebalanceNow;
+        } else {
+          stream.scrollRebalancePending = false;
+          stream.scrollRebalanceDeferredSince = 0;
+          rebalanced = await this.frames.rebalance(stream, maskPolicy(stream, policy), tab, holdBulk);
+          if (rebalanced.ops?.length) ops.push(...rebalanced.ops);
+          if (rebalanced.sheetOps?.length) childSheets.push(...rebalanced.sheetOps);
+          if (rebalanced.resources?.length) resources.push(...rebalanced.resources);
+          if (rebalanced.opaqueGrew) { stream.tilesPending = true; stream.tilesAt = 0; }
+          if (rebalanced.morePending && stream.deferredFrames?.size > 0 && (rebalanced.ops?.length > 0)) {
+            stream.scrollRebalancePending = true;
+          }
+        }
       }
       const handed = stream.handed === true; stream.handed = true;
       const skipChildDrain = (this.scrollBurst(stream) && (stream.scrollInputSlot ?? 0) === 0) || (ops.length > 0 && (this.inputBurst(stream) || this.scrollBurst(stream)));
@@ -1980,7 +1995,7 @@ export class Mirror2 {
           resources = await this.materialize(world, stream, null, source.loaded);
           if (resources.length) break;
         }
-        const waitMs = Math.max(1, Math.min(500, refine, this.inputTilesWaitMs(stream), deadline - Date.now()));
+        const waitMs = Math.max(1, Math.min(500, refine, this.inputTilesWaitMs(stream), this.rebalanceWaitMs(stream, now), deadline - Date.now()));
         const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream) || this.scrollBurst(stream);
         const drained = await waitDrain(moveWatch, holdContinuation ? `${waitMs},true` : `${waitMs}`);
         assertLiveStream();
@@ -2338,7 +2353,7 @@ export class Mirror2 {
     }
     return delta;
   }
-  empty(stream, source) { return this.emptyDom(stream, source) && !this.tilesDue(stream) && !this.inputTilesDue(stream) && !(stream.scrollRebalancePending && stream.deferredFrames?.size > 0) && !(this.followsLayout(stream) && this.sizeDue(stream)); }
+  empty(stream, source) { return this.emptyDom(stream, source) && !this.tilesDue(stream) && !this.inputTilesDue(stream) && !this.rebalanceDue(stream) && !(this.followsLayout(stream) && this.sizeDue(stream)); }
   // Protocol 1015: a stream whose viewer asked for `layout_delta` follows page size changes by delta: the viewer lays its
   // copy out itself. Deferred boxes (an incomplete copy) keep the old layout's geometry. Another width moves nearly every
   // box, so such a copy is read again; another height moves only what is sized or placed by the window's height, and the
@@ -2455,6 +2470,29 @@ export class Mirror2 {
   // background resources, font refreshes, child-frame drains, or tile checks, while quiet packets still materialize images.
   scrollBurst(stream) { return Date.now() - (stream.scrollInputAt ?? 0) < 250; }
   recentScrollInput(stream) { return Date.now() - (stream.scrollInputAt ?? 0) < SCROLL_ECHO_MS; }
+  // Bound deferred-frame rebalance deferral to SCROLL_ECHO_MS (400 ms) so continuous scrolling never starves entering frames.
+  rebalanceCapExpired(stream, now = Date.now()) {
+    return stream.scrollRebalanceDeferredSince > 0 && now - stream.scrollRebalanceDeferredSince >= SCROLL_ECHO_MS;
+  }
+  rebalanceDeferred(stream, opsLength = 0, now = Date.now()) {
+    if (this.rebalanceCapExpired(stream, now)) return false;
+    return (this.scrollBurst(stream) && (stream.scrollInputSlot ?? 0) === 0)
+      || (opsLength > 0 && (this.inputBurst(stream) || this.scrollBurst(stream)));
+  }
+  rebalanceDue(stream, now = Date.now()) {
+    return stream.scrollRebalancePending === true
+      && (stream.deferredFrames?.size ?? 0) > 0
+      && !this.rebalanceDeferred(stream, 0, now);
+  }
+  rebalanceWaitMs(stream, now = Date.now()) {
+    if (!(stream.scrollRebalancePending === true && (stream.deferredFrames?.size ?? 0) > 0)) return 500;
+    if (!this.rebalanceDeferred(stream, 0, now)) return 1;
+    const burstLeft = Math.max(stream.inputAt ?? 0, stream.scrollInputAt ?? 0) + 250 - now;
+    const capLeft = stream.scrollRebalanceDeferredSince > 0
+      ? stream.scrollRebalanceDeferredSince + SCROLL_ECHO_MS - now
+      : SCROLL_ECHO_MS;
+    return Math.max(1, Math.min(500, burstLeft > 0 ? burstLeft + 1 : 500, capLeft > 0 ? capLeft + 1 : 1));
+  }
   refinePending(stream) { for (const entry of stream.resources.values()) if (entry.previewed && !entry.sent) return true; return false; }
   merge(a, b) { const lossy = [...(a.lossy_roots ?? []), ...(b.lossy_roots ?? [])]; return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], childSheets: [...(a.childSheets ?? []), ...(b.childSheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])], ...(lossy.length ? { lossy_roots: [...new Map(lossy).entries()] } : {}), ...(a.childOpaqueGrew || b.childOpaqueGrew ? { childOpaqueGrew: true } : {}) }; }
   // Unattached foreign frames are opaque regions (masked captures only).

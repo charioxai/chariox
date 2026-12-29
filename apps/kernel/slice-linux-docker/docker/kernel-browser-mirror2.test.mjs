@@ -10404,6 +10404,7 @@ test('Row 2961: inner overflow-scrolling container moves rebalance deferred fram
   assert.equal(stream.scrollDirY, 1, 'scroll_to on inner container must record downward scroll direction');
 
   // 2. Observer drains a locally echoed element scroll op (ownScrolls matches '[0,900]') while root delta.scroll stays [0,0].
+  // Rebalance defers during the scrollBurst right after scroll_to, then runs once the burst clears.
   stream.scrollRebalancePending = false;
   const echoedDelta = {
     snapshot_complete: true,
@@ -10418,14 +10419,19 @@ test('Row 2961: inner overflow-scrolling container moves rebalance deferred fram
     opaque: false,
     pressed: 0,
   };
+  const quietDelta = { ...echoedDelta, ops: [] };
   mirror.evaluate = async (_w, expr) => {
     if (expr.includes('drain') || expr.includes('waitDrain')) return echoedDelta;
     return null;
   };
   await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'scope');
-  assert.equal(rebalanceCalls, 1, 'locally echoed element scroll op must still trigger deferred-frame rebalance on fixed-root page');
+  assert.equal(stream.scrollRebalancePending, true, 'locally echoed element scroll op during scrollBurst keeps scrollRebalancePending armed');
+  stream.scrollInputAt = Date.now() - 300;
+  mirror.evaluate = async (_w, expr) => (expr.includes('drain') || expr.includes('waitDrain') ? quietDelta : null);
+  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 1, 'locally echoed element scroll op must trigger deferred-frame rebalance right after scrollBurst on fixed-root page');
 
-  // 3. Programmatic / wheel element scroll op (not in ownScrolls) while root delta.scroll stays [0,0] must also trigger rebalance and update direction.
+  // 3. Programmatic / wheel element scroll op (not in ownScrolls) while root delta.scroll stays [0,0]: scroll goes out first, rebalance follows.
   const wheelDelta = {
     snapshot_complete: true,
     ops: [{ op: 'scroll', id: 'n50', scroll: [0, 1600] }],
@@ -10443,11 +10449,15 @@ test('Row 2961: inner overflow-scrolling container moves rebalance deferred fram
     if (expr.includes('drain') || expr.includes('waitDrain')) return wheelDelta;
     return null;
   };
-  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
-  assert.equal(rebalanceCalls, 2, 'non-echoed element scroll op must trigger deferred-frame rebalance on fixed-root page');
+  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 3, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 1, 'scroll packet goes out first before rebalance');
+  assert.equal(stream.scrollRebalancePending, true, 'non-echoed element scroll op arms scrollRebalancePending');
   assert.equal(stream.scrollDirY, 1, 'element scroll op moving down must preserve downward scrollDirY');
+  mirror.evaluate = async (_w, expr) => (expr.includes('drain') || expr.includes('waitDrain') ? quietDelta : null);
+  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 4, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 2, 'non-echoed element scroll op must trigger deferred-frame rebalance on follow-up packet');
 
-  // 4. Scrolling the inner container back up updates scrollDirY to -1 and triggers rebalance again while root stays [0,0].
+  // 4. Scrolling the inner container back up updates scrollDirY to -1 and triggers rebalance on follow-up while root stays [0,0].
   const upDelta = {
     snapshot_complete: true,
     ops: [{ op: 'scroll', id: 'n50', scroll: [0, 300] }],
@@ -10465,9 +10475,11 @@ test('Row 2961: inner overflow-scrolling container moves rebalance deferred fram
     if (expr.includes('drain') || expr.includes('waitDrain')) return upDelta;
     return null;
   };
-  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 3, wait_ms: 50 }, 'scope');
-  assert.equal(rebalanceCalls, 3, 'upward element scroll op must trigger deferred-frame rebalance on fixed-root page');
+  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 5, wait_ms: 50 }, 'scope');
   assert.equal(stream.scrollDirY, -1, 'element scroll op moving up must record upward scrollDirY');
+  mirror.evaluate = async (_w, expr) => (expr.includes('drain') || expr.includes('waitDrain') ? quietDelta : null);
+  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 6, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 3, 'upward element scroll op must trigger deferred-frame rebalance on fixed-root page');
 });
 
 test('Row 2961 (#4891 review P2): children + scroll in same Mirror2.next drain at 16-slot capacity preserves newly deferred frame owners while still pruning removed owners', async () => {
@@ -10573,14 +10585,23 @@ test('Row 2961 (#4891 review P2): children + scroll in same Mirror2.next drain a
   };
 
   await mirror.next(stream, { subscription_id: 's-cap', generation: 1, after_sequence: 1, wait_ms: 50 }, 'scope');
-  assert.equal(stream.deferredFrames.has('n_removed'), false, 'already-removed deferred owner must still be pruned');
-  assert.equal(stream.deferredFrames.has('n200'), true, 'newly deferred owner from current children+scroll drain must survive rebalance');
+  assert.equal(stream.scrollRebalancePending, true, 'scroll+children packet ships scroll first and keeps rebalance armed');
+  assert.equal(stream.deferredFrames.has('n200'), true, 'newly deferred owner from current children+scroll drain must survive');
   assert.equal(stream.deferredFrames.get('n200')?.pendingPublish, undefined, 'pendingPublish clears once regions.record publishes the packet');
   assert.equal(stream.regionRecords.has('n200'), true, 'regions.record registers newly inserted n200');
+  const quietDrain1 = { ...drain1, ops: [] };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('drain') || expr.includes('waitDrain')) return quietDrain1;
+    if (expr.includes('.opaqueBoxes()')) return [{ id: 'n200', box: [0, 3200, 400, 300], foreign: true }];
+    return null;
+  };
+  await mirror.next(stream, { subscription_id: 's-cap', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
+  assert.equal(stream.deferredFrames.has('n_removed'), false, 'already-removed deferred owner must still be pruned on follow-up rebalance');
+  assert.equal(stream.deferredFrames.has('n200'), true, 'newly deferred owner n200 must survive follow-up rebalance');
   const opaqueAfterDrain1 = await mirror.opaqueBoxes(world, stream, { width: 1280, height: 800 });
   assert.equal(opaqueAfterDrain1.some(b => b.id === 'n200'), false, 'deferred frame owner n200 must stay excluded from opaqueBoxes');
 
-  // Drain 2: later scroll brings n200 into view while e1 is far off-screen -> n200 mounts on scroll!
+  // Drain 2: later scroll brings n200 into view while e1 is far off-screen -> scroll ships first, then n200 mounts on follow-up!
   currentRects = { ...currentRects, e1: [0, -3000, 400, 300], n200: [0, 100, 400, 300] };
   const drain2 = {
     snapshot_complete: true,
@@ -10596,8 +10617,10 @@ test('Row 2961 (#4891 review P2): children + scroll in same Mirror2.next drain a
     pressed: 0,
   };
   mirror.evaluate = async (_w, expr) => (expr.includes('drain') || expr.includes('waitDrain') ? drain2 : null);
-  await mirror.next(stream, { subscription_id: 's-cap', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
-  assert.equal(mountedNewFrame, true, 'surviving deferred owner n200 must mount when later scrolled into view');
+  await mirror.next(stream, { subscription_id: 's-cap', generation: 1, after_sequence: 3, wait_ms: 50 }, 'scope');
+  assert.equal(mountedNewFrame, false, 'scroll packet ships scroll before mounting deferred frame');
+  await mirror.next(stream, { subscription_id: 's-cap', generation: 1, after_sequence: 4, wait_ms: 50 }, 'scope');
+  assert.equal(mountedNewFrame, true, 'surviving deferred owner n200 must mount right after scroll when brought into view');
   assert.equal(stream.frames.has('n200'), true);
 
   mirror.dispose(stream);
@@ -10763,4 +10786,129 @@ test('row 2963: materialize aborts before at=0 when scroll arrives during setup 
   mirror.sourceBody = async () => ({ body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 });
   const out2 = await mirror.materialize(world, s2, null, 1);
   assert.ok(out2.length > 0 && out2.length <= 16, `expected non-font batch capped to <=16 resources per packet, got ${out2.length}`);
+});
+
+test('join 2961+3058+2963: scroll packet ships before frames.rebalance, runs right after burst, bounds continuous-scroll wait to SCROLL_ECHO_MS, and avoids morePending wake loops', async () => {
+  const tab = { tab_id: 't1', target_id: 'T1', document_id: 'D1', url: 'https://example.test/' };
+  const policy = { display_masked: false, targets: [] };
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const world = { frame: { loaderId: 'D1' }, ref: 'obs', connection, sessionId: 'S1' };
+  const host = {
+    protection: policy,
+    tabs: new Map([['t1', tab]]),
+    pageSize: () => ({ width: 1280, height: 800 }),
+    scales: new Map([['t1', 1]]),
+    generation: 1,
+    displayTarget: async () => tab,
+    mirrorTarget: async () => tab,
+    browser: { connection, documentIdsByTarget: new Map([['T1', 'D1']]), sessionsByTarget: new Map([['T1', 'S1']]), responseBodies: { settled: 1 } },
+    timing: Object.assign(() => {}, { event() {} }),
+  };
+  let stream;
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map() });
+  stream = mirror.stream({ id: 's-join-reb', tab_id: 't1', document_id: 'D1', policy });
+  stream.issued = 5;
+  stream.acked = 5;
+  stream.world = world;
+  stream.pageScroll = '[0,0]';
+  stream.lastScrollPos = [0, 0];
+  stream.deferredFrames = new Map([['n10', { hostSlot: 0, depth: 1 }], ['n11', { hostSlot: 0, depth: 1 }]]);
+  stream.header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+  mirror.service.streams.set(stream.id, stream);
+  mirror.world = async () => world;
+  mirror.encode = async (_s, packet) => packet;
+
+  let rebalanceCalls = 0;
+  let wakes = 0;
+  mirror.wake = () => { wakes++; };
+  mirror.markClosedHosts = async () => {};
+  mirror.sheetOps = async () => [];
+  mirror.materialize = async () => [];
+  mirror.tiles = async () => [];
+  mirror.refreshFonts = async () => {};
+  mirror.syncScriptFonts = async () => {};
+  mirror.frames = {
+    attach: async () => ({ records: [], ops: [], sheetOps: [], resources: [], opaque: [] }),
+    drain: async () => ({ ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false }),
+    project: (_, source) => source,
+    opaqueBoxes: async () => [],
+    rebalance: async (s) => {
+      rebalanceCalls++;
+      const next = [...s.deferredFrames.keys()][0];
+      if (next) s.deferredFrames.delete(next);
+      return {
+        ops: next ? [{ op: 'text', id: next, text: 'mounted' }] : [],
+        sheetOps: [],
+        resources: [],
+        changed: [],
+        opaqueGrew: false,
+        morePending: s.deferredFrames.size > 0,
+      };
+    },
+  };
+
+  // 1. Scroll packet (scrolled=true during active scrollBurst) must ship scroll FIRST without calling rebalance.
+  stream.scrollInputAt = Date.now();
+  stream.scrollInputSlot = 0;
+  let deltaToReturn = {
+    snapshot_complete: true,
+    ops: [{ op: 'attr', id: 'n5', name: 'id', value: 'GlobalNavigation-Persistent' }],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 420],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  mirror.evaluate = async (_w, expr) => (expr.includes('drain') || expr.includes('waitDrain')) ? deltaToReturn : null;
+  const pkt1 = await mirror.next(stream, { subscription_id: 's-join-reb', generation: 1, after_sequence: 5, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 0, 'frames.rebalance must NOT run inside the packet that answers the scroll');
+  assert.equal(stream.scrollRebalancePending, true, 'scrollRebalancePending must stay armed for after the burst');
+  assert.deepEqual(pkt1.scroll, [0, 420], 'scroll packet goes out first');
+  assert.equal(wakes, 0, 'deferring rebalance must not fire spurious wake() calls');
+
+  // 2. Right after scrollBurst clears, follow-up credit runs rebalance and does NOT call wake() in a loop on morePending.
+  stream.scrollInputAt = Date.now() - 300;
+  deltaToReturn = {
+    snapshot_complete: true,
+    ops: [],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 420],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  const pkt2 = await mirror.next(stream, { subscription_id: 's-join-reb', generation: 1, after_sequence: pkt1.sequence, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 1, 'frames.rebalance must run right after scrollBurst clears');
+  assert.equal(pkt2.ops.some(op => op.id === 'n10'), true, 'deferred frame n10 mounts on the follow-up packet');
+  assert.equal(stream.scrollRebalancePending, true, 'morePending keeps scrollRebalancePending armed for remaining frame n11');
+  assert.equal(wakes, 0, 'morePending must not call wake() from processDelta');
+
+  // 3. Anti-starvation: continuous scrolling (scrollBurst kept fresh, scrolled=true) still runs rebalance once SCROLL_ECHO_MS (400 ms) has elapsed.
+  stream.scrollInputAt = Date.now();
+  stream.scrollRebalanceDeferredSince = Date.now() - 450;
+  deltaToReturn = {
+    snapshot_complete: true,
+    ops: [],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 840],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  const pkt3 = await mirror.next(stream, { subscription_id: 's-join-reb', generation: 1, after_sequence: pkt2.sequence, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 2, 'continuous scrolling past SCROLL_ECHO_MS (400 ms) must run rebalance instead of starving');
+  assert.equal(pkt3.ops.some(op => op.id === 'n11'), true, 'remaining deferred frame n11 mounts once anti-starvation cap expires');
+  assert.equal(wakes, 0, 'no wake loop during continuous-scroll rebalance');
 });

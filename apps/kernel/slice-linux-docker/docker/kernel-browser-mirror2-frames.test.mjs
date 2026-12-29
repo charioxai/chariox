@@ -445,3 +445,117 @@ test("row 2963: MirrorFrames.drain drains level-by-level so a navigated parent f
   assert.equal(stream.frames.has(childEntry.owner), false, "depth-2 child remains removed from stream.frames");
   assert.equal(res.ops.some(op => op.text === "stale-child"), false, "no stale depth-2 child ops may leak");
 });
+
+test("join 2961+3058+2963: MirrorFrames.opaqueBoxes queries frames in parallel, preserves exact z-order, waits for host clip, and isolates per-frame errors", async () => {
+  const viewport = { width: 1280, height: 800 };
+  const rects = {
+    n10: [0, 50, 600, 400],      // visible top host 1 (slow)
+    n20: [620, 50, 600, 400],    // visible top host 2 (throws)
+    n30: [0, 470, 600, 300],     // visible top host 3 (fast)
+    n40: [0, 2000, 600, 400],    // off-screen host 4 (nested child must be skipped)
+  };
+  let inFlight = 0, maxInFlight = 0;
+  let host1Done = false;
+  let nestedSawHost1Done = false;
+  let offscreenNestedEvaluated = false;
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const frames = new MirrorFrames({
+    host: { pageSize: () => viewport },
+    evaluate: async (world, expr) => {
+      if (expr.includes(".frameRects(")) return rects;
+      if (expr.includes(".frameOrigin(")) {
+        if (expr.includes('"n10"')) { await delay(35); return [0, 50, 1, 1]; }
+        if (expr.includes('"n20"')) return [620, 50, 1, 1];
+        if (expr.includes('"n30"')) return [0, 470, 1, 1];
+        if (expr.includes('"n15"')) return [10, 10, 1, 1];
+        if (expr.includes('"n45"')) return [10, 10, 1, 1];
+        return [0, 0, 1, 1];
+      }
+      if (expr.includes(".opaqueBoxes()")) {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          if (world.frame.id === "f1") {
+            await delay(40);
+            host1Done = true;
+            return [{ id: "n5", box: [0, 0, 200, 100] }];
+          }
+          if (world.frame.id === "f2") {
+            await delay(5);
+            throw new Error("child world vanished");
+          }
+          if (world.frame.id === "f3") {
+            await delay(5);
+            return [{ id: "n7", box: [0, 0, 200, 100] }];
+          }
+          if (world.frame.id === "f1-nested") {
+            nestedSawHost1Done = host1Done;
+            // box at y=10..110 (inside host1 clip y=50..450 -> visible) and y=500..600 (outside host1 clip -> clipped)
+            return [
+              { id: "n8", box: [0, 10, 100, 100] },
+              { id: "n9", box: [0, 500, 100, 100] },
+            ];
+          }
+          if (world.frame.id === "f4-nested") {
+            offscreenNestedEvaluated = true;
+            return [{ id: "n6", box: [0, 0, 100, 100] }];
+          }
+        } finally {
+          inFlight--;
+        }
+      }
+      return [];
+    },
+  });
+  const e1 = { slot: 1, owner: "n10", hostSlot: 0, depth: 1, child: { ref: "c1", frame: { id: "f1" } } };
+  const e2 = { slot: 2, owner: "n20", hostSlot: 0, depth: 1, child: { ref: "c2", frame: { id: "f2" } } };
+  const e3 = { slot: 3, owner: "n30", hostSlot: 0, depth: 1, child: { ref: "c3", frame: { id: "f3" } } };
+  const e1Nested = { slot: 4, owner: "n1000000015", hostSlot: 1, depth: 2, child: { ref: "c4", frame: { id: "f1-nested" } } };
+  const e4 = { slot: 5, owner: "n40", hostSlot: 0, depth: 1, child: { ref: "c5", frame: { id: "f4" } } };
+  const e4Nested = { slot: 6, owner: "n5000000045", hostSlot: 5, depth: 2, child: { ref: "c6", frame: { id: "f4-nested" } } };
+  const stream = {
+    tab_id: "t1",
+    frames: new Map([
+      [e1.owner, e1],
+      [e2.owner, e2],
+      [e3.owner, e3],
+      [e1Nested.owner, e1Nested],
+      [e4.owner, e4],
+      [e4Nested.owner, e4Nested],
+    ]),
+    frameSlots: new Map([[1, e1], [2, e2], [3, e3], [4, e1Nested], [5, e4], [6, e4Nested]]),
+  };
+  const boxes = await frames.opaqueBoxes(stream, { ref: "m" }, viewport);
+  assert.ok(maxInFlight >= 2, `visible top-level frames must run concurrently (maxInFlight=${maxInFlight})`);
+  assert.equal(nestedSawHost1Done, true, "nested child must wait for its depth-1 host level before running");
+  assert.equal(offscreenNestedEvaluated, false, "nested child of off-screen host must be skipped");
+  assert.deepEqual(
+    boxes.map(b => b.id),
+    ["n1000000005", "n3000000007", "n4000000008"],
+    "opaqueBoxes must keep exact stream.frames z-order even when faster frames finish first and a sibling throws",
+  );
+});
+
+test("join 2961+2963: MirrorFrames.rebalance never sets morePending when no runnable frame makes progress", async () => {
+  const viewport = { width: 1280, height: 800 };
+  const frames = new MirrorFrames({
+    host: { pageSize: () => viewport },
+    evaluate: async (_w, expr) => expr.includes(".frameRects(") ? { n10: [0, 900, 400, 300], n11: [0, 1000, 400, 300] } : null,
+    opaque: () => {},
+    regions: { retireSlot: () => {} },
+  });
+  frames.owners = async () => new Map();
+  const stream = {
+    tab_id: "t1",
+    world: { ref: "m" },
+    frameSlot: 999, // exhausted monotonic slot budget -> runnable is empty
+    scrollDirY: 1,
+    scrollDirX: 0,
+    frames: new Map(),
+    frameSlots: new Map(),
+    deferredFrames: new Map([["n10", { hostSlot: 0, depth: 1 }], ["n11", { hostSlot: 0, depth: 1 }]]),
+  };
+  const res = await frames.rebalance(stream, {}, { tab_id: "t1" });
+  assert.equal(res.ops.length, 0);
+  assert.equal(Boolean(res.morePending), false, "no-progress rebalance must never return morePending=true");
+});

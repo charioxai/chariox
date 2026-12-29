@@ -618,40 +618,62 @@ export class MirrorFrames {
     const out = [];
     if (!stream.frames?.size) return out;
     const vp = viewport && viewport.width > 0 && viewport.height > 0 ? [0, 0, viewport.width, viewport.height] : null;
-    const topOwners = [...stream.frames.values()].filter(e => !e.hostSlot).map(e => e.owner);
+    const entries = [...stream.frames.entries()].map(([owner, entry], index) => ({
+      owner,
+      entry,
+      index,
+      depth: entry.depth ?? (entry.hostSlot ? 2 : 1),
+    }));
+    const topOwners = entries.filter(item => !item.entry.hostSlot).map(item => item.owner);
     const topRects = vp && topOwners.length ? await this.measureRects(parent, topOwners) : null;
     const topClip = new Map();
-    for (const [owner, entry] of stream.frames) {
-      if (!entry.hostSlot) {
-        if (topRects && Object.hasOwn(topRects, owner)) {
-          const rect = topRects[owner];
-          if (!rect || rectVisibleArea(rect, viewport) <= 0) continue;
-          topClip.set(entry.slot, intersectRect(rect, vp));
-        } else if (vp) {
-          topClip.set(entry.slot, vp);
-        }
-      } else {
-        const hostClip = topClip.get(entry.hostSlot);
-        if (topRects && !hostClip) continue;
-        if (hostClip) topClip.set(entry.slot, hostClip);
-      }
-      try {
-        const origin = await this.origin(stream, entry, parent);
-        const boxes = await this.mirror.evaluate(entry.child, `${entry.child.ref}.opaqueBoxes()`);
-        const place = box => [origin[0] + (origin[2] ?? 1) * box[0], origin[1] + (origin[3] ?? 1) * box[1], (origin[2] ?? 1) * box[2], (origin[3] ?? 1) * box[3]];
-        const clip = topClip.get(entry.slot) ?? vp;
-        for (const { id, box, ink, distorted, tag, foreign, posterOnly } of boxes) {
-          if (foreign && stream.frames.has(rebaseId(id, entry.slot))) continue;
-          const placedBox = place(box);
-          const placedInk = ink ? place(ink) : null;
-          if (clip) {
-            const [, , vw, vh] = intersectRect(placedInk ?? placedBox, clip);
-            if (!(vw > 0 && vh > 0)) continue;
+    const resultsByIndex = new Array(entries.length);
+    const depths = [...new Set(entries.map(item => item.depth))].sort((a, b) => a - b);
+    // Query sibling frames at each depth in parallel while keeping nested frames behind their host's clip
+    // and concatenating in stream.frames insertion order (which defines visual stacking).
+    for (const depth of depths) {
+      const level = [];
+      for (const item of entries) {
+        if (item.depth !== depth) continue;
+        const { owner, entry } = item;
+        if (!entry.hostSlot) {
+          if (topRects && Object.hasOwn(topRects, owner)) {
+            const rect = topRects[owner];
+            if (!rect || rectVisibleArea(rect, viewport) <= 0) continue;
+            topClip.set(entry.slot, intersectRect(rect, vp));
+          } else if (vp) {
+            topClip.set(entry.slot, vp);
           }
-          out.push({ id: rebaseId(id, entry.slot), box: placedBox, ...(placedInk ? { ink: placedInk } : {}), ...(foreign ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(distorted ? { distorted, tag } : {}) });
+        } else {
+          const hostClip = topClip.get(entry.hostSlot);
+          if (topRects && !hostClip) continue;
+          if (hostClip) topClip.set(entry.slot, hostClip);
         }
-      } catch {}
+        level.push({ ...item, clip: topClip.get(entry.slot) ?? vp });
+      }
+      await Promise.all(level.map(async ({ entry, index, clip }) => {
+        try {
+          const [origin, boxes] = await Promise.all([
+            this.origin(stream, entry, parent),
+            this.mirror.evaluate(entry.child, `${entry.child.ref}.opaqueBoxes()`),
+          ]);
+          const place = box => [origin[0] + (origin[2] ?? 1) * box[0], origin[1] + (origin[3] ?? 1) * box[1], (origin[2] ?? 1) * box[2], (origin[3] ?? 1) * box[3]];
+          const local = [];
+          for (const { id, box, ink, distorted, tag, foreign, posterOnly } of boxes) {
+            if (foreign && stream.frames.has(rebaseId(id, entry.slot))) continue;
+            const placedBox = place(box);
+            const placedInk = ink ? place(ink) : null;
+            if (clip) {
+              const [, , vw, vh] = intersectRect(placedInk ?? placedBox, clip);
+              if (!(vw > 0 && vh > 0)) continue;
+            }
+            local.push({ id: rebaseId(id, entry.slot), box: placedBox, ...(placedInk ? { ink: placedInk } : {}), ...(foreign ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(distorted ? { distorted, tag } : {}) });
+          }
+          resultsByIndex[index] = local;
+        } catch {}
+      }));
     }
+    for (const local of resultsByIndex) if (local?.length) out.push(...local);
     return out;
   }
 }
