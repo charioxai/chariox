@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-10 / MP-11, A09: sanitized source and rebuildable room-scoped FTS.
 //! No raw-history backfill. Only the runtime projection can create public rows.
 use super::*;
@@ -87,6 +89,33 @@ impl PublicHistoryDocument {
         let more = self.keep_first_page();
         self.text.shrink_to_fit();
         more.then(|| offset + PUBLIC_HISTORY_PAGE_CHARS)
+    }
+
+    /// Slice one page in Unicode characters without cloning the rest of the text.
+    pub fn slice_page(&self, offset: usize) -> (Self, Option<usize>) {
+        let start = self
+            .text
+            .char_indices()
+            .nth(offset)
+            .map_or(self.text.len(), |(i, _)| i);
+        let rest = &self.text[start..];
+        let (end, more) = match rest.char_indices().nth(PUBLIC_HISTORY_PAGE_CHARS) {
+            Some((end, _)) => (end, true),
+            None => (rest.len(), false),
+        };
+        let page = Self {
+            event_ref: self.event_ref.clone(),
+            sequence: self.sequence,
+            timestamp_ms: self.timestamp_ms,
+            owner_user_id: self.owner_user_id.clone(),
+            session_id: self.session_id.clone(),
+            agent_id: self.agent_id.clone(),
+            kind: self.kind,
+            turn_id: self.turn_id.clone(),
+            text: rest[..end].to_owned(),
+            truncated: self.truncated || more,
+        };
+        (page, more.then(|| offset + PUBLIC_HISTORY_PAGE_CHARS))
     }
 
     fn preview(mut self) -> Self {
@@ -490,6 +519,110 @@ impl OperationalHistoryStore {
             whole.truncated = false;
         }
         Ok(message)
+    }
+
+    /// Return `(member_count, max_member_sequence)` for an existing `public_history` row
+    /// whose head `history_events` row is still live, so callers can fence both cache hits
+    /// and in-flight reads against live appends, direct deletes, and zero-revision purges.
+    pub fn public_message_member_watermark_locked(
+        &self,
+        owner: &str,
+        room: &str,
+        document: &PublicHistoryDocument,
+    ) -> Result<Option<(u64, u64)>, DaemonError> {
+        let connection = self.lock_read_connection(Some(room))?;
+        let (count, max_seq): (u64, u64) = connection
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(h.sequence), 0)
+                 FROM public_history p
+                 JOIN history_events head
+                   ON head.event_id = p.event_ref
+                  AND head.sequence = p.sequence
+                  AND head.session_id = ?3
+                  AND head.agent_id = ?4
+                  AND head.kind = ?5
+                 JOIN public_history_member m ON m.sequence = p.sequence
+                 JOIN history_events h ON h.event_id = m.event_ref
+                 WHERE p.sequence = ?1
+                   AND p.event_ref = ?6
+                   AND p.owner_user_id = ?2
+                   AND p.session_id = ?3
+                   AND p.agent_id = ?4
+                   AND p.kind = ?5
+                   AND h.session_id = ?3
+                   AND h.agent_id = ?4
+                   AND h.kind = ?5",
+                params![
+                    document.sequence as i64,
+                    owner,
+                    room,
+                    document.agent_id.as_str(),
+                    history_event_kind_key(document.kind),
+                    document.event_ref.as_str(),
+                ],
+                |row| Ok((read_u64(row, 0)?, read_u64(row, 1)?)),
+            )
+            .map_err(public_error)?;
+        Ok((count > 0).then_some((count, max_seq)))
+    }
+
+    /// Load the ordered `history_events` members linked to one existing truncated
+    /// `public_history` row (`document.sequence`). Designed to run outside
+    /// `lock_public_history()`; joins `public_history` so deleted rows never leak
+    /// raw `history_events`, and returns `Ok(None)` if the head source event is missing.
+    pub fn load_public_message_members(
+        &self,
+        owner: &str,
+        room: &str,
+        document: &PublicHistoryDocument,
+    ) -> Result<Option<Vec<HistoryEvent>>, DaemonError> {
+        let connection = self.lock_read_connection(Some(room))?;
+        let raw_events: Vec<String> = {
+            let mut stmt = connection
+                .prepare(
+                    "SELECT h.event_json
+                     FROM public_history p
+                     JOIN public_history_member m ON m.sequence = p.sequence
+                     JOIN history_events h ON h.event_id = m.event_ref
+                     WHERE p.sequence = ?1
+                       AND p.owner_user_id = ?2
+                       AND p.session_id = ?3
+                       AND p.agent_id = ?4
+                       AND p.kind = ?5
+                       AND h.session_id = ?3
+                       AND h.agent_id = ?4
+                       AND h.kind = ?5
+                     ORDER BY h.sequence ASC",
+                )
+                .map_err(public_error)?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        document.sequence as i64,
+                        owner,
+                        room,
+                        document.agent_id.as_str(),
+                        history_event_kind_key(document.kind),
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(public_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(public_error)?;
+            rows
+        };
+        let mut events = Vec::with_capacity(raw_events.len());
+        for json in raw_events {
+            let event: HistoryEvent = serde_json::from_str(&json).map_err(|_| invalid_search())?;
+            events.push(event);
+        }
+        let has_head = events.iter().any(|event| {
+            event.event_id == document.event_ref && event.sequence == document.sequence
+        });
+        if !has_head {
+            return Ok(None);
+        }
+        Ok(Some(events))
     }
 
     pub fn public_history_turn_locked(

@@ -484,6 +484,10 @@ pub struct KernelRuntimeOwnedState {
     /// so once a wait or sub-agent appears for a running provider, the tool stays listed until the run
     /// ends (arming at most one reload for Codex and avoiding repeated list_changed churn when waits end).
     pub sticky_conditional_tools: Arc<std::sync::Mutex<BTreeMap<String, (bool, bool)>>>,
+    /// Row 2763: single revision-fenced cache entry for multi-page `chariox.history.read`
+    /// of messages longer than 64K chars, cleared when the last page is served or revision changes.
+    pub public_history_read_cache:
+        Arc<std::sync::Mutex<Option<public_history::CachedPublicHistoryRead>>>,
     /// Row 582: machines this kernel acquired that it already asked about while they await their context.
     pub agent_install_attempts: Arc<crate::runtime::agent_machine_install::InstallAttempts>,
     /// Row 582: active per-allocation watchers waiting for newly acquired managed machines to finish installing logins.
@@ -1632,6 +1636,7 @@ impl KernelRuntimeState {
                 sudo_timers: Default::default(),
                 pending_machine_acquires: Default::default(),
                 sticky_conditional_tools: Default::default(),
+                public_history_read_cache: Default::default(),
                 agent_install_attempts: Default::default(),
                 agent_install_watchers: Default::default(),
                 agent_install_contexts: Default::default(),

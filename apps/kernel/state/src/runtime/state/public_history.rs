@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-10 / MP-11, A09: public projection and scoped history service.
 use super::*;
 use crate::history::public_history::PublicHistoryDocument;
@@ -5,26 +7,45 @@ use crate::history::{HistoryEvent, HistoryEventKind};
 use crate::session::SessionStatus;
 use crate::transport::runtime_tools::{HistorySearchArgs, RuntimeToolResult};
 
+const MAX_CACHED_PUBLIC_HISTORY_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, PartialEq, Eq)]
+struct PublicHistoryReadCacheKey {
+    room_id: String,
+    owner_user_id: String,
+    revision: u64,
+    secret_revision: u64,
+    event_ref: String,
+    sequence: u64,
+    member_count: u64,
+    max_member_sequence: u64,
+}
+
+pub struct CachedPublicHistoryRead {
+    key: PublicHistoryReadCacheKey,
+    document: Arc<PublicHistoryDocument>,
+}
+
 // MCP replaces oversized results with a preview. Count the whole encoded
 // reply, including escapes and metadata, but advance the cursor in characters.
-fn public_history_page(
-    mut document: PublicHistoryDocument,
+fn public_history_page_from(
+    document: &PublicHistoryDocument,
     offset: usize,
-) -> Result<serde_json::Value, DaemonError> {
-    let mut next_offset = document.take_page(offset);
+) -> Result<(serde_json::Value, Option<usize>), DaemonError> {
+    let (mut page, mut next_offset) = document.slice_page(offset);
     loop {
-        let payload = serde_json::json!({"event":document, "next_offset": next_offset});
+        let payload = serde_json::json!({"event": page, "next_offset": next_offset});
         let bytes = serde_json::to_vec(&payload)
             .map_err(|_| history_failed("could not encode public history"))?
             .len();
         if bytes <= mcp_tool_content::RESULT_TEXT_BYTES {
-            return Ok(payload);
+            return Ok((payload, next_offset));
         }
         let excess = bytes - mcp_tool_content::RESULT_TEXT_BYTES;
-        let len = document.text.len();
+        let len = page.text.len();
         // Escaping can cost more bytes than the text itself. Keep at least
         // half for the next measurement when the excess is that large.
-        let end = document
+        let end = page
             .text
             .floor_char_boundary(len.saturating_sub(excess).max(len / 2));
         if end == 0 {
@@ -32,10 +53,78 @@ fn public_history_page(
                 "history metadata exceeds the MCP result limit",
             ));
         }
-        document.text.truncate(end);
-        document.truncated = true;
-        next_offset = Some(offset + document.text.chars().count());
+        page.text.truncate(end);
+        page.truncated = true;
+        next_offset = Some(offset + page.text.chars().count());
     }
+}
+
+/// Reassemble and sanitize a >64K-character message from its linked `history_events`
+/// members completely outside `lock_public_history()`. Secrets straddling stored delta
+/// boundaries or 64 KiB page boundaries are scrubbed over the whole joined text first.
+fn assemble_full_public_document(
+    observations: &room_secret_observation::RoomSecretObservations,
+    room_id: &str,
+    owner_user_id: &str,
+    document: PublicHistoryDocument,
+    member_events: Option<Vec<HistoryEvent>>,
+) -> Option<PublicHistoryDocument> {
+    let Some(members) = member_events else {
+        let mut doc = document;
+        doc.text = observations.scrub_text_or_withhold(room_id, &doc.text);
+        return Some(doc);
+    };
+    let first = members.first()?;
+    if members.iter().any(|event| {
+        !is_public_history_event(event)
+            || event.session_id.as_deref() != Some(room_id)
+            || event.agent_id.as_deref() != Some(document.agent_id.as_str())
+            || event.kind != document.kind
+    }) {
+        return None;
+    }
+    let total_len: usize = members
+        .iter()
+        .filter_map(|event| event.content.as_deref().map(str::len))
+        .sum();
+    let mut joined_text = String::with_capacity(total_len);
+    for event in &members {
+        if let Some(content) = event.content.as_deref() {
+            joined_text.push_str(content);
+        }
+    }
+    let mut combined = first.clone();
+    // Preserve the minimum timestamp across coalesced members (matching write_public_batch)
+    // so recovered-history cutoffs withhold the message if any member predates the cutoff.
+    combined.timestamp_ms = members
+        .iter()
+        .map(|event| event.timestamp_ms)
+        .min()
+        .unwrap_or(first.timestamp_ms);
+    combined.content = Some(joined_text);
+    if members.len() > 1 {
+        combined.metadata.insert(
+            crate::history::public_history::PUBLIC_HISTORY_BATCH_REFS.into(),
+            serde_json::json!(members
+                .iter()
+                .map(|member| &member.event_id)
+                .collect::<Vec<_>>()),
+        );
+    }
+    let mut projected = observations.public_history_document(&combined, owner_user_id)?;
+    if projected.owner_user_id != document.owner_user_id
+        || projected.session_id != document.session_id
+        || projected.agent_id != document.agent_id
+        || projected.kind != document.kind
+    {
+        return None;
+    }
+    projected.event_ref = document.event_ref;
+    projected.sequence = document.sequence;
+    projected.turn_id = document.turn_id;
+    projected.truncated = false;
+    projected.text = observations.scrub_text_or_withhold(room_id, &projected.text);
+    Some(projected)
 }
 
 pub fn is_public_history_event(event: &HistoryEvent) -> bool {
@@ -533,6 +622,22 @@ impl KernelRuntimeState {
         requested: Option<String>,
         offset: usize,
     ) -> Result<RuntimeToolResult, DaemonError> {
+        self.read_room_history_with_fence_hook(session, agent, event_ref, requested, offset, || {})
+            .await
+    }
+
+    pub async fn read_room_history_with_fence_hook<F>(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent: &crate::agent::AgentInstance,
+        event_ref: String,
+        requested: Option<String>,
+        offset: usize,
+        before_final_fence: F,
+    ) -> Result<RuntimeToolResult, DaemonError>
+    where
+        F: FnOnce() + Send + 'static,
+    {
         let state = self.clone();
         let session = session.clone();
         let agent = agent.clone();
@@ -551,11 +656,113 @@ impl KernelRuntimeState {
                 .owned
                 .operational_history_store
                 .public_history_revision_locked(room.id())?;
+            let secret_revision = state
+                .owned
+                .room_secret_observations
+                .revision(room.id())?;
             let document = state
                 .owned
                 .operational_history_store
                 .read_public_message_locked(room.owner_user_id(), room.id(), &event_ref)?;
+            let watermark = match document.as_ref() {
+                Some(doc) if doc.truncated => state
+                    .owned
+                    .operational_history_store
+                    .public_message_member_watermark_locked(room.owner_user_id(), room.id(), doc)?,
+                _ => None,
+            };
+            // Release the projection lock before reading member deltas, scrubbing secrets,
+            // or caching/slicing pages so large messages never stall concurrent writers.
             drop(_guard);
+            let cache_key = match (document.as_ref(), watermark) {
+                (Some(doc), Some((member_count, max_member_sequence))) if doc.truncated => {
+                    Some(PublicHistoryReadCacheKey {
+                        room_id: room.id().to_owned(),
+                        owner_user_id: room.owner_user_id().to_owned(),
+                        revision,
+                        secret_revision,
+                        event_ref: doc.event_ref.clone(),
+                        sequence: doc.sequence,
+                        member_count,
+                        max_member_sequence,
+                    })
+                }
+                _ => None,
+            };
+            let cached = cache_key.as_ref().and_then(|key| {
+                let slot = state
+                    .owned
+                    .public_history_read_cache
+                    .lock()
+                    .expect("public history read cache lock");
+                slot.as_ref()
+                    .filter(|entry| entry.key == *key)
+                    .map(|entry| entry.document.clone())
+            });
+            let head_snapshot = document.as_ref().map(|doc| {
+                (
+                    doc.event_ref.clone(),
+                    doc.sequence,
+                    doc.owner_user_id.clone(),
+                    doc.session_id.clone(),
+                    doc.agent_id.clone(),
+                    doc.kind,
+                    doc.truncated,
+                )
+            });
+            let was_truncated = document.as_ref().is_some_and(|doc| doc.truncated);
+            let full = match (document, cached) {
+                (None, _) => None,
+                (Some(doc), _) if doc.truncated && watermark.is_none() => None,
+                (Some(_), Some(cached_doc)) => Some(cached_doc),
+                (Some(doc), None) => {
+                    let member_events = if doc.truncated {
+                        let Some(members) = state
+                            .owned
+                            .operational_history_store
+                            .load_public_message_members(room.owner_user_id(), room.id(), &doc)?
+                        else {
+                            let _guard = state.finish_public_history_snapshot(
+                                &session,
+                                &agent,
+                                &room,
+                                requested.as_deref(),
+                                revision,
+                            )?;
+                            drop(_guard);
+                            return Ok(RuntimeToolResult {
+                                ok: false,
+                                payload: serde_json::json!({"error":"Public history reference is unavailable"}),
+                            });
+                        };
+                        let expected = watermark.expect("truncated message has watermark");
+                        let actual = (
+                            members.len() as u64,
+                            members.last().map(|event| event.sequence).unwrap_or(0),
+                        );
+                        if actual != expected {
+                            return Err(crate::runtime::room_tool_admission::retry_later(
+                                "Public history changed; retry the query",
+                            ));
+                        }
+                        Some(members)
+                    } else {
+                        None
+                    };
+                    assemble_full_public_document(
+                        &state.owned.room_secret_observations,
+                        room.id(),
+                        room.owner_user_id(),
+                        doc,
+                        member_events,
+                    )
+                    .map(Arc::new)
+                }
+            };
+            before_final_fence();
+            // Re-authorize and fence revision, secret-registry revision, live row mapping,
+            // and member watermark (for both cache hits and misses) so direct public_history
+            // deletes or zero-revision purges in flight can never return a deleted answer.
             let _guard = state.finish_public_history_snapshot(
                 &session,
                 &agent,
@@ -563,21 +770,111 @@ impl KernelRuntimeState {
                 requested.as_deref(),
                 revision,
             )?;
-            Ok(RuntimeToolResult {
-                ok: document.is_some(),
-                payload: match document {
-                    Some(mut document) => {
-                        // Reapply protection after joining sanitized deltas: a
-                        // protected value can straddle provider chunk boundaries.
-                        document.text = state
+            if state
+                .owned
+                .room_secret_observations
+                .revision(room.id())?
+                != secret_revision
+            {
+                return Err(crate::runtime::room_tool_admission::retry_later(
+                    "Public history changed; retry the query",
+                ));
+            }
+            if let Some((orig_ref, orig_seq, orig_owner, orig_room, orig_agent, orig_kind, orig_trunc)) =
+                head_snapshot
+            {
+                let current = state
+                    .owned
+                    .operational_history_store
+                    .read_public_message_locked(room.owner_user_id(), room.id(), &event_ref)?;
+                let Some(current) = current else {
+                    drop(_guard);
+                    if let Some(key) = &cache_key {
+                        let mut slot = state
                             .owned
-                            .room_secret_observations
-                            .scrub_text_or_withhold(room.id(), &document.text);
-                        public_history_page(document, offset)?
+                            .public_history_read_cache
+                            .lock()
+                            .expect("public history read cache lock");
+                        if slot.as_ref().is_some_and(|entry| &entry.key == key) {
+                            *slot = None;
+                        }
                     }
-                    None => serde_json::json!({"error":"Public history reference is unavailable"}),
-                },
-            })
+                    return Ok(RuntimeToolResult {
+                        ok: false,
+                        payload: serde_json::json!({"error":"Public history reference is unavailable"}),
+                    });
+                };
+                if current.event_ref != orig_ref
+                    || current.sequence != orig_seq
+                    || current.owner_user_id != orig_owner
+                    || current.session_id != orig_room
+                    || current.agent_id != orig_agent
+                    || current.kind != orig_kind
+                    || current.truncated != orig_trunc
+                {
+                    return Err(crate::runtime::room_tool_admission::retry_later(
+                        "Public history changed; retry the query",
+                    ));
+                }
+                if orig_trunc {
+                    let current_watermark = state
+                        .owned
+                        .operational_history_store
+                        .public_message_member_watermark_locked(
+                            room.owner_user_id(),
+                            room.id(),
+                            &current,
+                        )?;
+                    if current_watermark.is_none() {
+                        drop(_guard);
+                        if let Some(key) = &cache_key {
+                            let mut slot = state
+                                .owned
+                                .public_history_read_cache
+                                .lock()
+                                .expect("public history read cache lock");
+                            if slot.as_ref().is_some_and(|entry| &entry.key == key) {
+                                *slot = None;
+                            }
+                        }
+                        return Ok(RuntimeToolResult {
+                            ok: false,
+                            payload: serde_json::json!({"error":"Public history reference is unavailable"}),
+                        });
+                    }
+                    if current_watermark != watermark {
+                        return Err(crate::runtime::room_tool_admission::retry_later(
+                            "Public history changed; retry the query",
+                        ));
+                    }
+                }
+            }
+            drop(_guard);
+            let Some(full) = full else {
+                return Ok(RuntimeToolResult {
+                    ok: false,
+                    payload: serde_json::json!({"error":"Public history reference is unavailable"}),
+                });
+            };
+            let (payload, next_offset) = public_history_page_from(&full, offset)?;
+            if was_truncated {
+                if let Some(key) = cache_key {
+                    let mut slot = state
+                        .owned
+                        .public_history_read_cache
+                        .lock()
+                        .expect("public history read cache lock");
+                    if next_offset.is_some() && full.text.len() <= MAX_CACHED_PUBLIC_HISTORY_BYTES {
+                        *slot = Some(CachedPublicHistoryRead {
+                            key,
+                            document: full,
+                        });
+                    } else if slot.as_ref().is_some_and(|entry| entry.key == key) {
+                        *slot = None;
+                    }
+                }
+            }
+            Ok(RuntimeToolResult { ok: true, payload })
         })
         .await
         .map_err(|_| history_failed("history read did not complete"))?
