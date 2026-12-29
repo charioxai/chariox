@@ -7,7 +7,44 @@
 // this object; raw mutation records, URLs and unsanitized values stay here.
 import { nativeFontRequirements, nativeAbsentFonts } from './kernel-browser-mirror2-fonts.mjs';
 // `imageSetSpans` is in scope for both functions there, as it is in this module.
-export const mirror2ObserverExpression = () => `(imageSetSpans => (${installMirror2.toString()})(${sanitizeMirrorCss.toString()},${nativeFontRequirements.toString()},${nativeAbsentFonts.toString()},${densityMediaBlocks.toString()}))(${imageSetSpans.toString()})`;
+export const mirror2ObserverExpression = () => `(imageSetSpans => (${installMirror2.toString()})(${sanitizeMirrorCss.toString()},${nativeFontRequirements.toString()},${nativeAbsentFonts.toString()},${densityMediaBlocks.toString()},${hasEffectiveMask.toString()}))(${imageSetSpans.toString()})`;
+
+// A computed CSS mask is a no-op only when every layer is a gradient of opaque rgb(r, g, b) stops
+// with Chromium's initial full-box mask properties. Keep identical to `hasEffectiveMask` in
+// packages/ui-shell/src/kernel/browser-mirror2-region-composite.ts (parity enforced by browser-mirror2-region-mask.test.ts).
+export function hasEffectiveMask(style) {
+  const img = style.maskImage, wImg = style.webkitMaskImage;
+  if ((!img || img === 'none') && (!wImg || wImg === 'none')) return false;
+  const isNone = v => !v || /^(?:none(?:\s*,\s*none)*)$/i.test(v.trim());
+  if (isNone(img) && isNone(wImg)) return false;
+  const all = (v, re) => !v || v.split(',').every(p => re.test(p.trim()));
+  if (!all(style.maskMode, /^(?:alpha|match-source)$/i)
+    || !all(style.maskComposite, /^add$/i) || !all(style.webkitMaskComposite, /^(?:add|source-over)$/i)
+    || !all(style.maskSize, /^auto$/i) || !all(style.webkitMaskSize, /^auto$/i)
+    || !all(style.maskRepeat, /^repeat$/i) || !all(style.webkitMaskRepeat, /^repeat$/i)
+    || !all(style.maskPosition, /^0% 0%$/) || !all(style.webkitMaskPosition, /^0% 0%$/)
+    || !all(style.maskClip, /^border-box$/i) || !all(style.webkitMaskClip, /^border-box$/i)
+    || !all(style.maskOrigin, /^border-box$/i) || !all(style.webkitMaskOrigin, /^border-box$/i)) return true;
+  const splitTop = s => {
+    const out = []; let d = 0, p = 0;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '(') d++; else if (s[i] === ')' && --d < 0) return null;
+      else if (s[i] === ',' && d === 0) { out.push(s.slice(p, i).trim()); p = i + 1; }
+    }
+    return d === 0 ? (out.push(s.slice(p).trim()), out) : null;
+  };
+  const RGB = /^rgb\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\)(?:\s+(?:0|-?(?:\d+\.?\d*|\.\d+)(?:%|px|deg|rad|grad|turn))){0,2}$/;
+  const PRE = /^(?:to|top|bottom|left|right|center|at|from|circle|ellipse|closest-side|farthest-side|closest-corner|farthest-corner|contain|cover|0|-?(?:\d+\.?\d*|\.\d+)(?:%|px|deg|rad|grad|turn))$/i;
+  const opaqueGrad = raw => {
+    const layers = splitTop(raw.trim());
+    return Boolean(layers?.length) && layers.every(s => {
+      const m = /^(?:(?:-webkit-)?(?:repeating-)?(?:linear|radial)|(?:repeating-)?conic)-gradient\((.+)\)$/i.exec(s);
+      const args = m && splitTop(m[1]); let stops = 0;
+      return Boolean(args) && args.every((a, i) => RGB.test(a) ? ++stops : i === 0 && a.split(/\s+/).every(t => PRE.test(t))) && stops >= 2;
+    });
+  };
+  return (!isNone(img) && !opaqueGrad(img)) || (!isNone(wImg) && !opaqueGrad(wImg));
+}
 
 // Extract `@media` blocks that test device-pixel-ratio/resolution and contain mirrored `url("mr:r...")`
 // image references, stripping `@font-face` and non-URL rules. Shared verbatim between kernel cross-origin
@@ -529,7 +566,7 @@ export function sanitizeMirrorCss(text, base, resource) {
 }
 
 // The sanitizer is passed in: the isolated world has no module scope.
-export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontRequirements, absentFonts = nativeAbsentFonts, densityMediaBlocks = () => []) {
+export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontRequirements, absentFonts = nativeAbsentFonts, densityMediaBlocks = () => [], effectiveMask = s => Boolean((s.maskImage && s.maskImage !== 'none') || (s.webkitMaskImage && s.webkitMaskImage !== 'none'))) {
   if (globalThis.__charioxMirror2) return true;
   // One independent observer per subscription (viewer): its own ids, mutation
   // journal and listeners, so one viewer's snapshot never resets another's.
@@ -3705,14 +3742,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       return false;
     };
     // The cause (a fixed token, never page text) or false: diagnostics and the service's settle window.
-    const hasMask = v => Boolean(v && !/^(?:none(?:\s*,\s*none)*)$/i.test(v.trim()));
     const distorted = node => {
       const [, , width, height] = box(node), [layoutWidth, layoutHeight] = layoutSize(node);
       if (Math.abs(width - layoutWidth) > 1 || Math.abs(height - layoutHeight) > 1) return 'size';
       for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at, true)) {
         if (at.nodeType !== 1) continue;
         const style = (at.ownerDocument?.defaultView ?? window).getComputedStyle(at);
-        const cause = style.filter !== 'none' ? 'filter' : linear(style.transform) ? 'transform' : style.rotate !== 'none' ? 'rotate' : style.scale !== 'none' ? 'scale' : Number(style.opacity) < 1 ? 'opacity' : style.mixBlendMode !== 'normal' ? 'blend' : (hasMask(style.maskImage) || hasMask(style.webkitMaskImage)) ? 'mask' : '';
+        const cause = style.filter !== 'none' ? 'filter' : linear(style.transform) ? 'transform' : style.rotate !== 'none' ? 'rotate' : style.scale !== 'none' ? 'scale' : Number(style.opacity) < 1 ? 'opacity' : style.mixBlendMode !== 'normal' ? 'blend' : effectiveMask(style) ? 'mask' : '';
         if (cause) return cause + (at === node ? '' : '_ancestor');
       }
       // A script-disabled mirror cannot reliably paint video inside canvas fallback content.
@@ -3882,9 +3918,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const COVER_PROBE_PIXELS = 4 * 1024 * 1024;
     const coveredBy = list => {
       const out = {};
-      // Compositing that keeps every pixel's alpha: colour-only filter functions, no clip or mask, full opacity, normal blending.
-      const hasMask = v => Boolean(v && !/^(?:none(?:\s*,\s*none)*)$/i.test(v.trim()));
-      const alphaKept = style => style.opacity === '1' && style.mixBlendMode === 'normal' && style.clipPath === 'none' && !hasMask(style.maskImage) && !hasMask(style.webkitMaskImage)
+      // Compositing that keeps every pixel's alpha: colour-only filter functions, no clip or effective mask, full opacity, normal blending.
+      const alphaKept = style => style.opacity === '1' && style.mixBlendMode === 'normal' && style.clipPath === 'none' && !effectiveMask(style)
         && (style.filter === 'none' || /^(?:\s*(?:brightness|contrast|grayscale|hue-rotate|invert|saturate|sepia)\([^)]*\))+\s*$/.test(style.filter));
       const alignedStyle = style => {
         if (style.rotate && style.rotate !== 'none') return false;
