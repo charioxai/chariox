@@ -249,3 +249,99 @@ test("Row 2961 (b): MirrorFrames prioritizes near-viewport frames, evicts far of
   assert.equal(stream.frames.has("n29"), false, "far-below frame n29 evicted on upward scroll");
   assert.ok(up.ops.some(op => op.op === "children" && op.id === "n10" && op.nodes.length > 0), "re-attached top frame hydrates cleanly");
 });
+
+test("Row 2961 review P2 (1): nextSlot stays monotonic up to 999 without reusing evicted slots and defers at cap", async () => {
+  const rects = { n10: [0, 0, 600, 400], n11: [0, 500, 600, 400] };
+  const mirror = {
+    host: { pageSize: () => ({ width: 1280, height: 800 }) },
+    parentWorld: stream => stream.world,
+    evaluate: async (_w, expr) => (expr.includes(".frameRects(") ? rects : {}),
+    opaque() {},
+  };
+  const frames = new MirrorFrames(mirror);
+  frames.owners = async () => new Map([["n10", { id: "f-10" }], ["n11", { id: "f-11" }]]);
+  frames.mount = async (_h, _hs, stream, owner) => {
+    const slot = frames.nextSlot(stream);
+    if (!slot) throw new Error("MP-11: frame slot budget exhausted");
+    const entry = { slot, owner, hostSlot: 0, depth: 1, child: { frame: { id: owner } } };
+    stream.frames.set(owner, entry);
+    stream.frameSlots.set(slot, entry);
+    stream.deferredFrames?.delete(owner);
+    return { records: [{ id: `n${slot * 1e9 + 1}`, parent: owner, kind: "document" }], ops: [], sheetOps: [], resources: [] };
+  };
+
+  // Starting at frameSlot = 900 with slot 1 previously evicted (not in frameSlots): must allocate 901, NEVER reuse 1.
+  const stream = {
+    id: "s-slot",
+    tab_id: "t1",
+    world: { ref: "m" },
+    frames: new Map(),
+    frameSlots: new Map(),
+    frameSlot: 900,
+    deferredFrames: new Map([["n10", { hostSlot: 0, depth: 1 }]]),
+    regionRecords: new Map([["n10", { parent: "n1", kind: "frame", foreign: false, children: new Set() }]]),
+  };
+  const res = await frames.rebalance(stream, {}, { tab_id: "t1" });
+  assert.equal(stream.frames.get("n10")?.slot, 901, "must allocate monotonic slot 901 instead of reusing evicted slot 1");
+  assert.equal(res.ops.length, 1);
+
+  // At hard cap 999: rebalance must stop mounting/evicting and wait for reset without throwing or reusing slot 1.
+  const existing = { slot: 999, owner: "n10", hostSlot: 0, depth: 1, child: { frame: { id: "f-10" } } };
+  const streamCap = {
+    id: "s-cap",
+    tab_id: "t1",
+    world: { ref: "m" },
+    frames: new Map([["n10", existing]]),
+    frameSlots: new Map([[999, existing]]),
+    frameSlot: 999,
+    deferredFrames: new Map([["n11", { hostSlot: 0, depth: 1 }]]),
+    regionRecords: new Map([
+      ["n10", { parent: "n1", kind: "frame", foreign: false, children: new Set() }],
+      ["n11", { parent: "n1", kind: "frame", foreign: false, children: new Set() }],
+    ]),
+  };
+  const atCap = await frames.rebalance(streamCap, {}, { tab_id: "t1" });
+  assert.equal(atCap.ops.length, 0, "at slot cap 999 rebalance must not evict or reuse earlier slots");
+  assert.equal(streamCap.frames.has("n10"), true, "existing mounted frame stays intact until reset");
+  assert.equal(streamCap.deferredFrames.has("n11"), true, "n11 stays deferred until next packet resets");
+});
+
+test("Row 2961 review P2 (2): failed rebalance mount removes broken owner from deferredFrames and forget() marks scrollRebalancePending once", async () => {
+  let mountCalls = 0;
+  const mirror = {
+    host: { pageSize: () => ({ width: 1280, height: 800 }) },
+    parentWorld: stream => stream.world,
+    evaluate: async (_w, expr) => (expr.includes(".frameRects(") ? { n10: [0, 0, 600, 400] } : {}),
+  };
+  const frames = new MirrorFrames(mirror);
+  frames.owners = async () => new Map([["n10", { id: "f-broken" }]]);
+  frames.mount = async () => { mountCalls++; throw new Error("MP-11: frame observer unavailable"); };
+
+  const stream = {
+    id: "s-err",
+    tab_id: "t1",
+    world: { ref: "m" },
+    frames: new Map(),
+    frameSlots: new Map(),
+    frameSlot: 0,
+    scrollRebalancePending: false,
+    deferredFrames: new Map([["n10", { hostSlot: 0, depth: 1 }]]),
+    regionRecords: new Map([["n10", { parent: "n1", kind: "frame", foreign: false, children: new Set() }]]),
+  };
+  await frames.rebalance(stream, {}, { tab_id: "t1" });
+  assert.equal(mountCalls, 1);
+  assert.equal(stream.deferredFrames.has("n10"), false, "non-css_incomplete mount failure must drop n10 from deferredFrames so later drains do not retry forever");
+
+  // Second rebalance does nothing because broken owner was dropped.
+  await frames.rebalance(stream, {}, { tab_id: "t1" });
+  assert.equal(mountCalls, 1, "broken frame must not be retried on subsequent rebalance calls");
+
+  // Non-eviction forget() when deferredFrames is non-empty sets scrollRebalancePending once so freed slot gets filled without per-drain polling.
+  const entry = { slot: 2, owner: "n20", hostSlot: 0, depth: 1, child: { frame: { id: "f-20" } } };
+  stream.frames.set("n20", entry);
+  stream.frameSlots.set(2, entry);
+  stream.deferredFrames.set("n21", { hostSlot: 0, depth: 1 });
+  stream.scrollRebalancePending = false;
+  frames.forget(stream, entry);
+  assert.equal(stream.scrollRebalancePending, true, "detaching an attached frame with deferredFrames waiting arms one rebalance pass");
+});

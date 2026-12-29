@@ -206,12 +206,10 @@ export class MirrorFrames {
     }
     return ops;
   }
-  // Allocate a frame slot within 1..999 so rebased resource keys (`r<slot*1e6+k>`) stay within the viewer's 9-digit schema.
+  // Allocate monotonic frame slots within 1..999 so rebased resource keys (`r<slot*1e6+k>`) stay within the viewer's
+  // 9-digit schema without ever reusing an evicted slot on the same viewer document (the next credit resets at >= 900).
   nextSlot(stream) {
-    if ((stream.frameSlot ?? 0) < 900) return ++stream.frameSlot;
-    for (let slot = 1; slot <= 999; slot++) {
-      if (!stream.frameSlots?.has(slot)) return slot;
-    }
+    if ((stream.frameSlot ?? 0) >= 999) return null;
     return ++stream.frameSlot;
   }
   disposeChild(stream, entry) {
@@ -237,7 +235,7 @@ export class MirrorFrames {
       if (stream.realStills) for (const id of [...stream.realStills]) if (slotOf(id) === slot) stream.realStills.delete(id);
       if (stream.resources) for (const [key, res] of [...stream.resources]) if (res?.slot === slot) stream.resources.delete(key);
     }
-    this.forget(stream, entry);
+    this.forget(stream, entry, { evicting: true });
     if (entry.hostSlot === 0) {
       (stream.deferredFrames ??= new Map()).set(entry.owner, { hostSlot: entry.hostSlot, depth: entry.depth });
     }
@@ -255,6 +253,7 @@ export class MirrorFrames {
     // Its observer belongs to this subscription: only the new owner may drain it.
     for (const previous of [...stream.frames.values()]) if (previous.child.frame.id === frame.id) this.forget(stream, previous);
     const slot = this.nextSlot(stream);
+    if (!slot) throw new Error('MP-11: frame slot budget exhausted');
     const child = await this.world(host, frame, stream.id);
     const loaderId = await this.loaderId(child);
     const snap = await this.snapshot(child, loaderId, policy, tab, slot, stream, holdBulk);
@@ -305,6 +304,11 @@ export class MirrorFrames {
       }
     }
     for (const item of candidates) {
+      if ((stream.frameSlot ?? 0) >= 999) {
+        if (hostSlot === 0) (stream.deferredFrames ??= new Map()).set(item.id, { hostSlot, depth });
+        else out.opaque.push(item.id);
+        continue;
+      }
       if (stream.frames.size >= MAX_FRAMES) {
         if (hostSlot === 0) {
           let victim = null;
@@ -381,6 +385,7 @@ export class MirrorFrames {
     if (!plan.length) return out;
     const owners = await this.owners(parent);
     for (const { item, victim } of plan) {
+      if ((stream.frameSlot ?? 0) >= 999) break;
       const frame = owners.get(item.owner);
       if (!frame) { stream.deferredFrames.delete(item.owner); continue; }
       if (stream.frames.size >= MAX_FRAMES) {
@@ -395,16 +400,18 @@ export class MirrorFrames {
         if ((stream.frames.get(item.owner)?.opaqueCount ?? 0) > 0 || mounted.records.some(r => r.kind === 'tile' || r.foreign)) out.opaqueGrew = true;
       } catch (error) {
         if (error?.mirrorReason === 'css_incomplete') throw error;
+        stream.deferredFrames.delete(item.owner);
         this.failed('rebalance', error);
       }
     }
     return out;
   }
   // The entry and everything mounted below it are gone (navigated child, lost world).
-  forget(stream, entry) {
+  forget(stream, entry, { evicting = false } = {}) {
     stream.frames.delete(entry.owner); stream.frameSlots.delete(entry.slot);
+    if (!evicting && stream.deferredFrames?.size > 0) stream.scrollRebalancePending = true;
     if (stream.deferredSheets?.length) stream.deferredSheets = stream.deferredSheets.filter(op => slotOf(op.id) !== entry.slot);
-    for (const nested of [...stream.frames.values()]) if (nested.hostSlot === entry.slot) this.forget(stream, nested);
+    for (const nested of [...stream.frames.values()]) if (nested.hostSlot === entry.slot) this.forget(stream, nested, { evicting });
   }
   hasPendingSheets(stream) {
     for (const entry of stream.frames?.values() ?? []) if (entry.pendingSheets?.length) return true;

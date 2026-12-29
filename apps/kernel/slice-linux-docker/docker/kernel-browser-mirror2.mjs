@@ -1837,7 +1837,7 @@ export class Mirror2 {
         } else ops.push(op);
       }
       let rebalanced = null;
-      if (stream.deferredFrames?.size > 0 && typeof this.frames.rebalance === 'function' && (scrolled || stream.scrollRebalancePending || stream.frames.size < 16)) {
+      if (stream.deferredFrames?.size > 0 && typeof this.frames.rebalance === 'function' && (scrolled || stream.scrollRebalancePending)) {
         stream.scrollRebalancePending = false;
         rebalanced = await this.frames.rebalance(stream, maskPolicy(stream, policy), tab, holdBulk);
         if (rebalanced.ops?.length) ops.push(...rebalanced.ops);
