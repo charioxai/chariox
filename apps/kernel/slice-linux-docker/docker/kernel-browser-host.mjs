@@ -62,7 +62,7 @@ import { ChromeWindows, InputArbiter } from "./kernel-browser-chrome-window.mjs"
 import { StateSignal, stateChangingEvent } from "./kernel-browser-state-signal.mjs";
 import { redactObservation, redactSnapshot, redactBrowserState } from "./browser-controller-snapshot.mjs";
 import {resizeBrowserPage} from './kernel-browser-resize.mjs';
-import { HistoryNavigationRefused, TextInsertionRefused, inputHostTab } from "./kernel-browser-input.mjs";
+import { HistoryNavigationRefused, TextInsertionRefused, dropAsyncWheels, inputHostTab } from "./kernel-browser-input.mjs";
 import { publicUploadFailure } from "./kernel-browser-upload.mjs";
 import { BusyInputQueue, lateInputAck, markDispatched } from "./kernel-browser-input-queue.mjs";
 import { BrowserPopupEvidence, popupActionId } from "./kernel-browser-popup-evidence.mjs";
@@ -607,6 +607,7 @@ export class KernelBrowserHost {
     }
     this.foreground.reset();
     this.sampleLanes.clear();this.inputChangedAt.clear();this.scrolling.clear();
+    dropAsyncWheels(this.browser);
 
     clearInterval(this.keepTimer); this.keepTimer = null; this.frozen = null;
     await Promise.all([...this.backgroundHolds.keys()].map(target => this.releaseBackground(target)));
@@ -1618,6 +1619,7 @@ export class KernelBrowserHost {
       await this.closeRegionScreencasts();
       await this.closeSpareRegionEncoder();
       this.sampleLanes.clear();
+      dropAsyncWheels(this.browser);
 
       this.nativeAccessibility.clear();
       this.popupEvidence.clear();
@@ -2292,6 +2294,7 @@ export class KernelBrowserHost {
     for (const [id, tab] of this.tabs) {
       if (tab.target_id !== targetId) continue;
       if (tab.document_id === documentId) return;
+      dropAsyncWheels(this.browser, targetId);
       // An empty page keeps the address the Tab is waiting to open or to restore.
       this.tabs.set(id, { ...tab, document_id: documentId, ...(url && url !== "about:blank" ? { url } : {}) });
       this.commitsToRead.add(targetId);
@@ -3922,6 +3925,7 @@ export class KernelBrowserHost {
       this.scales.delete(tab.tab_id);
       this.inputEpochs.delete(tab.tab_id);
       this.scrolling.delete(tab.tab_id);
+      dropAsyncWheels(this.browser, tab.target_id);
       this.personInputAt.delete(tab.tab_id);
       this.pausedMedia.delete(tab.target_id);
       this.releaseBackground(tab.target_id);
@@ -4053,6 +4057,7 @@ export class KernelBrowserHost {
       return this.observe(await withinMs(this.reconcile(), SHOW_TAB_OBSERVE_MS) ?? this.tabState(), null, scope);
     }
     if (command.op === "navigate") {
+      dropAsyncWheels(this.browser, tab.target_id);
       this.browser?.deferredOpenOptionsByTarget?.delete(tab.target_id);
       this.pausedMedia.delete(tab.target_id);
       // MP-08/MP-10/MP-11: a human navigation selects this owned desktop tab.
@@ -4225,6 +4230,7 @@ export class KernelBrowserHost {
         // MP-08/MP-10/MP-11: a preview handover flush must follow actual CDP input ACKs, not an asynchronous XTest receipt.
         const kind=command.input?.kind;
         const handoverOrdered=[...this.mirror.streams.values()].some(s=>s.tab_id===tab.tab_id&&s.scope===scope&&s.navigationPreview);
+        const mirrorWheelActive=!agentRequest&&!command._agent_input&&!command.focused_agent&&kind==='mirror'&&command.input.action?.kind==='scroll'&&[...this.mirror.streams.values()].some(s=>s.tab_id===tab.tab_id&&s.scope===scope);
         const candidate=handoverOrdered||kind==='mirror'||historyKey?null:(nativeDisplay?visiblePageInputSource(this,nativeDisplay,tab,scope):this.compositors.get(tab.tab_id)?.source);
         const refusedBy=handoverOrdered?'handover':!candidate?.attested?'attested':!viewerActive()?'viewer':
           !await slowMark(this.timing,'input_wait native_front',this.nativeFront(tab,{cached:['click','key','scroll'].includes(kind)}))?'front':null;
@@ -4250,7 +4256,7 @@ export class KernelBrowserHost {
           const dispatch = async (inputTimestamp, inputToken) => {
             await this.paymentActions.beforeInput(this.browser, tab, command);
             if (command.input.kind !== "scroll") await this.tabGroups?.openingInput?.(tab.target_id, Boolean(agentRequest));
-            return this.popupEvidence.capture(this.browser, tab, historyKey ? null : popupActionId(command), beginDispatch => inputHostTab(this.browser, tab, command.input, { uploadRoots: command._upload_roots, signal, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused: () => Boolean(this.arbiter?.chromeFocus), slow: (name, operation) => slowMark(this.timing, `input_wait ${name}`, operation), onDispatch: () => { onDispatch(); return beginDispatch(); }, viewport:{css_width:this.pageSize(tab.tab_id).width,css_height:this.pageSize(tab.tab_id).height}, asyncScroll: ()=>viewerActive()&&(handoverOrdered||owned?.attested&&typeof owned.valid==='function'&&owned.valid()), nativeWheel, nativeClick, nativeKey, resolveMirror: input => this.mirror.resolveInput(tab,input,scope,signal), navigateHistory: (direction, context) => this.tabHistory.navigateHistory(tab.tab_id, direction, { ...context, deferred: this.webBotAuthRestoreUrls.has(tab.tab_id) }) }));
+            return this.popupEvidence.capture(this.browser, tab, historyKey ? null : popupActionId(command), beginDispatch => inputHostTab(this.browser, tab, command.input, { uploadRoots: command._upload_roots, signal, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused: () => Boolean(this.arbiter?.chromeFocus), slow: (name, operation) => slowMark(this.timing, `input_wait ${name}`, operation), onDispatch: () => { onDispatch(); return beginDispatch(); }, viewport:{css_width:this.pageSize(tab.tab_id).width,css_height:this.pageSize(tab.tab_id).height}, asyncScroll: ()=>mirrorWheelActive||viewerActive()&&(handoverOrdered||owned?.attested&&typeof owned.valid==='function'&&owned.valid()), isDocumentCurrent: ()=>this.browser===browserAtStart&&this.tabs.get(tab.tab_id)?.target_id===tab.target_id&&this.tabs.get(tab.tab_id)?.document_id===tab.document_id, onWheelError: error=>{const label=hostErrorLabel(error).replace(/^host_error /,'');lifecycleLog(`wheel_ack_error ${label}`);this.timing(`wheel_ack_error ${label}`,timestamp());}, nativeWheel, nativeClick, nativeKey, resolveMirror: input => this.mirror.resolveInput(tab,input,scope,signal), navigateHistory: (direction, context) => this.tabHistory.navigateHistory(tab.tab_id, direction, { ...context, deferred: this.webBotAuthRestoreUrls.has(tab.tab_id) }) }));
           };
           if (command.input.kind === 'upload') this.activeUploads.add(tab.tab_id);
           let result;
@@ -4273,10 +4279,9 @@ export class KernelBrowserHost {
           rememberSelection();
           return result;
         });
-        // MP-08/MP-10: wheel input is asynchronous, as in a native browser. The
-        // fenced, ledgered dispatch is ordered by CDP; the renderer's
-        // frame-aligned ack would otherwise serialize kernel input admission.
-        deferred?.ack?.catch(()=>{});
+        // MP-08/MP-10 & Row 3060 part 2: wheel input is asynchronous and bounded
+        // per tab; rejected acks are reported via onWheelError instead of swallowed.
+        void deferred;
         if(dispatched)(nativeDisplay?.regionSource??this.compositors.get(tab.tab_id)?.source)?.wake?.();
         if(command._display_input===true&&['click','key','scroll'].includes(kind))this.timing(['native','uncertain'].includes(path)?`input_path ${path}`:`input_path cdp ${path}`,at);
         this.timing('cdp_input', at);
@@ -4297,7 +4302,7 @@ export class KernelBrowserHost {
         throw error;
       }
       const post = timestamp();
-      if(command.input.kind === 'scroll')this.scrolling.set(tab.tab_id,{document_id:tab.document_id,until:performance.now()+400});
+      if(command.input.kind === 'scroll' || command.input.kind === 'mirror' && command.input.action?.kind === 'scroll')this.scrolling.set(tab.tab_id,{document_id:tab.document_id,until:performance.now()+400});
       // MP-08/MP-10: a person's wheel cannot add, close or retarget a Tab; the state events and the next state read do.
       // A viewer's key is the same: no input-lane reconcile (the lane serializes the next key behind it).
       if (historyKey) this.header.invalidate(tab.tab_id);
