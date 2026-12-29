@@ -3746,10 +3746,24 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const own = clipAncestors(node, box(node)), left = Math.max(0, own[0]), top = Math.max(0, own[1]), right = Math.min(innerWidth, own[0] + own[2]), bottom = Math.min(innerHeight, own[1] + own[3]);
       if (!(right - left > 2 && bottom - top > 2)) return [];
       const styleAt = at => (at.ownerDocument?.defaultView ?? window).getComputedStyle(at), level = style => style.position === 'static' ? 0 : Number(style.zIndex) || 0;
+      const COLOUR = /^rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)$/, WIDE = /^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?\)$/;
+      const opaqueCover = at => {
+        const style = styleAt(at);
+        if (style.visibility !== 'visible') return false;
+        let opacity = 1;
+        for (let up = at; up?.nodeType === 1 && !up.contains(node); up = up.parentElement) {
+          const raw = styleAt(up).opacity;
+          opacity *= raw === '' || raw === undefined ? 1 : Number(raw);
+        }
+        if (opacity < 0.9) return false;
+        if (at.localName === 'img' || at.localName === 'video' || at.localName === 'canvas' || at.localName === 'iframe') return true;
+        const colour = COLOUR.exec(style.backgroundColor), wide = colour ? null : WIDE.exec(style.backgroundColor);
+        return Boolean(colour || wide) && Number((colour ?? wide)[4] ?? 1) * opacity >= 0.9;
+      };
       const layer = at => {
         const style = styleAt(at), [x, y, width, height] = box(at);
         if (style.visibility !== 'visible' || style.backgroundImage !== 'none' || x > left + 0.5 || y > top + 0.5 || x + width < right - 0.5 || y + height < bottom - 0.5 || parseFloat(style.borderTopLeftRadius) || parseFloat(style.borderBottomRightRadius)) return null;
-        const colour = /^rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)$/.exec(style.backgroundColor), wide = colour ? null : /^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?\)$/.exec(style.backgroundColor);
+        const colour = COLOUR.exec(style.backgroundColor), wide = colour ? null : WIDE.exec(style.backgroundColor);
         const parts = colour?.slice(1, 4).map(Number) ?? wide?.slice(1, 4).map(v => v * 255);
         let alpha = Number((colour ?? wide)?.[4] ?? 1);
         // What the layer shares with the video is not its own: a region faded by an ancestor is told by distorted().
@@ -3776,6 +3790,19 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const hits = node.getRootNode().elementsFromPoint(left + (right - left) * x, top + (bottom - top) * y), at = hits.indexOf(node);
         return at < 0 ? [] : hits.slice(0, at);
       });
+      // A solid cover (cookie dialog, consent iframe, banner) above a translucent backdrop must never be inverted by the
+      // backdrop's alpha; full 5-point occlusion returns null so Mirror2.tiles skips baking the cover into the video still.
+      const opaqueHits = over.map(hits => hits.find(opaqueCover) ?? null);
+      const opaqueCount = opaqueHits.filter(Boolean).length;
+      if (opaqueCount === over.length) return null;
+      const coversArea = at => {
+        if (!at) return false;
+        const [x, y, width, height] = box(at);
+        const ow = Math.max(0, Math.min(right, x + width) - Math.max(left, x));
+        const oh = Math.max(0, Math.min(bottom, y + height) - Math.max(top, y));
+        return ow * oh >= (right - left) * (bottom - top) * 0.1;
+      };
+      if (opaqueCount >= 3 || opaqueHits.some(coversArea)) return [];
       for (const at of over[0].reverse()) if (!found.includes(at) && over.every(hits => hits.includes(at))) found.push(at);
       return found.map(layer).filter(Boolean);
     };

@@ -3154,24 +3154,55 @@ export class Mirror2 {
     if (reset && this.host.h264 !== false && this.host.chromium?.display) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
     if (budget <= 0) return out;
     boxes = shots;
+    const readVideoLayers = async b => {
+      const slot = slotOf(b.id), owner = slot ? stream.frameSlots?.get(slot)?.child : world;
+      if (!owner) return [];
+      return this.evaluate(owner, `${owner.ref}.videoLayers(${JSON.stringify(slot ? localId(b.id) : b.id)})`).catch(() => []);
+    };
+    const sameLayers = (a, b) => {
+      const la = a ?? [], lb = b ?? [];
+      if (la.length !== lb.length) return false;
+      for (let i = 0; i < la.length; i++) {
+        for (let j = 0; j < 4; j++) if (la[i]?.[j] !== lb[i]?.[j]) return false;
+      }
+      return true;
+    };
+    const videoLayers = new Map();
+    const occludedVideos = new Set();
+    for (const b of boxes) {
+      if (b.layers?.length) { videoLayers.set(b.id, b.layers); continue; }
+      if (!b.video || b.foreign) continue;
+      const layers = await readVideoLayers(b);
+      if (layers === null) { occludedVideos.add(b.id); continue; }
+      if (layers?.length) videoLayers.set(b.id, layers);
+    }
+    // Never bake an opaque cover (e.g. a cookie modal) into a video's fallback still; retry at the next refresh or input.
+    if (occludedVideos.size) {
+      stream.tilesPending = true;
+      boxes = boxes.filter(b => !occludedVideos.has(b.id));
+      if (!boxes.length) return out;
+    }
     // A closed root's still covers what its content paints (ink), placed relative to its host's box.
     const area = b => b.ink ?? b.box;
     const x0 = Math.max(0, Math.floor(Math.min(...boxes.map(b => area(b)[0])))), y0 = Math.max(0, Math.floor(Math.min(...boxes.map(b => area(b)[1]))));
     const x1 = Math.min(viewport.width, Math.ceil(Math.max(...boxes.map(b => area(b)[0] + area(b)[2])))), y1 = Math.min(viewport.height, Math.ceil(Math.max(...boxes.map(b => area(b)[1] + area(b)[3]))));
     if (x1 <= x0 || y1 <= y0) return out;
     const clip = { x: x0, y: y0, width: x1 - x0, height: y1 - y0, scale: 1 };
-    const videoLayers = new Map();
-    for (const b of boxes) {
-      if (b.layers?.length) { videoLayers.set(b.id, b.layers); continue; }
-      if (!b.video || b.foreign) continue;
-      const slot = slotOf(b.id), owner = slot ? stream.frameSlots?.get(slot)?.child : world;
-      if (!owner) continue;
-      const layers = await this.evaluate(owner, `${owner.ref}.videoLayers(${JSON.stringify(slot ? localId(b.id) : b.id)})`).catch(() => []);
-      if (layers?.length) videoLayers.set(b.id, layers);
-    }
     const masks = await captureRegionMasks(world.connection, world.sessionId);
     const captured = await this.host.screenshot(tab, clip);
     const protectedRegions = await masks.afterCapture({ width: viewport.width * scale, height: viewport.height * scale });
+    // Re-read videoLayers after the screenshot so a backdrop or modal that appeared or vanished mid-capture is discarded
+    // instead of applying stale withoutLayers() math to the wrong pixels.
+    const racedVideos = new Set();
+    for (const b of boxes) {
+      if (b.layers?.length || !b.video || b.foreign) continue;
+      const after = await readVideoLayers(b);
+      if (after === null || !sameLayers(videoLayers.get(b.id), after)) racedVideos.add(b.id);
+    }
+    if (racedVideos.size) {
+      stream.tilesPending = true;
+      stream.tilesAt = Math.min(stream.tilesAt, Date.now() - TILE_REFRESH_MS + 150);
+    }
     const decoded = decodePng(captured.data_base64, scale);
     // Row 532: refuse to slice opaque regions from a screenshot whose physical dimensions disagree with the clip*scale
     // coordinate space (e.g. a DPR1 surface during a DPR2 tab scale), which would crop another region's pixels into a tile.
@@ -3182,6 +3213,7 @@ export class Mirror2 {
     for (const b of boxes) {
       if (budget <= 0) break;
       const { id, box } = b, [ax, ay, aw, ah] = area(b);
+      if (racedVideos.has(id)) continue;
       const left = Math.max(ax, x0), top = Math.max(ay, y0), right = Math.min(ax + aw, x1), bottom = Math.min(ay + ah, y1);
       const x = Math.floor((left - x0) * scale), y = Math.floor((top - y0) * scale);
       const w = Math.min(frame.width, Math.ceil((right - x0) * scale)) - x, h = Math.min(frame.height, Math.ceil((bottom - y0) * scale)) - y;

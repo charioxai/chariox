@@ -8750,6 +8750,160 @@ test('Row 2271: opaqueBoxes skips layersOver hit-testing and Mirror2.tiles queri
   assert.deepEqual([...out.pixels.subarray(0, 3)], [200, 120, 60], 'withoutLayers strips the 50% black scrim from screenshot pixels');
 });
 
+test('Row 3087: videoLayers refuses translucent inversion under an opaque cover and flags full occlusion', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  class FakeDOMMatrixReadOnly { constructor() { this.is2D = true; this.a = 1; this.b = 0; this.c = 0; this.d = 1; } }
+  const defaultStyle = {
+    display: 'block', visibility: 'visible', position: 'static', zIndex: 'auto', opacity: '1',
+    transform: 'none', perspective: 'none', rotate: 'none', scale: 'none', translate: 'none',
+    filter: 'none', backdropFilter: 'none', mixBlendMode: 'normal', contain: 'none', willChange: 'auto',
+    contentVisibility: 'visible', fontFamily: 'sans-serif',
+    clipPath: 'none', maskImage: 'none', webkitMaskImage: 'none', backgroundImage: 'none',
+    backgroundColor: 'rgba(0, 0, 0, 0)', borderTopLeftRadius: '0px', borderBottomRightRadius: '0px',
+    pointerEvents: 'auto', isolation: 'auto', overflowX: 'visible', overflowY: 'visible',
+    paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px',
+    borderLeftWidth: '0px', borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px',
+  };
+  const allNodes = [];
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'video-layers-cover',
+    baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    documentElement: null, body: null, childNodes: [], activeElement: null, styleSheets: [], adoptedStyleSheets: [],
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    addEventListener() {}, removeEventListener() {}, getSelection: () => null,
+    visibilityState: 'visible', fullscreenElement: null,
+  };
+  const makeNode = (tag, parent, rect, style = {}, extra = {}) => {
+    const node = {
+      nodeType: 1, localName: tag, tagName: tag.toUpperCase(), namespaceURI: 'http://www.w3.org/1999/xhtml',
+      ownerDocument: doc, parentNode: parent, parentElement: parent?.nodeType === 1 ? parent : null, isConnected: true,
+      attributes: extra.id ? [{ name: 'id', value: extra.id }] : [], childNodes: [], children: [],
+      validity: { customError: false }, validationMessage: '', assignedSlot: null, shadowRoot: null, nextElementSibling: null,
+      scrollLeft: 0, scrollTop: 0, scrollWidth: rect.width, scrollHeight: rect.height,
+      clientLeft: 0, clientTop: 0, clientWidth: rect.width, clientHeight: rect.height,
+      offsetWidth: rect.width, offsetHeight: rect.height, readyState: extra.readyState ?? 0, controls: false,
+      getBoundingClientRect: () => ({ x: rect.x, y: rect.y, left: rect.x, top: rect.y, right: rect.x + rect.width, bottom: rect.y + rect.height, width: rect.width, height: rect.height }),
+      getRootNode: () => doc, matches: () => false, querySelectorAll: () => [],
+      contains: other => { for (let cur = other; cur; cur = cur.parentNode) if (cur === node) return true; return false; },
+      hasAttribute: name => name === 'id' && Boolean(extra.id), getAttribute: name => name === 'id' ? (extra.id ?? null) : null,
+      _style: { ...defaultStyle, ...style }, ...extra,
+    };
+    if (parent) {
+      if (parent.children.length) parent.children[parent.children.length - 1].nextElementSibling = node;
+      parent.childNodes.push(node); parent.children.push(node);
+    }
+    allNodes.push(node);
+    return node;
+  };
+  const html = makeNode('html', null, { x: 0, y: 0, width: 1280, height: 800 });
+  const body = makeNode('body', html, { x: 0, y: 0, width: 1280, height: 800 });
+  doc.documentElement = html; doc.body = body; doc.childNodes = [html]; html.parentNode = doc;
+  doc.getElementsByTagName = () => allNodes;
+  const video = makeNode('video', body, { x: 100, y: 100, width: 600, height: 360 }, {}, { id: 'v', readyState: 4 });
+  const scrim = makeNode('div', body, { x: 0, y: 0, width: 1280, height: 800 }, { position: 'fixed', backgroundColor: 'rgba(0, 0, 0, 0.75)' });
+  const fullModal = makeNode('div', body, { x: 0, y: 0, width: 1280, height: 800 }, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
+  const centerModal = makeNode('div', body, { x: 250, y: 140, width: 300, height: 260 }, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
+  const bottomBanner = makeNode('div', body, { x: 0, y: 360, width: 1280, height: 140 }, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
+  const cornerBadge = makeNode('div', body, { x: 105, y: 105, width: 32, height: 24 }, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
+  const secondCornerBadge = makeNode('div', body, { x: 660, y: 105, width: 32, height: 24 }, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
+  const fadedModal = makeNode('div', body, { x: 0, y: 0, width: 1280, height: 800 }, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)', opacity: '0.5' });
+  const titleText = makeNode('h1', body, { x: 100, y: 100, width: 600, height: 360 }, { position: 'fixed', backgroundColor: 'rgba(0, 0, 0, 0)' });
+  const consentIframe = makeNode('iframe', body, { x: 0, y: 0, width: 1280, height: 800 }, { position: 'fixed', backgroundColor: 'rgba(0, 0, 0, 0)' });
+
+  let mode = 'fullModal';
+  const hitIn = (el, x, y) => { const r = el.getBoundingClientRect(); return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom; };
+  doc.elementsFromPoint = (x, y) => {
+    const stack = [video, body, html];
+    if (hitIn(scrim, x, y)) stack.unshift(scrim);
+    if (mode === 'fullModal' && hitIn(fullModal, x, y)) stack.unshift(fullModal);
+    if (mode === 'centerModal' && hitIn(centerModal, x, y)) stack.unshift(centerModal);
+    if (mode === 'bottomBanner' && hitIn(bottomBanner, x, y)) stack.unshift(bottomBanner);
+    if ((mode === 'cornerBadge' || mode === 'twoBadges') && hitIn(cornerBadge, x, y)) stack.unshift(cornerBadge);
+    if (mode === 'twoBadges' && hitIn(secondCornerBadge, x, y)) stack.unshift(secondCornerBadge);
+    if (mode === 'fadedModal' && hitIn(fadedModal, x, y)) stack.unshift(fadedModal);
+    if (mode === 'titleText' && hitIn(titleText, x, y)) stack.unshift(titleText);
+    if (mode === 'consentIframe' && hitIn(consentIframe, x, y)) stack.unshift(consentIframe);
+    return stack;
+  };
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    DOMMatrixReadOnly: FakeDOMMatrixReadOnly, AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    ShadowRoot: function ShadowRoot() {}, devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    getComputedStyle: el => el._style ?? defaultStyle,
+    addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout,
+    requestAnimationFrame: fn => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout, performance: { now: () => 0 },
+  };
+  win.window = win; win.top = win; win.parent = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), { ...win, globalThis: win, window: win, document: doc });
+  const obs = win.__charioxMirror2.get('s-layers-cover');
+  try {
+    obs.snapshot();
+    const id = obs.opaqueBoxes()[0].id;
+    mode = 'fullModal';
+    assert.equal(obs.videoLayers(id), null, 'full opaque modal over backdrop marks video occluded');
+    mode = 'consentIframe';
+    assert.equal(obs.videoLayers(id), null, 'full consent iframe over backdrop marks video occluded');
+    mode = 'centerModal';
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [], 'large centered opaque modal over backdrop refuses scrim inversion');
+    mode = 'bottomBanner';
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [], 'bottom opaque banner covering >=10% refuses scrim inversion');
+    mode = 'cornerBadge';
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [[0, 0, 0, 0.75]], 'tiny single-corner badge still preserves scrim inversion');
+    mode = 'twoBadges';
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [[0, 0, 0, 0.75]], 'two tiny corner badges still preserve scrim inversion');
+    mode = 'fadedModal';
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [[0, 0, 0, 0.75], [255, 255, 255, 0.5]], 'semi-transparent cover is treated as a layer, not an opaque cover');
+    mode = 'titleText';
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [[0, 0, 0, 0.75]], 'transparent-bg title text still preserves scrim inversion');
+  } finally {
+    obs.dispose();
+  }
+});
+
+test('Row 3087: Mirror2.tiles skips occluded video stills and discards stills raced across layer removal', async () => {
+  const { encodePng } = await import('./kernel-browser-pixels.mjs');
+  const px = Buffer.alloc(16 * 16 * 4);
+  for (let i = 0; i < px.length; i += 4) { px[i] = 200; px[i + 1] = 150; px[i + 2] = 86; px[i + 3] = 255; }
+  const shotPng = encodePng(16, 16, px);
+  let shots = 0;
+  const mirror = new Mirror2({
+    host: {
+      pageSize: () => ({ width: 16, height: 16 }),
+      scales: new Map([['t', 1]]),
+      screenshot: async () => { shots += 1; return { data_base64: shotPng }; },
+    },
+  });
+  mirror.frames = { opaqueBoxes: async () => [] };
+  let layerAnswers = [null];
+  mirror.evaluate = async (_world, expression) => {
+    if (expression.includes('opaqueBoxes')) return [{ id: 'n5', box: [0, 0, 16, 16], video: true }];
+    if (expression.includes('elementPixels')) return null;
+    if (expression.includes('videoLayers')) return layerAnswers.length > 1 ? layerAnswers.shift() : layerAnswers[0];
+    return {};
+  };
+  const world = { ref: 'm', connection: { send: async () => ({}) }, sessionId: 's' };
+  const stream = { frames: new Map(), frameSlots: new Map(), tileKeys: '', tilesAt: 0, inputAt: 0, movedAt: 0 };
+
+  // 1. Fully occluded video: no screenshot captured, no modal baked into tile, tilesPending kept true without spinning tilesAt=0.
+  const occludedTiles = await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false, true);
+  assert.equal(occludedTiles.length, 0, 'occluded video emits no screenshot still');
+  assert.equal(shots, 0, 'occluded video skips CDP screenshot completely');
+  assert.equal(stream.tilesPending, true, 'occluded video stays pending for when the cover clears');
+  assert.ok(stream.tilesAt > 0, 'occluded video keeps tilesAt stamped so tilesDue does not spin-loop');
+
+  // 2. TOCTOU race: backdrop present before screenshot, removed before screenshot returns -> discard raced still.
+  layerAnswers = [[[0, 0, 0, 0.75]], []];
+  stream.tilesAt = 0;
+  stream.tilesPending = false;
+  const racedTiles = await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false, true);
+  assert.equal(shots, 1, 'screenshot ran once');
+  assert.equal(racedTiles.length, 0, 'raced still whose layers changed during capture is discarded instead of blown out 4x');
+  assert.equal(stream.tilesPending, true, 'raced still marks tilesPending for prompt clean re-capture');
+});
+
 test('Row 2271: Mirror2.build keeps tilesPending false for progress-bar ticks when opaque_count matches backed tiles, and sets it when a hidden or new tile may appear', async () => {
   const policy = { id: 'p1' };
   const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };

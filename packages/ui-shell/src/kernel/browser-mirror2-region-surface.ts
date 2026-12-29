@@ -28,6 +28,21 @@ const notifyFullscreenHooks = (doc: Document) => {
   if (!set || set.size === 0) return
   for (const fn of [...set]) fn()
 }
+const layersSyncHooks = new WeakMap<Document, Set<() => void>>()
+const registerLayersSync = (doc: Document, fn: () => void): (() => void) => {
+  let set = layersSyncHooks.get(doc)
+  if (!set) { set = new Set(); layersSyncHooks.set(doc, set) }
+  set.add(fn)
+  return () => {
+    set!.delete(fn)
+    if (set!.size === 0) layersSyncHooks.delete(doc)
+  }
+}
+export const syncRegionLayers = (doc: Document): void => {
+  const set = layersSyncHooks.get(doc)
+  if (!set || set.size === 0) return
+  for (const fn of [...set]) fn()
+}
 export const releasePatch = (element: Element) => { const old = held.get(element); if (!old) return; held.delete(element); clearTimeout(old.timer); old.cleanup?.(); old.node.remove() }
 const release = releasePatch
 
@@ -506,17 +521,35 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
   }
   // Inside the page the mirrored layers above the video are drawn over it again: a picture that already holds them loses their share.
   let layersAt = -Infinity, layersTimer: ReturnType<typeof setTimeout> | undefined
+  let lastLayered = false, layersSyncDoc: Document | undefined, layersSyncOff = () => {}
   const takeLayersOut = (layered: boolean | undefined) => {
     if (closed || overlay || !originalVideo?.style?.getPropertyValue) return
     clearTimeout(layersTimer); layersTimer = undefined
-    // Once more after the last picture: a layer can come or go in the page a moment after it, and one picture alone can come before the video shows it.
-    if (layered) layersTimer = setTimeout(() => { layersAt = -Infinity; applyLayers(true) }, 250)
-    if (video.readyState >= 2 && performance.now() - layersAt >= 120) applyLayers(layered)
+    lastLayered = Boolean(layered)
+    if (!lastLayered) {
+      layersSyncOff(); layersSyncOff = () => {}; layersSyncDoc = undefined
+      applyLayers(false)
+      return
+    }
+    const doc = originalVideo.ownerDocument
+    if (doc && layersSyncDoc !== doc) {
+      layersSyncOff()
+      layersSyncDoc = doc
+      layersSyncOff = registerLayersSync(doc, () => {
+        if (closed || !lastLayered) return
+        layersAt = -Infinity
+        applyLayers(true)
+      })
+    }
+    // Re-check once if the first picture arrived before the video reached readyState >= 2; DOM layer changes are synced immediately by syncRegionLayers.
+    if (video.readyState < 2) layersTimer = setTimeout(() => { layersAt = -Infinity; applyLayers(lastLayered) }, 250)
+    else if (performance.now() - layersAt >= 120) applyLayers(true)
   }
   const applyLayers = (layered: boolean | undefined) => {
-    if (closed || video.readyState < 2) return
+    if (closed) return
+    if (!layered || video.readyState < 2) { dropLayersFilter(originalVideo!); return }
     layersAt = performance.now()
-    const next = layered ? withoutLayersFilter(originalVideo!) : null
+    const next = withoutLayersFilter(originalVideo!)
     if (next) putLayersFilter(originalVideo!, driver, next)
     else dropLayersFilter(originalVideo!)
   }
@@ -736,7 +769,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
   }
   const close = (preserveFrame = false) => {
     if (closed) return
-    closed = true; wakeAckWaiters(); off(); placeWatchOff(); fsSyncOff(); fsSyncOff = () => {}; fsSyncDoc = undefined; hole?.close(); clearTimeout(layersTimer)
+    closed = true; wakeAckWaiters(); off(); placeWatchOff(); fsSyncOff(); fsSyncOff = () => {}; fsSyncDoc = undefined; layersSyncOff(); layersSyncOff = () => {}; layersSyncDoc = undefined; hole?.close(); clearTimeout(layersTimer)
     if (workerCallback !== undefined) video.cancelVideoFrameCallback?.(workerCallback)
     workerCallback = undefined
     const holdDirectVideo = Boolean(holdVideoStill && originalVideo && stream && element.isConnected)

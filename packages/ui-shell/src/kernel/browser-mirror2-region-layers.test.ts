@@ -1,0 +1,232 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Row 3087: opaque covers above a translucent backdrop must never trigger brightness/contrast inversion,
+// and DOM removal of a backdrop must immediately drop any active layers filter without waiting for a new video frame.
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { withoutLayersFilter } from './browser-mirror2-region-layers.js'
+import { openMirror2RegionSurface } from './browser-mirror2-region-surface.js'
+import { Mirror2RegionSlots } from './browser-mirror2-region-slots.js'
+
+interface FakeRect {
+  left: number
+  top: number
+  right: number
+  bottom: number
+  width: number
+  height: number
+}
+
+const rect = (x: number, y: number, width: number, height: number): FakeRect => ({
+  left: x, top: y, right: x + width, bottom: y + height, width, height,
+})
+
+const defaultComputed: Record<string, string> = {
+  display: 'block', visibility: 'visible', position: 'static', zIndex: 'auto', opacity: '1',
+  transform: 'none', rotate: 'none', scale: 'none', filter: 'none', mixBlendMode: 'normal',
+  clipPath: 'none', maskImage: 'none', backgroundImage: 'none', backgroundColor: 'rgba(0, 0, 0, 0)',
+  borderTopLeftRadius: '0px', borderBottomRightRadius: '0px', pointerEvents: 'auto', isolation: 'auto',
+  overflowX: 'visible', overflowY: 'visible',
+}
+
+function makeStyleBag() {
+  const map = new Map<string, { value: string; priority: string }>()
+  return {
+    get cssText() {
+      return [...map.entries()].map(([k, v]) => `${k}:${v.value}${v.priority ? `!${v.priority}` : ''}`).join(';')
+    },
+    setProperty(name: string, value: string, priority = '') { map.set(name, { value, priority }) },
+    getPropertyValue(name: string) { return map.get(name)?.value ?? '' },
+    getPropertyPriority(name: string) { return map.get(name)?.priority ?? '' },
+    removeProperty(name: string) { map.delete(name) },
+  }
+}
+
+function makeLayersDom() {
+  const doc: any = { nodeType: 9, documentElement: null, body: null, defaultView: null }
+  const win: any = {
+    document: doc, innerWidth: 1280, innerHeight: 800, devicePixelRatio: 1, frameElement: null,
+    getComputedStyle: (el: any) => ({ ...defaultComputed, ...(el._computed ?? {}) }),
+  }
+  doc.defaultView = win
+  const makeEl = (tag: string, parent: any, r: FakeRect, computed: Record<string, string> = {}) => {
+    const style = makeStyleBag()
+    const el: any = {
+      nodeType: 1, localName: tag, tagName: tag.toUpperCase(), ownerDocument: doc,
+      parentElement: parent, parentNode: parent, nextElementSibling: null, children: [] as any[],
+      dataset: {} as Record<string, string>, style, _computed: computed, readyState: 4,
+      muted: true, autoplay: true, controls: false, srcObject: null,
+      play: () => Promise.resolve(), pause() {},
+      querySelector: () => null, querySelectorAll: () => [],
+      hasAttribute: () => false, getAttribute: () => null, setAttribute() {}, removeAttribute() {},
+      addEventListener() {}, removeEventListener() {},
+      append(...nodes: any[]) { for (const n of nodes) { n.parentElement = el; n.parentNode = el; el.children.push(n) } },
+      _activeFilter: '',
+      animate(keyframes: Array<{ filter?: string }>) {
+        const css = keyframes[0]?.filter ?? ''
+        el._activeFilter = css
+        const anim: any = {
+          effect: { css },
+          pause() {},
+          cancel() { if (el._activeFilter === css) el._activeFilter = '' },
+        }
+        return anim
+      },
+      getBoundingClientRect: () => r,
+      getRootNode: () => doc,
+      contains(other: any) { for (let c = other; c; c = c.parentElement) if (c === el) return true; return false },
+      get isConnected() { for (let c = el; c; c = c.parentElement) if (c === doc.documentElement) return true; return false },
+      remove() {
+        if (!el.parentElement) return
+        const siblings = el.parentElement.children
+        const i = siblings.indexOf(el)
+        if (i >= 0) siblings.splice(i, 1)
+        el.parentElement = null
+        el.parentNode = null
+      },
+    }
+    if (parent) {
+      if (parent.children.length) parent.children[parent.children.length - 1].nextElementSibling = el
+      parent.children.push(el)
+    }
+    return el
+  }
+  const html = makeEl('html', null, rect(0, 0, 1280, 800))
+  const head = makeEl('head', html, rect(0, 0, 0, 0))
+  const body = makeEl('body', html, rect(0, 0, 1280, 800))
+  doc.documentElement = html
+  doc.head = head
+  doc.body = body
+  doc.createElement = (tag: string) => makeEl(tag, null, rect(0, 0, 0, 0))
+  doc.querySelector = () => null
+  html.append = (...nodes: any[]) => { for (const n of nodes) { n.parentElement = html; n.parentNode = html; html.children.push(n) } }
+  head.append = (...nodes: any[]) => { for (const n of nodes) { n.parentElement = head; n.parentNode = head; head.children.push(n) } }
+  body.append = (...nodes: any[]) => { for (const n of nodes) { n.parentElement = body; n.parentNode = body; body.children.push(n) } }
+  return { doc, win, html, body, makeEl }
+}
+
+test('Row 3087: withoutLayersFilter refuses inversion when an opaque cover sits above a translucent backdrop', () => {
+  const { doc, body, makeEl } = makeLayersDom()
+  const video = makeEl('video', body, rect(100, 100, 600, 360))
+  const scrim = makeEl('div', body, rect(0, 0, 1280, 800), { position: 'fixed', backgroundColor: 'rgba(0, 0, 0, 0.75)' })
+  const fullModal = makeEl('div', body, rect(0, 0, 1280, 800), { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' })
+  const centerModal = makeEl('div', body, rect(250, 140, 300, 260), { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' })
+  const bottomBanner = makeEl('div', body, rect(0, 360, 1280, 140), { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' })
+  const cornerBadge = makeEl('div', body, rect(105, 105, 32, 24), { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' })
+  const secondCornerBadge = makeEl('div', body, rect(660, 105, 32, 24), { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' })
+  const fadedModal = makeEl('div', body, rect(0, 0, 1280, 800), { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)', opacity: '0.5' })
+  const titleText = makeEl('h1', body, rect(100, 100, 600, 360), { position: 'fixed', backgroundColor: 'rgba(0, 0, 0, 0)' })
+  const consentIframe = makeEl('iframe', body, rect(0, 0, 1280, 800), { position: 'fixed', backgroundColor: 'rgba(0, 0, 0, 0)' })
+
+  let overlays: any[] = []
+  const hitIn = (el: any, x: number, y: number) => {
+    const r = el.getBoundingClientRect()
+    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+  }
+  doc.elementsFromPoint = (x: number, y: number) => {
+    const stack = [video, body, doc.documentElement]
+    if (hitIn(scrim, x, y)) stack.unshift(scrim)
+    for (const overlay of overlays) if (hitIn(overlay, x, y)) stack.unshift(overlay)
+    return stack
+  }
+
+  overlays = []
+  assert.equal(withoutLayersFilter(video), 'brightness(4.00000) contrast(1.00000)', 'plain 75% black backdrop inverts by 4x')
+
+  overlays = [titleText]
+  assert.equal(withoutLayersFilter(video), 'brightness(4.00000) contrast(1.00000)', 'transparent-bg title preserves scrim inversion')
+
+  overlays = [cornerBadge]
+  assert.equal(withoutLayersFilter(video), 'brightness(4.00000) contrast(1.00000)', 'small single-corner badge preserves scrim inversion')
+
+  overlays = [cornerBadge, secondCornerBadge]
+  assert.equal(withoutLayersFilter(video), 'brightness(4.00000) contrast(1.00000)', 'two small corner badges preserve scrim inversion')
+
+  overlays = [fadedModal]
+  assert.equal(withoutLayersFilter(video), 'brightness(0.88889) contrast(9.00000)', 'semi-transparent cover is treated as a layer, not an opaque cover')
+
+  overlays = [fullModal]
+  assert.equal(withoutLayersFilter(video), null, 'full opaque modal over backdrop disables scrim inversion')
+
+  overlays = [centerModal]
+  assert.equal(withoutLayersFilter(video), null, 'centered opaque modal covering >=10% disables scrim inversion')
+
+  overlays = [bottomBanner]
+  assert.equal(withoutLayersFilter(video), null, 'bottom opaque banner covering >=10% disables scrim inversion')
+
+  overlays = [consentIframe]
+  assert.equal(withoutLayersFilter(video), null, 'opaque consent iframe over backdrop disables scrim inversion')
+})
+
+test('Row 3087: DOM removal of a backdrop via Mirror2RegionSlots.apply drops the active video layers filter without new frames', async () => {
+  const { doc, body, makeEl } = makeLayersDom()
+  const video = makeEl('video', body, rect(0, 0, 320, 180))
+  const scrim = makeEl('div', body, rect(0, 0, 1280, 800), { position: 'fixed', backgroundColor: 'rgba(0, 0, 0, 0.75)' })
+
+  doc.elementsFromPoint = () => (scrim.isConnected ? [scrim, video, body, doc.documentElement] : [video, body, doc.documentElement])
+
+  const makeCanvas = () => {
+    const c: any = {
+      width: 320, height: 180, dataset: {} as Record<string, string>, style: makeStyleBag(), ownerDocument: owner,
+      getContext: () => ({ clearRect() {}, drawImage() {} }),
+      captureStream: () => ({ getVideoTracks: () => [{ requestFrame() {}, stop() {} }], getTracks: () => [{ stop() {} }] }),
+    }
+    return c
+  }
+  const owner: any = {
+    nodeType: 9,
+    defaultView: { devicePixelRatio: 1 },
+    createElement: (tag: string) => (tag === 'canvas' ? makeCanvas() : makeEl(tag, null, rect(0, 0, 0, 0))),
+  }
+  const prevIO = (globalThis as any).IntersectionObserver
+  ;(globalThis as any).IntersectionObserver = class FakeIO {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  let surface: Awaited<ReturnType<typeof openMirror2RegionSurface>> | undefined
+  let slots: Mirror2RegionSlots | undefined
+  try {
+    surface = await openMirror2RegionSurface(video, [320, 180], owner, () => () => {})
+    slots = new Mirror2RegionSlots('sub-1', {
+      owner,
+      record: id => (id === 'n5' ? { id: 'n5', kind: 'tile', size: [320, 180] } as any : undefined),
+      node: id => (id === 'n5' ? video : undefined),
+      id: n => (n === video ? 'n5' : undefined),
+      bind: () => () => {},
+    }, () => {})
+    slots.add('n5')
+    const src = makeCanvas()
+
+    // Present one layered frame while the 75% backdrop is in the DOM -> filter is applied.
+    surface.present(src, { x: 0, y: 0, width: 320, height: 180, scale: 1, layered: true })
+    assert.equal(video._activeFilter, 'brightness(4.00000) contrast(1.00000)')
+
+    // Remove the backdrop from the mirrored DOM and apply the packet with ZERO new video frames.
+    scrim.remove()
+    slots.apply({
+      subscription_id: 'sub-1', document_id: 'D1', sequence: 2, reset: false,
+      device_scale_factor: 1, css_width: 1280, css_height: 800, scroll: [0, 0],
+      ops: [{ op: 'children', id: 'n2', nodes: [] } as any],
+    } as any)
+    assert.equal(video._activeFilter, '', 'removing the backdrop in DOM immediately clears the stuck brightness(4) filter')
+
+    // Re-add backdrop, present a layered frame, then immediately present a non-layered frame within <120 ms.
+    body.children.push(scrim)
+    scrim.parentElement = body
+    scrim.parentNode = body
+    slots.apply({
+      subscription_id: 'sub-1', document_id: 'D1', sequence: 3, reset: false,
+      device_scale_factor: 1, css_width: 1280, css_height: 800, scroll: [0, 0],
+      ops: [{ op: 'children', id: 'n2', nodes: [] } as any],
+    } as any)
+    assert.equal(video._activeFilter, 'brightness(4.00000) contrast(1.00000)')
+
+    surface.present(src, { x: 0, y: 0, width: 320, height: 180, scale: 1 })
+    assert.equal(video._activeFilter, '', 'non-layered frame immediately clears the filter without waiting 120 ms')
+  } finally {
+    surface?.close()
+    slots?.close()
+    ;(globalThis as any).IntersectionObserver = prevIO
+  }
+})

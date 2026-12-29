@@ -22,6 +22,19 @@ function layersOver(video: Element): Layer[] {
   const left = Math.max(0, own.left, clip?.left ?? 0), top = Math.max(0, own.top, clip?.top ?? 0)
   const right = Math.min(view.innerWidth, own.right, clip?.right ?? Infinity), bottom = Math.min(view.innerHeight, own.bottom, clip?.bottom ?? Infinity)
   if (!(right - left > 2 && bottom - top > 2)) return []
+  const opaqueCover = (at: Element): boolean => {
+    const style = styleOf(at)
+    if (style.visibility !== 'visible') return false
+    let opacity = 1
+    for (let up: Element | null = at; up && !up.contains(video); up = up.parentElement) {
+      const raw = styleOf(up).opacity
+      opacity *= raw === '' || raw === undefined ? 1 : Number(raw)
+    }
+    if (opacity < 0.9) return false
+    if (at.localName === 'img' || at.localName === 'video' || at.localName === 'canvas' || at.localName === 'iframe') return true
+    const plain = COLOUR.exec(style.backgroundColor), wide = plain ? null : WIDE.exec(style.backgroundColor)
+    return Boolean(plain || wide) && Number((plain ?? wide)![4] ?? 1) * opacity >= 0.9
+  }
   const layer = (at: Element): Layer | null => {
     const style = styleOf(at), box = at.getBoundingClientRect()
     if (style.visibility !== 'visible' || style.backgroundImage !== 'none' || box.left > left + 0.5 || box.top > top + 0.5 || box.right < right - 0.5 || box.bottom < bottom - 0.5 ||
@@ -55,6 +68,19 @@ function layersOver(video: Element): Layer[] {
     const hits = root.elementsFromPoint(left + (right - left) * x!, top + (bottom - top) * y!), index = hits.indexOf(video)
     return index < 0 ? [] : hits.slice(0, index)
   })
+  // Same rule as layersOver in kernel-browser-mirror2-observer.mjs: a solid cover above a translucent backdrop must never
+  // be brightened by the backdrop's alpha.
+  const opaqueHits = over.map(hits => hits.find(opaqueCover) ?? null)
+  const opaqueCount = opaqueHits.filter(Boolean).length
+  if (opaqueCount === over.length) return []
+  const coversArea = (at: Element | null): boolean => {
+    if (!at) return false
+    const box = at.getBoundingClientRect()
+    const ow = Math.max(0, Math.min(right, box.right) - Math.max(left, box.left))
+    const oh = Math.max(0, Math.min(bottom, box.bottom) - Math.max(top, box.top))
+    return ow * oh >= (right - left) * (bottom - top) * 0.1
+  }
+  if (opaqueCount >= 3 || opaqueHits.some(coversArea)) return []
   for (const hit of [...over[0]!].reverse()) if (!found.includes(hit) && over.every(hits => hits.includes(hit))) found.push(hit)
   return found.map(layer).filter(one => one !== null)
 }
