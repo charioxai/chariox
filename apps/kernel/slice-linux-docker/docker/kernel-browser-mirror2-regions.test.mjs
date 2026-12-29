@@ -773,3 +773,36 @@ test('Rows 1667 & 1768: while isLeaving is true, region lease checks never queue
   assert.equal(lease3.isAlive(), false);
   assert.equal(boxReads, 3);
 });
+
+test('Row 2961: hasPresentedDisplay is false until the attached region display has emitted a real frame, and retireSlot closes only evicted-frame leases', async () => {
+  const f = fixture();
+  const lease = await f.regions.resolve(f.target, 'owner');
+  assert.equal(f.regions.hasActiveDisplay(f.stream, 'n3'), false);
+  assert.equal(f.regions.hasPresentedDisplay(f.stream, 'n3'), false);
+
+  const display = { subscription_id: 'disp-first', observed_by: 'owner', tab_id: 'tab', sequence: 0, hasShownFrame: false, parked: false, endLease() {} };
+  lease.attachDisplay(display);
+  assert.equal(f.regions.hasActiveDisplay(f.stream, 'n3'), true, 'duplicate-subscription guard sees bound display immediately');
+  assert.equal(f.regions.hasPresentedDisplay(f.stream, 'n3'), false, 'unpresented display at sequence 0 must not suppress stills');
+
+  display.sequence = 1;
+  display.hasShownFrame = true;
+  assert.equal(f.regions.hasPresentedDisplay(f.stream, 'n3'), true, 'presented live display suppresses redundant stills');
+
+  display.parked = true;
+  assert.equal(f.regions.hasPresentedDisplay(f.stream, 'n3'), false, 'parked display does not suppress stills');
+  display.parked = false;
+
+  // retireSlot retires only leases inside the evicted child-frame slot, leaving top-level leases alive.
+  f.stream.regionRecords.set('n2000000001', { parent: 'n1', kind: 'tile', foreign: false, children: new Set() });
+  f.stream.introduced.set('n2000000001', 1);
+  f.boxes.push({ id: 'n2000000001', box: [10, 10, 200, 120] });
+  const childLease = await f.regions.resolve({ ...f.target, region_id: 'n2000000001' }, 'owner');
+  const childDisplay = { subscription_id: 'disp-child', observed_by: 'owner', tab_id: 'tab', sequence: 1, hasShownFrame: true, parked: false, endLease() {} };
+  childLease.attachDisplay(childDisplay);
+  assert.equal(f.regions.hasPresentedDisplay(f.stream, 'n2000000001'), true);
+  f.regions.retireSlot(f.stream, 2);
+  await new Promise(r => setImmediate(r));
+  assert.equal(childLease.isAlive(), false, 'evicted slot lease is retired');
+  assert.equal(lease.isAlive(), true, 'top-level lease in slot 0 stays alive');
+});

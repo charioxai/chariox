@@ -323,7 +323,6 @@ export class BrowserMirror2Renderer {
   private tileSwaps = 0
   /** Row 488: the shown still kept beneath a new one until that has painted; every repaint of the tile draws it. */
   private tileUnder = new Map<string, { url: string; box: Pick<Mirror2Tile, "x" | "y" | "width" | "height"> }>()
-  private placeholderTiles = new WeakSet<Element>() // tiles showing the black placeholder (neither still nor poster)
   private tileBoxes = new Map<string, Pick<Mirror2Tile, "x" | "y" | "width" | "height">>()
   // YM-C1: tiles whose still is the kernel's clear still (a canvas proven clear): present (no placeholder), nothing painted.
   private clearTiles = new Set<string>()
@@ -402,7 +401,7 @@ export class BrowserMirror2Renderer {
   }
   private arrestWheelOnThumb = (event: Event): void => {
     const target = event.target as Element | null
-    if (!this.disposed && target?.classList?.contains?.('kernel-browser-scroll-thumb') && this.container.parentElement?.contains?.(target)) this.wheel.cancel()
+    if (!this.disposed && target?.classList?.contains?.('kernel-browser-scroll-thumb') && this.container.parentElement?.contains?.(target)) this.cancelWheelGlide()
   }
   private pointerFocus: string | null = null // a focus taken by a pointer press: its click focuses in the kernel
   // After the kernel acknowledged a viewer focus, packets already in flight (one per credit) may have been drained
@@ -683,6 +682,7 @@ export class BrowserMirror2Renderer {
   // may show where the page stood before that scroll: its position is outdated, however late it is applied.
   private rootScrollExpected = 0 // the newest page scroll queued or sent (its queue serial); 0: none, or the kernel refused it
   rootScrollIncluded = 0 // the newest one answered: a packet asked for from now on includes it
+  private rootScrollGlideIncluded = 0 // answered while a root wheel glide is still animating locally; promoted when the glide ends
   private outdatedRoot = false // the last packet's position was outdated and differs from the copy's
   private positionAskedFor = 0
   onPositionDue: (() => void) | undefined // the kernel's position after the viewer's newest scroll is still unknown: ask for it
@@ -1509,7 +1509,10 @@ export class BrowserMirror2Renderer {
               if (echoFailed && target) this.scrollSentByTarget.delete(target)
             }
             if (next.action.kind === 'scroll_to' && next.action.node_id === null) {
-              if (!echoFailed) this.rootScrollIncluded = Math.max(this.rootScrollIncluded, next.serial)
+              if (!echoFailed) {
+                if (this.doc && this.wheel.active(this.doc)) this.rootScrollGlideIncluded = Math.max(this.rootScrollGlideIncluded, next.serial)
+                else this.rootScrollIncluded = Math.max(this.rootScrollIncluded, next.serial)
+              }
               else if (next.serial === this.rootScrollExpected) this.rootScrollExpected = 0 // it never arrives: the kernel's position counts
             }
             if (scrollDone && next.epoch.document_id === this.documentId && this.scrollCooldownSuppressed) {
@@ -2280,7 +2283,34 @@ export class BrowserMirror2Renderer {
     const top = topDoc.scrollingElement ?? topDoc.documentElement
     return top && (canMove(top, 'x', dx) || canMove(top, 'y', dy)) ? top : null
   }
+  private promoteRootScrollGlideIncluded(): void {
+    if (this.rootScrollGlideIncluded <= this.rootScrollIncluded) return
+    this.rootScrollIncluded = this.rootScrollGlideIncluded
+    if (!this.doc || !this.positionDue()) return
+    if (!this.targetScrolling(this.doc)) {
+      this.positionAskedFor = this.rootScrollExpected
+      this.onPositionDue?.()
+    } else {
+      this.scheduleDeferredScrollFlush()
+    }
+  }
+  private cancelWheelGlide(): void {
+    const stopped = this.wheel.stop()
+    if (stopped.length) {
+      for (const el of stopped) {
+        const doc = el.ownerDocument
+        const target: Node = el === doc.scrollingElement || el === doc.documentElement || el === doc.body ? doc : el
+        this.scrollTargets.delete(target)
+        this.applied.set(target, target.nodeType === 9
+          ? [(target as Document).defaultView?.scrollX ?? 0, (target as Document).defaultView?.scrollY ?? 0]
+          : [(target as Element).scrollLeft, (target as Element).scrollTop])
+        this.sendScrollPosition(target)
+      }
+    }
+    this.promoteRootScrollGlideIncluded()
+  }
   private clearScrollOwnership(): void {
+    this.promoteRootScrollGlideIncluded()
     this.localScrollAt = this.localRootScrollAt = this.scrollAnsweredAt = -Infinity
     this.kernelOwnsScroll = true
     this.localScrollByTarget = new WeakMap()
@@ -2455,7 +2485,7 @@ export class BrowserMirror2Renderer {
       this.pendingSelectAll = null
       const e = event as PointerEvent, pid = e.pointerId ?? 0
       if (isPhoneKeyboardActive()) { const ed = this.editableMirrorControl(target(event)); if (ed) { this.suppressMirrorSystemKeyboard(ed); notifyBrowserKeyboardTap(this.phoneKeyboardTarget?.element === ed ? this.phoneKeyboardTarget : null) } }
-      if (e.pointerType === 'touch') this.wheel.cancel()
+      if (e.pointerType === 'touch') this.cancelWheelGlide()
       this.cancelPendingMove()
       if (this.queue.length) this.queue = this.queue.filter(entry => !pointerOnly(entry.action))
       // A secondary or middle press never starts or ends the tracked primary gesture.
@@ -3085,6 +3115,15 @@ export class BrowserMirror2Renderer {
     if (this.applying || kernel && Math.abs(kernel[0] - now[0]!) < 1 && Math.abs(kernel[1] - now[1]!) < 1) return
     this.recordLocalScroll(target, now, false)
   }
+  private plannedScrollTarget(target: Node): [number, number] | null {
+    const raw = target.nodeType === 9 ? this.wheel.rootTarget(target as Document) : this.wheel.targetOf(target as Element)
+    if (!raw) return null
+    const clean = (v: number): number => Math.abs(v - Math.round(v)) < 0.01 ? Math.round(v) : v
+    return [clean(raw[0]), clean(raw[1])]
+  }
+  private sameScroll(sent: readonly [number, number] | undefined, x: number, y: number): boolean {
+    return !!sent && Math.abs(sent[0] - x) < 0.01 && Math.abs(sent[1] - y) < 0.01
+  }
   private recordLocalScroll(target: Node, now: readonly [number, number], fromWheel: boolean): void {
     this.applied.delete(target)
     // The viewer's own scroll is the last writer of this scroller.
@@ -3095,10 +3134,15 @@ export class BrowserMirror2Renderer {
     this.localScrollByTarget.set(target, at); this.kernelOwnsByTarget.set(target, false)
     if (target === this.doc) {
       this.localRootScrollAt = at
+      if (!this.wheel.active(this.doc)) this.promoteRootScrollGlideIncluded()
       if (!fromWheel) this.keepPlaceWhileScrolling()
     }
+    const planned = this.plannedScrollTarget(target)
+    const desired: readonly [number, number] = planned ?? now
     const sent = this.scrollSentByTarget.get(target)
-    const alreadySent = !fromWheel && !!sent && sent[0] === now[0] && sent[1] === now[1]
+    // While a wheel glide is easing locally, frame 0 already sent its planned target to Chrome;
+    // skip intermediate frames with the same target, but keep the final post-glide mark pending.
+    const alreadySent = this.sameScroll(sent, desired[0], desired[1]) && (!fromWheel || !!planned)
     if (!alreadySent) {
       this.scrollTargets.add(target)
       // Flush the first scroll in a frame via microtask (avoiding an extra +16.7ms rAF delay after
@@ -3123,12 +3167,19 @@ export class BrowserMirror2Renderer {
   }
   private sendScrollPosition(target: Node): void {
     const doc = target.nodeType === 9 ? target as Document : null, id = this.ids.get(target)
+    const planned = this.plannedScrollTarget(target)
     if (doc) {
-      const x = doc.defaultView?.scrollX ?? 0, y = doc.defaultView?.scrollY ?? 0
+      const x = planned ? planned[0] : (doc.defaultView?.scrollX ?? 0)
+      const y = planned ? planned[1] : (doc.defaultView?.scrollY ?? 0)
+      const sent = this.scrollSentByTarget.get(target)
+      if (this.sameScroll(sent, x, y)) return
       this.scrollSentByTarget.set(target, [x, y])
       this.enqueue({ kind: 'scroll_to', node_id: doc === this.doc ? null : id ?? null, x, y })
     } else if (id) {
-      const x = (target as Element).scrollLeft, y = (target as Element).scrollTop
+      const x = planned ? planned[0] : (target as Element).scrollLeft
+      const y = planned ? planned[1] : (target as Element).scrollTop
+      const sent = this.scrollSentByTarget.get(target)
+      if (this.sameScroll(sent, x, y)) return
       this.scrollSentByTarget.set(target, [x, y])
       this.enqueue({ kind: 'scroll_to', node_id: id, x, y })
     }
@@ -3149,6 +3200,7 @@ export class BrowserMirror2Renderer {
         this.applied.set(target, target === doc ? [doc.defaultView!.scrollX, doc.defaultView!.scrollY] : [el.scrollLeft, el.scrollTop])
       }
     } finally { this.applying = prev }
+    this.promoteRootScrollGlideIncluded()
     if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
     const targets = new Set<Node>(this.scrollTargets)
     this.scrollTargets = new Set()
@@ -3197,6 +3249,7 @@ export class BrowserMirror2Renderer {
       this.applied.set(target, target.nodeType === 9 ? [(target as Document).defaultView?.scrollX ?? 0, (target as Document).defaultView?.scrollY ?? 0] : [(target as Element).scrollLeft, (target as Element).scrollTop])
       this.sendScrollPosition(target)
     }
+    this.promoteRootScrollGlideIncluded()
     this.localScrollAt = this.localRootScrollAt = this.scrollAnsweredAt = -Infinity
     this.localScrollByTarget = new WeakMap(); this.scrollAnsweredByTarget = new WeakMap()
     if (this.scrollPendingForDoc()) {
@@ -3223,9 +3276,8 @@ export class BrowserMirror2Renderer {
   }
   private clearPlaceholders(): void { for (const url of this.placeholders.values()) URL.revokeObjectURL(url); this.placeholders.clear() }
   private keysOf(raw: string): string[] { return [...raw.matchAll(resourcePattern)].map(m => m[1]!) }
-  private async addResource(resource: Mirror2Resource, ops?: Mirror2Op[]): Promise<void> {
-    const bytes = bytesOf(resource.data_base64)
-    if (await digest(bytes) !== resource.resource_id) throw Error('mirror resource digest')
+  private commitResource(resource: Mirror2Resource, bytes: Uint8Array, hash: string, ops?: Mirror2Op[]): void {
+    if (hash !== resource.resource_id) throw Error('mirror resource digest')
     // A tile can disappear on the same update that inserts its replacement.
     // Avoid a separate blob fetch before that image can paint.
     if (resource.mime_type === 'image/png' && resource.data_base64.length <= BULK_ACK_BYTES && this.counts.tile > 0 &&
@@ -3395,13 +3447,14 @@ export class BrowserMirror2Renderer {
       const fsBox = Boolean(record.state?.fullscreen) && element !== element.ownerDocument?.documentElement
       style.setProperty('box-sizing', 'border-box', 'important'); style.setProperty('width', fsBox ? '100%' : `${width}px`, 'important'); style.setProperty('height', fsBox ? '100%' : `${height}px`, 'important')
       style.setProperty('overflow', 'hidden', 'important'); style.setProperty('color', 'transparent', 'important')
-      // The black placeholder stands for protected masks and non-canvas HTML tiles without a still or poster;
-      // unpainted HTML <canvas> tiles keep the author's own background (transparent by default) like Chrome.
-      const needsPlaceholder = record.kind === 'mask' || (!this.tileUrls.has(record.id) && !this.posterUrl(record) && !(record.tag === 'canvas' && !record.ns))
-      if (needsPlaceholder) { style.setProperty('background-color', record.kind === 'tile' && element.namespaceURI === NS.svg ? 'transparent' : 'black', 'important'); this.placeholderTiles.add(element) }
-      else this.placeholderTiles.delete(element)
-      // A mask keeps the protected box: inline/contents boxes become inline blocks of the source size.
-      if (record.kind === 'mask') { style.setProperty('display', record.display === 'none' ? 'none' : !record.display || ['inline', 'contents'].includes(record.display) ? 'inline-block' : record.display, 'important'); style.setProperty('background-image', 'none', 'important'); element.setAttribute('aria-label', 'Protected content') }
+      // Only protected masks take a solid black cover; ordinary tiles keep the page's own background
+      // (or a video's poster) while waiting for a still or live region frame, never plain black.
+      if (record.kind === 'mask') {
+        style.setProperty('background-color', 'black', 'important')
+        style.setProperty('display', record.display === 'none' ? 'none' : !record.display || ['inline', 'contents'].includes(record.display) ? 'inline-block' : record.display, 'important')
+        style.setProperty('background-image', 'none', 'important')
+        element.setAttribute('aria-label', 'Protected content')
+      }
       if (record.kind === 'tile') { if (element.localName === 'iframe') element.setAttribute('sandbox', ''); else if (element.localName === 'video') this.tilePoster(record, element as HTMLElement); this.paintTile(record.id, element as HTMLElement) }
     }
   }
@@ -3594,9 +3647,6 @@ export class BrowserMirror2Renderer {
   private tilePoster(record: Mirror2Record, element: HTMLElement): void {
     const url = this.posterUrl(record)
     if (url) element.setAttribute('poster', url); else element.removeAttribute('poster')
-    // A poster that comes after the placeholder replaces it with the page's own background; one that goes brings the placeholder back.
-    if (url && this.placeholderTiles.has(element)) this.restoreAuthored(record, element)
-    else if (!url && !this.tileUrls.has(record.id) && !this.placeholderTiles.has(element)) this.opaqueLayout(record, element)
   }
   // The author's inline style again (shorthand and variable backgrounds included), then the tile's layout and paint over it.
   private restoreAuthored(record: Mirror2Record, element: HTMLElement): void {
@@ -4031,7 +4081,7 @@ export class BrowserMirror2Renderer {
     }
     const mode = packet.document_mode ?? 'no-quirks'
     if (packet.reset && (this.documentId && packet.document_id !== this.documentId || mode !== this.navigation.mode)) {
-      this.wheel.cancel(); this.scrollTargets.clear()
+      this.wheel.cancel(); this.rootScrollGlideIncluded = 0; this.scrollTargets.clear()
       if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
       if (packet.document_id !== this.documentId) {
         this.cancelPendingMove()
@@ -4052,13 +4102,22 @@ export class BrowserMirror2Renderer {
     if (packet.reset) { this.clearRangeSync(); this.slices.clear() }
     else if (packet.document_id === this.documentId) this.flushRangeSync()
     const complete: Mirror2Resource[] = []
+    const staged: Array<{ retained: true; slice: Mirror2Resource } | { retained: false; resource: Mirror2Resource; bytes: Uint8Array; hash: Promise<string> }> = []
     for (const slice of packet.resources) {
-      if (slice.retained) { this.addRetained(slice); complete.push(slice); continue }
+      if (slice.retained) { staged.push({ retained: true, slice }); continue }
       const resource = this.assemble(slice)
       if (resource) {
-        await this.addResource(resource, !packet.reset && packet.resources.length === 1 ? packet.ops : undefined)
-        complete.push(resource)
+        const bytes = bytesOf(resource.data_base64)
+        const hash = digest(bytes)
+        hash.catch(() => {})
+        staged.push({ retained: false, resource, bytes, hash })
       }
+    }
+    const singleOps = !packet.reset && packet.resources.length === 1 ? packet.ops : undefined
+    for (const item of staged) {
+      if (item.retained) { this.addRetained(item.slice); complete.push(item.slice); continue }
+      this.commitResource(item.resource, item.bytes, await item.hash, singleOps)
+      complete.push(item.resource)
     }
     if (this.disposed || !this.doc) throw Error('mirror closed during validation')
     // A bounded loading-document resnapshot changes node ids, not the user's
@@ -4067,7 +4126,7 @@ export class BrowserMirror2Renderer {
       ? this.wheel.rootTarget(this.doc) ?? [this.frame.contentWindow!.scrollX, this.frame.contentWindow!.scrollY] : null
     if (packet.reset && packet.document_id !== this.documentId) {
       // Viewer scroll and hover intent belong to the document they came from, including their reply settle window.
-      this.wheel.cancel(); this.scrollTargets.clear()
+      this.wheel.cancel(); this.rootScrollGlideIncluded = 0; this.scrollTargets.clear()
       if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
       this.cancelPendingMove()
       if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
@@ -4152,7 +4211,7 @@ export class BrowserMirror2Renderer {
       // Release kept boxes and attach fonts before settling gutters and scroll positions so scroll clamping sees the final layout
       // height and initial resets avoid laying out twice.
       if (packet.snapshot_complete === true) this.releaseKept()
-      if (packet.reset) { this.deferred.clear(); this.deferredRoot = null; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.wheel.cancel(); this.scrollSentByTarget = new WeakMap() }
+      if (packet.reset) { this.deferred.clear(); this.deferredRoot = null; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.wheel.cancel(); this.rootScrollGlideIncluded = 0; this.scrollSentByTarget = new WeakMap() }
       for (const [element, x, y] of scrolls) {
         const doc = (element as Node).nodeType === 9 ? element as unknown as Document : element === element.ownerDocument.documentElement ? element.ownerDocument : null
         const target: Node = doc ?? element
@@ -4325,7 +4384,10 @@ export class BrowserMirror2Renderer {
         // A frame's child is its document: rebuild the frame's own document.
         if (this.records.get(op.id)?.kind === 'frame') {
           const nested = (node as HTMLIFrameElement).contentDocument
-          if (nested) this.forgetTree(nested)
+          if (nested) {
+            this.forgetTree(nested)
+            if (!op.nodes.length) nested.documentElement?.replaceChildren()
+          }
           this.hydrateFrames([{ frame: node as HTMLIFrameElement, id: op.id }], op.nodes, scrolls)
           break
         }
@@ -4539,6 +4601,41 @@ export class BrowserMirror2Renderer {
     const node = this.dom.get(nodeId)
     return !!node && node.nodeType === 1 && isTextEditableTarget(node as Element)
   }
+  /** Row 2963(c): replay a wheel turn held across redirect or handover once into this painted copy. */
+  replayHeldWheel(deltaX: number, deltaY: number, x: number, y: number): boolean {
+    if (this.disposed || !this.doc || !this.doc.defaultView || !this.navigation.painted) return false
+    const dx = Math.max(-WHEEL_STEP_MAX, Math.min(WHEEL_STEP_MAX, Math.round(deltaX)))
+    const dy = Math.max(-WHEEL_STEP_MAX, Math.min(WHEEL_STEP_MAX, Math.round(deltaY)))
+    if (!dx && !dy) return false
+    const doc = this.doc
+    const hitTarget = (typeof doc.elementFromPoint === 'function' ? doc.elementFromPoint(x, y) : null) ?? doc.body ?? doc.documentElement
+    if (!hitTarget) return false
+    let hasSubtreeWheel = false
+    for (let cur: Element | null = hitTarget, depth = 0; cur && depth < 512; depth++) {
+      if (cur.getAttribute?.('chariox-wheel') === '1') { hasSubtreeWheel = true; break }
+      cur = this.composedWheelParent(cur, doc)
+    }
+    const hitId = this.idOf(hitTarget)
+    const hitRecord = hitId ? this.records.get(hitId) : undefined
+    const isInteractiveTile = hitRecord?.kind === 'tile' && !(!hitRecord.ns && (hitRecord.tag === 'video' || hitRecord.tag === 'audio'))
+    if (!this.pageWheel && !hasSubtreeWheel && !isInteractiveTile) {
+      const taken = this.wheel.take(
+        { ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: dx, deltaY: dy } as WheelEvent,
+        hitTarget,
+        undefined,
+        doc,
+      )
+      if (taken === 'scrolled') return true
+    }
+    if (!hitId) return false
+    const hitEl = this.dom.get(hitId) as Element | undefined
+    const rect = hitEl?.getBoundingClientRect?.()
+    const rx = rect ? Math.round(x - rect.left) : Math.round(x)
+    const ry = rect ? Math.round(y - rect.top) : Math.round(y)
+    this.settleLocalScroll()
+    this.enqueue({ kind: 'scroll', node_id: hitId, x: rx, y: ry, delta_x: dx, delta_y: dy })
+    return true
+  }
   close(options?:{preserveFrame?:boolean;holdTyping?:Parameters<BrowserMirror2Renderer['holdPendingTyping']>[0]}): void {
     // A copy that failed by itself is closed before the view that takes over asks where the button came down.
     const pressed = options?.preserveFrame ? this.pressedAt : undefined
@@ -4610,15 +4707,11 @@ function mirrorTransportAction(action:Mirror2Input):Mirror2Action|null {
   if (!('modifiers' in action)) return action
   return { kind: 'key', key: mirrorChordKey(action) }
 }
-type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'pressedAt' | 'holdPendingTyping' | 'pin' | 'point' | 'resolve' | 'isTextEditable' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'onMaterialize' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'typeFor' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'takeTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
+type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'pressedAt' | 'holdPendingTyping' | 'pin' | 'point' | 'resolve' | 'isTextEditable' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'onMaterialize' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'typeFor' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'takeTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll' | 'replayHeldWheel'>>
 // A failure streak that outlives this with no packet is terminal (the runtime then
-// shows protected video and retries later); shorter streaks back off.
+// keeps the last good picture and retries Mirror2, or shows video if no picture exists yet).
 const FAILING_MS = 15_000
-// A renderer that answers late (a page still parsing) is busy, not failing: its timeouts get the longer bound.
-const BUSY_FAILING_MS = 120_000
-// Both are a kernel that answers late: its renderer timed out, or its serialized credits outlast the viewer's own request timeout.
-const cdpTimeout = (error: unknown): boolean => /browser_cdp_timeout|kernel request timed out/.test(String((error as Error | undefined)?.message ?? error))
-export async function attachBrowserMirror2(transport: Mirror2Transport, container: HTMLElement, binding: Binding, handlers: { failure(error: unknown): void; preparing?(packet: Mirror2Packet): void; beforeApply?(packet: Mirror2Packet): Promise<void> | undefined; prepareReset?(packet: Mirror2Packet): boolean; inputFailure?(error: unknown, kind: string): void; heldTyping?(action:Mirror2Action,page:string,pin?:Pin,at?:PagePoint):void; regions?(slots: Mirror2RegionSlot[]): void; regionInput?(id: string, action: Mirror2Action): Mirror2RegionSend | false; packet?(packet: Mirror2Packet): void; presented?(packet: Mirror2Packet): void; linkPress?(): void; timing?(sample:Mirror2Timing):void; diagnostic?(stage:string,error:unknown,sequence?:number):void }, { credits = CREDIT_WINDOW, liveCredits = undefined as (() => number) | undefined, waitMs = 2000, idleWaitMs = undefined as number | undefined, failingMs = FAILING_MS, busyFailingMs = BUSY_FAILING_MS, preserveFrameOnFailure=false, retention = undefined as Mirror2Retention | undefined, preattachedSubscription = undefined as Record<string, unknown> | undefined, renderer: createRenderer = (container: HTMLElement, send: ConstructorParameters<typeof BrowserMirror2Renderer>[1], retained?: Mirror2Retention): Renderer => new BrowserMirror2Renderer(container, send, undefined, retained) } = {}) {
+export async function attachBrowserMirror2(transport: Mirror2Transport, container: HTMLElement, binding: Binding, handlers: { failure(error: unknown): void; preparing?(packet: Mirror2Packet): void; beforeApply?(packet: Mirror2Packet): Promise<void> | undefined; prepareReset?(packet: Mirror2Packet): boolean; inputFailure?(error: unknown, kind: string): void; heldTyping?(action:Mirror2Action,page:string,pin?:Pin,at?:PagePoint):void; regions?(slots: Mirror2RegionSlot[]): void; regionInput?(id: string, action: Mirror2Action): Mirror2RegionSend | false; packet?(packet: Mirror2Packet): void; presented?(packet: Mirror2Packet): void; linkPress?(): void; timing?(sample:Mirror2Timing):void; diagnostic?(stage:string,error:unknown,sequence?:number):void }, { credits = CREDIT_WINDOW, liveCredits = undefined as (() => number) | undefined, waitMs = 2000, idleWaitMs = undefined as number | undefined, failingMs = FAILING_MS, preserveFrameOnFailure=false, retention = undefined as Mirror2Retention | undefined, preattachedSubscription = undefined as Record<string, unknown> | undefined, renderer: createRenderer = (container: HTMLElement, send: ConstructorParameters<typeof BrowserMirror2Renderer>[1], retained?: Mirror2Retention): Renderer => new BrowserMirror2Renderer(container, send, undefined, retained) } = {}) {
   if (!Number.isInteger(transport.protocolVersion) || transport.protocolVersion < browserMirror2MinimumProtocolVersion) throw Error('DOM mirror v2 requires protocol 550')
   const request = async (command: unknown, onWritten?:()=>void): Promise<any> => { const response = await transport.request({ KernelBrowser: { command } },onWritten?{onWritten}:undefined) as { KernelBrowser?: { result?: unknown } }; if (!response.KernelBrowser?.result) throw Error('invalid mirror response'); return response.KernelBrowser.result }
   const releaseHold = transport.prioritize?.() ?? (() => {})
@@ -4839,7 +4932,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
         if (generation === failGeneration) { failures++; failGeneration++; if(!closed) handlers.diagnostic?.(answered ? "mirror_apply_retry" : "mirror_credit_retry",error,applied) }
         if (answered) wantReset = true; else wantResend = true
         failingSince ||= performance.now()
-        if (!closed && (fatal(error) || terminal(error) || performance.now() - failingSince > (cdpTimeout(error) ? busyFailingMs : failingMs))) { closed = true; releasePriority(); releaseRetention(); handlers.diagnostic?.(fatal(error) ? "mirror_fatal" : terminal(error) ? "mirror_binding_retired" : "mirror_failing_streak",error,applied); inflater?.close(); renderer.close({preserveFrame:preserveFrameOnFailure,holdTyping:(action,page,pin,at)=>{const held=mirrorTransportAction(action);if(held)handlers.heldTyping?.(held,page,pin,at)}}); if (unavailable(error)) remoteClosed ??= Promise.resolve(); handlers.failure(error); if (!unavailable(error)) void closeRemote() }
+        if (!closed && (fatal(error) || terminal(error) || performance.now() - failingSince > failingMs)) { closed = true; releasePriority(); releaseRetention(); handlers.diagnostic?.(fatal(error) ? "mirror_fatal" : terminal(error) ? "mirror_binding_retired" : "mirror_failing_streak",error,applied); inflater?.close(); renderer.close({preserveFrame:preserveFrameOnFailure,holdTyping:(action,page,pin,at)=>{const held=mirrorTransportAction(action);if(held)handlers.heldTyping?.(held,page,pin,at)}}); if (unavailable(error)) remoteClosed ??= Promise.resolve(); handlers.failure(error); if (!unavailable(error)) void closeRemote() }
       })
       .finally(() => { outstanding.splice(outstanding.indexOf(entry), 1); if (outstanding[0] && !outstanding[0].oldestAt) outstanding[0].oldestAt = performance.now(); if (resend) resendOutstanding = false; inflight--; if (!closed) { if (failures) setTimeout(fill, Math.min(4000, 250 * 2 ** (failures - 1))); else queueMicrotask(fill) } })
   }
@@ -4874,7 +4967,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
         handlers.diagnostic?.('mirror_apply_retry', error, applied)
         wantReset = true
         failingSince ||= performance.now()
-        if (fatal(error) || terminal(error) || performance.now() - failingSince > (cdpTimeout(error) ? busyFailingMs : failingMs)) {
+        if (fatal(error) || terminal(error) || performance.now() - failingSince > failingMs) {
           closed = true; releasePriority(); releaseRetention(); handlers.diagnostic?.(fatal(error) ? 'mirror_fatal' : terminal(error) ? 'mirror_binding_retired' : 'mirror_failing_streak', error, applied); inflater?.close(); renderer.close({ preserveFrame: preserveFrameOnFailure, holdTyping: (action, page, pin, at) => { const held = mirrorTransportAction(action); if (held) handlers.heldTyping?.(held, page, pin, at) } }); if (unavailable(error)) remoteClosed ??= Promise.resolve(); handlers.failure(error); if (!unavailable(error)) void closeRemote()
         } else setTimeout(fill, Math.min(4000, 250 * 2 ** (failures - 1)))
       })

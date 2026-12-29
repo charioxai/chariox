@@ -1017,3 +1017,222 @@ test('Row 2423: uaState preserves top-layer stacking on re-entry, reverts synthe
   assert.equal(failing.hasAttribute('popover'), false, 'synthetic popover="manual" reverted when showPopover() throws')
   assert.deepEqual(failing._calls, ['showPopover'])
 })
+
+test('Row 2961 (d): unbacked ordinary tiles never force a plain-black background while protected masks keep black', () => {
+  const makeFakeEl = (localName: string) => {
+    const attrs = new Map<string, string>()
+    const styles = new Map<string, { value: string; priority: string }>()
+    return {
+      nodeType: 1,
+      localName,
+      namespaceURI: 'http://www.w3.org/1999/xhtml',
+      isConnected: true,
+      ownerDocument: { documentElement: {} },
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+      hasAttribute: (name: string) => attrs.has(name),
+      setAttribute: (name: string, value: string) => attrs.set(name, value),
+      removeAttribute: (name: string) => attrs.delete(name),
+      style: {
+        setProperty(name: string, value: string, priority = '') { styles.set(name, { value, priority }) },
+        removeProperty(name: string) { styles.delete(name) },
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      _attrs: attrs,
+      _styles: styles,
+    }
+  }
+
+  const iframe = makeFakeEl('iframe')
+  const container = { ownerDocument: { createElement: () => iframe }, append: () => {}, children: [], toggleAttribute: () => {} }
+  const renderer = paintedRenderer(container as unknown as HTMLElement, async () => {}) as unknown as {
+    opaqueLayout(record: Mirror2Record, element: Element): void
+    resources: Map<string, string>
+  }
+
+  // 1. Unbacked <video> tile without poster or still: must NOT force background-color: black.
+  const video = makeFakeEl('video')
+  renderer.opaqueLayout({ id: 'n10', parent: 'n2', kind: 'tile', tag: 'video', size: [640, 360] }, video as unknown as Element)
+  assert.equal(video._styles.get('background-color'), undefined, 'unbacked video tile keeps page background instead of black')
+
+  // 2. Unbacked cross-origin <iframe> tile: must NOT force background-color: black.
+  const foreignFrame = makeFakeEl('iframe')
+  renderer.opaqueLayout({ id: 'n11', parent: 'n2', kind: 'tile', tag: 'iframe', size: [640, 360], reason: 'cross_origin_frame' }, foreignFrame as unknown as Element)
+  assert.equal(foreignFrame._styles.get('background-color'), undefined, 'unbacked iframe tile keeps page background instead of black')
+  assert.equal(foreignFrame._attrs.get('sandbox'), '')
+
+  // 3. Unbacked <video> tile WITH poster: shows its poster and does not force black.
+  renderer.resources.set('r1', 'blob:poster-1')
+  const posterVideo = makeFakeEl('video')
+  renderer.opaqueLayout({ id: 'n12', parent: 'n2', kind: 'tile', tag: 'video', size: [640, 360], res: 'r1' }, posterVideo as unknown as Element)
+  assert.equal(posterVideo._attrs.get('poster'), 'blob:poster-1')
+  assert.equal(posterVideo._styles.get('background-color'), undefined)
+
+  // 4. Protected Vault mask: MUST keep background-color: black !important and aria-label.
+  const mask = makeFakeEl('input')
+  renderer.opaqueLayout({ id: 'n13', parent: 'n2', kind: 'mask', tag: 'input', size: [200, 32] }, mask as unknown as Element)
+  assert.deepEqual(mask._styles.get('background-color'), { value: 'black', priority: 'important' })
+  assert.equal(mask._attrs.get('aria-label'), 'Protected content')
+})
+
+test('row 2963: wheel notch sends glide target scroll_to on frame 0 without duplicate intermediate sends and updates on retarget/stop', async () => {
+  const prevRaf = globalThis.requestAnimationFrame, prevCancel = globalThis.cancelAnimationFrame
+  let nextHandle = 1
+  globalThis.requestAnimationFrame = () => nextHandle++
+  globalThis.cancelAnimationFrame = () => {}
+  try {
+  const sent: Array<{ kind: string; y?: number }> = []
+  let scrollY = 0
+  const win = {
+    scrollX: 0,
+    get scrollY() { return scrollY },
+    scrollTo: (opts: { left?: number; top?: number }) => { if (typeof opts?.top === 'number') scrollY = opts.top },
+    getComputedStyle: () => ({
+      overflowX: 'visible', overflowY: 'visible', display: 'block', visibility: 'visible', contain: 'none',
+      position: 'static', direction: 'ltr', writingMode: 'horizontal-tb', flexDirection: 'row', scrollSnapType: 'none', overscrollBehavior: 'auto',
+    }),
+  }
+  const docEl = {
+    nodeType: 1, localName: 'html', isConnected: true, scrollWidth: 800, clientWidth: 800, scrollHeight: 4000, clientHeight: 800,
+    ownerDocument: null as unknown, getRootNode: () => doc,
+  }
+  const body = { nodeType: 1, localName: 'body', isConnected: true, parentElement: docEl, ownerDocument: null as unknown, getRootNode: () => doc }
+  const doc = { nodeType: 9, documentElement: docEl, scrollingElement: docEl, body, defaultView: win }
+  docEl.ownerDocument = doc; body.ownerDocument = doc
+
+  const iframe = {
+    dataset: {}, contentDocument: doc, contentWindow: win, style: {},
+    setAttribute() {}, removeAttribute() {}, addEventListener() {}, removeEventListener() {},
+  }
+  const container = { ownerDocument: { createElement: () => iframe }, append: () => {}, children: [], toggleAttribute: () => {} }
+  const r = paintedRenderer(container as unknown as HTMLElement, async action => { sent.push(action) }) as unknown as {
+    doc: unknown; documentId: string; sequence: number
+    wheel: { take: (e: unknown, t: unknown, now: number, d: unknown) => string; step?: unknown; stop: () => Element[] }
+    wheelWritten: (el: Element) => void
+    arrestLocalScroll: () => void
+    scrollTargets: Set<Node>
+    flushScrollTargets: () => void
+  }
+  r.doc = doc; r.documentId = 'd1'; r.sequence = 5
+
+  // Frame 0 of a 420px notch: viewer smoothly starts at ~10px, but kernel immediately gets the glide target y=420!
+  const takeRes = r.wheel.take({ deltaX: 0, deltaY: 420, deltaMode: 0, ctrlKey: false, shiftKey: false }, body, 1000, doc)
+  assert.equal(takeRes, 'scrolled')
+  assert.ok(scrollY > 0 && scrollY < 100, `viewer smoothstep should start small, got ${scrollY}`)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(sent.filter(a => a.kind === 'scroll_to').map(a => a.y), [420], 'frame 0 must send glide target y=420 immediately')
+
+  // Subsequent intermediate glide frame: viewer advances smoothly, no duplicate scroll_to(420) is sent
+  // (even with sub-0.01px floating-point drift such as 419.99999999999994).
+  const glides = (r.wheel as unknown as { glides: Map<Element, { x: number; y: number; rx: number; ry: number }> }).glides
+  const g = glides.get(docEl as unknown as Element)
+  if (g) g.ry = 419.99999999999994 - g.y
+  r.wheelWritten(docEl as unknown as Element)
+  r.flushScrollTargets()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(sent.filter(a => a.kind === 'scroll_to').map(a => a.y), [420], 'intermediate glide frame with float drift must not send duplicate scroll_to')
+
+  // Retargeting mid-glide (+120 -> 540) sends the updated target y=540 immediately.
+  r.wheel.take({ deltaX: 0, deltaY: 120, deltaMode: 0, ctrlKey: false, shiftKey: false }, body, 1040, doc)
+  r.flushScrollTargets()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(sent.filter(a => a.kind === 'scroll_to').map(a => a.y), [420, 540], 'retargeting mid-glide must send updated target 540')
+
+  // Arresting the glide mid-way sends the actual stopped viewer scrollY.
+  const stoppedAt = scrollY
+  r.arrestLocalScroll()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(sent.filter(a => a.kind === 'scroll_to').map(a => a.y), [420, 540, stoppedAt], 'stopping glide mid-way must sync actual stopped position')
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf
+    globalThis.cancelAnimationFrame = prevCancel
+  }
+})
+
+test('row 2963: mid-glide thumb/touch cancel syncs stopped position to Chrome, promotes rootScrollGlideIncluded, and kicks onPositionDue', async () => {
+  const prevRaf = globalThis.requestAnimationFrame, prevCancel = globalThis.cancelAnimationFrame
+  let nextHandle = 1
+  globalThis.requestAnimationFrame = () => nextHandle++
+  globalThis.cancelAnimationFrame = () => {}
+  try {
+    const sent: Array<{ kind: string; y?: number }> = []
+    let scrollY = 0
+    const win = {
+      scrollX: 0,
+      get scrollY() { return scrollY },
+      scrollTo: (opts: { left?: number; top?: number }) => { if (typeof opts?.top === 'number') scrollY = opts.top },
+      getComputedStyle: () => ({
+        overflowX: 'visible', overflowY: 'visible', display: 'block', visibility: 'visible', contain: 'none',
+        position: 'static', direction: 'ltr', writingMode: 'horizontal-tb', flexDirection: 'row', scrollSnapType: 'none', overscrollBehavior: 'auto',
+      }),
+    }
+    const docEl = {
+      nodeType: 1, localName: 'html', isConnected: true, scrollWidth: 800, clientWidth: 800, scrollHeight: 4000, clientHeight: 800,
+      ownerDocument: null as unknown, getRootNode: () => doc,
+    }
+    const body = { nodeType: 1, localName: 'body', isConnected: true, parentElement: docEl, ownerDocument: null as unknown, getRootNode: () => doc }
+    const doc = { nodeType: 9, documentElement: docEl, scrollingElement: docEl, body, defaultView: win }
+    docEl.ownerDocument = doc; body.ownerDocument = doc
+    const thumb = { classList: { contains: (c: string) => c === 'kernel-browser-scroll-thumb' } }
+    const iframe = {
+      dataset: {}, contentDocument: doc, contentWindow: win, style: {},
+      setAttribute() {}, removeAttribute() {}, addEventListener() {}, removeEventListener() {},
+    }
+    const container = {
+      ownerDocument: { createElement: () => iframe },
+      parentElement: { contains: (el: unknown) => el === thumb },
+      append: () => {}, children: [], toggleAttribute: () => {},
+    }
+    const r = paintedRenderer(container as unknown as HTMLElement, async action => { sent.push(action) }) as unknown as {
+      doc: unknown; documentId: string; sequence: number
+      wheel: { take: (e: unknown, t: unknown, now: number, d: unknown) => string; active: (t: Node) => boolean }
+      arrestWheelOnThumb: (e: unknown) => void
+      cancelWheelGlide: () => void
+      rootScrollIncluded: number
+      rootScrollExpected: number
+      rootScrollGlideIncluded: number
+      outdatedRoot: boolean
+      localRootScrollAt: number
+      scrollAnsweredAt: number
+      localScrollByTarget: WeakMap<Node, number>
+      scrollAnsweredByTarget: WeakMap<Node, number>
+      onPositionDue?: () => void
+      promoteRootScrollGlideIncluded: () => void
+    }
+    r.doc = doc; r.documentId = 'd1'; r.sequence = 5
+    let positionDueCalls = 0
+    r.onPositionDue = () => { positionDueCalls++ }
+
+    // 1. Start a 420px notch glide: frame 0 sends scroll_to(420) to Chrome while viewer stops at ~10px.
+    assert.equal(r.wheel.take({ deltaX: 0, deltaY: 420, deltaMode: 0, ctrlKey: false, shiftKey: false }, body, 1000, doc), 'scrolled')
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.deepEqual(sent.filter(a => a.kind === 'scroll_to').map(a => a.y), [420])
+    assert.equal(r.wheel.active(doc as unknown as Node), true)
+    assert.ok(r.rootScrollGlideIncluded >= 1, 'answered frame-0 scroll_to held in rootScrollGlideIncluded during glide')
+    assert.equal(r.rootScrollIncluded, 0, 'rootScrollIncluded stays 0 until glide ends or is cancelled')
+
+    // 2. Grab scrollbar thumb mid-glide: must sync stopped viewer scrollY back to Chrome and promote rootScrollGlideIncluded.
+    const stoppedY = scrollY
+    r.arrestWheelOnThumb({ target: thumb })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(r.wheel.active(doc as unknown as Node), false)
+    assert.deepEqual(sent.filter(a => a.kind === 'scroll_to').map(a => a.y), [420, stoppedY], 'thumb grab mid-glide must send stopped position back to Chrome')
+    assert.ok(r.rootScrollIncluded >= r.rootScrollExpected, 'rootScrollIncluded must be promoted after mid-glide cancel')
+
+    // 3. When outdatedRoot was set mid-glide and viewer is no longer actively scrolling, promoting rootScrollGlideIncluded kicks onPositionDue.
+    r.outdatedRoot = true
+    r.rootScrollExpected = 50
+    r.rootScrollIncluded = 40
+    r.rootScrollGlideIncluded = 50
+    r.localRootScrollAt = -Infinity
+    r.scrollAnsweredAt = -Infinity
+    r.localScrollByTarget = new WeakMap()
+    r.scrollAnsweredByTarget = new WeakMap()
+    r.promoteRootScrollGlideIncluded()
+    assert.equal(r.rootScrollIncluded, 50)
+    assert.equal(positionDueCalls, 1, 'promoting rootScrollGlideIncluded must kick onPositionDue when positionDue() becomes true')
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf
+    globalThis.cancelAnimationFrame = prevCancel
+  }
+})

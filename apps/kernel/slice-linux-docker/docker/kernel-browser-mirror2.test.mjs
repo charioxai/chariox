@@ -559,18 +559,28 @@ test('MP-08/MP-10/MP-11: a packet on an unchanged document reuses its world; a n
     assert.deepEqual(await run(changed), ['displayTarget', 'world'], `MP-11: ${JSON.stringify(changed)} resolves afresh`);
 });
 
-// Row 448: on a headed browser, opaque regions over most of the viewport travel only as region video leases. Their
-// still refresh still counts as done, so the long poll waits for the page instead of answering every credit at once.
+// Row 448 + Row 2961: an over-budget opaque region still refreshes cleanly until a live region display
+// has presented its first frame, and once refreshed (or presented) is not due again at every credit.
 test('row 448: a headed page whose opaque regions are over the budget is not due again at every credit', async () => {
   for (const display of [':1', undefined]) {
     const mirror = new Mirror2({ host: { pageSize, scales: new Map(), chromium: { display } } }), calls = [];
-    mirror.evaluate = async (_world, expression) => { calls.push(expression); return [{ id: 'n4', box: [0, 0, 1280, 800] }]; };
+    mirror.evaluate = async (_world, expression) => {
+      calls.push(expression);
+      if (expression.includes('opaqueBoxes')) return [{ id: 'n4', box: [0, 0, 1280, 800] }];
+      if (expression.includes('elementPixels')) return { x: 0, y: 0, width: 1280, height: 800, data_base64: 'AAAA', opaque: true };
+      return null;
+    };
     mirror.frames = { opaqueBoxes: async () => [] };
     const stream = { frames: new Map(), tileKeys: '', tilesAt: 0, inputAt: 0 }, world = { ref: 'm' };
-    if (display) assert.deepEqual(await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false), [], 'its leases carry the pixels');
-    else await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false).catch(() => {});
+    const tiles = await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false);
+    assert.equal(tiles.length, 1, `${display ? 'headed' : 'headless'}: unbacked region gets a still before a live display presents`);
     assert.equal(stream.tileKeys, 'n4');
     assert.equal(mirror.tilesDue(stream), false, `${display ? 'headed' : 'headless'}: the refresh is done until TILE_REFRESH_MS`);
+    if (display) {
+      mirror.regions = { hasPresentedDisplay: (_s, id) => id === 'n4' };
+      stream.tilesAt = Date.now() - 5000;
+      assert.equal(mirror.tilesDue(stream), false, 'once a live region display has presented, stills are no longer due');
+    }
   }
 });
 
@@ -6471,21 +6481,23 @@ test('Row 1449: active region video displays and 0x0 closed_shadow overlays do n
   assert.equal(tiles2.length, 1, 'large 0x0 closed_shadow overlay still captures its ink still');
   assert.equal(tiles2[0].node_id, 'n9');
 
-  // 3. Row 448 guard preserved: an unbacked full-viewport <canvas> with a positive box still defers to its video lease.
-  const shotsBefore = shots.length;
+  // 3. Row 2961: an unbacked full-viewport <canvas> gets its still until a live region display presents its first frame.
   mirror.opaqueBoxes = async () => [{ id: 'n10', box: [0, 0, 768, 842] }];
   const tiles3 = await mirror.tiles(world, tab, { frames: new Map(), movedAt: 0, tilesAt: 0 }, false, true, false, true);
-  assert.equal(tiles3.length, 0, 'full-viewport display-eligible canvas still skips lossless still on headed display');
-  assert.equal(shots.length, shotsBefore, 'no screenshot taken for over-budget display-eligible canvas');
+  assert.equal(tiles3.length, 1, 'unbacked full-viewport canvas receives a still before a live display presents');
+  assert.equal(tiles3[0].node_id, 'n10');
 
-  // 4. Full-viewport unbacked <canvas> + 0x0 closed_shadow overlay: canvas defers to lease while closed_shadow gets its still.
+  // 4. Once that full-viewport <canvas> has a presented live display, its still is skipped while a 0x0 closed_shadow overlay still gets its still.
+  active.add('n10');
+  const shotsBefore = shots.length;
   mirror.opaqueBoxes = async () => [
     { id: 'n10', box: [0, 0, 768, 842] },
     { id: 'n671', box: [0, 0, 0, 0], ink: [5, 441, 758, 379] },
   ];
   const tiles4 = await mirror.tiles(world, tab, { frames: new Map(), movedAt: 0, tilesAt: 0 }, false, true, false, true);
-  assert.equal(tiles4.length, 1, '0x0 closed_shadow overlay still captures its still over an over-budget canvas');
+  assert.equal(tiles4.length, 1, '0x0 closed_shadow overlay still captures its still while the presented canvas skips stills');
   assert.equal(tiles4[0].node_id, 'n671');
+  assert.equal(shots.length, shotsBefore + 1);
 });
 
 test('Row 1449: sanitizeMirrorCss prunes redundant legacy data: font fallbacks after unconditional woff2 data: sources while preserving tech(), local(), empty, non-woff2-first, and http fallbacks', async () => {
@@ -10197,4 +10209,755 @@ test('a failed credit without changes, or on a page that is leaving, asks for no
   assert.deepEqual([stream.resetAt, stream.leavingNeedsResync], [1, true]);
   leaving.now = false; host.browser.documentIdsByTarget.set('T', 'D2'); mirror.received(stream, { turn: 3, ops: [{ op: 'text', id: 'n2', text: 'b' }] }, 0, false); mirror.creditFailed(stream);
   assert.equal(stream.resetAt, 1, 'a new document starts with a snapshot anyway');
+});
+
+test('Row 2961: tiles above 60% viewport still get stills until a bound live region display has shown its first frame, and visible-first ordering protects STILL_PACKET_BYTES', async () => {
+  const { encodePng } = await import('./kernel-browser-pixels.mjs');
+  const size = { width: 1280, height: 800 };
+  const shots = [];
+  const host = {
+    pageSize: () => size,
+    scales: new Map([['tab', 1]]),
+    chromium: { display: { active: true } },
+    async screenshot(_tab, clip) {
+      shots.push(clip);
+      return { data_base64: encodePng(clip.width, clip.height, Buffer.alloc(clip.width * clip.height * 4, 180)) };
+    },
+  };
+  const mirror = new Mirror2({ host });
+  const presented = new Set();
+  const bound = new Set(['n10']);
+  mirror.regions = {
+    hasActiveDisplay: (_stream, id) => bound.has(id),
+    hasPresentedDisplay: (_stream, id) => presented.has(id),
+  };
+  mirror.frames = { opaqueBoxes: async () => [] };
+  const pixelCalls = [];
+  mirror.evaluate = async (_w, expr) => {
+    pixelCalls.push(expr);
+    return null;
+  };
+  const world = { ref: 'world', connection: { send: async () => ({}) }, sessionId: 's' };
+  const tab = { tab_id: 'tab' };
+
+  // 1. A 100%-viewport tile with a bound display that has NOT shown its first frame must still receive a still.
+  mirror.opaqueBoxes = async () => [{ id: 'n10', box: [0, 0, 1280, 800] }];
+  const stream = { frames: new Map(), movedAt: 0, tilesAt: 0 };
+  const tilesUnpresented = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(tilesUnpresented.length, 1, 'tile > 60% viewport gets a still before first live frame is shown');
+  assert.equal(tilesUnpresented[0].node_id, 'n10');
+  assert.equal(mirror.hasUnbackedTiles(stream), true, 'unpresented display still counts as unbacked for refresh');
+
+  // 2. Once the live display has shown its first frame, the still is skipped and hasUnbackedTiles becomes false.
+  presented.add('n10');
+  assert.equal(mirror.hasUnbackedTiles(stream), false, 'presented display stops redundant 1 Hz still refreshes');
+  const shotsBefore = shots.length;
+  const tilesPresented = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(tilesPresented.length, 0, 'presented live display skips lossless still');
+  assert.equal(shots.length, shotsBefore);
+
+  // 3. Off-screen tiles are dropped and visible tiles are ordered by visible area descending (largest first).
+  pixelCalls.length = 0;
+  presented.clear();
+  bound.clear();
+  mirror.opaqueBoxes = async () => [
+    { id: 'nOff', box: [0, 2400, 1200, 700] },
+    { id: 'nSmall', box: [10, 10, 120, 80] },
+    { id: 'nHero', box: [80, 100, 1000, 600] },
+  ];
+  const streamOrder = { frames: new Map(), movedAt: 0, tilesAt: 0 };
+  const ordered = await mirror.tiles(world, tab, streamOrder, false, true, false, true);
+  assert.deepEqual(ordered.map(t => t.node_id), ['nHero', 'nSmall'], 'off-screen tile dropped and visible tiles prioritized largest-first');
+  assert.equal(pixelCalls.some(expr => expr.includes('"nOff"')), false, 'off-screen tile must never invoke elementPixels');
+});
+
+test('Row 2961: deferred kind=frame owners are excluded from opaqueBoxes/regionBoxes so tiles() never emits invalid mirror tile for a frame node', async () => {
+  const host = {
+    pageSize: () => ({ width: 1280, height: 800 }),
+    scales: new Map([['tab', 1]]),
+    browser: {
+      connection: { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'doc1' } } }) },
+      documentIdsByTarget: new Map([['target', 'doc1']]),
+    },
+    protection: {},
+  };
+  const mirror = new Mirror2({ host });
+  mirror.frames = {
+    opaqueBoxes: async () => [],
+    regionBoxes: async () => [],
+  };
+  mirror.protectTargets = async () => {};
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.opaqueBoxes()')) {
+      return [
+        { id: 'n17', box: [0, 0, 800, 500], foreign: true }, // deferred frame (kind: 'frame')
+        { id: 'n18', box: [0, 0, 800, 500], foreign: true }, // unattached opaque foreign tile (kind: 'tile')
+        { id: 'n19', box: [0, 0, 400, 300] },                // ordinary video tile
+      ];
+    }
+    if (expr.includes('.regionBoxes()')) {
+      return [
+        { id: 'n17', box: [0, 0, 800, 500], clip: [0, 0, 800, 500], media: false },
+        { id: 'n18', box: [0, 0, 800, 500], clip: [0, 0, 800, 500], media: false },
+      ];
+    }
+    return [];
+  };
+  const world = { ref: 'world', connection: host.browser.connection, sessionId: 's' };
+  const tab = { tab_id: 'tab', target_id: 'target', document_id: 'doc1' };
+  const stream = {
+    tab_id: 'tab',
+    world,
+    frames: new Map(),
+    deferredFrames: new Map([['n17', { hostSlot: 0, depth: 1 }]]),
+  };
+
+  const oboxes = await mirror.opaqueBoxes(world, stream, { width: 1280, height: 800 });
+  assert.deepEqual(
+    oboxes.map(b => b.id),
+    ['n18', 'n19'],
+    'deferred kind=frame owner n17 must be excluded from opaqueBoxes so tiles() never emits a tile for a kind=frame node',
+  );
+
+  const rboxes = await mirror.regionBoxes(stream, tab);
+  assert.deepEqual(
+    rboxes.map(b => b.id),
+    ['n18'],
+    'deferred kind=frame owner n17 must be excluded from regionBoxes',
+  );
+
+  const rbox = await mirror.regionBox(stream, tab, 'n17');
+  assert.deepEqual(rbox, { missing: 'frame' }, 'deferred kind=frame owner n17 must report missing=frame in regionBox');
+});
+
+test('Row 2961: inner overflow-scrolling container moves rebalance deferred frames on fixed-root pages (both element scroll ops, including locally echoed, and scroll_to with node_id)', async () => {
+  const policy = { targets: [] };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
+  const connection = { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) };
+  const world = { connection, sessionId: 'S', frame: { loaderId: 'D1' }, ref: 'm' };
+  const deferredFrames = new Map(Array.from({ length: 4 }, (_, i) => [`n${17 + i}`, { hostSlot: 0, depth: 1 }]));
+  const stream = {
+    tab_id: 't',
+    world,
+    issued: 2,
+    acked: 1,
+    resetAt: 1,
+    document_id: 'D1',
+    policy,
+    fallback: null,
+    resources: new Map(),
+    attrSequence: new Map(),
+    clickSequence: new Map(),
+    ownScrolls: new Map(),
+    reconciledScrolls: new Map(),
+    frames: new Map(),
+    frameSlots: new Map(),
+    deferredFrames,
+    frameSlot: 16,
+    movedAt: 0,
+    scrollInputAt: 0,
+    scrollDirY: 0,
+    scrollDirX: 0,
+    lastScrollPos: [0, 0],
+    scrollRebalancePending: false,
+    pageScroll: '[0,0]',
+    tileKeys: '',
+    hurry: 0,
+    chain: Promise.resolve(),
+    header: { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+  };
+  const host = {
+    protection: policy,
+    generation: 1,
+    pageSize,
+    scales: new Map([['t', 1]]),
+    tabs: new Map([['t', tab]]),
+    displayTarget: async () => tab,
+    mirrorTarget: async () => tab,
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]) },
+  };
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+  mirror.world = async () => world;
+  mirror.encode = async (_s, packet) => packet;
+
+  let rebalanceCalls = 0;
+  let wakes = 0;
+  mirror.frames = {
+    drain: async () => ({ ops: [], resources: [], changed: [], sheetOps: [] }),
+    project: (_, source) => source,
+    rebalance: async () => {
+      rebalanceCalls++;
+      return { ops: [{ op: 'frame_attached', id: 'n17' }], resources: [], sheetOps: [], opaqueGrew: false };
+    },
+  };
+  mirror.wake = () => { wakes++; };
+
+  // 1. Fixed-root page: scroll_to targeting an inner container (node_id='n50') must record direction, arm rebalance, and wake stream.
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.scrollTo(')) return { pos: [0, 900], regions: [] };
+    return null;
+  };
+  const step1 = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 2, action: { kind: 'scroll_to', node_id: 'n50', x: 0, y: 900 } }, 'scope');
+  await step1.perform();
+  assert.equal(stream.scrollRebalancePending, true, 'scroll_to on inner container must arm scrollRebalancePending');
+  assert.ok(wakes >= 1, 'scroll_to on inner container must wake stream when deferredFrames is non-empty');
+  assert.equal(stream.scrollDirY, 1, 'scroll_to on inner container must record downward scroll direction');
+
+  // 2. Observer drains a locally echoed element scroll op (ownScrolls matches '[0,900]') while root delta.scroll stays [0,0].
+  // Rebalance defers during the scrollBurst right after scroll_to, then runs once the burst clears.
+  stream.scrollRebalancePending = false;
+  const echoedDelta = {
+    snapshot_complete: true,
+    ops: [{ op: 'scroll', id: 'n50', scroll: [0, 900] }],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 0],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  const quietDelta = { ...echoedDelta, ops: [] };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('drain') || expr.includes('waitDrain')) return echoedDelta;
+    return null;
+  };
+  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'scope');
+  assert.equal(stream.scrollRebalancePending, true, 'locally echoed element scroll op during scrollBurst keeps scrollRebalancePending armed');
+  stream.scrollInputAt = Date.now() - 300;
+  mirror.evaluate = async (_w, expr) => (expr.includes('drain') || expr.includes('waitDrain') ? quietDelta : null);
+  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 1, 'locally echoed element scroll op must trigger deferred-frame rebalance right after scrollBurst on fixed-root page');
+
+  // 3. Programmatic / wheel element scroll op (not in ownScrolls) while root delta.scroll stays [0,0]: scroll goes out first, rebalance follows.
+  const wheelDelta = {
+    snapshot_complete: true,
+    ops: [{ op: 'scroll', id: 'n50', scroll: [0, 1600] }],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 0],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('drain') || expr.includes('waitDrain')) return wheelDelta;
+    return null;
+  };
+  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 3, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 1, 'scroll packet goes out first before rebalance');
+  assert.equal(stream.scrollRebalancePending, true, 'non-echoed element scroll op arms scrollRebalancePending');
+  assert.equal(stream.scrollDirY, 1, 'element scroll op moving down must preserve downward scrollDirY');
+  mirror.evaluate = async (_w, expr) => (expr.includes('drain') || expr.includes('waitDrain') ? quietDelta : null);
+  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 4, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 2, 'non-echoed element scroll op must trigger deferred-frame rebalance on follow-up packet');
+
+  // 4. Scrolling the inner container back up updates scrollDirY to -1 and triggers rebalance on follow-up while root stays [0,0].
+  const upDelta = {
+    snapshot_complete: true,
+    ops: [{ op: 'scroll', id: 'n50', scroll: [0, 300] }],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 0],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('drain') || expr.includes('waitDrain')) return upDelta;
+    return null;
+  };
+  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 5, wait_ms: 50 }, 'scope');
+  assert.equal(stream.scrollDirY, -1, 'element scroll op moving up must record upward scrollDirY');
+  mirror.evaluate = async (_w, expr) => (expr.includes('drain') || expr.includes('waitDrain') ? quietDelta : null);
+  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 6, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 3, 'upward element scroll op must trigger deferred-frame rebalance on fixed-root page');
+});
+
+test('Row 2961 (#4891 review P2): children + scroll in same Mirror2.next drain at 16-slot capacity preserves newly deferred frame owners while still pruning removed owners', async () => {
+  const tab = { tab_id: 't1', target_id: 'T1', document_id: 'D1' };
+  const connection = { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) };
+  const host = {
+    generation: 1,
+    protection: { unknown: false, targets: [], values: [] },
+    pageSize: () => ({ width: 1280, height: 800 }),
+    scales: new Map([['t1', 1]]),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    displayTarget: async () => tab,
+    mirrorTarget: async () => tab,
+    browser: {
+      connection,
+      documentIdsByTarget: new Map([['T1', 'D1']]),
+      sessionsByTarget: new Map([['T1', 's1']]),
+    },
+    tabs: new Map([['t1', tab]]),
+    displays: new Map(),
+    sampleLane: () => ({ run: async (_k, fn) => fn() }),
+    save: async () => {},
+  };
+  const streams = new Map();
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams });
+  const stream = mirror.stream({ id: 's-cap', scope: 'scope', audience: 'owner', tab_id: 't1', policy: host.protection });
+  streams.set('s-cap', stream);
+  stream.document_id = 'D1';
+  stream.policy = host.protection;
+  stream.issued = 1;
+  stream.acked = 1;
+  stream.resetAt = 1;
+  stream.handed = true;
+  stream.sentScroll = [0, 0];
+  stream.pageScroll = '[0,0]';
+  stream.lastScrollPos = [0, 0];
+  stream.introduced = new Map();
+  stream.identity = new Map();
+  stream.header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+
+  const world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T1', loaderId: 'D1' } };
+  stream.world = world;
+  mirror.world = async () => world;
+  mirror.encode = async (_s, packet) => packet;
+  mirror.tiles = async () => [];
+  mirror.frames.drain = async () => ({ ops: [], resources: [], changed: [], sheetOps: [] });
+  mirror.frames.owners = async () => new Map([['n200', { id: 'frame-200' }]]);
+
+  // Seed 16 attached top-level frames (full MAX_FRAMES capacity) + initial regionRecords.
+  const initialNodes = [{ id: 'n1', parent: null, kind: 'element', tag: 'body' }];
+  for (let i = 1; i <= 16; i += 1) {
+    const id = `e${i}`;
+    initialNodes.push({ id, parent: 'n1', kind: 'frame', tag: 'iframe', size: [400, 300] });
+    const entry = { slot: i, owner: id, hostSlot: 0, depth: 1, child: { connection, sessionId: `cs-${i}`, ref: `c${i}`, frame: { id: `ef-${i}` } } };
+    stream.frames.set(id, entry);
+    stream.frameSlots.set(i, entry);
+  }
+  stream.frameSlot = 16;
+  mirror.regions.record(stream, { reset: true, nodes: initialNodes });
+
+  // One genuinely removed owner from an earlier packet (not in regionRecords, not pendingPublish): MUST be pruned.
+  stream.deferredFrames.set('n_removed', { hostSlot: 0, depth: 1 });
+
+  let mountedNewFrame = false;
+  mirror.frames.mount = async (_h, _hs, s, owner) => {
+    const slot = mirror.frames.nextSlot(s);
+    const entry = { slot, owner, hostSlot: 0, depth: 1, child: { connection, sessionId: 'cs-new', ref: 'cnew', frame: { id: 'frame-200' } } };
+    s.frames.set(owner, entry);
+    s.frameSlots.set(slot, entry);
+    s.deferredFrames.delete(owner);
+    mountedNewFrame = true;
+    return { records: [{ id: `n${slot * 1e9 + 1}`, parent: owner, kind: 'document' }], ops: [], sheetOps: [], resources: [] };
+  };
+
+  // All 16 attached frames are currently visible/near so none can be evicted; new n200 is far below viewport.
+  let currentRects = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`e${i + 1}`, [0, i * 40, 400, 300]]));
+  currentRects.n200 = [0, 3200, 400, 300];
+  mirror.frames.measureRects = async () => currentRects;
+
+  // Drain 1: root scroll AND children op introducing new cross-origin frame n200 in the SAME packet at 16-slot cap.
+  const drain1 = {
+    snapshot_complete: true,
+    ops: [{
+      op: 'children',
+      id: 'n1',
+      children: [...Array.from({ length: 16 }, (_, i) => `e${i + 1}`), 'n200'],
+      nodes: [{ id: 'n200', parent: 'n1', kind: 'frame', tag: 'iframe', foreign: true, size: [400, 300] }],
+    }],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 300],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('drain') || expr.includes('waitDrain')) return drain1;
+    if (expr.includes('.opaqueBoxes()')) return [{ id: 'n200', box: [0, 3200, 400, 300], foreign: true }];
+    return null;
+  };
+
+  await mirror.next(stream, { subscription_id: 's-cap', generation: 1, after_sequence: 1, wait_ms: 50 }, 'scope');
+  assert.equal(stream.scrollRebalancePending, true, 'scroll+children packet ships scroll first and keeps rebalance armed');
+  assert.equal(stream.deferredFrames.has('n200'), true, 'newly deferred owner from current children+scroll drain must survive');
+  assert.equal(stream.deferredFrames.get('n200')?.pendingPublish, undefined, 'pendingPublish clears once regions.record publishes the packet');
+  assert.equal(stream.regionRecords.has('n200'), true, 'regions.record registers newly inserted n200');
+  const quietDrain1 = { ...drain1, ops: [] };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('drain') || expr.includes('waitDrain')) return quietDrain1;
+    if (expr.includes('.opaqueBoxes()')) return [{ id: 'n200', box: [0, 3200, 400, 300], foreign: true }];
+    return null;
+  };
+  await mirror.next(stream, { subscription_id: 's-cap', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
+  assert.equal(stream.deferredFrames.has('n_removed'), false, 'already-removed deferred owner must still be pruned on follow-up rebalance');
+  assert.equal(stream.deferredFrames.has('n200'), true, 'newly deferred owner n200 must survive follow-up rebalance');
+  const opaqueAfterDrain1 = await mirror.opaqueBoxes(world, stream, { width: 1280, height: 800 });
+  assert.equal(opaqueAfterDrain1.some(b => b.id === 'n200'), false, 'deferred frame owner n200 must stay excluded from opaqueBoxes');
+
+  // Drain 2: later scroll brings n200 into view while e1 is far off-screen -> scroll ships first, then n200 mounts on follow-up!
+  currentRects = { ...currentRects, e1: [0, -3000, 400, 300], n200: [0, 100, 400, 300] };
+  const drain2 = {
+    snapshot_complete: true,
+    ops: [],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 3100],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  mirror.evaluate = async (_w, expr) => (expr.includes('drain') || expr.includes('waitDrain') ? drain2 : null);
+  await mirror.next(stream, { subscription_id: 's-cap', generation: 1, after_sequence: 3, wait_ms: 50 }, 'scope');
+  assert.equal(mountedNewFrame, false, 'scroll packet ships scroll before mounting deferred frame');
+  await mirror.next(stream, { subscription_id: 's-cap', generation: 1, after_sequence: 4, wait_ms: 50 }, 'scope');
+  assert.equal(mountedNewFrame, true, 'surviving deferred owner n200 must mount right after scroll when brought into view');
+  assert.equal(stream.frames.has('n200'), true);
+
+  mirror.dispose(stream);
+});
+
+test('row 2963: materialize yields immediately when scroll_to arrives mid-batch and respects time budget', async () => {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const world = { frame: { loaderId: 'D1' }, ref: 'obs', connection: { isOpen: () => true } };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
+  const host = { tabs: new Map([['t', tab]]), browser: { documentIdsByTarget: new Map([['T', 'D1']]), responseBodies: { settled: 1 } }, timing: Object.assign(() => {}, { event() {} }) };
+  const mirror = new Mirror2({ host, streams: new Map() });
+  const makeEntries = (n) => new Map(Array.from({ length: n }, (_, i) => [`r${i + 1}`, { key: `r${i + 1}`, kind: 'image', url: `https://example.test/i${i + 1}.png`, state: 'new', tries: 0, sent: false }]));
+
+  // 1. Scroll arriving during resource 1 aborts the rest of the batch immediately so the next credit reads the post-scroll DOM delta.
+  const s1 = mirror.stream({ id: 's1', tab_id: 't', document_id: 'D1', issued: 10, acked: 10, resources: makeEntries(5) });
+  s1.resources = makeEntries(5);
+  mirror.evaluate = async (_w, expr) => expr.includes('nearImages') ? { all: [], near: [], hidden: [] } : 1;
+  let reads1 = 0;
+  mirror.sourceBody = async () => {
+    const idx = ++reads1;
+    await new Promise(r => setTimeout(r, 15));
+    if (idx === 1) s1.scrollInputAt = Date.now() + 1;
+    return { body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+  };
+  const out1 = await mirror.materialize(world, s1, null, 1);
+  assert.equal(out1.length, 1, `expected materialize to yield after 1st resource when scroll_to arrives, got ${out1.length}`);
+
+  // 2. Without new input, a slow batch still yields after the time budget once >=1 resource is materialized.
+  const s2 = mirror.stream({ id: 's2', tab_id: 't', document_id: 'D1', issued: 10, acked: 10, resources: makeEntries(8) });
+  s2.resources = makeEntries(8);
+  let reads2 = 0;
+  mirror.sourceBody = async () => {
+    const idx = ++reads2;
+    await new Promise(r => setTimeout(r, idx * 45));
+    return { body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+  };
+  const t0 = Date.now();
+  const out2 = await mirror.materialize(world, s2, null, 1);
+  const elapsed = Date.now() - t0;
+  assert.ok(out2.length >= 1 && out2.length <= 4, `expected materialize to time-slice slow batch (1..4 items), got ${out2.length} in ${elapsed}ms`);
+});
+
+test('row 2963: post-scroll DOM echo skips resourcesRide and still=false tiles while quiet packets still materialize', async () => {
+  const mirror = new Mirror2({ host: { pageSize: () => ({ width: 1200, height: 800 }) }, streams: new Map() });
+  const stream = mirror.stream({ id: 's', tab_id: 't', document_id: 'D1', issued: 5, acked: 5 });
+  stream.header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,420]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+  stream.scrollInputAt = Date.now();
+  const domEcho = { snapshot_complete: true, font_failures: [], scroll: [0, 420], focused: null, focus_visible: false, selection: null, fragment: null, media_playing: false, ops: [{ op: 'attr', id: 'n5', name: 'id', value: 'GlobalNavigation-Persistent' }] };
+  const quiet = { ...domEcho, ops: [] };
+  assert.equal(mirror.resourcesRide(stream, domEcho), false, 'post-scroll DOM echo must not queue behind background resources');
+  assert.equal(mirror.resourcesRide(stream, quiet), true, 'quiet post-scroll packet still materializes newly visible images');
+
+  let evalCalled = false;
+  mirror.evaluate = async () => { evalCalled = true; return []; };
+  const tiles = await mirror.tiles({}, { tab_id: 't' }, stream, false, false, false, false);
+  assert.deepEqual(tiles, []);
+  assert.equal(evalCalled, false, 'post-scroll still=false DOM echo must skip synchronous tileBoxes CDP evaluate');
+  assert.equal(stream.tilesPending, true, 'skipped tile check stays pending for next quiet packet');
+});
+
+test('row 2963: scrollBurst skips empty-delta child-frame drains, while-loop font refreshes, and non-empty DOM echo stills for main-doc scroll', async () => {
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const world = { frame: { id: 'T', loaderId: 'D1', url: 'https://example.test/' }, ref: 'obs', sessionId: 's1', connection: { isOpen: () => true, send: async () => ({ frameTree: { frame: { id: 'T', loaderId: 'D1' } } }) } };
+  const host = {
+    protection: 'none',
+    generation: 1,
+    tabs: new Map([['t', tab]]),
+    scales: new Map([['t', 1]]),
+    pageSize: () => ({ width: 390, height: 716 }),
+    browser: { connection: world.connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 's1']]), responseBodies: { settled: 1 } },
+    timing: Object.assign(() => {}, { event() {} }),
+  };
+  const service = { host, streams: new Map(), require: () => stream };
+  const mirror = new Mirror2(service);
+  const stream = mirror.stream({ id: 's-outlier', scope: 'owner', tab_id: 't', document_id: 'D1', policy: 'none' });
+  service.streams.set('s-outlier', stream);
+  stream.world = world;
+  stream.issued = 5;
+  stream.acked = 5;
+  stream.resetAt = 1;
+  stream.policy = 'none';
+  stream.layoutKey = mirror.layoutKey('t');
+  stream.header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,420]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+  stream.fontsDirty = true;
+  stream.fontsCheckedAt = 0;
+  stream.scrollInputAt = Date.now();
+  stream.scrollInputSlot = 0;
+  stream.movedAt = Date.now() - 500;
+  stream.scrollTilesPending = true;
+  stream.tilesPending = true;
+  stream.tilesAt = 0;
+
+  // Empty intermediate post-scroll drain (before page scroll handler mutates header) must skip child-frame drain,
+  // hold continuation, skip while-loop refreshFonts, and ship the header DOM echo with still=false (no tile stall).
+  let childDrainCalls = 0;
+  let refreshFontCalls = 0;
+  let waitCalls = 0;
+  const tileStillArgs = [];
+  mirror.world = async () => world;
+  mirror.frames.drain = async () => { childDrainCalls++; return { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false }; };
+  mirror.refreshFonts = async () => { refreshFontCalls++; return false; };
+  mirror.syncScriptFonts = async () => false;
+  mirror.keepFullSheets = async () => {};
+  mirror.tiles = async (_w, _tab, _s, _reset, still) => { tileStillArgs.push(still); return []; };
+  mirror.askWheel = async () => {};
+  mirror.askWheelBackground = () => {};
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.drain(')) {
+      return { ops: [], sheets: [], resources: [], changed: [], scroll: [0, 420], snapshot_complete: true, loaded: 1, focused: null, focus_visible: false, selection: null, fragment: null, font_failures: [], media_playing: false };
+    }
+    if (expr.includes('.waitDrain(')) {
+      waitCalls++;
+      assert.ok(expr.includes(',true)'), `expected waitDrain to hold continuation during scrollBurst, got ${expr}`);
+      if (waitCalls === 1) {
+        return { ops: [], sheets: [], resources: [], changed: [], scroll: [0, 420], snapshot_complete: true, loaded: 1, focused: null, focus_visible: false, selection: null, fragment: null, font_failures: [], media_playing: false };
+      }
+      return { ops: [{ op: 'attr', id: 'n5', name: 'id', value: 'GlobalNavigation-Persistent' }], sheets: [], resources: [], changed: [], scroll: [0, 420], snapshot_complete: true, loaded: 1, focused: null, focus_visible: false, selection: null, fragment: null, font_failures: [], media_playing: false };
+    }
+    return {};
+  };
+  stream.ownScrolls.set(null, '[0,420]');
+  stream.sentScroll = [0, 420];
+  // Clear scrollTilesPending during waitDrain so empty() stays true for waitDrain testing, then re-arm before header echo.
+  stream.scrollTilesPending = false;
+  stream.tilesPending = false;
+
+  const wire = await mirror.next(stream, { subscription_id: 's-outlier', after_sequence: 5, generation: 1, wait_ms: 400 }, 'owner');
+  assert.ok(wire && !wire.fallback, `expected live post-scroll DOM echo packet, got ${JSON.stringify(wire)}`);
+  assert.equal(waitCalls, 2, 'expected two waitDrain polls before header mutation arrived');
+  assert.equal(childDrainCalls, 0, 'empty intermediate post-scroll drain must skip cross-origin child frame drain during main-doc scrollBurst');
+  assert.equal(refreshFontCalls, 0, 'while-loop must skip refreshFonts during scrollBurst');
+  assert.deepEqual(tileStillArgs, [false], 'post-scroll DOM echo must keep still=false even while tiles are pending');
+});
+
+test('row 2963: materialize aborts before at=0 when scroll arrives during setup and caps non-font resource bursts per packet', async () => {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const world = { frame: { loaderId: 'D1' }, ref: 'obs', connection: { isOpen: () => true } };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
+  const host = { tabs: new Map([['t', tab]]), browser: { documentIdsByTarget: new Map([['T', 'D1']]), responseBodies: { settled: 1 } }, timing: Object.assign(() => {}, { event() {} }) };
+  const mirror = new Mirror2({ host, streams: new Map() });
+  const makeEntries = (n) => new Map(Array.from({ length: n }, (_, i) => [`r${i + 1}`, { key: `r${i + 1}`, kind: 'image', url: `https://example.test/i${i + 1}.png`, state: 'new', tries: 0, sent: false }]));
+
+  // 1. Scroll arriving during nearImages setup aborts before even starting resource 0 readSource.
+  const s1 = mirror.stream({ id: 's-abort0', tab_id: 't', document_id: 'D1', issued: 10, acked: 10 });
+  s1.resources = makeEntries(4);
+  let reads1 = 0;
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('nearImages')) {
+      s1.scrollInputAt = Date.now() + 1;
+      return { all: [], near: [], hidden: [] };
+    }
+    return 1;
+  };
+  mirror.sourceBody = async () => { reads1++; return { body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 }; };
+  const out1 = await mirror.materialize(world, s1, null, 1);
+  assert.equal(out1.length, 0, 'materialize must abort immediately when scroll arrives during setup');
+  assert.equal(reads1, 0, 'resource 0 must not start reading after scroll arrives during setup');
+
+  // 2. Large burst of tiny images (e.g. 40 icons) is capped per packet so viewer main thread never stalls on 50+ blobs at once.
+  const s2 = mirror.stream({ id: 's-cap', tab_id: 't', document_id: 'D1', issued: 10, acked: 10 });
+  s2.resources = makeEntries(40);
+  mirror.evaluate = async (_w, expr) => expr.includes('nearImages') ? { all: [], near: [], hidden: [] } : 1;
+  mirror.sourceBody = async () => ({ body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 });
+  const out2 = await mirror.materialize(world, s2, null, 1);
+  assert.ok(out2.length > 0 && out2.length <= 16, `expected non-font batch capped to <=16 resources per packet, got ${out2.length}`);
+});
+
+test('join 2961+3058+2963: scroll packet ships before frames.rebalance, runs right after burst, bounds continuous-scroll wait to SCROLL_ECHO_MS, and avoids morePending wake loops', async () => {
+  const tab = { tab_id: 't1', target_id: 'T1', document_id: 'D1', url: 'https://example.test/' };
+  const policy = { display_masked: false, targets: [] };
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const world = { frame: { loaderId: 'D1' }, ref: 'obs', connection, sessionId: 'S1' };
+  const host = {
+    protection: policy,
+    tabs: new Map([['t1', tab]]),
+    pageSize: () => ({ width: 1280, height: 800 }),
+    scales: new Map([['t1', 1]]),
+    generation: 1,
+    displayTarget: async () => tab,
+    mirrorTarget: async () => tab,
+    browser: { connection, documentIdsByTarget: new Map([['T1', 'D1']]), sessionsByTarget: new Map([['T1', 'S1']]), responseBodies: { settled: 1 } },
+    timing: Object.assign(() => {}, { event() {} }),
+  };
+  let stream;
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map() });
+  stream = mirror.stream({ id: 's-join-reb', tab_id: 't1', document_id: 'D1', policy });
+  stream.issued = 5;
+  stream.acked = 5;
+  stream.world = world;
+  stream.pageScroll = '[0,0]';
+  stream.lastScrollPos = [0, 0];
+  stream.deferredFrames = new Map([['n10', { hostSlot: 0, depth: 1 }], ['n11', { hostSlot: 0, depth: 1 }]]);
+  stream.introduced = new Map();
+  stream.identity = new Map();
+  stream.header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+  mirror.service.streams.set(stream.id, stream);
+  mirror.world = async () => world;
+  mirror.encode = async (_s, packet) => packet;
+
+  let rebalanceCalls = 0;
+  let wakes = 0;
+  mirror.wake = () => { wakes++; };
+  mirror.markClosedHosts = async () => {};
+  mirror.sheetOps = async () => [];
+  mirror.materialize = async () => [];
+  mirror.tiles = async () => [];
+  mirror.refreshFonts = async () => {};
+  mirror.syncScriptFonts = async () => {};
+  mirror.frames = {
+    attach: async () => ({ records: [], ops: [], sheetOps: [], resources: [], opaque: [] }),
+    drain: async () => ({ ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false }),
+    project: (_, source) => source,
+    opaqueBoxes: async () => [],
+    rebalance: async (s, _policy, _tab, _holdBulk, exclude) => {
+      rebalanceCalls++;
+      const next = [...s.deferredFrames.keys()].find(id => !exclude?.has(id));
+      if (next) s.deferredFrames.delete(next);
+      return {
+        ops: next ? [{ op: 'text', id: next, text: 'mounted' }] : [],
+        sheetOps: [],
+        resources: [],
+        changed: [],
+        opaqueGrew: false,
+        morePending: s.deferredFrames.size > 0,
+      };
+    },
+  };
+
+  // 1. Scroll packet (scrolled=true during active scrollBurst) must ship scroll FIRST without calling rebalance.
+  stream.scrollInputAt = Date.now();
+  stream.scrollInputSlot = 0;
+  let deltaToReturn = {
+    snapshot_complete: true,
+    ops: [{ op: 'attr', id: 'n5', name: 'id', value: 'GlobalNavigation-Persistent' }],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 420],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  mirror.evaluate = async (_w, expr) => (expr.includes('drain') || expr.includes('waitDrain')) ? deltaToReturn : null;
+  const pkt1 = await mirror.next(stream, { subscription_id: 's-join-reb', generation: 1, after_sequence: 5, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 0, 'frames.rebalance must NOT run inside the packet that answers the scroll');
+  assert.equal(stream.scrollRebalancePending, true, 'scrollRebalancePending must stay armed for after the burst');
+  assert.deepEqual(pkt1.scroll, [0, 420], 'scroll packet goes out first');
+  assert.equal(wakes, 0, 'deferring rebalance must not fire spurious wake() calls');
+
+  // 2. Right after scrollBurst clears, follow-up credit runs rebalance and does NOT call wake() in a loop on morePending.
+  stream.scrollInputAt = Date.now() - 300;
+  deltaToReturn = {
+    snapshot_complete: true,
+    ops: [],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 420],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  const pkt2 = await mirror.next(stream, { subscription_id: 's-join-reb', generation: 1, after_sequence: pkt1.sequence, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 1, 'frames.rebalance must run right after scrollBurst clears');
+  assert.equal(pkt2.ops.some(op => op.id === 'n10'), true, 'deferred frame n10 mounts on the follow-up packet');
+  assert.equal(stream.scrollRebalancePending, true, 'morePending keeps scrollRebalancePending armed for remaining frame n11');
+  assert.equal(wakes, 0, 'morePending must not call wake() from processDelta');
+
+  // 3. Anti-starvation: continuous scrolling (scrollBurst kept fresh, scrolled=true) still runs rebalance once SCROLL_ECHO_MS (400 ms) has elapsed.
+  stream.scrollInputAt = Date.now();
+  stream.scrollRebalanceDeferredSince = Date.now() - 450;
+  deltaToReturn = {
+    snapshot_complete: true,
+    ops: [],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 840],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  const pkt3 = await mirror.next(stream, { subscription_id: 's-join-reb', generation: 1, after_sequence: pkt2.sequence, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 2, 'continuous scrolling past SCROLL_ECHO_MS (400 ms) must run rebalance instead of starving');
+  assert.equal(pkt3.ops.some(op => op.id === 'n11'), true, 'remaining deferred frame n11 mounts once anti-starvation cap expires');
+  assert.equal(wakes, 0, 'no wake loop during continuous-scroll rebalance');
+
+  // 4. Lazy-loading continuous scroll: adding a new foreign frame during scrollBurst starts the deadline,
+  // and once SCROLL_ECHO_MS (400 ms) expires, a subsequent delta adding another foreign frame still rebalances
+  // the earlier queued frame while keeping the newly added frame deferred with a fresh deadline.
+  stream.scrollInputAt = Date.now();
+  stream.scrollRebalancePending = false;
+  stream.scrollRebalanceDeferredSince = 0;
+  deltaToReturn = {
+    snapshot_complete: true,
+    ops: [{ op: 'children', id: 'n1', children: ['n20'], nodes: [{ id: 'n20', parent: 'n1', kind: 'frame', tag: 'iframe', foreign: true, size: [400, 300] }] }],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 1200],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  const pkt4 = await mirror.next(stream, { subscription_id: 's-join-reb', generation: 1, after_sequence: pkt3.sequence, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 2, 'initial burst-deferred foreign frame n20 does not rebalance in same packet');
+  assert.equal(stream.deferredFrames.has('n20'), true);
+  assert.ok(stream.scrollRebalanceDeferredSince > 0, 'deferring a foreign frame during scrollBurst starts the anti-starvation deadline');
+
+  stream.scrollInputAt = Date.now();
+  stream.scrollRebalanceDeferredSince = Date.now() - 450;
+  deltaToReturn = {
+    snapshot_complete: true,
+    ops: [{ op: 'children', id: 'n1', children: ['n20', 'n21'], nodes: [{ id: 'n21', parent: 'n1', kind: 'frame', tag: 'iframe', foreign: true, size: [400, 300] }] }],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 1500],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  const pkt5 = await mirror.next(stream, { subscription_id: 's-join-reb', generation: 1, after_sequence: pkt4.sequence, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 3, 'expired deadline rebalances earlier frame n20 even when delta adds lazy frame n21');
+  assert.equal(pkt5.ops.some(op => op.id === 'n20' && op.text === 'mounted'), true, 'earlier deferred frame n20 mounts on expired deadline');
+  assert.equal(pkt5.ops.some(op => op.id === 'n21' && op.text === 'mounted'), false, 'newly added frame n21 stays deferred in this packet');
+  assert.equal(stream.deferredFrames.has('n21'), true, 'newly added frame n21 remains queued for follow-up rebalance');
+  assert.equal(stream.scrollRebalancePending, true, 'scrollRebalancePending stays armed for n21');
+  assert.ok(stream.scrollRebalanceDeferredSince >= Date.now() - 100, 'n21 gets a fresh anti-starvation deadline');
 });

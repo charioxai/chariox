@@ -220,7 +220,9 @@ export class Mirror2Wheel {
       else {
         // Apply the first easing slice immediately on a fresh wheel tick so the current
         // compositor frame paints scrolled pixels instead of waiting a full rAF cycle.
+        // On a retargeted glide, notify immediately so the updated scroll target reaches the kernel without waiting a frame.
         if (fresh) this.step(glide, now)
+        else if (glide.rx || glide.ry) this.onWrite?.(el)
         if (glide.rx || glide.ry) this.frame ||= this.request(this.onTick)
       }
     }
@@ -228,13 +230,18 @@ export class Mirror2Wheel {
   }
   // Preserve only the top document's remaining wheel intent across its reset.
   rootTarget(doc: Document): [number, number] | null {
-    for (const glide of this.glides.values()) if (glide.el.ownerDocument === doc && root(glide.el)) return [glide.x + glide.rx, glide.y + glide.ry]
+    for (const glide of this.glides.values()) if (glide.el.ownerDocument === doc && root(glide.el) && (glide.rx || glide.ry)) return [glide.x + glide.rx, glide.y + glide.ry]
     return null
+  }
+  // Remaining wheel target for a specific non-root scroll container (including an independent <body> scroller).
+  targetOf(el: Element): [number, number] | null {
+    const glide = this.glides.get(el)
+    return glide && (glide.rx || glide.ry) ? [glide.x + glide.rx, glide.y + glide.ry] : null
   }
   // True while a wheel glide for `target` (document or overflow element) still has remaining travel.
   active(target: Node): boolean {
     for (const glide of this.glides.values()) {
-      if (!glide.el.isConnected) continue
+      if (!glide.el.isConnected || (!glide.rx && !glide.ry)) continue
       const owner: Node = root(glide.el) ? glide.el.ownerDocument : glide.el
       if (owner === target) return true
     }
