@@ -11,6 +11,9 @@ export const phonePromptStyles = `
   .terminal-os .shell > .desktop > .window-layer {
     --phone-prompt-reserve: calc(env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--density-radius));
   }
+  .terminal-os .shell > .desktop[data-phone-folded-handle="true"] > .window-layer {
+    --phone-prompt-reserve: calc(var(--px) * 20 + env(safe-area-inset-bottom));
+  }
   /* content-visibility: hidden is non-inherited (avoids ~98-node dock recalcs on prompt focus/blur) while excluding the hidden dock from Tab focus and the accessibility tree. */
   .terminal-os .shell > .dock[data-phone-typing="true"] { transform: translate3d(0, 110%, 0); opacity: 0; content-visibility: hidden; transition: none; }
   .terminal-os .shell > .prompt-bar {
@@ -35,8 +38,15 @@ export const phonePromptStyles = `
   /* Row 1070: typing above the keyboard, the access and effort summary is hidden and gives its width to the model name; it keeps its height, so the chip does not move. */
   .terminal-os .shell .prompt-bar[data-phone-typing="true"] .phone-model-summary { visibility: hidden; pointer-events: none; flex: none; width: 0; }
   .terminal-os .shell .prompt-bar[data-phone-folded="true"] { left: auto; flex-direction: row; align-items: center; gap: var(--density-gap); }
+  .terminal-os .shell > .prompt-bar[data-phone-folded="true"]:not([data-phone-folded-voice="true"]) { left: 0; right: 0; height: calc(var(--px) * 20); justify-content: center; background: transparent; border: 0; box-shadow: none; pointer-events: none; }
+  .terminal-os .shell[data-phone-window="true"] > .prompt-bar[data-phone-folded="true"]:not([data-phone-folded-voice="true"]) { transform: none; height: calc(var(--px) * 20 + env(safe-area-inset-bottom)); padding-bottom: env(safe-area-inset-bottom); box-sizing: border-box; justify-content: center; background: transparent; border: 0; box-shadow: none; pointer-events: none; }
   .terminal-os .shell .prompt-bar[data-phone-folded="true"] > :not(.phone-show-prompt, .phone-folded-voice, style) { display: none; }
   .terminal-os .phone-show-prompt { min-height: var(--touch-target); padding-inline: 0.875rem; border: var(--rule); border-radius: 1rem; background: var(--panel); color: var(--ink); box-shadow: var(--window-shadow); }
+  /* Intentional bottom-edge grabber exception (like an OS home indicator): hit box stays strictly 96 by 20 centered with no upward reach into page content (Browser/AppView/list rows can have tappable controls right above the strip, Row 2535). Shares the bottom strip with Home: tap unfolds, pull-up goes Home. */
+  .terminal-os .prompt-bar[data-phone-folded="true"]:not([data-phone-folded-voice="true"]) > .phone-show-prompt { pointer-events: auto; display: inline-flex; align-items: center; justify-content: center; width: calc(var(--px) * 96); height: calc(var(--px) * 20); min-height: 0; padding: 0; border: 0; border-radius: 0; background: transparent; color: transparent; font-size: 0; line-height: 0; box-shadow: none; cursor: var(--cursor-pointer); touch-action: none; }
+  .terminal-os .prompt-bar[data-phone-folded="true"]:not([data-phone-folded-voice="true"]) > .phone-show-prompt::before { content: ""; display: block; width: calc(var(--px) * 40); height: calc(var(--px) * 4); border-radius: calc(var(--px) * 999); background: color-mix(in srgb, var(--ink) 28%, transparent); }
+  .terminal-os .prompt-bar[data-phone-folded="true"]:not([data-phone-folded-voice="true"]) > .phone-show-prompt:is(:active, [data-pressed])::before { background: color-mix(in srgb, var(--ink) 44%, transparent); }
+  .terminal-os .prompt-bar[data-phone-folded="true"]:not([data-phone-folded-voice="true"]) > .phone-show-prompt > .phone-show-prompt-label { display: none; }
   .terminal-os .phone-folded-voice { display: inline-flex; align-items: center; gap: var(--density-gap); min-height: var(--touch-target); padding-inline: 0.875rem; border: var(--rule); border-radius: 1rem; background: color-mix(in srgb, var(--accent) 16%, var(--panel)); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); box-shadow: var(--window-shadow); cursor: var(--cursor-pointer); white-space: nowrap; }
   .terminal-os .phone-folded-voice .icon { width: var(--size-20); height: var(--size-20); flex: 0 0 auto; }
   .terminal-os .phone-folded-voice-end { font-weight: 600; }
