@@ -2056,8 +2056,8 @@ export class BrowserCdpClient {
       const targetId = this.targetsBySession.get(message.sessionId);
       if (targetId) {
         if (targetId === message.params?.frameId) {
-          this.arrivingTargets.delete(targetId);
-          if (this.loadingTargets.delete(targetId)) this.onLoadingChanged?.(targetId, false);
+          const wasArriving = this.arrivingTargets.delete(targetId);
+          if (wasArriving && this.loadingTargets.delete(targetId)) this.onLoadingChanged?.(targetId, false);
         }
         this.navigationHistoryByTarget?.delete(targetId);
         (this.historyRevisionByTarget ??= new Map()).set(targetId, (this.historyRevisionByTarget?.get(targetId) ?? 0) + 1);

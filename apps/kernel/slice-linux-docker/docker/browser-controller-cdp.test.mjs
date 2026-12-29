@@ -2397,13 +2397,25 @@ test("row 2691: loadingTargets tracks cross-document loads until stop or loadEve
     event("Page.loadEventFired");
     assert.equal(browser.loadingTargets.has("target-a"), true, "old document loadEventFired cannot clear an arriving navigation");
 
-    // Committing keeps loading active until loadEventFired / frameStoppedLoading (e.g. hanging body stream).
+    // Committing keeps loading active until loadEventFired / frameStoppedLoading (e.g. hanging body stream),
+    // even if the committed document updates its own URL via history.replaceState/pushState while still loading.
     event("Page.frameNavigated", { frame: { id: "target-a", loaderId: "doc-2", url: "https://slow.test/" } });
     assert.equal(browser.arrivingTargets.has("target-a"), false);
     assert.equal(browser.loadingTargets.has("target-a"), true);
+    event("Page.navigatedWithinDocument", { frameId: "target-a", url: "https://slow.test/clean" });
+    assert.equal(browser.loadingTargets.has("target-a"), true, "replaceState/pushState on a committed still-loading page must not clear loading");
     event("Page.loadEventFired");
     assert.equal(browser.loadingTargets.has("target-a"), false);
     assert.deepEqual(changes, [["target-a", true], ["target-a", false]]);
+
+    // Same if a committed still-loading page calls replaceState/pushState and then stops via frameStoppedLoading.
+    event("Page.frameStartedNavigating", { frameId: "target-a", navigationType: "differentDocument" });
+    event("Page.frameNavigated", { frame: { id: "target-a", loaderId: "doc-3", url: "https://slow.test/b" } });
+    event("Page.navigatedWithinDocument", { frameId: "target-a", url: "https://slow.test/b?step=1" });
+    assert.equal(browser.loadingTargets.has("target-a"), true, "committed still-loading page keeps loading across within-document URL update until frameStoppedLoading");
+    event("Page.frameStoppedLoading", { frameId: "target-a" });
+    assert.equal(browser.loadingTargets.has("target-a"), false);
+    assert.deepEqual(changes.slice(-2), [["target-a", true], ["target-a", false]]);
 
     // A load stopped without committing (stop/Escape/204/download) clears immediately on frameStoppedLoading.
     event("Page.frameStartedNavigating", { frameId: "target-a", navigationType: "differentDocument" });
