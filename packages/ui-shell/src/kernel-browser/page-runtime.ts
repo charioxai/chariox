@@ -38,8 +38,8 @@ const refusedForNow=(error:unknown):boolean=>error instanceof BrowserKernelReque
 const OTHER_PAGE="Another page opened, so what you typed was dropped. Type it again."
 export type BrowserPaintMode = "mirror" | "video" | "recovering" | "unavailable"
 // A navigation preview is native video by design until the mirror takes over; only a page the
-// mirror cannot show is a fallback (r47 BBC: every navigation read "Video fallback" for ~5 s).
-export const paintNotice=(mode:BrowserPaintMode|null,preview:boolean):string|null=>mode==="video"&&!preview?"Video fallback":null
+// mirror cannot show is a video fallback (exposed via DOM state attributes, never a visible plate).
+export const isVideoFallback=(mode:BrowserPaintMode|null,preview:boolean):boolean=>mode==="video"&&!preview
 /** kernels from 454 serve protected video; their errors recover in place. */
 export const browserVideoRecoveryMinimumProtocol = 454
 // A teardown step that never answers (a display attach still in flight, a close behind a stalled relay request)

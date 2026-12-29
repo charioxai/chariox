@@ -7,7 +7,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, use
 import { createRoot } from "react-dom/client"
 import { multidomainEnabled } from "../platform/multidomain-feature.js"
 import { BrowserPagePlaceholder, BrowserPageSurface } from "./BrowserPageSurface.js"
-import { paintNotice, type BrowserPaintMode } from "./page-runtime.js"
+import { isVideoFallback, type BrowserPaintMode } from "./page-runtime.js"
 import { KernelBrowserController, type BrowserView, type ChromeWindow } from "./controller.js"
 import { WindowRebindHold, WINDOW_REBIND_HOLD_MS, BAND_OFFER_WAIT_MS, bandLayoutSettled } from "./window-rebind-hold.js"
 import { addressArrived, addressText, submittedAddress, type SubmittedAddress } from "./address-box.js"
@@ -425,7 +425,8 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const pageStopped = controller.pageStopped && !!current && !restarting
   const emptyFailed = !current && !opening && !restarting && !layers.length && (controller.failed || gaveUp || !!controller.error || !!controller.cannotStart)
   const emptyFailureText = emptyFailed ? (controller.cannotStart ?? failure ?? (gaveUp ? "The browser did not open in time." : "The browser could not start on this machine.")) : null
-  const notice = restarting ?? (embedded || pageStopped || emptyFailed ? null : failure) ?? (current ? paintNotice(paintMode, previewing) : null)
+  const videoFallback = Boolean(current && isVideoFallback(paintMode, previewing))
+  const notice = restarting ?? (embedded || pageStopped || emptyFailed ? null : failure)
   // The Room's Browser view draws no failure sentence; its host logs it, and surfaces each direct user-action failure once.
   useEffect(() => { if (embedded && failure) onFailure?.(failure) }, [embedded, failure, onFailure])
   useEffect(() => {
@@ -647,7 +648,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
         />
       {!phone && session}
     </form></>}
-    <div className="kernel-browser-page" ref={pageArea.ref} {...(native ? {} : { role: "tabpanel", "aria-labelledby": current ? `${panelId}-${current.tab.tab_id}` : undefined })} id={panelId}>
+    <div className="kernel-browser-page" ref={pageArea.ref} data-paint-mode={current ? (paintMode ?? "loading") : undefined} data-video-fallback={videoFallback || undefined} {...(native ? {} : { role: "tabpanel", "aria-labelledby": current ? `${panelId}-${current.tab.tab_id}` : undefined })} id={panelId}>
       {/* The pages keep one place in the tree whether or not Chrome's band is shown: a band that gives up must not remount them. */}
       <div className={nativeBand ? "kernel-browser-native" : "kernel-browser-plain"} style={nativeBand ? native.box ?? { inset: 0 } : undefined}>
         {nativeBand ? <div className="kernel-browser-band-slot" style={native.box ? { height: native.band } : undefined}>
