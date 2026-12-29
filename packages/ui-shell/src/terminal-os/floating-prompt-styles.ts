@@ -130,16 +130,9 @@ export const floatingPromptStyles = `
   backdrop-filter: none;
   pointer-events: none;
 }
-/* Hidden & idle: visually tuck away .prompt-box while keeping the single PromptBar mounted. */
+/* Hidden & idle: hide .prompt-box completely (paired with inert) while keeping the single PromptBar mounted for NewRoomDialog/MachinePrompt. */
 .terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="false"] > .prompt-box {
-  position: fixed;
-  left: -9999px;
-  top: -9999px;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  opacity: 0;
-  pointer-events: none;
+  display: none;
 }
 .terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="false"] > .prompt-bar-note {
   position: fixed;
@@ -168,6 +161,9 @@ export const floatingPromptStyles = `
   background: var(--panel);
   box-shadow: var(--window-shadow) !important;
 }
+.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] > .prompt-box:focus-within {
+  border-color: var(--accent);
+}
 .terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] > .dictation-banner {
   position: fixed;
   left: var(--fp-left, 50%);
@@ -182,24 +178,38 @@ export const floatingPromptStyles = `
   color: var(--danger);
   font-weight: 500;
 }
-/* Floating control row: whole or not at all. Always show +, recipient, model+effort as words, mic, and send. */
+/* Floating control row: whole or not at all; long names end with an ellipsis while mic and send always stay whole. */
 .terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] .prompt-controls {
   gap: var(--size-4);
 }
 .terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] .prompt-controls-settings {
+  flex: 1 1 0;
+  min-width: 0;
   gap: var(--size-6);
   overflow: hidden;
 }
+.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] .prompt-toolbar {
+  flex: 0 0 auto;
+}
 .terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] .prompt-recipient {
   flex: 0 0 auto;
-  max-width: 10em;
+  min-width: 0;
+  max-width: 7.6em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--ink);
   font-weight: 600;
   padding-inline-start: 0;
 }
+.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"][data-desktop-floating-wide="true"] .prompt-recipient {
+  max-width: 12em;
+}
 .terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] .prompt-settings:not(.prompt-settings-new-room) {
   width: auto;
-  flex: 0 1 auto;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
 }
 .terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] .prompt-settings:not(.prompt-settings-new-room) .prompt-settings-full {
   position: static !important;
@@ -209,12 +219,30 @@ export const floatingPromptStyles = `
   flex-wrap: nowrap;
   align-items: center;
   gap: var(--size-4);
+  width: auto;
+  max-width: 100%;
   min-width: 0;
 }
 .terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] .prompt-settings:not(.prompt-settings-new-room) .prompt-settings-collapsed {
   display: none !important;
 }
-.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] .prompt-settings:not(.prompt-settings-new-room) :is(.prompt-setting-model, .prompt-setting-effort) {
+.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] .prompt-settings:not(.prompt-settings-new-room) .prompt-setting {
+  padding: 0 var(--size-4);
+  gap: var(--size-4);
+}
+.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] .prompt-settings:not(.prompt-settings-new-room) .prompt-setting-model {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] .prompt-settings:not(.prompt-settings-new-room) .prompt-setting-model > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] .prompt-settings:not(.prompt-settings-new-room) .prompt-setting-effort {
   flex: 0 0 auto;
   max-width: none;
 }
@@ -226,11 +254,12 @@ export const floatingPromptStyles = `
   display: none !important;
 }
 .terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"][data-desktop-floating-wide="true"] .prompt-setting-kernel {
-  flex: 0 0 auto;
-  max-width: none;
+  flex: 0 1 auto;
+  max-width: 9em;
+  overflow: hidden;
 }
-/* Hide idle read-aloud and live-talk buttons when narrow; keep them visible when active or once wide enough. */
-.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"][data-desktop-floating-wide="false"] .prompt-toolbar > [data-action="toggle-mute"]:not(.active),
+/* Hide idle read-aloud and live-talk buttons when narrow; keep read-aloud visible whenever unmuted, speaking, or its menu is open. */
+.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"][data-desktop-floating-wide="false"] .prompt-toolbar > [data-action="toggle-mute"].muted:not([data-speaking="true"]):not([aria-expanded="true"]),
 .terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"][data-desktop-floating-wide="false"] .prompt-toolbar > [data-action="toggle-voice-conversation"]:not(.active) {
   display: none;
 }

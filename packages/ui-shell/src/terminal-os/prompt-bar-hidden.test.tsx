@@ -189,3 +189,56 @@ test("row 2924: narrow floating + menu exposes Read aloud and Live talk, Escape 
   assert.equal(shell.doc.querySelector(".prompt-plus-menu"), null, "+ menu closed on Escape")
   assert.equal(shell.doc.activeElement, textarea, "Escape from + menu returns focus to textarea")
 })
+
+test("row 2924 round 2 breaks: inert hidden box, Escape/click-outside after send refusal, Alt+f guard, and unrelated dialog click-outside", async t => {
+  const storage = memoryStorage()
+  const shell = await startDesktop(t, { storage })
+  await shell.click("[data-action='hide-prompt-bar']")
+  const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const box = shell.doc.querySelector<HTMLElement>(".prompt-box")!
+  const textarea = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  const view = shell.doc.defaultView!
+
+  // Break 1: hidden-idle .prompt-box must be inert, and Escape on show-prompt-bar must NOT focus hidden textarea.
+  assert.equal(box.hasAttribute("inert") || box.inert === true, true, "hidden-idle .prompt-box must be inert")
+  const showBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='show-prompt-bar']")!
+  showBtn.focus()
+  await act(async () => {
+    showBtn.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
+  })
+  assert.notEqual(shell.doc.activeElement, textarea, "Escape on bottom-right restore button must not focus hidden textarea")
+
+  // Break 3: Alt+f never opens floating prompt; Option-composed accent 'é' does.
+  shell.doc.body.focus()
+  await shell.press({ key: "f", altKey: true })
+  assert.equal(bar.dataset.desktopFloating, "false", "Alt+f must not open floating prompt")
+  await shell.press({ key: "é", altKey: true })
+  assert.equal(bar.dataset.desktopFloating, "true", "Option-composed accent opens floating prompt")
+  assert.equal(textarea.value, "é")
+
+  // Break 5: clicking an unrelated non-modal dialog (e.g. Calendar popover / Browser window) closes floating prompt.
+  const externalDialog = shell.doc.createElement("div")
+  externalDialog.setAttribute("role", "dialog")
+  shell.doc.body.append(externalDialog)
+  await act(async () => {
+    externalDialog.dispatchEvent(new view.MouseEvent("pointerdown", { bubbles: true, cancelable: true }))
+  })
+  assert.equal(bar.dataset.desktopFloating, "false", "clicking unrelated [role=dialog] must close floating prompt")
+  externalDialog.remove()
+
+  // Break 2: refused send keeps keyboard focus on textarea, AND Escape dismisses while keeping draft.
+  shell.kernel.submitRefusal = "Machine offline. Retry when it reconnects."
+  await shell.press({ key: "!" })
+  await act(async () => {
+    textarea.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
+    await new Promise(resolve => setTimeout(resolve, 25))
+  })
+  assert.equal(bar.dataset.desktopFloating, "true")
+  assert.equal(shell.doc.activeElement, textarea, "refused send must keep keyboard focus in textarea")
+  assert.ok(shell.doc.querySelector("[data-prompt-send-error]"))
+  await act(async () => {
+    textarea.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
+  })
+  assert.equal(bar.dataset.desktopFloating, "false", "Escape must close floating prompt after send refusal")
+  assert.equal(textarea.value, "é!", "draft stays kept after dismissing send refusal")
+})

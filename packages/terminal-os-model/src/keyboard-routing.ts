@@ -106,6 +106,8 @@ export function shouldFocusPromptForKey(event: KeyFacts, activeElement: FocusedE
   const key = event.key || ""
   if (key === " " && blocksSpaceForPrompt(activeElement)) return false
   if (event.metaKey || event.ctrlKey) return !event.altKey && (key === "v" || key === "V")
+  // Break 3: bare Alt+letter on Linux/Windows never opens the prompt; macOS Option dead keys and non-ASCII composed accents still write.
+  if (event.altKey) return key === "Dead" || (key.length === 1 && key.charCodeAt(0) > 127)
   if (hiddenEmpty && (key === "Backspace" || key === "Delete")) return false
   return key.length === 1 || key === "Backspace" || key === "Delete" || key === "Dead" || key === "Process"
 }

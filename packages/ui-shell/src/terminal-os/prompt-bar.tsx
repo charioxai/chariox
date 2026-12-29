@@ -1299,26 +1299,39 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const voiceOrDictationActiveRef = useRef(false)
   voiceOrDictationActiveRef.current = dictationLive || voiceConversationActive || Boolean(unlockedTalkRunning)
   useEffect(() => { setSendRefusalNote(null) }, [id])
+  const previousFocusRef = useRef<HTMLElement | null>(null)
   const openDesktopFloating = useCallback(() => {
     if (!desktopHiddenRef.current) return
     if (!floatingOpenRef.current) {
       const barEl = phoneRouteRef.current.bar.current
       const doc = barEl?.ownerDocument ?? document
+      const active = doc.activeElement as HTMLElement | null
+      if (active && !promptBox.current?.contains(active)) previousFocusRef.current = active
       const focusedEl = doc.querySelector<HTMLElement>(".window-frame.focused") ?? doc.querySelector<HTMLElement>(".desktop")
       const r = focusedEl?.getBoundingClientRect()
       const focusedWindow = r && r.width > 0 && r.height > 0 ? { left: r.left, top: r.top, width: r.width, height: r.height } : null
       const pointer = pointerRef.current.inside ? { x: pointerRef.current.x, y: pointerRef.current.y } : null
       setFloatingAnchor({ pointer, focusedWindow })
+      floatingOpenRef.current = true
       setFloatingOpen(true)
     }
   }, [])
   const openDesktopFloatingRef = useRef(openDesktopFloating)
   openDesktopFloatingRef.current = openDesktopFloating
-  const closeDesktopFloating = useCallback(() => {
+  const closeDesktopFloating = useCallback((restoreFocus = true) => {
+    floatingOpenRef.current = false
     setFloatingOpen(false)
     setFloatingAnchor(null)
+    setSendRefusalNote(null)
+    const prev = previousFocusRef.current
+    previousFocusRef.current = null
     if (input.current && input.current.ownerDocument.activeElement === input.current) {
-      input.current.blur()
+      if (restoreFocus && prev && prev.isConnected && prev !== input.current.ownerDocument.body && !promptBox.current?.contains(prev)) {
+        prev.focus()
+      }
+      if (input.current.ownerDocument.activeElement === input.current) {
+        input.current.blur()
+      }
     }
   }, [])
   useEffect(() => {
@@ -1358,19 +1371,19 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       const el = node && typeof (node as Element).closest === "function" ? (node as Element) : null
       if (!el) return false
       if (promptBox.current?.contains(el)) return true
-      return Boolean(el.closest(".prompt-plus-menu, .provider-menu, .skill-picker-menu, .dictation-banner, [data-action='show-prompt-bar'], .agent-option-submenu, .model-chooser-menu, [data-screenshot-overlay], .screenshot-capture-overlay, [data-notes-overlay], .notes-overlay, dialog[open], [role='dialog']"))
+      return Boolean(el.closest(".prompt-plus-menu, .provider-menu, .skill-picker-menu, .dictation-banner, [data-action='show-prompt-bar'], .agent-option-submenu, .model-chooser-menu, [data-screenshot-overlay], .screenshot-capture-overlay, [data-notes-overlay], .notes-overlay, [data-prompt-owned-dialog]"))
     }
     const onOutsidePointerDown = (event: PointerEvent) => {
       if (voiceOrDictationActiveRef.current) return
       if (isInsidePromptOverlay(event.target)) return
-      closeDesktopFloating()
+      closeDesktopFloating(false)
     }
     const onFocusIn = (event: FocusEvent) => {
       if (voiceOrDictationActiveRef.current) return
       if (isInsidePromptOverlay(event.target)) return
       const el = event.target as HTMLElement | null
       if (el && (el.matches("input, textarea, select, iframe") || el.isContentEditable || el.closest("[data-room-browser], [data-room-browser-pages], .kernel-browser-window, [data-room-bound-page], .xterm, [data-room-terminal], [data-room-terminal-screen], .terminal-screen, [data-notes-overlay], .notes-overlay, [role=textbox], [role=searchbox], [role=combobox], [role=spinbutton]"))) {
-        closeDesktopFloating()
+        closeDesktopFloating(false)
       }
     }
     doc.addEventListener("pointerdown", onOutsidePointerDown, true)
@@ -1421,8 +1434,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         element.focus()
         return
       }
-      // Insert the first typed character synchronously (including macOS Option-composed printable accents) so fast typing never drops letters.
-      if (!event.ctrlKey && !event.metaKey && !event.isComposing && key.length === 1) {
+      // Insert the first typed character synchronously (including macOS Option-composed non-ASCII accents; bare Alt+letter blocked in shouldFocusPromptForKey) so fast typing never drops letters.
+      if (!event.ctrlKey && !event.metaKey && (!event.altKey || key.charCodeAt(0) > 127) && !event.isComposing && key.length === 1) {
         event.preventDefault()
         element.focus()
         const start = element.selectionStart ?? element.value.length
@@ -1522,9 +1535,25 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       const empty = !now.text && now.attachments.length === 0
       put(key, empty ? sent : { text: [sent.text, now.text].filter(Boolean).join("\n\n"), attachments: [...sent.attachments, ...now.attachments] })
     }
+    const showFloatingSendRefusal = (reason: string) => {
+      if (!desktopHiddenRef.current) return
+      flushSync(() => {
+        setSendRefusalNote(reason)
+        openDesktopFloatingRef.current()
+      })
+      input.current?.focus()
+    }
     if (targetKernel && targetAway && (targetAway.state === "offline" || targetAway.state === "unreachable" || targetAway.state === "access-expired" || targetAway.state === "needs-update")) {
       restoreEarly()
       const cause = promptFailureCause(targetAway, undefined)
+      const awayMessage = targetAway.state === "offline"
+        ? `${targetKernel.name} is offline. Your draft is kept; try again when it reconnects.`
+        : targetAway.state === "unreachable"
+          ? `Cannot reach ${targetKernel.name}. Your draft is kept; try again.`
+          : targetAway.state === "access-expired"
+            ? `Access to ${targetKernel.name} expired. Renew access and try again.`
+            : `${targetKernel.name} needs an update before sending.`
+      showFloatingSendRefusal(awayMessage)
       if (targetAgent) navigator.prompts.fail({ agent: targetAgent, action: "send", cause, kernelName: targetKernel.name })
       else if (target.kind === "workflowNode") notify(await workflowSendFailureNotice(targetKernel.name, cause))
       return
@@ -1542,6 +1571,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       if (!held.unavailable) {
         // Nothing was sent, so the draft stays; the pane says so, like any prompt that did not go, and Try again sends it as it is now.
         restoreEarly()
+        showFloatingSendRefusal("Browser storage is full. Your draft is kept; free space and try again.")
         if (targetAgent && targetKernel) navigator.prompts.fail({ agent: targetAgent, action: "send", cause: { kind: "unsaved" }, kernelName: targetKernel.name, retry: () => { void sendLatest.current() } })
         else notify(await workflowSendFailureNotice(targetKernel?.name ?? "", { kind: "unsaved" }))
         return
@@ -1624,10 +1654,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       put(key, replaceDraft ? sent : { text: [first.text, second.text].filter(Boolean).join("\n\n"), attachments: [...first.attachments, ...second.attachments] })
       restoredAt.current.set(key, draftEdits.current.get(key) ?? 0)
       const reasonText = error instanceof Error && error.message.trim() ? error.message.trim() : "Could not send. Your draft is kept; try again."
-      if (desktopHiddenRef.current) {
-        setSendRefusalNote(reasonText)
-        openDesktopFloatingRef.current()
-      }
+      showFloatingSendRefusal(reasonText)
       reportUiError("prompt-bar.send", error)
       // A Workflow node has no agent pane notice of its own, so a refused send reports once here instead of returning silently.
       if (target.kind === "workflowNode") {
@@ -2345,7 +2372,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     view.addEventListener("resize", updatePosition)
     return () => view.removeEventListener("resize", updatePosition)
   }, [desktopFloating, floatingAnchor, displayedText, hasAttachments, dictationLive, voiceConversationActive, promptBannerProblem, sendRefusalNote, panel, phone.bar])
-  return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); if (panel) { setPanel(null); input.current?.focus() } else if (desktopFloating) { closeDesktopFloating() } else { setPanel(null); input.current?.focus() } } }} data-prompt-bar data-desktop-hidden={desktopHidden ? "true" : undefined} data-desktop-floating={desktopHidden ? String(desktopFloating) : undefined} data-desktop-floating-wide={desktopFloating ? String(floatingWide) : undefined} data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictationLive ? "true" : undefined} data-unlocked-talk={unlockedTalkRunning && unlockedTalk ? unlockedTalk.talk.state : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
+  return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); if (panel) { setPanel(null); if (!desktopHidden || desktopFloating) input.current?.focus() } else if (desktopFloating) { closeDesktopFloating(true) } else if (!desktopHidden) { setPanel(null); input.current?.focus() } } }} data-prompt-bar data-desktop-hidden={desktopHidden ? "true" : undefined} data-desktop-floating={desktopHidden ? String(desktopFloating) : undefined} data-desktop-floating-wide={desktopFloating ? String(floatingWide) : undefined} data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictationLive ? "true" : undefined} data-unlocked-talk={unlockedTalkRunning && unlockedTalk ? unlockedTalk.talk.state : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
     onTouchStartCapture={event => {
       if (!compact) return
       const targetEl = event.target as Element | null
@@ -2464,6 +2491,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     <div
       ref={promptBox}
       className={`prompt-box${keyboardFocus ? " keyboard-focus" : ""}`}
+      inert={desktopHidden && !desktopFloating ? true : undefined}
       onPointerDown={event => {
         if (!event.currentTarget.contains(event.target as Node | null)) return
         if ((event.target as Element | null)?.closest("textarea, input, [data-prompt-resize-handle]")) return

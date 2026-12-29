@@ -75,4 +75,10 @@ test("row 2924: five live leaks and non-prompt controls never hijack keys to the
   // IME Process & Dead keys still target the prompt outside protected surfaces.
   assert.equal(shouldFocusPromptForKey({ key: "Process" }, { tagName: "DIV" }), true)
   assert.equal(shouldFocusPromptForKey({ key: "Dead" }, { tagName: "DIV" }), true)
+
+  // Break 3: bare Alt+letter (Linux/Windows) never opens prompt; macOS Option non-ASCII accents & Dead keys still work.
+  assert.equal(shouldFocusPromptForKey({ key: "f", altKey: true }, { tagName: "BODY" }), false, "Alt+f must not open prompt")
+  assert.equal(shouldFocusPromptForKey({ key: "x", altKey: true }, { tagName: "BODY" }), false, "Alt+x must not open prompt")
+  assert.equal(shouldFocusPromptForKey({ key: "é", altKey: true }, { tagName: "BODY" }), true, "Option-composed accent still writes")
+  assert.equal(shouldFocusPromptForKey({ key: "Dead", altKey: true }, { tagName: "BODY" }), true, "Option dead key still focuses for composition")
 })
