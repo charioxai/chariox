@@ -783,3 +783,113 @@ async fn adopted_process_identity_blocks_missing_or_reused_pid() {
         .expect("wait on stopped child");
     assert!(!status.success() || status.code().is_some());
 }
+
+#[test]
+fn inspect_start_and_endpoint_registration_preserve_recovery_intent_and_process_identity() {
+    let mut publication = crate::session::WorkflowPublicationDefinition::new(
+        "pub-recover-intent",
+        "session-1",
+        "wf-1",
+        "ep-1",
+        None,
+        Some("public".to_string()),
+        "ingress",
+        Some("/".to_string()),
+        vec!["GET".to_string()],
+        None,
+        None,
+        None,
+        None,
+        Some("async".to_string()),
+        None,
+        None,
+        "owner-1",
+    );
+    let initial = super::publication_runtime_deployment_metadata(
+        "running",
+        "127.0.0.1",
+        4123,
+        Some("http://127.0.0.1:4123/"),
+        "ws://127.0.0.1:43118",
+        Some(4242),
+        Some("4242:100:boot-1:pid:[4026531836]"),
+        None,
+    );
+    publication.mark_runtime_status(
+        "running",
+        Some(Some("http://127.0.0.1:4123/".to_string())),
+        Some(initial),
+    );
+    let running = super::RunningPublicationRuntime {
+        process_id: Some(4242),
+        process_identity: Some("4242:100:boot-1:pid:[4026531836]".to_string()),
+        host: "127.0.0.1".to_string(),
+        port: 4123,
+        local_url: Some("http://127.0.0.1:4123/".to_string()),
+    };
+
+    // Inspect and repeat Start must keep desired_state=running and process_identity.
+    for force_running_intent in [false, true] {
+        let refreshed = super::running_publication_runtime_metadata(
+            &publication,
+            &running,
+            force_running_intent,
+        );
+        publication.mark_runtime_status(
+            "running",
+            Some(Some("http://127.0.0.1:4123/".to_string())),
+            Some(refreshed),
+        );
+        assert_eq!(
+            publication
+                .deployment()
+                .and_then(|d| d.get("desired_state"))
+                .and_then(serde_json::Value::as_str),
+            Some("running")
+        );
+        assert_eq!(
+            publication
+                .deployment()
+                .and_then(|d| d.get("process_identity"))
+                .and_then(serde_json::Value::as_str),
+            Some("4242:100:boot-1:pid:[4026531836]")
+        );
+    }
+
+    // Periodic endpoint registration changes `kind` to "local" or "tunnel"; recovery intent
+    // and process identity must remain intact so exit reconciliation and restart recovery work.
+    for kind in ["local", "tunnel"] {
+        let mut endpoint_deployment = publication
+            .deployment()
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap();
+        endpoint_deployment.insert("kind".to_string(), serde_json::json!(kind));
+        endpoint_deployment.insert(
+            "url".to_string(),
+            serde_json::json!("http://127.0.0.1:4123/"),
+        );
+        endpoint_deployment.insert(
+            "local_url".to_string(),
+            serde_json::json!("http://127.0.0.1:4123/"),
+        );
+        publication.mark_served(
+            "running",
+            "http://127.0.0.1:4123/",
+            serde_json::Value::Object(endpoint_deployment),
+        );
+        assert!(
+            super::local_publication_wants_running(&publication),
+            "publication must still want running after Inspect + Start + endpoint registration ({kind})"
+        );
+        assert_eq!(
+            super::saved_local_publication_endpoint(&publication),
+            (
+                "127.0.0.1".to_string(),
+                Some(4123),
+                Some(4242),
+                Some("4242:100:boot-1:pid:[4026531836]".to_string()),
+            )
+        );
+    }
+}

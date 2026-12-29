@@ -864,6 +864,50 @@ fn published_workflows_recover_across_real_kernel_restart() {
             .unwrap();
         assert_ne!(port_on, port_taken);
 
+        // Exercise Inspect -> repeat Start -> RegisterWorkflowPublicationEndpoint (changing
+        // deployment.kind to "local", as the real server does every 60s) before persisting
+        // session state via pub_off, proving desired_state and process_identity survive.
+        request(
+            &mut socket1,
+            json!({"ControlWorkflowPublicationRuntime": {
+                "session_id": session_id,
+                "publication_ref": pub_on,
+                "action": "inspect"
+            }}),
+        )
+        .await
+        .expect("inspect running pub_on");
+        request(
+            &mut socket1,
+            json!({"ControlWorkflowPublicationRuntime": {
+                "session_id": session_id,
+                "publication_ref": pub_on,
+                "action": "start",
+                "host": "127.0.0.1"
+            }}),
+        )
+        .await
+        .expect("repeat start running pub_on");
+        let registered = request(
+            &mut socket1,
+            json!({"RegisterWorkflowPublicationEndpoint": {
+                "session_id": session_id,
+                "publication_ref": pub_on,
+                "local_url": url_on
+            }}),
+        )
+        .await
+        .expect("register endpoint on running pub_on");
+        let reg_deployment = &registered["WorkflowPublicationEndpointRegistered"]["publication"]["deployment"];
+        assert_eq!(reg_deployment["kind"].as_str(), Some("local"));
+        assert_eq!(reg_deployment["desired_state"].as_str(), Some("running"));
+        assert!(
+            reg_deployment["process_identity"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()),
+            "endpoint registration after Inspect/Start must keep process_identity: {reg_deployment}"
+        );
+
         request(
             &mut socket1,
             json!({"ControlWorkflowPublicationRuntime": {
@@ -1037,6 +1081,50 @@ fn published_workflows_recover_across_real_kernel_restart() {
             .and_then(|health| health["pid"].as_u64())
             .and_then(|pid| u32::try_from(pid).ok())
             .expect("surviving gateway PID from /health");
+        // Inspect -> repeat Start -> RegisterWorkflowPublicationEndpoint before stopping
+        // pub_taken (which persists session state) so survival adoption is tested with the
+        // exact post-refresh deployment metadata (kind="local", preserved process_identity).
+        request(
+            &mut socket4,
+            json!({"ControlWorkflowPublicationRuntime": {
+                "session_id": session_id,
+                "publication_ref": pub_on,
+                "action": "inspect"
+            }}),
+        )
+        .await
+        .expect("inspect surviving pub_on");
+        request(
+            &mut socket4,
+            json!({"ControlWorkflowPublicationRuntime": {
+                "session_id": session_id,
+                "publication_ref": pub_on,
+                "action": "start",
+                "host": "127.0.0.1"
+            }}),
+        )
+        .await
+        .expect("repeat start surviving pub_on");
+        let reg4 = request(
+            &mut socket4,
+            json!({"RegisterWorkflowPublicationEndpoint": {
+                "session_id": session_id,
+                "publication_ref": pub_on,
+                "local_url": url_on
+            }}),
+        )
+        .await
+        .expect("register endpoint on surviving pub_on");
+        assert_eq!(
+            reg4["WorkflowPublicationEndpointRegistered"]["publication"]["deployment"]["kind"]
+                .as_str(),
+            Some("local")
+        );
+        assert_eq!(
+            reg4["WorkflowPublicationEndpointRegistered"]["publication"]["deployment"]["desired_state"]
+                .as_str(),
+            Some("running")
+        );
         // Stop pub_taken before stopping kernel #4 so only pub_on stays alive as the survivor.
         let _ = request(
             &mut socket4,

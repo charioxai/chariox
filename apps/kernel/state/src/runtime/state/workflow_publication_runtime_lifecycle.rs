@@ -445,7 +445,7 @@ pub async fn reconcile_bound_workflow_publication_runtimes(runtime_state: &Kerne
     reconcile_local_workflow_publication_runtimes(runtime_state, now_ms).await;
 }
 
-fn local_publication_wants_running(publication: &WorkflowPublicationDefinition) -> bool {
+pub fn local_publication_wants_running(publication: &WorkflowPublicationDefinition) -> bool {
     if !publication.enabled()
         || is_deployment_copy(publication)
         || publication_deployment_binding(publication).is_some()
@@ -470,7 +470,7 @@ fn local_publication_wants_running(publication: &WorkflowPublicationDefinition) 
         )
 }
 
-fn saved_local_publication_endpoint(
+pub fn saved_local_publication_endpoint(
     publication: &WorkflowPublicationDefinition,
 ) -> (String, Option<u16>, Option<u32>, Option<String>) {
     let deployment = publication.deployment();
@@ -959,17 +959,10 @@ pub async fn inspect_publication_runtime(
             publication.id(),
             "running",
             Some(local_url.clone()),
-            Some(publication_runtime_metadata_preserving_binding(
+            Some(running_publication_runtime_metadata(
                 &publication,
-                serde_json::json!({
-                    "kind": "local_runtime",
-                    "status": "running",
-                    "host": process.host,
-                    "port": process.port,
-                    "local_url": process.local_url,
-                    "process_id": process.process_id,
-                    "package_root": serde_json::Value::Null,
-                }),
+                process,
+                false,
             )),
         )?
     } else if publication.status() == Some("error") || publication.runtime_last_error().is_some() {
@@ -1141,17 +1134,10 @@ pub async fn start_publication_runtime_claimed(
             publication.id(),
             "running",
             None,
-            Some(publication_runtime_metadata_preserving_binding(
+            Some(running_publication_runtime_metadata(
                 &publication,
-                serde_json::json!({
-                    "kind": "local_runtime",
-                    "status": "running",
-                    "host": existing.host,
-                    "port": existing.port,
-                    "local_url": existing.local_url,
-                    "process_id": existing.process_id,
-                    "package_root": serde_json::Value::Null,
-                }),
+                &existing,
+                true,
             )),
         )?;
         let open_url = refreshed.open_url().map(str::to_string);
@@ -1997,6 +1983,44 @@ pub fn mark_publication_runtime_status(
     Ok(updated)
 }
 
+pub fn running_publication_runtime_metadata(
+    publication: &WorkflowPublicationDefinition,
+    process: &RunningPublicationRuntime,
+    force_running_intent: bool,
+) -> serde_json::Value {
+    let desired_state = if force_running_intent || !stop_intended(publication) {
+        "running"
+    } else {
+        "stopped"
+    };
+    let process_identity = process.process_identity.clone().or_else(|| {
+        publication
+            .deployment()
+            .and_then(|deployment| deployment.get("process_identity"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    });
+    let mut metadata = publication_runtime_metadata_preserving_binding(
+        publication,
+        serde_json::json!({
+            "kind": "local_runtime",
+            "status": "running",
+            "desired_state": desired_state,
+            "host": process.host,
+            "port": process.port,
+            "local_url": process.local_url,
+            "process_id": process.process_id,
+            "package_root": serde_json::Value::Null,
+        }),
+    );
+    if let Some(identity) = process_identity {
+        metadata["process_identity"] = serde_json::json!(identity);
+    }
+    metadata
+}
+
 pub fn publication_runtime_metadata_preserving_binding(
     publication: &WorkflowPublicationDefinition,
     mut metadata: serde_json::Value,
@@ -2717,6 +2741,7 @@ pub fn launched_publication_runtime_message(no_ingress: bool) -> &'static str {
 #[derive(Clone)]
 pub struct RunningPublicationRuntime {
     pub process_id: Option<u32>,
+    pub process_identity: Option<String>,
     pub host: String,
     pub port: u16,
     pub local_url: Option<String>,
@@ -2821,6 +2846,7 @@ impl WorkflowPublicationRuntimeProcessStore {
                 }
                 return Ok(Some(RunningPublicationRuntime {
                     process_id: process.process_id,
+                    process_identity: process.process_identity.clone(),
                     host: process.host.clone(),
                     port: process.port,
                     local_url: process.local_url.clone(),
@@ -2852,6 +2878,7 @@ impl WorkflowPublicationRuntimeProcessStore {
         }
         Ok(Some(RunningPublicationRuntime {
             process_id,
+            process_identity,
             host,
             port,
             local_url,
