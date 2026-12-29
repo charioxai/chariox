@@ -118,9 +118,15 @@ impl crate::app::NativePromptHandoffPolicy for KernelRuntimeOwnedState {
         Ok(None)
     }
 
-    fn accepted(&self, session_id: &str, agent_id: &str, run_id: &str) -> Result<(), DaemonError> {
+    fn accepted(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        run_id: &str,
+        prompt_id: Option<&str>,
+    ) -> Result<(), DaemonError> {
         let run = self.ensure_provider_run_in_session(session_id, run_id)?;
-        self.consume_pending_context_handoff(session_id, agent_id, &run);
+        self.consume_pending_context_handoff(session_id, agent_id, prompt_id, &run);
         Ok(())
     }
 

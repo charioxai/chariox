@@ -53,9 +53,12 @@ async fn compacted_native_session_recovers_omitted_records_after_fresh_kernel_bo
     assert!(handoff
         .render_hidden(24_000)
         .contains("Durable Amber Ledger"));
-    restarted
-        .owned
-        .consume_pending_context_handoff(&session_id, &agent_id, &target);
+    restarted.owned.consume_pending_context_handoff(
+        &session_id,
+        &agent_id,
+        Some("after-restart-turn"),
+        &target,
+    );
     assert!(
         restarted
             .owned

@@ -4898,7 +4898,7 @@ mod skill_hook_fakes {
         ) -> Result<Option<crate::session::PromptQueueItem>, DaemonError> {
             Ok(None)
         }
-        fn accepted(&self, _: &str, _: &str, _: &str) -> Result<(), DaemonError> {
+        fn accepted(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Result<(), DaemonError> {
             Ok(())
         }
         fn note_turn_work(&self, _: &str, _: Option<&str>) {}
@@ -4956,7 +4956,7 @@ mod skill_hook_fakes {
         ) -> Result<Option<crate::session::PromptQueueItem>, DaemonError> {
             PassthroughPolicy.rejected(session_id, agent_id, run_id, prompt_id)
         }
-        fn accepted(&self, _: &str, _: &str, _: &str) -> Result<(), DaemonError> {
+        fn accepted(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Result<(), DaemonError> {
             self.accepted
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())

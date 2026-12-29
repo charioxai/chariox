@@ -1275,6 +1275,7 @@ impl KernelRuntimeState {
             owned.consume_pending_context_handoff(
                 &dispatch.session_id,
                 &dispatch.agent_id,
+                Some(&dispatch.prompt_id),
                 &provider_run,
             );
             if !dispatch.steering {

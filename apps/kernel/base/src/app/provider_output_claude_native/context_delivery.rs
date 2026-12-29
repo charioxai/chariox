@@ -260,7 +260,7 @@ impl ProviderOutputClaudeNativeBridge<'_> {
         // dispatch consumed the handoff for, so the acceptance must.
         if !pending.managed || pending.typed_redirect {
             if let Some(policy) = self.prompt_handoff {
-                policy.accepted(session_id, agent_id, run_id)?;
+                policy.accepted(session_id, agent_id, run_id, Some(prompt_id))?;
             }
         }
         let _ = fs::remove_file(format!("{context_file}.context-delivery"));
