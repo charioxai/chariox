@@ -10663,3 +10663,69 @@ test('smooth-wheel step 2: scroll custom-property style ops skip font refresh wh
   mirror.register(stream, { ops: [{ op: 'attr', id: 'n12', name: 'style', value: "--brand-font: 'Display'" }], resources: [] });
   assert.equal(stream.fontsDirty, true, 'register() must set fontsDirty true when a font custom property changes');
 });
+
+test('smooth-wheel step 3: Mirror2.next preserves direct video leases during page_wheel scroll and custom-property-only style ops', async () => {
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const tab = { tab_id: 'tab-1', target_id: 'tgt-1', document_id: 'doc-1', url: 'https://example.test/' };
+  const world = { connection, sessionId: 's1', ref: 'm', frame: { id: 'f1', loaderId: 'doc-1', url: 'https://example.test/' } };
+  const stream = {
+    id: 'sub-3', wire: 2, tab_id: 'tab-1', document_id: 'doc-1', policy: 'none',
+    world, issued: 5, acked: 5, resetAt: 1, bulkSeq: 0, pageWheel: true, fallback: null, hurry: 0, chain: Promise.resolve(),
+    resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), identity: new Map(), introduced: new Map([['n1', 1], ['n2', 1]]),
+    ownScrolls: new Map(), reconciledScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    regionRecords: new Map([['n1', { parent: null, kind: 'element', foreign: false, children: new Set(['n2']) }], ['n2', { parent: 'n1', kind: 'tile', foreign: false, children: new Set() }]]),
+    deferredSheets: [], fullPending: 0, deferredAt: 0,
+    header: { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'true', media_playing: 'false' },
+    sentScroll: [0, 0], pageScroll: '[0,0]', tileKeys: 'n2', tilesAt: Date.now(), tilesPending: false, hasOpaque: true, scrollTilesPending: false,
+    inputAt: 0, movedAt: 0, scrollInputAt: 0, pageWheelScrollAt: Date.now(), pageWheelDeferSince: Date.now(),
+  };
+  const endScrollCalls = [], endNodeCalls = [];
+  let revalidateCalls = 0;
+  const service = { require: () => stream, assertWebTab: () => {}, streams: new Map([['sub-3', stream]]) };
+  const host = {
+    protection: 'none', generation: 1, tabs: new Map([['tab-1', tab]]), scales: new Map([['tab-1', 1]]),
+    displayTarget: async () => tab, mirrorTarget: async () => tab, pageSize: () => ({ width: 1280, height: 720 }),
+    browser: { connection, documentIdsByTarget: new Map([['tgt-1', 'doc-1']]), sessionsByTarget: new Map([['tgt-1', 's1']]) },
+  };
+  const mirror = new Mirror2({ ...service, host });
+  stream.layoutKey = mirror.layoutKey('tab-1');
+  mirror.world = async () => world; mirror.encode = async (_s, p) => p;
+  mirror.syncScriptFonts = async () => {}; mirror.protectTargets = async () => {};
+  mirror.askWheelBackground = () => {}; mirror.markClosedHosts = async () => false;
+  mirror.frames = { drain: async () => ({ ops: [], sheetOps: [], resources: [], changed: [] }), project: (_s, d) => d, hasPendingSheets: () => false };
+  mirror.tiles = async () => []; mirror.viewerOps = (_s, o) => o;
+  mirror.regions = {
+    record() {}, noteAttrNodes() {},
+    endDirectLeases: (_s, scrollerId = null, opts) => endScrollCalls.push({ scrollerId, opts }),
+    endDirectLeasesForNodes: (_s, ids, opts) => endNodeCalls.push({ ids: [...ids], opts }),
+    revalidateStreamLeases: () => { revalidateCalls++; return true; },
+  };
+
+  let deltaOps = [{ op: 'attr', id: 'n1', name: 'style', value: '--element-scroll-progress: 0.4321' }];
+  let nextScrollY = 180;
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.drain(') || expr.includes('.waitDrain(')) {
+      return {
+        snapshot_complete: true, ops: deltaOps, changed: [], resources: [], sheets: [],
+        scroll: [0, nextScrollY], focused: null, focus_visible: false, selection: null,
+        fragment: null, font_failures: [], loaded: 0, opaque: true, pressed: 0,
+      };
+    }
+    return null;
+  };
+
+  // 1. Scroll tick + custom-property-only style on ancestor n1 during active page_wheel scroll:
+  // keeps attrSequence and revalidateStreamLeases active while preserving direct video leases via preserveDirectVideo.
+  const pkt1 = await mirror.next(stream, { subscription_id: 'sub-3', generation: 1, after_sequence: 5, wait_ms: 50 }, 'owner');
+  assert.deepEqual(endScrollCalls, [{ scrollerId: null, opts: { preserveDirectVideo: true } }], 'page_wheel scroll preserves direct video leases');
+  assert.deepEqual(endNodeCalls, [{ ids: ['n1'], opts: { preserveDirectVideo: true } }], 'custom-property-only style op uses preserveDirectVideo for endDirectLeasesForNodes');
+  assert.equal(revalidateCalls, 1, 'revalidateStreamLeases still runs so XShm crops follow and clip/distortion changes retire');
+  assert.ok(stream.attrSequence.get('n1') > 0, 'attrSequence stays updated for CSS-variable-driven styles');
+
+  // 2. Real layout style change on ancestor n1 MUST call unconditional endDirectLeasesForNodes (no preserveDirectVideo).
+  deltaOps = [{ op: 'attr', id: 'n1', name: 'style', value: 'display: none' }];
+  nextScrollY = 180;
+  await mirror.next(stream, { subscription_id: 'sub-3', generation: 1, after_sequence: pkt1.sequence, wait_ms: 50 }, 'owner');
+  assert.deepEqual(endNodeCalls.at(-1), { ids: ['n1'], opts: undefined }, 'real style change calls unconditional endDirectLeasesForNodes');
+  assert.equal(revalidateCalls, 2, 'real style change calls revalidateStreamLeases');
+});

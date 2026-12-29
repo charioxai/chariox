@@ -40,7 +40,7 @@ const MIRROR_CHORDS = new Map([
   ['Ctrl+Shift+Enter', { key: 'Enter', modifiers: 10 }],
   ...['7', '8', '9', ',', '.'].map(token => [`Ctrl+Shift+${token}`, { key: token, modifiers: 10 }]),
 ]);
-import { Mirror2Regions, packetAffectsRegionLayout } from './kernel-browser-mirror2-regions.mjs';
+import { Mirror2Regions, packetAffectsRegionLayout, styleAttrOnlyCustomProps } from './kernel-browser-mirror2-regions.mjs';
 import { FontSubsets, needsFontGlyphs } from './kernel-browser-font-subset.mjs';
 
 const NON_GLYPH_ATTRS = new Set([
@@ -1936,9 +1936,10 @@ export class Mirror2 {
           const scrollNow = Date.now();
           stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
           stream.movedAt = scrollNow;
-          if (this.pageWheelScrolling(stream, scrollNow)) stream.pageWheelScrollAt = scrollNow;
+          const pageWheelActive = this.pageWheelScrolling(stream, scrollNow);
+          if (pageWheelActive) stream.pageWheelScrollAt = scrollNow;
           if (stream.hasOpaque) stream.scrollTilesPending = true;
-          this.regions?.endDirectLeases?.(stream);
+          this.regions?.endDirectLeases?.(stream, null, pageWheelActive ? { preserveDirectVideo: true } : undefined);
         }
       }
       for (const op of delta.ops) {
@@ -2276,16 +2277,19 @@ export class Mirror2 {
     // Keep attrSequence tracking every attr op for region steadiness; clickSequence tracks only
     // morphs and semantic target attributes so hover/tooltip churn does not refuse clicks.
     // Row 1106: layout-affecting attribute changes (and morphs) on a region or its ancestors revalidate its lease.
-    const layoutChangedIds = [], attrChangedIds = [];
+    const layoutChangedIds = [], customVarStyleIds = [], attrChangedIds = [];
     for (const op of packet.ops ?? []) {
       if (op.op !== 'attr') continue;
       stream.attrSequence.set(op.id, sequence);
       attrChangedIds.push(op.id);
-      if (op.name === 'style' || op.name === 'class' || op.name === 'hidden' || op.name === 'open' || op.name === 'width' || op.name === 'height') layoutChangedIds.push(op.id);
+      if (op.name === 'style' && styleAttrOnlyCustomProps(op.value)) customVarStyleIds.push(op.id);
+      else if (op.name === 'style' || op.name === 'class' || op.name === 'hidden' || op.name === 'open' || op.name === 'width' || op.name === 'height') layoutChangedIds.push(op.id);
     }
     if (!reset) {
       for (const id of source?.changed ?? []) { stream.attrSequence.set(id, sequence); attrChangedIds.push(id); layoutChangedIds.push(id); }
       if (layoutChangedIds.length) this.regions?.endDirectLeasesForNodes?.(stream, layoutChangedIds);
+      const softIds = customVarStyleIds.filter(id => !layoutChangedIds.includes(id));
+      if (softIds.length) this.regions?.endDirectLeasesForNodes?.(stream, softIds, { preserveDirectVideo: true });
     }
     const clickSequence = stream.clickSequence ??= new Map();
     for (const id of [...(packet.ops ?? []).filter(op => op.op === 'attr' && !POINTER_COSMETIC_ATTR(op.name)).map(op => op.id), ...(reset ? [] : source?.changed ?? [])]) clickSequence.set(id, sequence);

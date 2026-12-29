@@ -50,8 +50,42 @@ function regionInSubtree(stream, scrollerId, regionId) {
   return false;
 }
 const LAYOUT_REGION_ATTRS = new Set(['style', 'class', 'hidden', 'open', 'width', 'height', 'dir']);
-// Layout-affecting DOM/style mutations (including sibling banner collapses or CSS edits) can shift an active region's
-// on-screen crop box without mutating the region node itself or scrolling the page.
+// True when an inline style attribute sets only CSS custom properties (--*), e.g. per-scroll progress variables.
+export function styleAttrOnlyCustomProps(value) {
+  if (typeof value !== 'string') return false;
+  const text = value.replace(/\/\*[\s\S]*?\*\//g, ' ');
+  let quote = '', escaped = false, paren = 0, start = 0, count = 0;
+  const check = raw => {
+    const trimmed = raw.trim();
+    if (!trimmed) return true;
+    const colon = trimmed.indexOf(':');
+    if (colon <= 0) return false;
+    const prop = trimmed.slice(0, colon).trim();
+    if (!prop.startsWith('--') || prop.length <= 2) return false;
+    count++;
+    return true;
+  };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (escaped) { escaped = false; continue; }
+    if (quote) {
+      if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '(') { paren++; continue; }
+    if (ch === ')' && paren > 0) { paren--; continue; }
+    if (paren === 0 && ch === ';') {
+      if (!check(text.slice(start, i))) return false;
+      start = i + 1;
+    }
+  }
+  if (start < text.length && !check(text.slice(start))) return false;
+  return count > 0;
+}
+// Layout-affecting DOM/style mutations (including sibling banner collapses, CSS edits, or CSS variables
+// driving transform/clip/opacity) can shift or distort an active region without changing its node identity.
 export function packetAffectsRegionLayout(ops) {
   return Array.isArray(ops) && ops.some(op => op.op === 'children' || op.op === 'css' || op.op === 'adopted' || (op.op === 'attr' && LAYOUT_REGION_ATTRS.has(op.name)));
 }
@@ -96,9 +130,15 @@ export class Mirror2Regions {
       }
     }
   }
-  endDirectLeases(stream, scrollerId = null) {
+  endDirectLeases(stream, scrollerId = null, options = undefined) {
+    const preserveDirectVideo = options?.preserveDirectVideo === true;
     for (const lease of this.leases.values()) {
-      if (lease.mirror_subscription_id === stream.id && regionInSubtree(stream, scrollerId, lease.region_id)) lease.endDirectLease?.();
+      if (lease.mirror_subscription_id !== stream.id || !regionInSubtree(stream, scrollerId, lease.region_id)) continue;
+      if (preserveDirectVideo && lease.isDirectVideo?.()) {
+        lease.markMoved?.();
+        continue;
+      }
+      lease.endDirectLease?.();
     }
   }
   // V1-scroll: before a viewer scroll_to runs on the main document, end direct leases up front
@@ -146,20 +186,25 @@ export class Mirror2Regions {
       }
     }
   }
-  endDirectLeasesForNodes(stream, nodeIds) {
+  endDirectLeasesForNodes(stream, nodeIds, options = undefined) {
     const ids = nodeIds instanceof Set ? nodeIds : new Set(nodeIds ?? []);
     if (!ids.size) return;
+    const preserveDirectVideo = options?.preserveDirectVideo === true;
     const affected = [];
     for (const lease of this.leases.values()) {
       if (lease.mirror_subscription_id === stream.id && lease.matchesAnyNode?.(ids)) {
-        lease.endDirectLease?.();
+        if (preserveDirectVideo && lease.isDirectVideo?.()) lease.markMoved?.();
+        else lease.endDirectLease?.();
         affected.push(lease);
       }
     }
     if (!affected.length) return;
     const leavingTab = this.host.tabs.get(stream.tab_id);
     if (leavingTab && this.mirror.isLeaving?.(leavingTab, stream.world)) {
-      for (const lease of affected) void lease.close('leaving_unverified').catch(() => {});
+      for (const lease of affected) {
+        lease.endDirectLease?.();
+        void lease.close('leaving_unverified').catch(() => {});
+      }
       return;
     }
     stream.pendingAttrRevalidate ??= new Set();
@@ -175,14 +220,20 @@ export class Mirror2Regions {
       const tab = this.host.tabs.get(stream.tab_id);
       if (!tab) return;
       if (this.mirror.isLeaving?.(tab, stream.world)) {
-        for (const lease of live) await lease.close('leaving_unverified');
+        for (const lease of live) {
+          lease.endDirectLease?.();
+          await lease.close('leaving_unverified');
+        }
         return;
       }
       let boxes;
       try { boxes = await this.mirror.regionBoxes(stream, tab); } catch { boxes = null; }
       const viewport = this.host.pageSize(tab.tab_id);
       for (const lease of live) {
-        if (!boxes || !lease.reconcileBoxes?.(boxes, viewport)) await lease.close();
+        if (!boxes || !(await lease.reconcileBoxes?.(boxes, viewport))) {
+          lease.endDirectLease?.();
+          await lease.close();
+        }
       }
     }).catch(() => {});
   }
@@ -228,7 +279,7 @@ export class Mirror2Regions {
           try { boxes = await this.mirror.regionBoxes(stream, tab); } catch { boxes = null; }
           const viewport = this.host.pageSize(tab.tab_id);
           for (const lease of live) {
-            if (!boxes || !lease.reconcileBoxes?.(boxes, viewport)) {
+            if (!boxes || !(await lease.reconcileBoxes?.(boxes, viewport))) {
               lease.endDirectLease?.();
               await lease.close();
             }
@@ -461,14 +512,28 @@ export class Mirror2Regions {
         await besideCheck;
         return publishCurrent();
       };
-      const reconcileBoxes = (boxes, viewport) => {
+      const reconcileBoxes = async (boxes, viewport) => {
         if (!alive()) return false;
         const box = boxes.find(b => b.id === request.region_id);
         if (!box) return false;
+        const attrSnap = attrStamp(), movedSnap = leaseMoved;
         try {
           const now = { box: box.box, rect: clipped(box.clip ?? box.box, viewport), viewport, composited: box.distorted || false };
-          if (!same(now, measured)) return false;
-          verifiedAt = performance.now(); verifiedAttrSeq = attrStamp(); verifiedMoved = leaseMoved;
+          if (!same(now, measured)) {
+            scrollPinned = false;
+            if (now.composited === measured.composited && same(now.viewport, measured.viewport) && typeof display?.moveRegionCrop === 'function') {
+              const moved = await display.moveRegionCrop(now);
+              if (moved === true && alive()) {
+                measured = now;
+                if (box.page_origin) sampledOrigin = pageOriginOf(box.page_origin);
+                verifiedAt = performance.now(); verifiedAttrSeq = attrSnap; verifiedMoved = movedSnap;
+                return true;
+              }
+            }
+            return false;
+          }
+          if (box.page_origin) sampledOrigin = pageOriginOf(box.page_origin);
+          verifiedAt = performance.now(); verifiedAttrSeq = attrSnap; verifiedMoved = movedSnap;
           return true;
         } catch { return false; }
       };
@@ -515,7 +580,7 @@ export class Mirror2Regions {
             return await Promise.race([flushes,timeout]);
           }finally{clearTimeout(timer);}
         },
-        publishCurrent,publishBeside,isSteady:()=>attrStamp()===verifiedAttrSeq&&leaseMoved===verifiedMoved,matchesAnyNode:ids=>{for(const nid of ids)if(nodeAffectsAncestors(stream,nid,ancestorIds))return true;return false;},reconcileBoxes,isScrollPinned:()=>scrollPinned,reconcileScrollBox,markMoved:()=>{leaseMoved++;},hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),hasPresentedDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display&&!display.parked&&(display.hasShownFrame===true||(display.hasShownFrame===undefined&&Number(display.sequence)>0))),endDirectLease:()=>{leaseMoved++;scrollPinned=false;display?.endLease?.();},close:retire,
+        publishCurrent,publishBeside,isSteady:()=>attrStamp()===verifiedAttrSeq&&leaseMoved===verifiedMoved,matchesAnyNode:ids=>{for(const nid of ids)if(nodeAffectsAncestors(stream,nid,ancestorIds))return true;return false;},reconcileBoxes,isScrollPinned:()=>scrollPinned,reconcileScrollBox,markMoved:()=>{leaseMoved++;},isDirectVideo:()=>Boolean(display?.regionSource?.preencoded===true),hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),hasPresentedDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display&&!display.parked&&(display.hasShownFrame===true||(display.hasShownFrame===undefined&&Number(display.sequence)>0))),endDirectLease:()=>{leaseMoved++;scrollPinned=false;display?.endLease?.();},close:retire,
         // Row 1218 / 1127: private isolated-world handle for direct VideoFrame capture of untransformed
         // top-level <video> regions, including viewport/ancestor-clipped intersections >= 16px on each axis.
         // Returns null when composited, cross-frame, or clipped to an unusable sliver (< 16px).

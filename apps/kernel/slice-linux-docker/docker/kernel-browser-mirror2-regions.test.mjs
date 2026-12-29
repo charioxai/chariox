@@ -806,3 +806,94 @@ test('Row 2961: hasPresentedDisplay is false until the attached region display h
   assert.equal(childLease.isAlive(), false, 'evicted slot lease is retired');
   assert.equal(lease.isAlive(), true, 'top-level lease in slot 0 stays alive');
 });
+
+test('smooth-wheel step 3: custom-property style ops, page_wheel scroll, and pure translations keep live direct video leases while promptly validating clip/distortion', async () => {
+  const { styleAttrOnlyCustomProps } = await import('./kernel-browser-mirror2-regions.mjs');
+  // 1. styleAttrOnlyCustomProps distinguishes pure --* style ops from standard CSS rules,
+  // while packetAffectsRegionLayout stays true so XShm crops and distorted/clipped regions still revalidate.
+  assert.equal(styleAttrOnlyCustomProps('--element-scroll-progress: 0.4321'), true);
+  assert.equal(styleAttrOnlyCustomProps('--a: 1; --b: calc(2 * 3px)'), true);
+  assert.equal(styleAttrOnlyCustomProps(''), false);
+  assert.equal(styleAttrOnlyCustomProps('--a: 1; display: none'), false);
+  assert.equal(styleAttrOnlyCustomProps('transform: translateY(20px)'), false);
+  assert.equal(packetAffectsRegionLayout([{ op: 'attr', id: 'n9', name: 'style', value: '--element-scroll-progress: 0.4321' }]), true);
+
+  // 2. endDirectLeases(..., { preserveDirectVideo: true }) skips display.endLease() for direct <video>
+  // while STILL flipping isSteady() to false via markMoved() so clip/exit validates immediately,
+  // and still ends screen-crop leases immediately.
+  const f = fixture();
+  f.stream.attrSequence = new Map();
+  f.stream.regionRecords.set('n5', { parent: 'n1', kind: 'tile', foreign: false, children: new Set() });
+  f.stream.introduced.set('n5', 1);
+  f.setBoxes([
+    { id: 'n3', box: [24, 234, 480, 260], page_origin: { pageX: 0, pageY: 100, scale: 1, scroll_gen: 1 } },
+    { id: 'n5', box: [540, 234, 200, 120] },
+  ]);
+  const videoLease = await f.regions.resolve({ ...f.target, region_id: 'n3' }, 'owner');
+  const cropLease = await f.regions.resolve({ ...f.target, region_id: 'n5' }, 'owner');
+  let videoEnded = 0, cropEnded = 0, cropMoves = [];
+  videoLease.attachDisplay({
+    subscription_id: 'disp-video', observed_by: 'owner', tab_id: 'tab',
+    regionSource: { preencoded: true },
+    endLease() { videoEnded++; },
+    async moveRegionCrop(now) {
+      cropMoves.push(now.box);
+      return !now.composited && now.rect.width === 480 && now.rect.height === 260;
+    },
+  });
+  cropLease.attachDisplay({
+    subscription_id: 'disp-crop', observed_by: 'owner', tab_id: 'tab',
+    endLease() { cropEnded++; },
+  });
+
+  f.regions.endDirectLeases(f.stream, null, { preserveDirectVideo: true });
+  assert.equal(videoEnded, 0, 'page_wheel scroll must not tear down direct <video> display lease');
+  assert.equal(videoLease.isSteady(), false, 'page_wheel scroll still marks direct <video> moved so clip/exit validates immediately');
+  assert.equal(cropEnded, 1, 'screen-crop lease must still end on scroll');
+  assert.equal(cropLease.isSteady(), false);
+
+  // 3. endDirectLeasesForNodes(..., { preserveDirectVideo: true }) on ancestor custom-property style op:
+  // pure translation follows via moveRegionCrop and syncs pageOrigin() with 0 display.endLease() teardowns.
+  f.setBoxes([
+    { id: 'n3', box: [24, 150, 480, 260], page_origin: { pageX: 0, pageY: 184, scale: 1, scroll_gen: 2 } },
+    { id: 'n5', box: [540, 234, 200, 120] },
+  ]);
+  f.stream.attrSequence.set('n1', 2);
+  f.regions.endDirectLeasesForNodes(f.stream, ['n1'], { preserveDirectVideo: true });
+  assert.equal(videoEnded, 0, 'custom-property ancestor op does not prematurely tear down direct <video> lease');
+  assert.equal(cropEnded, 2, 'screen-crop lease still ends on ancestor custom-property op');
+  await f.stream.chain;
+  assert.equal(videoLease.isAlive(), true, 'pure translation keeps live direct video lease alive via moveRegionCrop');
+  assert.equal(videoLease.isSteady(), true, 'reconcileBoxes refreshes verifiedAttrSeq and verifiedMoved after moveRegionCrop');
+  assert.deepEqual(cropMoves, [[24, 150, 480, 260]]);
+  assert.deepEqual(videoLease.pageOrigin(), { pageX: 0, pageY: 184, scale: 1, scroll_gen: 2 }, 'reconcileBoxes syncs sampledOrigin');
+
+  // 4. CSS-variable-driven distortion (e.g. --opacity / --scale -> distorted: true) retires immediately via reconcileBoxes.
+  f.setBoxes([
+    { id: 'n3', box: [24, 150, 480, 260], distorted: 'opacity_ancestor' },
+    { id: 'n5', box: [540, 234, 200, 120] },
+  ]);
+  f.stream.attrSequence.set('n1', 3);
+  f.regions.endDirectLeasesForNodes(f.stream, ['n1'], { preserveDirectVideo: true });
+  await f.stream.chain;
+  assert.equal(videoLease.isAlive(), false, 'CSS-variable-driven distortion retires direct video lease immediately');
+  assert.ok(videoEnded >= 1, 'retired lease ends display lease cleanly');
+
+  // 5. Clipping scroll shift during page_wheel scroll also retires via revalidateStreamLeases.
+  f.setBoxes([{ id: 'n3', box: [24, 150, 480, 260] }]);
+  const videoLease2 = await f.regions.resolve({ ...f.target, region_id: 'n3' }, 'owner');
+  let video2Ended = 0;
+  videoLease2.attachDisplay({
+    subscription_id: 'disp-video-2', observed_by: 'owner', tab_id: 'tab',
+    regionSource: { preencoded: true },
+    endLease() { video2Ended++; },
+    async moveRegionCrop(now) { return !now.composited && now.rect.width === 480 && now.rect.height === 260; },
+  });
+  f.setBoxes([{ id: 'n3', box: [24, -100, 480, 260] }]);
+  f.regions.endDirectLeases(f.stream, null, { preserveDirectVideo: true });
+  assert.equal(videoLease2.isSteady(), false);
+  assert.equal(f.regions.revalidateStreamLeases(f.stream), true);
+  await f.stream.chain;
+  assert.equal(videoLease2.isAlive(), false, 'clipping scroll shift retires direct video lease');
+  assert.ok(video2Ended >= 1);
+});
