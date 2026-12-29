@@ -561,6 +561,36 @@ fn provider_reported_path_binding(
     reported_path: &str,
 ) -> Option<(PathBuf, bool)> {
     let reported_path = Path::new(reported_path);
+    if super::visitor_place::shared_folder(run.provider_config_overrides()).is_some() {
+        let agent_id = run.agent_instance_id()?;
+        let place = super::visitor_place::VisitorPlace::of(run.session_id(), agent_id);
+        let project_mount = Path::new(super::visitor_place::PROFILE_PROJECT_MOUNT);
+        let (host_root, relative) = if let Ok(rel) = reported_path.strip_prefix(project_mount) {
+            (
+                place.existing_claude_project_dir()?.canonicalize().ok()?,
+                rel,
+            )
+        } else {
+            let profile = place.profile_path().canonicalize().ok()?;
+            let profile_mount = Path::new(super::visitor_place::PROFILE_MOUNT);
+            let rel = reported_path
+                .strip_prefix(profile_mount)
+                .or_else(|_| reported_path.strip_prefix(&profile))
+                .ok()?;
+            (profile, rel)
+        };
+        if relative.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        }) {
+            return None;
+        }
+        return Some((host_root.join(relative), true));
+    }
     let managed = run
         .pty_args()
         .windows(3)
