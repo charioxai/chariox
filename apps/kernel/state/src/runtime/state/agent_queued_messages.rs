@@ -437,7 +437,14 @@ impl KernelRuntimeState {
         &self,
         event: &InboxEvent,
     ) -> Result<(), DaemonError> {
-        if event.kind != "message" || !event.urgent || !event.payload["sender_kernel_id"].is_null()
+        let stored = self
+            .owned
+            .durable_state_store
+            .agent_inbox_event(event.sequence)?;
+        let current = stored.as_ref().map_or(event, |(row, _)| row);
+        if current.kind != "message"
+            || !current.urgent
+            || !current.payload["sender_kernel_id"].is_null()
         {
             return Ok(());
         }
@@ -445,9 +452,9 @@ impl KernelRuntimeState {
             self.owned
                 .durable_state_store
                 .agent_lifecycle(Operation::MarkDeliveryNotice {
-                    room: event.room_id.clone(),
-                    agent: event.agent_id.clone(),
-                    sequence: event.sequence,
+                    room: current.room_id.clone(),
+                    agent: current.agent_id.clone(),
+                    sequence: current.sequence,
                 })?
         {
             if matches!(
