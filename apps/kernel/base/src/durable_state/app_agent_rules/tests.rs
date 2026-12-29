@@ -353,3 +353,40 @@ fn card_276_v010_mail_with_nothing_disabled_starts_at_allow() {
         );
     }
 }
+
+#[test]
+fn row_2350_allowed_payment_group_gaining_new_action_tightens_to_ask() {
+    let (store, _root) = store();
+    let before = [
+        group("pay_grow", &["pay_invoice"], &["spends"]),
+        group("pay_same", &["pay_bill"], &["spends"]),
+        group("pay_off", &["pay_other"], &["spends"]),
+    ];
+    let initial = store.app_agent_rules(OWNER, APP, &before).unwrap();
+    assert_eq!(initial.switch(&before[0]), AgentSwitch::Ask);
+    set(&store, "pay_grow", AgentSwitch::Allow);
+    set(&store, "pay_same", AgentSwitch::Allow);
+    set(&store, "pay_off", AgentSwitch::Off);
+
+    let after = [
+        group("pay_grow", &["pay_invoice", "charge_card"], &["spends"]),
+        group("pay_same", &["pay_bill"], &["spends"]),
+        group("pay_off", &["pay_other", "charge_other"], &["spends"]),
+    ];
+    let updated = store.app_agent_rules(OWNER, APP, &after).unwrap();
+    assert_eq!(
+        updated.switch(&after[0]),
+        AgentSwitch::Ask,
+        "allowed payment group gaining a second charge action must revert to Ask"
+    );
+    assert_eq!(
+        updated.switch(&after[1]),
+        AgentSwitch::Allow,
+        "allowed payment group without a new action must stay Allow"
+    );
+    assert_eq!(
+        updated.switch(&after[2]),
+        AgentSwitch::Off,
+        "Off payment group gaining a new charge action must stay Off"
+    );
+}

@@ -184,6 +184,18 @@ impl CommandRouter {
                 serde_json::json!({ "error": error.to_string() }),
             );
         }
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        {
+            let config = self.config_projection.snapshot();
+            let owner = self.runtime_state.kernel_owner_user_id();
+            crate::runtime::store::auto_update_store_apps(
+                &config,
+                &self.runtime_state,
+                &owner,
+                min_age == REQUESTED_MIN_AGE,
+            )
+            .await;
+        }
     }
 
     pub(super) async fn list_component_updates(

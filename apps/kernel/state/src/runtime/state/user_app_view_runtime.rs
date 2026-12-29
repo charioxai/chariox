@@ -572,13 +572,25 @@ impl KernelRuntimeState {
             }
         }
         self.app_control().user_views().close(owner, id);
-        if let Some(installation) = installation {
+        if let Some(installation_id) = installation.as_deref() {
             self.app_control()
                 .client_view_vault()
-                .close_view(owner, &installation, id, true);
+                .close_view(owner, installation_id, id, true);
         }
         self.app_control().views().forget_session(id);
         self.app_control().views().keep_pumping(id);
+        if let Some(installation_id) = installation.as_deref() {
+            if !self
+                .app_control()
+                .has_visible_app_view(owner, installation_id)
+                && self
+                    .app_control()
+                    .deferred_store_updates()
+                    .has_pending(owner, installation_id)
+            {
+                self.request_app_wake_pump();
+            }
+        }
     }
 
     /// Open a client-rendered instance of the installation's active release.
