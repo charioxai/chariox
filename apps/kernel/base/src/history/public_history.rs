@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-10 / MP-11, A09: sanitized source and rebuildable room-scoped FTS.
 //! No raw-history backfill. Only the runtime projection can create public rows.
 use super::*;
@@ -490,6 +492,47 @@ impl OperationalHistoryStore {
             whole.truncated = false;
         }
         Ok(message)
+    }
+
+    /// Locate one public assistant answer owned by one of `owners` (the caller's verified
+    /// `same_owner` identity set) by `event_ref` so cross-room `chariox.history.read` can check
+    /// `authorize_public_turn_room`. Returns only `(session_id, agent_id, turn_id)`, never
+    /// content; caller must authorize and re-read under that room's fence.
+    pub fn locate_public_answer_locked(
+        &self,
+        owners: &[String],
+        event_ref: &str,
+    ) -> Result<Option<(String, String, String)>, DaemonError> {
+        let Some(first_owner) = owners.first().map(String::as_str) else {
+            return Err(invalid_search());
+        };
+        if event_ref.len() > 256 || owners.len() > 2 || owners.iter().any(String::is_empty) {
+            return Err(invalid_search());
+        }
+        let second_owner = owners.get(1).map(String::as_str);
+        let connection = self.lock_read_connection(None)?;
+        connection
+            .query_row(
+                "SELECT p.session_id, p.agent_id,
+                        COALESCE(h.prompt_id, json_extract(p.document_json, '$.turn_id'))
+                 FROM public_history_member m
+                 JOIN public_history p ON p.sequence = m.sequence
+                 JOIN history_events h ON h.event_id = p.event_ref AND h.sequence = p.sequence
+                 WHERE m.event_ref = ?3
+                   AND (p.owner_user_id = ?1 OR (?2 IS NOT NULL AND p.owner_user_id = ?2))
+                   AND p.kind = 'provider_output'",
+                params![first_owner, second_owner, event_ref],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(public_error)
+            .map(|found| found.and_then(|(room, agent, turn)| Some((room, agent, turn?))))
     }
 
     pub fn public_history_turn_locked(

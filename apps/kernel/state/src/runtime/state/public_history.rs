@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-10 / MP-11, A09: public projection and scoped history service.
 use super::*;
 use crate::history::public_history::PublicHistoryDocument;
@@ -35,6 +37,148 @@ fn public_history_page(
         document.text.truncate(end);
         document.truncated = true;
         next_offset = Some(offset + document.text.chars().count());
+    }
+}
+
+fn json_string_bytes(text: &str) -> usize {
+    serde_json::to_vec(text)
+        .map(|bytes| bytes.len().saturating_sub(2))
+        .unwrap_or(text.len())
+}
+
+fn truncate_to_json_budget(text: &mut String, budget: usize) {
+    if json_string_bytes(text) <= budget {
+        return;
+    }
+    let mut lo = 0usize;
+    let mut hi = text.floor_char_boundary(budget.min(text.len()));
+    while lo < hi {
+        let mid = text.ceil_char_boundary(lo + (hi - lo).div_ceil(2));
+        if mid > hi {
+            break;
+        }
+        if json_string_bytes(&text[..mid]) <= budget {
+            lo = mid;
+        } else {
+            hi = text.floor_char_boundary(mid.saturating_sub(1));
+        }
+    }
+    text.truncate(lo);
+}
+
+// MCP replaces oversized results with a 6 KiB preview. Bound the whole turn
+// response within RESULT_TEXT_BYTES in one pass over the events, trimming long
+// event texts on UTF-8 character boundaries and recording next_offset where
+// chariox.history.read continues without losing or repeating a character.
+fn public_turn_payload(
+    agent_id: &str,
+    mut events: Vec<PublicHistoryDocument>,
+    error_outcome: Option<&crate::provider::TurnOutcome>,
+) -> Result<RuntimeToolResult, DaemonError> {
+    let build = |events: &[PublicHistoryDocument],
+                 next_offsets: &[Option<usize>]|
+     -> Result<serde_json::Value, DaemonError> {
+        let mut encoded_events = Vec::with_capacity(events.len());
+        for (event, next_offset) in events.iter().zip(next_offsets.iter().copied()) {
+            let mut value = serde_json::to_value(event)
+                .map_err(|_| history_failed("could not encode public history"))?;
+            if let (Some(offset), Some(object)) = (next_offset, value.as_object_mut()) {
+                object.insert("next_offset".to_string(), serde_json::json!(offset));
+            }
+            encoded_events.push(value);
+        }
+        let mut payload = serde_json::json!({
+            "agent_id": agent_id,
+            "events": encoded_events,
+            "redaction_version": crate::history::public_history::PUBLIC_HISTORY_VERSION,
+        });
+        if let Some(outcome) = error_outcome {
+            if !outcome.reason.trim().is_empty() {
+                payload["failure_reason"] = serde_json::json!(outcome.reason);
+            }
+            payload["outcome"] = serde_json::json!(outcome);
+        }
+        Ok(payload)
+    };
+    let mut next_offsets = vec![None::<usize>; events.len()];
+    let raw_text_bytes: usize = events.iter().map(|event| event.text.len()).sum();
+    if raw_text_bytes <= mcp_tool_content::RESULT_TEXT_BYTES {
+        let payload = build(&events, &next_offsets)?;
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|_| history_failed("could not encode public history"))?
+            .len();
+        if bytes <= mcp_tool_content::RESULT_TEXT_BYTES {
+            return Ok(RuntimeToolResult { ok: true, payload });
+        }
+    }
+
+    // Measure metadata shell once with empty texts and upper-bound next_offset digits.
+    let shell_events: Vec<PublicHistoryDocument> = events
+        .iter()
+        .map(|event| {
+            let mut shell = event.clone();
+            shell.text.clear();
+            shell.truncated = true;
+            shell
+        })
+        .collect();
+    let shell_offsets: Vec<Option<usize>> = events
+        .iter()
+        .map(|event| Some(event.text.chars().count()))
+        .collect();
+    let metadata_bytes = serde_json::to_vec(&build(&shell_events, &shell_offsets)?)
+        .map_err(|_| history_failed("could not encode public history"))?
+        .len();
+    if metadata_bytes > mcp_tool_content::RESULT_TEXT_BYTES {
+        return Ok(RuntimeToolResult {
+            ok: false,
+            payload: serde_json::json!({
+                "error": "Turn metadata exceeds the 64 KiB MCP result limit; retry chariox.history.turn with a smaller limit"
+            }),
+        });
+    }
+
+    let encoded_lens: Vec<usize> = events
+        .iter()
+        .map(|event| json_string_bytes(&event.text))
+        .collect();
+    let mut order: Vec<usize> = (0..events.len()).collect();
+    order.sort_by_key(|&idx| encoded_lens[idx]);
+    let mut remaining_budget = mcp_tool_content::RESULT_TEXT_BYTES - metadata_bytes;
+    let mut remaining_events = order.len();
+    for idx in order {
+        let share = remaining_budget / remaining_events;
+        if encoded_lens[idx] <= share {
+            remaining_budget -= encoded_lens[idx];
+        } else {
+            truncate_to_json_budget(&mut events[idx].text, share);
+            events[idx].truncated = true;
+            next_offsets[idx] = Some(events[idx].text.chars().count());
+            remaining_budget =
+                remaining_budget.saturating_sub(json_string_bytes(&events[idx].text));
+        }
+        remaining_events -= 1;
+    }
+
+    let payload = build(&events, &next_offsets)?;
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|_| history_failed("could not encode public history"))?
+        .len();
+    if bytes > mcp_tool_content::RESULT_TEXT_BYTES {
+        return Ok(RuntimeToolResult {
+            ok: false,
+            payload: serde_json::json!({
+                "error": "Turn metadata exceeds the 64 KiB MCP result limit; retry chariox.history.turn with a smaller limit"
+            }),
+        });
+    }
+    Ok(RuntimeToolResult { ok: true, payload })
+}
+
+fn unavailable_public_history_ref() -> RuntimeToolResult {
+    RuntimeToolResult {
+        ok: false,
+        payload: serde_json::json!({"error":"Public history reference is unavailable"}),
     }
 }
 
@@ -537,8 +681,92 @@ impl KernelRuntimeState {
         let session = session.clone();
         let agent = agent.clone();
         tokio::task::spawn_blocking(move || {
-            let room =
+            let caller_room =
                 state.authorize_public_history_room(&session, &agent, requested.as_deref())?;
+            // Derive equivalent owner IDs (e.g. pre-enrollment `local` + enrolled owner)
+            // outside the projection mutex, matching `authorize_public_turn_room`.
+            let caller_owners = state.same_owner_ids(caller_room.owner_user_id());
+            let _guard = state
+                .owned
+                .operational_history_store
+                .lock_public_history()?;
+            state
+                .owned
+                .room_secret_observations
+                .require(caller_room.id(), false)?;
+            let caller_revision = state
+                .owned
+                .operational_history_store
+                .public_history_revision_locked(caller_room.id())?;
+            let document = state
+                .owned
+                .operational_history_store
+                .read_public_message_locked(
+                    caller_room.owner_user_id(),
+                    caller_room.id(),
+                    &event_ref,
+                )?;
+            if let Some(mut document) = document {
+                drop(_guard);
+                let _guard = state.finish_public_history_snapshot(
+                    &session,
+                    &agent,
+                    &caller_room,
+                    requested.as_deref(),
+                    caller_revision,
+                )?;
+                // Reapply protection after joining sanitized deltas: a
+                // protected value can straddle provider chunk boundaries.
+                document.text = state
+                    .owned
+                    .room_secret_observations
+                    .scrub_text_or_withhold(caller_room.id(), &document.text);
+                drop(_guard);
+                return Ok(RuntimeToolResult {
+                    ok: true,
+                    payload: public_history_page(document, offset)?,
+                });
+            }
+            // Same right as chariox.history.turn: when no foreign session_id was requested,
+            // allow reading remaining pages of a public answer from another Room of the same
+            // owner only when authorize_public_turn_room admits that exact agent and turn.
+            let cross_room = if requested.is_none() {
+                state
+                    .owned
+                    .operational_history_store
+                    .locate_public_answer_locked(&caller_owners, &event_ref)?
+                    .filter(|(room_id, _, _)| room_id != caller_room.id())
+            } else {
+                None
+            };
+            drop(_guard);
+            let Some((target_room_id, target_agent_id, target_turn_id)) = cross_room else {
+                let _guard = state.finish_public_history_snapshot(
+                    &session,
+                    &agent,
+                    &caller_room,
+                    requested.as_deref(),
+                    caller_revision,
+                )?;
+                return Ok(unavailable_public_history_ref());
+            };
+            let turn_args = crate::transport::runtime_tools::MetaTurnOverviewArgs {
+                agent_ref: Some(target_agent_id.clone()),
+                turn_ref: Some(target_turn_id.clone()),
+                turns_back: None,
+                limit: None,
+            };
+            let room = state.authorize_public_turn_room(&session, &agent, &turn_args)?;
+            if room.id() != target_room_id {
+                let _guard = state.finish_public_history_snapshot(
+                    &session,
+                    &agent,
+                    &caller_room,
+                    None,
+                    caller_revision,
+                )?;
+                return Ok(unavailable_public_history_ref());
+            }
             let _guard = state
                 .owned
                 .operational_history_store
@@ -554,30 +782,32 @@ impl KernelRuntimeState {
             let document = state
                 .owned
                 .operational_history_store
-                .read_public_message_locked(room.owner_user_id(), room.id(), &event_ref)?;
+                .read_public_message_locked(room.owner_user_id(), room.id(), &event_ref)?
+                .filter(|doc| {
+                    doc.kind == HistoryEventKind::ProviderOutput
+                        && doc.agent_id == target_agent_id
+                        && doc.turn_id.as_deref() == Some(target_turn_id.as_str())
+                });
             drop(_guard);
-            let _guard = state.finish_public_history_snapshot(
-                &session,
-                &agent,
-                &room,
-                requested.as_deref(),
-                revision,
-            )?;
-            Ok(RuntimeToolResult {
-                ok: document.is_some(),
-                payload: match document {
-                    Some(mut document) => {
-                        // Reapply protection after joining sanitized deltas: a
-                        // protected value can straddle provider chunk boundaries.
-                        document.text = state
-                            .owned
-                            .room_secret_observations
-                            .scrub_text_or_withhold(room.id(), &document.text);
-                        public_history_page(document, offset)?
-                    }
-                    None => serde_json::json!({"error":"Public history reference is unavailable"}),
-                },
-            })
+            let current = state.authorize_public_turn_room(&session, &agent, &turn_args)?;
+            if current.id() != room.id() {
+                return Ok(unavailable_public_history_ref());
+            }
+            let _guard = state.fence_public_history(&current, &room, revision)?;
+            match document {
+                Some(mut document) => {
+                    document.text = state
+                        .owned
+                        .room_secret_observations
+                        .scrub_text_or_withhold(room.id(), &document.text);
+                    drop(_guard);
+                    Ok(RuntimeToolResult {
+                        ok: true,
+                        payload: public_history_page(document, offset)?,
+                    })
+                }
+                None => Ok(unavailable_public_history_ref()),
+            }
         })
         .await
         .map_err(|_| history_failed("history read did not complete"))?
@@ -638,6 +868,7 @@ impl KernelRuntimeState {
                 };
                 let error_outcome = settlement
                     .and_then(|event| state.public_turn_failure(room.id(), &event));
+                drop(_guard);
                 if events.is_empty() && args.turn_ref.is_some() && error_outcome.is_none() {
                     return Ok(RuntimeToolResult {
                         ok: false,
@@ -645,18 +876,7 @@ impl KernelRuntimeState {
                     });
                 }
                 events.reverse();
-                let mut payload = serde_json::json!({
-                    "agent_id": target.id(),
-                    "events": events,
-                    "redaction_version": crate::history::public_history::PUBLIC_HISTORY_VERSION,
-                });
-                if let Some(outcome) = error_outcome {
-                    if !outcome.reason.trim().is_empty() {
-                        payload["failure_reason"] = serde_json::json!(outcome.reason);
-                    }
-                    payload["outcome"] = serde_json::json!(outcome);
-                }
-                Ok(RuntimeToolResult { ok: true, payload })
+                public_turn_payload(target.id(), events, error_outcome.as_ref())
             })
             .await
             .map_err(|_| history_failed("history turn did not complete"))?
