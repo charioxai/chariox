@@ -572,3 +572,538 @@ async fn row3053_archived_recipient_still_reports_gone() {
     f.runtime.shutdown_cleanup().await.unwrap();
     drop(f.router);
 }
+
+#[tokio::test]
+async fn row3053_plain_event_turn_without_reply_still_ends_cancelled() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let f = PeerReplyFixture::start("row3053-plain-turn", &config).await;
+
+    let sent = f
+        .runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &f.asker_token,
+            "chariox.send_agent_message",
+            serde_json::json!({
+                "agent": f.recipient,
+                "origin_prompt_id": f.asker_prompt_id,
+                "message": "FYI only, no reply needed.",
+                "urgent": true,
+                "reply_requested": false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(sent.ok, "{:?}", sent.payload);
+    let msg = inbox_of(&f.runtime, &f.room, &f.recipient)
+        .into_iter()
+        .find(|event| event.kind == "message" && event.source_id == f.asker)
+        .expect("plain message reached recipient");
+    let prompt_id = msg.prompt_id.expect("urgent plain message started a turn");
+
+    let run = f
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&f.room, &f.recipient)
+        .unwrap();
+    let ended = f
+        .runtime
+        .fail_owned_provider_prompt_with_termination_if_matches(
+            &f.room,
+            run.id(),
+            VERIFICATION_REQUIRED,
+            false,
+            Some(&prompt_id),
+            None,
+            Some(verification_required()),
+        )
+        .await
+        .unwrap();
+    assert!(ended);
+
+    let recipient_task = f
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_task(&prompt_id)
+        .unwrap()
+        .expect("plain event task exists");
+    assert_eq!(
+        recipient_task.state,
+        ExecutionState::Cancelled,
+        "an ordinary event turn that owes nobody a reply must still end Cancelled: {recipient_task:?}"
+    );
+    f.runtime.shutdown_cleanup().await.unwrap();
+    drop(f.router);
+}
+
+#[tokio::test]
+async fn row3053_no_stop_notice_when_recipient_moved_on_before_delivery() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let f = PeerReplyFixture::start("row3053-moved-on", &config).await;
+
+    // Part A: retryable StreamEnded triggers automatic repeat -> asker hears NO stop notice
+    // and NO source_lost; when the repeat completes, asker gets the answer once.
+    let (seq, reply_prompt) = f.send_reply_request().await;
+    let reply_source = format!("agent-event-{}-{seq}", f.recipient);
+    let run = f
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&f.room, &f.recipient)
+        .unwrap();
+    let retryable_stream_end = crate::provider::TurnOutcome::new(
+        crate::provider::TurnOutcomeKind::StreamEnded,
+        true,
+        "The provider stopped responding mid-turn.",
+    );
+    let ended = f
+        .runtime
+        .fail_owned_provider_prompt_with_termination_if_matches(
+            &f.room,
+            run.id(),
+            &retryable_stream_end.reason.clone(),
+            false,
+            Some(&reply_prompt),
+            None,
+            Some(retryable_stream_end),
+        )
+        .await
+        .unwrap();
+    assert!(ended);
+    f.runtime.sweep_agent_lifecycle().await.unwrap();
+
+    let asker_events = inbox_of(&f.runtime, &f.room, &f.asker);
+    assert!(
+        asker_events.is_empty(),
+        "automatic repeat must send neither stop notice nor source_lost: {asker_events:?}"
+    );
+
+    // Promote and finish the queued repeat prompt -> asker gets the answer once.
+    let repeat_id = format!("{}{reply_prompt}", crate::app::TURN_REPEAT_PREFIX);
+    let repeat_prompt = {
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        f.runtime
+            .owned
+            .prompt_state_owner
+            .peek_next_queued_prompt(&session, &f.recipient)
+            .expect("repeat prompt was queued")
+    };
+    assert_eq!(repeat_prompt.id(), repeat_id);
+    f.runtime
+        .resume_idle_agent_trigger_queue(&f.room, &f.recipient)
+        .unwrap();
+    complete_resumed_turn(&f.runtime, &f.room, &f.recipient, "answer from auto repeat").await;
+    f.runtime.sweep_agent_lifecycle().await.unwrap();
+
+    let replies: Vec<_> = inbox_of(&f.runtime, &f.room, &f.asker)
+        .into_iter()
+        .filter(|event| event.source_id == reply_source)
+        .collect();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0].kind, "source_completed");
+    assert_eq!(
+        replies[0].payload["public_answer"]["excerpt"],
+        "answer from auto repeat"
+    );
+
+    // Part B: if a pending stop notice (`wait_alive: true`) sits undelivered in asker's inbox
+    // and recipient already resumed before delivery, deliver_agent_inbox expires it without
+    // delivering it to the asker.
+    let stale_notice = crate::durable_state::agent_lifecycle::occurrence(
+        &f.room,
+        &f.asker,
+        &f.recipient,
+        "turn-failed-stale-before-delivery",
+        crate::runtime::state::failed_turn_told::MESSAGE_TURN_FAILED,
+        serde_json::json!({
+            "agent_id": f.recipient,
+            "room_id": f.room,
+            "prompt_id": reply_prompt,
+            "agent_task_id": reply_source,
+            "wait_alive": true,
+            "resumable": true,
+            "note": "agy4 stopped (Verification Required) and can be resumed with `agent resume agy4`; your reply wait stays open until it continues.",
+        }),
+    );
+    let crate::durable_state::agent_lifecycle::Outcome::Event(stale) = f
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Occur(
+            stale_notice,
+        ))
+        .unwrap()
+    else {
+        panic!("stale notice inserted");
+    };
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.asker)
+        .await
+        .unwrap();
+    let after = inbox_of(&f.runtime, &f.room, &f.asker)
+        .into_iter()
+        .find(|event| event.sequence == stale.sequence)
+        .expect("stale notice row exists");
+    assert_eq!(
+        after.state, "expired",
+        "undelivered stop notice must expire once recipient already moved on: {after:?}"
+    );
+    f.runtime.shutdown_cleanup().await.unwrap();
+    drop(f.router);
+}
+
+#[tokio::test]
+async fn row3053_intentional_stop_and_agent_cancel_end_wait_at_once() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+
+    // Part A: Person's Stop (TurnOutcome::cancelled()) ends the wait at once with
+    // "was stopped, no answer will come" (not "gone").
+    {
+        let f = PeerReplyFixture::start("row3053-person-stop", &config).await;
+        let (seq, reply_prompt) = f.send_reply_request().await;
+        let reply_source = format!("agent-event-{}-{seq}", f.recipient);
+        let run = f
+            .runtime
+            .owned
+            .provider_store
+            .get_run_for_agent(&f.room, &f.recipient)
+            .unwrap();
+        let ended = f
+            .runtime
+            .fail_owned_provider_prompt_with_termination_if_matches(
+                &f.room,
+                run.id(),
+                "Stopped by you",
+                false,
+                Some(&reply_prompt),
+                None,
+                Some(crate::provider::TurnOutcome::cancelled()),
+            )
+            .await
+            .unwrap();
+        assert!(ended);
+        f.runtime.sweep_agent_lifecycle().await.unwrap();
+
+        let asker_events = inbox_of(&f.runtime, &f.room, &f.asker);
+        let replies: Vec<_> = asker_events
+            .iter()
+            .filter(|event| event.source_id == reply_source)
+            .collect();
+        assert_eq!(
+            replies.len(),
+            1,
+            "person Stop must end the reply wait at once: {asker_events:?}"
+        );
+        assert_eq!(replies[0].kind, "source_lost");
+        assert_eq!(replies[0].payload["public_answer"]["kind"], "no_answer");
+        let reason = replies[0].payload["public_answer"]["reason"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            reason.contains("was stopped")
+                && reason.contains("no answer will come")
+                && !reason.to_lowercase().contains("gone"),
+            "person Stop must say 'was stopped, no answer will come', not gone: {replies:?}"
+        );
+        assert!(
+            f.runtime
+                .owned
+                .durable_state_store
+                .agent_registrations(&f.asker_prompt_id)
+                .unwrap()
+                .iter()
+                .all(|r| !r.live),
+            "asker registration must be closed after Stop"
+        );
+        f.runtime.shutdown_cleanup().await.unwrap();
+        drop(f.router);
+    }
+
+    // Part B: After a provider error puts B in Blocked, `agent resume cancel` ends the wait
+    // at once with "was stopped, no answer will come" (not "gone").
+    {
+        let f = PeerReplyFixture::start("row3053-agent-cancel", &config).await;
+        let (seq, reply_prompt) = f.send_reply_request().await;
+        let reply_source = format!("agent-event-{}-{seq}", f.recipient);
+        let run = f
+            .runtime
+            .owned
+            .provider_store
+            .get_run_for_agent(&f.room, &f.recipient)
+            .unwrap();
+        let ended = f
+            .runtime
+            .fail_owned_provider_prompt_with_termination_if_matches(
+                &f.room,
+                run.id(),
+                VERIFICATION_REQUIRED,
+                false,
+                Some(&reply_prompt),
+                None,
+                Some(verification_required()),
+            )
+            .await
+            .unwrap();
+        assert!(ended);
+        f.runtime.sweep_agent_lifecycle().await.unwrap();
+        assert_not_gone_and_wait_alive(
+            &f.runtime,
+            &f.room,
+            &f.asker,
+            &f.asker_prompt_id,
+            &f.recipient,
+            &f.recipient_alias,
+            &reply_source,
+        );
+
+        let agent_b = f.runtime.owned.agent_store.get_agent(&f.recipient).unwrap();
+        f.runtime
+            .resolve_blocked_task_command(&agent_b, Some(&f.asker), UsageLimitStopAction::Cancel)
+            .await
+            .expect("agent resume cancel must succeed on blocked reply task");
+        f.runtime.sweep_agent_lifecycle().await.unwrap();
+
+        let asker_events = inbox_of(&f.runtime, &f.room, &f.asker);
+        let replies: Vec<_> = asker_events
+            .iter()
+            .filter(|event| event.source_id == reply_source)
+            .collect();
+        assert_eq!(
+            replies.len(),
+            1,
+            "agent resume cancel must end the reply wait at once: {asker_events:?}"
+        );
+        assert_eq!(replies[0].kind, "source_lost");
+        assert_eq!(replies[0].payload["public_answer"]["kind"], "no_answer");
+        let reason = replies[0].payload["public_answer"]["reason"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            reason.contains("was stopped")
+                && reason.contains("no answer will come")
+                && !reason.to_lowercase().contains("gone"),
+            "agent cancel must say 'was stopped, no answer will come', not gone: {replies:?}"
+        );
+        f.runtime.shutdown_cleanup().await.unwrap();
+        drop(f.router);
+    }
+}
+
+#[tokio::test]
+async fn row3053_waiter_deadline_still_ends_wait_while_recipient_stopped() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let f = PeerReplyFixture::start("row3053-deadline", &config).await;
+
+    let (seq, reply_prompt) = f.send_reply_request().await;
+    let reply_source = format!("agent-event-{}-{seq}", f.recipient);
+
+    let run = f
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&f.room, &f.recipient)
+        .unwrap();
+    let ended = f
+        .runtime
+        .fail_owned_provider_prompt_with_termination_if_matches(
+            &f.room,
+            run.id(),
+            VERIFICATION_REQUIRED,
+            false,
+            Some(&reply_prompt),
+            None,
+            Some(verification_required()),
+        )
+        .await
+        .unwrap();
+    assert!(ended);
+    f.runtime.sweep_agent_lifecycle().await.unwrap();
+    assert_not_gone_and_wait_alive(
+        &f.runtime,
+        &f.room,
+        &f.asker,
+        &f.asker_prompt_id,
+        &f.recipient,
+        &f.recipient_alias,
+        &reply_source,
+    );
+
+    // Asker yields on its still-live reply registration with its own deadline.
+    let reg = f
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_registrations(&f.asker_prompt_id)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.source_id == reply_source && r.live)
+        .expect("reply registration stays live");
+    let now = crate::session::unix_epoch_ms();
+    let deadline_ms = now + 5_000;
+    let cursor = inbox_of(&f.runtime, &f.room, &f.asker)
+        .last()
+        .map_or(0, |e| e.sequence);
+    f.runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Yield {
+            task: f.asker_prompt_id.clone(),
+            prompt: f.asker_prompt_id.clone(),
+            registrations: vec![reg.id.clone()],
+            cursor,
+            reason: "wait for agy4".into(),
+            deadline: Some(deadline_ms),
+            now,
+        })
+        .unwrap();
+    let asker_run = f
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&f.room, &f.asker)
+        .unwrap();
+    f.runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Settle {
+            room: f.room.clone(),
+            agent: f.asker.clone(),
+            prompt: f.asker_prompt_id.clone(),
+            run: asker_run.id().to_owned(),
+            has_answer: false,
+            cancelled: false,
+            now: now + 1,
+        })
+        .unwrap();
+    assert_eq!(
+        f.runtime
+            .owned
+            .durable_state_store
+            .agent_task(&f.asker_prompt_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Waiting
+    );
+
+    // Once asker's own deadline passes, Sweep ends the wait with deadline_reached.
+    f.runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Sweep {
+            now: deadline_ms + 1,
+            busy_recipients: vec![],
+            vault_wait_recipients: vec![],
+            held_work: vec![],
+        })
+        .unwrap();
+    let asker_events = inbox_of(&f.runtime, &f.room, &f.asker);
+    assert!(
+        asker_events.iter().any(|e| e.kind == "deadline_reached"),
+        "waiting agent's own deadline must still end its wait: {asker_events:?}"
+    );
+    assert_eq!(
+        f.runtime
+            .owned
+            .durable_state_store
+            .agent_task(&f.asker_prompt_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Done
+    );
+    f.runtime.shutdown_cleanup().await.unwrap();
+    drop(f.router);
+}
+
+#[tokio::test]
+async fn row3053_old_stopped_agents_after_update_send_no_wave() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let f = PeerReplyFixture::start("row3053-old-db-upgrade", &config).await;
+
+    // Seed a pre-update state: an old unsettled reply-requested message (`state = "accepted"`),
+    // recipient sitting in AgentState::Error with an old Blocked task, and asker with an empty
+    // inbox (nothing newly failed on this boot).
+    let (seq, reply_prompt) = f.send_reply_request().await;
+    let reply_source = format!("agent-event-{}-{seq}", f.recipient);
+    let run = f
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&f.room, &f.recipient)
+        .unwrap();
+    f.runtime
+        .owned
+        .complete_local_prompt_without_advance(&f.room, &f.recipient, Some(run.id()))
+        .unwrap();
+    f.runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Block {
+            task: reply_prompt.clone(),
+            prompt: reply_prompt.clone(),
+            reason: "Old provider error from before upgrade".into(),
+        })
+        .unwrap();
+    f.runtime
+        .owned
+        .agent_store
+        .set_agent_state(&f.recipient, crate::agent::AgentState::Error)
+        .unwrap();
+    assert!(
+        inbox_of(&f.runtime, &f.room, &f.asker).is_empty(),
+        "pre-upgrade baseline has no new events in asker inbox"
+    );
+
+    let (room, asker, recipient, worktree) = (
+        f.room.clone(),
+        f.asker.clone(),
+        f.recipient.clone(),
+        f._worktree,
+    );
+    f.runtime.shutdown_cleanup().await.unwrap();
+    drop(f.runtime);
+    drop(f.router);
+
+    // Boot updated kernel against the existing DB containing old stopped rows.
+    let app = crate::test_support::bootstrap_after_test_owner_exit(config.clone()).await;
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        Arc::new(Mutex::new(app)),
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    );
+    let runtime = router.runtime_state();
+    // Simulate restored Error state for the long-stopped agent and run recovery + sweeps.
+    runtime
+        .owned
+        .agent_store
+        .set_agent_state(&recipient, crate::agent::AgentState::Error)
+        .unwrap();
+    let _ = runtime.recover_durable_runtime_after_restart().await;
+    runtime.sweep_agent_lifecycle().await.unwrap();
+    runtime.sweep_agent_lifecycle().await.unwrap();
+
+    let asker_events = inbox_of(&runtime, &room, &asker);
+    assert!(
+        asker_events.is_empty(),
+        "old long-stopped agents with open answers must NOT send a wave of messages after update (reply_source={reply_source}): {asker_events:?}"
+    );
+    runtime.shutdown_cleanup().await.unwrap();
+    drop(router);
+    drop(worktree);
+}
