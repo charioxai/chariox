@@ -77,11 +77,13 @@ impl Drop for StagedPromptAttachmentGuard {
         if self.committed || self.created_files.is_empty() {
             return;
         }
-        let base = inline_prompt_attachment_base_dir();
+        // Remove only the created files. Never unlink the agent's attachment root directory during
+        // admission rollback: a running managed provider may already hold a read-only bind mount
+        // on that directory inode, and unlinking it would orphan subsequent attachments until
+        // restart.
         for path in &self.created_files {
             if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()) {
                 let _ = fs::remove_file(path);
-                prune_empty_ancestors_below(path, &base, 3);
             }
         }
     }
@@ -1188,5 +1190,86 @@ mod tests {
             guard.check_write(&card_file).is_err(),
             "StateGuard::check_write must refuse files inside card-file-*"
         );
+    }
+
+    #[test]
+    fn rollback_preserves_mounted_agent_attachment_root_inode_for_next_attachment() {
+        let dir = TestTempDir::new("row2475-rollback-preserves-root");
+        let chariox_home = dir.path().join("kernel-home");
+        fs::create_dir_all(&chariox_home).expect("create chariox home");
+        let _env = ScopedEnv::set(&[("CHARIOX_HOME", Some(&chariox_home))]);
+
+        // Provider launch creates and bind-mounts the agent attachment root before any prompt runs.
+        let root = ensure_inline_prompt_attachment_root("room-mounted", "agent-mounted")
+            .expect("create mounted agent attachment root");
+        #[cfg(unix)]
+        let inode_before = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&root).expect("root metadata before").ino()
+        };
+
+        let good = PromptAttachment::new(
+            "chariox-cloud://artifact/good",
+            "text/plain",
+            Some("first.txt".to_string()),
+        )
+        .with_contents_base64("aGVsbG8=");
+        let bad = PromptAttachment::new(
+            "chariox-cloud://artifact/bad",
+            "text/plain",
+            Some("broken.txt".to_string()),
+        )
+        .with_contents_base64("!!!not-valid-base64!!!");
+
+        assert!(
+            materialize_inline_prompt_attachments_tracked(
+                "room-mounted",
+                "agent-mounted",
+                vec![good.clone(), bad],
+            )
+            .is_err(),
+            "second attachment decode failure must roll back the batch"
+        );
+        assert!(
+            root.is_dir(),
+            "rollback must preserve the mounted agent attachment root directory"
+        );
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            0,
+            "rolled-back file must be deleted"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(&root).expect("root metadata after").ino(),
+                inode_before,
+                "agent attachment root inode must remain unchanged across rollback"
+            );
+        }
+
+        // Next valid submission must land in the exact same mounted directory inode.
+        let tracked = materialize_inline_prompt_attachments_tracked(
+            "room-mounted",
+            "agent-mounted",
+            vec![good],
+        )
+        .expect("subsequent valid attachment must succeed");
+        assert_eq!(tracked.created_files.len(), 1);
+        assert_eq!(tracked.created_files[0].parent(), Some(root.as_path()));
+        assert_eq!(
+            fs::read_to_string(&tracked.created_files[0]).expect("read follow-up attachment"),
+            "hello"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(&root).expect("root metadata final").ino(),
+                inode_before,
+                "follow-up attachment must use the same mounted directory inode"
+            );
+        }
     }
 }
