@@ -422,7 +422,8 @@ fn release_layout_starts_schedule_only_publication_and_waits_for_auth_token_cons
                     "queue_ref": "default",
                     "trigger": {"kind": "interval", "every_seconds": 300},
                     "invocation_prompt": "scheduled prompt",
-                    "overlap_policy": "skip"
+                    "overlap_policy": "skip",
+                    "max_runs_configured": false
                 }}),
             )
             .await
@@ -480,5 +481,179 @@ fn release_layout_starts_schedule_only_publication_and_waits_for_auth_token_cons
             .await
             .expect("stopping schedule_only publication must succeed");
         });
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn release_layout_starts_real_packed_workflow_publication_server_with_auth_token() {
+    let scratch = std::env::temp_dir().join(format!("wpg-real-packed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    for directory in ["bin", "codex-home", "record", "packed"] {
+        std::fs::create_dir_all(scratch.join(directory)).unwrap();
+    }
+
+    let packed_gateway = if let Some(explicit) =
+        std::env::var_os("CHARIOX_TEST_WORKFLOW_PUBLICATION_GATEWAY_BUNDLE")
+    {
+        std::path::PathBuf::from(explicit)
+    } else {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        if !repo_root.join("apps/server/dist/index.js").is_file() {
+            if std::env::var_os("CHARIOX_REQUIRE_PACKED_WORKFLOW_GATEWAY").is_some() {
+                panic!(
+                    "real packed gateway required, but {} is missing",
+                    repo_root.join("apps/server/dist/index.js").display()
+                );
+            }
+            let _ = std::fs::remove_dir_all(&scratch);
+            return;
+        }
+        let status = std::process::Command::new("node")
+            .arg(repo_root.join("scripts/build-agent-trigger-gateway.mjs"))
+            .arg("--output")
+            .arg(scratch.join("packed"))
+            .arg("--skip-compile")
+            .current_dir(repo_root)
+            .status()
+            .expect("pack workflow-publication-main.mjs");
+        assert!(status.success(), "build-agent-trigger-gateway.mjs failed");
+        scratch.join("packed/workflow-publication-main.mjs")
+    };
+    assert!(
+        packed_gateway.is_file(),
+        "missing packed workflow-publication-main.mjs at {}",
+        packed_gateway.display()
+    );
+
+    let installed_kernel = install_kernel_layout(&scratch, false);
+    let gateway_dir = scratch.join("install/share/chariox/agent-trigger-gateway");
+    std::fs::create_dir_all(&gateway_dir).unwrap();
+    std::fs::copy(
+        &packed_gateway,
+        gateway_dir.join("workflow-publication-main.mjs"),
+    )
+    .unwrap();
+
+    let trap_marker = scratch.join("trap-invoked");
+    write_executable(
+        &scratch.join("bin/pnpm"),
+        &format!(
+            "#!/bin/sh\necho pnpm >> {}\nexit 99\n",
+            trap_marker.display()
+        ),
+    );
+    write_executable(
+        &scratch.join("bin/chariox-cli"),
+        &format!(
+            "#!/bin/sh\necho cli >> {}\nexit 99\n",
+            trap_marker.display()
+        ),
+    );
+    std::fs::write(scratch.join("fake_codex.py"), FAKE_CODEX).unwrap();
+    write_executable(
+        &scratch.join("bin/codex"),
+        &format!(
+            "#!/bin/sh\nexec python3 {} \"$@\"\n",
+            scratch.join("fake_codex.py").display()
+        ),
+    );
+    let node_dirs = node_path(&scratch);
+    let path_with_node = std::env::join_paths(
+        std::iter::once(scratch.join("bin")).chain(std::env::split_paths(&node_dirs)),
+    )
+    .unwrap();
+    let kernel = real_kernel::start_binary(
+        &installed_kernel,
+        &scratch,
+        &[
+            ("PATH", path_with_node),
+            ("CHARIOX_CODEX_BIN", scratch.join("bin/codex").into()),
+            ("CHARIOX_FAKE_CODEX_RECORD", scratch.join("record").into()),
+            ("CODEX_HOME", scratch.join("codex-home").into()),
+        ],
+        None,
+    );
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut socket = connect(&kernel).await;
+            let session_id = create_session(&mut socket, &scratch).await;
+            let publication_id = create_published_workflow(&mut socket, &session_id).await;
+            let started = request(
+                &mut socket,
+                json!({"ControlWorkflowPublicationRuntime": {
+                    "session_id": session_id,
+                    "publication_ref": publication_id,
+                    "action": "start",
+                    "host": "127.0.0.1"
+                }}),
+            )
+            .await
+            .expect("real packed workflow-publication-main.mjs must start with one-shot auth token");
+            let local_url = started["WorkflowPublicationRuntimeControlled"]["local_url"]
+                .as_str()
+                .expect("started publication must report local_url");
+            let port: u16 = local_url
+                .trim_start_matches("http://127.0.0.1:")
+                .trim_end_matches('/')
+                .parse()
+                .expect("local_url port");
+
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect to real packed publication server");
+            stream
+                .write_all(
+                    format!(
+                        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            let body = String::from_utf8_lossy(&bytes);
+            assert!(
+                body.starts_with("HTTP/1.1 200") && body.contains("\"status\":\"ok\""),
+                "unexpected real packed /health response: {body}"
+            );
+
+            request(
+                &mut socket,
+                json!({"ControlWorkflowPublicationRuntime": {
+                    "session_id": session_id,
+                    "publication_ref": publication_id,
+                    "action": "stop"
+                }}),
+            )
+            .await
+            .expect("stopping real packed publication server must succeed");
+        });
+
+    assert!(
+        !trap_marker.exists(),
+        "kernel must never invoke pnpm or chariox-cli when starting real packed workflow-publication-main.mjs"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(scratch.join("tmp"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .filter(|name| {
+            name.to_string_lossy()
+                .starts_with("chariox-workflow-publication-auth")
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "one-shot auth token file must be consumed and cleaned up: {leftovers:?}"
+    );
     let _ = std::fs::remove_dir_all(&scratch);
 }

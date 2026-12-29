@@ -497,7 +497,7 @@ async fn no_ingress_gateway_waits_for_auth_token_consumption_before_reporting_st
         "chariox-no-ingress-auth-{}.token",
         std::process::id()
     ));
-    struct Cleanup<'a>(&'a Path);
+    struct Cleanup<'a>(&'a std::path::Path);
     impl Drop for Cleanup<'_> {
         fn drop(&mut self) {
             let _ = fs::remove_file(self.0);
