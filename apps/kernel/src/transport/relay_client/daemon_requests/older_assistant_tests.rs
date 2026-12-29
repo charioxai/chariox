@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! What another of the owner's machines may pass on for its Assistant when that machine is older
 //! than the check for a guest's words. It vouches for its Assistant also while a guest wrote, and
 //! says nothing about it, so here "an older machine and a guest" is simply its word for an

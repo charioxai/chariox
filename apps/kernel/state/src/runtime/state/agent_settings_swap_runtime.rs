@@ -40,25 +40,30 @@ impl KernelRuntimeOwnedState {
         }
     }
 
-    /// Whether a `run_in_background` call of the run has not ended: it is a child of the
-    /// provider's process, so ending that process ends the call and its notification turn.
-    /// If the provider's own process has already exited while idle, none of its child commands
-    /// remain alive to block retirement.
+    /// Running background commands of `provider_run_id` whose processes are still live (row 2882).
+    pub fn running_background_calls_for_run(
+        &self,
+        session_id: &str,
+        provider_run_id: &str,
+    ) -> Result<Vec<crate::app::RunningBackgroundCall>, DaemonError> {
+        Ok(crate::app::live_running_background_calls(
+            self.operational_history_store
+                .load_provider_tool_entries_for_run(session_id, provider_run_id)?,
+            &self.provider_store,
+            provider_run_id,
+        ))
+    }
+
+    /// Whether a `run_in_background` call of the run still has a live process: ending the
+    /// provider process ends the call and its notification turn.
     pub fn run_has_running_background_calls(
         &self,
         session_id: &str,
         provider_run_id: &str,
     ) -> Result<bool, DaemonError> {
-        if self
-            .provider_store
-            .provider_child_exited_while_idle(provider_run_id)
-        {
-            return Ok(false);
-        }
-        Ok(crate::app::background_calls(
-            self.operational_history_store
-                .load_provider_tool_entries_for_run(session_id, provider_run_id)?,
-        ) == crate::app::BackgroundCalls::Running)
+        Ok(!self
+            .running_background_calls_for_run(session_id, provider_run_id)?
+            .is_empty())
     }
 }
 
@@ -104,6 +109,16 @@ impl KernelRuntimeState {
             || owned.prompt_completion_settlement_pending(provider_run_id)
             || !owned.provider_run_has_active_prompt(session_id, &run)?
         {
+            return Ok(false);
+        }
+        // A continuation repeats the original request, without later steers.
+        // Leave this process its turn and apply the change at turn end instead.
+        if owned.durable_state_store.turn_has_inbox_steer(
+            session_id,
+            &agent_id,
+            prompt.id(),
+            provider_run_id,
+        )? {
             return Ok(false);
         }
         // A background command is a child of this process: a new process would end it, and with
@@ -172,11 +187,8 @@ impl KernelRuntimeState {
         provider_run_id: &str,
     ) -> Result<(), DaemonError> {
         let owned = &self.owned;
-        let outcome = owned
-            .provider_store
-            .terminate_run_provider_only(session_id, provider_run_id)?;
-        owned.clear_active_provider_run_session_pointer(session_id, outcome.run().id())?;
-        let ended = outcome.into_run();
+        let ended = owned.terminate_run_for_profile_change(session_id, provider_run_id)?;
+        owned.clear_active_provider_run_session_pointer(session_id, ended.id())?;
         owned.provider_run_projection.update(ended.clone());
         let _ = self.retire_provider_run_process(ended.id()).await;
         Ok(())

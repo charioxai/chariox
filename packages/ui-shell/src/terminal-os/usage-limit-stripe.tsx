@@ -16,8 +16,13 @@ export const UsageLimitStripe = memo(function UsageLimitStripe({ navigator, sess
   const button = (action: UsageLimitAction, label: string, primary = false) => (
     <ActionControl key={action.action === "continue_on" ? `continue_on:${action.account_profile}` : action.action} action="agent.usage_limit"><button type="button" className={primary ? "button-inverted button-compact" : "button-secondary button-compact"} data-usage-limit-action={action.action} data-usage-limit-account={action.action === "continue_on" ? action.account_profile : undefined} disabled={decision.busy} onClick={() => { void decision.run(action) }}>{label}</button></ActionControl>
   )
-  const wording = usageLimitWording(limit, localTime)
-  const text = askedBy ? `${askedBy}: ${wording}` : wording
+  const nowMs = Date.now()
+  const wording = usageLimitWording(limit, localTime, nowMs)
+  const text = askedBy
+    ? (limit.decision.state === "declined"
+        ? `${askedBy} is paused${limit.resumesAtMs === null || limit.resumesAtMs <= nowMs ? "" : `, resets ${localTime(limit.resumesAtMs)}`}`
+        : `${askedBy}: ${wording}`)
+    : wording
   return (
     <div className="agent-work-item" role="status" data-work-choice={limit.decision.state === "asking" ? "true" : undefined} data-usage-limit-stripe={limit.decision.state}>
       <span className="work-kind">Limit</span>

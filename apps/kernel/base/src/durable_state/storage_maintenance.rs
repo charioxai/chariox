@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Bounded retention, compaction, and size/row-count gauges for durable agent
 //! task history. A pass finds candidates on its own read connection; the sole
 //! writer only re-checks and removes one small batch per transaction, so the

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Antigravity (`agy acp`) MCP wire-schema normalization and budget fitting.
 //!
 //! Two Antigravity constraints break Chariox's raw runtime MCP catalog:

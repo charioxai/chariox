@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08/MP-09/MP-10/MP-11: real source router + authenticated encrypted relay
 //! regression drill with synthetic credentials and a fake official CLI.
 use super::support::*;
@@ -714,6 +717,32 @@ fn account_copy_same_kernel_links_share_the_source_credential() {
                 source_request(&router, missing).await,
                 "provider_account_copy_profile",
                 "synthetic",
+            );
+            source_request(
+                &router,
+                serde_json::json!({"RemoveProviderAccountProfile":{
+                    "provider":provider, "account_profile":id
+                }}),
+            )
+            .await
+            .unwrap();
+            assert!(profiles.get("local", provider, id).is_err());
+            assert_eq!(
+                profiles
+                    .resolve_environment("local", provider, &source.profile_id)
+                    .unwrap(),
+                environment
+            );
+            assert!(
+                config
+                    .account_profile_registry_path()
+                    .parent()
+                    .unwrap()
+                    .join("provider-accounts/local")
+                    .join(provider)
+                    .join(&source.profile_id)
+                    .is_dir(),
+                "unlinking must not delete the source folder"
             );
         }
     });
@@ -1642,15 +1671,43 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns
                         .unwrap()
                         .iter()
                         .all(|offer| offer["account_profile"] != profile.profile_id));
-                    source_request(
-                        &target_router,
-                        serde_json::json!({"RemoveProviderAccountProfile":{
-                            "provider":"claude", "account_profile":installed
-                        }}),
+                    let remove = serde_json::json!({"RemoveProviderAccountProfile":{
+                        "provider":"claude", "account_profile":installed
+                    }});
+                    let locked = source_request(&target_router, remove.clone())
+                        .await
+                        .unwrap_err();
+                    assert!(locked.to_string().to_lowercase().contains("vault"));
+                    assert!(target_profiles.get("local", "claude", installed).is_ok());
+                    crate::secret::unlock_chariox_encrypted_vault(
+                        &target_vault,
+                        "fixture-pass",
+                        crate::secret::VaultUnlockLease::KernelShutdown,
                     )
-                    .await
                     .unwrap();
+                    let handle = crate::provider::provider_account_credential_id(
+                        "local", "claude", installed,
+                    );
+                    let secrets = crate::secret::RuntimeSecretService::with_vault_config(
+                        Vec::new(),
+                        &target.user_config.credential_vault,
+                    )
+                    .unwrap();
+                    assert!(secrets.vault_slot_holds_value(&handle).unwrap());
+                    source_request(&target_router, remove).await.unwrap();
                     assert!(target_profiles.get("local", "claude", installed).is_err());
+                    assert!(!secrets.vault_slot_holds_value(&handle).unwrap());
+                    assert!(!crate::provider::provider_account_credential_registered(
+                        "local", "claude", installed,
+                    )
+                    .unwrap());
+                    assert!(!target
+                        .account_profile_registry_path()
+                        .parent()
+                        .unwrap()
+                        .join("provider-accounts/local/claude")
+                        .join(installed)
+                        .exists());
                     let available = source_request(
                         &target_router,
                         serde_json::json!({"ListProviderAccountCopyOffers":{}}),

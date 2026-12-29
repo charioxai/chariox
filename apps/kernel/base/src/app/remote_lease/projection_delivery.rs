@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Acknowledged delivery of a leased agent's runtime projection to its home.
 //!
 //! A drain consumes the worker's output records, so a reply lost on the way to the
@@ -12,6 +15,10 @@ use crate::transport::relay_peer::RelayPeerEvent;
 
 use super::RemoteLeaseRuntime;
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 // A hot reload hands it over with its leased agent, and durable operational history keeps it
 // across ordinary worker restarts so an unacknowledged projection is never lost on the wire.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
@@ -25,11 +32,35 @@ pub struct LeasedProjectionDelivery {
     /// Completion keys already emitted for this leased agent, persisted across ordinary restarts.
     #[serde(default)]
     projected_completion_keys: BTreeSet<String>,
+    /// History committed sequence when this leased agent was created, so a later agent joining a
+    /// shared backing Room never replays older Room-wide notices from before it existed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    notice_floor_committed_sequence: u64,
+    /// Operational-history sequences of notices already projected for this leased agent.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    projected_notice_sequences: BTreeSet<u64>,
 }
 
 impl LeasedProjectionDelivery {
     pub fn row_sent_from_history(&mut self, sequence: u64) {
         self.rows_sent_from_history.insert(sequence);
+    }
+
+    pub fn notice_floor_committed_sequence(&self) -> u64 {
+        self.notice_floor_committed_sequence
+    }
+
+    pub fn set_notice_floor_committed_sequence(&mut self, committed_sequence: u64) {
+        self.notice_floor_committed_sequence =
+            self.notice_floor_committed_sequence.max(committed_sequence);
+    }
+
+    pub fn note_projected_notice(&mut self, sequence: u64) {
+        self.projected_notice_sequences.insert(sequence);
+    }
+
+    pub fn is_notice_projected(&self, sequence: u64) -> bool {
+        self.projected_notice_sequences.contains(&sequence)
     }
 
     pub fn note_projected_completion(&mut self, completion_key: &str) {
@@ -119,27 +150,32 @@ impl RemoteLeaseRuntime<'_> {
             .or_default()
     }
 
-    fn persist_projection_delivery(&self, leased_agent_id: &str) {
+    pub(super) fn persist_projection_delivery(&self, leased_agent_id: &str) {
+        if let Err(error) = self.save_projection_delivery(leased_agent_id) {
+            crate::logging::warn_with_fields(
+                "daemon.remote_lease",
+                "could not persist leased projection delivery state",
+                serde_json::json!({
+                    "leased_agent_id": leased_agent_id,
+                    "error": error.to_string(),
+                }),
+            );
+        }
+    }
+
+    fn save_projection_delivery(&self, leased_agent_id: &str) -> Result<(), DaemonError> {
         let Some(delivery) = self.app.leased_projection_deliveries.get(leased_agent_id) else {
-            return;
+            return Ok(());
         };
         let sanitized = delivery.sanitized_for_durable_storage();
-        if let Ok(json) = serde_json::to_string(&sanitized) {
-            if let Err(error) = self
-                .app
-                .operational_history_store()
-                .save_leased_projection_delivery(leased_agent_id, &json)
-            {
-                crate::logging::warn_with_fields(
-                    "daemon.remote_lease",
-                    "could not persist leased projection delivery state",
-                    serde_json::json!({
-                        "leased_agent_id": leased_agent_id,
-                        "error": error.to_string(),
-                    }),
-                );
-            }
-        }
+        let json =
+            serde_json::to_string(&sanitized).map_err(|error| DaemonError::LocalTransport {
+                operation: "encode leased projection delivery",
+                message: error.to_string(),
+            })?;
+        self.app
+            .operational_history_store()
+            .save_leased_projection_delivery(leased_agent_id, &json)
     }
 
     /// Reuse the ordinary delivery acknowledgement without consuming another batch.
@@ -205,6 +241,7 @@ impl RemoteLeaseRuntime<'_> {
                 replay_settled_completion,
             );
         }
+        let previous_delivery = self.projection_delivery(leased_agent_id).clone();
         let Some((_target_daemon_id, event)) = self.drain_leased_runtime_projection_with_recovery(
             leased_agent_id,
             provider_run_id,
@@ -222,7 +259,12 @@ impl RemoteLeaseRuntime<'_> {
             provider_run_id: provider_run_id.to_string(),
             event: event.clone(),
         });
-        self.persist_projection_delivery(leased_agent_id);
+        if let Err(error) = self.save_projection_delivery(leased_agent_id) {
+            self.app
+                .leased_projection_deliveries
+                .insert(leased_agent_id.to_string(), previous_delivery);
+            return Err(error);
+        }
         Ok(Some(DrainedLeasedProjection { event, sequence }))
     }
 
@@ -235,11 +277,15 @@ impl RemoteLeaseRuntime<'_> {
         requested_provider_run_id: &str,
         event: RelayPeerEvent,
         completion_key: Option<String>,
+        projected_notice_sequences: &[u64],
         cursor_batches: &[crate::history::leased_projection::LeasedProjectionCursorBatch],
     ) -> Result<DrainedLeasedProjection, DaemonError> {
         let mut next_delivery = self.projection_delivery(leased_agent_id).clone();
         if let Some(key) = completion_key {
             next_delivery.note_projected_completion(&key);
+        }
+        for sequence in projected_notice_sequences {
+            next_delivery.note_projected_notice(*sequence);
         }
         next_delivery.last_sequence += 1;
         let sequence = next_delivery.last_sequence;

@@ -228,6 +228,23 @@ async fn completed_claude_transcript_exit_settles_prompt_without_agent_error() {
 
 #[tokio::test]
 async fn claude_transcript_limit_diagnostic_survives_provider_exit_settlement() {
+    assert_stored_exit(
+        "Provider reported a substitutable resource limit: You've hit your session limit",
+        &[],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn row2950_stored_sign_in_exit_without_recovery_keeps_its_advice() {
+    assert_stored_exit(
+        "Not signed in",
+        &["Not signed in. Sign in again in Provider Accounts, then send the request again."],
+    )
+    .await;
+}
+
+async fn assert_stored_exit(diagnostic: &str, expected: &[&str]) {
     let worktree = crate::test_support::TestWorktree::new("cleanup-claude-limit");
     let mut app =
         crate::test_support::bootstrap_authenticated_app(crate::DaemonConfig::for_tests())
@@ -293,8 +310,6 @@ async fn claude_transcript_limit_diagnostic_survives_provider_exit_settlement() 
         None,
     )
     .expect("prompt should be delivered");
-    let diagnostic =
-        "Provider reported a substitutable resource limit: You've hit your session limit";
     let run = app
         .providers_mut()
         .record_terminal_diagnostic(run.id(), diagnostic.to_string())
@@ -312,8 +327,15 @@ async fn claude_transcript_limit_diagnostic_survives_provider_exit_settlement() 
     assert!(runtime
         .reconcile_provider_run_exit(session.id(), "provider-run-claude-limit-exit")
         .await
-        .expect("Claude limit exit should reconcile"));
+        .expect("Claude exit should reconcile"));
 
+    crate::runtime::state::assert_exit_lines(
+        &runtime,
+        session.id(),
+        agent.id(),
+        "provider-run-claude-limit-exit",
+        expected,
+    );
     let completed = runtime
         .owned
         .completed_git_turn_snapshots
@@ -435,6 +457,25 @@ async fn assert_owned_provider_exit_state(cancelling: bool) {
 
 #[tokio::test]
 async fn unexpected_owned_provider_exit_promotes_queued_prompt_once_on_replacement_run() {
+    assert_exit_with_successor(None, false).await;
+}
+
+#[tokio::test]
+async fn row2950_ended_run_diagnostic_names_the_lost_message_once_before_its_successor() {
+    assert_exit_with_successor(Some("fixture diagnostic"), false).await;
+}
+
+#[tokio::test]
+async fn row2950_lost_message_names_sign_in_and_the_successor() {
+    assert_exit_with_successor(Some("Not signed in"), false).await;
+}
+
+#[tokio::test]
+async fn row2950_refused_successor_keeps_the_undelivered_message_notice_once() {
+    assert_exit_with_successor(Some("Not signed in"), true).await;
+}
+
+async fn assert_exit_with_successor(diagnostic: Option<&str>, refuse_successor: bool) {
     let worktree = crate::test_support::TestWorktree::new("cleanup-exit-queue");
     let mut app =
         crate::test_support::bootstrap_authenticated_app(crate::DaemonConfig::for_tests())
@@ -466,14 +507,39 @@ async fn unexpected_owned_provider_exit_promotes_queued_prompt_once_on_replaceme
             .with_agent_id(agent.id()),
         )
         .expect("provider should launch");
-    app.submit_prompt(
-        session.id(),
-        attachment.id(),
-        Some(agent.id()),
-        "first prompt\n",
-        Vec::new(),
-    )
-    .expect("first prompt should start");
+    if diagnostic.is_some() {
+        let prompt = crate::session::PromptQueueItem::new(
+            "first-undelivered",
+            attachment.id(),
+            agent.id(),
+            "first prompt\n",
+            crate::session::PromptStatus::Queued,
+        );
+        let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+            .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+            .unwrap()
+        else {
+            panic!("first prompt should start")
+        };
+        app.mark_active_prompt_delivery(
+            session.id(),
+            agent.id(),
+            prompt.id(),
+            crate::session::DurablePromptDeliveryPhase::Dispatching,
+            Some(run.id().to_string()),
+            None,
+        )
+        .unwrap();
+    } else {
+        app.submit_prompt(
+            session.id(),
+            attachment.id(),
+            Some(agent.id()),
+            "first prompt\n",
+            Vec::new(),
+        )
+        .expect("first prompt should start");
+    }
     match app
         .submit_prompt(
             session.id(),
@@ -487,6 +553,13 @@ async fn unexpected_owned_provider_exit_promotes_queued_prompt_once_on_replaceme
         crate::session::PromptSubmissionOutcome::Queued { .. } => {}
         other => panic!("second prompt should queue, got {other:?}"),
     };
+    if let Some(diagnostic) = diagnostic {
+        let diagnosed = app
+            .providers_mut()
+            .record_terminal_diagnostic(run.id(), diagnostic.to_string())
+            .unwrap();
+        app.update_provider_run_projection(diagnosed);
+    }
     let ended = app
         .providers_mut()
         .mark_run_ended_provider_only(session.id(), run.id())
@@ -494,20 +567,82 @@ async fn unexpected_owned_provider_exit_promotes_queued_prompt_once_on_replaceme
         .into_run();
     app.update_provider_run_projection(ended);
 
+    if refuse_successor {
+        app.agents()
+            .set_agent_runtime_profile_with_account_profile(
+                agent.id(),
+                "missing-successor-adapter",
+                Some("default".into()),
+                None,
+                None,
+                agent.provider_resume_state().clone(),
+            )
+            .unwrap();
+    }
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
-    let outcome = runtime
-        .settle_unexpected_provider_run_exit(
-            session.id(),
-            run.id(),
-            agent.id(),
-            crate::provider::ProviderRunTermination::process_exit(1, 43),
+    if refuse_successor {
+        let error = runtime
+            .reconcile_provider_run_exit(session.id(), run.id())
+            .await
+            .expect_err("the successor cannot start on an unregistered adapter");
+        assert!(
+            matches!(&error, crate::error::DaemonError::ProviderAdapterNotFound { adapter_key }
+            if adapter_key == "missing-successor-adapter"),
+            "{error:?}"
+        );
+        let check = || {
+            crate::runtime::state::assert_exit_lines(
+            &runtime, session.id(), agent.id(), run.id(),
+            &["Your message did not reach the agent. Not signed in. Sign in again in Provider Accounts, then send the request again."],
         )
-        .await
-        .expect("unexpected provider exit should settle and replace");
+        };
+        check();
+        runtime
+            .reconcile_provider_run_exit(session.id(), run.id())
+            .await
+            .unwrap();
+        check();
+        return;
+    }
+    if let Some(diagnostic) = diagnostic {
+        assert!(runtime
+            .reconcile_provider_run_exit(session.id(), run.id())
+            .await
+            .unwrap());
+        let expected = if diagnostic == "Not signed in" {
+            "Your earlier message did not reach the agent. The next message is running. Not signed in. Sign in again in Provider Accounts, then send the request again."
+        } else {
+            "Your earlier message did not reach the agent: the provider process was no longer running and its exit was not observed. The next message is running. Send the earlier one again if you still need it."
+        };
+        crate::runtime::state::assert_exit_lines(
+            &runtime,
+            session.id(),
+            agent.id(),
+            run.id(),
+            &[expected],
+        );
+    } else {
+        let outcome = runtime
+            .settle_unexpected_provider_run_exit(
+                session.id(),
+                run.id(),
+                agent.id(),
+                crate::provider::ProviderRunTermination::process_exit(1, 43),
+            )
+            .await
+            .expect("unexpected provider exit should settle and replace");
 
-    assert!(outcome.had_active_prompt);
-    assert!(outcome.started_next_prompt);
+        assert!(outcome.had_active_prompt);
+        assert!(outcome.started_next_prompt);
+        crate::runtime::state::assert_exit_lines(
+            &runtime,
+            session.id(),
+            agent.id(),
+            run.id(),
+            &["The provider stopped unexpectedly: provider process exited with status 1."],
+        );
+    }
     let session_state = runtime
         .owned
         .session_snapshot(session.id())

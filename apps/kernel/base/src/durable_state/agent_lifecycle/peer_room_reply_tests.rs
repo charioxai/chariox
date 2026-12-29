@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A message to an agent of another room of the same owner lives in the recipient's room; its
 //! requested reply settles the sender's task in the sender's room.
 use super::*;

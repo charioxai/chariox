@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08 / MP-09 / MP-10 / MP-11 A03: kernel-owned watched processes.
 //! The kernel starts argv (no shell) in the agent's workspace, owns the
 //! isolated process session, drains bounded sanitized output and reports exit or one
@@ -1311,7 +1314,7 @@ impl KernelRuntimeState {
                     break;
                 }
                 if matches!(signal, Signal::SupervisionFailed) {
-                    state.owned.record_notice_for_agent(&notice_room,None,Some(&notice_agent),
+                    state.owned.record_internal_notice_for_agent(&notice_room,None,Some(&notice_agent),
                         state.owned.attachment_store.list_session_attachment_ids(&notice_room),
                         "Wake alert: process ownership could not be verified; physical settlement is unconfirmed, supervision is retrying");
                     continue;
@@ -1319,7 +1322,7 @@ impl KernelRuntimeState {
                 if matches!(signal, Signal::Lost(_)) {
                     // Physical loss must be visible even if durable delivery
                     // is backpressured by the recipient (#914 admission seam).
-                    state.owned.record_notice_for_agent(&notice_room, None, Some(&notice_agent),
+                    state.owned.record_internal_notice_for_agent(&notice_room, None, Some(&notice_agent),
                         state.owned.attachment_store.list_session_attachment_ids(&notice_room),
                         "Wake alert: watched process is lost/unsettled after bounded retries; survivors may still be running and require operator cleanup");
                 }
@@ -1425,7 +1428,7 @@ impl KernelRuntimeState {
                 Ok(outcome) => return outcome,
                 Err(_) => {
                     if !alerted {
-                        self.owned.record_notice_for_agent(room,None,Some(agent),self.owned.attachment_store.list_session_attachment_ids(room),"Wake alert: watched process outcome could not be committed; retaining it and retrying");
+                        self.owned.record_internal_notice_for_agent(room,None,Some(agent),self.owned.attachment_store.list_session_attachment_ids(room),"Wake alert: watched process outcome could not be committed; retaining it and retrying");
                         alerted = true;
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;

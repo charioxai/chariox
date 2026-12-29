@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Home-side queue settlement for prompts sent to a leased worker agent.
 
 use super::support::*;

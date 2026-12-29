@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Settings changed while a turn runs: the provider's process takes them at the next finished
 //! step and the same turn goes on in a new one.
 
@@ -3586,5 +3589,180 @@ async fn row1355_cancelling_prompt_during_stale_or_ended_reroute_drops_cleanly_w
             turn.live_run().is_none(),
             "dispatch_off_ended_run must not launch an orphaned replacement run for a Cancelling prompt"
         );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn row2657_retiring_a_profile_tells_only_its_agent_which_covers_ended() {
+    use crate::runtime::kernel_access::{process, CoveredJobRecord};
+    let turn = running(failing_turn_on("antigravity").await).await;
+    track_activity(&turn);
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .unwrap();
+    let owned = &turn.runtime.owned;
+    let (live, _) = process::inspect(std::process::id()).unwrap();
+    owned
+        .provider_process_tracking
+        .write()
+        .agent_covered
+        .insert(turn.failed_run_id.clone(), vec![live.clone()]);
+    let file = turn.worktree.join("private-test-cover");
+    std::fs::write(&file, b"test-only-cover").unwrap();
+    let job = |name: &str| CoveredJobRecord {
+        job_id: format!("job-{name}"),
+        name: name.into(),
+        sha256: [0; 32],
+        file: file.clone(),
+    };
+    {
+        let mut access = owned.kernel_access.lock().unwrap();
+        access
+            .reach_covered_jobs
+            .insert(turn.failed_run_id.clone(), vec![job("hourly-watch")]);
+        access
+            .reach_covered_jobs
+            .insert("other-run".into(), vec![job("unrelated")]);
+    }
+    let notices = || {
+        owned
+            .durable_state_store
+            .agent_inbox(&turn.session_id, &turn.agent_id, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "access_ended")
+            .collect::<Vec<_>>()
+    };
+    assert!(notices().is_empty());
+    turn.runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            Some("dev-stub".into()),
+            None,
+            Some(NEXT_MODEL.into()),
+            Some(Some("high".into())),
+            None,
+            super::super::SettingsContext::person(),
+        )
+        .await
+        .unwrap();
+    let events = notices();
+    assert_eq!(
+        events.len(),
+        1,
+        "the next turn must know its watchers lost access"
+    );
+    // A settings change is never permission to start a turn, even when
+    // there is no other work or an owner stopped the agent.
+    let store = &owned.durable_state_store;
+    assert!(store
+        .agent_delivery_front(&turn.session_id, &turn.agent_id)
+        .unwrap()
+        .is_none());
+    assert!(!store
+        .agent_has_unread_work(&turn.session_id, &turn.agent_id)
+        .unwrap());
+    assert!(!owned
+        .release_queued_for_stranded(&turn.session_id, &turn.agent_id)
+        .unwrap());
+    let notice = owned
+        .queued_messages_notice(&turn.session_id, &turn.agent_id)
+        .unwrap()
+        .unwrap();
+    assert!(notice.contains("lost kernel access"));
+    assert!(notice.contains(&format!("after {}", events[0].sequence - 1)));
+    assert!(!notice.contains("hourly-watch"));
+    let payload = &events[0].payload;
+    assert_eq!(payload["jobs"], serde_json::json!(["hourly-watch"]));
+    assert_eq!(payload["pids"], serde_json::json!([live.pid]));
+    assert!(payload["summary"]
+        .as_str()
+        .unwrap()
+        .contains("chariox access cover"));
+    let text = payload.to_string();
+    for private in ["unrelated", "private-test-cover", "test-only-cover"] {
+        assert!(!text.contains(private));
+    }
+    assert!(turn
+        .runtime
+        .reach_caller_for_run(&turn.failed_run_id)
+        .is_err());
+    assert!(!owned
+        .provider_process_tracking
+        .read()
+        .agent_covered
+        .contains_key(&turn.failed_run_id));
+}
+
+#[tokio::test]
+async fn row2983_a_process_that_accepted_a_steer_keeps_the_turn_until_it_finishes() {
+    use crate::durable_state::agent_lifecycle::{occurrence, Operation, Outcome};
+    for effort in [true, false] {
+        let turn = running_turn().await;
+        let store = &turn.runtime.owned.durable_state_store;
+        let mut event = occurrence(
+            &turn.session_id,
+            &turn.agent_id,
+            "sender",
+            "urgent",
+            "message",
+            serde_json::json!({"message":"STEER_OK"}),
+        );
+        event.urgent = true;
+        let Outcome::Event(row) = store.agent_lifecycle(Operation::Occur(event)).unwrap() else {
+            panic!("no message")
+        };
+        store
+            .agent_lifecycle(Operation::Attempt {
+                room: turn.session_id.clone(),
+                agent: turn.agent_id.clone(),
+                sequence: row.sequence,
+                prompt: row.transport_prompt_id(false),
+                target: Some(turn.prompt_id.clone()),
+                run: Some(turn.failed_run_id.clone()),
+                now: crate::session::unix_epoch_ms(),
+                work: None,
+                through: 0,
+            })
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::Receipt {
+                room: turn.session_id.clone(),
+                agent: turn.agent_id.clone(),
+                sequence: row.sequence,
+                state: "accepted".into(),
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap();
+        if effort {
+            turn.runtime
+                .update_agent_profile(
+                    &turn.session_id,
+                    &turn.agent_id,
+                    crate::session::DEFAULT_LOCAL_USER_ID,
+                    None,
+                    None,
+                    None,
+                    Some(Some("high".into())),
+                )
+                .await
+                .unwrap();
+        } else {
+            change_model(&turn, NEXT_MODEL).await;
+        }
+        assert!(turn.live_run().unwrap().settings_stale());
+        assert!(
+            !turn
+                .runtime
+                .swap_turn_process_at_step_boundary(&turn.session_id, &turn.failed_run_id)
+                .await
+                .unwrap(),
+            "a continuation would lose STEER_OK"
+        );
+        assert_eq!(turn.live_run().unwrap().id(), turn.failed_run_id);
     }
 }

@@ -1791,6 +1791,28 @@ fn deadline_refuses_later_messages_and_settles_the_queued_message_once() {
             lost[0].payload["public_answer"]["reason"],
             "agent_deadline_reached"
         );
+        // The sender's own turn continues and has no deadline-ended card of its own, so the
+        // kernel must record the refusal as an Error notice for the sender's pane to show it.
+        let deadline_notices: Vec<_> = router
+            .operational_history_store
+            .load_session_events(room.id(), Some(sender.id()))
+            .expect("sender history should remain readable")
+            .into_iter()
+            .filter_map(|event| event.to_session_history_entry())
+            .filter(|entry| {
+                entry.kind == crate::history::SessionHistoryEntryKind::Notice
+                    && entry.notice_reason
+                        == Some(crate::history::SessionHistoryNoticeReason::AgentDeadlineReached)
+            })
+            .collect();
+        assert_eq!(deadline_notices.len(), 2);
+        for notice in &deadline_notices {
+            assert_eq!(
+                notice.notice_kind,
+                Some(crate::history::RuntimeNoticeKind::Error),
+                "sender deadline refusal must be visible as an error notice: {notice:?}"
+            );
+        }
     });
 }
 

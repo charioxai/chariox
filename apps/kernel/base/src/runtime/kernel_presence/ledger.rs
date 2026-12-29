@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 682: what this kernel's presence source last told. It is kept durably beside the records
 //! and written with them, so a change is whatever differs from it: across a restart of this
 //! kernel, and after a write that failed.

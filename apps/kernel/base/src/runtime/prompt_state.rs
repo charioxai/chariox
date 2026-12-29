@@ -2766,11 +2766,13 @@ impl PromptStateOwner {
     }
 
     pub fn project_into_session(&self, session: &mut RuntimeSession) {
-        let projected_states = {
+        let (projected_states, read) = {
             let owner =
                 crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
                     .expect("prompt state owner lock should not be poisoned");
-            owner
+            // Numbered under the lock the states are read under: the numbers follow the reads.
+            let read = crate::session::next_read_order();
+            let states = owner
                 .agent_ids_for_session(session)
                 .into_iter()
                 .map(|agent_id| {
@@ -2781,11 +2783,13 @@ impl PromptStateOwner {
                         .unwrap_or_default();
                     (agent_id, state.active_prompt, state.queued_prompts)
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (states, read)
         };
         for (agent_id, active_prompt, queued_prompts) in projected_states {
             session.mirror_agent_prompt_state(&agent_id, active_prompt, queued_prompts);
         }
+        session.set_turn_state_read(read);
     }
 
     pub fn restore_session_state(&self, session: &RuntimeSession) {

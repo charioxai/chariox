@@ -1,5 +1,53 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::child_finished::{family, team_with};
 use crate::runtime::state::ChildDecisionStatus;
+
+#[tokio::test]
+async fn row2982_only_the_assistants_hidden_room_reports_its_provider_stall_to_the_person() {
+    use crate::runtime::state::decision_holder::DecisionHolder;
+
+    for (label, assistant) in [("assistant-stall", true), ("hidden-worker-stall", false)] {
+        let team = family(label, 0, None, true).await;
+        let owned = &team.runtime.owned;
+        let mut room = owned.session_store.get_session(&team.room).unwrap();
+        room.set_hidden(true);
+        if assistant {
+            room.set_assistant(Some(crate::session::SessionAssistant::new(
+                "Assistant".into(),
+            )));
+        }
+        owned.session_store.restore_session(room);
+        owned.note_prompt_started(&team.parent_run);
+        let now = crate::session::unix_epoch_ms();
+        for minutes in [1, 15, 16] {
+            team.runtime
+                .sweep_agent_lifecycle_at_for_test(now + minutes * 60_000)
+                .await
+                .unwrap();
+            let room = owned.session_store.get_session(&team.room).unwrap();
+            let alerts = stall_cards(&room, &team.parent);
+            if !assistant || minutes == 1 {
+                assert!(alerts.is_empty());
+                continue;
+            }
+            assert_eq!(alerts.len(), 1);
+            let alert = alerts[0];
+            assert!(alert.is_pane_status());
+            assert!(alert.choice("resume").is_some());
+            assert!(alert.choice("cancel").is_some());
+            assert_eq!(
+                owned
+                    .pending_interactions
+                    .write()
+                    .get(alert.id())
+                    .unwrap()
+                    .holder,
+                DecisionHolder::User
+            );
+        }
+    }
+}
 
 #[tokio::test]
 async fn provider_stall_reaches_the_parent_once_with_recovery_actions() {
@@ -1927,4 +1975,212 @@ fn stall_cards<'a>(
             card.title() == Some("Agent stalled") && card.related_agent_id() == Some(agent)
         })
         .collect()
+}
+
+fn still_command_notices<'a>(
+    room: &'a crate::session::RuntimeSession,
+    agent: &str,
+) -> Vec<&'a crate::session::RuntimeInteraction> {
+    room.active_interactions()
+        .iter()
+        .filter(|card| {
+            card.title() == Some("Command stands still") && card.related_agent_id() == Some(agent)
+        })
+        .collect()
+}
+
+/// Row 2820: a turn hung in a command that never finishes raises exactly one PaneStatus notice to
+/// the agent above it (never a blocking card in the person's way), leaves the command running,
+/// stays silent after "Keep waiting" even if the command shifts between quiet-still and dead-still,
+/// and raises nothing for an agent waiting on purpose (yielded timer).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn row2820_hung_command_notifies_parent_once_leaves_command_running_and_honors_keep_waiting()
+{
+    use crate::runtime::process_resources::QUIET_AFTER_MS;
+    use std::process::Stdio;
+
+    let team = team_with("row2820-hung-command", None, false).await;
+    let owned = &team.runtime.owned;
+
+    // Arm a deliberate timer wake on the parent (settled/waiting on purpose) — must never raise a
+    // stall notice while waiting on purpose.
+    let now = crate::session::unix_epoch_ms();
+    let timer_wake: crate::durable_state::agent_lifecycle::AgentWake =
+        serde_json::from_value(serde_json::json!({
+            "id": "wake-parent-deliberate",
+            "task_id": "parent-wait-task",
+            "room_id": team.room,
+            "agent_id": team.parent,
+            "registration_id": "completion-wake-parent-deliberate",
+            "kind": "timer",
+            "label": "intentional timer wait",
+            "state": "scheduled",
+            "created_at_ms": now,
+            "verified_at_ms": now,
+            "next_due_ms": now + 3_600_000,
+            "interval_ms": null,
+            "command": [],
+            "match_text": null,
+            "matched_at_ms": null,
+            "pid": null,
+            "exit_code": null,
+            "fire_count": 0,
+            "missed_fires": 0,
+            "last_fired_at_ms": null,
+            "last_sequence": null,
+            "last_delivery": null,
+            "last_delivered_at_ms": null,
+            "last_acknowledged_at_ms": null,
+            "alerted_sequence": null,
+        }))
+        .unwrap();
+    owned
+        .durable_state_store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+            owner: "owner".into(),
+            room: team.room.clone(),
+            agent: team.parent.clone(),
+            prompt: "parent-wait-task".into(),
+            run: None,
+            now,
+        })
+        .unwrap();
+    owned
+        .durable_state_store
+        .agent_lifecycle(
+            crate::durable_state::agent_lifecycle::Operation::CreateWake {
+                task: "parent-wait-task".into(),
+                prompt: "parent-wait-task".into(),
+                wake: timer_wake,
+            },
+        )
+        .unwrap();
+
+    // Child starts a real hung command that ticks gently and never ends.
+    let mut provider = crate::process_spawn::command("sh")
+        .args(["-c", "sh -c 'while :; do sleep 0.05; done'"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let domain = crate::runtime::process_resources::PreparedDomain::for_tests()
+        .start(provider.id())
+        .unwrap();
+    domain.bind_key(&team.child_run);
+    owned.note_prompt_started(&team.child_run);
+    owned.note_prompt_tool_output(
+        &team.child_run,
+        Some("toolu-browser-check"),
+        br#"{"id":"toolu-browser-check","tool":"Bash","status":"running","input":{"command":"browser-check.sh"},"output":"22:46:25Z waiting for page\n"}"#,
+    );
+
+    let later = crate::session::unix_epoch_ms() + QUIET_AFTER_MS + 60_000;
+    for _ in 0..100 {
+        team.runtime
+            .sweep_agent_lifecycle_at_for_test(later)
+            .await
+            .unwrap();
+        let room = owned.session_store.get_session(&team.room).unwrap();
+        if !still_command_notices(&room, &team.child).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    // Repeated sweeps while nobody answers must keep one PaneStatus notice and send exactly one
+    // child_decision to the parent — even if the command later shifts between quiet-still and
+    // dead-still (simulated by mutating the published notice's quiet_since_ms / still details).
+    if let Some(published) = owned.provider_stalls.lock().unwrap().get_mut(&team.child) {
+        published.notice.quiet_since_ms = published.notice.quiet_since_ms.saturating_sub(1_000);
+        if let Some(still) = published.notice.still.as_mut() {
+            still.quiet_without_output = !still.quiet_without_output;
+            still.command = "sh -c 'different-child-argv'".into();
+        }
+    }
+    for at in [later + 30_000, later + 60_000] {
+        team.runtime
+            .sweep_agent_lifecycle_at_for_test(at)
+            .await
+            .unwrap();
+    }
+
+    let room = owned.session_store.get_session(&team.room).unwrap();
+    assert!(
+        stall_cards(&room, &team.parent).is_empty()
+            && still_command_notices(&room, &team.parent).is_empty(),
+        "agent waiting on purpose (timer) must raise nothing"
+    );
+    let notices = still_command_notices(&room, &team.child);
+    assert_eq!(notices.len(), 1, "exactly one still-command notice");
+    let notice = notices[0];
+    assert!(notice.is_pane_status(), "never a blocking person card");
+    assert!(notice.card_type().is_empty());
+    assert!(notice.message().contains("22:46:25Z waiting for page"));
+    let inbox = owned
+        .durable_state_store
+        .agent_inbox(&team.room, &team.parent, 0)
+        .unwrap();
+    let parent_events = inbox
+        .iter()
+        .filter(|event| {
+            event.kind == "child_decision" && event.payload["interaction_id"] == notice.id()
+        })
+        .count();
+    assert_eq!(
+        parent_events, 1,
+        "parent must receive exactly one child_decision notice for the hung command"
+    );
+    assert!(
+        provider.try_wait().unwrap().is_none(),
+        "hung command must never be stopped by itself"
+    );
+
+    // Parent chooses Keep waiting: command stays running, and even if the command briefly wakes
+    // (dropping provider_stalls) and goes quiet again, the parent is not notified again for it.
+    let notice_id = notice.id().to_owned();
+    let status = team
+        .runtime
+        .answer_child_decision(&team.room, &team.parent, &notice_id, "keep_waiting")
+        .await
+        .unwrap();
+    assert_eq!(status, ChildDecisionStatus::Answered);
+    for _ in 0..50 {
+        if !owned.silenced_still_commands.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        !owned.silenced_still_commands.lock().unwrap().is_empty(),
+        "Keep waiting must silence this command for the rest of the turn"
+    );
+    owned.provider_stalls.lock().unwrap().remove(&team.child);
+    team.runtime
+        .sweep_agent_lifecycle_at_for_test(later + 120_000)
+        .await
+        .unwrap();
+    let room_after = owned.session_store.get_session(&team.room).unwrap();
+    assert!(
+        still_command_notices(&room_after, &team.child).is_empty(),
+        "silenced command must not raise a second notice after Keep waiting"
+    );
+    let parent_events_after = owned
+        .durable_state_store
+        .agent_inbox(&team.room, &team.parent, 0)
+        .unwrap()
+        .iter()
+        .filter(|event| event.kind == "child_decision")
+        .count();
+    assert_eq!(parent_events_after, 1, "no second notice to parent");
+    assert!(
+        provider.try_wait().unwrap().is_none(),
+        "Keep waiting leaves the command running"
+    );
+
+    domain.unbind_key(&team.child_run);
+    drop(domain);
+    let _ = provider.kill();
+    let _ = provider.wait();
 }

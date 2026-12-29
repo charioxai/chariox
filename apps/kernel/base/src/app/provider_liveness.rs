@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::app::DaemonApp;
 use crate::error::DaemonError;
 use crate::provider::{ProviderRunLivenessReconciliation, RuntimeProviderRun};
@@ -45,17 +47,54 @@ enum ProviderRunLivenessTransition {
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-struct ProviderRunExitSessionOutcome {
-    had_active_prompt: bool,
-    cancelled_prompt: bool,
-    started_next_prompt: bool,
-}
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct ProviderRunExitSessionSummary {
     pub had_active_prompt: bool,
     pub cancelled_prompt: bool,
     pub started_next_prompt: bool,
+}
+
+impl ProviderRunExitSessionSummary {
+    pub fn exit_notice(
+        self,
+        pending_delivery: bool,
+        termination: &crate::provider::ProviderRunTermination,
+        diagnostic: Option<&str>,
+    ) -> Option<String> {
+        use crate::provider::TurnOutcomeKind;
+        if !self.had_active_prompt || self.cancelled_prompt {
+            return None;
+        }
+        if let Some(failure) = termination
+            .failure
+            .as_ref()
+            .filter(|failure| failure.is_error())
+        {
+            match failure.kind {
+                // The usage card owns both automatic and manual recovery.
+                TurnOutcomeKind::UsageLimit => return None,
+                TurnOutcomeKind::ProviderCrashed
+                | TurnOutcomeKind::Other
+                | TurnOutcomeKind::Unknown => {}
+                _ => {
+                    let advice = failure.notice();
+                    return Some(match (pending_delivery, self.started_next_prompt) {
+                        (true, true) => format!("Your earlier message did not reach the agent. The next message is running. {advice}"),
+                        (true, false) => format!("Your message did not reach the agent. {advice}"),
+                        (false, _) => advice,
+                    });
+                }
+            }
+        }
+        let reason = termination.reason.trim_end_matches('.');
+        Some(match (pending_delivery, self.started_next_prompt) {
+            (true, true) => format!(
+                "Your earlier message did not reach the agent: {reason}. The next message is running. Send the earlier one again if you still need it."
+            ),
+            (true, false) => crate::provider::provider_exit_before_delivery_message(termination, diagnostic),
+            (false, true) => format!("The provider stopped unexpectedly: {reason}."),
+            (false, false) => format!("The provider stopped unexpectedly: {reason}. Send your message again."),
+        })
+    }
 }
 
 struct ProviderRunLivenessProcesses;
@@ -293,7 +332,7 @@ impl ProviderRunLivenessSessionEffects {
     fn apply_provider_exit(
         app: &mut DaemonApp,
         outcome: &ProviderRunLivenessOutcome,
-    ) -> Result<ProviderRunExitSessionOutcome, DaemonError> {
+    ) -> Result<ProviderRunExitSessionSummary, DaemonError> {
         // The run's end settles only the prompt that held it, never a newer one.
         let active_prompt_status =
             if app.provider_run_has_active_prompt(&outcome.session_id, &outcome.ended_run)? {
@@ -339,7 +378,7 @@ impl ProviderRunLivenessSessionEffects {
                 .session_snapshot(&outcome.session_id)?;
         }
 
-        Ok(ProviderRunExitSessionOutcome {
+        Ok(ProviderRunExitSessionSummary {
             had_active_prompt,
             cancelled_prompt,
             started_next_prompt,
@@ -375,19 +414,6 @@ impl<'a> ProviderRunLivenessRuntime<'a> {
                 crate::session::unix_epoch_ms(),
             )
         });
-        let reason = if pending_delivery {
-            crate::provider::provider_exit_before_delivery_message(
-                &termination,
-                outcome.ended_run.terminal_diagnostic(),
-            )
-        } else {
-            format!(
-                "Provider run `{}` for `{}` ended unexpectedly: {}.",
-                outcome.provider_run_id,
-                outcome.ended_run.provider(),
-                termination.reason
-            )
-        };
         super::provider_output_fanout::ProviderOutputFanout::new(self.app).fail_pending_tools(
             &self.app.prompt_activity_store(),
             &outcome.session_id,
@@ -396,22 +422,18 @@ impl<'a> ProviderRunLivenessRuntime<'a> {
         );
         let session_outcome =
             ProviderRunLivenessSessionEffects::apply_provider_exit(self.app, &outcome)?;
-        if !session_outcome.had_active_prompt || session_outcome.cancelled_prompt {
+        let Some(message) = session_outcome.exit_notice(
+            pending_delivery,
+            &termination,
+            outcome.ended_run.terminal_diagnostic(),
+        ) else {
             return Ok(true);
-        }
+        };
         ProviderRunLivenessNotices::record_provider_exit(
             self.app,
             &outcome.session_id,
             &outcome.provider_run_id,
-            format!(
-                "{} {}",
-                reason,
-                if session_outcome.started_next_prompt {
-                    "The active prompt was closed and Chariox advanced the queued backlog onto the next available provider run."
-                } else {
-                    "The active prompt was closed without starting the queued backlog."
-                }
-            ),
+            message,
         );
 
         Ok(true)
@@ -502,6 +524,61 @@ mod tests {
     use crate::app::KernelSessionService;
     use crate::attachment::{AttachRequest, ClientCapabilityLevel};
     use crate::provider::LaunchProviderRequest;
+
+    #[test]
+    fn row2950_exit_notice_distinguishes_an_undelivered_message_from_its_successor() {
+        let exit = ProviderRunExitSessionSummary {
+            had_active_prompt: true,
+            cancelled_prompt: false,
+            started_next_prompt: true,
+        };
+        let termination = crate::provider::ProviderRunTermination::process_exit(1, 42);
+        let notice = exit.exit_notice(false, &termination, None).unwrap();
+        assert_eq!(
+            notice,
+            "The provider stopped unexpectedly: provider process exited with status 1."
+        );
+        let earlier = exit.exit_notice(true, &termination, None).unwrap();
+        assert_eq!(earlier, "Your earlier message did not reach the agent: provider process exited with status 1. The next message is running. Send the earlier one again if you still need it.");
+        let stopped = ProviderRunExitSessionSummary {
+            started_next_prompt: false,
+            ..exit
+        };
+        assert!(stopped
+            .exit_notice(false, &termination, None)
+            .unwrap()
+            .contains("Send your message again."));
+        assert_eq!(stopped.exit_notice(true, &termination, None).unwrap(), "Your message did not reach the agent: provider process exited with status 1. Send it again.");
+    }
+
+    #[test]
+    fn row2950_typed_exit_keeps_the_recovery_for_the_actual_failure() {
+        use crate::provider::{ProviderRunTermination, TurnOutcome, TurnOutcomeKind};
+        let stopped = ProviderRunExitSessionSummary {
+            had_active_prompt: true,
+            cancelled_prompt: false,
+            started_next_prompt: false,
+        };
+        for (kind, reason, advice) in [
+            (
+                TurnOutcomeKind::SignInRequired,
+                "Verification required",
+                "Complete the provider's account verification in your browser",
+            ),
+            (
+                TurnOutcomeKind::ModelRefused,
+                "Model unavailable",
+                "Change the request or choose another model.",
+            ),
+        ] {
+            let failure = TurnOutcome::new(kind, false, reason);
+            let exit =
+                ProviderRunTermination::process_exit(1, 42).with_process_failure(Some(&failure));
+            let line = stopped.exit_notice(false, &exit, None).unwrap();
+            assert!(line.contains(reason) && line.contains(advice), "{line}");
+            assert_eq!(line, exit.failure.unwrap().notice());
+        }
+    }
 
     #[test]
     fn app_provider_exit_marks_error_only_when_unexpected() {

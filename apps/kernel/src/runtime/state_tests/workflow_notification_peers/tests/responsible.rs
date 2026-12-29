@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! A workflow's responsible agent on another kernel: its trigger lives there, a failed run
 //! reaches it through the existing notification path, a hand-over detaches it, and its
 //! deletion (or its kernel's removal from the account) gives the workflow back to the person.

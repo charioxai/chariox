@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 1029: the kernel's calls through the call service's entry points (the watcher's reconcile and the person's
 //! actions) on the simulated modem.
 use std::sync::Arc;

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::{
     normalized_optional, validate_config_key_path, validate_non_empty, ArtifactOperationalBackend,
     CharioxUserConfig, HistoryArchiveMode, HistoryOperationalBackend, SliceImageBuildPolicy,

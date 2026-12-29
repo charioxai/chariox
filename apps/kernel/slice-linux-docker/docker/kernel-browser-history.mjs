@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 664: per-Tab navigation history trimming, persistence, and restored back/forward traversal.
 import { navigationStillLoading } from "./browser-controller-compatibility.mjs";
 import { redactObservation } from "./browser-controller-snapshot.mjs";

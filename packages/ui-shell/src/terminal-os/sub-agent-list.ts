@@ -3,7 +3,7 @@
 // What the sub-agents stripe and its list card show, selected from the kernel's projection: plain counts, one state
 // word per agent, the hierarchy ordered working -> waiting -> rest at every level with creation order as tie-breaker.
 // Status only; a decision is never read here.
-import { agentStatusLine, turnOutcomeExplanation, type PromptAgentConfiguration, type RoomLiveness } from "@chariox/terminal-domain"
+import { agentStatusLine, turnOutcomeExplanation, type PromptAgentConfiguration, type RoomLiveness, type RoomUsageLimit } from "@chariox/terminal-domain"
 import type { AgentTree, AgentTreeNode } from "./sub-agent-tree.js"
 
 export type SubAgentWord = "running" | "waiting" | "needs you" | "idle" | "done" | "cancelled" | "error" | "unreachable"
@@ -68,6 +68,7 @@ export interface SubAgentRow {
   readonly status: string
   /** The kernel's report of what the child waits on, for its pane's wait line. */
   readonly liveness?: RoomLiveness
+  readonly usageLimit?: RoomUsageLimit
   readonly reason?: string
   readonly settings: SubAgentSettings
   /** What the prompt footer shows of the child, from the kernel's tree. */
@@ -166,6 +167,7 @@ export function subAgentRows(tree: AgentTree, now: number = Date.now()): readonl
       word: base === "waiting" && node.needs_user === true ? "needs you" : base,
       status: statusOf(node, now, base),
       ...(node.liveness ? { liveness: node.liveness } : {}),
+      ...(node.usageLimit ? { usageLimit: node.usageLimit } : {}),
       settings: { provider: node.provider, model: node.model, ...(node.effort ? { effort: node.effort } : {}), ...(node.execution_mode ? { mode: node.execution_mode } : {}), ...(node.permission_level ? { permission: node.permission_level } : {}) },
       config: { provider: node.provider, model: node.model, effort: node.effort ?? "", mode: node.execution_mode ?? "build", permission: node.permission_level ?? "required", accountProfile: node.account_profile ?? "default", worktree: node.worktree_id ?? "", ...(node.workspace_id ? { workspaceId: node.workspace_id } : {}), ...(node.worker_kernel_id ? { workerKernelId: node.worker_kernel_id } : {}) },
       ...(reason ? { reason } : {}),

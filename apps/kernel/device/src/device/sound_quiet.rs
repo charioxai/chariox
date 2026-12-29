@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 2449: quietly mutes playing kernel-Browser audio streams while the person speaks
 //! (dictation, double-press Power, or live voice), without touching the default speaker sink,
 //! the person's volume slider, the kiosk UI Chromium (Assistant voice), `pw-play`, or call audio.

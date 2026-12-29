@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The battery against a UPower stand-in served on a private D-Bus with UPower's own object
 //! paths, interfaces, property names and numbers.
 use super::test_bus::PrivateBus;

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 1710: who changes an agent's lasting instructions, and how each of its turns gets them.
 
 use super::agent_settings_change::SettingChange;

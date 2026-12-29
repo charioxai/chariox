@@ -1788,6 +1788,9 @@ pub(crate) mod peer_gone_tests;
 pub(crate) mod provider_output_runtime_tests;
 #[cfg(feature = "test-group-state")]
 #[cfg(test)]
+pub(crate) mod published_waits_tests;
+#[cfg(feature = "test-group-state")]
+#[cfg(test)]
 pub(crate) mod pump_stall_tests;
 #[cfg(feature = "test-group-state")]
 #[cfg(test)]
@@ -1808,3 +1811,46 @@ pub(crate) mod watchers_tests;
 #[cfg(test)]
 pub(crate) mod workflow_blocked_claim_retry_tests;
 pub mod workflow_run_request_runtime_state;
+
+/// Check both the conversation after reopening and the live terminal feed.
+#[cfg(any(feature = "test-group-runtime", feature = "test-group-state"))]
+fn assert_exit_lines(
+    runtime: &KernelRuntimeState,
+    room: &str,
+    agent: &str,
+    run: &str,
+    expected: &[&str],
+) {
+    use crate::history::{RuntimeNoticeKind as Notice, SessionHistoryEntryKind as Entry};
+    let entries = runtime
+        .owned
+        .operational_history_store
+        .load_session_history_entries(room, Some(agent))
+        .unwrap();
+    let history: Vec<_> = entries
+        .iter()
+        .filter(|e| {
+            e.provider_run_id.as_deref() == Some(run)
+                && (e.kind == Entry::ProviderError
+                    || e.kind == Entry::Notice && e.notice_kind == Some(Notice::Error))
+        })
+        .map(|e| e.text.as_str())
+        .collect();
+    assert_eq!(history, expected, "conversation");
+    let stream = &runtime.owned.terminal_stream;
+    assert!(
+        !stream
+            .output_records()
+            .iter()
+            .any(|e| e.provider_run_id == run
+                && e.kind == crate::terminal::TerminalOutputKind::ProviderError),
+        "extra live provider error"
+    );
+    let notices = stream.notice_records();
+    let live: Vec<_> = notices
+        .iter()
+        .filter(|e| e.provider_run_id.as_deref() == Some(run) && e.notice_kind == Notice::Error)
+        .map(|e| e.message.as_str())
+        .collect();
+    assert_eq!(live, expected, "live notices");
+}

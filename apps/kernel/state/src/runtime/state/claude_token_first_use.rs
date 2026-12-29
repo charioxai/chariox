@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08/MP-10/MP-11: upgrade-safe, bounded first-use verification. Network
 //! failure is not evidence that a token is invalid and never triggers OAuth.
 use super::*;
@@ -145,7 +148,7 @@ impl KernelRuntimeState {
         let native =
             crate::runtime::claude_setup_token_login::check_native(self, owner, profile).await;
         if native.is_ok() {
-            self.owned.record_notice_for_agent(
+            self.owned.record_error_notice_for_agent(
                 &request.session_id,
                 None,
                 request.agent_id.as_deref(),

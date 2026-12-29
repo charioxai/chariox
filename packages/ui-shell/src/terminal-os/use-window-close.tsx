@@ -3,8 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { tabsForFrame, type ShellState } from "@chariox/terminal-os-model"
 
-import { ActionControl } from "./action-control.js"
-import { Overlay } from "./overlay.js"
+import { WindowCloseConfirmation } from "./lazy-surfaces.js"
 
 function findWindowFrame(state: ShellState | null, windowId: string) {
   if (!state) return undefined
@@ -33,15 +32,7 @@ export function useWindowClose(state: ShellState | null, close: ((windowId: stri
     else currentClose(windowId)
   }, [])
   const confirmation = frame && close ? (
-    <Overlay label="Close window" className="app-popup window-close-popup" layer="app-popup-layer" onClose={cancel}>
-      <div className="app-popup-body">
-        <p>Are you sure you want to close {tabsForFrame(frame).length} tabs?</p>
-        <div className="work-editor-actions">
-          <ActionControl action="window.close"><button type="button" data-autofocus data-action="cancel-close-window" onClick={cancel}>Cancel</button></ActionControl>
-          <ActionControl action="window.close"><button type="button" className="work-editor-save" data-action="confirm-close-window" onClick={() => { close(frame.id); cancel() }}>Close</button></ActionControl>
-        </div>
-      </div>
-    </Overlay>
+    <WindowCloseConfirmation tabCount={tabsForFrame(frame).length} onCancel={cancel} onConfirm={() => { close(frame.id); cancel() }} />
   ) : null
   return { requestClose, confirmation }
 }

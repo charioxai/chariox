@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::BTreeMap;
 use std::sync::MutexGuard;
 
@@ -175,6 +177,69 @@ impl OperationalHistoryStore {
         before_sequence: Option<u64>,
         limit: usize,
     ) -> Result<Vec<HistoryEvent>, DaemonError> {
+        self.load_latest_user_prompt_events_filtered(
+            session_id,
+            agent_id,
+            before_sequence,
+            limit,
+            false,
+        )
+    }
+
+    /// Bounded newest-first read of `user_prompt` events that are NOT observed
+    /// from outside Chariox, applying the exclusion inside SQL before `LIMIT`
+    /// so external prompts cannot evict retained Chariox-owned prompts.
+    pub fn load_latest_chariox_owned_user_prompt_events(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        before_sequence: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<HistoryEvent>, DaemonError> {
+        self.load_latest_user_prompt_events_filtered(
+            session_id,
+            agent_id,
+            before_sequence,
+            limit,
+            true,
+        )
+    }
+
+    /// Returns the stored start timestamp (`timestamp_ms`) of the latest `user_prompt` event for
+    /// `(session_id, agent_id, prompt_id)`, if recorded in operational history.
+    pub fn prompt_turn_started_at_ms(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<Option<u64>, DaemonError> {
+        self.delay_read_if_configured();
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let timestamp: Option<i64> = connection
+            .query_row(
+                "SELECT MAX(timestamp_ms)
+                 FROM history_events
+                 WHERE session_id = ?1 AND agent_id = ?2 AND prompt_id = ?3
+                   AND kind = 'user_prompt'",
+                params![session_id, agent_id, prompt_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "load prompt turn start time",
+                message: error.to_string(),
+            })?;
+        Ok(timestamp.and_then(|value| u64::try_from(value).ok()))
+    }
+
+    fn load_latest_user_prompt_events_filtered(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        before_sequence: Option<u64>,
+        limit: usize,
+        exclude_external_observed: bool,
+    ) -> Result<Vec<HistoryEvent>, DaemonError> {
         self.delay_read_if_configured();
         let connection = self.lock_read_connection(Some(session_id))?;
         let mut statement = connection
@@ -184,6 +249,14 @@ impl OperationalHistoryStore {
                  WHERE session_id = ?1 AND agent_id = ?2 AND kind = 'user_prompt'
                    AND (?3 IS NULL OR sequence < ?3)
                    AND (metadata_text IS NULL OR metadata_text NOT LIKE ?4)
+                   AND (?8 = 0 OR (
+                     CASE
+                       WHEN json_extract(event_json, '$.metadata.prompt_origin') = 'external' THEN 0
+                       WHEN json_extract(event_json, '$.metadata.prompt_origin') IS NOT NULL THEN 1
+                       WHEN metadata_text IS NULL THEN 1
+                       ELSE instr(char(10) || metadata_text || char(10), char(10) || ?7 || char(10)) = 0
+                     END
+                   ) = 1)
                    AND NOT (
                      merge_key IS NOT NULL
                      AND substr(merge_key, 1, length(?6)) = ?6
@@ -211,6 +284,8 @@ impl OperationalHistoryStore {
                 format!("%{STEERING_PROMPT_MERGE_KEY_PREFIX}%"),
                 limit.max(1) as i64,
                 STARTED_PROMPT_MERGE_KEY_PREFIX,
+                SessionHistoryEntrySource::EXTERNAL_PROVIDER_OBSERVED_METADATA_LINE,
+                i64::from(exclude_external_observed),
             ])
             .map_err(|error| DaemonError::SessionHistoryFailed {
                 session_id: Some(session_id.to_string()),
@@ -1281,15 +1356,21 @@ impl OperationalHistoryStore {
             .query(params![session_id, agent_id, first])
             .map_err(read_error)?;
         let mut entries = Vec::new();
+        let mut start_is_external = None;
         while let Some(row) = rows.next().map_err(read_error)? {
+            let row_sequence = row.get::<_, i64>(1).map_err(read_error)?;
             let Some(entry) = decode(row)? else { continue };
+            if start_is_external.is_none() && row_sequence == first {
+                start_is_external = Some(entry.is_external_provider_observed());
+            }
             let next_prompt = entry.kind == SessionHistoryEntryKind::UserPrompt
                 && !entry.is_external_recovery_envelope()
                 && !entry
                     .merge_key
                     .as_deref()
-                    .is_some_and(|key| key.starts_with(STEERING_PROMPT_MERGE_KEY_PREFIX));
-            if next_prompt && row.get::<_, i64>(1).map_err(read_error)? > last {
+                    .is_some_and(|key| key.starts_with(STEERING_PROMPT_MERGE_KEY_PREFIX))
+                && (start_is_external.unwrap_or(false) || !entry.is_external_provider_observed());
+            if next_prompt && row_sequence > last {
                 break;
             }
             entries.push(entry);

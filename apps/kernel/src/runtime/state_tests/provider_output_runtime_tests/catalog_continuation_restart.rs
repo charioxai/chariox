@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 664: an agent's browser tools and the request it loaded them for outlast a kernel restart.
 use super::*;
 

@@ -404,7 +404,7 @@ test("MP-08 / MP-10 OWNER-24 a superseded prime writes nothing after its history
 })
 
 test("row325 attached session prime hydrates turn-less agent and room notices onto the visible pane once", async () => {
-  const noticePage = (entry_index: number, agent_id: string | null, text: string, timestamp_ms: number) => ({
+  const noticePage = (entry_index: number, agent_id: string | null, text: string, timestamp_ms: number, notice_kind?: "error" | "status") => ({
     entry_index,
     fragment_start: 0,
     fragment_end: text.length,
@@ -414,6 +414,7 @@ test("row325 attached session prime hydrates turn-less agent and room notices on
       agent_id,
       source_attachment_id: null,
       kind: "notice" as const,
+      ...(notice_kind ? { notice_kind } : {}),
       text,
       timestamp_ms,
     },
@@ -422,13 +423,15 @@ test("row325 attached session prime hydrates turn-less agent and room notices on
     split: true,
     outline: {
       notices: [
-        noticePage(3, null, "Kernel storage has space again. The kernel is saving changes again.", 90),
+        noticePage(3, null, "Kernel storage has space again. The kernel is saving changes again.", 90, "status"),
+        noticePage(5, null, "Room changes could not be saved.", 110, "error"),
       ],
       agents: [
         {
           agent_id: "agent-1",
           notices: [
             noticePage(4, "agent-1", "Chariox trusted /work/proj for Claude Code.", 100),
+            noticePage(6, "agent-1", "The message did not reach the agent.", 120, "error"),
           ],
           turns: [],
           next_cursor: null,
@@ -449,8 +452,8 @@ test("row325 attached session prime hydrates turn-less agent and room notices on
   assert.deepEqual(
     harness.agentPaneEntries["agent-1"]?.map((e) => ({ role: e.role, text: e.text })),
     [
-      { role: "notice", text: "Kernel storage has space again. The kernel is saving changes again." },
-      { role: "notice", text: "Chariox trusted /work/proj for Claude Code." },
+      { role: "notice", text: "Room changes could not be saved." },
+      { role: "notice", text: "The message did not reach the agent." },
     ],
   )
   assert.deepEqual(harness.agentPaneEntries["agent-2"], [])

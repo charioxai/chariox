@@ -6,7 +6,7 @@ import { PaneButton } from "../design-system/PaneButton.js"
 import { memo, startTransition, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
-import { clockTime, dayAndClockTime, type ProviderCatalog, type RoomLiveness, noteOnlyPrompt, parseContextCompaction, turnOutcomeExplanation, turnOutcomeFailed, type TurnOutcome, longMessages, turnRows, type LongMessage, type RoomAgent, type RoomSession, type RoomTranscript as Transcript, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type KernelId } from "@chariox/terminal-domain"
+import { clockTime, dayAndClockTime, formatLocalClockOrDay, isSubAgentWait, providerRegistryVersion, subscribeProviderRegistry, type AgentRef, type Navigator, type ProviderCatalog, type RoomLiveness, noteOnlyPrompt, parseContextCompaction, turnOutcomeExplanation, turnOutcomeFailed, type TurnOutcome, longMessages, turnRows, type LongMessage, type RoomAgent, type RoomSession, type RoomTranscript as Transcript, type RoomUsageLimit, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type KernelId, usageLimitAccountLabel, type UsageLimitAction } from "@chariox/terminal-domain"
 import { mergeTerminalToolCallAndOutputSnapshots, parseToolSnapshotRecord, readNonEmptyString } from "@chariox/terminal-domain/dist/transcript/tool-call-records.js"
 import { parseToolDisplay } from "@chariox/terminal-domain/dist/transcript/tool-display.js"
 import { agentMessageDisplay, renderFreeformTranscriptEntry, steeredTag } from "../terminal/freeform-transcript-renderer.js"
@@ -30,13 +30,17 @@ import { activityRunLabel, partitionActivity, thoughtMember, type ActivityMember
 import { PaneImage } from "./pane-images.js"
 import { HtmlVisual, isVisualShow, shownVisual } from "./pane-visual.js"
 import { completePane, PANE_COMPLETE, PANE_NAVIGATE } from "./use-pane-scroll.js"
+import { useUsageLimitAlternatives, useUsageLimitDecision } from "./data/use-usage-limit.js"
+
+/** Actions for the agent's own usage-limit card inside its conversation. */
+export type UsageLimitCardControls = { readonly navigator: Navigator; readonly model: RoomAgent["model"] }
 
 /** A newly opened pane's first commit draws this many parts from the end (a turn's prompt counts as one): its newest turn's tail. */
 const FIRST_PARTS = 12
 /** Each later frame draws as many more parts as fit in about this long, measured from the frame before. */
 const CHUNK_MS = 8
 
-export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript, roomNotices, session, catalog, mentions, onMention, onContinue, status, statusSinceMs, liveness, hideClock = false, readOnly = false, progressive = false, initialParts = FIRST_PARTS, suppressLiveWait = false }: { /** The agent's liveness, passed only to the newest turn's clock so settled turns stay memoized. */ readonly liveness?: RoomLiveness | undefined; /** Draw the newest turn's tail first and the rest in later frames (a pane that opens); off for a pane restoring a saved place. */ readonly progressive?: boolean; readonly initialParts?: number | undefined; readonly readOnly?: boolean; /** Row 1256: true inside AgentPane where PinnedWaitRow owns the active wait at the bottom of the transcript. */ readonly suppressLiveWait?: boolean; readonly statusSinceMs?: number | undefined; /** Suppress the bottom TurnClock while an inline confirmation card sits right below the transcript. */ readonly hideClock?: boolean; readonly onContinue?: () => Promise<void>; /** What the running turn says instead of its step: a Stop in progress, or what a stripe of this agent waits on the person for. */ readonly status?: string; readonly agentId: string; readonly transcript: Transcript; readonly roomNotices?: readonly SessionHistoryPageEntry[] | undefined; readonly session: RoomSession; readonly catalog?: ProviderCatalog | null | undefined; readonly mentions?: readonly Mentioned[]; readonly onMention?: (id: string) => void }) {
+export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript, roomNotices, session, catalog, mentions, onMention, onContinue, status, statusSinceMs, liveness, hideClock = false, usageLimit, usageLimitControls, readOnly = false, progressive = false, initialParts = FIRST_PARTS, suppressLiveWait = false }: { /** The agent's liveness, passed only to the newest turn's clock so settled turns stay memoized. */ readonly liveness?: RoomLiveness | undefined; /** The agent's active usage-limit stop so the stopped turn's card reflects the newest known reset time or manual-wait state. */ readonly usageLimit?: RoomUsageLimit | null | undefined; /** When set, the stopped turn's usage-limit card carries the Cancel / Resume control on its right end. */ readonly usageLimitControls?: UsageLimitCardControls | undefined; /** Draw the newest turn's tail first and the rest in later frames (a pane that opens); off for a pane restoring a saved place. */ readonly progressive?: boolean; readonly initialParts?: number | undefined; readonly readOnly?: boolean; /** Row 1256: true inside AgentPane where TranscriptWaitRow owns the active wait at the end of the transcript. */ readonly suppressLiveWait?: boolean; readonly statusSinceMs?: number | undefined; /** Suppress the bottom TurnClock while an inline confirmation card sits right below the transcript. */ readonly hideClock?: boolean; readonly onContinue?: () => Promise<void>; /** What the running turn says instead of its step: a Stop in progress, or what a stripe of this agent waits on the person for. */ readonly status?: string; readonly agentId: string; readonly transcript: Transcript; readonly roomNotices?: readonly SessionHistoryPageEntry[] | undefined; readonly session: RoomSession; readonly catalog?: ProviderCatalog | null | undefined; readonly mentions?: readonly Mentioned[]; readonly onMention?: (id: string) => void }) {
   // Stable per agent, so a re-render does not read the same image again.
   const readImage = useCallback((path: string) => session.readImage(agentId, path), [session, agentId])
   const readVisual = useCallback((path: string) => session.readVisual(agentId, path), [session, agentId])
@@ -116,15 +120,40 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
     const ordered = [...byIndex.values()].sort((a, b) => a.entry_index - b.entry_index)
     return historyEntries(ordered, agentId, "room-notices", catalog)
   }, [agentId, catalog, roomNotices, showStart, transcript.notices])
+  // Hide stale usage cards once work moved on (any later answer, newer usage stop, or non-usage end),
+  // and hide transient error cards/notices when Chariox itself retried/resumed without a new person message
+  // and a later auto-continuation turn produced a real answer. Stored history is never mutated.
+  const { supersededOutcomes, recoveredErrorTurns } = useMemo(
+    () => supersededTurnOutcomes(transcript.turns),
+    [transcript.turns],
+  )
+  const activeUsageTurnId = useMemo(() => {
+    if (!usageLimit) return undefined
+    const matched = transcript.turns.find(turn => turn.outcome?.kind === "usage_limit" && turn.prompt_id === usageLimit.promptId)
+    if (matched && !supersededOutcomes.has(matched.turn_id)) return matched.turn_id
+    for (let i = transcript.turns.length - 1; i >= 0; i--) {
+      const turn = transcript.turns[i]!
+      if (turn.outcome?.kind === "usage_limit" && !supersededOutcomes.has(turn.turn_id)) return turn.turn_id
+      if (turn.lifecycle !== "open") break
+    }
+    return undefined
+  }, [supersededOutcomes, transcript.turns, usageLimit])
+  const usageLimitSuperseded = useMemo(() => {
+    if (!usageLimit) return false
+    return transcript.turns.some(turn => turn.prompt_id === usageLimit.promptId && supersededOutcomes.has(turn.turn_id))
+  }, [supersededOutcomes, transcript.turns, usageLimit])
+  const ownUsageControls = readOnly ? undefined : usageLimitControls
   return <PaneMentionContext.Provider value={context}><PaneOpenRowsContext.Provider value={session}>
     {transcript.paging ? <div className="ap-skeleton" role="status" aria-label="Loading earlier turns"><i /><b /><b /></div> : showStart ? <p className="ap-start">Start of conversation{transcript.turns.length > 0 ? ` · ${dayAndClockTime(transcript.turns[0]!.started_at_ms)}` : ""}</p> : null}
-    {leadingNotices.length > 0 ? <div className="ap-notices" data-room-notices>{leadingNotices.map(entry => entry.role === "error" ? <p key={entry.key} data-entry-key={entry.key} className="pane-transcript-progress" role="alert">{entry.text}</p> : <TranscriptEntry key={entry.key} entry={entry} />)}</div> : null}
+    {leadingNotices.length > 0 ? <div className="ap-notices" data-room-notices>{leadingNotices.map(entry => entry.role === "error" ? <div key={entry.key} data-entry-key={entry.key} className="ap-error-final" role="alert"><p>{entry.text}</p></div> : <TranscriptEntry key={entry.key} entry={entry} />)}</div> : null}
     {whole ? null : <span hidden ref={mark} data-transcript-progress />}
     {transcript.turns.map(turn => {
       if (!whole && !limits.has(turn.turn_id)) return null
       const isLatest = transcript.turns.at(-1)?.turn_id === turn.turn_id
-      return <RoomTurn key={turn.turn_id} {...whole ? {} : { limit: limits.get(turn.turn_id), onParts }} latest={isLatest} onContinue={isLatest ? onContinue : undefined} status={isLatest ? status : undefined} statusSinceMs={isLatest ? statusSinceMs : undefined} liveness={isLatest ? liveness : undefined} hideClock={isLatest && hideClock} turn={turn} agentId={agentId} transcript={transcript} session={session} catalog={catalog} readOnly={readOnly} suppressLiveWait={suppressLiveWait} />
+      const isUsageTurn = turn.turn_id === activeUsageTurnId
+      return <RoomTurn key={turn.turn_id} {...whole ? {} : { limit: limits.get(turn.turn_id), onParts }} latest={isLatest} onContinue={isLatest ? onContinue : undefined} status={isLatest ? status : undefined} statusSinceMs={isLatest ? statusSinceMs : undefined} liveness={isLatest ? liveness : undefined} hideClock={isLatest && hideClock} hideOutcome={supersededOutcomes.has(turn.turn_id)} hideErrorNotices={recoveredErrorTurns.has(turn.turn_id)} usageLimit={isUsageTurn ? usageLimit : undefined} usageLimitControls={isUsageTurn ? ownUsageControls : undefined} turn={turn} agentId={agentId} transcript={transcript} session={session} catalog={catalog} readOnly={readOnly} suppressLiveWait={suppressLiveWait} />
     })}
+    {usageLimit && !activeUsageTurnId && !usageLimitSuperseded ? <TurnFailure outcome={{ kind: "usage_limit", retryable: true, reason: "" }} kernelId={session.kernelId} agentId={agentId} session={session} usageLimit={usageLimit} usageLimitControls={ownUsageControls} /> : null}
   </PaneOpenRowsContext.Provider></PaneMentionContext.Provider>
 })
 
@@ -142,6 +171,10 @@ type RoomTurnProps = {
   readonly statusSinceMs?: number | undefined
   readonly liveness?: RoomLiveness | undefined
   readonly hideClock?: boolean
+  readonly hideOutcome?: boolean
+  readonly hideErrorNotices?: boolean
+  readonly usageLimit?: RoomUsageLimit | null | undefined
+  readonly usageLimitControls?: UsageLimitCardControls | undefined
   readonly latest: boolean
   readonly onContinue?: () => Promise<void>
   readonly status?: string
@@ -167,6 +200,11 @@ function roomTurnPropsEqual(previous: RoomTurnProps, next: RoomTurnProps): boole
     previous.statusSinceMs !== next.statusSinceMs ||
     previous.liveness !== next.liveness ||
     previous.hideClock !== next.hideClock ||
+    previous.hideOutcome !== next.hideOutcome ||
+    previous.hideErrorNotices !== next.hideErrorNotices ||
+    previous.usageLimit !== next.usageLimit ||
+    previous.usageLimitControls?.navigator !== next.usageLimitControls?.navigator ||
+    previous.usageLimitControls?.model !== next.usageLimitControls?.model ||
     previous.readOnly !== next.readOnly ||
     previous.suppressLiveWait !== next.suppressLiveWait ||
     previous.limit !== next.limit ||
@@ -184,7 +222,7 @@ function roomTurnPropsEqual(previous: RoomTurnProps, next: RoomTurnProps): boole
 }
 
 // Memoized: a progressive chunk or streamed token changes only the affected turn.
-const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, session, catalog, onContinue, status, statusSinceMs, liveness, hideClock = false, readOnly, suppressLiveWait, limit, onParts }: RoomTurnProps) {
+const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, session, catalog, onContinue, status, statusSinceMs, liveness, hideClock = false, hideOutcome = false, hideErrorNotices = false, usageLimit, usageLimitControls, readOnly, suppressLiveWait, limit, onParts }: RoomTurnProps) {
   const article = useRef<HTMLElement | null>(null)
   const continuePending = useRef(false)
   const [continuing, setContinuing] = useState(false)
@@ -228,7 +266,12 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   // That another machine has not confirmed the prompt holds only until the agent's own output follows it or the turn ends.
   const confirmedSince = (item: typeof content[number], index: number) => item.kind === "entry" && item.entry.noticeReason === "prompt_unconfirmed" && (turn.lifecycle !== "open" || content.slice(index + 1).some(later =>
     later.kind === "blob" ? later.blob.kind !== "user_prompt" && later.blob.kind !== "provider_error" : later.kind === "entry" && (later.entry.role === "assistant" || later.entry.role === "reasoning" || later.entry.role === "tool")))
-  const flow = content.filter((item, index) => !nextPrompt(item, index) && !confirmedSince(item, index) && !hiddenWakeRest(item) && (item.kind !== "entry" || item.entry.key !== prompt?.key && !(outcome?.reason && item.entry.role === "error" && item.entry.key === finalKey) && !(outcome && failed && duplicatesTurnFailure(item.entry, outcome))))
+  const turnTimeMs = turn.completed_at_ms ?? turn.started_at_ms
+  // Inside an answered turn (or a failed turn whose marked retry answered / usage stop moved on),
+  // hide only the provider's own error entries (no noticeKind). Kernel notices with noticeKind "error"
+  // and delivery warnings always stay visible because the kernel already decided the person must see them.
+  const suppressProviderErrors = hideErrorNotices || (turn.lifecycle === "completed" && !failed && turnHasRealAnswer(turn))
+  const flow = content.filter((item, index) => !nextPrompt(item, index) && !confirmedSince(item, index) && !hiddenWakeRest(item) && (item.kind !== "entry" || item.entry.key !== prompt?.key && !(suppressProviderErrors && item.entry.role === "error" && !item.entry.noticeKind && !deliveryNote(item.entry)) && !(outcome?.reason && item.entry.role === "error" && !item.entry.noticeKind && item.entry.key === finalKey) && !(outcome && failed && duplicatesTurnFailure(item.entry, outcome, turnTimeMs))))
   // A settled turn runs nothing: a call it left running was stopped with it, except one the agent left running in the background
   // and a job, whose row the kernel ends when the job ends.
   const ended = (source: ActivitySource | null) => source && turn.lifecycle !== "open" && source.member.status === "running" && source.background === undefined && source.job === undefined ? { ...source, member: { ...source.member, status: "stopped" as const } } : source
@@ -281,11 +324,10 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   }
   const promptUnconfirmed = prompt?.promptRole === "steering" && followedByUnconfirmedSteer(flow, -1, transcript, agentId, turn.turn_id)
   return <article ref={article} className={`terminal-os-turn ap-turn${latest ? " latest" : ""}${turn.lifecycle === "open" ? " live" : ""}`} data-turn-id={turn.turn_id} data-turn-outcome={outcome?.kind} aria-busy={turn.lifecycle === "open"} onKeyDown={event => { if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) { event.preventDefault(); event.stopPropagation(); navigate(event.key === "ArrowUp" ? -1 : 1) } }}>
-    {head && prompt && usageResumePrompt ? <p className="ap-system-line" data-turn-prompt="" data-usage-resume-line="" tabIndex={-1}>{USAGE_RESUME_LINE}</p> : null}
     {head && prompt && !usageResumePrompt && !hideSystemPrompt ? <UserPrompt turnStart system={turn.system_prompt === true} unconfirmed={promptUnconfirmed} entry={{ ...prompt, attachments: prompt.attachments?.filter(attachment => attachment.kind !== "image") }} /> : null}
     {/* The person's pictures sit under their own prompt, each in its final box from the first frame: loading, then the picture. */}
     {head && !usageResumePrompt && !hideSystemPrompt && prompt?.attachments?.some(attachment => attachment.kind === "image") ? <div className="ap-prompt-images">{prompt.attachments.filter(attachment => attachment.kind === "image").map(attachment => <PaneImage key={attachment.id} src={attachment.previewUrl ?? undefined} caption={attachment.filename} showCaption={false} />)}</div> : null}
-    {head && !usageResumePrompt && !hideSystemPrompt ? <PaneTurnInfo turn={turn} steered={prompt?.promptRole === "steering" && !promptUnconfirmed} unconfirmedSteer={promptUnconfirmed} onEdit={prompt && turn.system_prompt !== true && turn.lifecycle !== "open" ? () => recallPrompt({ kernelId: session.kernelId, sessionId: session.roomId, agentId }, prompt.text, prompt.attachments?.filter(attachment => attachment.kind === "image") ?? []) : undefined} /> : null}
+    {head && !usageResumePrompt && !hideSystemPrompt ? <PaneTurnInfo turn={turn} steered={prompt?.promptRole === "steering" && !promptUnconfirmed} unconfirmedSteer={promptUnconfirmed} hideFailure={hideOutcome} onEdit={prompt && turn.system_prompt !== true && turn.lifecycle !== "open" ? () => recallPrompt({ kernelId: session.kernelId, sessionId: session.roomId, agentId }, prompt.text, prompt.attachments?.filter(attachment => attachment.kind === "image") ?? []) : undefined} /> : null}
     <PaneStreamingContext.Provider value={turn.lifecycle === "open"}>{drawnParts.map(part => {
       const first = partIndex(part)
       const final = part.kind === "single" && part.item.item.kind === "entry" && part.item.item.entry.key === finalKey
@@ -313,32 +355,147 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
     })}</PaneStreamingContext.Provider>
     {/* A running line shows its own time; the turn's clock stands in only while no line runs, or to say what it waits on. */}
     {turn.lifecycle === "open" && !compacting && !hideClock && (status !== undefined || !lastPart || lastCallStopped || lastPart.kind === "single" && lastPart.item.source === null) ? <TurnClock turn={turn} step={step} sinceMs={status !== undefined ? statusSinceMs : undefined} liveness={liveness} /> : null}
-    {outcome && failed ? <TurnFailure outcome={outcome} kernelId={session.kernelId} /> : null}
-    {outcome && failed && outcome.retryable && onContinue ? <ActionControl action="agent.continue"><PaneButton disabled={continuing} onClick={() => { if (continuePending.current) return; continuePending.current = true; setContinuing(true); void onContinue().catch(error => reportUiError("turn.continue", error)).finally(() => { continuePending.current = false; setContinuing(false) }) }}>Continue</PaneButton></ActionControl> : null}
+    {outcome && failed && !hideOutcome ? <TurnFailure outcome={outcome} kernelId={session.kernelId} agentId={agentId} session={session} referenceMs={turnTimeMs} usageLimit={usageLimit} usageLimitControls={usageLimitControls} /> : null}
+    {outcome && failed && !hideOutcome && outcome.retryable && !(outcome.kind === "usage_limit" && usageLimit) && onContinue ? <ActionControl action="agent.continue"><PaneButton disabled={continuing} onClick={() => { if (continuePending.current) return; continuePending.current = true; setContinuing(true); void onContinue().catch(error => reportUiError("turn.continue", error)).finally(() => { continuePending.current = false; setContinuing(false) }) }}>Continue</PaneButton></ActionControl> : null}
   </article>
 }, roomTurnPropsEqual)
 
 const STOPPED_STATUS_NOTICE = /^[^:\n]+ stopped:\s+(.+)$/s
-const normalizeFailureFragment = (text: string): string => text.trim().replace(/[.!?]+$/g, "").replace(/\s+/g, " ").toLowerCase()
+const normalizeFailureSentence = (text: string): string => text.trim().replace(/[.!?]+$/g, "").replace(/\s+/g, " ").toLowerCase()
+const wordCount = (text: string): number => text.split(" ").filter(Boolean).length
 
-/** The kernel also records `<agent> stopped: <reason>` as a Room notice; suppress it inside a failed turn whose red box already states that failure. */
-function duplicatesTurnFailure(entry: TerminalOutputEntry, outcome: TurnOutcome): boolean {
-  if (entry.role !== "status" || deliveryNote(entry)) return false
-  const match = (entry.sourceText ?? entry.text).trim().match(STOPPED_STATUS_NOTICE)
-  if (!match) return false
-  const detail = normalizeFailureFragment(match[1]!)
-  if (!detail) return false
-  const explanation = turnOutcomeExplanation(outcome)
-  const fragments = [outcome.reason, explanation.reason, explanation.headline]
-    .map(normalizeFailureFragment)
-    .filter(fragment => fragment.length > 0)
-  return fragments.some(fragment => detail.includes(fragment) || fragment.includes(detail))
+function stripLeadingPrefix(text: string): string | null {
+  const colon = text.indexOf(": ")
+  if (colon <= 0) return null
+  const tail = text.slice(colon + 2).trim()
+  return tail.length > 0 ? tail : null
 }
 
+const startsWithSentence = (text: string, prefix: string): boolean =>
+  text.startsWith(prefix) && /^[.!?]\s/.test(text.slice(prefix.length))
+
+function sameFailureSentence(detail: string, fragment: string, fromStoppedPrefix: boolean): boolean {
+  const nd = normalizeFailureSentence(detail)
+  const nf = normalizeFailureSentence(fragment)
+  if (!nd || !nf) return false
+  if (nd === nf) return true
+  const tail = stripLeadingPrefix(detail)
+  if (tail && wordCount(nf) >= 2 && normalizeFailureSentence(tail) === nf) return true
+  if (fromStoppedPrefix && wordCount(nf) >= 2 && wordCount(nd) >= 2) {
+    if (startsWithSentence(nd, nf) || startsWithSentence(nf, nd)) return true
+  }
+  return false
+}
+
+/** Failed turns whose failure card is hidden because a later turn moved on or recovered the same request. */
+export function supersededTurnOutcomes(turns: readonly SessionHistoryOutlineTurn[]): {
+  readonly supersededOutcomes: ReadonlySet<string>
+  readonly recoveredErrorTurns: ReadonlySet<string>
+} {
+  const outcomes = new Set<string>()
+  const errors = new Set<string>()
+  for (let i = 0; i < turns.length; i++) {
+    const current = turns[i]!
+    const outcome = current.outcome
+    if (!outcome || !turnOutcomeFailed(outcome) || current.lifecycle === "open") continue
+    if (outcome.kind === "usage_limit") {
+      for (let j = i + 1; j < turns.length; j++) {
+        const later = turns[j]!
+        if (later.outcome?.kind === "usage_limit" || turnHasRealAnswer(later) || later.lifecycle !== "open") {
+          outcomes.add(current.turn_id)
+          errors.add(current.turn_id)
+          break
+        }
+      }
+      continue
+    }
+    for (let j = i + 1; j < turns.length; j++) {
+      const later = turns[j]!
+      if (!isMarkedRetryOfSameRequest(current, later)) break
+      if (turnHasRealAnswer(later)) {
+        outcomes.add(current.turn_id)
+        errors.add(current.turn_id)
+        break
+      }
+    }
+  }
+  return { supersededOutcomes: outcomes, recoveredErrorTurns: errors }
+}
+
+/** True when `detail` states the same sentence shown by `outcome`'s failure card. */
+export function turnFailureMatchesText(
+  outcome: TurnOutcome,
+  detail: string,
+  referenceMs?: number,
+  fromStoppedPrefix = false,
+): boolean {
+  const trimmed = detail.trim()
+  if (!trimmed) return false
+  const explanation = turnOutcomeExplanation(outcome, referenceMs)
+  const fragments = [outcome.reason, explanation.reason, explanation.headline]
+    .map(fragment => fragment.trim())
+    .filter(fragment => fragment.length > 0)
+  return fragments.some(fragment => sameFailureSentence(trimmed, fragment, fromStoppedPrefix))
+}
+
+/** Suppresses a notice inside a failed turn ONLY when it states the exact same failure as the turn's card; when in doubt, both stay visible. */
+function duplicatesTurnFailure(entry: TerminalOutputEntry, outcome: TurnOutcome, referenceMs?: number): boolean {
+  if (deliveryNote(entry)) return false
+  if (entry.role !== "status" && !(entry.role === "error" && entry.noticeKind)) return false
+  const raw = (entry.sourceText ?? entry.text).trim()
+  const match = raw.match(STOPPED_STATUS_NOTICE)
+  if (entry.role === "status" && !match) return false
+  const detail = (match ? match[1]! : raw).trim()
+  return turnFailureMatchesText(outcome, detail, referenceMs, match !== null)
+}
+
+const UsageLimitCardActions = memo(function UsageLimitCardActions({ controls, session, agent, limit }: { readonly controls: UsageLimitCardControls; readonly session: RoomSession; readonly agent: AgentRef; readonly limit: RoomUsageLimit }) {
+  const decision = useUsageLimitDecision(controls.navigator, agent, session)
+  const alternatives = useUsageLimitAlternatives(controls.navigator, agent, controls.model, limit)
+  const button = (action: UsageLimitAction, label: string, primary = false) => (
+    <ActionControl key={action.action === "continue_on" ? `continue_on:${action.account_profile}` : action.action} action="agent.usage_limit">
+      <PaneButton className={primary ? "primary" : undefined} data-usage-limit-action={action.action} data-usage-limit-account={action.action === "continue_on" ? action.account_profile : undefined} disabled={decision.busy} onClick={() => { void decision.run(action) }}>{label}</PaneButton>
+    </ActionControl>
+  )
+  return <div className="ap-usage-actions">
+    {limit.decision.state === "armed"
+      ? button({ action: "cancel" }, "Cancel")
+      : <>
+          {button({ action: "resume_when_back" }, "Resume", true)}
+          {alternatives.map(account => button({ action: "continue_on", account_profile: account.profileId }, `Continue now on ${account.label}`))}
+        </>}
+  </div>
+})
+
+/** Plain local-time headline for an agent's active usage-limit stop card (with or without action buttons). */
+export function usageLimitCardHeadline(limit: RoomUsageLimit, referenceMs?: number): string {
+  return limit.decision.state === "armed" && limit.decision.atMs > 0
+    ? `Usage is over on ${usageLimitAccountLabel(limit)}. ${limit.resumesAtMs === limit.decision.atMs ? "Goes on" : "Next try"} at ${formatLocalClockOrDay(limit.decision.atMs, referenceMs)}.`
+    : `Usage is over on ${usageLimitAccountLabel(limit)}.`
+}
+
+/** Calm read-only usage-limit card (no buttons) for a sub-agent's own pane when no transcript TurnFailure mounts it. */
+export const ReadOnlyUsageLimitCard = memo(function ReadOnlyUsageLimitCard({ limit, referenceMs }: { readonly limit: RoomUsageLimit; readonly referenceMs?: number | undefined }) {
+  useSyncExternalStore(subscribeProviderRegistry, providerRegistryVersion, providerRegistryVersion)
+  return <div className="ap-error-final" role="alert" data-usage-limit-card={limit.decision.state}>
+    <div className="ap-usage-copy"><p>{usageLimitCardHeadline(limit, referenceMs)}</p></div>
+  </div>
+})
+
 /** A failed turn ends with why, in plain words; the pane never leaves only "failed after 2s". */
-const TurnFailure = memo(function TurnFailure({ outcome, kernelId }: { readonly outcome: TurnOutcome; readonly kernelId: KernelId }) {
-  const { headline, reason } = turnOutcomeExplanation(outcome)
+const TurnFailure = memo(function TurnFailure({ outcome, kernelId, agentId, session, referenceMs, usageLimit, usageLimitControls }: { readonly outcome: TurnOutcome; readonly kernelId: KernelId; readonly agentId: string; readonly session: RoomSession; readonly referenceMs?: number | undefined; readonly usageLimit?: RoomUsageLimit | null | undefined; readonly usageLimitControls?: UsageLimitCardControls | undefined }) {
+  useSyncExternalStore(subscribeProviderRegistry, providerRegistryVersion, providerRegistryVersion)
+  const activeUsage = outcome.kind === "usage_limit" && usageLimit ? usageLimit : undefined
+  const { headline, reason } = activeUsage
+    ? { headline: usageLimitCardHeadline(activeUsage, referenceMs), reason: "" }
+    : turnOutcomeExplanation(outcome, referenceMs)
   const openAccounts = useContext(OpenAccountsContext)
+  if (activeUsage) {
+    return <div className="ap-error-final" role="alert" data-usage-limit-card={activeUsage.decision.state}>
+      <div className="ap-usage-copy"><p>{headline}</p></div>
+      {usageLimitControls ? <UsageLimitCardActions controls={usageLimitControls} session={session} agent={{ kernelId, sessionId: session.roomId, agentId }} limit={activeUsage} /> : null}
+    </div>
+  }
   return <div className="ap-error-final" role="alert"><p>{headline}</p>{reason ? <p className="ap-why">{reason}</p> : null}
     {outcome.kind === "sign_in_required" && openAccounts ? <div className="ap-actions"><ActionControl action="settings.open"><PaneButton className="primary" onClick={() => openAccounts(kernelId)}>Sign in</PaneButton></ActionControl></div> : null}
   </div>
@@ -412,17 +569,23 @@ type Call = { readonly item: FlowItem; readonly at: number; readonly source: Act
 
 /** Consecutive tool calls: one call is its own title row; several are one row that says what they did and opens to their titles. */
 const ToolRun = memo(function ToolRun({ id, calls, working, agentId, session, transcript, suppressLiveWait }: { readonly id: string; readonly calls: readonly Call[]; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript; readonly suppressLiveWait: boolean }) {
-  const members = calls.map(({ source }) => source.member)
-  const running = [...calls].reverse().find(({ source }) => source.member.status === "running")
+  // Row 2725: exclude suppressed running chariox.wait calls before grouping or deriving running status,
+  // so a suppressed wait never leaves a phantom shimmering "Waiting" CallRun group in the transcript.
+  const visibleCalls = suppressLiveWait
+    ? calls.filter(({ source }, index) => !(source.background?.wait && callStatus(source, working && index === calls.length - 1) === "running"))
+    : calls
+  if (visibleCalls.length === 0) return null
+  const members = visibleCalls.map(({ source }) => source.member)
+  const running = [...visibleCalls].reverse().find(({ source }) => source.member.status === "running")
   const status = running || working ? "running" : members.some(member => member.status === "failed") ? "failed" : "done"
   // Every call's run time is noted here, where the run is drawn whether or not it is open.
-  const times = calls.map(({ at, source }) => observeRunTime(session, `${id}:${at}`, source.member.status === "running", source.timing))
+  const times = visibleCalls.map(({ at, source }) => observeRunTime(session, `${id}:${at}`, source.member.status === "running", source.timing))
   // The active line still names the last step between calls, but only a running step has a live clock.
-  const now = running ?? (working ? calls.at(-1) : undefined)
-  const since = running && times[calls.indexOf(running)]?.since
-  const grouped = calls.length > 1 || calls.some(({ source }) => source.housekeeping === true)
-  return <CallRun id={`${id}:run`} label={grouped ? runLine(calls, now) : null} status={status} since={since} calls={calls.map(({ at }) => `${id}:${at}`)}>
-    {calls.map(({ item, at, source }, index) => <ToolCall key={at} id={`${id}:${at}`} item={item} source={source} time={times[index]!} working={working && index === calls.length - 1} agentId={agentId} session={session} transcript={transcript} suppressLiveWait={suppressLiveWait} />)}
+  const now = running ?? (working ? visibleCalls.at(-1) : undefined)
+  const since = running && times[visibleCalls.indexOf(running)]?.since
+  const grouped = visibleCalls.length > 1 || visibleCalls.some(({ source }) => source.housekeeping === true)
+  return <CallRun id={`${id}:run`} label={grouped ? runLine(visibleCalls, now) : null} status={status} since={since} calls={visibleCalls.map(({ at }) => `${id}:${at}`)}>
+    {visibleCalls.map(({ item, at, source }, index) => <ToolCall key={at} id={`${id}:${at}`} item={item} source={source} time={times[index]!} working={working && index === visibleCalls.length - 1} agentId={agentId} session={session} transcript={transcript} suppressLiveWait={suppressLiveWait} />)}
   </CallRun>
 })
 
@@ -442,7 +605,8 @@ const StoppableWait = memo(function StoppableWait({ title, hint, status, backgro
   const { waitEvents = [], goalTaskIds } = useContext(PaneWaitContext)
   const wait = background.wait
   const waitKey = background.taskId !== undefined && background.startedAt !== undefined ? `${background.taskId}@${background.startedAt}` : null
-  const taskEvents = wait ? waitEvents.filter(event => event.taskId === background.taskId) : []
+  const allForTask = wait ? waitEvents.filter(event => event.taskId === background.taskId) : []
+  const taskEvents = allForTask.filter(event => !isSubAgentWait(event))
   const stopsSig = useSyncExternalStore(session.stops.subscribe, () => {
     if (!wait) return ""
     const stops = session.stops.get()
@@ -456,10 +620,25 @@ const StoppableWait = memo(function StoppableWait({ title, hint, status, backgro
     return sig ? `K:${sig}` : ""
   })
   if (!wait || stopsSig === "W") return <ActivityRow title={title} hint={hint} status={status} />
+  if (status === "running" && allForTask.length > 0 && taskEvents.length === 0) return null
   const goalOwned = background.taskId !== undefined && goalTaskIds?.includes(background.taskId) === true
-  const stop = background.taskId !== undefined && background.startedAt !== undefined ? () => { void session.cancelWait(background.taskId!, background.startedAt!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) } : undefined
   const stoppedWakes = stopsSig.startsWith("K:") ? new Set(stopsSig.slice(2).split("\0")) : null
-  return <WaitLine title={title} hint={hint} status={status} goalOwned={goalOwned} events={stoppedWakes ? taskEvents.filter(event => !(event.cancelWakeId !== undefined && stoppedWakes.has(event.cancelWakeId))) : taskEvents} {...stop ? { onRemoveAll: stop } : {}} onRemoveEvent={event => { void session.cancelWake(event.cancelWakeId!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) }} />
+  const visibleTaskEvents = stoppedWakes ? taskEvents.filter(event => !(event.cancelWakeId !== undefined && stoppedWakes.has(event.cancelWakeId))) : taskEvents
+  // Row 2725: when a wait shares its taskId with a sub_agent wait, Remove All cancels only the task wake IDs and NEVER calls cancelWait.
+  const hasSharedSubAgent = allForTask.some(isSubAgentWait)
+  const stoppableWakeIds = [...new Set(visibleTaskEvents.map(event => event.cancelWakeId).filter((id): id is string => Boolean(id)))]
+  const stop = hasSharedSubAgent
+    ? (stoppableWakeIds.length > 0
+      ? () => {
+          void Promise.all(stoppableWakeIds.map(wakeId => session.cancelWake(wakeId))).then(results => {
+            for (const result of results) if (!result.done) reportUiError("wait-row", new Error(result.reason))
+          })
+        }
+      : undefined)
+    : (background.taskId !== undefined && background.startedAt !== undefined
+      ? () => { void session.cancelWait(background.taskId!, background.startedAt!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) }
+      : undefined)
+  return <WaitLine title={title} hint={hint} status={status} goalOwned={goalOwned} events={visibleTaskEvents} {...stop ? { onRemoveAll: stop } : {}} onRemoveEvent={event => { void session.cancelWake(event.cancelWakeId!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) }} />
 })
 
 const ToolCall = memo(function ToolCall({ id, item, source, time, working, agentId, session, transcript, suppressLiveWait }: { readonly id: string; readonly item: FlowItem; readonly source: ActivitySource; readonly time: RunTime; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript; readonly suppressLiveWait: boolean }) {
@@ -580,14 +759,46 @@ const HistoryBlob = memo(function HistoryBlob({ blob, turnId, agentId, transcrip
   </section>
 })
 
-const USAGE_RESUME_LINE = "Usage is back, work goes on"
 const USAGE_RESUME_PROMPT_PREFIX = "usage-resume-"
+const CATALOG_CONTINUATION_PROMPT_PREFIX = "task-catalog:"
 const USAGE_RESUME_RAW_PREFIX = "[Chariox usage resume]"
 
 function isUsageResumePrompt(turn: SessionHistoryOutlineTurn, rawText: string): boolean {
   if (turn.prompt_id?.startsWith(USAGE_RESUME_PROMPT_PREFIX) === true) return true
   if (turn.turn_id.startsWith(USAGE_RESUME_PROMPT_PREFIX)) return true
   return rawText.trimStart().startsWith(USAGE_RESUME_RAW_PREFIX)
+}
+
+/** Whether a turn produced a real assistant answer (summary, output entry, or output blob) without failing. */
+function turnHasRealAnswer(turn: SessionHistoryOutlineTurn): boolean {
+  if (turn.outcome !== undefined && turnOutcomeFailed(turn.outcome)) return false
+  if (turn.lifecycle === "cancelled" || turn.lifecycle === "failed") return false
+  const hasOutputEntry = (row: unknown): boolean => {
+    const entry = record(record(row)?.entry)
+    return entry?.kind === "provider_output" && typeof entry.text === "string" && entry.text.trim().length > 0
+  }
+  if (hasOutputEntry(turn.summary)) return true
+  if (turn.entries?.some(hasOutputEntry)) return true
+  return Boolean(turn.blobs?.some(blob => blob.kind === "provider_output"))
+}
+
+/**
+ * Whether the kernel explicitly marked `later` as a new try of the same request as `failed`:
+ * - `usage-resume-` (`USAGE_RESUME_PROMPT_PREFIX` in kernel `session/internal_prompts.rs`),
+ * - the same `prompt_id` tried again, or
+ * - `task-catalog:<source_prompt_id>` (`CATALOG_CONTINUATION_PROMPT_PREFIX` in kernel `durable_state/agent_lifecycle/goals.rs`).
+ * Unmarked turns (agent-event/timer wakes, generic system_prompt turns, or empty/unloaded prompts) return false so real failures stay visible.
+ */
+function isMarkedRetryOfSameRequest(failed: SessionHistoryOutlineTurn, later: SessionHistoryOutlineTurn): boolean {
+  if (later.prompt_origin === "schedule" || later.prompt_origin === "http" || later.prompt_origin === "notification") return false
+  if (later.prompt_id?.startsWith(USAGE_RESUME_PROMPT_PREFIX) === true || later.turn_id.startsWith(USAGE_RESUME_PROMPT_PREFIX)) return true
+  const sourcePromptId = failed.prompt_id?.trim()
+  const laterPromptId = later.prompt_id?.trim()
+  if (sourcePromptId && laterPromptId) {
+    if (laterPromptId === sourcePromptId) return true
+    if (laterPromptId === `${CATALOG_CONTINUATION_PROMPT_PREFIX}${sourcePromptId}`) return true
+  }
+  return false
 }
 
 
@@ -655,9 +866,12 @@ const TranscriptEntry = memo(function TranscriptEntry({ entry, system = false, u
     return <div data-entry-key={entry.key} data-seq={entryHistorySequences(entry)} className="pane-transcript-reply">{proposed ? <>{proposed.before ? <PaneMarkdown text={proposed.before} /> : null}<PlanCard plan={proposed.plan} live={!proposed.closed} />{proposed.after ? <PaneMarkdown text={proposed.after} /> : null}</> : <PaneMarkdown text={text} />}</div>
   }
   if (entry.role === "tool") return <div data-entry-key={entry.key}><PaneTool text={entry.sourceText ?? entry.text} /></div>
-  if (entry.role === "error") return null
   // Said in full, right under the person's message: what may have happened to it, and what to do.
-  if (deliveryNote(entry)) return <div data-entry-key={entry.key} className="ap-queue-notice" role="status"><Icon name="warning" /><p>{entry.sourceText ?? entry.text}</p></div>
+  if (deliveryNote(entry)) return <div data-entry-key={entry.key} className="ap-queue-notice" role="status"><Icon name="warning" /><p>{entry.text}</p></div>
+  if (entry.role === "error") {
+    if (!entry.noticeKind) return null
+    return <div data-entry-key={entry.key} className="ap-error-final" role="alert"><p>{entry.text}</p></div>
+  }
   if (entry.role === "reasoning") return <div data-entry-key={entry.key} className="ap-thought"><PaneMarkdown text={entry.sourceText ?? entry.text} /></div>
   if (entry.role === "compaction") return <CompactionRow entry={entry} />
   const html = renderFreeformTranscriptEntry(entry, { renderTranscriptHtml: typeof library === "string" ? markdownSourceHtml(library) : library.renderTranscriptHtml, expandedEntryKeys: expanded ? new Set([entry.key]) : new Set(), ...system ? { systemPrompt: true } : {} })
@@ -710,9 +924,9 @@ export const PromptWithCode = memo(function PromptWithCode({ text }: { readonly 
 })
 
 /** A turn's entries in kernel order, with long messages joined from their blobs and the blobs they leave. */
-/** The kernel's note on what may have happened to the message above it. */
+/** The kernel's note on message delivery or a refused target deadline: shown in-turn without looking like a fatal turn error. */
 function deliveryNote(entry: Pick<TerminalOutputEntry, "noticeReason">): boolean {
-  return entry.noticeReason === "steer_unconfirmed" || entry.noticeReason === "prompt_unconfirmed"
+  return entry.noticeReason === "steer_unconfirmed" || entry.noticeReason === "prompt_unconfirmed" || entry.noticeReason === "agent_deadline_reached"
 }
 
 function turnContent(turn: SessionHistoryOutlineTurn, transcript: Transcript, agentId: string, catalog?: ProviderCatalog | null) {

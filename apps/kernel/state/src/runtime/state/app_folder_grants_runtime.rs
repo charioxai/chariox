@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Protocol 1024 owner-authenticated permanent folder grants (`FILES-FOLDER-01`)
 //! and kernel-owned folder-request interaction cards.
 

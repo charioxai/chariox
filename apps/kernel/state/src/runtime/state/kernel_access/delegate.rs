@@ -250,7 +250,7 @@ impl KernelRuntimeState {
         let choice = interaction
             .choice(choice_id)
             .map_or(choice_id, |choice| choice.label());
-        self.owned.record_notice(
+        self.owned.record_internal_notice(
             session_id,
             None,
             self.owned

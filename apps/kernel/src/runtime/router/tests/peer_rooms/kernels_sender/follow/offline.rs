@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Peers across kernels when the link is not there: a kernel that is stopped, an answer that is
 //! lost on the way back, a kernel that restarts or reconnects, a peer whose first turn ends before
 //! its spawn is answered, and the card fence no peer request crosses.

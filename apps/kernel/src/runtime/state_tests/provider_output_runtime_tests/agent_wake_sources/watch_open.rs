@@ -237,6 +237,161 @@ impl Fixture {
     }
 }
 
+fn record_answer(f: &Fixture, prompt: &str, text: &str, at: u64) {
+    use crate::history::SessionHistoryEntry;
+    let history = &f.runtime.owned.operational_history_store;
+    let mut ask = SessionHistoryEntry::user_prompt(&f.room, "client-watch-open", &f.agent, "Check");
+    ask.merge_key = Some(format!("prompt:{prompt}"));
+    let answer = SessionHistoryEntry::provider_output(
+        &f.room,
+        &f.run,
+        Some(&f.agent),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        None,
+        text,
+    );
+    for entry in [&ask, &answer] {
+        history
+            .append_transcript(
+                entry,
+                crate::history::HistoryEventTurnContext {
+                    session_id: Some(f.room.clone()),
+                    agent_id: Some(f.agent.clone()),
+                    prompt_id: Some(prompt.into()),
+                    provider_run_id: entry.provider_run_id.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    history
+        .append_prompt_settlement(
+            false,
+            &f.room,
+            &f.agent,
+            prompt,
+            Some(&f.run),
+            at,
+            "completed",
+            None,
+        )
+        .unwrap();
+}
+
+async fn hand_ack_during_another_turn(name: &str, waits_again: bool) {
+    let f = child_fixture(name).await;
+    let earlier = f.begin("earlier");
+    let wake = f.arm(&earlier, "wake-earlier").unwrap();
+    let at = 1_798_477_316_595;
+    record_answer(&f, &earlier.prompt_id, "The suite is running.", at);
+    f.wait_on(&earlier, &wake.registration_id);
+
+    // The active turn reads the result directly. No delivery ever assigned it to a prompt.
+    let later = f.begin(&f.prompt_id);
+    f.store()
+        .agent_lifecycle(Operation::WakeOccurred {
+            id: wake.id,
+            occurrence: "earlier-exit".into(),
+            kind: "exit".into(),
+            payload: serde_json::json!({}),
+            summary: None,
+            end: Some(WakeEnd::Succeeded),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    let event = f
+        .store()
+        .agent_inbox(&f.room, &f.agent, 0)
+        .unwrap()
+        .remove(0);
+    assert!(event.prompt_id.is_none() && event.target_prompt_id.is_none());
+    let reader = InboxReader {
+        task: later.task_id.clone(),
+        prompt: later.prompt_id.clone(),
+    };
+    f.store()
+        .agent_lifecycle(Operation::MarkShown {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            sequences: vec![event.sequence],
+            reader: Some(reader.clone()),
+        })
+        .unwrap();
+    f.store()
+        .agent_lifecycle(Operation::Ack {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            sequence: event.sequence,
+            handled: true,
+            reader: Some(reader),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    assert_eq!(f.task(&earlier.task_id).state, ExecutionState::Waiting);
+    assert!(f.child_finished().is_empty());
+
+    if waits_again {
+        let next = f.arm(&later, "wake-later").unwrap();
+        f.store()
+            .agent_lifecycle(Operation::Yield {
+                task: later.task_id.clone(),
+                prompt: later.prompt_id.clone(),
+                registrations: vec![next.registration_id],
+                cursor: event.sequence,
+                deadline: None,
+                reason: "Wait for the next command".into(),
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap();
+    }
+    record_answer(&f, &later.prompt_id, "Another task's answer.", at + 60_000);
+    let ended = f.end_turn(&later.prompt_id).await;
+    let events = f.child_finished();
+    assert_eq!(events.len(), if waits_again { 1 } else { 2 });
+    let notice = |id: &str| {
+        &events
+            .iter()
+            .find(|e| e.payload["child_task_id"] == id)
+            .unwrap()
+            .payload
+    };
+    let old = notice(&earlier.task_id);
+    assert_eq!(old["public_answer"]["prompt_id"], earlier.prompt_id);
+    assert_eq!(old["public_answer"]["excerpt"], "The suite is running.");
+    assert_eq!(old["finished_at_ms"], at);
+    let note = old["note"].as_str().expect("date the pre-wait answer");
+    assert!(
+        note.contains("17:01:56 UTC") && note.contains("waited"),
+        "{note}"
+    );
+    assert!(
+        note.contains("newer answer") && note.contains(&later.prompt_id),
+        "{note}"
+    );
+    if waits_again {
+        assert_eq!(ended.state, ExecutionState::Waiting);
+        assert_eq!(old["other_tasks_unfinished"], true);
+    } else {
+        assert_eq!(ended.state, ExecutionState::Done);
+        let ordinary = notice(&later.task_id);
+        assert_eq!(
+            ordinary["public_answer"]["excerpt"],
+            "Another task's answer."
+        );
+        assert!(ordinary.get("note").is_none());
+    }
+}
+
+#[tokio::test]
+async fn row1854_hand_ack_dates_the_old_answer_but_not_the_ordinary_finish() {
+    hand_ack_during_another_turn("old-answer-hand-ack", false).await;
+}
+
+#[tokio::test]
+async fn row1854_hand_ack_dates_the_old_answer_when_the_closing_turn_also_waits() {
+    hand_ack_during_another_turn("old-answer-waits-again", true).await;
+}
+
 /// The incident of 2026-11-14: the child's second task waited on a wake whose end the agent read
 /// and handled while its first task waited on a live wake, and its parent took the child for
 /// finished. Row 1854: the second task ends with its own wait, and its parent hears at once that
@@ -669,6 +824,69 @@ async fn dev_stub_child_fixture(name: &str) -> Fixture {
         app,
         _worktree: worktree,
     }
+}
+
+#[tokio::test]
+async fn row2950_provider_exit_after_yield_does_not_request_a_resend() {
+    let f = dev_stub_child_fixture("row2950-yield-exit").await;
+    let task = f.begin(&f.prompt_id);
+    let wake = f.arm(&task, "wake-provider-exit").unwrap();
+    let now = crate::session::unix_epoch_ms();
+    f.store()
+        .agent_lifecycle(Operation::Yield {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            registrations: vec![wake.registration_id.clone()],
+            cursor: 0,
+            deadline: Some(now + 60_000),
+            reason: "waiting on build".into(),
+            now,
+        })
+        .unwrap();
+    assert_eq!(f.task(&task.task_id).state, ExecutionState::Working);
+
+    let outcome = f
+        .runtime
+        .settle_unexpected_provider_run_exit_with_diagnostic(
+            &f.room,
+            &f.run,
+            &f.agent,
+            crate::provider::ProviderRunTermination::process_exit(1, now),
+            Some("fixture diagnostic"),
+        )
+        .await
+        .unwrap();
+    crate::runtime::state::assert_exit_lines(&f.runtime, &f.room, &f.agent, &f.run, &[]);
+    assert_eq!(f.task(&task.task_id).state, ExecutionState::Waiting);
+    assert!(
+        !outcome.had_active_prompt,
+        "an accepted wait has no failed turn to resend"
+    );
+}
+
+#[tokio::test]
+async fn row2950_diagnostic_exit_continues_on_retry_without_a_second_request() {
+    let f = dev_stub_child_fixture("row2950-retry-exit").await;
+    f.begin(&f.prompt_id);
+    let outcome = f
+        .runtime
+        .settle_unexpected_provider_run_exit_with_diagnostic(
+            &f.room,
+            &f.run,
+            &f.agent,
+            crate::provider::ProviderRunTermination::process_exit(
+                1,
+                crate::session::unix_epoch_ms(),
+            ),
+            Some("fixture diagnostic"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !outcome.had_active_prompt,
+        "automatic retry must own this failure"
+    );
+    crate::runtime::state::assert_exit_lines(&f.runtime, &f.room, &f.agent, &f.run, &[]);
 }
 
 /// Row 1389 (farmfix regression): when a turn has already called `chariox.events.yield`

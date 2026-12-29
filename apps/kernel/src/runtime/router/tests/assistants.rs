@@ -384,11 +384,21 @@ async fn a_person_whose_default_is_gone_gets_their_first_assistant_back_as_defau
     let (provider, model) = CHOICES;
     let (first, _) = ensured(&router).await;
     let create = serde_json::json!({ "action": "create", "provider": provider, "model": model });
-    let AssistantsResult::Created { assistant: second } = assistants(&router, create).await else {
+    let AssistantsResult::Created { assistant: second } = assistants(&router, create.clone()).await
+    else {
         panic!("a second assistant")
     };
+    let AssistantsResult::Created { assistant: third } = assistants(&router, create).await else {
+        panic!("a third assistant")
+    };
+    assert_ne!(third.assistant_id, second.assistant_id);
     let delete = serde_json::json!({ "action": "delete", "assistant_id": first.assistant_id });
     assistants(&router, delete).await;
+    assert_eq!(
+        listed_default(&router, 2).await.as_deref(),
+        Some(second.assistant_id.as_str())
+    );
+    assert_eq!(listed(&router).await[0].default_since_ms, Some(0));
     let (next, created) = ensured(&router).await;
     assert!(!created);
     assert!(next.is_default);
@@ -1291,7 +1301,15 @@ async fn hiding_default_assistant_routes_to_first_visible_and_unhide_restores_it
     };
     assert!(!second.is_default);
 
-    // Hide the default assistant while a second visible assistant exists.
+    let AssistantsResult::Created { assistant: third } = assistants(
+        &router,
+        serde_json::json!({"action":"create","provider":provider,"model":model}),
+    )
+    .await
+    else {
+        panic!("third assistant")
+    };
+    // Hide the default assistant while two others are visible.
     owner(
         &router,
         serde_json::json!({
@@ -1308,7 +1326,7 @@ async fn hiding_default_assistant_routes_to_first_visible_and_unhide_restores_it
     // The list marks the first visible assistant as default so the page routes home prompts to it
     // instead of offering a new assistant.
     let visible = listed(&router).await;
-    assert_eq!(visible.len(), 1);
+    assert_eq!(visible.len(), 2);
     assert_eq!(visible[0].assistant_id, second.assistant_id);
     assert!(visible[0].is_default);
     assert_eq!(visible[0].default_since_ms, Some(0));
@@ -1341,6 +1359,7 @@ async fn hiding_default_assistant_routes_to_first_visible_and_unhide_restores_it
         vec![
             (first.assistant_id.as_str(), true),
             (second.assistant_id.as_str(), false),
+            (third.assistant_id.as_str(), false),
         ]
     );
 }
@@ -2253,6 +2272,52 @@ async fn row_2552_assistant_hidden_context_carries_owner_name_from_my_card_or_pr
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2942_create_delete_and_undo_hide_on_another_machine_keep_the_persons_choice() {
+    let phone_home = crate::test_support::TestWorktree::new("row2942_phone");
+    let desk_home = crate::test_support::TestWorktree::new("row2942_desk");
+    let phone = router_on(&phone_home);
+    let desk = router_on(&desk_home);
+    let (provider, model) = CHOICES;
+    let create = serde_json::json!({"action":"create","provider":provider,"model":model});
+    let (old, _) = ensured(&desk).await;
+    let (chosen, _) = ensured(&phone).await;
+    let AssistantsResult::Created { assistant: other } = assistants(&desk, create.clone()).await
+    else {
+        panic!("second on desk")
+    };
+    assistants(&desk, create).await;
+    let check = || async {
+        let local = listed(&desk).await;
+        assert!(local
+            .iter()
+            .all(|row| row.default_since_ms.unwrap_or(0) == 0));
+        let personal = listed(&phone).await;
+        let newest = local
+            .iter()
+            .chain(&personal)
+            .filter(|row| row.is_default)
+            .max_by_key(|row| row.default_since_ms)
+            .unwrap();
+        assert_eq!(newest.assistant_id, chosen.assistant_id);
+        assert_eq!(newest.default_since_ms, chosen.default_since_ms);
+    };
+    assistants(
+        &desk,
+        serde_json::json!({"action":"delete","assistant_id":old.assistant_id}),
+    )
+    .await;
+    check().await;
+    for hidden in [true, false] {
+        owner(&desk, serde_json::json!({"HideAgent":{"session_id":other.thread.session_id,"agent_id":other.thread.agent_id,"hidden":hidden}})).await.unwrap();
+        check().await;
+    }
+    assert_eq!(
+        listed_default(&desk, 2).await.as_deref(),
+        Some(other.assistant_id.as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn row_2392_first_created_assistant_never_becomes_default_by_itself() {
     let home = crate::test_support::TestWorktree::new("assistants_row2392_no_auto_default");
     let router = router_on(&home);
@@ -2417,26 +2482,54 @@ async fn row_2392_press_to_talk_uses_first_visible_assistant_without_storing_def
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn row_2507_chosen_second_assistant_survives_kernel_restart_for_double_press_and_talk() {
-    async fn device_screen(
-        router: &CommandRouter,
-        value: serde_json::Value,
-        same_computer: bool,
-    ) -> Result<LocalDaemonResponse, DaemonError> {
-        let request: LocalDaemonRequest = serde_json::from_value(value).unwrap();
-        let mut command = KernelCommand::from_local_request(
-            format!("assistants-screen-{}", rand::random::<u64>()),
-            None,
-            None,
-            &request,
-        );
-        command.same_computer = same_computer;
-        command.caller = router
-            .local_terminal_caller(KernelCommandSource::LocalIpc, "assistants-screen")
-            .await;
-        router.dispatch(command, request).await
+async fn row_2942_first_spoken_prompt_makes_one_default_for_power_and_hey_phone() {
+    let home = crate::test_support::TestWorktree::new("first_spoken_prompt");
+    let router = router_on(&home);
+    let state = router.device_events_state();
+    let owner = state.kernel_owner_user_id();
+    assert!(state.talk_agent(&owner).is_none());
+    assert!(
+        listed(&router).await.is_empty(),
+        "listening alone creates nothing"
+    );
+    let (power, wake) = tokio::join!(
+        state.ensure_talk_agent(&owner),
+        state.ensure_talk_agent(&owner)
+    );
+    let assistants = listed(&router).await;
+    assert_eq!(assistants.len(), 1);
+    let first = &assistants[0];
+    assert!(first.is_default);
+    for agent in [power.unwrap(), wake.unwrap()] {
+        assert_eq!(agent.session_id, first.thread.session_id);
+        assert_eq!(agent.agent_id, first.thread.agent_id);
+        assert_eq!(agent.name, first.name);
     }
+}
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+async fn device_screen(
+    router: &CommandRouter,
+    value: serde_json::Value,
+    same_computer: bool,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    let request: LocalDaemonRequest = serde_json::from_value(value).unwrap();
+    let mut command = KernelCommand::from_local_request(
+        format!("assistants-screen-{}", rand::random::<u64>()),
+        None,
+        None,
+        &request,
+    );
+    command.same_computer = same_computer;
+    command.caller = router
+        .local_terminal_caller(KernelCommandSource::LocalIpc, "assistants-screen")
+        .await;
+    router.dispatch(command, request).await
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2942_focused_assistant_survives_kernel_restart_for_double_press_and_talk() {
     let home = crate::test_support::TestWorktree::new("assistants_row2507_restart");
     let mut config = DaemonConfig::for_tests();
     config.user_config_path = home.path().join("config.toml");
@@ -2506,6 +2599,9 @@ async fn row_2507_chosen_second_assistant_survives_kernel_restart_for_double_pre
     assert_eq!(
         lock.talk_to,
         Some(crate::local::LockTalkAgent {
+            follows_default: None,
+            kernel_id: None,
+            name: None,
             session_id: second.thread.session_id.clone(),
             agent_id: second.thread.agent_id.clone(),
         })
@@ -2534,6 +2630,9 @@ async fn row_2507_chosen_second_assistant_survives_kernel_restart_for_double_pre
     assert_eq!(
         local_lock.talk_to,
         Some(crate::local::LockTalkAgent {
+            follows_default: None,
+            kernel_id: None,
+            name: None,
             session_id: second.thread.session_id.clone(),
             agent_id: second.thread.agent_id.clone(),
         }),
@@ -2989,5 +3088,45 @@ async fn row_2611_empty_resume_launch_sync_preserves_active_conversation_link() 
             Some("claude-conv-2611b"),
             "remembered claude conversation link must remain intact"
         );
+    }
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_focus_never_becomes_a_matching_local_assistant_on_restart_power_or_hey_phone() {
+    let home = crate::test_support::TestWorktree::new("remote_spoken");
+    let mut config = DaemonConfig::for_tests();
+    config.user_config_path = home.path().join("config.toml");
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config.clone()).unwrap()));
+    let router = CommandRouter::with_interactive_capacity(app, 4);
+    let (first, _) = ensured(&router).await;
+    let focus = serde_json::json!({"kernel_id":"desk","session_id":first.thread.session_id,"agent_id":first.thread.agent_id,"name":"Studio"});
+    let set =
+        serde_json::json!({"Device":{"command":{"op":"lock","action":"talk_to","agent":focus}}});
+    assert!(device_screen(&router, set.clone(), false).await.is_err());
+    device_screen(&router, set, true).await.unwrap();
+    drop(router);
+    let app = Arc::new(Mutex::new(
+        crate::test_support::bootstrap_after_test_owner_exit(config).await,
+    ));
+    let router = CommandRouter::with_interactive_capacity(app, 4);
+    let state = router.device_events_state();
+    let owner = state.kernel_owner_user_id();
+    for locked in [true, false, true] {
+        state.device_services().set_shell_lock_for_test(locked);
+        assert!(state.talk_agent(&owner).is_none());
+        assert_eq!(
+            serde_json::to_value(state.remote_talk_target_for_test(&owner)).unwrap(),
+            focus
+        );
+        if locked {
+            assert!(device_screen(
+                &router,
+                serde_json::json!({"Device":{"command":{"op":"lock","action":"talk_to"}}}),
+                true
+            )
+            .await
+            .is_err());
+        }
     }
 }

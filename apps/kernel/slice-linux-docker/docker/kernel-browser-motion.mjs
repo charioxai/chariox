@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MD-DISPLAY-02/04: source-driven encoding, bounded latest work and recovery.
 // Capture/encode never await a viewer credit. Dropped dependencies force a key.
 import {displayMaskRegions,encodePng} from './kernel-browser-pixels.mjs';

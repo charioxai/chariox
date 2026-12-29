@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Protocol 366/377: App-bound workflow publications carry each release's App plan.
 use super::*;
 use crate::local::{

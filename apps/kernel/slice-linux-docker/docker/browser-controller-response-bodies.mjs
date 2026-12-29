@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11 M2: metadata for responses this exact renderer loaded.
 // Bodies stay in Chromium until requested. No new fetch, headers or credentials.
 const MAX = 4096;

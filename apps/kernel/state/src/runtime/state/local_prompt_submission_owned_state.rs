@@ -521,7 +521,7 @@ impl KernelRuntimeOwnedState {
                 crate::session::PromptSubmissionOutcome::Queued { .. }
             )
         {
-            self.record_notice_for_agent(
+            self.record_internal_notice_for_agent(
                 session_id,
                 None,
                 Some(agent),

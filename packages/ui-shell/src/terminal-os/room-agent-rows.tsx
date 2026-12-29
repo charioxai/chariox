@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room panel's agent rows: each has a dots button that replaces its time on hover and opens the row's menu.
 import { memo, useCallback, useEffect, useRef, useState } from "react"
-import { formatElapsed, waitingForText, type AgentSummary, type KernelId, type Navigator, type RoomAgent, type RoomTranscript } from "@chariox/terminal-domain"
+import { formatElapsed, roomAgentWaitText, type AgentSummary, type KernelId, type Navigator, type RoomAgent, type RoomTranscript } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
 import { AgentDot } from "./agent-pane.js"
 import { RoomAgentMenu } from "./lazy-surfaces.js"
@@ -81,7 +81,7 @@ export const RoomAgentRows = memo(function RoomAgentRows({ navigator, kernelId, 
   readonly hide?: (agent: RoomAgent) => void
 }) {
   const [menu, setMenu] = useState<Menu | null>(null)
-  const hasWaiting = deskActive && !collapsed && agents.some(row => row.status === "waiting" && (row.liveness?.waitingOn ?? listed.get(row.id)?.waitingOn ?? null) !== null)
+  const hasWaiting = deskActive && !collapsed && agents.some(row => row.status === "waiting" && ((row.liveness?.events.length ?? 0) > 0 || (row.liveness?.waitingOn ?? listed.get(row.id)?.waitingOn ?? null) !== null))
   const waitNow = useHalfMinuteNow(hasWaiting)
   const waitClock = hasWaiting ? waitNow : Date.now()
   const close = useCallback(() => setMenu(null), [])
@@ -103,7 +103,7 @@ export const RoomAgentRows = memo(function RoomAgentRows({ navigator, kernelId, 
       // Its age once it is a minute old and no dot or mark shows (a dot takes the age's place; under a minute "0m" read as an internal token).
       const settled = lastSettledAt(transcripts[row.id]) ?? place?.createdAtMs ?? null
       const showElapsed = row.status === "idle" && settled !== null && now - settled >= 60_000
-      const waitText = !collapsed && row.status === "waiting" ? waitingForText(row.liveness?.waitingOn ?? place?.waitingOn ?? null, waitClock) : null
+      const waitText = !collapsed && row.status === "waiting" ? roomAgentWaitText(row.liveness, place?.waitingOn ?? null, waitClock) : null
       return (
         <RoomAgentRow
           key={row.id}

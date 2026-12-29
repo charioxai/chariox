@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::test_bus::PrivateBus;
 use super::*;
 use crate::test_support::TestTempDir;

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Filtering, compact overview, and byte-bounded pagination for `chariox.ui_catalog` (row 2574).
 //!
 //! Full desktop registrations exceed the 64 KiB MCP text limit when serialized verbatim with every

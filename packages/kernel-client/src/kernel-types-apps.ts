@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
 import type { WorkflowPublicationApp, WorkflowPublicationApps } from "./kernel-types-workflow.js"
 export type AppReleaseSummary = {
   version: string

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Installation inbox routes and occurrences on the sole durable writer.
 use super::{DurableKernelStateStore, DurableWriterRequest};
 use chariox_app_runtime::{

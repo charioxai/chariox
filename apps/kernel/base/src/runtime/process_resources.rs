@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Resource domains for kernel-owned providers and terminals. The kernel never
 //! joins a workload's domain; observations and termination share its ownership.
 use std::sync::{mpsc, Arc, Mutex};

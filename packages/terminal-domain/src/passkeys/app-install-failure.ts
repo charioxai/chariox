@@ -15,6 +15,10 @@ export function appInstallFailureReason(code: string | null): string {
       return "This machine can't isolate the App safely. Install it on another machine."
     case "app_install_node_package_requires_rebuild":
       return "This App was built for an older runtime. Ask the publisher for a newer version."
+    case "app_install_package_incompatible_contract_app_older":
+      return "This App needs an update before it works with this version of Chariox."
+    case "app_install_package_incompatible_contract_app_newer":
+      return "This App needs a newer version of Chariox. Update Chariox before installing it."
     case "app_install_package_incompatible_protocol":
     case "app_install_package_incompatible_sdk":
     case "app_install_package_incompatible_contract":

@@ -280,7 +280,7 @@ async fn create_session(
 
 /// Row 1134 (`docs/ASSISTANTS.md`): an assistant's thread is made as a Room is; the rest keeps the
 /// records on those Rooms.
-async fn assistants(
+pub(crate) async fn assistants(
     session_runtime: &SessionRuntime,
     runtime_state: KernelRuntimeState,
     command: KernelCommand,
@@ -371,6 +371,10 @@ async fn assistants(
             result
         }
         Request::Delete { assistant_id } => {
+            let _default = crate::runtime::state::DEFAULT_ASSISTANT.lock().await;
+            let deleting_default = runtime_state
+                .default_assistant(&owner)
+                .is_some_and(|row| row.assistant_id == assistant_id);
             let session_id = match runtime_state.assistant_room(&assistant_id) {
                 Ok(room) => room.id().to_owned(),
                 Err(error) => runtime_state
@@ -388,6 +392,9 @@ async fn assistants(
                     }),
                 )
                 .await?;
+            if deleting_default {
+                runtime_state.mark_replacement_default(&owner).await?;
+            }
             runtime_state.remove_assistant_folder(&assistant_id)?;
             Result_::Deleted { assistant_id }
         }

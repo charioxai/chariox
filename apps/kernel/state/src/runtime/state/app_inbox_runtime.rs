@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Protocol 353 installation inbox. An owner routes one external event type to
 //! an App's declared incoming event. Accepted occurrences are durable before
 //! the source is acknowledged, then delivered to the App's handler at least

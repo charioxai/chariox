@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Workflow scheduling and node-dispatch state transitions.
 //!
 //! This module advances queued/running workflow nodes, applies retry policy, records completion,
@@ -43,15 +46,12 @@ impl KernelRuntimeOwnedState {
             ) {
                 Ok(prompt_text) => prompt_text,
                 Err(error) => {
-                    self.record_notice(
+                    self.record_error_notice(
                         session_id,
                         None,
-                        self.attachment_store.list_session_attachment_ids(session_id),
-                        format!(
-                            "Workflow run `{workflow_run_id}` could not prepare downstream node `{}`: {}",
-                            dispatch.node_run.node_id(),
-                            error
-                        ),
+                        self.attachment_store
+                            .list_session_attachment_ids(session_id),
+                        format!("Workflow could not prepare the next step: {error}"),
                     );
                     continue;
                 }
@@ -77,16 +77,13 @@ impl KernelRuntimeOwnedState {
                 Err(error) => {
                     // Never default to "idle" on error: scheduling against a busy
                     // agent must stay conservative or the claim/queue invariants break.
-                    self.record_notice(
-                            session_id,
-                            None,
-                            self.attachment_store.list_session_attachment_ids(session_id),
-                            format!(
-                                "Workflow run `{workflow_run_id}` could not schedule downstream node `{}` after an agent busyness error: {}",
-                                dispatch.node_run.node_id(),
-                                error
-                            ),
-                        );
+                    self.record_error_notice(
+                        session_id,
+                        None,
+                        self.attachment_store
+                            .list_session_attachment_ids(session_id),
+                        format!("Workflow could not schedule the next step: {error}"),
+                    );
                     continue;
                 }
             };
@@ -115,7 +112,7 @@ impl KernelRuntimeOwnedState {
                             dispatch.node_run.id(),
                             &error,
                         )?;
-                        self.record_notice(
+                        self.record_internal_notice(
                             session_id,
                             None,
                             self.attachment_store.list_session_attachment_ids(session_id),
@@ -127,15 +124,12 @@ impl KernelRuntimeOwnedState {
                         continue;
                     }
                     Err(error) => {
-                        self.record_notice(
+                        self.record_error_notice(
                             session_id,
                             None,
-                            self.attachment_store.list_session_attachment_ids(session_id),
-                            format!(
-                                "Workflow run `{workflow_run_id}` could not schedule downstream node `{}`: {}",
-                                dispatch.node_run.node_id(),
-                                error
-                            ),
+                            self.attachment_store
+                                .list_session_attachment_ids(session_id),
+                            format!("Workflow could not schedule the next step: {error}"),
                         );
                         continue;
                     }
@@ -186,15 +180,12 @@ impl KernelRuntimeOwnedState {
                         workflow_run_id,
                         dispatch.node_run.id(),
                     );
-                    self.record_notice(
+                    self.record_error_notice(
                         session_id,
                         None,
-                        self.attachment_store.list_session_attachment_ids(session_id),
-                        format!(
-                            "Workflow run `{workflow_run_id}` could not schedule downstream node `{}`: {}",
-                            dispatch.node_run.node_id(),
-                            error
-                        ),
+                        self.attachment_store
+                            .list_session_attachment_ids(session_id),
+                        format!("Workflow could not schedule the next step: {error}"),
                     );
                     self.workflow_fail_node_after_dispatch_error(
                         session_id,

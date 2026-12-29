@@ -269,6 +269,22 @@ impl KernelRuntimeState {
         Ok(self.default_assistant(person))
     }
 
+    /// Only deleting the marked assistant needs a replacement. Zero leaves every
+    /// explicit choice on another machine ahead of this provisional mark.
+    pub(crate) async fn mark_replacement_default(&self, person: &str) -> Result<(), DaemonError> {
+        if let Some(first) = self.default_or_first_assistant_readonly(person) {
+            if !first.is_default {
+                self.update_assistant(
+                    &first.thread.session_id,
+                    |assistant| assistant.default_since_ms = Some(0),
+                    "assistant_default_changed",
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Makes `assistant_id` the default of `person` and clears their others here. It has to be one
     /// they can prompt; the defaults of other people stay.
     pub async fn set_default_assistant(

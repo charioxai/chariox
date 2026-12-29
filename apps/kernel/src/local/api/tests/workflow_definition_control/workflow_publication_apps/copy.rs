@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! P1.20: an App-bound deployment runs as an independent copy of its release's Apps.
 use super::*;
 use crate::durable_state::app_inbox::AppInboxOperation;

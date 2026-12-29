@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Admission (OF-01..OF-05): a heavy command waits for room instead of growing
 //! into a full machine. A command whose last run peaked above the light bar is
 //! held before it grows when the pool has no room for that peak; an unknown

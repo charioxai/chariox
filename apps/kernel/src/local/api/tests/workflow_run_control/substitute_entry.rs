@@ -252,7 +252,7 @@ fn a_workflow_entry_on_a_signed_out_primary_runs_its_turn_on_one_substitute_run(
         assert!(
             !notices
                 .iter()
-                .any(|notice| notice.starts_with("Queued prompt remained pending")),
+                .any(|notice| notice.starts_with("Your message is still waiting")),
             "promotion never re-admits on the primary: {notices:?}"
         );
     });
@@ -349,7 +349,7 @@ fn a_follow_up_queued_behind_a_substitute_entry_turn_is_its_own_admitted_turn() 
         );
         assert!(!notices(&harness)
             .iter()
-            .any(|notice| notice.starts_with("Queued prompt remained pending")));
+            .any(|notice| notice.starts_with("Your message is still waiting")));
     });
 }
 

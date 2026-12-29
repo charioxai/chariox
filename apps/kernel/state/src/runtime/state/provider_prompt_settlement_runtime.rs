@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 const STRUCTURED_PROMPT_SETTLE_QUIET_FOR: std::time::Duration =
@@ -68,13 +70,30 @@ impl KernelRuntimeState {
         saw_settlement_blocking_activity: bool,
         force: bool,
     ) -> Result<crate::app::ProviderRunExitSessionSummary, DaemonError> {
+        let mut history_flush_failed = false;
         if force
             || prompt_completed
             || self
                 .owned
                 .prompt_completion_settlement_pending(provider_run_id)
         {
-            self.flush_provider_history(provider_run_id).await?;
+            if let Err(error) = self.flush_provider_history(provider_run_id).await {
+                if matches!(error, DaemonError::StorageFull { .. }) {
+                    return Err(error);
+                }
+                history_flush_failed = true;
+                crate::logging::warn_with_fields(
+                    "daemon.provider_output",
+                    "history flush failed during prompt settlement; will fail the matched turn",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "provider_run_id": provider_run_id,
+                        "prompt_completed": prompt_completed,
+                        "force": force,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
         }
         let owned = &self.owned;
         let provider_run = owned.ensure_provider_run_in_session(session_id, provider_run_id)?;
@@ -186,6 +205,31 @@ impl KernelRuntimeState {
             let _ = owned.session_snapshot(session_id);
             return Ok(crate::app::ProviderRunExitSessionSummary {
                 had_active_prompt: false,
+                cancelled_prompt: false,
+                started_next_prompt: false,
+            });
+        }
+        if history_flush_failed {
+            let reason = if prompt_completed {
+                super::structured_provider_output_runtime::HISTORY_WRITE_FAILED_TURN_ENDED
+            } else {
+                super::structured_provider_output_runtime::HISTORY_WRITE_FAILED_TURN_UNFINISHED
+            };
+            let outcome =
+                super::structured_provider_output_runtime::history_write_failure_outcome(reason);
+            let had_active_prompt = self
+                .fail_owned_provider_prompt_with_termination_if_matches(
+                    session_id,
+                    provider_run_id,
+                    reason,
+                    false,
+                    Some(active_prompt.id()),
+                    None,
+                    Some(outcome),
+                )
+                .await?;
+            return Ok(crate::app::ProviderRunExitSessionSummary {
+                had_active_prompt,
                 cancelled_prompt: false,
                 started_next_prompt: false,
             });
@@ -691,6 +735,30 @@ impl KernelRuntimeState {
                     }
                 }
             }
+        }
+        if owned
+            .structured_output_records
+            .take_lost_history_write(provider_run_id, &Some(active_prompt.id().to_string()))
+        {
+            let reason = super::structured_provider_output_runtime::HISTORY_WRITE_FAILED_TURN_ENDED;
+            let outcome =
+                super::structured_provider_output_runtime::history_write_failure_outcome(reason);
+            let had_active_prompt = self
+                .fail_owned_provider_prompt_with_termination_if_matches(
+                    session_id,
+                    provider_run_id,
+                    reason,
+                    false,
+                    Some(active_prompt.id()),
+                    None,
+                    Some(outcome),
+                )
+                .await?;
+            return Ok(crate::app::ProviderRunExitSessionSummary {
+                had_active_prompt,
+                cancelled_prompt: false,
+                started_next_prompt: false,
+            });
         }
         // A provider can terminate at the same time that it reports the active prompt as
         // complete (for example, when a managed provider socket is replaced during recovery).

@@ -192,8 +192,11 @@ impl KernelRuntimeState {
                         message = format!("{message} {}", self.receiver_line(&sender));
                     }
                 }
+                // The sender's turn continues with no deadline card of its own, so emit Error
+                // for Row 2950's error-only visibility rule to show the refusal in the sender pane.
                 let mut notice =
-                    crate::history::SessionHistoryEntry::notice(room, None, Some(sender), &message);
+                    crate::history::SessionHistoryEntry::notice(room, None, Some(sender), &message)
+                        .with_notice_kind(crate::history::RuntimeNoticeKind::Error);
                 notice.notice_reason =
                     Some(crate::history::SessionHistoryNoticeReason::AgentDeadlineReached);
                 self.owned.record_notice_entry(
@@ -581,15 +584,20 @@ impl KernelRuntimeState {
             prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
         }
         let prepared = self.prepare_local_active_prompt_steer_dispatch(session.id(), &prompt)?;
-        let told = prepared
+        let active = prepared
             .as_ref()
-            .and_then(|dispatch| dispatch.target_active_prompt_id.as_deref())
-            .unwrap_or(&prompt_id);
+            .and_then(|dispatch| dispatch.target_active_prompt_id.as_deref());
+        let defer = !self.bind_phone_message(sender_prompt_id, &prompt_id, active)?;
+        let told = if defer {
+            &prompt_id
+        } else {
+            active.unwrap_or(&prompt_id)
+        };
         self.owned
             .device
             .spoken_turns()
             .hand_on(sender_prompt_id, told);
-        if let Some(dispatch) = prepared {
+        if let Some(dispatch) = prepared.filter(|_| !defer) {
             let _permit = self
                 .provider_runtime_lanes
                 .acquire(&dispatch.provider_run_id)
@@ -629,7 +637,7 @@ impl KernelRuntimeState {
                             error = %error,
                             "delivered agent message could not be recorded in prompt history"
                         );
-                        self.owned.record_notice(
+                        self.owned.record_internal_notice(
                         &dispatch.session_id,
                         Some(&dispatch.provider_run_id),
                         self.owned
@@ -711,16 +719,18 @@ impl KernelRuntimeState {
         {
             return Ok(agent_message_failure(refusal));
         }
+        let mut submission = crate::app::KernelPreparedPromptSubmission {
+            session_id: session.id().to_string(),
+            prompt,
+            force_queue: false,
+            refresh_projection: true,
+        };
+        if defer {
+            submission
+                .prepare_task_prompt_identity(|| self.owned.session_store.reserve_prompt_id())?;
+        }
         let mut submission = self
-            .submit_prepared_prompt_with_queue_policy(
-                crate::app::KernelPreparedPromptSubmission {
-                    session_id: session.id().to_string(),
-                    prompt,
-                    force_queue: false,
-                    refresh_projection: true,
-                },
-                false,
-            )
+            .submit_prepared_prompt_with_queue_policy(submission, defer)
             .await?;
         if let (crate::session::PromptSubmissionOutcome::Started { prompt }, Some(dispatch)) =
             (&submission.outcome, submission.dispatch.as_ref())

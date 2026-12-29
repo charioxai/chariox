@@ -124,7 +124,8 @@ pub use provider_output_claude_native::{
 pub use provider_tool_close::{
     background_calls, ended_background_call_ids, ended_background_provider_tool_rows,
     ended_open_provider_tool_rows, interrupted_foreground_provider_tool_rows, is_work_of_a_turn,
-    BackgroundCalls, EndedProviderToolRow, ProviderToolEnding, FOREGROUND_COMMAND_RESTART_REASON,
+    live_running_background_calls, running_background_calls, BackgroundCalls, EndedProviderToolRow,
+    ProviderToolEnding, RunningBackgroundCall, FOREGROUND_COMMAND_RESTART_REASON,
     JOB_ROW_KEY_PREFIX,
 };
 pub use provider_tracking::{
@@ -445,6 +446,9 @@ impl DaemonApp {
                     );
                 }
             });
+        if let Err(error) = provider_account_profiles.finish_pending_account_removals(&config) {
+            tracing::warn!(%error, "A removed account still needs local cleanup");
+        }
         crate::publication_provider_accounts::materialize_publication_provider_accounts(
             &provider_account_profiles,
             crate::session::DEFAULT_LOCAL_USER_ID,
@@ -813,8 +817,9 @@ impl DaemonApp {
         );
         session.set_room_setup(self.room_setup.state(session.id()));
         self.prompt_state_owner.project_into_session(&mut session);
-        self.agent_runtime_projection.update_session(&session);
-        self.session_projection.update(session);
+        self.session_projection.update_then(session, |agreed| {
+            self.agent_runtime_projection.update_session(agreed)
+        });
     }
 
     pub fn provider_process_tracking_store(&self) -> ProviderProcessTrackingStore {

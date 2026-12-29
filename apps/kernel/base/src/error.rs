@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use thiserror::Error;
 mod actionable_refusals;
 pub mod provider_profile_refusal;

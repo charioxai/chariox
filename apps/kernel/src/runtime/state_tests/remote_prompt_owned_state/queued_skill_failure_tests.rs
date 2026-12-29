@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! G-CELLS Q1 / Q3 / Q4: a queued Claude turn whose selected skill changed after it was
 //! queued fails visibly when the previous turn completes, and the queue keeps draining.
 use super::*;

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Shape diagnostics shared by the direct and relay request transports.
 
 use serde_json::Value;

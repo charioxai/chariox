@@ -376,7 +376,7 @@ const RemoveDialog = memo(function RemoveDialog({ model, account, onClose, notif
     <Overlay label={`Remove ${account.label}`} className="app-popup settings-account-popup" layer="app-popup-layer" onClose={() => { if (!busy) onClose() }}>
       <div className="app-popup-body" data-remove-account>
         <p>Remove this {providerLabel(account.provider)} account from this machine?</p>
-        <p className="settings-account-hint">Its provider data stays on the machine.</p>
+        <p className="settings-account-hint">Chariox deletes the sign-in and account folder it manages here. Linked folders and copies on other machines stay.</p>
         {error ? <p className="settings-account-error" role="alert" data-remove-account-error>{error}</p> : null}
         <footer className="dialog-actions">
           <button type="button" className="button-secondary" data-autofocus disabled={busy} onClick={onClose}>Cancel</button>

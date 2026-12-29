@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 
 import { retireFailedRestoreHome, retireProtectedQuotaHomes } from "./protected-home-retirement.mjs"
 import { recordCapturedImageProof, recordFlattenedImageProof } from "./protected-image-proof.mjs"

@@ -260,6 +260,7 @@ fn note_rejected_ui_surface_decode(
             name,
             kind,
             decode_message.to_owned(),
+            register.get("state"),
         );
 }
 

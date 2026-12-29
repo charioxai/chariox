@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The active release of an installation, re-read from the release store and
 //! re-verified against the owner's current publisher trust. A revoked
 //! publisher or inactive installation yields nothing. No worker is needed.

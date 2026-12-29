@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // The App page's typed backend calls, trusted-chrome events, and chunked handoff drafts,
 // carried over private MessagePorts: page <-> trusted host <-> embedding client.
 // Zero imports: served directly beside client.mjs in static browser assets.

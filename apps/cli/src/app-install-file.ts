@@ -373,6 +373,8 @@ const installFailures: Record<string, string> = {
   app_install_package_incompatible_protocol: "The App needs a kernel protocol version this kernel does not support.",
   app_install_package_incompatible_sdk: "The App was built with an SDK version this kernel does not support.",
   app_install_package_incompatible_contract: "The App's declared contract is not supported by this kernel.",
+  app_install_package_incompatible_contract_app_older: "This App needs an update before it works with this version of Chariox.",
+  app_install_package_incompatible_contract_app_newer: "This App needs a newer version of Chariox. Update Chariox before installing it.",
   app_install_package_import_not_allowed: "The App asks for a capability this kernel does not offer. Remove that import and rebuild the App.",
   app_install_package_invalid_component: "The App's code file is not a valid WebAssembly component. Rebuild the App.",
   app_install_package_incompatible_resource_policy: "The App requests more resources than this kernel allows.",

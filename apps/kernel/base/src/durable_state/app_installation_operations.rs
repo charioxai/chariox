@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Idempotent first installs and local updates on the existing kernel writer.
 //! This records no client assertion of trust, approval, containment or worker
 //! health.

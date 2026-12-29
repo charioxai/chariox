@@ -117,7 +117,8 @@ impl KernelRuntimeOwnedState {
         })
     }
 
-    /// The account's name as people know it.
+    /// The account's name as people know it (the profile's label as Settings -> Accounts shows it,
+    /// or the provider's display name when unnamed or `"default"`).
     pub fn account_label(&self, agent: &crate::agent::AgentInstance, profile_id: &str) -> String {
         let owner = crate::account_profile::provider_account_authority_owner_user_id(
             &self.config_projection.snapshot(),
@@ -125,8 +126,12 @@ impl KernelRuntimeOwnedState {
         );
         self.provider_account_profiles
             .get(&owner, agent.provider(), profile_id)
-            .map(|profile| profile.label)
-            .unwrap_or_else(|_| profile_id.to_string())
+            .ok()
+            .map(|profile| profile.label.trim().to_owned())
+            .filter(|label| !label.is_empty() && !label.eq_ignore_ascii_case("default"))
+            .unwrap_or_else(|| {
+                crate::provider_account_copy::provider_display_name(agent.provider()).into_owned()
+            })
     }
 
     /// What the agent above allows this agent's mode and permission level, apart from any value
@@ -204,7 +209,7 @@ impl KernelRuntimeOwnedState {
             "{}; the person can raise it",
             refused.join("; ").to_lowercase()
         );
-        self.record_notice_for_agent(
+        self.record_internal_notice_for_agent(
             agent.session_id(),
             None,
             Some(agent.id()),
@@ -354,13 +359,15 @@ impl KernelRuntimeOwnedState {
     }
 
     /// The pane line of a change that waits for the agent's background command to end: the
-    /// provider process that runs it keeps the old settings until then.
+    /// provider process that runs it keeps the old settings until then, and names the command
+    /// holding it (row 2882).
     pub fn announce_settings_change_after_command(
         &self,
         session_id: &str,
         agent_id: &str,
         changes: &[SettingChange],
         by: &SettingsOrigin,
+        commands: &[crate::app::RunningBackgroundCall],
     ) {
         if changes.is_empty() {
             return;
@@ -370,8 +377,16 @@ impl KernelRuntimeOwnedState {
             .map(|change| format!("{} changes to {}", change.field, change.new))
             .collect::<Vec<_>>();
         let mut line = parts.join(", ");
+        let command_suffix = match commands {
+            [] => String::new(),
+            [only] if !only.name.trim().is_empty() => format!(" ({})", only.name.trim()),
+            [first, rest @ ..] if !first.name.trim().is_empty() => {
+                format!(" ({} and {} more)", first.name.trim(), rest.len())
+            }
+            _ => String::new(),
+        };
         line.push_str(&format!(
-            " by {} when its background command ends.",
+            " by {} when its background command ends{command_suffix}.",
             self.settings_origin_name(by)
         ));
         self.post_settings_line(session_id, agent_id, line);
@@ -397,7 +412,7 @@ impl KernelRuntimeOwnedState {
             .next()
             .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
             .unwrap_or_default();
-        self.record_notice_for_agent(
+        self.record_internal_notice_for_agent(
             session_id,
             None,
             Some(agent_id),
@@ -407,17 +422,20 @@ impl KernelRuntimeOwnedState {
         );
     }
 
-    /// Whether the agent's stale provider process still runs a background command: a change
-    /// that needs a new process waits for it.
-    fn change_waits_for_background_command(&self, agent: &crate::agent::AgentInstance) -> bool {
+    /// Live background commands holding the agent's stale provider process: a change that
+    /// needs a new process waits for them and names them in the pane notice (row 2882).
+    fn running_background_commands_for_stale_run(
+        &self,
+        agent: &crate::agent::AgentInstance,
+    ) -> Vec<crate::app::RunningBackgroundCall> {
         self.provider_store
             .get_run_for_agent(agent.session_id(), agent.id())
-            .is_some_and(|run| {
-                run_profile_is_stale_for_agent(&run, agent)
-                    && self
-                        .run_has_running_background_calls(agent.session_id(), run.id())
-                        .unwrap_or(false)
+            .filter(|run| run_profile_is_stale_for_agent(run, agent))
+            .and_then(|run| {
+                self.running_background_calls_for_run(agent.session_id(), run.id())
+                    .ok()
             })
+            .unwrap_or_default()
     }
 
     /// Whether the process can be relaunched on the agent's profile now. The worker relaunches a
@@ -529,10 +547,13 @@ impl KernelRuntimeState {
         // A leased agent's process runs on the worker, which settles the same change against its
         // own backing agent and tells the agent at its step boundary; the home only records it.
         let worker_applies = active_turn && agent.remote_execution().is_some();
-        let waits_for_command = !active_turn
-            && !worker_applies
-            && agent.remote_execution().is_none()
-            && owned.change_waits_for_background_command(agent);
+        let waiting_commands =
+            if !active_turn && !worker_applies && agent.remote_execution().is_none() {
+                owned.running_background_commands_for_stale_run(agent)
+            } else {
+                Vec::new()
+            };
+        let waits_for_command = !waiting_commands.is_empty();
         let applies = if worker_applies {
             SettingsApplies::AtStepBoundary
         } else if active_turn {
@@ -575,6 +596,7 @@ impl KernelRuntimeState {
                     agent.id(),
                     &changes,
                     &context.origin,
+                    &waiting_commands,
                 );
                 // The new process announces that it took the change, when the command ended.
                 owned.pending_settings_notices.add(

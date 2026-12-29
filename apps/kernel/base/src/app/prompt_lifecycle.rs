@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::agent::RemoteAgentBinding;
 use crate::app::DaemonApp;
 use crate::error::DaemonError;
@@ -501,16 +503,16 @@ impl DaemonApp {
                 else {
                     return Err(error);
                 };
+                let adapter = self
+                    .providers
+                    .get_run(&provider_run_id)
+                    .map(|run| run.adapter_key().to_string())
+                    .unwrap_or_default();
+                let failure = crate::terminal::provider_dispatch_failure(&adapter, &error);
                 if let Some(failed_prompt) = self
                     .prompt_state_owner
                     .active_prompt_for_agent(&session, &agent_id)
                 {
-                    let adapter = self
-                        .providers
-                        .get_run(&provider_run_id)
-                        .map(|run| run.adapter_key().to_string())
-                        .unwrap_or_default();
-                    let failure = crate::terminal::provider_dispatch_failure(&adapter, &error);
                     let reason = crate::agent::failed_request_reason(failure.as_ref());
                     if let Err(record_error) = self.agents.record_failed_request_durably(
                         &self.durable_state_store(),
@@ -546,11 +548,21 @@ impl DaemonApp {
                 );
                 let _ =
                     crate::app::KernelSessionReadService::new(self).session_snapshot(&session_id);
+                crate::logging::warn_with_fields(
+                    "daemon.prompt_delivery",
+                    "kernel prompt dispatch failed",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "prompt_id": prompt_id,
+                        "provider_run_id": provider_run_id,
+                    }),
+                );
                 self.record_error_notice(
                     &session_id,
                     Some(&provider_run_id),
                     self.attachments.list_session_attachment_ids(&session_id),
-                    format!("Prompt dispatch failed after acknowledgement: {error}"),
+                    crate::terminal::dispatch_failure_owner_notice(failure.as_ref(), &error),
                 );
                 return Err(error);
             }
@@ -708,7 +720,7 @@ impl DaemonApp {
                 &session_id,
                 Some(&provider_run_id),
                 self.attachments.list_session_attachment_ids(&session_id),
-                format!("Prompt cancellation dispatch failed after acknowledgement: {error}"),
+                format!("Could not stop the reply: {error}"),
             );
             if let Ok(provider_run) = self.providers.get_run(&provider_run_id) {
                 if let Some(agent_id) = provider_run.agent_instance_id().map(str::to_string) {

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::local::{GetPersonInboxRequest, PersonInboxCard};
 use crate::session::{RuntimeSession, DEFAULT_LOCAL_USER_ID};

@@ -20,7 +20,7 @@ test("machineApprovalReceipts and machineApprovalLinesForAgent guard out-of-Date
     { id: "r-ok", shown_in_agent_id: "a1", message: "ok", state: "expired", expires_at_ms: 1_700_000_000_000 },
   ], "a1", 1_700_000_010_000)
   assert.equal(lines.length, 1)
-  assert.match(lines[0]!, /^ok — Expired at 2023-/)
+  assert.match(lines[0]!, /^ok — Expired at \d{2}:\d{2}:\d{2}$/)
 })
 
 test("waitsForKernelAuthorization rejects arrays and prototype-inherited request fields", () => {

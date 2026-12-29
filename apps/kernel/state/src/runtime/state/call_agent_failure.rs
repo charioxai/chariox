@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 1273: the call agent cannot go on (its provider turn failed on a usage limit, a provider error or a missing
 //! model). The caller is never left in silence: the conversation says one line at once, the kernel hands the call to
 //! the person on every client with the reason, keeps the caller company while it asks, and says goodbye and ends the

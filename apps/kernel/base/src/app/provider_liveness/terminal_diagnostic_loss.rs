@@ -198,11 +198,11 @@ fn app_liveness_diagnostic_fixture(drain_before_reconciliation: bool, native: bo
     };
     if native {
         assert!(
-            diagnostic.starts_with("Provider exited before the prompt was delivered:"),
+            diagnostic.starts_with("Your message did not reach the agent:"),
             "{diagnostic}"
         );
         assert!(diagnostic.contains("status 1"), "{diagnostic}");
-        assert!(diagnostic.contains("Retry"), "{diagnostic}");
+        assert!(diagnostic.contains("Send it again."), "{diagnostic}");
         assert!(diagnostic.contains("workspace trust"), "{diagnostic}");
         for private in [
             TERMINAL_DIAGNOSTIC,

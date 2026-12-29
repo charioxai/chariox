@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Unattached kernel decisions in the same PendingInteraction authority and
 //! resolution lock as Room decisions. Empty routing scope is not a Session.
 use super::*;

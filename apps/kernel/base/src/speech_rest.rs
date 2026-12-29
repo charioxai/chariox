@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! When the speech models give their memory back, and when they are loaded for later. All three together hold about
 //! 1.1 GB. On its small cores a phone needs half a minute to load them, so they are kept for the next question.
 use std::sync::OnceLock;

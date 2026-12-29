@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 1029 B5: the `chariox.call.*` tools of an agent on this kernel's phone. `status`, `place` and `answer` come
 //! with a watched voice modem; the call agent lists its in-call tools even while idle. `place` dials when the person or
 //! the agent's instructions ask (no confirmation: the call shows on every client with Hang up and Take over);

@@ -94,6 +94,25 @@ pub(super) async fn handle_daemon_peer_event(
     caller_identity: Option<chariox_relay::protocol::RelayCallerIdentity>,
     encrypted_event: EncryptedRelayPayload,
 ) -> Result<(), DaemonError> {
+    receive_event(
+        false,
+        router,
+        state,
+        from_daemon_id,
+        caller_identity,
+        encrypted_event,
+    )
+    .await
+}
+
+pub(super) async fn receive_event(
+    relay: bool,
+    router: &Arc<CommandRouter>,
+    state: &Arc<RwLock<RelayClientState>>,
+    from_daemon_id: &str,
+    caller_identity: Option<chariox_relay::protocol::RelayCallerIdentity>,
+    encrypted_event: EncryptedRelayPayload,
+) -> Result<(), DaemonError> {
     super::sender_identity::validate_optional_daemon_sender(
         caller_identity.as_ref(),
         &encrypted_event,
@@ -110,6 +129,35 @@ pub(super) async fn handle_daemon_peer_event(
     let daemon_private_key = router.relay_private_key();
     let decrypted =
         relay_crypto::decrypt_payload_for_private_key(&daemon_private_key, &encrypted_event)?;
+    if let Ok(event) = serde_json::from_slice::<crate::transport::relay_peer::spoken::SpokenEvent>(
+        &decrypted.plaintext,
+    ) {
+        if let Some(identity) = super::sender_identity::spoken_sender(
+            relay,
+            from_daemon_id,
+            caller_identity.as_ref(),
+            &encrypted_event,
+        ) {
+            let runtime = router.runtime_state();
+            if runtime.same_owner_peer_user_id(identity).is_some()
+                && state.read().await.speech.is_some()
+            {
+                let sender = decrypted.sender_public_key.as_str();
+                {
+                    let mut current = state.write().await;
+                    refresh_spoken_key(&mut current, from_daemon_id, Some(sender))?;
+                }
+                let key =
+                    resolve_projection_target_public_key(router, state, from_daemon_id).await?;
+                if key != sender {
+                    return Err(peer_identity_changed(from_daemon_id));
+                }
+                claim_verified_sender(state, from_daemon_id, sender).await?;
+                runtime.receive_spoken(identity, event).await;
+            }
+        }
+        return Ok(());
+    }
     let sender_public_key = decrypted.sender_public_key.clone();
     let stable_sender_id = stable_peer_daemon_id(from_daemon_id);
     let verified_sender = authenticated_sender
@@ -120,27 +168,7 @@ pub(super) async fn handle_daemon_peer_event(
             .as_deref()
             == Some(sender_public_key.as_str());
     if authenticated_sender && !stable_sender_id.trim().is_empty() {
-        let already_pinned = state
-            .read()
-            .await
-            .pinned_peer_public_key(stable_sender_id)
-            .as_deref()
-            == Some(sender_public_key.as_str());
-        if !already_pinned
-            && !crate::config::DaemonConfig::claim_relay_peer_public_key(
-                stable_sender_id,
-                &sender_public_key,
-            )?
-        {
-            return Err(peer_identity_changed(stable_sender_id));
-        }
-        if !state
-            .write()
-            .await
-            .claim_peer_public_key(stable_sender_id, &sender_public_key)
-        {
-            return Err(peer_identity_changed(stable_sender_id));
-        }
+        claim_verified_sender(state, stable_sender_id, &sender_public_key).await?;
     }
     let event =
         serde_json::from_slice::<RelayPeerEvent>(&decrypted.plaintext).map_err(|error| {
@@ -181,6 +209,40 @@ fn peer_identity_changed(stable_sender_id: &str) -> DaemonError {
     }
 }
 
+async fn claim_verified_sender(
+    state: &Arc<RwLock<RelayClientState>>,
+    peer: &str,
+    key: &str,
+) -> Result<(), DaemonError> {
+    let pinned = state.read().await.pinned_peer_public_key(peer);
+    if pinned.as_deref() != Some(key)
+        && !crate::config::DaemonConfig::claim_relay_peer_public_key(peer, key)?
+    {
+        return Err(peer_identity_changed(peer));
+    }
+    if !state.write().await.claim_peer_public_key(peer, key) {
+        return Err(peer_identity_changed(peer));
+    }
+    Ok(())
+}
+
+// The first outgoing probe refreshes discovery. A verified incoming sender may
+// invalidate an old discovery result, but never a key pinned by the owner.
+fn refresh_spoken_key(
+    state: &mut RelayClientState,
+    peer: &str,
+    sender: Option<&str>,
+) -> Result<(), DaemonError> {
+    if let Some(pin) = state.pinned_peer_public_key(peer) {
+        if sender.is_some_and(|key| key != pin) {
+            return Err(peer_identity_changed(peer));
+        }
+    } else if sender.is_none() || state.peer_public_key(peer).as_deref() != sender {
+        state.forget_peer_public_key(peer);
+    }
+    Ok(())
+}
+
 async fn resolve_projection_target_public_key(
     router: &Arc<CommandRouter>,
     state: &Arc<RwLock<RelayClientState>>,
@@ -208,4 +270,85 @@ async fn resolve_projection_target_public_key(
         target_kernel.public_key.clone(),
     );
     Ok(target_kernel.public_key)
+}
+
+/// Dropping the relay connection invalidates all live speech, including PIN questions.
+pub(super) struct SpeechLink {
+    _connection: crate::runtime::state::remote_spoken::Connection,
+    writer: tokio::task::JoinHandle<()>,
+}
+impl std::fmt::Debug for SpeechLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpeechLink")
+    }
+}
+impl Drop for SpeechLink {
+    fn drop(&mut self) {
+        self.writer.abort();
+    }
+}
+
+pub(super) fn speech_link(
+    router: &Arc<CommandRouter>,
+    state: &Arc<RwLock<RelayClientState>>,
+    outgoing: RelayOutgoingSender,
+) -> SpeechLink {
+    let (connection, mut rx) = router.runtime_state().remote_spoken.connect();
+    let router = Arc::downgrade(router);
+    let state = Arc::downgrade(state);
+    let writer = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            let (Some(router), Some(state)) = (router.upgrade(), state.upgrade()) else {
+                break;
+            };
+            use crate::transport::relay_peer::spoken::{Body, Operation};
+            if matches!(&event.body, Body::Request(Operation::Probe)) {
+                let mut current = state.write().await;
+                if refresh_spoken_key(&mut current, &event.destination, None).is_err() {
+                    continue;
+                }
+            }
+            let Ok(key) =
+                resolve_projection_target_public_key(&router, &state, &event.destination).await
+            else {
+                continue;
+            };
+            let Ok(encrypted_event) =
+                encrypt_peer_payload(&router.relay_private_key(), &key, &event)
+            else {
+                continue;
+            };
+            let _ = send_outgoing_envelope(
+                &outgoing,
+                RelayEnvelope::DaemonPeerEvent {
+                    target: ClientTarget {
+                        daemon_id: Some(event.destination),
+                        daemon_alias: None,
+                    },
+                    encrypted_event,
+                },
+            );
+        }
+    });
+    SpeechLink {
+        _connection: connection,
+        writer,
+    }
+}
+
+#[cfg(all(test, feature = "test-group-surface"))]
+mod spoken_key_tests {
+    use super::*;
+
+    #[test]
+    fn spoken_refresh_forgets_only_unpinned_discovery_keys() {
+        let mut state = RelayClientState::default();
+        state.remember_peer_public_key("desk", "old");
+        assert!(refresh_spoken_key(&mut state, "desk", Some("new")).is_ok());
+        assert!(state.peer_public_key("desk").is_none());
+        state.pin_peer_public_key("desk", "fixed");
+        assert!(refresh_spoken_key(&mut state, "desk", Some("new")).is_err());
+        assert!(refresh_spoken_key(&mut state, "desk", None).is_ok());
+        assert_eq!(state.peer_public_key("desk").as_deref(), Some("fixed"));
+    }
 }

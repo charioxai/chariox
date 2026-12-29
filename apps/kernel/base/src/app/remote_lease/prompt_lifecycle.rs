@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::durable_state::worker_prompt_receipts::{
     WorkerPromptReceipt, WorkerPromptReceiptPhase, WorkerPromptReceiptRecord,
 };

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! P1.20: an App-bound workflow deployed on its owner's kernel (a bound
 //! `local_runtime` deployment) runs as a pinned independent copy. The copy is
 //! a hidden session materialized from the publication snapshot (runtime key

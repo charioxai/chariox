@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use chariox_app_runtime::worker_process::test_fixture::Mode;
 use serde_json::{json, Value};
@@ -1521,6 +1523,59 @@ fn row_2225_opening_a_new_visible_app_under_memory_pressure_pauses_previous_fore
     drop(_pressure);
     control.lifecycle().shutdown_blocking().unwrap();
     assert!(all_reaped(&observations));
+}
+
+#[test]
+fn row_2412_a_quarantined_installed_app_keeps_the_app_update_advice_on_a_cached_wake() {
+    let scratch = Scratch::new();
+    let runtime = runtime();
+    let store = scratch.store();
+    fixture_event_catalog(&store);
+    stage(&store);
+    let control = AppControlService::new(store.clone());
+    // A background caller already has the catalog when a competing start
+    // records the contract refusal. Its next check is the durable start gate.
+    control.seed_dormant("alice", "installed");
+    assert!(control.is_app_dormant("alice", "installed"));
+    let budget = || AppOperationBudget::from_supervisor(|| false);
+    let admission = store
+        .claim_active_app_start("alice", "installed", "old-contract", false, budget())
+        .unwrap();
+    let failure = LifecycleError::IncompatibleContract.to_string();
+    for _ in 0..4 {
+        store
+            .record_app_worker(
+                &admission,
+                WorkerPhase::Failed,
+                true,
+                Some(&failure),
+                budget(),
+            )
+            .unwrap();
+    }
+    let error = runtime
+        .block_on(crate::runtime::app_on_demand::app_lease_on_demand(
+            &control,
+            &store,
+            "alice",
+            "installed",
+        ))
+        .err()
+        .expect("a quarantined App must not start");
+    let crate::error::DaemonError::RelayTransport {
+        code,
+        message,
+        retryable,
+        ..
+    } = error
+    else {
+        panic!("expected an App update refusal, got {error}");
+    };
+    assert_eq!(code, "app_update_required");
+    assert!(!retryable);
+    assert!(message.contains("This App needs an update"));
+    assert!(message.contains("Update it from the Store"));
+    assert!(!message.contains("Update Chariox"));
 }
 
 #[test]

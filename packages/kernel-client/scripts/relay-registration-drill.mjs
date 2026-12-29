@@ -209,7 +209,7 @@ const online = kernel => presence.some(event => event.kernel === kernel.kernelId
 const notices = async (kernel, session, attachment) =>
   (await request(kernel.socket, {
     PollRuntimeNotices: { session_id: session, attachment_id: attachment },
-  })).RuntimeNotices.notices.filter(notice => notice.message.includes("Relay not registered:"))
+  })).RuntimeNotices.notices.filter(notice => notice.message.includes("This machine could not connect to Chariox:"))
 
 async function startRelay(label, binary, port, publicUrl = `ws://127.0.0.1:${port}`) {
   runUnit(label, binary, {
@@ -259,7 +259,7 @@ async function recoveryDrill() {
   assert(gaps.every(gap => gap >= 14_000), `refusals ${JSON.stringify(gaps)} ms apart`)
   const logged = spawnSync("sh", ["-c", `cat ${join(kernel.home, "logs")}/* 2>/dev/null`], { encoding: "utf8", maxBuffer: 1 << 28 }).stdout
   const scheduled = logged.split("\n").filter(line => line.includes("relay registration retry scheduled")).length
-  const warned = logged.split("\n").filter(line => line.includes("Relay not registered")).length
+  const warned = logged.split("\n").filter(line => line.includes("This machine could not connect to Chariox")).length
   assert(scheduled >= refusals.length && scheduled <= refusals.length + 1, `${scheduled} retry lines for ${refusals.length} refusals`)
   assert(warned <= 2, `${warned} refusal warnings`)
   console.log("B2 PASS", JSON.stringify({ attempts: refusals.length, gaps, scheduled, warned }))

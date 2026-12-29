@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-11: adversarial serialized payloads generated from EVERY response/event declaration.
 use super::*;
 // Shaped like a vendor key, so the redactor cuts it out of any message it rides on.

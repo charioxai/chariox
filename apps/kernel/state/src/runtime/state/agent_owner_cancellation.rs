@@ -335,7 +335,7 @@ impl KernelRuntimeState {
                 tracing::warn!(%error, wake = %wake.id, "the wait's cancel notice was not kept for the agent's next turn");
             }
         }
-        self.owned.record_notice_for_agent(
+        self.owned.record_internal_notice_for_agent(
             &wake.room_id,
             None,
             Some(&wake.agent_id),

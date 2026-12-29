@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Shared mid-session reconnect controller for live duplex voice (calls and agent conversations).
 //!
 //! Both phone calls (`calls/live_voice.rs`) and live agent conversations (`voice/conversation.rs`)

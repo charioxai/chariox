@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1449: verify subscribeScreencastRegion registers/unregisters with host.cpuGovernor,
 // skips warming a spare PortableEncoder during host shutdown or stale generation, and
 // KernelBrowserHost.stopNow() closes spareRegionEncoder and regionScreencasts cleanly.

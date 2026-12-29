@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Following a peer across kernels: A's room agent follows B's worker through its own subscribe
 //! tool, and B's turn ends reach A as one `peer_event` each, stamped with where the peer runs.
 use super::*;

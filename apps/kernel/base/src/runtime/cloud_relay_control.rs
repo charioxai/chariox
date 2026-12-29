@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::config::{CloudKernelRemoval, DaemonConfig, PersistedCloudRelayProfile};
@@ -14,12 +15,12 @@ pub const CLOUD_RELAY_RUNTIME_TOKEN_TTL_MS: u64 = 300_000;
 pub const CLOUD_RELAY_CLIENT_TOKEN_TTL_MS: u64 = 300_000;
 pub const CLOUD_RELAY_TOKEN_REFRESH_WINDOW_MS: u64 = 60_000;
 pub const CLOUD_KERNEL_UNLINKED_MESSAGE: &str =
-    "This kernel was removed from the account. Run /cloud link on that machine to reconnect.";
+    "This machine was removed from the account. Link it again in Settings to reconnect.";
 
 pub fn cloud_kernel_removal_message(removal: CloudKernelRemoval) -> &'static str {
     match removal {
         CloudKernelRemoval::Pending => {
-            "This kernel was removed from the account. Use Undo Remove in Settings to reconnect."
+            "This machine was removed from the account. Use Undo Remove in Settings to reconnect."
         }
         CloudKernelRemoval::Permanent => CLOUD_KERNEL_UNLINKED_MESSAGE,
     }

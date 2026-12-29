@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Core workflow prompt setup and validation helpers.
 //!
 //! This module contains shared workflow mechanics used by admin, dispatch, and tool-facing
@@ -286,7 +289,7 @@ impl KernelRuntimeOwnedState {
             .attachment_store
             .list_session_attachment_ids(session_id);
         for notice in admission_notices {
-            self.record_notice(session_id, None, attachments.clone(), notice);
+            self.record_internal_notice(session_id, None, attachments.clone(), notice);
         }
         let provider_run_id = started.run.id().to_string();
         let provider_credential_env = started.provider_credential_env;
@@ -369,7 +372,7 @@ impl KernelRuntimeOwnedState {
                 .attachment_store
                 .list_session_attachment_ids(agent.session_id());
             for notice in notices {
-                self.record_notice(agent.session_id(), None, attachments.clone(), notice);
+                self.record_internal_notice(agent.session_id(), None, attachments.clone(), notice);
             }
             return Err(refusal);
         };

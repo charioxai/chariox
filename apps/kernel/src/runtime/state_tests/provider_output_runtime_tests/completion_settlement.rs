@@ -744,6 +744,39 @@ fn assert_workflow_completion_failure_and_restart(event_kind: &str, codex: bool)
     );
 }
 
+fn inert_codex_settlement_run(
+    app: &mut DaemonApp,
+    session_id: &str,
+    agent_id: &str,
+    model: &str,
+) -> crate::provider::RuntimeProviderRun {
+    let request =
+        crate::provider::LaunchProviderRequest::new(session_id, "codex", "codex", "default", model)
+            .with_agent_id(agent_id);
+    let mut run = crate::provider::RuntimeProviderRun::new(
+        "provider-run-codex-completion-retry",
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+            process_label: "test-codex-completion-retry".to_string(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: std::collections::BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: Some("ws://test-codex-completion-retry".to_string()),
+        },
+    );
+    run.mark_running();
+    spawn_inert_pty_for_run(app, run.id());
+    app.providers_mut().insert_run_for_test(run.clone());
+    app.sessions
+        .set_active_provider_run(session_id, Some(run.id().to_string()))
+        .expect("active provider run should be set");
+    run
+}
+
 async fn assert_workflow_completion_failure_is_retryable(
     event_kind: &str,
     codex: bool,
@@ -762,36 +795,7 @@ async fn assert_workflow_completion_failure_is_retryable(
         .create_session(worktree.session_request())
         .expect("session should be created");
     let run = if codex {
-        let request = crate::provider::LaunchProviderRequest::new(
-            session.id(),
-            "codex",
-            "codex",
-            "default",
-            "gpt-5.6",
-        )
-        .with_agent_id(agent.id());
-        let mut run = crate::provider::RuntimeProviderRun::new(
-            "provider-run-codex-completion-retry",
-            &request,
-            crate::provider::ProviderLaunchResult {
-                endpoint_mode: crate::provider::AgentEndpointMode::Managed,
-                process_label: "test-codex-completion-retry".to_string(),
-                pty_target: None,
-                pty_program: None,
-                pty_args: Vec::new(),
-                pty_env: std::collections::BTreeMap::new(),
-                pty_env_remove: Vec::new(),
-                working_directory: None,
-                structured_endpoint: Some("ws://test-codex-completion-retry".to_string()),
-            },
-        );
-        run.mark_running();
-        spawn_inert_pty_for_run(&mut app, run.id());
-        app.providers_mut().insert_run_for_test(run.clone());
-        app.sessions
-            .set_active_provider_run(session.id(), Some(run.id().to_string()))
-            .expect("active provider run should be set");
-        run
+        inert_codex_settlement_run(&mut app, session.id(), agent.id(), "gpt-5.6")
     } else {
         app.launch_provider(
             crate::provider::LaunchProviderRequest::new(
@@ -4436,5 +4440,553 @@ async fn archiving_and_restoring_a_room_mid_turn_ends_the_turn_and_leaves_its_ag
             .queued_prompts_for_agent(agent.id())
             .is_none_or(|queued| queued.is_empty()),
         "restored session must not keep stale queued prompts"
+    );
+}
+
+#[tokio::test]
+async fn row2719_failed_history_write_ends_turn_with_reason_instead_of_staying_open() {
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+    let worktree = crate::test_support::TestWorktree::new("row2719-history-write-failure");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row2719-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "claude-code",
+                "default",
+                "sonnet",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .unwrap();
+    app.update_provider_run_projection(run.clone());
+    app.submit_prompt(
+        session.id(),
+        attachment.id(),
+        Some(agent.id()),
+        "finish turn\n",
+        Vec::new(),
+    )
+    .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let snapshot = runtime
+        .owned
+        .session_store
+        .get_session(session.id())
+        .unwrap();
+    let prompt = runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&snapshot, agent.id())
+        .expect("the turn is running");
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Begin {
+            owner: session.owner_user_id().into(),
+            room: session.id().into(),
+            agent: agent.id().into(),
+            prompt: prompt.id().into(),
+            run: Some(run.id().into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+
+    let history_db =
+        rusqlite::Connection::open(runtime.owned.operational_history_store.path()).unwrap();
+    history_db
+        .execute_batch(
+            "CREATE TRIGGER reject_final_output BEFORE INSERT ON history_events
+             WHEN NEW.content = 'final output'
+             BEGIN SELECT RAISE(ABORT, 'simulated history write failure'); END;",
+        )
+        .unwrap();
+    drop(history_db);
+
+    runtime
+        .owned
+        .structured_output_records
+        .mark_poll_enqueued(run.id(), Some(prompt.id().to_string()));
+    runtime
+        .owned
+        .provider_store
+        .write()
+        .push_finished_structured_output_poll_for_test(
+            run.id().to_string(),
+            Ok(Some(crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("assistant-final".to_string()),
+                    bytes: b"final output".to_vec(),
+                }],
+                prompt_completed: true,
+                ..crate::provider::ProviderPromptSignalBatch::default()
+            })),
+        );
+
+    runtime
+        .pump_owned_structured_provider_output(session.id(), run.id(), Vec::new())
+        .await
+        .expect("a non-storage-full history write failure must settle the turn instead of bailing");
+
+    let after = runtime
+        .owned
+        .session_store
+        .get_session(session.id())
+        .unwrap();
+    assert!(
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&after, agent.id())
+            .is_none(),
+        "turn must end instead of staying open when its last words could not be saved to history"
+    );
+    let tasks = runtime
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(session.id()), Some(agent.id()))
+        .unwrap();
+    let ended = tasks
+        .iter()
+        .find(|task| task.prompt_id == prompt.id())
+        .expect("task should exist");
+    assert_eq!(ended.state, ExecutionState::Cancelled, "{ended:?}");
+    assert_eq!(
+        ended.reason,
+        "The turn finished, but some of its messages could not be saved to history."
+    );
+    assert!(
+        !ended.reason.contains("simulated history write failure"),
+        "raw database error must stay in logs, not user-facing reason: {}",
+        ended.reason
+    );
+    let settlement = runtime
+        .owned
+        .operational_history_store
+        .load_prompt_settlement_event(session.id(), agent.id(), prompt.id())
+        .unwrap()
+        .expect("settlement recorded");
+    assert_eq!(
+        settlement.metadata[crate::history::TURN_OUTCOME_METADATA_KEY]["kind"],
+        "other"
+    );
+    assert_eq!(
+        settlement.metadata[crate::history::TURN_OUTCOME_METADATA_KEY]["retryable"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn row2719_mid_turn_history_write_failure_keeps_turn_running_and_marks_turn_end() {
+    mid_turn_history_write_failure(false).await;
+}
+
+#[tokio::test]
+async fn row2719_outline_reader_cannot_consume_the_turn_history_failure() {
+    mid_turn_history_write_failure(true).await;
+}
+
+async fn mid_turn_history_write_failure(read_outline: bool) {
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+
+    let worktree = crate::test_support::TestWorktree::new("row2719-mid-turn-history-fail");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row2719-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    // The first batch schedules an immediate poll. Only the injected batches
+    // may consume this turn's poll identity, never the inert adapter.
+    app.providers_mut().use_manual_output_polls_for_tests();
+    let run = inert_codex_settlement_run(&mut app, session.id(), agent.id(), "gpt-5.3-codex-spark");
+    app.update_provider_run_projection(run.clone());
+    // Bind the turn to the inert run without consulting the host's provider catalog.
+    let prompt = crate::session::PromptQueueItem::new(
+        app.sessions_mut().reserve_prompt_id(),
+        attachment.id(),
+        agent.id(),
+        "finish turn\n".to_string(),
+        crate::session::PromptStatus::Queued,
+    );
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+        .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+        .expect("the prompt should start")
+    else {
+        panic!("the prompt should start immediately");
+    };
+    app.mark_active_prompt_delivery(
+        session.id(),
+        agent.id(),
+        prompt.id(),
+        crate::session::DurablePromptDeliveryPhase::Delivered,
+        Some(run.id().to_string()),
+        run.provider_session_id().map(str::to_string),
+    )
+    .expect("the prompt should be delivered to the inert run");
+    crate::transport::flow_control::note_prompt_started(&mut app, run.id());
+    let history_store = app.history_store();
+    let app = Arc::new(Mutex::new(app));
+    let _pty_cleanup = InertPtyCleanup {
+        app: Arc::clone(&app),
+        provider_run_id: run.id().to_string(),
+    };
+    let runtime = owned_runtime_state(&app).await;
+    let snapshot = runtime
+        .owned
+        .session_store
+        .get_session(session.id())
+        .unwrap();
+    let prompt = runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&snapshot, agent.id())
+        .expect("the turn is running");
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Begin {
+            owner: session.owner_user_id().into(),
+            room: session.id().into(),
+            agent: agent.id().into(),
+            prompt: prompt.id().into(),
+            run: Some(run.id().into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+
+    let history_db =
+        rusqlite::Connection::open(runtime.owned.operational_history_store.path()).unwrap();
+    history_db
+        .execute_batch(
+            "CREATE TRIGGER reject_mid_turn_output BEFORE INSERT ON history_events
+             WHEN NEW.content = 'mid-turn message'
+             BEGIN SELECT RAISE(ABORT, 'simulated mid-turn timed out error'); END;",
+        )
+        .unwrap();
+    drop(history_db);
+
+    runtime
+        .owned
+        .structured_output_records
+        .mark_poll_enqueued(run.id(), Some(prompt.id().to_string()));
+    runtime
+        .owned
+        .provider_store
+        .write()
+        .push_finished_structured_output_poll_for_test(
+            run.id().to_string(),
+            Ok(Some(crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("assistant-mid".to_string()),
+                    bytes: b"mid-turn message".to_vec(),
+                }],
+                completions: if read_outline {
+                    Vec::new()
+                } else {
+                    vec![crate::provider::ProviderAssistantCompletion {
+                        message_id: "msg-mid-1".to_string(),
+                        completed_at_ms: crate::session::unix_epoch_ms(),
+                    }]
+                },
+                prompt_completed: false,
+                ..crate::provider::ProviderPromptSignalBatch::default()
+            })),
+        );
+
+    runtime
+        .pump_owned_structured_provider_output(session.id(), run.id(), Vec::new())
+        .await
+        .expect("mid-turn history failure must not bail");
+
+    if read_outline {
+        let read = crate::runtime::history_executor::execute_history_request(
+            history_store,
+            runtime.owned.operational_history_store.clone(),
+            &runtime,
+            &runtime.owned.config_projection,
+            crate::local::LocalDaemonRequest::GetSessionHistoryOutline(
+                crate::local::GetSessionHistoryOutlineRequest {
+                    session_id: session.id().into(),
+                    agent_ids: Some(vec![agent.id().into()]),
+                    latest_prompt_count: Some(4),
+                    cursor: None,
+                    after_sequence: None,
+                    include_prefetched_content: true,
+                },
+            ),
+        )
+        .await;
+        assert!(read.is_err(), "the outline must observe the refused chunk");
+        runtime
+            .flush_provider_history(run.id())
+            .await
+            .expect("the reader drained the job");
+    }
+
+    let during = runtime
+        .owned
+        .session_store
+        .get_session(session.id())
+        .unwrap();
+    assert!(
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&during, agent.id())
+            .is_some(),
+        "a mid-turn message history failure must keep the running turn alive"
+    );
+
+    runtime
+        .owned
+        .structured_output_records
+        .mark_poll_enqueued(run.id(), Some(prompt.id().to_string()));
+    runtime
+        .owned
+        .provider_store
+        .write()
+        .push_finished_structured_output_poll_for_test(
+            run.id().to_string(),
+            Ok(Some(crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("assistant-after".to_string()),
+                    bytes: b"later output".to_vec(),
+                }],
+                prompt_completed: true,
+                ..crate::provider::ProviderPromptSignalBatch::default()
+            })),
+        );
+
+    runtime
+        .pump_owned_structured_provider_output(session.id(), run.id(), Vec::new())
+        .await
+        .expect("turn end settles after remembered mid-turn history loss");
+
+    let rows = runtime
+        .owned
+        .operational_history_store
+        .load_session_history_entries(session.id(), Some(agent.id()))
+        .unwrap();
+    assert!(rows.iter().any(|entry| entry.text == "later output"));
+    assert!(!rows.iter().any(|entry| entry.text == "mid-turn message"));
+
+    let after = runtime
+        .owned
+        .session_store
+        .get_session(session.id())
+        .unwrap();
+    assert!(runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&after, agent.id())
+        .is_none());
+    let tasks = runtime
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(session.id()), Some(agent.id()))
+        .unwrap();
+    let ended = tasks
+        .iter()
+        .find(|task| task.prompt_id == prompt.id())
+        .expect("task should exist");
+    assert_eq!(ended.state, ExecutionState::Cancelled, "{ended:?}");
+    assert_eq!(
+        ended.reason,
+        "The turn finished, but some of its messages could not be saved to history."
+    );
+    let settlement = runtime
+        .owned
+        .operational_history_store
+        .load_prompt_settlement_event(session.id(), agent.id(), prompt.id())
+        .unwrap()
+        .expect("settlement recorded");
+    assert_eq!(
+        settlement.metadata[crate::history::TURN_OUTCOME_METADATA_KEY]["kind"],
+        "other"
+    );
+    assert_eq!(
+        settlement.metadata[crate::history::TURN_OUTCOME_METADATA_KEY]["retryable"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn row2719_non_authoritative_settlement_surfaces_earlier_mid_turn_history_loss() {
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+    let worktree = crate::test_support::TestWorktree::new("row2719-non-auth-mid-turn-loss");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row2719-non-auth-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "opencode",
+                "default",
+                "default",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .unwrap();
+    app.update_provider_run_projection(run.clone());
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+        .submit_prompt(
+            session.id(),
+            attachment.id(),
+            Some(agent.id()),
+            "finish via quiet settlement after mid-turn history loss",
+            Vec::new(),
+        )
+        .unwrap()
+    else {
+        panic!("prompt should start");
+    };
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Begin {
+            owner: session.owner_user_id().into(),
+            room: session.id().into(),
+            agent: agent.id().into(),
+            prompt: prompt.id().into(),
+            run: Some(run.id().into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+
+    let history_db =
+        rusqlite::Connection::open(runtime.owned.operational_history_store.path()).unwrap();
+    history_db
+        .execute_batch(
+            "CREATE TRIGGER reject_non_auth_mid_turn BEFORE INSERT ON history_events
+             WHEN NEW.content = 'non-auth mid-turn output'
+             BEGIN SELECT RAISE(ABORT, 'simulated sqlite busy'); END;",
+        )
+        .unwrap();
+    drop(history_db);
+
+    runtime
+        .owned
+        .structured_output_records
+        .mark_poll_enqueued(run.id(), Some(prompt.id().to_string()));
+    runtime
+        .owned
+        .provider_store
+        .write()
+        .push_finished_structured_output_poll_for_test(
+            run.id().to_string(),
+            Ok(Some(crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("assistant-non-auth".to_string()),
+                    bytes: b"non-auth mid-turn output".to_vec(),
+                }],
+                completions: vec![crate::provider::ProviderAssistantCompletion {
+                    message_id: "msg-non-auth-1".to_string(),
+                    completed_at_ms: crate::session::unix_epoch_ms(),
+                }],
+                prompt_completed: false,
+                ..crate::provider::ProviderPromptSignalBatch::default()
+            })),
+        );
+
+    runtime
+        .pump_owned_structured_provider_output(session.id(), run.id(), Vec::new())
+        .await
+        .expect("mid-turn write failure must not bail");
+    let during = runtime
+        .owned
+        .session_store
+        .get_session(session.id())
+        .unwrap();
+    assert!(
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&during, agent.id())
+            .is_some(),
+        "mid-turn write failure must keep turn alive before quiet settlement"
+    );
+
+    // Provider settles later with `prompt_completed = false` (quiet-period / non-authoritative end).
+    runtime
+        .settle_owned_provider_prompt(session.id(), run.id(), false, false, true)
+        .await
+        .expect("non-authoritative settlement must finish with the remembered history loss");
+
+    let after = runtime
+        .owned
+        .session_store
+        .get_session(session.id())
+        .unwrap();
+    assert!(runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&after, agent.id())
+        .is_none());
+    let ended = runtime
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(session.id()), Some(agent.id()))
+        .unwrap()
+        .into_iter()
+        .find(|task| task.prompt_id == prompt.id())
+        .expect("task should exist");
+    assert_eq!(ended.state, ExecutionState::Cancelled, "{ended:?}");
+    assert_eq!(
+        ended.reason,
+        "The turn finished, but some of its messages could not be saved to history."
+    );
+    let settlement = runtime
+        .owned
+        .operational_history_store
+        .load_prompt_settlement_event(session.id(), agent.id(), prompt.id())
+        .unwrap()
+        .expect("settlement recorded");
+    assert_eq!(
+        settlement.metadata[crate::history::TURN_OUTCOME_METADATA_KEY]["kind"],
+        "other"
+    );
+    assert_eq!(
+        settlement.metadata[crate::history::TURN_OUTCOME_METADATA_KEY]["retryable"],
+        false
     );
 }

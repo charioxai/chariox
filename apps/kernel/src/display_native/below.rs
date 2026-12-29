@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 1363: a film below the page. On a phone whose own screen shows the Browser, the pictures of one page region go
 //! straight to that screen: a surface below the page, which shows through wherever the page paints the key colour. No
 //! encoder, no web page and no Node in between. The screen program must say that it can do this

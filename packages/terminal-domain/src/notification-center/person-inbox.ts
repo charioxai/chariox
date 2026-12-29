@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { formatRuntimeNoticeMessage } from "@chariox/kernel-client/runtime-notice"
 import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
 // The person's Inbox on one kernel (OSS docs/NOTIFICATION_CENTER_PLAN.md sections 4 and 17), read from the kernel resource feed: every
 // pending prompt of every Room they own there, App notifications, and the notices their agents or kernel sent. A needs-you card is the
@@ -232,15 +233,20 @@ function readNotice(value: unknown): PersonInboxNotice | null {
   const cardType = text(value.card_type) ?? text(value.cardType)
   if (!cardType || runtimeCardClass(cardType) === undefined || !agentId || !title || createdAtMs === null || typeof value.read !== "boolean") return null
   const seenAtMs = count(value.seen_at_ms ?? value.seenAtMs)
+  const origin = value.origin === "agent" ? "agent" : "kernel"
+  const rawBody = text(value.body) ?? null
+  // Only strictly kernel-authored system notices convert UTC clocks; incoming SMS, App, and agent text stay unchanged.
+  const kernelSystemNotice = origin === "kernel" && cardType === "provider_sign_in_notice_origin_kernel"
+  const local = (raw: string) => kernelSystemNotice ? formatRuntimeNoticeMessage(raw, { timestampMs: createdAtMs }) : raw
   return {
     cardType,
     agentId,
     agentName: text(value.agent_name) ?? text(value.agentName) ?? null,
-    title,
-    body: text(value.body) ?? null,
+    title: local(title),
+    body: rawBody === null ? null : local(rawBody),
     link: text(value.link) ?? null,
     priority: value.priority === "high" ? "high" : value.priority === "low" ? "low" : "normal",
-    origin: value.origin === "agent" ? "agent" : "kernel",
+    origin,
     action: readNoticeAction(value.action),
     createdAtMs,
     read: value.read,

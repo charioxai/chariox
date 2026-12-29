@@ -260,7 +260,7 @@ export function formatRelayStatus(status: RelayStatus): string {
     && Number.isFinite(nextRetryAtMs)
     && Math.abs(nextRetryAtMs) <= MAX_DATE_TIMESTAMP_MS
   return [
-    refusal ? `Relay not registered: ${refusal.reason}. Next step: ${refusal.next_step}.` : `relay ${state}`,
+    refusal ? `This machine could not connect to Chariox: ${refusal.reason}. Next step: ${refusal.next_step}.` : `relay ${state}`,
     ...(validNextRetry
       ? [`Next retry at ${new Date(nextRetryAtMs).toISOString()}`]
       : []),

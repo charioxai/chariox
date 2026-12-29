@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 1965: a call that talks with the phone's voice although the person expects the live one says so in the inbox,
 //! once and with the true reason.
 use super::*;

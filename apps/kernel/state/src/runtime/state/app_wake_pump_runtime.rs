@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Kernel-owned App wakes: deliver due wakes to live workers and start stopped
 //! workers on demand. The App needs no resident process to wait for a due time.
 use super::KernelRuntimeState;

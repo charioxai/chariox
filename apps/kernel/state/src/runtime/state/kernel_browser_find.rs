@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Bounded agent searches over the existing, admitted and masked browser snapshot.
 use super::kernel_browser_runtime::host_error;
 use crate::error::DaemonError;

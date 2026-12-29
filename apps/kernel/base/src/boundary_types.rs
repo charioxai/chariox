@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Handover and value types shared across the `chariox-kernel-base` / `chariox-kernel` boundary.
 
 #[cfg(unix)]

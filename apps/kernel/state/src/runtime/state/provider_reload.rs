@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Provider reload policy for launch inputs and the shared runtime tool catalog.
 //!
 //! This module owns the shared decision and relaunch path for changes that require a provider
@@ -387,11 +390,9 @@ impl KernelRuntimeState {
             let mut terminated_run_id = None;
             if run.state() != crate::provider::ProviderRunState::Ended {
                 terminated_run_id = Some(run.id().to_string());
-                let outcome = owned
-                    .provider_store
-                    .terminate_run_provider_only(session_id, run.id())?;
-                owned.clear_active_provider_run_session_pointer(session_id, outcome.run().id())?;
-                owned.provider_run_projection.update(outcome.into_run());
+                let ended = owned.terminate_run_for_profile_change(session_id, run.id())?;
+                owned.clear_active_provider_run_session_pointer(session_id, ended.id())?;
+                owned.provider_run_projection.update(ended);
             }
             owned.record_internal_notice(
                 session_id,

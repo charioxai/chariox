@@ -32,6 +32,7 @@ type TerminalOutcomes = BTreeMap<(String, Option<String>), DeferredProviderTermi
 pub struct StructuredOutputRecordStore {
     records: Arc<Mutex<BTreeMap<String, Vec<TerminalOutputRecord>>>>,
     terminal_outcomes: Arc<Mutex<TerminalOutcomes>>,
+    lost_history_writes: Arc<Mutex<BTreeSet<(String, Option<String>)>>>,
     output_ready: Arc<Mutex<BTreeSet<String>>>,
     next_poll_due_at_ms: Arc<Mutex<BTreeMap<String, u64>>>,
     in_flight_prompt_ids: Arc<Mutex<BTreeMap<String, Option<String>>>>,
@@ -76,6 +77,27 @@ impl StructuredOutputRecordStore {
             .lock()
             .expect("structured terminal outcomes poisoned")
             .remove(&(run.into(), prompt.clone()));
+    }
+
+    pub fn note_lost_history_write(&self, run: &str, prompt: Option<String>) {
+        self.lost_history_writes
+            .lock()
+            .expect("structured lost history writes poisoned")
+            .insert((run.into(), prompt));
+    }
+
+    pub fn take_lost_history_write(&self, run: &str, prompt: &Option<String>) -> bool {
+        self.lost_history_writes
+            .lock()
+            .expect("structured lost history writes poisoned")
+            .remove(&(run.into(), prompt.clone()))
+    }
+
+    pub fn clear_lost_history_writes(&self, run: &str) {
+        self.lost_history_writes
+            .lock()
+            .expect("structured lost history writes poisoned")
+            .retain(|(provider_run_id, _)| provider_run_id != run);
     }
 
     pub fn take(&self, provider_run_id: &str) -> Vec<TerminalOutputRecord> {
@@ -280,6 +302,7 @@ impl StructuredOutputRecordStore {
             .lock()
             .expect("structured output last usage prompt poisoned")
             .remove(provider_run_id);
+        self.clear_lost_history_writes(provider_run_id);
         self.clear_poll_failures(provider_run_id);
     }
 

@@ -1207,3 +1207,152 @@ async fn unlocked_no_agent_dismiss_clears_talk_and_resumes_paused_read_aloud() {
         .unwrap();
     runner.abort();
 }
+
+#[tokio::test]
+async fn each_remote_action_needs_its_own_answer_even_when_the_destination_is_open() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let r = &f.runtime;
+    let root = "parent-turn";
+    assert!(!r.device_services().is_locked());
+    r.remote_turn_for_test(root, true);
+    let mut previous = None;
+    for opened in [true, true, false] {
+        let mut held = Box::pin(r.hold_until_unlocked(&f.room, &f.parent));
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut held)
+            .await
+            .is_err());
+        let id = r.phone_question_for_test(root).unwrap();
+        assert_ne!(previous.as_ref(), Some(&id));
+        assert!(!r.phone_finish_for_test("other", &id, true));
+        assert!(r.phone_finish_for_test(root, &id, opened));
+        assert_eq!(held.await.is_ok(), opened);
+        assert!(!r.phone_finish_for_test(root, &id, true));
+        previous = Some(id);
+    }
+    r.stop_remote_for_test(root);
+    assert!(r.hold_until_unlocked(&f.room, &f.parent).await.is_err());
+}
+
+#[tokio::test]
+async fn nonwaiting_remote_request_refuses_and_no_pin_phone_does_not_pause() {
+    for pin in [false, true] {
+        let f = Fixture::with_child_provider("dev-stub");
+        f.runtime.remote_turn_for_test("parent-turn", pin);
+        let lock = serde_json::from_value(
+            serde_json::json!({"Device":{"command":{"op":"lock","action":"status"}}}),
+        )
+        .unwrap();
+        assert_eq!(
+            f.runtime
+                .refuse_request_while_locked(&f.parent, &lock)
+                .is_err(),
+            pin
+        );
+        if !pin {
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                f.runtime.hold_until_unlocked(&f.room, &f.parent),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn phone_origins_follow_inbox_delivery_without_combining_distinct_turns() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let r = &f.runtime;
+    for (i, root) in ["parent-turn", "other-turn"].into_iter().enumerate() {
+        r.remote_turn_for_test(root, true);
+        let event = InboxEvent {
+            sequence: 0,
+            room_id: f.room.clone(),
+            agent_id: f.child.clone(),
+            source_id: f.parent.clone(),
+            occurrence_id: format!("from-phone-{i}"),
+            kind: "message".into(),
+            payload: serde_json::json!({"message":"Read the mail","sender_prompt_id": root}),
+            urgent: true,
+            reply_requested: false,
+            state: "pending".into(),
+            prompt_id: None,
+            target_prompt_id: None,
+            provider_run_id: None,
+            arrived_at_ms: None,
+            attempted_at_ms: None,
+            submit_epoch: None,
+            resumed_at_ms: None,
+        };
+        let outcome = r
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Send {
+                task: "parent-turn".into(),
+                prompt: "parent-turn".into(),
+                event,
+            })
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Event(_)));
+    }
+    r.deliver_agent_inbox(&f.room, &f.child).await.unwrap();
+    let mut held = Box::pin(r.hold_until_unlocked(&f.room, &f.child));
+    assert!(tokio::time::timeout(Duration::from_millis(30), &mut held)
+        .await
+        .is_err());
+    let question = r.phone_question_for_test("parent-turn").unwrap();
+    assert!(r.phone_question_for_test("other-turn").is_none());
+    assert!(!r.phone_finish_for_test("other-turn", &question, true));
+    assert!(r.phone_finish_for_test("parent-turn", &question, true));
+    held.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_remote_start_queued_on_a_locked_machine_keeps_its_id_and_uses_only_the_phones_pin() {
+    for pin in [false, true] {
+        let f = Fixture::with_child_provider("dev-stub");
+        let r = &f.runtime;
+        let device = r.device_services();
+        device
+            .handle(crate::local::DeviceCommand::Lock(
+                crate::local::LockCommand::SetPin {
+                    current_pin: None,
+                    new_pin: crate::local::DevicePin::new("1234"),
+                },
+            ))
+            .await
+            .unwrap();
+        device.set_shell_lock_for_test(true);
+        assert!(device.is_pin_configured() && device.is_locked());
+        let mut config = r.owned.config_projection.snapshot();
+        config.room_agent_tools = false;
+        r.owned.config_projection.update(config);
+        let root = r.remote_start_for_test(&f.room, &f.parent, pin).await;
+        let session = r.owned.session_store.get_session(&f.room).unwrap();
+        assert_eq!(
+            r.owned
+                .prompt_state_owner
+                .with_queued_prompt(&session, &f.parent, &root, || Ok(()))
+                .unwrap(),
+            Some(())
+        );
+        assert!(!device.spoken_turns().has(&root));
+        assert!(device.is_locked());
+    }
+}
+
+#[tokio::test]
+async fn a_conflicting_tail_does_not_prevent_admission_of_the_leading_phone_message() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let r = &f.runtime;
+    r.remote_turn_for_test("parent-turn", true);
+    r.remote_turn_for_test("other", true);
+    let mut lead = f.message("lead", false, false);
+    lead.payload = serde_json::json!({"sender_prompt_id": "parent-turn"});
+    let mut tail = f.message("tail", false, false);
+    tail.payload = serde_json::json!({"task_ids": ["parent-turn", "other"]});
+    let mut batch = vec![tail];
+    r.remote_batch_for_test(&lead, &mut batch);
+    assert!(batch.is_empty());
+}

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08 / MP-09 / MP-10 / MP-11: task-owned questions use the ordinary wake ledger.
 use super::wake_driver::{Cancel, Liveness, Recovery, WakeDriver};
 use super::*;
@@ -546,7 +549,7 @@ impl KernelRuntimeOwnedState {
         };
         let _ =
             self.publish_outside_interaction(&wake.room_id, &card, InteractionPhase::cancelled());
-        self.record_notice_for_agent(
+        self.record_internal_notice_for_agent(
             &wake.room_id,
             None,
             Some(&wake.agent_id),

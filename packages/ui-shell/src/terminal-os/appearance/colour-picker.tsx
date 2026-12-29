@@ -10,6 +10,10 @@ import { tokenValueFits } from "@chariox/terminal-os-model/dist/tokens/token-val
 
 import { ActionControl } from "../action-control.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
+import { notificationMenuStyles } from "../notification-menu-styles.js"
+import { installNotificationMenuStyles } from "../shell-sheets.js"
+
+installNotificationMenuStyles(notificationMenuStyles)
 
 type Hsv = { readonly h: number; readonly s: number; readonly v: number }
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Rows 1139–1141: the `files`, `notifications` and `machines` room commands.
 //! Every command executes the same kernel request path the person's UI uses, is found through
 //! chariox.commands.docs/search rather than listed as a tool, and preserves Vault-locked /

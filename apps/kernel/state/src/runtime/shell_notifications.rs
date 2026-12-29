@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The machine's shell shows the owner's Inbox: on a machine whose session bus has a notification
 //! service (a phone shell, a desktop), every card of the kernel owner's Inbox that waits for them
 //! is also a notification there, with no Chariox client open. This is one more view of the Inbox,

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 1029: the phone's call history. One audit row per call, written as the call changes; no audio.
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 

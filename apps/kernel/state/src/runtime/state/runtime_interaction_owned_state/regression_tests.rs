@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::{
     config::DaemonConfig,
@@ -512,10 +514,12 @@ async fn a02_owner_resume_failure_is_visible_and_cannot_leave_idle_working() {
                     .operational_history_store
                     .load_session_history_entries(&f.session, Some("deleted-agent"))
                     .unwrap();
-                if history
-                    .iter()
-                    .any(|entry| entry.text.contains("Owner action failed"))
-                {
+                if history.iter().any(|entry| {
+                    entry.text.starts_with("Could not apply your choice: ")
+                        && entry
+                            .text
+                            .ends_with(". Check the latest card and try again.")
+                }) {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;

@@ -62,7 +62,7 @@ impl KernelRuntimeOwnedState {
     }
 
     fn notify_session(&self, session_id: &str, agent_id: &str, message: String) {
-        self.record_notice_for_agent(
+        self.record_internal_notice_for_agent(
             session_id,
             None,
             Some(agent_id),

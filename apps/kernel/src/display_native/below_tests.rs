@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 1363: the film below the page against a stand-in for the phone's screen program.
 use super::*;
 use crate::display_native::direct::{Direct, FilmState};

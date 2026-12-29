@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! The release metadata carries the signed `displayName` and icon, or nothing.
 use super::*;
 use chariox_app_package::{v2, VerifiedApp, VerifiedAppPackage};

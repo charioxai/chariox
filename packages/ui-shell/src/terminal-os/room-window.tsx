@@ -25,7 +25,7 @@ import { stripPanes } from "@chariox/terminal-os-model/dist/pane-strip.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { useCompletionAnnouncement } from "./completion-announcement.js"
 import { ActionControl } from "./action-control.js"
-import { AgentDot, AgentPane } from "./agent-pane.js"
+import { AgentDot, AgentPane, CrossRoomSubAgentPane } from "./agent-pane.js"
 import { useCarryAgent } from "./carry-state.js"
 import { Icon } from "./icon.js"
 import { FilesRoomView, RoomExtensions, SlicesWindowChunk } from "./lazy-surfaces.js"
@@ -59,7 +59,7 @@ import { useSubAgentFeed } from "./use-sub-agent-feed.js"
 import { useKept, useSteadyActions } from "./use-kept.js"
 import { useRoomState } from "./use-room-state.js"
 import { useFilteredStore } from "./use-store.js"
-import { shownOnKernel, unreachableNotice, useKernelUnreachable } from "./kernel-unreachable.js"
+import { shownOnKernel, useKernelUnreachable } from "./kernel-unreachable.js"
 import { terminalLinkLine } from "./room-terminal-link-line.js"
 import { workflowViewports } from "./workflows/workflow-viewports.js"
 import { useWorkflows } from "./workflows/use-workflows.js"
@@ -358,21 +358,29 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   const became = selectedPending === null ? undefined : standIns.became.get(selectedPending)
   const handedOff = became && shownAgents.some(agent => agent.id === became) ? became : undefined
   const selected = pendingAgents.find(agent => agent.id === selectedPending)?.id ?? handedOff ?? realSelected
+  const undoSelection = useRef<{ id: string; replacement: string | null } | null>(null)
   useLayoutEffect(() => {
     if (!deskActive || state.phase !== "ready") return
     if (requestedAgent && unseen.has(String(requestedAgent))) setUnseen(previous => new Set([...previous].filter(id => id !== String(requestedAgent))))
-    // Hiding or deleting the selected agent moves the selection on; a newly created agent missing from the Navigator keeps the draft addressed to it.
-    if (
-      requestedAgent &&
-      (hiddenNow.has(String(requestedAgent)) ||
-        navigator.prompts.removedNow({ kernelId, sessionId: roomId, agentId: String(requestedAgent) }))
-    ) {
+    // Undo restores the selected pane only while the person has left its replacement in place.
+    const undo = undoSelection.current
+    if (undo && !deletes.some(row => row.agent.agentId === undo.id && !row.sent)) {
+      undoSelection.current = null
+      if (requestedAgent === undo.replacement && shownAgents.some(agent => agent.id === undo.id)) {
+        onTarget(undo.id)
+        return
+      }
+    }
+    const deletion = deletes.find(row => row.agent.agentId === requestedAgent)
+    if (requestedAgent && (hiddenNow.has(String(requestedAgent)) || deletion)) {
+      if (deletion && !deletion.sent) undoSelection.current = { id: deletion.agent.agentId, replacement: realSelected }
       onTarget(realSelected)
     }
     // The Prompt bar uses the tab's target; restore the pane and its prompt together.
     if (requestedAgent === undefined && realSelected === rememberedAgent) onTarget(realSelected)
-  }, [deskActive, state.phase, roomAgents, deletes, pendingSettings, navigator, kernelId, roomId, requestedAgent, rememberedAgent, realSelected, unseen, onTarget])
+  }, [deskActive, state.phase, shownAgents, deletes, hiddenNow, requestedAgent, rememberedAgent, realSelected, unseen, onTarget])
   const target = (agentId: string) => {
+    undoSelection.current = null
     // A Room can close immediately after a choice, before the strip's layout save runs.
     if (tab.kind === "room" && live && storage && principal) {
       const result = saveRoomPaneFocus(storage, principal, kernelId, roomId, agentId)
@@ -810,19 +818,12 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
                 if (!subAgentStrip.overview && !shownSubAgents.has(row.id) && (subAgentStrip.size.width > 0 || subAgentPanes.length > 4)) {
                   return <article key={row.id} className="agent-pane" data-sub-agent-pane={row.id} />
                 }
+                const rowUsageLimit = (row as Partial<SubAgentRow>).usageLimit
                 return row.roomId ? (
-                  <article key={row.id} className={`agent-pane${isActive ? " pane-active" : ""}`} data-sub-agent-pane={row.id} tabIndex={0} onPointerDown={() => selectSubAgentOnly(row.id)} onFocus={() => selectSubAgentOnly(row.id)}>
-                    <header className="agent-head">
-                      <strong>{row.name}</strong>
-                      {row.startedBy ? <span>Started by {row.startedBy}</span> : null}
-                      <span>{row.roomName ?? row.roomId}</span>
-                      <span>{agent.status === "unreachable" ? "Not reachable" : row.word}</span>
-                    </header>
-                    {agent.status === "unreachable" ? <p>{unreachableNotice}</p> : (row as Partial<SubAgentRow>).reason ? <div className="ap-error-final" role="alert" data-sub-agent-failure-reason><p>{(row as Partial<SubAgentRow>).reason}</p></div> : null}
-                  </article>
+                  <CrossRoomSubAgentPane key={row.id} row={row as Partial<SubAgentRow> & typeof row} unreachable={agent.status === "unreachable"} active={isActive} onSelect={() => selectSubAgentOnly(row.id)} />
                 ) : (
                   <AgentPane key={agent.id} deskActive={deskActive} windowTab={steady.windowTab} navigator={navigator} kernelId={kernelId} roomId={roomId} agent={agent} mentions={mentioned} onMention={steady.reveal}
-                    subAgent={{ path: subAgentPath(subAgentTrees, agent.id, nameOfAgent) ?? [{ id: agent.id, name: agent.name }], open: steady.openAncestor, settings, liveness: (row as Partial<SubAgentRow>).liveness, reason: (row as Partial<SubAgentRow>).reason }} subAgents={subAgentsOf.get(agent.id)} decisions={subAgentDecisions(agent.id)} transcript={state.transcripts[agent.id]} session={session} audit={audit[agent.id] ?? NO_AUDIT}
+                    subAgent={{ path: subAgentPath(subAgentTrees, agent.id, nameOfAgent) ?? [{ id: agent.id, name: agent.name }], open: steady.openAncestor, settings, liveness: (row as Partial<SubAgentRow>).liveness, usageLimit: rowUsageLimit, reason: (row as Partial<SubAgentRow>).reason }} subAgents={subAgentsOf.get(agent.id)} decisions={subAgentDecisions(agent.id)} transcript={state.transcripts[agent.id]} session={session} audit={audit[agent.id] ?? NO_AUDIT}
                     active={isActive} focused={focused && state.phase === "ready" && isActive} ready={state.phase === "ready"} onFocus={steady.focusSubAgent} />
                 )
               }} />

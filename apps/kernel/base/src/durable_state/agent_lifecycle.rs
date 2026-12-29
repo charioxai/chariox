@@ -94,7 +94,7 @@ mod told_answers;
 mod transition_log;
 mod transitions;
 mod types;
-pub use delivery::batch_woken_task;
+pub use delivery::{batch_woken_task, woken_task};
 pub use types::{DelegateGoneReason, ReplyOutcome};
 #[cfg(test)]
 mod wait_recheck_tests;
@@ -1320,10 +1320,33 @@ impl DurableKernelStateStore {
         work: Option<&str>,
     ) -> Result<Option<InboxEvent>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.front")?;
-        let row:Option<(i64,String,String,String)>=db.query_row(&format!("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND {OPEN_INBOX_PREDICATE} AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' AND NOT ({QUEUED_MESSAGE}) AND (?3 IS NULL OR {WORK_CORRELATED})) ELSE 1 END ORDER BY sequence LIMIT 1"),params![room,agent,work],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
+        let row:Option<(i64,String,String,String)>=db.query_row(&format!("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND {OPEN_INBOX_PREDICATE} AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') OR (json_extract(payload,'$.state')='pending' AND {WAKE_KIND} AND NOT ({QUEUED_MESSAGE}) AND (?3 IS NULL OR {WORK_CORRELATED})) ELSE 1 END ORDER BY sequence LIMIT 1"),params![room,agent,work],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
         row.map(|(seq, source, id, payload)| decode_inbox(seq, room, agent, &source, &id, &payload))
             .transpose()
     }
+    /// The next ordinary turn needs a cursor, never a job name in its instructions.
+    pub fn first_access_ended_notice(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<Option<u64>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.access_ended")?;
+        db.query_row(
+            &format!(
+                "SELECT sequence FROM agent_inbox WHERE room_id=?1 AND agent_id=?2
+                AND {OPEN_INBOX_PREDICATE} AND json_valid(payload)
+                AND json_extract(payload,'$.kind')='access_ended'
+                AND json_extract(payload,'$.state')='pending' ORDER BY sequence LIMIT 1"
+            ),
+            params![room, agent],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(sql)?
+        .map(|sequence| u64::try_from(sequence).map_err(|_| error("corrupt inbox sequence")))
+        .transpose()
+    }
+
     /// The messages waiting for their recipient's next turn (every agent of the room with `agent`
     /// `None`), oldest first: a pending message that is not urgent and that no inbox read has shown yet.
     pub fn agent_queued_messages(
@@ -1359,7 +1382,7 @@ impl DurableKernelStateStore {
         agent: &str,
     ) -> Result<Option<InboxEvent>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.urgent")?;
-        let row:Option<(i64,String,String,String)>=db.query_row(&format!("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND {OPEN_INBOX_PREDICATE} AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' AND json_extract(payload,'$.urgent')=1 AND json_extract(payload,'$.attempted_at_ms') IS NULL) ELSE 1 END ORDER BY CASE WHEN json_valid(payload) AND json_extract(payload,'$.state')='pending' THEN 1 ELSE 0 END,sequence LIMIT 1"),params![room,agent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
+        let row:Option<(i64,String,String,String)>=db.query_row(&format!("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND {OPEN_INBOX_PREDICATE} AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain') OR (json_extract(payload,'$.state')='pending' AND {WAKE_KIND} AND json_extract(payload,'$.urgent')=1 AND json_extract(payload,'$.attempted_at_ms') IS NULL) ELSE 1 END ORDER BY CASE WHEN json_valid(payload) AND json_extract(payload,'$.state')='pending' THEN 1 ELSE 0 END,sequence LIMIT 1"),params![room,agent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
         row.map(|(seq, source, id, payload)| decode_inbox(seq, room, agent, &source, &id, &payload))
             .transpose()
     }
@@ -1384,7 +1407,7 @@ impl DurableKernelStateStore {
         }
         let mut q = db
             .prepare(&format!(
-                "SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND json_valid(payload) AND json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' AND json_extract(payload,'$.urgent')=1 ORDER BY sequence LIMIT {INBOX_PAGE}"
+                "SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND json_valid(payload) AND json_extract(payload,'$.state')='pending' AND {WAKE_KIND} AND json_extract(payload,'$.urgent')=1 ORDER BY sequence LIMIT {INBOX_PAGE}"
             ))
             .map_err(sql)?;
         let rows = q
@@ -1425,7 +1448,7 @@ impl DurableKernelStateStore {
     /// Pending inbox rows, rather than task existence, own periodic delivery retries.
     pub fn agent_pending_inbox_recipients(&self) -> Result<Vec<(String, String)>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.pending_recipients")?;
-        let mut q = db.prepare(&format!("SELECT DISTINCT room_id,agent_id FROM agent_inbox WHERE room_id>'' AND {OPEN_INBOX_PREDICATE} AND json_valid(payload) AND json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' ORDER BY room_id,agent_id")).map_err(sql)?;
+        let mut q = db.prepare(&format!("SELECT DISTINCT room_id,agent_id FROM agent_inbox WHERE room_id>'' AND {OPEN_INBOX_PREDICATE} AND json_valid(payload) AND json_extract(payload,'$.state')='pending' AND {WAKE_KIND} ORDER BY room_id,agent_id")).map_err(sql)?;
         let rows = q
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(sql)?;
@@ -1478,6 +1501,25 @@ impl DurableKernelStateStore {
         let db = Connection::open(&self.path).unwrap();
         db.execute_batch(sql_text).unwrap();
     }
+    /// Includes attempts awaiting a receipt. A refused attempt clears both
+    /// identifiers. An accepted steer still matters after acknowledgement.
+    pub fn turn_has_inbox_steer(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &str,
+        run: &str,
+    ) -> Result<bool, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.turn_has_inbox_steer")?;
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2
+             AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.target_prompt_id') END=?3
+             AND json_extract(payload,'$.provider_run_id')=?4)",
+            params![room, agent, prompt, run],
+            |row| row.get(0),
+        ).map_err(sql)
+    }
+
     /// Steers into a leased turn whose outcome is still unconfirmed, as
     /// `(room, agent, steer id)`: a restart must ask their workers again.
     pub fn agent_unconfirmed_leased_steers(
@@ -1831,6 +1873,47 @@ impl DurableKernelStateStore {
         .collect()
     }
 
+    /// Open `child_decision` inbox rows for `interaction_id` across all holders and tenures
+    /// except `keep_occurrence` (if any).
+    pub fn open_child_decision_events_for_card(
+        &self,
+        interaction_id: &str,
+        keep_occurrence: Option<&str>,
+    ) -> Result<Vec<InboxEvent>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.inbox")?;
+        let mut q = db
+            .prepare_cached(&format!(
+                "SELECT sequence,room_id,agent_id,source_id,occurrence_id,payload \
+                 FROM agent_inbox \
+                 WHERE room_id>'' AND {OPEN_INBOX_PREDICATE} \
+                   AND json_valid(payload) \
+                   AND json_extract(payload,'$.kind')='child_decision' \
+                   AND json_extract(payload,'$.payload.interaction_id')=?1 \
+                   AND (?2 IS NULL OR occurrence_id<>?2) \
+                 ORDER BY sequence"
+            ))
+            .map_err(sql)?;
+        let rows = q
+            .query_map(params![interaction_id, keep_occurrence], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(sql)?;
+        rows.map(|r| {
+            let (seq, room, agent, source, id, payload) = r.map_err(sql)?;
+            #[cfg(any(test, feature = "test-support"))]
+            INBOX_ROWS_READ.with(|n| n.set(n.get() + 1));
+            decode_inbox(seq, &room, &agent, &source, &id, &payload)
+        })
+        .collect()
+    }
+
     /// Most recent inbox rows for an agent, newest first (bounded by `limit`).
     pub fn agent_inbox_recent(
         &self,
@@ -2040,7 +2123,7 @@ impl DurableKernelStateStore {
             .prepare_cached(&format!(
                 "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 \
                  AND {OPEN_INBOX_PREDICATE} AND json_valid(payload) \
-                 AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' \
+                 AND {WAKE_KIND} \
                  AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence))"
             ))
             .map_err(sql)?;
@@ -2107,6 +2190,7 @@ pub fn record_prompt_state_in(
         &state.agent_id,
         prompt.id(),
         prompt.inbox_wakes(),
+        prompt.a_guest_wrote(),
     )
     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
@@ -3102,6 +3186,11 @@ fn get_event(
     let (source,id,payload):(String,String,String)=tx.query_row("SELECT source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence=?3",params![room,agent,sql_integer(seq)?],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(sql)?;
     decode_inbox(sql_integer(seq)?, room, agent, &source, &id, &payload)
 }
+/// Owner cancellations and ended access are passive. Both wait for the next
+/// ordinary turn and must never start one or hold up an unrelated wake.
+const WAKE_KIND: &str =
+    "COALESCE(json_extract(payload,'$.kind'),'') NOT IN ('work_cancelled','access_ended')";
+
 /// SQL predicate: a message that waits for its recipient's next turn. It never starts a turn
 /// and never stands in front of the wakes behind it.
 const QUEUED_MESSAGE: &str = "json_extract(payload,'$.kind')='message' AND json_extract(payload,'$.state')='pending' AND COALESCE(json_extract(payload,'$.urgent'),0)=0";
@@ -3357,15 +3446,8 @@ pub fn finish_provider_event_submit(
         Outcome::Event(settled) => {
             let retired_refusal = settled.state == "expired" && state == "rejected";
             let refused = settled.state == "pending" || retired_refusal;
-            let notice_kind = (!retired_refusal).then(|| {
-                if state == "failed" {
-                    crate::history::RuntimeNoticeKind::Error
-                } else if matches!(settled.state.as_str(), "accepted" | "pending") {
-                    crate::history::RuntimeNoticeKind::Internal
-                } else {
-                    crate::history::RuntimeNoticeKind::Status
-                }
-            });
+            let notice_kind =
+                (!retired_refusal).then_some(crate::history::RuntimeNoticeKind::Internal);
             Ok(Some(EventSubmitReceipt {
                 steered,
                 stale: false,

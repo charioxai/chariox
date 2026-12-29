@@ -238,13 +238,12 @@ test("the prompt of a Room whose agents are all hidden says so, not that it has 
   assert.equal(input(shell).placeholder, "Agent hidden. Unhide it to write to it.")
 })
 
-test("moving between two Rooms that take no message, the prompt says why for the one in front", async t => {
+test("with no focused agent, an empty Room offers the first assistant and a hidden agent still needs unhiding", async t => {
   const kernel = new FakeKernel(id("k1"))
   kernel.hiddenIds.add("agent-1")
   kernel.emptyRoom = { id: "room-empty", alias: "Empty", pinned: true }
   const shell = await mount(t, { kernels: [kernel] })
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
-  // From the empty Desk: the prompt now keeps to the Room the person opened until they move.
   await shell.openRoom()
   const front = async (frame: string) => {
     await act(async () => shell.doc.querySelector(`[data-window-id='${frame}']`)!.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true, button: 0 })))
@@ -254,6 +253,33 @@ test("moving between two Rooms that take no message, the prompt says why for the
   const hidden = "Agent hidden. Unhide it to write to it."
   assert.equal(input(shell).placeholder, hidden)
   await shell.openRoom("room-empty")
-  assert.equal(await front("window-2"), "This Room has no agent yet. Add one to start.")
+  assert.equal(await front("window-2"), "Ask an assistant…")
+  assert.equal(shell.doc.querySelector("[data-prompt-bar]")?.getAttribute("data-composer-recipient"), "initial:k1")
+  assert.equal(input(shell).readOnly, false)
   assert.equal(await front("window-1"), hidden)
+})
+
+test("Undo returns focus to the last agent even when an empty Room is in front", async t => {
+  const kernel = new FakeKernel(id("k1"))
+  kernel.emptyRoom = { id: "room-empty", alias: "Empty", pinned: true }
+  const shell = await mount(t, { kernels: [kernel] })
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await shell.openRoom()
+  await shell.openRoom("room-empty")
+  assert.equal(input(shell).placeholder, "Message reviewer…")
+  await act(async () => {
+    shell.navigator.prompts.deleteAgentWithUndo({ kernelId: kernel.kernelId, sessionId: "room-1", agentId: "agent-1" })
+  })
+  assert.equal(input(shell).placeholder, "Ask an assistant…")
+  await shell.click("[data-action='undo-delete']")
+  assert.equal(input(shell).placeholder, "Message reviewer…")
+})
+
+test("an empty Room explains how to add an agent when the machine cannot create an assistant", async t => {
+  const kernel = new FakeKernel(id("k1"))
+  kernel.emptyRoom = { id: "room-empty", alias: "Empty", pinned: true }
+  const shell = await mount(t, { kernels: [kernel] })
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1040 }))
+  await shell.openRoom("room-empty")
+  assert.equal(input(shell).placeholder, "This Room has no agent yet. Add one to start.")
 })

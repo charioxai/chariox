@@ -1223,10 +1223,10 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     save_wake(tx, &wake)?;
                     retire_process_matches(tx, &mut wake)?;
                 } else {
-                    // Work the ended turn left running is the person's to stop without waking
+                    // Work a non-waiting turn left running is the person's to stop without waking
                     // the agent: the cancel is on the retained obligation before the source
                     // settles, so the settlement tells no one.
-                    if task.state == ExecutionState::Done {
+                    if task.state != ExecutionState::Waiting {
                         if let Some(o) = task
                             .obligations
                             .iter_mut()
@@ -1390,10 +1390,12 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     wait.clone()
                 }
                 _ => {
-                    // Row 1256: detached wakes (declared waits / recurring timers on a Done task)
-                    // project `wait_started_at_ms = wake.created_at_ms`; allow CancelOwnerWait to
-                    // cancel matching live detached wakes cleanly without rejecting with stale wait.
-                    if t.state == ExecutionState::Done && t.goal.is_none() {
+                    // Row 1256 / 2725: detached wakes (live timers/processes on any non-Waiting
+                    // task, matching `detached_wakes` in agent_liveness.rs) project
+                    // `wait_started_at_ms = wake.created_at_ms`; allow CancelOwnerWait to cancel
+                    // matching live detached wakes cleanly without rejecting with stale wait or
+                    // disturbing sub-agent/delegate obligations.
+                    if t.state != ExecutionState::Waiting && t.goal.is_none() {
                         let mut q = tx
                             .prepare(
                                 "SELECT payload FROM agent_wakes WHERE task_id=?1 ORDER BY rowid",
@@ -1412,13 +1414,21 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                             .filter(|w| {
                                 !terminal(w)
                                     && w.state != "cancelling"
+                                    && !matches!(w.kind.as_str(), "owner_wait" | "interaction")
                                     && w.created_at_ms == started_at_ms
                             })
                             .collect();
                         if !matching.is_empty() {
                             let now = crate::session::unix_epoch_ms();
                             for wake in &mut matching {
-                                if wake.kind == "process" {
+                                let physical = wake.state != "scheduled"
+                                    && (wake.kind == "process"
+                                        || (wake.kind == "job"
+                                            && super::leased_processes::read_wake_binding(
+                                                tx, &wake.id,
+                                            )?
+                                            .is_some()));
+                                if physical {
                                     wake.state = "cancelling".into();
                                     save_wake(tx, wake)?;
                                     retire_process_matches(tx, wake)?;
@@ -1436,7 +1446,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                                 if let Some(obligation) =
                                     t.obligations.iter_mut().find(|o| o.id == wake.id)
                                 {
-                                    if wake.kind == "process" {
+                                    if physical {
                                         obligation.dispatch_state = "cancel_requested".into();
                                     } else {
                                         obligation.status = "cancelled".into();

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Official Google Gemini Live (`BidiGenerateContent`) WebSocket codec and transport.
 //!
 //! Uses direct WebSocket JSON frames via `outbound_dial::connect_websocket` (zero

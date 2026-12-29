@@ -3,6 +3,7 @@
 export type { UsageLimitAction } from "@chariox/kernel-transport/agent-configuration"
 // An agent a provider usage limit stopped, as the kernel keeps it on the agent record (`usage_limit_stop`).
 import { providerAccountAdmissionBlocked, providerAccountProfilesForProvider } from "../launch/account-options.js"
+import { providerName } from "../provider-accounts/copy-wording.js"
 import type { ProviderAccountProfile } from "../provider-accounts/types.js"
 
 /** The kernel raises a stop's decision for clients that have no stripe; this client decides on its stripe, so it is never shown as a card. */
@@ -26,19 +27,30 @@ export interface RoomUsageLimit {
 const object = (value: unknown): Record<string, unknown> | null => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
 const text = (value: unknown): string => typeof value === "string" ? value : ""
 
+/** Account name shown to the person: the account's label from Settings, Accounts, or the provider's name when unnamed or "default". */
+export function usageLimitAccountLabel(limit: Pick<RoomUsageLimit, "provider" | "accountLabel">): string {
+  const label = limit.accountLabel.trim()
+  const provider = limit.provider.trim()
+  if (label && label.toLowerCase() !== "default" && label.toLowerCase() !== provider.toLowerCase()) return label
+  return provider ? providerName(provider) : "this provider"
+}
+
 export function readUsageLimit(value: unknown): RoomUsageLimit | undefined {
   const stop = object(value), state = object(stop?.state)
   if (!stop) return undefined
   const decision = state?.state === "asking" ? { state: "asking" } as const : state?.state === "declined" ? { state: "declined" } as const : state?.state === "armed" && typeof state.at_ms === "number" ? { state: "armed", atMs: state.at_ms } as const : undefined
   if (!decision) return undefined
-  return { promptId: text(stop.prompt_id), provider: text(stop.provider), accountProfile: text(stop.account_profile), accountLabel: text(stop.account_label), resumesAtMs: typeof stop.resumes_at_ms === "number" ? stop.resumes_at_ms : null, decision }
+  const provider = text(stop.provider)
+  const accountLabel = usageLimitAccountLabel({ provider, accountLabel: text(stop.account_label) })
+  return { promptId: text(stop.prompt_id), provider, accountProfile: text(stop.account_profile), accountLabel, resumesAtMs: typeof stop.resumes_at_ms === "number" ? stop.resumes_at_ms : null, decision }
 }
 
 /** What the stripe says. `time` writes a moment the way the client shows times: the person's own time zone and form. */
 export function usageLimitWording(limit: RoomUsageLimit, time: (atMs: number) => string, nowMs = Date.now()): string {
-  if (limit.decision.state === "armed" && limit.decision.atMs <= nowMs) return "Usage back: goes on soon"
+  if (limit.decision.state === "armed" && limit.decision.atMs <= nowMs) return "Trying again soon"
+  if (limit.decision.state === "armed" && limit.resumesAtMs !== limit.decision.atMs) return `Next try at ${time(limit.decision.atMs)}`
   if (limit.decision.state === "armed") return `Resets ${time(limit.decision.atMs)}`
-  if (limit.decision.state === "declined") return `Paused, left paused${limit.resumesAtMs === null || limit.resumesAtMs <= nowMs ? "" : `, resets ${time(limit.resumesAtMs)}`}: resume with \`agent resume\``
+  if (limit.decision.state === "declined") return limit.resumesAtMs === null || limit.resumesAtMs <= nowMs ? "Paused" : `Paused, resets ${time(limit.resumesAtMs)}`
   return `Paused, ${limit.accountLabel} hit its usage limit${limit.resumesAtMs === null ? "" : `, resets ${time(limit.resumesAtMs)}`}`
 }
 

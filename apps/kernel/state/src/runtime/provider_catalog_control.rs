@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::error::DaemonError;
 use crate::local::provider_requests::{
     load_provider_catalog, load_provider_catalog_for, provider_command_catalogs_response,

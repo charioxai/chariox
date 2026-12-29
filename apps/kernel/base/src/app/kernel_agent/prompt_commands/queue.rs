@@ -146,16 +146,12 @@ impl<'a> KernelAgentService<'a> {
             ) {
                 Ok(provider_run_id) => provider_run_id,
                 Err(error) => {
-                    self.app.record_notice(
+                    self.app.record_error_notice(
                         session_id,
                         None,
                         self.app.attachments.list_session_attachment_ids(session_id),
                         format!(
-                            "Deferred queued {}prompt `{}` because Chariox could not activate the provider run for agent `{}`: {}",
-                            if is_workflow_prompt { "workflow " } else { "" },
-                            peeked.id(),
-                            target_agent_id,
-                            error
+                            "Your message is still waiting; the provider could not start: {error}"
                         ),
                     );
                     return Ok(None);
@@ -241,14 +237,12 @@ impl<'a> KernelAgentService<'a> {
                     next.attachments(),
                 )
             {
-                self.app.record_notice(
+                self.app.record_error_notice(
                     session_id,
                     Some(&provider_run_id),
                     self.app.attachments.list_session_attachment_ids(session_id),
                     format!(
-                        "Skipped queued prompt `{}` after PTY delivery failure: {}",
-                        next.id(),
-                        error
+                        "A waiting message was skipped because it could not reach the agent: {error}"
                     ),
                 );
                 let cancelled = self

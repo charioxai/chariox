@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Keep capture and playback moving while the Phone Room agent listens or speaks.
 use super::agent_loop::{
     CallAgentSession, CallAudioSink, CallFuture, CallLoopEvent, DuplexCallRunSummary,

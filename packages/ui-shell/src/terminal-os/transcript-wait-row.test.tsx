@@ -6,7 +6,7 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { JSDOM } from "jsdom"
 import type { AgentRef, Navigator, RoomLiveness, RoomSession } from "@chariox/terminal-domain"
-import { PinnedWaitRow } from "./pane-activity.js"
+import { TranscriptWaitRow } from "./pane-activity.js"
 import { runningAgentsForDelete } from "./delete-agent-confirm.js"
 
 const store = <T,>(value: T) => ({ get: () => value, subscribe: () => () => {} })
@@ -19,14 +19,14 @@ async function waitingRow(t: test.TestContext, liveness: RoomLiveness): Promise<
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true })
   const root = createRoot(dom.window.document.getElementById("app")!)
   t.after(async () => { await act(async () => root.unmount()); dom.window.close() })
-  await act(async () => root.render(<PinnedWaitRow navigator={navigator} agent={agent} events={[]} liveness={liveness} session={session} />))
+  await act(async () => root.render(<TranscriptWaitRow navigator={navigator} agent={agent} events={[]} liveness={liveness} session={session} />))
   return dom.window.document.querySelector("[data-wait-row]")?.textContent ?? null
 }
 const minutesAgo = (minutes: number) => Date.now() - minutes * 60_000
 
 test("row 1282: the waiting row says a background command runs in the background", async t => {
   const row = await waitingRow(t, { stalled: false, events: [{ kind: "background_command", label: "command cargo test -p chariox-kernel", sinceMs: minutesAgo(12) }] })
-  assert.equal(row, "Waiting on cargo test -p chariox-kernel, in background (waiting 12 min)")
+  assert.equal(row, "Waiting for cargo test -p chariox-kernel, in background (12 min)")
 })
 
 test("row 1283: the waiting row names a tool call that has been silent for long, and only then", async t => {

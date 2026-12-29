@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 682: this kernel's presence source on the ordinary notification router. It belongs to the
 //! kernel's owner, not to a Room: the kernels this one sees are the owner's, so nobody else has it.
 use super::*;

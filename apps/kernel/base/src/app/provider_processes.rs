@@ -605,7 +605,8 @@ impl<'a> ProviderProcessTracker<'a> {
             .operational_history_store()
             .load_provider_tool_entries_for_run(run.session_id(), run.id())
             .is_ok_and(|entries| {
-                crate::app::background_calls(entries) == crate::app::BackgroundCalls::Running
+                !crate::app::live_running_background_calls(entries, &app.providers, run.id())
+                    .is_empty()
             });
         !has_background_calls
     }

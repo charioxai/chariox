@@ -1,15 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { Checkbox } from "../design-system/Checkbox.js"
 import { useEffect, useState } from "react"
 import type { AgentRef, ClientStorage, RoomStopTarget, StopScope } from "@chariox/terminal-domain"
 import { loadStopWithoutAsking, saveStopWithoutAsking } from "@chariox/terminal-os-model"
-import { ActionControl } from "./action-control.js"
-import { Overlay } from "./overlay.js"
-
-/** The kernel's labels already name each thing ("sub-agent reviewer"), so the list is them as they are. */
-export const stopConfirmationText = (agentName: string, ends: readonly RoomStopTarget[]): string =>
-  `Stop ${agentName}? It is waiting on ${ends.map(end => end.label).join(", ")}. These will stop too.`
+import { StopConfirmationDialog } from "./lazy-surfaces.js"
 
 /** The agent the popup asks about, as it was when it opened: its name, and the scope the person approves (the list it shows). */
 interface Asked { readonly agent: AgentRef; readonly name: string; readonly scope: StopScope }
@@ -47,16 +41,14 @@ export function useStopConfirmation(storage: ClientStorage, agent: AgentRef | nu
   const cancel = () => setAsking(null)
   const confirm = (asked: Asked) => { if (dontAsk) saveStopWithoutAsking(storage, true); cancel(); stopWithin(asked) }
   const confirmation = asking && sameAgent(agent, asking.agent) ? (
-    <Overlay label="Stop agent" className="app-popup window-close-popup" layer="app-popup-layer" onClose={cancel}>
-      <div className="app-popup-body" data-stop-confirmation>
-        <p>{stopConfirmationText(asking.name, asking.scope.ends)}</p>
-        <label className="machines-launch-check"><Checkbox data-action="stop-without-asking" checked={dontAsk} onChange={event => setDontAsk(event.target.checked)} /> Don't ask again</label>
-        <div className="work-editor-actions">
-          <ActionControl action="agent.wait_cancel"><button type="button" data-autofocus data-action="cancel-stop" onClick={cancel}>Cancel</button></ActionControl>
-          <ActionControl action="agent.wait_cancel"><button type="button" className="work-editor-save" data-action="confirm-stop" onClick={() => confirm(asking)}>Stop</button></ActionControl>
-        </div>
-      </div>
-    </Overlay>
+    <StopConfirmationDialog
+      name={asking.name}
+      ends={asking.scope.ends}
+      dontAsk={dontAsk}
+      onDontAskChange={setDontAsk}
+      onCancel={cancel}
+      onConfirm={() => confirm(asking)}
+    />
   ) : null
   return { press, confirmation }
 }

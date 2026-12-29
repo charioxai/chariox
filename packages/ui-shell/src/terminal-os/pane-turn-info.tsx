@@ -42,10 +42,11 @@ export const TurnMeta = memo(function TurnMeta({ children }: { readonly children
 })
 
 /** The line under a prompt: when it was sent and, once settled, how long it took; nothing of what the turn did, which shows in full below it. */
-export const PaneTurnInfo = memo(function PaneTurnInfo({ turn, steered = false, unconfirmedSteer = false, onEdit }: { readonly turn: SessionHistoryOutlineTurn; /** Whether this prompt was steered into a running turn (never show "worked for 0s"). */ readonly steered?: boolean; /** True when a turn-root steered prompt was followed by an unconfirmed-delivery note (omit both "delivered into turn" and "worked for 0s"). */ readonly unconfirmedSteer?: boolean; /** Puts the turn's prompt back into the Prompt bar. */ readonly onEdit?: () => void }) {
+export const PaneTurnInfo = memo(function PaneTurnInfo({ turn, steered = false, unconfirmedSteer = false, hideFailure = false, onEdit }: { readonly turn: SessionHistoryOutlineTurn; /** Whether this prompt was steered into a running turn (never show "worked for 0s"). */ readonly steered?: boolean; /** True when a turn-root steered prompt was followed by an unconfirmed-delivery note (omit both "delivered into turn" and "worked for 0s"). */ readonly unconfirmedSteer?: boolean; /** True when the turn's failure was superseded because work moved on (omit "failed after ..."). */ readonly hideFailure?: boolean; /** Puts the turn's prompt back into the Prompt bar. */ readonly onEdit?: () => void }) {
   const live = turn.lifecycle === "open"
   const sent = `sent at ${formatSentAt(turn.started_at_ms)}`
-  const settled = live || unconfirmedSteer ? "" : steered ? "delivered into turn" : settledText(turn)
+  const omitFailure = turn.lifecycle === "failed" && (hideFailure || turn.outcome?.kind === "usage_limit")
+  const settled = live || unconfirmedSteer || omitFailure ? "" : steered ? "delivered into turn" : settledText(turn)
   return <div className="ap-info">
     <div className="ap-meta">
       <ClockIcon />

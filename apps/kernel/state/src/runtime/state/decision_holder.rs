@@ -137,17 +137,25 @@ impl KernelRuntimeOwnedState {
         )
     }
 
-    /// Whether `ancestor` may hold a decision now: it is alive, not stopped, not past its deadline,
-    /// not itself waiting for the user, and can make the decision using its own authority.
+    /// A child can ask its assistant a question while the assistant waits for
+    /// a separate answer. This does not grant authority over other Rooms' cards.
     pub fn ancestor_can_hold(
         &self,
         rooms: &crate::session::SessionService,
         ancestor: &crate::agent::AgentInstance,
-        turn_recovery: bool,
+        child_decision: Option<&crate::session::RuntimeInteraction>,
     ) -> bool {
         let Ok(session) = rooms.get_session(ancestor.session_id()) else {
             return false;
         };
+        let turn_recovery =
+            child_decision.is_some_and(super::provider_stall::is_provider_stall_decision);
+        let assistant_question = session.is_assistant_agent(ancestor)
+            && child_decision.is_some_and(|card| {
+                super::agent_task_owner_interactions::is_blocked_task_decision(card.id())
+                    || (card.agent_id().is_some()
+                        && card.kind() == crate::session::RuntimeInteractionKind::Choice)
+            });
         if ancestor.archived()
             || session.status() == crate::session::SessionStatus::Ended
             // A stalled-turn decision uses the parent's existing control of child turns.
@@ -156,9 +164,7 @@ impl KernelRuntimeOwnedState {
                     .decision_execution_config(rooms, &session, ancestor)
                     .permission_level
                     == AgentPermissionLevel::Required)
-            || session
-                .active_interaction_for_agent(ancestor.id())
-                .is_some()
+            || (!assistant_question && session.active_interaction_for_agent(ancestor.id()).is_some())
         {
             return false;
         }
@@ -175,9 +181,18 @@ impl KernelRuntimeOwnedState {
             .durable_state_store
             .agent_tasks(Some(session.id()), Some(ancestor.id()))
             .ok()
-            .and_then(|tasks| tasks.last().map(|task| task.state.clone()))
-            .is_some_and(|state| {
-                matches!(state, ExecutionState::Cancelled | ExecutionState::Blocked)
+            .and_then(|mut tasks| tasks.pop())
+            .is_some_and(|task| match task.state {
+                ExecutionState::Cancelled => true,
+                ExecutionState::Blocked if assistant_question => {
+                    let id = super::agent_task_owner_interactions::question_card_id(&task);
+                    !session
+                        .active_interactions()
+                        .iter()
+                        .any(|card| card.id() == id)
+                }
+                ExecutionState::Blocked => true,
+                _ => false,
             });
         !past_deadline && !ended
     }
@@ -204,12 +219,7 @@ impl KernelRuntimeOwnedState {
         ancestors(start, &agents)
             .into_iter()
             .find(|ancestor| {
-                accepts(ancestor)
-                    && self.ancestor_can_hold(
-                        rooms,
-                        ancestor,
-                        super::provider_stall::is_provider_stall_decision(interaction),
-                    )
+                accepts(ancestor) && self.ancestor_can_hold(rooms, ancestor, Some(interaction))
             })
             .map_or(DecisionHolder::User, |ancestor| {
                 DecisionHolder::Agent(ancestor.id().to_owned())
@@ -300,17 +310,42 @@ impl KernelRuntimeOwnedState {
             Ok(events) => events,
             Err(error) => return log_withdraw_failure(interaction_id, &error),
         };
+        self.withdraw_child_decision_event_rows(interaction_id, events);
+    }
+
+    /// Reconciles every open `child_decision` row for `interaction_id` across all earlier tenures
+    /// and previous holders, keeping only `keep_occurrence` (if any).
+    pub fn withdraw_stale_child_decision_events(
+        &self,
+        interaction_id: &str,
+        keep_occurrence: Option<&str>,
+    ) {
+        let events = match self
+            .durable_state_store
+            .open_child_decision_events_for_card(interaction_id, keep_occurrence)
+        {
+            Ok(events) => events,
+            Err(error) => return log_withdraw_failure(interaction_id, &error),
+        };
+        self.withdraw_child_decision_event_rows(interaction_id, events);
+    }
+
+    fn withdraw_child_decision_event_rows(
+        &self,
+        interaction_id: &str,
+        events: Vec<ledger::InboxEvent>,
+    ) {
         for event in events {
             let operation = match event.state.as_str() {
                 "pending" => Operation::Expire {
-                    room: session_id.into(),
-                    agent: holder.into(),
+                    room: event.room_id,
+                    agent: event.agent_id,
                     sequence: event.sequence,
                 },
                 "expired" | "handled" | "submitting" | "uncertain" | "blocked" => continue,
                 _ => Operation::Ack {
-                    room: session_id.into(),
-                    agent: holder.into(),
+                    room: event.room_id,
+                    agent: event.agent_id,
                     sequence: event.sequence,
                     handled: true,
                     now: crate::session::unix_epoch_ms(),
@@ -338,8 +373,9 @@ impl KernelRuntimeOwnedState {
         )
     }
 
-    /// The decisions `holder` already had: its event for the current tenure is no longer
-    /// waiting to be delivered (a turn that never read a steered event gives it back as pending).
+    /// The decisions `holder` already had: its event for the current tenure is recorded and no
+    /// longer waiting to be delivered (a turn that never read a steered event gives it back as
+    /// pending, and an in-flight or not-yet-recorded event has not reached the holder yet).
     fn decisions_seen_by(&self, session_id: &str, holder: &str) -> Vec<String> {
         let held = self
             .pending_interactions
@@ -353,18 +389,22 @@ impl KernelRuntimeOwnedState {
                 // An unreadable inbox must not keep the decision from the user.
                 self.child_decision_events(session_id, holder, *tenure, id)
                     .map_or(true, |events| {
-                        !events.iter().any(|event| event.state == "pending")
+                        !events.is_empty()
+                            && !events.iter().any(|event| {
+                                matches!(event.state.as_str(), "pending" | "submitting")
+                            })
                     })
             })
             .map(|(id, _)| id)
             .collect()
     }
 
-    /// Whether `id`'s event for this tenure reached a running task of `agent` other than the
-    /// `settled` one: that task was handed the decision, so another task of the agent ending
-    /// (a long-lived waiting task parking again) does not take it away.
+    /// Whether `id`'s event for this tenure reached a running task or newly started active turn
+    /// of `agent` other than the `settled` one: that turn was handed the decision, so another task
+    /// of the agent ending does not take it away.
     fn handed_to_another_running_task(
         &self,
+        sessions: &crate::session::SessionService,
         session_id: &str,
         agent: &str,
         settled: &str,
@@ -381,38 +421,150 @@ impl KernelRuntimeOwnedState {
         else {
             return false;
         };
+        let active_prompt = sessions.get_session(session_id).ok().and_then(|session| {
+            self.prompt_state_owner
+                .active_prompt_for_agent(&session, agent)
+                .map(|prompt| prompt.id().to_owned())
+        });
         events
             .iter()
             .filter(|event| event.state != "pending")
             .filter_map(|event| event.target_prompt_id.as_ref().or(event.prompt_id.as_ref()))
             .any(|prompt| {
-                tasks.iter().any(|task| {
-                    task.task_id != settled
-                        && task.state == ExecutionState::Working
-                        && (&task.prompt_id == prompt
-                            || task.pending_prompt_id.as_ref() == Some(prompt))
-                })
+                (active_prompt.as_deref() == Some(prompt.as_str())
+                    && !tasks.iter().any(|task| {
+                        task.task_id == settled
+                            && (&task.prompt_id == prompt
+                                || task.pending_prompt_id.as_ref() == Some(prompt))
+                    }))
+                    || tasks.iter().any(|task| {
+                        task.task_id != settled
+                            && task.state == ExecutionState::Working
+                            && (&task.prompt_id == prompt
+                                || task.pending_prompt_id.as_ref() == Some(prompt))
+                    })
             })
     }
 
-    /// Withdraws the holder's event once the decision is no longer pending.
+    /// Row 2760: when `agent` finishes a normal `Done` turn (`prompt`), any held decision whose
+    /// `child_decision` event is still pending stays with `agent`, and any held decision that was
+    /// only steered into that ending turn (never given a turn of its own) is re-queued for
+    /// `agent`'s next turn (deferred from steering so it waits for an idle turn and cannot loop).
+    /// Returns pending `child_decision` sequences that should wake `agent`'s next turn.
+    fn requeue_decisions_steered_into_ended_turn(
+        &self,
+        holder_room: &str,
+        agent: &str,
+        settled: &str,
+        prompt: &str,
+    ) -> Result<Vec<u64>, DaemonError> {
+        let _mutation =
+            self.pending_interactions
+                .mutation
+                .lock()
+                .map_err(|_| DaemonError::LocalTransport {
+                    operation: "runtime interaction",
+                    message: "Interaction store is unavailable".into(),
+                })?;
+        let mut wake = Vec::new();
+        for id in self.decisions_held_by(agent) {
+            let Some(pending) = self.pending_interactions.write().get(&id).cloned() else {
+                continue;
+            };
+            if pending.holder != DecisionHolder::Agent(agent.to_owned()) {
+                continue;
+            }
+            let Ok(events) =
+                self.child_decision_events(holder_room, agent, pending.holder_tenure, &id)
+            else {
+                continue;
+            };
+            let mut has_pending = false;
+            for event in &events {
+                if event.state == "pending" {
+                    wake.push(event.sequence);
+                    has_pending = true;
+                }
+            }
+            if has_pending {
+                if pending.holder_tenure > 0 {
+                    let keep = child_decision_occurrence(&id, agent, pending.holder_tenure);
+                    self.withdraw_stale_child_decision_events(&id, Some(&keep));
+                }
+                continue;
+            }
+            if events.iter().any(|event| event.state == "submitting") {
+                continue;
+            }
+            // Only recover a missing event when `holder_tenure > 0` (meaning `hand_decision_to`
+            // already raised tenure in a prior attempt and `Occur` failed). An unhanded async
+            // question registered at tenure 0 has not run `hand_on_decision_at_raise` yet and
+            // must not be given a tenure-0 event alongside the tenure-1 event `arm()` creates.
+            let missing_event = events.is_empty() && pending.holder_tenure > 0;
+            let steered_into_ended_turn = !missing_event
+                && events.iter().any(|event| {
+                    event.state == "accepted" && event.target_prompt_id.as_deref() == Some(prompt)
+                });
+            if !missing_event && !steered_into_ended_turn {
+                continue;
+            }
+            let (handed_elsewhere, can_still_hold) = {
+                let sessions = self.session_store.write();
+                let handed_elsewhere = self.handed_to_another_running_task(
+                    &sessions,
+                    holder_room,
+                    agent,
+                    settled,
+                    &id,
+                    pending.holder_tenure,
+                );
+                let can_still_hold = !handed_elsewhere
+                    && sessions
+                        .get_session(&pending.session_id)
+                        .ok()
+                        .and_then(|session| {
+                            session
+                                .active_interactions()
+                                .iter()
+                                .find(|interaction| interaction.id() == id)
+                                .map(|interaction| {
+                                    self.holder_may_answer(&sessions, &pending, interaction, agent)
+                                })
+                        })
+                        .unwrap_or(false);
+                (handed_elsewhere, can_still_hold)
+            };
+            if handed_elsewhere || !can_still_hold {
+                continue;
+            }
+            let current_tenure = if missing_event {
+                pending.holder_tenure
+            } else {
+                let holder = DecisionHolder::Agent(agent.to_owned());
+                self.hand_decision_to(&pending.session_id, &id, &holder)?;
+                pending.holder_tenure + 1
+            };
+            if let Some((_, _, stored)) =
+                self.record_child_decision_event_inner(&pending.session_id, &id, true)?
+            {
+                if stored.state == "pending" {
+                    wake.push(stored.sequence);
+                }
+            }
+            let keep = child_decision_occurrence(&id, agent, current_tenure);
+            self.withdraw_stale_child_decision_events(&id, Some(&keep));
+        }
+        Ok(wake)
+    }
+
+    /// Withdraws all open `child_decision` events for `interaction_id` once the decision is no
+    /// longer pending (including any earlier-tenure occurrence that survived a prior Ack failure).
     pub fn withdraw_settled_child_decision(
         &self,
         interaction_id: &str,
-        pending: &PendingInteraction,
+        _pending: &PendingInteraction,
     ) {
-        let DecisionHolder::Agent(holder) = &pending.holder else {
-            return;
-        };
-        let Ok(agent) = self.agent_store.get_agent(holder) else {
-            return;
-        };
-        self.withdraw_child_decision_event(
-            agent.session_id(),
-            holder,
-            pending.holder_tenure,
-            interaction_id,
-        );
+        self.withdraw_stale_child_decision_events(interaction_id, None);
     }
 
     /// Moves every decision `agent` holds to the next holder above it, at once and without a
@@ -443,6 +595,7 @@ impl KernelRuntimeOwnedState {
             };
             if settled.is_some_and(|task| {
                 self.handed_to_another_running_task(
+                    &sessions,
                     holder_room,
                     agent,
                     task,
@@ -636,7 +789,7 @@ fn log_withdraw_failure(interaction_id: &str, error: &DaemonError) {
 
 /// One event per holder tenure: the same holder announced again is one event, a holder that
 /// gets the decision back after another one held it is a new one.
-fn child_decision_occurrence(interaction_id: &str, holder: &str, tenure: u32) -> String {
+pub(crate) fn child_decision_occurrence(interaction_id: &str, holder: &str, tenure: u32) -> String {
     format!("child-decision-{interaction_id}-{holder}-{tenure}")
 }
 
@@ -701,6 +854,20 @@ impl KernelRuntimeOwnedState {
         session_id: &str,
         interaction_id: &str,
     ) -> Result<Option<(String, String)>, DaemonError> {
+        Ok(self
+            .record_child_decision_event_inner(session_id, interaction_id, false)?
+            .map(|(room, holder, _)| (room, holder)))
+    }
+
+    /// Inserts the holder's `child_decision` event for its current tenure. When `defer_steer` is
+    /// true, `attempted_at_ms` is populated before `Operation::Occur` so the row is pending and
+    /// deferred from its very first visible write (never steerable into an active/ending turn).
+    fn record_child_decision_event_inner(
+        &self,
+        session_id: &str,
+        interaction_id: &str,
+        defer_steer: bool,
+    ) -> Result<Option<(String, String, ledger::InboxEvent)>, DaemonError> {
         let Some(pending) = self
             .pending_interactions
             .write()
@@ -770,18 +937,16 @@ impl KernelRuntimeOwnedState {
             payload,
         );
         event.urgent = true;
-        self.durable_state_store
-            .agent_lifecycle(Operation::Occur(event))?;
-        Ok(Some((holder_room, holder)))
-    }
-
-    /// Whether `agent`'s last turn ended or parked on its sources: no turn of it is running.
-    fn turn_is_settled(&self, session_id: &str, agent: &str) -> bool {
-        self.durable_state_store
-            .agent_tasks(Some(session_id), Some(agent))
-            .ok()
-            .and_then(|tasks| tasks.last().map(|task| task.state.clone()))
-            .is_some_and(|state| matches!(state, ExecutionState::Waiting | ExecutionState::Done))
+        if defer_steer {
+            event.attempted_at_ms = Some(crate::session::unix_epoch_ms());
+        }
+        let ledger::Outcome::Event(stored) = self
+            .durable_state_store
+            .agent_lifecycle(Operation::Occur(event))?
+        else {
+            unreachable!();
+        };
+        Ok(Some((holder_room, holder, stored)))
     }
 
     /// Hands the decision to `holder` for a new tenure. The holder is stored first: a pass to the
@@ -850,10 +1015,9 @@ impl KernelRuntimeOwnedState {
     }
 
     /// A question that does not block its turn is registered, when asked and again after a
-    /// restart, with its holder at raise, which may be parked or ended. It goes to the nearest
-    /// ancestor of the asker that may hold it and whose turn is not parked or ended, told with
-    /// the event of its new tenure (the same event when a restart hands it to the same holder),
-    /// else to the user's card in the top panel. A decision the user holds, or one already
+    /// restart, with its holder at raise. It goes to the nearest eligible ancestor of the asker
+    /// (including one between turns or parked, whose next turn the urgent `child_decision` event
+    /// wakes), else to the user's card in the top panel. A decision the user holds, or one already
     /// handed on, stays as it is.
     pub fn hand_on_decision_at_raise(
         &self,
@@ -876,7 +1040,31 @@ impl KernelRuntimeOwnedState {
         else {
             return Ok(());
         };
-        if pending.holder == DecisionHolder::User || pending.holder_tenure > 0 {
+        if pending.holder == DecisionHolder::User {
+            self.withdraw_stale_child_decision_events(interaction_id, None);
+            return Ok(());
+        }
+        if pending.holder_tenure > 0 {
+            let DecisionHolder::Agent(holder) = &pending.holder else {
+                return Ok(());
+            };
+            let holder_room = self.agent_store.get_agent(holder)?.session_id().to_owned();
+            let events = self.child_decision_events(
+                &holder_room,
+                holder,
+                pending.holder_tenure,
+                interaction_id,
+            )?;
+            if events.is_empty() {
+                // A crash or failed write after `hand_decision_to` raised tenure left no inbox row
+                // for this tenure. Repair it deferred under the interaction mutation lock so
+                // startup and idle delivery wake the holder.
+                let _ = self.record_child_decision_event_inner(session_id, interaction_id, true)?;
+            }
+            // Always reconcile every earlier open row for this card (across all earlier tenures
+            // and previous holders), even when the current tenure's row already exists.
+            let keep = child_decision_occurrence(interaction_id, holder, pending.holder_tenure);
+            self.withdraw_stale_child_decision_events(interaction_id, Some(&keep));
             return Ok(());
         }
         let mut sessions = self.session_store.write();
@@ -889,17 +1077,15 @@ impl KernelRuntimeOwnedState {
         else {
             return Ok(());
         };
-        let holder = subject_agent(&interaction).map_or(DecisionHolder::User, |asker| {
-            self.eligible_holder(&sessions, &pending, &interaction, asker, |ancestor| {
-                !self.turn_is_settled(ancestor.session_id(), ancestor.id())
-            })
-        });
+        let holder = self.decision_holder_at_raise(&sessions, &pending, &interaction);
         self.hand_decision_to(session_id, interaction_id, &holder)?;
-        if holder != DecisionHolder::User {
+        if let DecisionHolder::Agent(agent_id) = &holder {
             drop(sessions);
-            return self
-                .record_child_decision_event(session_id, interaction_id)
-                .map(|_| ());
+            self.record_child_decision_event(session_id, interaction_id)?;
+            let keep =
+                child_decision_occurrence(interaction_id, agent_id, pending.holder_tenure + 1);
+            self.withdraw_stale_child_decision_events(interaction_id, Some(&keep));
+            return Ok(());
         }
         let shown = self.decision_shown_in(session_id, &interaction);
         session.show_interaction_in(interaction_id, shown.clone());
@@ -912,6 +1098,7 @@ impl KernelRuntimeOwnedState {
         )?;
         sessions.restore_session(session);
         drop(sessions);
+        self.withdraw_stale_child_decision_events(interaction_id, None);
         self.session_snapshot(session_id)?;
         self.terminal_stream
             .notify_terminal_projection_change(session_id);
@@ -969,6 +1156,32 @@ impl KernelRuntimeState {
         self.move_decisions_up_matching(session_id, agent, None, settled)
             .await
             .map(|_| ())
+    }
+
+    /// `agent` finished a normal turn (`Done`): decisions that arrived while the turn was ending
+    /// (pending or steered into that ending turn without getting a turn of their own) stay with
+    /// `agent` and wake its next turn; only decisions that already had their own turn move up.
+    pub async fn settle_done_turn_decisions(
+        &self,
+        session_id: &str,
+        agent: &str,
+        settled: &str,
+        prompt: &str,
+    ) -> Result<(), DaemonError> {
+        let wake = self
+            .owned
+            .requeue_decisions_steered_into_ended_turn(session_id, agent, settled, prompt)?;
+        self.move_seen_decisions_up(session_id, agent, Some(settled))
+            .await?;
+        if let Some(&sequence) = wake.first() {
+            drop(self.spawn_agent_inbox_delivery(
+                session_id.to_owned(),
+                agent.to_owned(),
+                sequence,
+            ));
+            self.schedule_agent_lifecycle_sweep();
+        }
+        Ok(())
     }
 
     /// `agent` yielded: it runs again only when one of its sources fires, so a decision it already

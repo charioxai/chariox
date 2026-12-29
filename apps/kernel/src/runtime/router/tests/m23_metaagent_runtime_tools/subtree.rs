@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-09 / MP-10 / MP-11 A2: a parent controls everything below it, with no /sudo,
 // and nobody else. Tree: a -> {b -> {d}, s}; peer p has no parent; q lives in another room.
 use super::*;

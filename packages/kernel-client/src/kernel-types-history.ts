@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
 import type { TurnOutcome } from "./kernel-types-runtime.js"
 
 export type SessionHistoryPageEntry = {

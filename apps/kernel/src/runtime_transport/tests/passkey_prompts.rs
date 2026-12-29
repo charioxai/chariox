@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Protocol 403 over live websockets: one critical approval is a popup on two
 //! terminals, one attached to its session and one in the Room list. The
 //! first correct answer closes it on both, a later answer is told it was

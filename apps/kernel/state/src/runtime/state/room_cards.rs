@@ -63,7 +63,7 @@ impl KernelRuntimeOwnedState {
                 ));
             }
         }
-        if !self.ancestor_can_hold(rooms, caller, false) {
+        if !self.ancestor_can_hold(rooms, caller, None) {
             return Err(denied(
                 "your current authority requires the owner's answer to this card",
             ));

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08 / MP-10 / MP-11: current-turn instruction tools share the home catalog and permission policy.
 use super::*;
 use crate::skill::v2::{SkillCatalogMutation, SkillsV2Request};

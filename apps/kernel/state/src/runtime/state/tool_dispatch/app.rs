@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! App operations join the existing authenticated runtime MCP. A saved binding
 //! grants no process, catalog, filesystem path or alternate provider endpoint.
 

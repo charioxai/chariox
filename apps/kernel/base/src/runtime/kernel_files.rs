@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! File access on this machine for the kernel file requests (External Agents v2).
 //!
 //! The kernel runs as an OS user and can touch what that user can: these

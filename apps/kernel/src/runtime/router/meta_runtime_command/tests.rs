@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::request::{meta_extension_import_request, meta_slice_request};
 use super::spawn_args::parse_meta_agent_spawn_args;
 use super::*;

@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
+import { clearProviderRegistry, registeredProviders, setProviderRegistry } from "../launch/provider-catalog.js"
 import type { ProviderAccountProfile } from "../provider-accounts/types.js"
 import { readRoomSnapshot } from "./room-state.js"
-import { isStripeUsageLimitCard, readUsageLimit, usageLimitAlternatives, usageLimitWording, type RoomUsageLimit } from "./usage-limit-stop.js"
+import { isStripeUsageLimitCard, readUsageLimit, usageLimitAccountLabel, usageLimitAlternatives, usageLimitWording, type RoomUsageLimit } from "./usage-limit-stop.js"
 
 const stop = (state: unknown, extra: Record<string, unknown> = {}) => ({ prompt_id: "p1", provider: "codex", account_profile: "work", account_label: "Work", stopped_at_ms: 1_000, resumes_at_ms: Date.UTC(2026, 10, 15, 14, 5), state, ...extra })
 const snapshot = (usage_limit_stop?: unknown) => ({ SessionState: { session: { id: "r", alias: "Room", agents: [{ id: "a", alias: "one", provider: "codex", model: "gpt-0-demo", ...(usage_limit_stop === undefined ? {} : { usage_limit_stop }) }] }, agent_activity: { a: {} } } })
@@ -30,10 +31,14 @@ test("the row says paused and when usage resets, in the time form the client giv
   assert.equal(usageLimitWording(limit({ state: "asking" }, 5), time), "Paused, Work hit its usage limit, resets <5>")
   assert.equal(usageLimitWording(limit({ state: "asking" }, null), time), "Paused, Work hit its usage limit")
   const at = Date.UTC(2026, 10, 16, 0, 7)
-  assert.equal(usageLimitWording(limit({ state: "armed", atMs: at }), time, at - 1), `Resets <${at}>`)
-  assert.equal(usageLimitWording(limit({ state: "armed", atMs: at }), time, at), "Usage back: goes on soon", "an account renewed early shows no old date")
-  assert.equal(usageLimitWording(limit({ state: "declined" }), time, at), "Paused, left paused: resume with `agent resume`")
-  assert.equal(usageLimitWording(limit({ state: "declined" }, at), time, at - 1), `Paused, left paused, resets <${at}>: resume with \`agent resume\``, "the turn itself no longer says when")
+  assert.equal(usageLimitWording(limit({ state: "armed", atMs: at }, at), time, at - 1), `Resets <${at}>`)
+  assert.equal(usageLimitWording(limit({ state: "armed", atMs: at }, null), time, at - 1), `Next try at <${at}>`)
+  assert.equal(usageLimitWording(limit({ state: "armed", atMs: at }, at - 100), time, at - 1), `Next try at <${at}>`)
+  for (const reset of [null, at - 100, at, at + 100]) {
+    assert.equal(usageLimitWording(limit({ state: "armed", atMs: at }, reset), time, at), "Trying again soon", "a due attempt alone does not confirm capacity")
+  }
+  assert.equal(usageLimitWording(limit({ state: "declined" }), time, at), "Paused")
+  assert.equal(usageLimitWording(limit({ state: "declined" }, at), time, at - 1), `Paused, resets <${at}>`, "the turn itself no longer says when")
 })
 
 const profile = (profile_id: string, label: string, extra: Partial<ProviderAccountProfile> = {}): ProviderAccountProfile => ({ owner_user_id: "u", provider: "codex", profile_id, label, origin: "linked", is_default: false, auth_state: "authenticated", ...extra })
@@ -61,4 +66,20 @@ test("a usage stop stays in its existing paused status without an automatic rese
   assert.deepEqual(atStop.decisions.map(decision => decision.id), [], "the decision the stripe carries is not a second card")
   assert.equal(isStripeUsageLimitCard("usage-limit-a-1000-0"), true)
   assert.deepEqual(atStop.agents[0]!.usageLimit, limit({ state: "asking" }))
+})
+
+test("row 3003: unnamed or 'default' account label falls back to the provider display name", t => {
+  const previous = registeredProviders()
+  t.after(() => { if (previous.length === 0) clearProviderRegistry(); else setProviderRegistry(previous) })
+  setProviderRegistry([
+    { id: "claude", display_name: "Claude", backends: [], hosts_third_party_models: false },
+    { id: "codex", display_name: "Codex", backends: [], hosts_third_party_models: false },
+  ])
+  assert.equal(usageLimitAccountLabel({ provider: "claude", accountLabel: "default" }), "Claude")
+  assert.equal(usageLimitAccountLabel({ provider: "claude", accountLabel: "Default" }), "Claude")
+  assert.equal(usageLimitAccountLabel({ provider: "claude", accountLabel: "" }), "Claude")
+  assert.equal(usageLimitAccountLabel({ provider: "codex", accountLabel: "default" }), "Codex")
+  assert.equal(usageLimitAccountLabel({ provider: "claude", accountLabel: "Work" }), "Work")
+  assert.equal(readUsageLimit(stop({ state: "asking" }, { provider: "claude", account_profile: "default", account_label: "default" }))?.accountLabel, "Claude")
+  assert.equal(readUsageLimit(stop({ state: "asking" }, { provider: "claude", account_profile: "default", account_label: "" }))?.accountLabel, "Claude")
 })
