@@ -45,7 +45,25 @@ class OwnColours {
 }
 const inWorker=typeof WorkerGlobalScope!=='undefined'&&globalThis instanceof WorkerGlobalScope;
 if(inWorker){
- const channels=new Map();let writer=null,offscreen=null,offscreenCtx=null,writing=Promise.resolve(),lastTimestamp=0,lastSinkFrame=null,lastWriteAt=-Infinity;
+ const channels=new Map();let writer=null,offscreen=null,offscreenCtx=null,padCanvas=null,padCtx=null,writing=Promise.resolve(),lastTimestamp=0,lastSinkFrame=null,lastWriteAt=-Infinity;
+ // Row 3030: pad cropped unlayered region frames onto a full-slot OffscreenCanvas inside the worker
+ // so originalVideo stays in DOM stacking order (controls/subtitles/menus/cookie banners above it)
+ // without a main-thread blit or any page-style mutation.
+ const padForSink=(frame,pad)=>{
+  if(!pad||typeof OffscreenCanvas!=='function'||typeof VideoFrame!=='function')return frame;
+  const {slotWidth,slotHeight,x,y,cssWidth,cssHeight}=pad;
+  if(![slotWidth,slotHeight,x,y,cssWidth,cssHeight].every(Number.isFinite)||slotWidth<=0||slotHeight<=0||cssWidth<=0||cssHeight<=0)return frame;
+  const sx=frame.displayWidth/cssWidth,sy=frame.displayHeight/cssHeight;
+  const pw=Math.max(2,Math.round(slotWidth*sx)),ph=Math.max(2,Math.round(slotHeight*sy));
+  if(pw>8192||ph>8192||pw*ph>16_777_216)return frame;
+  const px=Math.max(0,Math.round(x*sx)),py=Math.max(0,Math.round(y*sy));
+  if(px+frame.displayWidth>pw+1||py+frame.displayHeight>ph+1)return frame;
+  if(!padCanvas||padCanvas.width!==pw||padCanvas.height!==ph){padCanvas=new OffscreenCanvas(pw,ph);padCtx=padCanvas.getContext('2d');}
+  if(!padCtx)return frame;
+  padCtx.clearRect(0,0,pw,ph);
+  padCtx.drawImage(frame,px,py,frame.displayWidth,frame.displayHeight);
+  return new VideoFrame(padCanvas,{timestamp:frame.timestamp});
+ };
  const recentWrites=[];
  // Row 3030: bounded 1-refresh vsync guard for OffscreenCanvas during sustained motion. Sparse
  // updates (typing, clicks, handover reveal) draw immediately; sustained motion waits at most one
@@ -95,7 +113,7 @@ if(inWorker){
  self.onmessage=({data})=>{
   if(data.op==='hidden'){hidden=data.hidden===true;if(hidden)wakeVsync();else rafStopped=false;return;}
   if(data.op==='sink'){lastSinkFrame?.close();lastSinkFrame=null;lastWriteAt=-Infinity;recentWrites.length=0;offscreen=null;offscreenCtx=null;writer=data.writable.getWriter();wakeVsync();return;}
-  if(data.op==='canvas'){lastSinkFrame?.close();lastSinkFrame=null;lastWriteAt=-Infinity;recentWrites.length=0;writer=null;offscreen=data.canvas??null;offscreenCtx=offscreen?offscreen.getContext('2d',data.options??{alpha:false}):null;wakeVsync();return;}
+  if(data.op==='canvas'){lastSinkFrame?.close();lastSinkFrame=null;lastWriteAt=-Infinity;recentWrites.length=0;writer=null;padCanvas=null;padCtx=null;offscreen=data.canvas??null;offscreenCtx=offscreen?offscreen.getContext('2d',data.options??{alpha:false}):null;wakeVsync();return;}
   if(data.op==='front'){
    if(data.canvas){
     front=data.canvas.getContext('2d');
@@ -185,14 +203,19 @@ if(inWorker){
           if(channels.get(channel)!==current)return;
          }
          lastSinkFrame?.close();lastSinkFrame=frame.clone();
-         await writer.ready;await writer.write(frame);writtenAt=now();
+         const out=padForSink(frame,job.pad);
+         try{await writer.ready;await writer.write(out);writtenAt=now();}
+         finally{if(out!==frame)out.close();}
          lastWriteAt=mono();recentWrites.push(lastWriteAt);if(recentWrites.length>6)recentWrites.shift();
          if(channels.get(channel)!==current)return;
          current.pending.delete(timestamp);
          self.postMessage({id:job.id,frame:null,decodedAt,writtenAt,timestamp});
          return;
         }
-        image=frame.clone();await writer.ready;await writer.write(frame);writtenAt=now();
+        image=frame.clone();
+        const out=padForSink(frame,job.pad);
+        try{await writer.ready;await writer.write(out);writtenAt=now();}
+        finally{if(out!==frame)out.close();}
        }
        if(channels.get(channel)!==current){image.close();return;}
        current.pending.delete(timestamp);
@@ -239,12 +262,12 @@ export class WorkerVideoDecoder {
    try{this.worker.postMessage({op:'last',id});}catch{clearTimeout(timer);this.jobs.delete(id);resolve(null);}
   });
  }
- decode(frame,bytes,channel=0,sink=false,noReturn=false){
+ decode(frame,bytes,channel=0,sink=false,noReturn=false,pad=null){
   if(this.closed||!Number.isSafeInteger(channel)||channel<0||channel>8||(this.channels.get(channel)??0)>=(channel===8?3:1)||this.jobs.size>=11)return Promise.reject(Error('MD-DISPLAY: worker decoder unavailable/busy'));
   return new Promise((resolve,reject)=>{
    const id=++this.next,timer=setTimeout(()=>{this.jobs.delete(id);this.channels.set(channel,(this.channels.get(channel)??1)-1);reject(Error('MD-DISPLAY: worker decode timeout'));this.close()},5000);
    this.jobs.set(id,{channel,sink,resolve,reject,timer});this.channels.set(channel,(this.channels.get(channel)??0)+1);
-   try{this.worker.postMessage({id,channel,codec:frame.codec,key:frame.key,sequence:frame.sequence,width:frame.width,height:frame.height,cssWidth:frame.css_width,cssHeight:frame.css_height,...(frame.reveal===true?{reveal:true}:{}),sink,noReturn,bytes},[bytes.buffer])}catch(error){clearTimeout(timer);this.jobs.delete(id);this.channels.set(channel,(this.channels.get(channel)??1)-1);reject(error);this.close()}
+   try{this.worker.postMessage({id,channel,codec:frame.codec,key:frame.key,sequence:frame.sequence,width:frame.width,height:frame.height,cssWidth:frame.css_width,cssHeight:frame.css_height,...(frame.reveal===true?{reveal:true}:{}),...(pad?{pad}:{}),sink,noReturn,bytes},[bytes.buffer])}catch(error){clearTimeout(timer);this.jobs.delete(id);this.channels.set(channel,(this.channels.get(channel)??1)-1);reject(error);this.close()}
   });
  }
  reset(channel){

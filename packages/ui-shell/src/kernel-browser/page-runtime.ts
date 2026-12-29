@@ -529,7 +529,7 @@ export function startBrowserPage(options: {
       }
     }
     const regions = (options.client.localDaemonProtocolVersion ?? 0) >= pageRegionMinimumProtocolVersion ? new Mirror2RegionConsumer(options.binding,
-      (binding, canvas, presented, sinkFactory, beforeAck) => adapters.display(options.client, binding, canvas, undefined, { presented, watched, sinkFactory, beforeAck }),
+      (binding, canvas, presented, sinkFactory, beforeAck, sinkSlotSize) => adapters.display(options.client, binding, canvas, undefined, { presented, watched, sinkFactory, beforeAck, sinkSlotSize }),
       error => { if (active && current) diagnostic('mirror_region_still', error, { wire: 2 }) },
       // A mirror's last word can come after its replacement's first.
       moving => { movingMirrors += moving ? 1 : -1; options.onVideoMoving?.(movingMirrors > 0) }) : undefined

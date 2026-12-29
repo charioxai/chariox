@@ -108,6 +108,52 @@ function createMirrorHarness(innerWidth = 1326, innerHeight = 574) {
   return { dom, doc, player, v1, v2, controls, tracks, setRect, openPopovers }
 }
 
+test('unlayered (!g.layered) clipped <video> keeps workerTrack in-place on originalVideo with sinkSlotSize when OffscreenCanvas is available', async () => {
+  const { dom, doc, v1, v2, openPopovers, setRect } = createMirrorHarness()
+  const initialStyleAttr = v1.getAttribute('style')
+  Object.assign(dom.window, { OffscreenCanvas: class {} })
+
+  const surface = await openMirror2RegionSurface(v1, [960, 540], doc, () => () => {})
+  let failedErr: unknown = null
+  void surface.failed?.catch(e => { failedErr = e })
+
+  const writtenExact: unknown[] = []
+  try {
+    assert.equal(typeof surface.sinkFactory, 'function', 'clipped !g.layered <video> keeps worker-direct sinkFactory on originalVideo')
+    assert.deepEqual((surface as { sinkSlotSize?: readonly [number, number] }).sinkSlotSize, [960, 540], 'exposes full slot size for worker OffscreenCanvas padding')
+    assert.equal(v1.dataset.charioxRegionTransport, 'worker-generator')
+
+    const source = { width: 960, height: 516 } as HTMLCanvasElement
+    surface.present(source, { x: 0, y: 0, width: 960, height: 516, scale: 1 }, { sequence: 1, stream: 1, writtenAt: 100, mediaTimestamp: 1000 })
+    // Exact repair frame (no writtenAt) pads onto 960x540 before writeFrame.
+    surface.present(source, { x: 0, y: 24, width: 960, height: 516, scale: 1 }, { sequence: 2, stream: 1, exact: true, writeFrame: f => writtenExact.push(f) })
+    await Promise.resolve()
+
+    assert.equal(failedErr, null, 'unlayered clipped <video> stays on originalVideo without reopening')
+    assert.equal(doc.documentElement.querySelectorAll(':scope > video[data-chariox-region-video]').length, 0, 'zero top-layer overlays above controls/menus/banners')
+    assert.equal(openPopovers.has(v1), false)
+    assert.equal(v1.getAttribute('style'), initialStyleAttr, 'zero mutation to page <video> styles')
+    assert.equal(writtenExact.length, 1, 'exact repair forwarded through writeFrame')
+
+    // Unclipped !g.layered video scrolling clipped also stays live without reopening.
+    const surf2 = await openMirror2RegionSurface(v2, [300, 180], doc, () => () => {})
+    let failed2: unknown = null
+    void surf2.failed?.catch(e => { failed2 = e })
+    try {
+      setRect(v2, { x: 1000, y: 450, width: 300, height: 180 })
+      const clipped2 = { width: 300, height: 124 } as HTMLCanvasElement
+      surf2.present(clipped2, { x: 0, y: 0, width: 300, height: 124, scale: 1 }, { sequence: 1, stream: 2, writtenAt: 120, mediaTimestamp: 2000 })
+      await Promise.resolve()
+      assert.equal(failed2, null, 'scrolling unlayered video clipped stays on padded workerTrack with zero reopen')
+      assert.equal(doc.documentElement.querySelectorAll(':scope > video[data-chariox-region-video]').length, 0)
+    } finally {
+      surf2.close()
+    }
+  } finally {
+    surface.close()
+  }
+})
+
 test('clipped <video> with g.layered === undefined (DirectVideoCapture) never mounts a top-layer popover overlay above controls/menus', async () => {
   const { doc, v1, openPopovers } = createMirrorHarness()
   let failedErr: unknown = null

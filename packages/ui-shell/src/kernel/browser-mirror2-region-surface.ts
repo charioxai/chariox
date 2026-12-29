@@ -616,6 +616,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     VideoFrame?: new (source: CanvasImageSource, options: { timestamp: number }) => VideoFrame
     MediaStreamTrackGenerator?: new (options: { kind: 'video' }) => MediaStreamTrack & { writable: WritableStream<VideoFrame> }
     MediaStream?: typeof MediaStream
+    OffscreenCanvas?: typeof OffscreenCanvas
     Worker?: typeof Worker
   } | null
   let workerCallbackRegistered = false
@@ -674,7 +675,8 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     return nextTrack.writable
   }
   const unclippedVideo = video === element && !clippedVideo.has(element) && !!videoRect && !clippedAtOpen
-  if ((overlay || unclippedVideo) && ownerApi?.Worker && ownerApi.MediaStreamTrackGenerator && ownerApi.MediaStream && ownerApi.VideoFrame) {
+  const canPadWorkerTrack = Boolean(originalVideo && !overlay && typeof ownerApi?.OffscreenCanvas === 'function')
+  if ((overlay || unclippedVideo || canPadWorkerTrack) && ownerApi?.Worker && ownerApi.MediaStreamTrackGenerator && ownerApi.MediaStream && ownerApi.VideoFrame) {
     try {
       initialWorkerWritable = attachWorkerTrack()
     } catch {
@@ -684,6 +686,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       initialWorkerWritable = undefined
     }
   }
+  const sinkSlotSize = workerTrack && canPadWorkerTrack ? ([width, height] as const) : undefined
   const sinkFactory = workerTrack
     ? (): WritableStream<VideoFrame> => {
       if (closed) throw Error('region surface retired')
@@ -881,6 +884,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     failed,
     composited,
     ...(sinkFactory ? { sinkFactory } : {}),
+    ...(sinkSlotSize ? { sinkSlotSize } : {}),
     ...(beforeAck ? { beforeAck } : {}),
     ...(hole ? { hole } : {}),
     present(source: HTMLCanvasElement, g: Mirror2RegionGeometry, presentation) {
@@ -894,14 +898,15 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       // Borrow the presenter's retained VideoFrame without cloning per frame; close() materializes from the sink snapshot on demand.
       lastVideoFrame = vf
       lastSnapshot = presentation?.snapshot
-      if (workerTrack) {
+      const paddedWorker = Boolean(workerTrack && !croppedOverlay && !fitsUnclippedVideo(g, width, height))
+      if (workerTrack && !paddedWorker) {
         lastWidth = Math.ceil(g.width * g.scale)
         lastHeight = Math.ceil(g.height * g.scale)
       } else {
         lastWidth = w
         lastHeight = h
       }
-      if (croppedOverlay || workerTrack) {
+      if (croppedOverlay || (workerTrack && !paddedWorker)) {
         lastOffsetX = 0
         lastOffsetY = 0
       } else {
@@ -922,7 +927,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
         rejectFailure(Object.assign(Error('unclipped video returns to in-place surface'), { localSurfaceReopen: true }))
         return
       }
-      if (!overlay && originalVideo && !fitsUnclippedVideo(g, width, height) && (workerTrack || g.layered === true)) {
+      if (!overlay && originalVideo && !fitsUnclippedVideo(g, width, height) && (g.layered === true || (workerTrack && !sinkSlotSize))) {
         const entry = { width, height, byViewport: isViewportClipped(element, doc).clipped }
         if (g.layered === true) {
           layeredClippedVideo.set(element, entry)
@@ -964,7 +969,17 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
           // would advance lastPresentedMediaTimestamp ahead of subsequent decoded frames).
           const floor = Number.isSafeInteger(lastPresentedMediaTimestamp) ? lastPresentedMediaTimestamp : 0
           workerLastTimestamp = Math.max(workerLastTimestamp, floor) + 1
-          try { presentation.writeFrame(new ownerApi.VideoFrame(vf ?? source, { timestamp: workerLastTimestamp })) } catch { /* frame closed */ }
+          let repairInput: CanvasImageSource = vf ?? source
+          if (paddedWorker) {
+            if (paint.width !== w || paint.height !== h) { paint.width = w; paint.height = h }
+            const context = paint.getContext('2d')
+            if (context) {
+              context.clearRect(0, 0, w, h)
+              context.drawImage(repairInput, g.x * g.scale, g.y * g.scale, source.width, source.height)
+              repairInput = paint
+            }
+          }
+          try { presentation.writeFrame(new ownerApi.VideoFrame(repairInput, { timestamp: workerLastTimestamp })) } catch { /* frame closed */ }
         }
         if (overlay && (placeDirty || !placed || !video.isConnected || performance.now() - lastPlacedAt >= 120)) place()
       else if (originalVideo && held.has(element)) release(element)
