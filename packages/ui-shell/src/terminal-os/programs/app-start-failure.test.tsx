@@ -9,6 +9,8 @@ import { createRoot } from "react-dom/client"
 import { JSDOM } from "jsdom"
 import { KernelRefusal, type KernelId, type KernelLink, type KernelRequest, type Navigator } from "@chariox/terminal-domain"
 
+import { CALL, RESULT } from "@chariox/app-view-host/call-bridge.mjs"
+import { base64, unbase64 } from "@chariox/app-view-host/bundle.mjs"
 import { AppViewWindow } from "./app-view-window.js"
 import { readAppStartFailure } from "./app-start-failure.js"
 
@@ -267,4 +269,224 @@ test("row 2978: readAppStartFailure maps only the kernel's five codes and leaves
   )
   assert.equal(readAppStartFailure(Object.assign(new Error("Song not found"), { code: "NOT_FOUND" })), null)
   assert.equal(readAppStartFailure(new Error("The App failed to start")), null)
+})
+
+async function mountHostedView(
+  t: TestContext,
+  onCall: (method: string, input: unknown) => Promise<unknown>,
+) {
+  let openAttempts = 0
+  let hostPort: MessagePort | null = null
+  const packModule = "@chariox/app-view-host/pack.mjs"
+  const { packView } = await import(packModule) as {
+    packView: (...args: unknown[]) => Promise<{
+      bundle: { files: { body_base64: string }[]; manifest: string; inventory: string; signature: unknown }
+      trust: unknown
+    }>
+  }
+  const key = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"])
+  const packed = await packView(
+    { schema: "chariox.app.v2", appContractVersion: 3, publisher: { id: "com.chariox", keyId: "test" }, ui: { entry: "ui/index.html" } },
+    { schema: "chariox.app-view-source.v1", rootId: "root", script: "", style: "" },
+    key,
+  )
+  const bytes = unbase64(packed.bundle.files[0]!.body_base64)
+  const leaseId = "client-app-" + "a".repeat(32)
+  const viewId = "user-app-" + "b".repeat(32)
+  const delivery = {
+    view_id: leaseId,
+    installation_id: "inst-camera",
+    generation: "1",
+    package_digest: "sha256:" + "1".repeat(64),
+    trust: packed.trust,
+    tier: { kind: "trusted", allowed_origins: [] },
+    bundle: { manifest: packed.bundle.manifest, inventory: packed.bundle.inventory, signature: packed.bundle.signature },
+  }
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://example.test/", pretendToBeVisual: true })
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Element: globalThis.Element,
+    HTMLButtonElement: globalThis.HTMLButtonElement,
+  }
+  Object.assign(globalThis, {
+    IS_REACT_ACT_ENVIRONMENT: true,
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Node: dom.window.Node,
+    Element: dom.window.Element,
+    HTMLButtonElement: dom.window.HTMLButtonElement,
+  })
+  const container = dom.window.document.createElement("div")
+  dom.window.document.body.appendChild(container)
+  const link = {
+    send: async <T,>(request: KernelRequest): Promise<T> => {
+      const req = request as Record<string, unknown>
+      if ("OpenUserAppView" in req) {
+        openAttempts += 1
+        return {
+          UserAppViewOpened: {
+            view: {
+              view_id: viewId,
+              installation_id: "inst-camera",
+              generation: "1",
+            },
+          },
+        } as T
+      }
+      if ("ClientAppView" in req) {
+        const d = req.ClientAppView as Record<string, unknown>
+        if (d.Open) return { ClientAppView: { Opened: delivery } } as T
+        if (d.Check) return { ClientAppView: { Valid: { view_id: leaseId, generation: "1" } } } as T
+        if (d.Read) {
+          const { offset, max_bytes } = d.Read as { offset: number; max_bytes: number }
+          const end = Math.min(offset + max_bytes, bytes.length)
+          return { ClientAppView: { Chunk: { view_id: leaseId, offset, body_base64: base64(bytes.slice(offset, end)), eof: end === bytes.length } } } as T
+        }
+        if (d.Close) return { ClientAppView: { Closed: { view_id: leaseId } } } as T
+      }
+      if ("CallUserAppView" in req) {
+        const call = req.CallUserAppView as { method: string; input: unknown }
+        if (call.method === "chariox.lease") {
+          return { UserAppViewCallResult: { result: { lease_ms: 60_000 } } } as T
+        }
+        const result = await onCall(call.method, call.input)
+        return { UserAppViewCallResult: { result } } as T
+      }
+      if ("CloseUserAppView" in req) return { UserAppViewClosed: { view_id: viewId } } as T
+      if ("SubscribeUserAppViews" in req) return { AppRequestFailed: { code: "unsupported" } } as T
+      return {} as T
+    },
+    status: () => ({ state: "ready", protocol: 1103 }),
+    onStatus: () => () => {},
+    onEvent: () => () => {},
+    close: async () => {},
+  } as unknown as KernelLink
+  const navigator = {
+    kernels: {
+      get: () => ({ byId: { k1: { id: "k1", name: "round-m1", machineName: "round-m1", link: { state: "ready", protocol: 1103 } } } }),
+      subscribe: () => () => {},
+    },
+    openViewLink: () => link,
+    requestKernel: (_kernelId: KernelId, request: KernelRequest) => link.send(request),
+  } as unknown as Navigator
+
+  const root = createRoot(container)
+  t.after(async () => {
+    hostPort?.close()
+    await act(async () => { root.unmount() })
+    dom.window.close()
+    Object.assign(globalThis, prev)
+  })
+  await act(async () => {
+    root.render(
+      <AppViewWindow
+        navigator={navigator}
+        kernelId={"k1" as KernelId}
+        installationId="inst-camera"
+        appId="com.chariox.camera"
+        title="Camera"
+        focused
+      />,
+    )
+  })
+  await settle(40)
+  const iframe = container.querySelector<HTMLIFrameElement>("iframe[title='App host']")
+  assert.ok(iframe, "mounts App host iframe")
+  const pageFrame = dom.window.document.createElement("iframe")
+  pageFrame.title = "App"
+  const fakeContentDoc = {
+    querySelector: (sel: string) => (sel === 'iframe[title="App"]' ? pageFrame : null),
+  }
+  const fakeContentWindow = {
+    postMessage(_msg: unknown, _origin: string, transfer?: Transferable[]) {
+      hostPort = (transfer?.[0] as MessagePort | undefined) ?? null
+    },
+    focus() {},
+  }
+  Object.defineProperty(iframe, "contentDocument", { configurable: true, value: fakeContentDoc })
+  Object.defineProperty(iframe, "contentWindow", { configurable: true, value: fakeContentWindow })
+  await act(async () => {
+    dom.window.dispatchEvent(new dom.window.MessageEvent("message", {
+      data: { type: "chariox.app-host.ready" },
+      origin: "https://example.test",
+      source: fakeContentWindow as unknown as Window,
+    }))
+  })
+  assert.ok(hostPort, "host handshake transfers MessagePort")
+  const port = hostPort as MessagePort
+  port.start()
+  await act(async () => { port.postMessage({ type: "chariox.app-host.mounted" }) })
+  await settle(30)
+
+  let nextCallId = 0
+  const callBackend = (method: string, input: unknown = {}) => new Promise<{ ok: boolean; result?: unknown; error?: { message: string; code?: string } }>(resolve => {
+    const id = ++nextCallId
+    const onMessage = (event: MessageEvent) => {
+      if (event.data?.type === RESULT && event.data?.id === id) {
+        port.removeEventListener("message", onMessage)
+        resolve(event.data)
+      }
+    }
+    port.addEventListener("message", onMessage)
+    port.postMessage({ type: CALL, id, method, input })
+  })
+
+  return {
+    container,
+    port,
+    callBackend,
+    openAttempts: () => openAttempts,
+    signalContentReady: async () => {
+      await act(async () => { port.postMessage({ type: "chariox.app-host.content-ready" }) })
+      await settle(30)
+    },
+  }
+}
+
+test("row 2978: background polling APP_START_RETRY on an already-open App keeps the view alive and recovers on next poll", async t => {
+  let attempt = 0
+  const { container, callBackend, openAttempts, signalContentReady } = await mountHostedView(t, async method => {
+    attempt += 1
+    if (attempt <= 2) {
+      throw startFailure("APP_START_RETRY", "The App did not finish starting.")
+    }
+    return { method, status: "live", frames: 2 }
+  })
+  await signalContentReady()
+  assert.ok(!container.querySelector("[data-app-view-failed]"), "ready App shows its view before backoff")
+
+  const failedPoll = await callBackend("view_state")
+  await settle(30)
+  assert.equal(failedPoll.ok, false, "poll rejection still propagates to the App's own retry loop")
+  assert.ok(!container.querySelector("[data-app-view-failed]"), "background view_state APP_START_RETRY does not hide an already-open App")
+
+  const failedChanges = await callBackend("view_changes")
+  await settle(30)
+  assert.equal(failedChanges.ok, false)
+  assert.ok(!container.querySelector("[data-app-view-failed]"), "background view_changes APP_START_RETRY does not hide an already-open App")
+
+  const recoveredPoll = await callBackend("view_state")
+  await settle(30)
+  assert.equal(recoveredPoll.ok, true, "next poll succeeds once worker restart backoff clears")
+  assert.deepEqual(recoveredPoll.result, { method: "view_state", status: "live", frames: 2 })
+  assert.ok(!container.querySelector("[data-app-view-failed]"), "window stays ready without reopening")
+  assert.equal(openAttempts(), 1, "App did not need to be reopened")
+})
+
+test("row 2978: foreground boot call APP_START_RETRY before first content still shows the failure screen", async t => {
+  const { container, callBackend } = await mountHostedView(t, async () => {
+    throw startFailure("APP_START_RETRY", "The App did not finish starting.")
+  })
+
+  const bootResult = await callBackend("view_state")
+  await settle(40)
+  assert.equal(bootResult.ok, false)
+  const failed = container.querySelector("[data-app-view-failed]")
+  assert.ok(failed, "boot failure before first content shows failure screen")
+  assert.ok((failed.textContent ?? "").includes("The App did not finish starting."))
+  assert.deepEqual(Array.from(failed.querySelectorAll("button")).map(button => button.textContent?.trim()), ["Open again"])
 })

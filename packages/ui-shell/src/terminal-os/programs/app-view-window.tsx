@@ -286,6 +286,7 @@ export const AppViewWindow = memo(function AppViewWindow({
   const [activeSlot, setActiveSlot] = useState<0 | 1>(0)
   const [phase, setPhase] = useState<"opening" | "ready" | "failed" | "blocked">("opening")
   const [contentReady, setContentReady] = useState(false)
+  const contentReadyRef = useRef(false)
   const [loadProgress, setLoadProgress] = useState<AppViewLoadProgress | null>(null)
   const [resumingHint, setResumingHint] = useState(false)
   const activeMountTokenRef = useRef(0)
@@ -364,10 +365,15 @@ export const AppViewWindow = memo(function AppViewWindow({
         bootCallTimerRef.current = null
       }
     }
+    let startFailedToken = -1
+    const updateContentReady = (ready: boolean) => {
+      contentReadyRef.current = ready
+      setContentReady(ready)
+    }
     const revealContent = (token: number) => {
-      if (!mountedRef.current || activeMountTokenRef.current !== token) return
+      if (!mountedRef.current || activeMountTokenRef.current !== token || startFailedToken === token) return
       clearContentTimers()
-      setContentReady(true)
+      updateContentReady(true)
       setLoadProgress(null)
     }
     const revealAfterBootCall = (token: number) => {
@@ -389,7 +395,7 @@ export const AppViewWindow = memo(function AppViewWindow({
     activeSlotRef.current = 0
     setActiveSlot(0)
     setPhase("opening")
-    setContentReady(false)
+    updateContentReady(false)
     setLoadProgress(null)
     setFailure(null)
     setFooter(emptyAppFooter)
@@ -481,7 +487,7 @@ export const AppViewWindow = memo(function AppViewWindow({
           clearContentTimers()
           contentReadySignaledRef.current = false
           bootCallInFlightRef.current = null
-          setContentReady(false)
+          updateContentReady(false)
           setViewGeneration(String(++mountCounter.current))
         }
         const manifestAgentPane = readManifestAgentPane(view.bundle)
@@ -497,29 +503,22 @@ export const AppViewWindow = memo(function AppViewWindow({
         const initialTheme: AppViewTheme = initialBuiltIn ? initialBuiltIn.initialTheme : baseInitialTheme
         const trackedCall: typeof view.call = (method, input, callOptions) => {
           const pending = view.call(method, input, callOptions)
-          if (
-            !isStaged
-            && activeMountTokenRef.current === token
-            && bootCallInFlightRef.current === null
-            && method !== "view_changes"
-            && method !== "chariox.lease"
-          ) {
-            const tracked = pending.then(() => undefined, () => undefined)
-            bootCallInFlightRef.current = tracked
-            void tracked.finally(() => {
-              if (bootCallInFlightRef.current === tracked) bootCallInFlightRef.current = null
-            })
-          }
-          if (!isStaged) {
+          const isBackgroundPoll = method === "view_changes" || method === "chariox.lease"
+          // Only foreground boot calls before the App has shown content can fail the window open;
+          // once the App is already visible, background polling failures during worker restart
+          // backoff keep the last-known view on screen and recover on the next successful poll.
+          const openingCall = !isStaged && !isBackgroundPoll && !contentReadyRef.current
+          if (openingCall) {
             void pending.then(
               () => undefined,
               error => {
-                if (!mountedRef.current || activeMountTokenRef.current !== token) return
+                if (!mountedRef.current || activeMountTokenRef.current !== token || contentReadyRef.current) return
                 const detail = readAppStartFailure(error)
                 if (!detail) return
+                startFailedToken = token
                 clearContentTimers()
                 bootCallInFlightRef.current = null
-                setContentReady(false)
+                updateContentReady(false)
                 setLoadProgress(null)
                 setFailure(
                   detail.action === "update-app"
@@ -533,6 +532,18 @@ export const AppViewWindow = memo(function AppViewWindow({
                 setPhase("failed")
               },
             )
+          }
+          if (
+            !isStaged
+            && activeMountTokenRef.current === token
+            && bootCallInFlightRef.current === null
+            && !isBackgroundPoll
+          ) {
+            const tracked = pending.then(() => undefined, () => undefined)
+            bootCallInFlightRef.current = tracked
+            void tracked.finally(() => {
+              if (bootCallInFlightRef.current === tracked) bootCallInFlightRef.current = null
+            })
           }
           return pending
         }
@@ -583,7 +594,7 @@ export const AppViewWindow = memo(function AppViewWindow({
         contentReadySignaledRef.current = false
         bootCallInFlightRef.current = null
         setFailure(null)
-        setContentReady(false)
+        updateContentReady(false)
         setLoadProgress(null)
         setPhase("opening")
       },
@@ -625,7 +636,7 @@ export const AppViewWindow = memo(function AppViewWindow({
       onFailed: reason => {
         clearContentTimers()
         bootCallInFlightRef.current = null
-        setContentReady(false)
+        updateContentReady(false)
         setLoadProgress(null)
         setFailure(reason ?? { kind: "failed" })
         setPhase("failed")
@@ -633,7 +644,7 @@ export const AppViewWindow = memo(function AppViewWindow({
       onRefused: guidance => {
         clearContentTimers()
         bootCallInFlightRef.current = null
-        setContentReady(false)
+        updateContentReady(false)
         setLoadProgress(null)
         setFailure(null)
         setContainmentGuidance(guidance)
