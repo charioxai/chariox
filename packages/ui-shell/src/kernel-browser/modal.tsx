@@ -448,7 +448,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   useEffect(() => { if (embedded && gaveUp) onFailure?.("The browser did not open in time") }, [embedded, gaveUp, onFailure])
   // The last input edit can precede React's state commit; Enter uses the visible value.
   const submitAddress = (value: string) => {
-    const waitingNew = openingFromRef.current !== null && (controller.current?.tab.tab_id ?? null) === openingFromRef.current.tabId
+    const waitingNew = (openingFromRef.current !== null && (controller.current?.tab.tab_id ?? null) === openingFromRef.current.tabId) || controller.isReplacingLoadingHomeTab()
     openingFromRef.current = null
     setOpeningFrom(null)
     selectNewTabAddress.current = false
@@ -463,7 +463,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   useEffect(() => () => addressTyping.current?.(), [])
   // Enter gives the focus to the Browser window: what is typed there next is for the page this address opens.
   const enterAddress = (value: string, browser: HTMLElement | null) => {
-    const waitingNew = openingFromRef.current !== null && (controller.current?.tab.tab_id ?? null) === openingFromRef.current.tabId
+    const waitingNew = (openingFromRef.current !== null && (controller.current?.tab.tab_id ?? null) === openingFromRef.current.tabId) || controller.isReplacingLoadingHomeTab()
     const before = waitingNew ? undefined : controller.current?.tab, navigated = submitAddress(value), opened = navigated.then(() => {
       const tab = controller.current?.tab
       // A download, a refused address or another tab: this address opened no page here.

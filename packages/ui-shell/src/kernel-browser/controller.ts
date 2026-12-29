@@ -249,6 +249,7 @@ export class KernelBrowserController {
   private homeSuperseded = false
   private homeSupersedeWaiters = new Set<() => void>()
   private homeOpenBusyToken = 0
+  private initialHomeTabId: string | null = null
   private pendingHomeReplacement: { url: string; waiters: Array<() => void> } | null = null
   private homeRetry = false // the initial open found nothing out about the browser's Tabs: the next read that does decides it
   /** This viewer listed Tabs before: an empty list on a new connection is a restarting kernel restoring them, not a fresh browser. */
@@ -581,6 +582,7 @@ export class KernelBrowserController {
     this.disposed = true
     this.accessWait?.abort()
     this.clearHomeReplacement()
+    this.initialHomeTabId = null
     for (const wake of [...this.homeSupersedeWaiters]) wake()
     this.homeSupersedeWaiters.clear()
     this.openingUrl = null
@@ -627,7 +629,7 @@ export class KernelBrowserController {
       this.clearHomeReplacement()
       for (const wake of [...this.homeSupersedeWaiters]) wake()
       this.homeSupersedeWaiters.clear()
-      ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.homeOpenBusyToken = 0; this.cannotStart = this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeOpening = false; this.homeSuperseded = false; this.openingUrl = null; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
+      ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.homeOpenBusyToken = 0; this.initialHomeTabId = null; this.cannotStart = this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeOpening = false; this.homeSuperseded = false; this.openingUrl = null; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
     }
     this.startRecovery()
   }
@@ -681,7 +683,7 @@ export class KernelBrowserController {
     if (!tab || !client || this.busy) return
     ++this.mutations; this.accessWait?.abort()
     const forceReattach = this.restarting || !!this.reconnectView?.restarted
-    this.reconnectView = null; this.nativeSelection = null; this.openFocusFence = null; this.restarting = false; this.restartReason = null; this.targetDisconnected = false; this.stoppedNotice = false
+    this.reconnectView = null; this.nativeSelection = null; this.openFocusFence = null; this.initialHomeTabId = null; this.restarting = false; this.restartReason = null; this.targetDisconnected = false; this.stoppedNotice = false
     if (!forceReattach && this.current?.tab.tab_id === tabId && this.current.generation === this.generation) this.current.tab = tab
     else {
       this.attach(tab, this.generation, this.guarded(client, this.binding), forceReattach)
@@ -910,6 +912,9 @@ export class KernelBrowserController {
       } else if (this.current && selected) {
         if (selected.document_id && selected.document_id !== this.current.tab.document_id && !supportsBrowserMirror2(client.localDaemonProtocolVersion)) this.current.attachmentRevision = ++this.revision
         this.current.tab = selected
+        if (this.initialHomeTabId === selected.tab_id && this.homeTabSettled(this.current)) {
+          this.initialHomeTabId = null
+        }
       }
       const actingTabId = result.agent_activity?.actor.kind === "agent" ? result.agent_activity.tab_id : null
       if (result.agent_activity?.actor.kind === "agent") this.actingAgents.set(result.agent_activity.tab_id, result.agent_activity.actor)
@@ -1063,6 +1068,9 @@ export class KernelBrowserController {
     if (revision === undefined) return
     this.paintedRevisions.add(revision)
     if (this.paintedRevisions.size > 128) this.paintedRevisions.delete(this.paintedRevisions.values().next().value!)
+    if (this.current && this.current.attachmentRevision === revision && this.initialHomeTabId === this.current.tab.tab_id && this.homeTabSettled(this.current)) {
+      this.initialHomeTabId = null
+    }
     this.painted.get(revision)?.(); this.painted.delete(revision)
     this.warmUnvisitedBackgroundTabs()
   }
@@ -1075,9 +1083,48 @@ export class KernelBrowserController {
   /** The person asked again after the browser failed to open. */
   async retry(): Promise<void> {
     this.clearHomeReplacement()
+    this.initialHomeTabId = null
     this.readFailures = 0; this.nextReadAt = 0; this.cannotStart = this.error = null; this.homeOpened = false; this.homeSuperseded = false; this.openingUrl = null; this.homeRetry = false; this.publish()
     await this.refreshWindowAccess()
     await this.openHome()
+  }
+  private homeTabSettled(view: BrowserView): boolean {
+    if (this.stillLoading) return false
+    if (view.attachmentRevision === undefined || !this.paintedRevisions.has(view.attachmentRevision)) return false
+    const title = view.tab.title.trim()
+    return view.tab.url !== "about:blank" && title.length > 0 && title !== "about:blank" && title !== view.tab.url
+  }
+  /** Row 3037: true while the sole open tab is the initial cold home tab and its page has not finished loading yet. */
+  isReplacingLoadingHomeTab(): boolean {
+    const view = this.current
+    if (!view || !this.initialHomeTabId || view.tab.tab_id !== this.initialHomeTabId) return false
+    if (this.tabs.length !== 1) return false
+    return !this.homeTabSettled(view)
+  }
+  private async closeSupersededHomeTab(client: UserAppKernelClient, binding: string, tabId: string, generation: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const bound = new Promise<void>(resolve => {
+      timer = setTimeout(resolve, pageCloseWaitMs)
+      ;(timer as { unref?: () => void }).unref?.()
+    })
+    try {
+      if (generation > 0) {
+        await Promise.race([
+          this.guarded(client, binding).send({ KernelBrowser: { command: { op: "close", tab_id: tabId, generation } } }, { timeoutMs: 8000, retryOnTimeout: false }).catch(() => {}),
+          bound,
+        ])
+      }
+    } finally {
+      clearTimeout(timer)
+      this.closing.delete(tabId)
+      if (!this.disposed && binding === this.deps.bindingKey() && client === this.deps.client()) {
+        this.tabs = this.tabs.filter(tab => tab.tab_id !== tabId)
+        this.recent = this.recent.filter(view => view.tab.tab_id !== tabId)
+        this.stateRevision = ""
+        this.lastState = null
+        this.publish()
+      }
+    }
   }
   private validBrowserUrl(url: string): boolean {
     try {
@@ -1242,7 +1289,26 @@ export class KernelBrowserController {
     if (!this.validBrowserUrl(url)) {
       this.failAction("Enter an http or https URL, or about:blank."); this.publish(); return
     }
-    // Row 3037: Enter on a typed address stops the cold home page and navigates straight there in the same tab.
+    // Row 3037: Enter on a typed address stops the cold home page and opens cleanly without leaving home in Back history.
+    if (!this.busy && this.isReplacingLoadingHomeTab() && this.current) {
+      const superseded = { tabId: this.current.tab.tab_id, generation: this.current.generation, binding: this.deps.bindingKey() }
+      this.initialHomeTabId = null
+      this.homeSuperseded = true
+      this.homeOpened = true
+      this.homeOpening = false
+      this.homeRetry = false
+      this.openingUrl = url
+      this.closing.add(superseded.tabId)
+      this.releaseUnusedSubscription(this.current)
+      this.current = null
+      this.publish()
+      try {
+        await this.run("open", url)
+      } finally {
+        await this.closeSupersededHomeTab(client, superseded.binding, superseded.tabId, superseded.generation)
+      }
+      return
+    }
     const replacingInFlightHome = this.busy && this.homeOpenBusyToken > 0 && this.homeOpenBusyToken === this.busyToken
     if (!this.current || this.homeOpening || replacingInFlightHome) {
       this.supersedeHomeOpen(url)
@@ -1398,7 +1464,7 @@ export class KernelBrowserController {
     }
     this.publish()
     const guarded = this.guarded(client, binding, op === "open" ? undefined : target!.tab_id)
-    let replacementToRun: { readonly url: string; readonly waiters: Array<() => void>; readonly mode: "navigate" | "open" } | null = null
+    let replacementToRun: { readonly url: string; readonly waiters: Array<() => void>; readonly mode: "navigate" | "open"; readonly supersededHomeTab?: { readonly tabId: string; readonly generation: number } } | null = null
     try {
       // Without geometry negotiation the native host retains its default grid.
       const deviceScaleFactor = old?.deviceScaleFactor ?? (v2 ? browserDeviceScaleFactor() : 1)
@@ -1444,7 +1510,13 @@ export class KernelBrowserController {
         this.stateRevision = ""
         this.lastState = null
         const createdTab = scopedTabs.find(tab => tab.tab_id === result?.tab_id)
-        if (createdTab && Number.isSafeInteger(result?.generation) && result!.generation > 0) {
+        if (createdTab && Number.isSafeInteger(result?.generation) && result!.generation > 0 && !old) {
+          // Cold home open: open a fresh tab directly at the typed URL so Back never leads to a half-loaded home page, then close the superseded home tab.
+          this.closing.add(createdTab.tab_id)
+          this.tabs = this.orderedTabs(headerTabs(scopedTabs, client.localDaemonProtocolVersion, this.icons))
+          if (this.tabs.length) this.tabsSeen = true
+          replacementToRun = { url: replacement.url, waiters: replacement.waiters, mode: "open", supersededHomeTab: { tabId: createdTab.tab_id, generation: result.generation } }
+        } else if (createdTab && Number.isSafeInteger(result?.generation) && result!.generation > 0) {
           const replacedTabs = this.orderedTabs(headerTabs(scopedTabs, client.localDaemonProtocolVersion, this.icons)).map(tab =>
             tab.tab_id === createdTab.tab_id ? { ...tab, url: replacement.url, title: "" } : tab,
           )
@@ -1486,7 +1558,7 @@ export class KernelBrowserController {
           this.stillLoading = result?.still_loading === true
           // A slow server: the answer came before its page, which can still open.
           this.addressUnanswered = op === "navigate" && this.stillLoading
-          if (op === "navigate" && v2 && this.current === old && old) { old.tab = tab }
+          if (op === "navigate" && v2 && this.current === old && old) { this.initialHomeTabId = null; old.tab = tab }
           else {
             // Opening a Tab must retain the page it leaves, just like selecting another Tab.
             if (op === "open") this.recent = v2 && old?.generation === result.generation ? this.warm([old, ...this.retained.filter(view => view !== old && view.tab.tab_id !== old.tab.tab_id)], deviceScaleFactor) : []
@@ -1495,6 +1567,7 @@ export class KernelBrowserController {
           }
           if (op === "open") {
             // The opened Tab is what the person looks at now: a restore still running for the page they left must not take its place.
+            this.initialHomeTabId = isHomeOpen && !old ? tab.tab_id : null
             this.reconnectView = null; this.restarting = false; this.restartReason = null
             const ignoredActiveIds = new Set<string>()
             if (activate) for (const existing of this.tabs) if (existing.tab_id !== tab.tab_id) ignoredActiveIds.add(existing.tab_id)
@@ -1560,10 +1633,11 @@ export class KernelBrowserController {
       if (!replacementToRun && (current() || busy)) this.publish()
     }
     if (replacementToRun) {
-      const { url: nextUrl, waiters, mode } = replacementToRun
+      const { url: nextUrl, waiters, mode, supersededHomeTab } = replacementToRun
       try {
         await this.run(mode, nextUrl)
       } finally {
+        if (supersededHomeTab) await this.closeSupersededHomeTab(client, binding, supersededHomeTab.tabId, supersededHomeTab.generation)
         for (const done of waiters) done()
       }
     }
