@@ -228,48 +228,75 @@ impl KernelRuntimeState {
         Ok(())
     }
 
-    /// Removes the copies whose source publication was deleted (or its
-    /// session), disabled, stopped or bound to another deployment. `sources`
-    /// maps each live source (owner, publication) to the deployment it is
-    /// bound to, or `None` while unbound (a bind may be starting).
+    /// Retires or deletes hidden deployment copies that are no longer live:
+    /// - When a copy's source publication still exists (in a live or archived Room whose workflow
+    ///   still exists) but is stopped, disabled, or bound to another deployment, retire any live
+    ///   copy (`end_session`, keeping all words). Already-ended copies stay untouched.
+    /// - When a copy's source Room or workflow was explicitly deleted (`!(owner, pub_id)` in
+    ///   `existing_sources`), delete every matching copy (live and retired) with all words/files.
     pub async fn remove_orphaned_deployment_copies(
         &self,
         sources: &BTreeMap<(String, String), Option<String>>,
+        existing_sources: &BTreeSet<(String, String)>,
     ) {
-        let orphans = self
-            .owned
-            .session_store
-            .read()
-            .all_session_refs()
-            .filter(|session| session.is_hidden())
-            .flat_map(|session| {
-                let owner = session.owner_user_id().to_owned();
-                session
-                    .workflow_publications()
-                    .iter()
-                    .filter_map(|publication| {
-                        let key = &publication.runtime_materialization()?.key;
-                        let (deployment, _release) =
-                            key.strip_prefix(COPY_KEY_PREFIX)?.rsplit_once(':')?;
-                        let kept = match sources.get(&(owner.clone(), publication.id().to_owned()))
-                        {
-                            Some(None) => true,
-                            Some(Some(bound)) => bound == deployment,
-                            None => false,
-                        };
-                        (!kept).then(|| (owner.clone(), deployment.to_owned()))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<BTreeSet<_>>();
-        for (owner, deployment_id) in orphans {
+        let mut to_retire: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut deleted_source_publications: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut sessions = self.owned.session_store.read().list_all_sessions();
+        if let Ok(ended) = self.owned.session_store.ended_sessions() {
+            sessions.extend(ended);
+        }
+        for session in sessions.into_iter().filter(|session| session.is_hidden()) {
+            let owner = session.owner_user_id().to_owned();
+            let is_ended = session.status() == crate::session::SessionStatus::Ended;
+            for publication in session.workflow_publications() {
+                let Some(materialization) = publication.runtime_materialization() else {
+                    continue;
+                };
+                let Some((deployment, _release)) = materialization
+                    .key
+                    .strip_prefix(COPY_KEY_PREFIX)
+                    .and_then(|rest| rest.rsplit_once(':'))
+                else {
+                    continue;
+                };
+                let source_key = (owner.clone(), publication.id().to_owned());
+                if !existing_sources.contains(&source_key) {
+                    deleted_source_publications.insert(source_key);
+                    continue;
+                }
+                if is_ended {
+                    continue;
+                }
+                let kept = match sources.get(&source_key) {
+                    Some(None) => true,
+                    Some(Some(bound)) => bound == deployment,
+                    None => false,
+                };
+                if !kept {
+                    to_retire.insert((owner.clone(), deployment.to_owned()));
+                }
+            }
+        }
+        if !deleted_source_publications.is_empty() {
+            let pubs: Vec<(String, String)> = deleted_source_publications.into_iter().collect();
+            if let Err(error) = self.delete_deployment_copies_for_publications(&pubs).await {
+                crate::logging::warn_with_fields(
+                    "daemon.publication_runtime",
+                    "failed to delete deployment copies of deleted source publication",
+                    serde_json::json!({
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        }
+        for (owner, deployment_id) in to_retire {
             if let Err(error) = self
                 .remove_deployment_app_copy(&owner, &deployment_id)
                 .await
             {
                 crate::logging::warn_with_fields(
                     "daemon.publication_runtime",
-                    "failed to remove an orphaned deployment copy",
+                    "failed to retire an orphaned deployment copy",
                     serde_json::json!({
                         "deployment_id": deployment_id,
                         "error": error.to_string(),
@@ -277,6 +304,52 @@ impl KernelRuntimeState {
                 );
             }
         }
+    }
+
+    /// Explicitly deletes every hidden deployment copy (both live and retired) belonging to any
+    /// `(owner, publication_id)` in `publications`, removing its App copy installations and all
+    /// stored words and files.
+    pub async fn delete_deployment_copies_for_publications(
+        &self,
+        publications: &[(String, String)],
+    ) -> Result<(), DaemonError> {
+        if publications.is_empty() {
+            return Ok(());
+        }
+        let target_set: BTreeSet<(String, String)> = publications.iter().cloned().collect();
+        let mut copy_sessions: BTreeSet<String> = BTreeSet::new();
+        let mut deployments_to_uninstall: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut sessions = self.owned.session_store.read().list_all_sessions();
+        if let Ok(ended) = self.owned.session_store.ended_sessions() {
+            sessions.extend(ended);
+        }
+        for session in sessions.into_iter().filter(|session| session.is_hidden()) {
+            let owner = session.owner_user_id().to_owned();
+            for publication in session.workflow_publications() {
+                let Some(materialization) = publication.runtime_materialization() else {
+                    continue;
+                };
+                let Some((deployment, _release)) = materialization
+                    .key
+                    .strip_prefix(COPY_KEY_PREFIX)
+                    .and_then(|rest| rest.rsplit_once(':'))
+                else {
+                    continue;
+                };
+                if target_set.contains(&(owner.clone(), publication.id().to_owned())) {
+                    copy_sessions.insert(session.id().to_owned());
+                    deployments_to_uninstall.insert((owner.clone(), deployment.to_owned()));
+                }
+            }
+        }
+        for (owner, deployment_id) in deployments_to_uninstall {
+            self.uninstall_deployment_app_installations(&owner, &deployment_id)
+                .await?;
+        }
+        for session_id in copy_sessions {
+            Box::pin(self.delete_session_id(&session_id)).await?;
+        }
+        Ok(())
     }
 
     /// Removes the inbox routes of a deployment's copies; applying the copy
@@ -308,10 +381,8 @@ impl KernelRuntimeState {
         Ok(())
     }
 
-    /// Removes a deployment's copy: its installations with their data (and so
-    /// their routes, automations and connection grants), then its sessions.
-    /// The owner's routes the copy had taken over resume.
-    pub async fn remove_deployment_app_copy(
+    /// Uninstalls a deployment's App copy installations and restores the owner's routes.
+    async fn uninstall_deployment_app_installations(
         &self,
         owner: &str,
         deployment_id: &str,
@@ -345,6 +416,18 @@ impl KernelRuntimeState {
                 return Err(error);
             }
         }
+        Ok(())
+    }
+
+    /// Retires a deployment's copy: uninstalls its App installations (resuming the owner's
+    /// routes), then ends its live hidden copy sessions while keeping all written words.
+    pub async fn remove_deployment_app_copy(
+        &self,
+        owner: &str,
+        deployment_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.uninstall_deployment_app_installations(owner, deployment_id)
+            .await?;
         self.remove_deployment_copy_sessions(owner, deployment_id, None)
             .await
     }
@@ -421,8 +504,9 @@ impl KernelRuntimeState {
         }
     }
 
-    /// The owner's hidden copy sessions of a deployment, except `keep`. No person deletes them, so what
-    /// was written in them stays in the history.
+    /// Retires the owner's live hidden copy sessions of a deployment, except `keep`, by ending
+    /// them (`SessionStatus::Ended` in `retired_sessions`) so every written word stays readable
+    /// until the person explicitly deletes the workflow or its Room. Idempotent if called twice.
     async fn remove_deployment_copy_sessions(
         &self,
         owner: &str,
@@ -438,6 +522,7 @@ impl KernelRuntimeState {
             .into_iter()
             .filter(|session| {
                 session.is_hidden()
+                    && session.status() != crate::session::SessionStatus::Ended
                     && session.owner_user_id() == owner
                     && session.workflow_publications().iter().any(|publication| {
                         publication
@@ -451,7 +536,7 @@ impl KernelRuntimeState {
             .map(|session| session.id().to_owned())
             .collect::<Vec<_>>();
         for session_id in sessions {
-            self.retire_session_keeping_words(&session_id).await?;
+            self.end_session(&session_id).await?;
         }
         Ok(())
     }

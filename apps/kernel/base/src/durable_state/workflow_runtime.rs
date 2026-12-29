@@ -285,21 +285,6 @@ impl DurableKernelStateStore {
         self.write_session_deleted(session, payload_value)
     }
 
-    /// The Room goes without a person having deleted it, so everything written in it stays, here and
-    /// in its own record. Only its inbox notices go, with their snoozes: nobody can open them any more.
-    pub fn persist_session_deleted_keeping_words(
-        &self,
-        session: &RuntimeSession,
-        reason: &str,
-    ) -> Result<u64, DaemonError> {
-        let payload = serde_json::json!({
-            "session": session.durable_runtime_snapshot(),
-            "reason": reason,
-            "words_kept": true,
-        });
-        self.write_session_deleted(session, payload)
-    }
-
     fn write_session_deleted(
         &self,
         session: &RuntimeSession,

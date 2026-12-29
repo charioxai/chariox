@@ -1304,7 +1304,9 @@ impl KernelRuntimeState {
         self.delete_session_id(&session_id).await
     }
 
-    /// Deletes a session by id with everything written in it, including a hidden one (an assistant's).
+    /// Deletes a session by id with everything written in it, including a hidden one (an assistant's
+    /// or a deployment copy's). Deleting a source Room also deletes all hidden deployment copies
+    /// (live and retired) belonging to its workflow publications.
     pub async fn delete_session_id(
         &self,
         session_id: &str,
@@ -1331,6 +1333,26 @@ impl KernelRuntimeState {
         let session_before_delete = owned.session_store.get_session(&session_id)?;
         let room_was_active =
             session_before_delete.status() != crate::session::SessionStatus::Ended;
+        let owned_publications: Vec<(String, String)> =
+            if !words_kept && !session_before_delete.is_hidden() {
+                session_before_delete
+                    .workflow_publications()
+                    .iter()
+                    .filter(|publication| {
+                        !super::workflow_publication_runtime_lifecycle::is_deployment_copy(
+                            publication,
+                        )
+                    })
+                    .map(|publication| {
+                        (
+                            publication.created_by_user_id().to_owned(),
+                            publication.id().to_owned(),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let mut agent_id_set: BTreeSet<String> = session_before_delete
             .agents()
             .iter()
@@ -1488,7 +1510,21 @@ impl KernelRuntimeState {
                 "MP-08/MP-10/MP-11: Room deleted; observation cleanup remains fenced"
             ),
         }
+        drop(_vault_observation_guard);
+        let copy_delete = if owned_publications.is_empty() {
+            Ok(())
+        } else {
+            Box::pin(
+                super::workflow_publication_runtime_lifecycle::delete_deployment_copies_for_publications(
+                    self,
+                    &session_id,
+                    &owned_publications,
+                ),
+            )
+            .await
+        };
         storage_purge?;
+        copy_delete?;
         notification_availability?;
         Ok(session)
     }

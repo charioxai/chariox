@@ -312,6 +312,35 @@ impl KernelRuntimeState {
                 let op_id = request.op_id.clone();
                 let session_id = request.session_id.clone();
                 let op = request.op.clone();
+                let removed_workflow_publications: Vec<(String, String)> = match &op {
+                    crate::local::WorkflowDesignOp::WorkflowRemove { workflow_id } => {
+                        let store = owned.session_store.read();
+                        store
+                            .resolve_workflow_ref(&session_id, workflow_id)
+                            .ok()
+                            .and_then(|workflow| {
+                                let resolved_id = workflow.id().to_owned();
+                                store.get_session(&session_id).ok().map(|session| {
+                                    session
+                                        .workflow_publications()
+                                        .iter()
+                                        .filter(|publication| {
+                                            publication.workflow_id() == resolved_id
+                                                && !super::workflow_publication_runtime_lifecycle::is_deployment_copy(publication)
+                                        })
+                                        .map(|publication| {
+                                            (
+                                                publication.created_by_user_id().to_owned(),
+                                                publication.id().to_owned(),
+                                            )
+                                        })
+                                        .collect()
+                                })
+                            })
+                            .unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
                 let wakes_queue = matches!(
                     op,
                     crate::local::WorkflowDesignOp::EndpointUpdate { .. }
@@ -322,7 +351,7 @@ impl KernelRuntimeState {
                         }
                 );
                 let event_store = owned.workflow_design_events.clone();
-                let result = owned
+                let mut result = owned
                     .workflow_apply_design_op(
                         request,
                         &caller_user_id,
@@ -333,6 +362,19 @@ impl KernelRuntimeState {
                             event_store.append(session_id.clone(), origin_client_id, op_id, op);
                         LocalDaemonResponse::WorkflowDesignOpAccepted { session, event }
                     });
+                if result.is_ok() && !removed_workflow_publications.is_empty() {
+                    if let Err(error) = Box::pin(
+                        super::workflow_publication_runtime_lifecycle::delete_deployment_copies_for_publications(
+                            &self,
+                            &session_id,
+                            &removed_workflow_publications,
+                        ),
+                    )
+                    .await
+                    {
+                        result = Err(error);
+                    }
+                }
                 if result.is_ok() && wakes_queue {
                     self.spawn_workflow_prompt_dispatches(
                         owned.workflow_maybe_start_next_queued_prompt(&session_id),

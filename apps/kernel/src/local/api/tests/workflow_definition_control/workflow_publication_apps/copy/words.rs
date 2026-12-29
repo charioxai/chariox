@@ -321,6 +321,44 @@ fn assert_words_stay(
     before: &BTreeMap<String, i64>,
 ) {
     let word = &written.word;
+    let ended = harness
+        .runtime_state()
+        .fixture_session(old_room)
+        .expect("retired hidden copy stays recorded as Ended");
+    assert_eq!(ended.status(), crate::session::SessionStatus::Ended);
+    assert!(ended.is_hidden());
+    let LocalDaemonResponse::SessionsListed { sessions } = harness
+        .dispatch(LocalDaemonRequest::ListSessions(
+            crate::local::ListSessionsRequest,
+        ))
+        .unwrap()
+    else {
+        panic!("expected SessionsListed")
+    };
+    assert!(
+        sessions.iter().all(|session| session.id() != old_room),
+        "retired hidden copy must stay out of the Room list"
+    );
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = harness
+        .dispatch(LocalDaemonRequest::GetSessionHistoryOutline(
+            crate::local::GetSessionHistoryOutlineRequest {
+                session_id: old_room.to_owned(),
+                agent_ids: None,
+                latest_prompt_count: Some(10),
+                cursor: None,
+                after_sequence: None,
+                include_prefetched_content: true,
+            },
+        ))
+        .unwrap()
+    else {
+        panic!("expected SessionHistoryOutline")
+    };
+    let outline_json = serde_json::to_string(&agents).unwrap();
+    assert!(
+        outline_json.contains(word),
+        "retired hidden copy must remain readable via GetSessionHistoryOutline: {outline_json}"
+    );
     assert_eq!(
         recalled(harness, word),
         [
@@ -337,15 +375,6 @@ fn assert_words_stay(
     );
     let after = tables_with(config, word);
     for (table, rows) in before {
-        // The notices of a Room that is gone went before, too; a snooze is nothing without its notice.
-        if table.starts_with("person_inbox_") {
-            continue;
-        }
-        // This masked second copy is read only by agents of a live Room, and it goes with the Room's
-        // list of protected values, as in v0.1.2. Its messages stay in `history_events`.
-        if ["public_history", "public_history_fts"].contains(&table.as_str()) {
-            continue;
-        }
         assert!(
             after.get(table).copied().unwrap_or(0) >= *rows,
             "`{table}` lost words of the old copy: {before:?} -> {after:?}"
@@ -353,21 +382,21 @@ fn assert_words_stay(
     }
     assert!(written.artifact.exists(), "the file of the old copy stays");
     assert!(written.legacy.exists(), "the old transcript stays");
-    // Its record says what the Room was, not only that there was one.
+    // Its retired record says what the Room was, not only that there was one.
     let record: String = Connection::open(config.durable_state_path())
         .unwrap()
         .query_row(
-            "SELECT payload_json FROM durable_state_events WHERE kind='session.deleted' AND subject_id=?1",
+            "SELECT payload FROM retired_sessions WHERE session_id=?1",
             [old_room],
             |row| row.get(0),
         )
         .unwrap();
     let record: serde_json::Value = serde_json::from_str(&record).unwrap();
     assert!(
-        record["session"]["workflows"]
+        record["workflows"]
             .as_array()
             .is_some_and(|workflows| !workflows.is_empty()),
-        "the record of the old copy lost its workflow: {record}"
+        "the retired record of the old copy lost its workflow: {record}"
     );
 }
 
@@ -394,16 +423,11 @@ fn check_old_copy_keeps_its_words(
 
     retire(&harness, deployed);
 
-    assert!(
-        harness.runtime_state().fixture_session(&old_room).is_err(),
-        "the old copy is gone from view"
-    );
     assert_words_stay(&harness, &config, &old_room, &written, &before);
 
     // Nor does the next start take them.
     drop(harness);
     let harness = LocalRouterTestHarness::with_config(config.clone());
-    assert!(harness.runtime_state().fixture_session(&old_room).is_err());
     assert_words_stay(&harness, &config, &old_room, &written, &before);
 
     // The owner themselves can still delete them, by naming that Room.
@@ -445,6 +469,222 @@ fn the_words_of_an_old_copy_stay_when_a_release_without_apps_removes_it() {
         };
         assert_eq!(ensure_release(harness, &next, "release-2").unwrap(), None);
     });
+}
+
+#[test]
+fn deleting_the_workflow_removes_its_live_and_retired_hidden_copies_and_words() {
+    let root = temp_root("copy-words-del-wf");
+    let mut config = crate::DaemonConfig::for_tests();
+    config.user_config.state.path = Some(root.join("state.db").display().to_string());
+    let harness = harness_with_app_config(&root, config.clone());
+    let deployed = deployed(&harness, "copy-words-del-wf", true);
+    copy_installed(&harness);
+
+    let first_copy = ensure(&harness, &deployed).unwrap().expect("first copy");
+    let written_first = write_words(&harness, &config, &first_copy, "saffronibis28361");
+    let before_first = tables_with(&config, &written_first.word);
+
+    approve(&harness, &deployed, "release-2");
+    let second_copy = ensure_release(&harness, &deployed, "release-2")
+        .unwrap()
+        .expect("second copy");
+    let written_second = write_words(&harness, &config, &second_copy, "indigootter28362");
+
+    // First copy is retired (`Ended`) and keeps its words; second copy is live.
+    assert_words_stay(
+        &harness,
+        &config,
+        &first_copy,
+        &written_first,
+        &before_first,
+    );
+    assert_ne!(
+        harness
+            .runtime_state()
+            .fixture_session(&second_copy)
+            .unwrap()
+            .status(),
+        crate::session::SessionStatus::Ended
+    );
+
+    // Deleting the workflow purges BOTH the retired hidden copy and the live hidden copy.
+    harness
+        .dispatch(LocalDaemonRequest::ApplyWorkflowDesignOp(
+            crate::local::ApplyWorkflowDesignOpRequest {
+                session_id: deployed.graph.session_id.clone(),
+                origin_client_id: "owner-client".into(),
+                op_id: "remove-wf-2836".into(),
+                op: crate::local::WorkflowDesignOp::WorkflowRemove {
+                    workflow_id: deployed.graph.workflow_id.clone(),
+                },
+            },
+        ))
+        .unwrap();
+
+    assert!(harness
+        .runtime_state()
+        .fixture_session(&first_copy)
+        .is_err());
+    assert!(harness
+        .runtime_state()
+        .fixture_session(&second_copy)
+        .is_err());
+    assert_words_gone(&harness, &config, &written_first);
+    assert_words_gone(&harness, &config, &written_second);
+    drop(harness);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn deleting_the_source_room_removes_its_live_and_retired_hidden_copies_and_words() {
+    let root = temp_root("copy-words-del-room");
+    let mut config = crate::DaemonConfig::for_tests();
+    config.user_config.state.path = Some(root.join("state.db").display().to_string());
+    let harness = harness_with_app_config(&root, config.clone());
+    let deployed = deployed(&harness, "copy-words-del-room", true);
+    copy_installed(&harness);
+
+    let first_copy = ensure(&harness, &deployed).unwrap().expect("first copy");
+    let written_first = write_words(&harness, &config, &first_copy, "vermilionwren28363");
+    let before_first = tables_with(&config, &written_first.word);
+
+    approve(&harness, &deployed, "release-2");
+    let second_copy = ensure_release(&harness, &deployed, "release-2")
+        .unwrap()
+        .expect("second copy");
+    let written_second = write_words(&harness, &config, &second_copy, "ceruleanlynx28364");
+
+    assert_words_stay(
+        &harness,
+        &config,
+        &first_copy,
+        &written_first,
+        &before_first,
+    );
+
+    // Deleting the source Room purges BOTH the retired and live hidden deployment copies.
+    harness
+        .dispatch(LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+            session_ref: deployed.graph.session_id.clone(),
+            workspace_id: None,
+        }))
+        .unwrap();
+
+    assert!(harness
+        .runtime_state()
+        .fixture_session(&first_copy)
+        .is_err());
+    assert!(harness
+        .runtime_state()
+        .fixture_session(&second_copy)
+        .is_err());
+    assert_words_gone(&harness, &config, &written_first);
+    assert_words_gone(&harness, &config, &written_second);
+    drop(harness);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn retiring_twice_and_restarting_mid_retire_end_in_the_same_ended_state_keeping_words() {
+    let root = temp_root("copy-words-idempotent");
+    let mut config = crate::DaemonConfig::for_tests();
+    config.user_config.state.path = Some(root.join("state.db").display().to_string());
+    let harness = harness_with_app_config(&root, config.clone());
+    let deployed = deployed(&harness, "copy-words-idempotent", true);
+    copy_installed(&harness);
+
+    let first_copy = ensure(&harness, &deployed).unwrap().expect("first copy");
+    let written_first = write_words(&harness, &config, &first_copy, "ochrefalcon28365");
+    let before_first = tables_with(&config, &written_first.word);
+
+    // Retire once, then retire a second time: idempotent, same Ended state and words kept.
+    {
+        let runtime = harness.runtime_state();
+        harness
+            .block_on_test_task(
+                runtime.remove_deployment_app_copy(DEFAULT_LOCAL_USER_ID, DEPLOYMENT),
+            )
+            .unwrap();
+        harness
+            .block_on_test_task(
+                runtime.remove_deployment_app_copy(DEFAULT_LOCAL_USER_ID, DEPLOYMENT),
+            )
+            .unwrap();
+    }
+    assert_words_stay(
+        &harness,
+        &config,
+        &first_copy,
+        &written_first,
+        &before_first,
+    );
+
+    // Re-install a fresh copy App and materialize a second copy for release-2, then simulate a
+    // restart mid-retire: the source publication is marked stopped, before the copy session is ended.
+    harness.with_app(|app| {
+        crate::durable_state::app_state::fixture_copy_installation(
+            &app.durable_state_store(),
+            DEFAULT_LOCAL_USER_ID,
+            "copy-2",
+            DEPLOYMENT,
+            crate::durable_state::app_state::fixture_inbox_package(),
+        )
+    });
+    approve(&harness, &deployed, "release-2");
+    let second_copy = ensure_release(&harness, &deployed, "release-2")
+        .unwrap()
+        .expect("second copy");
+    let written_second = write_words(&harness, &config, &second_copy, "jadeheron28366");
+    let before_second = tables_with(&config, &written_second.word);
+    harness.runtime_state().fixture_mark_publication_deployment(
+        &deployed.graph.session_id,
+        deployed.publication.id(),
+        serde_json::json!({
+            "kind": "local_runtime",
+            "status": "stopped",
+            "desired_state": "stopped",
+        }),
+    );
+    crate::runtime::state::workflow_publication_runtime_lifecycle::persist_publication_deployment(
+        &harness.runtime_state(),
+        &deployed.graph.session_id,
+    )
+    .unwrap();
+
+    // Restart the kernel while `second_copy` is still live and let orphan reconcile finish retiring.
+    drop(harness);
+    let harness = LocalRouterTestHarness::with_config(config.clone());
+    harness.runtime_state().app_control().fixture_app_storage();
+    let restarted_runtime = harness.runtime_state();
+    harness.block_on_test_task(
+        crate::runtime::state::workflow_publication_runtime_lifecycle::remove_orphaned_deployment_copies(
+            &restarted_runtime,
+        ),
+    );
+    // Running reconcile a second time stays idempotent.
+    harness.block_on_test_task(
+        crate::runtime::state::workflow_publication_runtime_lifecycle::remove_orphaned_deployment_copies(
+            &restarted_runtime,
+        ),
+    );
+
+    assert_words_stay(
+        &harness,
+        &config,
+        &first_copy,
+        &written_first,
+        &before_first,
+    );
+    assert_words_stay(
+        &harness,
+        &config,
+        &second_copy,
+        &written_second,
+        &before_second,
+    );
+    drop(restarted_runtime);
+    drop(harness);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Control: what a person deletes on purpose still takes its words along, everywhere.
