@@ -482,19 +482,22 @@ impl NodeRuntime {
 
         let mut last_error = AotError::Runtime;
         let mut sandbox_error = None;
+        let mut transient_error = None;
         for candidate in candidates {
             match Self::open(&worker, &candidate) {
                 Ok(runtime) => return Ok(runtime),
                 Err(error) => {
                     if Self::is_sandbox_error(&error) && sandbox_error.is_none() {
                         sandbox_error = Some(error);
+                    } else if matches!(error, AotError::Compile(_)) && transient_error.is_none() {
+                        transient_error = Some(error);
                     } else {
                         last_error = error;
                     }
                 }
             }
         }
-        Err(sandbox_error.unwrap_or(last_error))
+        Err(sandbox_error.or(transient_error).unwrap_or(last_error))
     }
 
     /// Returns whether a `node --version` output string satisfies the minimum supported major version (`>= 22`).
@@ -545,23 +548,24 @@ impl NodeRuntime {
     }
 
     /// What to repair on this machine for an already-computed `AotError`, returning `None`
-    /// when OS containment itself failed (which callers report as `app_wasm_containment`).
+    /// when OS containment itself or a transient probe failure occurred rather than missing
+    /// or unusable Node.js.
     pub fn unavailable_for_error(
         error: &AotError,
         worker: &Path,
         configured: bool,
     ) -> Option<NodeUnavailable> {
-        if Self::is_sandbox_error(error) {
+        if !matches!(error, AotError::Incompatible | AotError::Runtime) {
             return None;
         }
         Some(Self::unavailable(worker, configured))
     }
 
     /// What to repair on this machine, or `None` when `beside_kernel` opens or when the failure
-    /// came from OS containment rather than Node.js availability.
+    /// came from OS containment or a transient probe error rather than Node.js availability.
     pub fn unavailable_beside_kernel() -> Option<NodeUnavailable> {
         let error = Self::beside_kernel().err()?;
-        if Self::is_sandbox_error(&error) {
+        if !matches!(error, AotError::Incompatible | AotError::Runtime) {
             return None;
         }
         let worker = std::env::current_exe()
@@ -1031,6 +1035,10 @@ alice:x:1000:
         );
         assert_eq!(
             NodeRuntime::unavailable_for_error(&apply_err, fake_worker, true),
+            None
+        );
+        assert_eq!(
+            NodeRuntime::unavailable_for_error(&timeout_err, fake_worker, false),
             None
         );
         assert_eq!(

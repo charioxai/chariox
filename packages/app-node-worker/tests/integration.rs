@@ -2636,3 +2636,133 @@ export default {
     let _ = peer_task.join().await;
     let _ = tokio::task::spawn_blocking(move || process.shutdown_blocking()).await;
 }
+
+#[test]
+fn row_2954_transient_probe_failure_does_not_poison_unchanged_node_candidate() {
+    use chariox_app_runtime::release_store::aot_cache::AotError;
+    use sha2::{Digest, Sha256};
+
+    let real_node = fs::canonicalize(find_node()).expect("canonical real node");
+    let real_node_sha = format!(
+        "sha256:{:x}",
+        Sha256::digest(fs::read(&real_node).expect("read real node"))
+    );
+
+    let root = temp_base().join(format!(
+        "chariox-r2954-transient-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = CleanupDir(root.clone());
+    let worker_dir = root.join("bin");
+    fs::create_dir_all(&worker_dir).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&worker_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let marker = root.join("failed-once");
+    let identity_file = root.join("identity.json");
+    let worker_src = root.join("transient_worker.rs");
+    let worker_bin = worker_dir.join("chariox-app-node-worker");
+    // Real native executable (required by /proc/self/fd exec on Linux) whose FileStamp stays
+    // completely unchanged across both calls: first probe fails with a transient EAGAIN error
+    // (no APP_NODE_PROBE_UNUSABLE marker), second probe returns the verified identity JSON.
+    fs::write(
+        &worker_src,
+        format!(
+            "use std::{{fs, path::Path, process::ExitCode}};\n\
+             fn main() -> ExitCode {{\n\
+                 let marker = Path::new({marker:?});\n\
+                 if !marker.exists() {{\n\
+                     fs::write(marker, b\"1\").unwrap();\n\
+                     eprintln!(\"App Node worker: Resource temporarily unavailable (os error 11)\");\n\
+                     return ExitCode::FAILURE;\n\
+                 }}\n\
+                 print!(\"{{}}\", fs::read_to_string({identity:?}).unwrap());\n\
+                 ExitCode::SUCCESS\n\
+             }}\n",
+            marker = marker,
+            identity = identity_file,
+        ),
+    )
+    .unwrap();
+    let compile_worker = std::process::Command::new(&rustc)
+        .arg(&worker_src)
+        .arg("-o")
+        .arg(&worker_bin)
+        .output()
+        .expect("invoke rustc for transient worker fixture");
+    assert!(
+        compile_worker.status.success(),
+        "rustc transient worker failed: {}",
+        String::from_utf8_lossy(&compile_worker.stderr)
+    );
+    fs::set_permissions(&worker_bin, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let worker_sha = format!(
+        "sha256:{:x}",
+        Sha256::digest(fs::read(&worker_bin).expect("read compiled worker"))
+    );
+    fs::write(
+        &identity_file,
+        format!(
+            "{{\"worker_build\":\"{worker_sha}\",\"node_version\":\"v22.0.0\",\"node_sha256\":\"{real_node_sha}\"}}\n"
+        ),
+    )
+    .unwrap();
+
+    let first_err = NodeRuntime::open(&worker_bin, &real_node)
+        .err()
+        .expect("first probe must fail transiently");
+    assert!(
+        matches!(first_err, AotError::Compile(ref stderr) if stderr.contains("Resource temporarily unavailable")),
+        "transient spawn failure must propagate as AotError::Compile, got {first_err:?}"
+    );
+    assert_eq!(
+        NodeRuntime::unavailable_for_error(&first_err, &worker_bin, false),
+        None,
+        "transient probe failure must not be reported as missing Node.js"
+    );
+
+    let retried = NodeRuntime::open(&worker_bin, &real_node)
+        .expect("unchanged candidate must succeed on retry without negative-cache poisoning");
+    assert_eq!(retried.node_binary(), real_node.as_path());
+
+    // Also prove through the real chariox-app-node-worker binary that a signal-terminated
+    // contained `node --version` propagates as AotError::Compile without negative caching.
+    let signal_src = root.join("signal_node.rs");
+    let signal_bin = worker_dir.join("node");
+    fs::write(&signal_src, "fn main() { std::process::abort(); }\n").unwrap();
+    let compile_signal = std::process::Command::new(&rustc)
+        .arg(&signal_src)
+        .arg("-o")
+        .arg(&signal_bin)
+        .output()
+        .expect("invoke rustc for signal node fixture");
+    assert!(
+        compile_signal.status.success(),
+        "rustc signal node failed: {}",
+        String::from_utf8_lossy(&compile_signal.stderr)
+    );
+    fs::set_permissions(&signal_bin, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let real_worker = worker_binary();
+    let _worker_cleanup = CleanupDir(real_worker.parent().unwrap().to_path_buf());
+    let signal_err = NodeRuntime::open(&real_worker, &signal_bin)
+        .err()
+        .expect("signal-terminated probe must fail");
+    assert!(
+        matches!(signal_err, AotError::Compile(ref stderr) if stderr.contains("terminated by signal") && !stderr.contains("APP_NODE_PROBE_UNUSABLE:")),
+        "signal exit must propagate as AotError::Compile without cacheable marker, got {signal_err:?}"
+    );
+    assert_eq!(
+        NodeRuntime::unavailable_for_error(&signal_err, &real_worker, false),
+        None
+    );
+}

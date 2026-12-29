@@ -10,7 +10,10 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::{net::UnixStream, process::CommandExt},
+        unix::{
+            net::UnixStream,
+            process::{CommandExt, ExitStatusExt},
+        },
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -124,6 +127,45 @@ fn create_cloexec_pipe() -> io::Result<(File, OwnedFd)> {
     Ok((read, write))
 }
 
+fn is_deterministic_exec_incompatibility(err: &io::Error) -> bool {
+    match err.raw_os_error() {
+        Some(
+            libc::EACCES
+            | libc::EPERM
+            | libc::ENOEXEC
+            | libc::ENOENT
+            | libc::ENOTDIR
+            | libc::EISDIR
+            | libc::ELOOP
+            | libc::ENAMETOOLONG,
+        ) => true,
+        #[cfg(target_os = "linux")]
+        Some(libc::ELIBBAD) => true,
+        _ => false,
+    }
+}
+
+fn classify_probe_spawn_error(err: io::Error, sandbox_apply_failed: bool) -> io::Error {
+    if sandbox_apply_failed {
+        return io::Error::other(format!("APP_SANDBOX_APPLY: {err}"));
+    }
+    if is_deterministic_exec_incompatibility(&err) {
+        return io::Error::other(format!("APP_NODE_PROBE_UNUSABLE: {err}"));
+    }
+    err
+}
+
+fn classify_probe_exit_status(status: std::process::ExitStatus) -> io::Error {
+    if status.code().is_some() {
+        io::Error::other("APP_NODE_PROBE_UNUSABLE: node --version failed inside containment")
+    } else {
+        io::Error::other(format!(
+            "node --version terminated by signal {:?}",
+            status.signal()
+        ))
+    }
+}
+
 /// Probe `node --version` inside the worker's own OS containment so wrapper scripts
 /// and shims that cannot execute inside the App sandbox are rejected here rather than
 /// failing silently at App startup.
@@ -161,16 +203,11 @@ fn probe_contained_node_version(node_path: &Path) -> io::Result<String> {
     let mut marker = [0u8; 1];
     let sandbox_apply_failed = sandbox_read.read(&mut marker).unwrap_or(0) > 0;
     match spawn_result {
-        Err(err) if sandbox_apply_failed => {
-            Err(io::Error::other(format!("APP_SANDBOX_APPLY: {err}")))
-        }
-        Err(err) => Err(io::Error::other(format!("APP_NODE_PROBE_UNUSABLE: {err}"))),
+        Err(err) => Err(classify_probe_spawn_error(err, sandbox_apply_failed)),
         Ok(child) => {
             let out = child.wait_with_output()?;
             if !out.status.success() {
-                return Err(io::Error::other(
-                    "APP_NODE_PROBE_UNUSABLE: node --version failed inside containment",
-                ));
+                return Err(classify_probe_exit_status(out.status));
             }
             Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
         }
@@ -377,5 +414,55 @@ fn run() -> io::Result<()> {
             io::ErrorKind::InvalidInput,
             "usage: chariox-app-node-worker identity [--node PATH] | serve-supervised | serve CONFIG",
         )),
+    }
+}
+
+#[cfg(test)]
+mod probe_classification_tests {
+    use super::{classify_probe_exit_status, classify_probe_spawn_error};
+    use std::{io, process::Command};
+
+    #[test]
+    fn transient_spawn_errors_and_signal_exits_omit_unusable_marker() {
+        for errno in [libc::EAGAIN, libc::ENOMEM, libc::EMFILE, libc::ENFILE] {
+            let err = classify_probe_spawn_error(io::Error::from_raw_os_error(errno), false);
+            assert!(
+                !err.to_string().contains("APP_NODE_PROBE_UNUSABLE:"),
+                "transient errno {errno} must not be marked cacheably unusable: {err}"
+            );
+        }
+
+        for errno in [libc::EACCES, libc::EPERM, libc::ENOEXEC, libc::ENOENT] {
+            let err = classify_probe_spawn_error(io::Error::from_raw_os_error(errno), false);
+            assert!(
+                err.to_string().contains("APP_NODE_PROBE_UNUSABLE:"),
+                "deterministic errno {errno} must carry APP_NODE_PROBE_UNUSABLE: {err}"
+            );
+        }
+
+        let sandbox_err =
+            classify_probe_spawn_error(io::Error::from_raw_os_error(libc::EPERM), true);
+        assert!(sandbox_err.to_string().contains("APP_SANDBOX_APPLY:"));
+
+        let exit_status = Command::new("/bin/sh")
+            .args(["-c", "exit 1"])
+            .status()
+            .expect("spawn exit 1");
+        assert!(
+            classify_probe_exit_status(exit_status)
+                .to_string()
+                .contains("APP_NODE_PROBE_UNUSABLE:"),
+            "deterministic non-zero exit must carry APP_NODE_PROBE_UNUSABLE"
+        );
+
+        let signal_status = Command::new("/bin/sh")
+            .args(["-c", "kill -9 $$"])
+            .status()
+            .expect("spawn signal exit");
+        let signal_err = classify_probe_exit_status(signal_status);
+        assert!(
+            !signal_err.to_string().contains("APP_NODE_PROBE_UNUSABLE:"),
+            "signal exit must not carry APP_NODE_PROBE_UNUSABLE: {signal_err}"
+        );
     }
 }
