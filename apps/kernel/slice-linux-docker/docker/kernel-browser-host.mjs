@@ -3210,6 +3210,7 @@ export class KernelBrowserHost {
           if (res.audioPlaying > 0) {
             this.domAudioTargets.add(tab.target_id);
             this.silentSince.delete(tab.target_id);
+            await this.refreshTabAudible(tab);
           } else {
             this.domAudioTargets.delete(tab.target_id);
             if (res.liveStreamPlaying > 0 || !tab.audible || tab.muted || pausedAudibleCount > 0) {
@@ -4525,7 +4526,8 @@ export class KernelBrowserHost {
       } else if (tabId && targetsOtherTab && !this.tabRunning?.has(tabId)) {
         const bgTab = this.tabs.get(tabId);
         if (bgTab && bgTab.target_id !== this.activeTarget && !this.isTabWatched(tabId) && !this.frozenTargets.has(bgTab.target_id)) {
-          this.noteTabUnwatched(tabId);
+          if (request.method === 'host.secret') this.scheduleUnwatchedCheck(this.backgroundFreezeMsFor(tabId));
+          else this.noteTabUnwatched(tabId);
         }
       }
     }
