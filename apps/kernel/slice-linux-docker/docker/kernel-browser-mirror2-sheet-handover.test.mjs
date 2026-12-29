@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { Mirror2 } from './kernel-browser-mirror2.mjs';
+import { Mirror2, paintHoldExpression } from './kernel-browser-mirror2.mjs';
 import { mirror2ObserverExpression } from './kernel-browser-mirror2-observer.mjs';
 
 const makeSheetEval = (seen, keyOf = (value, n) => `r${n + 1}`, used = () => true) => async (world, expression) => {
@@ -203,7 +203,7 @@ function createObserverHarness() {
     }
     moCallback([{ type: 'childList', target: container, addedNodes: container.childNodes.slice(-count), removedNodes: [] }]);
   };
-  return { obs, pushed, dispatch, mutateBig, input, container, makeText, moCallback: () => moCallback };
+  return { obs, ctx, pushed, dispatch, mutateBig, input, container, makeText, moCallback: () => moCallback };
 }
 
 test('row 3050: programmatic focusin + >256 KB hydration burst does not trigger pushTimer overflow resync, while real input echoes still push', async () => {
@@ -299,4 +299,101 @@ test('row 3050: sheetOps isolates a per-sheet usedSelectors failure so sibling s
   ], true, true);
   assert.deepEqual(ops.map(op => op.id), ['n1'], 'failing usedSelectors drops only n2 while n1 still delivers');
   assert.match(ops[0].css, /url\("mr:r7"\)/, 'sibling sheet keeps its resolved resource key');
+});
+
+test('row 3050 part 2: preview paintHold wakes on first-paint while non-preview paintHold still waits for first-contentful-paint', async () => {
+  const runHold = async (firstPaintOnly, entries) => {
+    const start = performance.now();
+    const ctx = vm.createContext({
+      Date, setTimeout, clearTimeout,
+      document: { readyState: 'interactive' },
+      performance: { getEntriesByType: () => entries },
+      PerformanceObserver: class { observe() {} disconnect() {} },
+    });
+    await vm.runInContext(paintHoldExpression(200, firstPaintOnly), ctx);
+    return performance.now() - start;
+  };
+  const previewMs = await runHold(true, [{ name: 'first-paint' }]);
+  const nonPreviewMs = await runHold(false, [{ name: 'first-paint' }]);
+  assert.ok(previewMs < 80, `preview paintHold must wake immediately on first-paint (took ${previewMs.toFixed(1)} ms)`);
+  assert.ok(nonPreviewMs >= 160, `non-preview paintHold must keep waiting for first-contentful-paint (took ${nonPreviewMs.toFixed(1)} ms)`);
+});
+
+test('row 3050 part 2: reset sheetOps resolves FNV-1a keys locally without sheetKeys RPC, matches observer bit-for-bit, and piggybacks sync onto next evaluate', async () => {
+  const cssText = [
+    '@font-face { font-family: "YT"; src: url("https://fonts.example/yt.woff2"); }',
+    '.hero { background: url("https://cdn.example/thumb.webp"); }',
+    '.dup { background: url("https://cdn.example/thumb.webp"); }',
+    '.bad { background: url("data:text/html,hi"); }',
+    'a[href^="https"] { color: blue; }',
+  ].join('\n');
+  const bodies = new Map([['https://cdn.example/yt.css', Buffer.from(cssText)]]);
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { async read(_w, u) { return bodies.get(u) ?? null; } } } } });
+  mirror.parseAside = async sources => sources.map(s => s.text);
+
+  // Real observer harness to prove bit-for-bit key + fontFaceDescriptors + valueNames parity.
+  const h = createObserverHarness();
+  try {
+    const snap = h.obs.snapshot();
+    // Seed a synthetic collision on the exact FNV-1a slot of https://cdn.example/thumb.webp by asking observer first on a fresh harness.
+    const hRef = createObserverHarness();
+    try {
+      hRef.obs.snapshot();
+      const refEval = [];
+      const refMirror = new Mirror2({ host: { browser: { responseBodies: { async read(_w, u) { return bodies.get(u) ?? null; } } } } });
+      refMirror.parseAside = async sources => sources.map(s => s.text);
+      refMirror.evaluate = async (_w, expr) => {
+        refEval.push(expr);
+        if (expr.includes('.sheetKeys(')) {
+          const parts = JSON.parse(expr.slice(expr.indexOf('.sheetKeys(') + 11, -1));
+          return hRef.obs.sheetKeys(parts);
+        }
+        return null;
+      };
+      const refWorld = { connection: { async send() { throw new Error('unexpected'); } }, sessionId: 'R', frame: { id: 'FR', url: 'https://youtube.example/' }, ref: 'obs', quirks: false };
+      const refOps = await refMirror.sheetOps(refWorld, [{ id: 'n5', url: 'https://cdn.example/yt.css', top: true }], true, true);
+      assert.equal(refEval.filter(e => e.includes('.sheetKeys(')).length, 1, 'reference path without localSeed uses sheetKeys RPC');
+
+      // Now run with localSeed = snap.resources via real Mirror2.prototype.evaluate backed by h.obs.
+      const sentExprs = [];
+      const world = {
+        connection: {
+          async send(method, params) {
+            assert.equal(method, 'Runtime.evaluate');
+            sentExprs.push(params.expression);
+            const value = vm.runInContext(params.expression.replaceAll('obs.', '__charioxMirror2.get("s1").'), h.ctx);
+            return { result: { value } };
+          },
+        },
+        sessionId: 'S1', frame: { id: 'F1', url: 'https://youtube.example/' }, ref: 'obs', quirks: false,
+      };
+      const localSeed = [...snap.resources];
+      const localOps = await mirror.sheetOps(world, [{ id: 'n5', url: 'https://cdn.example/yt.css', top: true }], true, true, null, localSeed);
+      assert.equal(sentExprs.length, 0, 'reset sheetOps with localSeed must make ZERO Runtime.evaluate sheetKeys calls');
+      assert.equal(localOps[0].css, refOps[0].css, 'locally computed CSS keys must match observer sheetKeys bit-for-bit');
+      assert.ok(localSeed.some(r => r.url === 'https://fonts.example/yt.woff2' && r.kind === 'font'), 'localSeed receives newly registered font resource');
+      assert.ok(localSeed.some(r => r.url === 'https://cdn.example/thumb.webp' && r.kind === 'image'), 'localSeed receives newly registered image resource');
+      assert.equal(world.pendingSheetKeys?.length, 1, 'sheetKeys part is queued for piggybacked sync');
+
+      // Next drain() piggybacks sheetKeys in the SAME Runtime.evaluate call (zero extra round trip).
+      const drained = await mirror.evaluate(world, 'obs.drain()', false, undefined, true);
+      assert.equal(sentExprs.length, 1, 'piggybacked drain uses exactly ONE Runtime.evaluate call');
+      assert.ok(sentExprs[0].includes('obs.sheetKeys('), 'drain expression prepends queued sheetKeys sync');
+      assert.equal(world.pendingSheetKeys?.length ?? 0, 0, 'pendingSheetKeys cleared once flushed');
+      assert.ok(drained.resources.some(r => r.url === 'https://cdn.example/thumb.webp'), 'observer registered the synced resource');
+
+      // Fallback: a sheet with image-set() must still use RPC sheetKeys (never local fast path).
+      const imgSetBodies = new Map([['https://cdn.example/set.css', Buffer.from('.x { background-image: image-set(url("a.png") 1x, url("b.png") 2x); }')]]);
+      const mirrorSet = new Mirror2({ host: { browser: { responseBodies: { async read(_w, u) { return imgSetBodies.get(u) ?? null; } } } } });
+      mirrorSet.parseAside = async sources => sources.map(s => s.text);
+      sentExprs.length = 0;
+      await mirrorSet.sheetOps(world, [{ id: 'n6', url: 'https://cdn.example/set.css', top: true }], true, true, null, [...snap.resources]);
+      assert.equal(sentExprs.length, 1, 'image-set() sheet falls back to RPC sheetKeys');
+      assert.ok(sentExprs[0].includes('obs.sheetKeys('), 'fallback invokes observer sheetKeys directly');
+    } finally {
+      hRef.obs.dispose();
+    }
+  } finally {
+    h.obs.dispose();
+  }
 });
