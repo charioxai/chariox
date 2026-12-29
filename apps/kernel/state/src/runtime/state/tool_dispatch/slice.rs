@@ -221,14 +221,30 @@ impl KernelRuntimeState {
                 ensure_browser_target_matches_expectations(&browser_status, &args)?;
                 let selector = browser_selector(args.selector.as_deref(), args.field_id.as_deref());
                 ensure_browser_fill_target(&browser_status, selector.as_deref())?;
-                ensure_browser_secret_target_is_editable(&browser_status, selector.as_deref())?;
+                let is_username =
+                    args.field == crate::transport::runtime_tools::BrowserCredentialField::Username;
+                if is_username {
+                    ensure_browser_username_target_is_editable(
+                        &browser_status,
+                        selector.as_deref(),
+                    )?;
+                } else {
+                    ensure_browser_secret_target_is_editable(&browser_status, selector.as_deref())?;
+                }
+                let remote_injection = if is_username {
+                    crate::transport::relay_peer::RemoteCredentialSecretInjection::BrowserUsername {
+                        target_url: browser_url.clone(),
+                    }
+                } else {
+                    crate::transport::relay_peer::RemoteCredentialSecretInjection::Browser {
+                        target_url: browser_url.clone(),
+                    }
+                };
                 let secret = match self
                     .resolve_remote_home_credential_secret(
                         provider_run,
                         &args.credential_id,
-                        crate::transport::relay_peer::RemoteCredentialSecretInjection::Browser {
-                            target_url: browser_url.clone(),
-                        },
+                        remote_injection,
                     )
                     .await?
                 {
@@ -246,14 +262,25 @@ impl KernelRuntimeState {
                             credentials,
                             &user_config.credential_vault,
                         )?;
-                        service.validate_browser_secret_input_for_target_url(
-                            &args.credential_id,
-                            &browser_url,
-                        )?;
-                        zeroize::Zeroizing::new(service.browser_secret_input_for_target_url(
-                            &args.credential_id,
-                            &browser_url,
-                        )?)
+                        if is_username {
+                            service.validate_browser_username_input_for_target_url(
+                                &args.credential_id,
+                                &browser_url,
+                            )?;
+                            zeroize::Zeroizing::new(service.browser_username_input_for_target_url(
+                                &args.credential_id,
+                                &browser_url,
+                            )?)
+                        } else {
+                            service.validate_browser_secret_input_for_target_url(
+                                &args.credential_id,
+                                &browser_url,
+                            )?;
+                            zeroize::Zeroizing::new(service.browser_secret_input_for_target_url(
+                                &args.credential_id,
+                                &browser_url,
+                            )?)
+                        }
                     }
                 };
                 let mut command_args = vec![if args.submit {

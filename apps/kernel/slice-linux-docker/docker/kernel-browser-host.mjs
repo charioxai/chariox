@@ -4539,11 +4539,15 @@ export class KernelBrowserHost {
         // loosen ordinary Vault secret insertion into password fields.
         const codeInput = params.mask_code_input === true;
         const factorInput = params.vault_factor_input === true;
+        const usernameTarget = params.username_target === true || params.action?.username_target === true;
         if (codeInput && (!String(params.observed_by ?? "").startsWith("terminal:") ||
             params.action?.kind !== "fill" || typeof params.action?.expected_document_url !== "string")) {
           throw new UserDomainRefusal("not_granted");
         }
         if (factorInput && (request.params.action?.kind !== "fill" || typeof request.params.action?.expected_document_url !== "string")) {
+          throw new UserDomainRefusal("not_granted");
+        }
+        if (usernameTarget && (params.action?.kind !== "fill" || typeof params.action?.expected_document_url !== "string")) {
           throw new UserDomainRefusal("not_granted");
         }
         await this.start({ signal });
@@ -4558,7 +4562,7 @@ export class KernelBrowserHost {
           await this.resumeWebBotAuthRestore(params.tab_id, { allowUnsigned: disablesWebBotAuth(webBotAuth) });
         }
         if (params._vault_payment) this.paymentActions.register(tab, params._vault_payment);
-        const action = { ...params.action, mask_code_input: codeInput, vault_factor_input: factorInput, plain_target: params.plain_target === true };
+        const action = { ...params.action, mask_code_input: codeInput, vault_factor_input: factorInput, plain_target: params.plain_target === true, username_target: usernameTarget };
         if (action.kind === "fill") {
           this.secretFilledDocs.set(tab.tab_id, tab.document_id);
           this.formDrafts.delete(tab.tab_id);

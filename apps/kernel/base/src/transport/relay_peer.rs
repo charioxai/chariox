@@ -698,6 +698,11 @@ pub enum RemoteCredentialSecretInjection {
     Browser {
         target_url: String,
     },
+    /// Protocol 488 (row 2989): resolves only the encrypted username of a `SiteLogin` browser entry.
+    /// Older peers do not recognize this variant and refuse cleanly instead of returning the password.
+    BrowserUsername {
+        target_url: String,
+    },
     Computer,
     Pty,
     /// A value for a file or a command in the leased worker's workspace.

@@ -389,3 +389,139 @@ async fn a_forwarded_request_the_handle_refuses_does_not_ask_the_locked_home_vau
         );
     }
 }
+
+#[tokio::test]
+async fn row_2989_forwarded_browser_username_resolves_only_site_login_and_refuses_password_only_entries(
+) {
+    let _env_guard = crate::test_support::env_lock();
+    let private = crate::test_support::TestTempDir::new("chariox-r2989-remote-user");
+    let _home = crate::test_support::EnvVarGuard::set("CHARIOX_HOME", private.path().join("home"));
+    let vault = private.path().join("vault").join("vault.json");
+    crate::secret::create_chariox_encrypted_vault_for_test(&vault, "demo passphrase").unwrap();
+    let store = crate::secret::CharioxEncryptedVault::open(&vault, "demo passphrase").unwrap();
+    let pair = crate::config::SiteLogin::new("demo-gh-user", "demo-gh-pass").unwrap();
+    store.set("github_login", &pair.encode().unwrap()).unwrap();
+    store.set("github_pw_only", "only-a-password").unwrap();
+
+    let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+    registry
+        .upsert(crate::config::UserCredentialConfig {
+            id: "github_login".into(),
+            description: None,
+            source: crate::config::UserCredentialSourceConfig::Vault {
+                key: "github_login".into(),
+            },
+            allowed_hosts: vec!["github.com".into()],
+            allowed_uses: vec![crate::config::UserCredentialUse::Browser],
+            injection: crate::config::UserCredentialInjectionConfig::Browser,
+            metadata: Some(crate::config::UserCredentialMetadata {
+                use_binding: Some(crate::config::VaultUseBinding {
+                    target: crate::config::VaultUseTarget::Site {
+                        origin: "https://github.com".into(),
+                    },
+                    extra_targets: Vec::new(),
+                    value_kind: crate::config::VaultValueKind::SiteLogin,
+                }),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+    registry
+        .upsert(crate::config::UserCredentialConfig {
+            id: "github_pw_only".into(),
+            description: None,
+            source: crate::config::UserCredentialSourceConfig::Vault {
+                key: "github_pw_only".into(),
+            },
+            allowed_hosts: vec!["github.com".into()],
+            allowed_uses: vec![crate::config::UserCredentialUse::Browser],
+            injection: crate::config::UserCredentialInjectionConfig::Browser,
+            metadata: Some(crate::config::UserCredentialMetadata {
+                use_binding: Some(crate::config::VaultUseBinding {
+                    target: crate::config::VaultUseTarget::Site {
+                        origin: "https://github.com".into(),
+                    },
+                    extra_targets: Vec::new(),
+                    value_kind: crate::config::VaultValueKind::Secret,
+                }),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+
+    // Wire tag for BrowserUsername must be distinct so older peers fail deserialization
+    // instead of answering with the password.
+    let wire = serde_json::to_value(
+        crate::transport::relay_peer::RemoteCredentialSecretInjection::BrowserUsername {
+            target_url: "https://github.com/login".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(wire["kind"], "browser_username");
+
+    let mut config = DaemonConfig::for_tests();
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = vault.display().to_string();
+    let (router, context, _agent_id) = remote_home_invocation_router_with_active_prompt_and_config(
+        "forwarded-browser-username",
+        config,
+    );
+    let session_id = context.home_session_id.clone();
+
+    // 1. Password-only entry MUST be refused before unlock and NEVER return the password.
+    let refused = router
+        .runtime_state
+        .resolve_forwarded_home_credential_secret(
+            context.clone(),
+            "github_pw_only".into(),
+            crate::transport::relay_peer::RemoteCredentialSecretInjection::BrowserUsername {
+                target_url: "https://github.com/login".into(),
+            },
+        )
+        .await
+        .expect_err("password-only entry must refuse BrowserUsername");
+    assert!(
+        !refused.to_string().contains("only-a-password"),
+        "refusal must never echo password: {refused}"
+    );
+    let session = router
+        .runtime_state
+        .session_snapshot(&session_id)
+        .await
+        .unwrap();
+    assert!(
+        session.active_interactions().is_empty(),
+        "password-only refusal must happen before Vault unlock"
+    );
+
+    // 2. Unlock Vault and verify BrowserUsername returns ONLY username while Browser returns ONLY password.
+    router
+        .runtime_state
+        .unlock_vault_for_test("demo passphrase");
+    let (_, username) = router
+        .runtime_state
+        .resolve_forwarded_home_credential_secret(
+            context.clone(),
+            "github_login".into(),
+            crate::transport::relay_peer::RemoteCredentialSecretInjection::BrowserUsername {
+                target_url: "https://github.com/login".into(),
+            },
+        )
+        .await
+        .expect("site_login username should resolve on bound origin");
+    assert_eq!(username, "demo-gh-user");
+
+    let (_, password) = router
+        .runtime_state
+        .resolve_forwarded_home_credential_secret(
+            context,
+            "github_login".into(),
+            crate::transport::relay_peer::RemoteCredentialSecretInjection::Browser {
+                target_url: "https://github.com/login".into(),
+            },
+        )
+        .await
+        .expect("site_login password should resolve on bound origin");
+    assert_eq!(password, "demo-gh-pass");
+}

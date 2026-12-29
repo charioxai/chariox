@@ -100,6 +100,7 @@ impl KernelRuntimeState {
                 append: false,
                 submit: false,
                 expected_document_url: Some(url.clone()),
+                username_target: false,
             },
             _ => return outcome(id, HandoffStatus::Failed, kind, Some("invalid_action")),
         };

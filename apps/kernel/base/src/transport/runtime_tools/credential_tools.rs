@@ -108,9 +108,25 @@ pub struct SendSecretToTerminalArgs {
     pub append_newline: bool,
 }
 
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserCredentialField {
+    #[default]
+    Password,
+    Username,
+}
+
+impl BrowserCredentialField {
+    pub fn is_password(&self) -> bool {
+        matches!(self, Self::Password)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasteSecretToSliceArgs {
     pub credential_id: String,
+    #[serde(default, skip_serializing_if = "BrowserCredentialField::is_password")]
+    pub field: BrowserCredentialField,
     #[serde(default)]
     pub submit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -579,6 +595,12 @@ pub fn credential_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
                 "required": ["credential_id"],
                 "properties": {
                     "credential_id": {"type": "string"},
+                    "field": {
+                        "type": "string",
+                        "enum": ["password", "username"],
+                        "default": "password",
+                        "description": "Which value of a site_login entry to fill: password (default) or username (into an observed text/email input only)."
+                    },
                     "submit": {"type": "boolean", "description": "Submit the native containing browser form after filling. Defaults to false. For a separate Next/Sign in button, use false and click the observed button instead."},
                     "expected_host": {"type": "string", "description": "Optional expected current browser host. The paste fails before secret resolution if the browser is on a different host."},
                     "expected_url": {"type": "string", "description": "Optional expected current browser URL prefix. The paste fails before secret resolution if the browser URL does not start with this value."},

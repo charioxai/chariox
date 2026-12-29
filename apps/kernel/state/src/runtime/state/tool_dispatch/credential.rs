@@ -857,6 +857,10 @@ impl KernelRuntimeState {
             } => {
                 service.validate_browser_secret_input_for_target_url(&credential_id, target_url)?
             }
+            crate::transport::relay_peer::RemoteCredentialSecretInjection::BrowserUsername {
+                target_url,
+            } => service
+                .validate_browser_username_input_for_target_url(&credential_id, target_url)?,
             crate::transport::relay_peer::RemoteCredentialSecretInjection::Pty => {
                 service.validate_terminal_secret_input(&credential_id)?
             }
@@ -887,6 +891,12 @@ impl KernelRuntimeState {
                         target_url,
                     } => service
                         .validate_browser_secret_input_for_target_url(&credential_id, target_url)?,
+                    crate::transport::relay_peer::RemoteCredentialSecretInjection::BrowserUsername {
+                        target_url,
+                    } => service.validate_browser_username_input_for_target_url(
+                        &credential_id,
+                        target_url,
+                    )?,
                     crate::transport::relay_peer::RemoteCredentialSecretInjection::Pty => {
                         service.validate_terminal_secret_input(&credential_id)?
                     }
@@ -898,10 +908,14 @@ impl KernelRuntimeState {
                     }
                 };
 
-                let secret_input = self.with_forwarded_binding_operation(|| match injection {
+                let secret_input = self.with_forwarded_binding_operation(|| {
+                    match injection {
                     crate::transport::relay_peer::RemoteCredentialSecretInjection::Browser {
                         target_url,
                     } => service.browser_secret_input_for_target_url(&credential_id, &target_url),
+                    crate::transport::relay_peer::RemoteCredentialSecretInjection::BrowserUsername {
+                        target_url,
+                    } => service.browser_username_input_for_target_url(&credential_id, &target_url),
                     crate::transport::relay_peer::RemoteCredentialSecretInjection::Pty => {
                         service.terminal_secret_input(&credential_id)
                     }
@@ -913,6 +927,7 @@ impl KernelRuntimeState {
                             "unbound Computer secret resolution was rejected before Vault access"
                         )
                     }
+                }
                 })?;
                 Ok::<_, DaemonError>(secret_input)
             })

@@ -150,6 +150,7 @@ impl KernelRuntimeState {
             document_id: &args.document_id,
             node_ref: &args.node_ref,
             reveal_node_ref: args.reveal_node_ref.as_deref(),
+            username_target: false,
         };
         let url = self
             .kernel_browser_secret_target_url(user, &admission, &target, false)

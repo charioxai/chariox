@@ -990,13 +990,13 @@ impl RuntimeSecretService {
         self.resolve_input_secret(credential)
     }
 
-    /// Row 2989: resolves only the encrypted username for a `SiteLogin` entry bound to `target_url`.
-    /// Entries without a saved username refuse cleanly and never fall back to the password.
-    pub fn browser_username_input_for_target_url(
+    /// Row 2989: validates that `credential_id` is a browser `SiteLogin` entry bound to `target_url`.
+    /// Entries without a saved username refuse cleanly before Vault unlock and never fall back to the password.
+    pub fn validate_browser_username_input_for_target_url(
         &self,
         credential_id: &str,
         target_url: &str,
-    ) -> Result<String, DaemonError> {
+    ) -> Result<&UserCredentialConfig, DaemonError> {
         let credential =
             self.validate_browser_secret_input_for_target_url(credential_id, target_url)?;
         if !matches!(credential.injection, UserCredentialInjectionConfig::Browser) {
@@ -1016,6 +1016,18 @@ impl RuntimeSecretService {
                 "This Vault entry does not have a saved username.".into(),
             ));
         }
+        Ok(credential)
+    }
+
+    /// Row 2989: resolves only the encrypted username for a `SiteLogin` entry bound to `target_url`.
+    /// Entries without a saved username refuse cleanly and never fall back to the password.
+    pub fn browser_username_input_for_target_url(
+        &self,
+        credential_id: &str,
+        target_url: &str,
+    ) -> Result<String, DaemonError> {
+        let credential =
+            self.validate_browser_username_input_for_target_url(credential_id, target_url)?;
         let login = self.resolve_site_login(credential)?;
         Ok(login.username().to_owned())
     }
