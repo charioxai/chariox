@@ -1456,6 +1456,10 @@ export async function migrate(_from, _to, { state }) {
                 && entry.step == crate::local::StoreInstallStep::Failed),
         "old failed auto-update must clear once the newer release commits"
     );
+    assert!(
+        store.app_agent_permissions(&owner, &id).unwrap().is_empty(),
+        "real automatic Store update must never auto-grant agent permissions"
+    );
 
     control.lifecycle().stop_blocking(&owner, &id).unwrap();
     control.lifecycle().shutdown_blocking().unwrap();
