@@ -7,9 +7,16 @@ import { BrowserHeaderState, validFaviconPngBase64 } from "./kernel-browser-head
 import {
   TabHistoryRegistry,
   TabFormDraftRegistry,
+  TabScrollPositionRegistry,
   CAPTURE_FORM_DRAFTS_EXPRESSION,
   buildRestoreFormDraftsExpression,
   FORM_DRAFT_CHECKPOINT_MS,
+  SCROLL_RESTORE_WORLD,
+  SCROLL_POSITION_CHECKPOINT_MS,
+  CAPTURE_SCROLL_POSITION_EXPRESSION,
+  CANCEL_SCROLL_RESTORE_EXPRESSION,
+  buildScrollRestoreDocumentScript,
+  buildRestoreScrollPositionExpression,
   isTransientDraftPageUrl,
   normalizeDraftUrl,
 } from "./kernel-browser-history.mjs";
@@ -405,8 +412,15 @@ export class KernelBrowserHost {
     this.formDraftRestoreTimers = new Set();
     this.formDraftRestoreTasks = new Set();
     this.formDraftRestoreWaiters = new Map();
+    this.scrollPositions = new TabScrollPositionRegistry();
+    this.scrollPositionTimers = new Map();
+    this.scrollRestoreTimers = new Set();
+    this.scrollRestoreTasks = new Set();
+    this.scrollRestoreWaiters = new Map();
+    this.scrollRestoreScripts = new Map();
     this.secretFilledDocs = new Map();
     this.formDraftCheckpointMs = FORM_DRAFT_CHECKPOINT_MS;
+    this.scrollPositionCheckpointMs = SCROLL_POSITION_CHECKPOINT_MS;
     this.header = new BrowserHeaderState(() => this.stateSignal.notify(), {
       tabHistory: this.tabHistory,
       isDeferred: tabId => this.webBotAuthRestoreUrls.has(tabId) || this.deferredRestoreTabs.has(tabId),
@@ -466,7 +480,9 @@ export class KernelBrowserHost {
     await this.closeCompositors();
     for (const stream of this.displays.values()) stream.invalidate(true, 'protection');
     if (this.browser) this.browser.protectedValues = new Set(policy.values);
-    if (this.formDrafts.redact(policy.values) && this.browser) void this.save().catch(() => {});
+    const draftsRedacted = this.formDrafts.redact(policy.values);
+    const scrollsRedacted = this.scrollPositions.redact(policy.values);
+    if ((draftsRedacted || scrollsRedacted) && this.browser) void this.save().catch(() => {});
     return {};
   }
   // MP-08/MP-10: concurrent reconciles (e.g. a native click that navigates)
@@ -501,6 +517,7 @@ export class KernelBrowserHost {
           : null;
         const serializedHistory = this.tabHistory.serialize(tab_id, safeUrl, this.protection.values);
         const formDraft = this.formDrafts.serialize(tab_id, serializedHistory.url, this.protection.values);
+        const scrollPosition = this.scrollPositions.serialize(tab_id, serializedHistory.url, this.protection.values);
         return {
           tab_id,
           url: serializedHistory.url,
@@ -509,6 +526,7 @@ export class KernelBrowserHost {
           ...(serializedHistory.back.length ? { history_back: serializedHistory.back } : {}),
           ...(serializedHistory.forward.length ? { history_forward: serializedHistory.forward } : {}),
           ...(formDraft ? { form_draft: formDraft } : {}),
+          ...(scrollPosition ? { scroll_position: scrollPosition } : {}),
           ...(opener && opener !== tab_id ? { opener_tab_id: opener } : {}),
           ...(muted ? { muted: true } : {}),
           ...(projectId ? { web_bot_auth: true, web_bot_auth_project_id: projectId } : {}),
@@ -634,7 +652,7 @@ export class KernelBrowserHost {
     clearTimeout(this.unwatchedTimer);this.unwatchedTimer=null;this.unwatchedTimerAt=Infinity;
     this.agentActivity.clear();this.tabUnwatchedAt.clear();this.frozenTargets.clear();this.freezingTargets.clear();this.mediaPausedTargets.clear();this.pausedMedia.clear();this.mediaCheckedTargets.clear();this.audioPlayingTargets.clear();this.domAudioTargets.clear();this.silentSince.clear();this.activeUploads.clear();
     this.clearFormDraftTimers();
-    this.tabs.clear();this.restoredOpeners.clear();this.tabHistory.clear();this.formDrafts.clear();this.secretFilledDocs.clear();this.header.clear();this.layouts.clear();this.layoutRevisions.clear();this.windowLayout=null;this.resizeSettled=null;
+    this.tabs.clear();this.restoredOpeners.clear();this.tabHistory.clear();this.formDrafts.clear();this.scrollPositions.clear();this.scrollRestoreScripts.clear();this.secretFilledDocs.clear();this.header.clear();this.layouts.clear();this.layoutRevisions.clear();this.windowLayout=null;this.resizeSettled=null;
     this.quarantinedRestoreUrls.clear();
     this.deferredRestoreTabs.clear();
     this.resumingRestoreTabs.clear();
@@ -793,7 +811,10 @@ export class KernelBrowserHost {
         const savedTitle = typeof tab.title === "string" && tab.title ? tab.title.slice(0, 256) : "";
         const savedFavicon = url !== "about:blank" ? validFaviconPngBase64(tab.favicon_png_base64) : null;
         if (savedFavicon) this.savedFavicons.set(tab.tab_id, savedFavicon);
-        const deferForLayout = Boolean(savedWindowLayout) && !quarantined && !defer && !deferBg && url !== "about:blank";
+        this.tabHistory.restoreTab(tab.tab_id, tab);
+        this.formDrafts.restoreTab(tab.tab_id, tab, this.protection.values);
+        const hasSavedScroll = this.scrollPositions.restoreTab(tab.tab_id, tab, this.protection.values);
+        const deferForLayout = (Boolean(savedWindowLayout) || hasSavedScroll) && !quarantined && !defer && !deferBg && url !== "about:blank";
         if (quarantined) this.quarantinedRestoreUrls.set(tab.tab_id, url);
         if (hasWebBotAuth) this.webBotAuthProjects.set(tab.tab_id, tab.web_bot_auth_project_id);
         if (deferForLayout) {
@@ -803,8 +824,6 @@ export class KernelBrowserHost {
         if (typeof tab.opener_tab_id === "string" && tab.opener_tab_id.startsWith("host-tab-") && tab.opener_tab_id !== tab.tab_id) {
           this.restoredOpeners.set(tab.tab_id, { openerTabId: tab.opener_tab_id, generation: this.generation });
         }
-        this.tabHistory.restoreTab(tab.tab_id, tab);
-        this.formDrafts.restoreTab(tab.tab_id, tab, this.protection.values);
         await this.createTab(quarantined || defer || deferBg || deferForLayout ? "about:blank" : url, tab.tab_id, {
           signal,
           background: true,
@@ -835,6 +854,7 @@ export class KernelBrowserHost {
           const restoredTab = this.tabs.get(entry.tabId);
           if (!restoredTab) continue;
           const sessionId = await this.browser.ensureTargetSession(connection, restoredTab.target_id);
+          await this.installScrollRestoreScript(entry.tabId, connection, sessionId);
           connection.send("Page.navigate", { url: entry.url }, sessionId).catch(() => {});
         }
       }
@@ -842,6 +862,7 @@ export class KernelBrowserHost {
       for (const tab of restoreTabs) {
         if (quarantineIds.has(tab.tab_id) || this.isDraftRestoreHeld(tab.tab_id)) continue;
         if (this.formDrafts.pendingFor(tab.tab_id)) this.scheduleFormDraftRestore(tab.tab_id, this.generation);
+        if (this.scrollPositions.pendingFor(tab.tab_id)) this.scheduleScrollPositionRestore(tab.tab_id, this.generation);
       }
       this.recovery.watch(connection);
       if (deferredTabGroups) {
@@ -1472,6 +1493,22 @@ export class KernelBrowserHost {
       this.formDraftRestoreWaiters.clear();
     }
     this.formDraftRestoreTasks?.clear();
+    if (this.scrollPositionTimers) {
+      for (const timer of this.scrollPositionTimers.values()) clearTimeout(timer);
+      this.scrollPositionTimers.clear();
+    }
+    if (this.scrollRestoreTimers) {
+      for (const timer of this.scrollRestoreTimers) clearTimeout(timer);
+      this.scrollRestoreTimers.clear();
+    }
+    if (this.scrollRestoreWaiters) {
+      for (const wake of this.scrollRestoreWaiters.values()) wake();
+      this.scrollRestoreWaiters.clear();
+    }
+    this.scrollRestoreTasks?.clear();
+    if (this.scrollRestoreScripts?.size) {
+      for (const tabId of [...this.scrollRestoreScripts.keys()]) void this.removeScrollRestoreScript(tabId);
+    }
   }
   isErrorPageTarget(targetId) {
     const frame = this.browser?.currentPageFrame?.(targetId)?.frame;
@@ -1647,6 +1684,234 @@ export class KernelBrowserHost {
       this.formDraftRestoreWaiters?.delete(tabId);
     });
   }
+  wakeScrollRestore(tabId) {
+    const wake = this.scrollRestoreWaiters?.get(tabId);
+    if (wake) {
+      this.scrollRestoreWaiters.delete(tabId);
+      wake();
+    }
+  }
+  async evaluateInScrollWorld(connection, sessionId, targetId, expression, timeoutMs = 500) {
+    let contextId;
+    let frameId = this.browser?.currentPageFrame?.(targetId)?.frame?.id;
+    if (!frameId) {
+      try {
+        const tree = await withinMs(connection.send("Page.getFrameTree", {}, sessionId), Math.min(timeoutMs, 250));
+        frameId = tree?.frameTree?.frame?.id;
+      } catch {}
+    }
+    if (typeof frameId === "string" && frameId) {
+      const world = await withinMs(connection.send("Page.createIsolatedWorld", {
+        frameId,
+        worldName: SCROLL_RESTORE_WORLD,
+        grantUniveralAccess: false,
+      }, sessionId), Math.min(timeoutMs, 250));
+      if (Number.isInteger(world?.executionContextId)) contextId = world.executionContextId;
+    }
+    return withinMs(connection.send("Runtime.evaluate", {
+      expression,
+      ...(contextId !== undefined ? { contextId } : {}),
+      returnByValue: true,
+    }, sessionId), timeoutMs);
+  }
+  async installScrollRestoreScript(tabId, connection, sessionId) {
+    const pending = this.scrollPositions?.pendingFor(tabId);
+    if (!pending || !connection || !sessionId) return;
+    await this.removeScrollRestoreScript(tabId);
+    try {
+      const added = await withinMs(connection.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: buildScrollRestoreDocumentScript(pending),
+        worldName: SCROLL_RESTORE_WORLD,
+      }, sessionId), 400);
+      if (typeof added?.identifier === "string" && added.identifier) {
+        this.scrollRestoreScripts.set(tabId, { connection, sessionId, identifier: added.identifier });
+      }
+    } catch {}
+  }
+  async removeScrollRestoreScript(tabId) {
+    const entry = this.scrollRestoreScripts?.get(tabId);
+    if (!entry) return;
+    this.scrollRestoreScripts.delete(tabId);
+    await entry.connection.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: entry.identifier }, entry.sessionId).catch(() => {});
+  }
+  cancelPendingScrollRestore(tabId) {
+    if (!tabId) return;
+    const hadPending = Boolean(this.scrollPositions?.pendingFor(tabId));
+    if (hadPending) this.scrollPositions.clearPendingRestore(tabId, { drop: true });
+    this.wakeScrollRestore(tabId);
+    void this.removeScrollRestoreScript(tabId);
+    if (!hadPending || !this.browser || !this.isBrowserLive()) return;
+    const tab = this.tabs.get(tabId);
+    if (!tab) return;
+    void this.browser.resolvePageTarget(tab.target_id).then(({ connection, sessionId }) => (
+      this.evaluateInScrollWorld(connection, sessionId, tab.target_id, CANCEL_SCROLL_RESTORE_EXPRESSION, 250)
+    )).catch(() => {});
+  }
+  async snapshotTabScrollPosition(tab, browser = this.browser) {
+    if (!tab || !browser || !this.isBrowserLive(browser) || this.restoring || this.protection.unknown) return false;
+    if (this.isDraftRestoreHeld(tab.tab_id)) return false;
+    try {
+      const { connection, sessionId } = await browser.resolvePageTarget(tab.target_id);
+      const reply = await this.evaluateInScrollWorld(connection, sessionId, tab.target_id, CAPTURE_SCROLL_POSITION_EXPRESSION, 400);
+      const value = reply?.result?.value;
+      if (!value || typeof value !== "object") return false;
+      const pageUrl = typeof value.url === "string" && value.url ? value.url : tab.url;
+      // Never let a blank or Chrome error page (e.g. failed reload while server is down) wipe a saved scroll position.
+      if (isTransientDraftPageUrl(pageUrl)) return false;
+      // Do not overwrite a still-pending scroll restore while the document is loading or still at (0, 0) waiting to restore.
+      if (this.scrollPositions.pendingFor(tab.tab_id) && (value.readyState === "loading" || (value.x === 0 && value.y === 0))) {
+        return false;
+      }
+      // Do not overwrite a settled scroll position while a same-URL reload is still mid-load at (0, 0).
+      if (value.readyState === "loading" && value.x === 0 && value.y === 0 && this.scrollPositions.tabs.has(tab.tab_id)) {
+        return false;
+      }
+      return this.scrollPositions.observe(tab.tab_id, pageUrl, { x: value.x, y: value.y }, {
+        protectedValues: this.protection.values,
+      });
+    } catch {
+      return false;
+    }
+  }
+  async snapshotTabScrollPositions() {
+    const browser = this.browser;
+    if (!browser || !this.isBrowserLive(browser)) return;
+    await Promise.allSettled([...this.tabs.values()].map(tab => this.snapshotTabScrollPosition(tab, browser)));
+  }
+  scheduleScrollPositionCheckpoint(tabId) {
+    if (!tabId || !this.browser || !this.isBrowserLive() || this.stopping) return;
+    const existing = this.scrollPositionTimers.get(tabId);
+    if (existing) clearTimeout(existing);
+    const generation = this.generation;
+    const timer = setTimeout(() => {
+      this.scrollPositionTimers.delete(tabId);
+      if (this.generation !== generation || this.stopping || !this.isBrowserLive()) return;
+      const tab = this.tabs.get(tabId);
+      if (!tab) return;
+      void this.snapshotTabScrollPosition(tab).then(changed => {
+        if (changed && this.generation === generation && !this.stopping) return this.save();
+      }).catch(() => {});
+    }, this.scrollPositionCheckpointMs);
+    timer.unref?.();
+    this.scrollPositionTimers.set(tabId, timer);
+  }
+  async applyPendingScrollRestoreNow(tabId) {
+    if (!tabId || this.restoring || this.stopping || !this.isBrowserLive() || this.isDraftRestoreHeld(tabId)) return;
+    const target = this.scrollPositions?.pendingFor(tabId);
+    const tab = this.tabs.get(tabId);
+    if (!target || !tab || this.isErrorPageTarget(tab.target_id)) return;
+    try {
+      const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
+      const reply = await this.evaluateInScrollWorld(connection, sessionId, tab.target_id, buildRestoreScrollPositionExpression(target), 200);
+      const outcome = reply?.result?.value;
+      if (outcome?.status === "applied") {
+        this.scrollPositions.markRestored(tabId, { x: outcome.x, y: outcome.y });
+        void this.removeScrollRestoreScript(tabId);
+        this.wakeScrollRestore(tabId);
+      } else if (outcome?.status === "cancelled" || outcome?.status === "user_scrolled") {
+        this.scrollPositions.clearPendingRestore(tabId, { drop: true });
+        void this.removeScrollRestoreScript(tabId);
+        this.wakeScrollRestore(tabId);
+      } else if (outcome?.status === "url_mismatch" && !isTransientDraftPageUrl(outcome.currentUrl)) {
+        this.scrollPositions.clearPendingRestore(tabId, { drop: true });
+        void this.removeScrollRestoreScript(tabId);
+        this.wakeScrollRestore(tabId);
+        void this.save().catch(() => {});
+      }
+    } catch {}
+  }
+  schedulePendingScrollPositionRestore(tabId, url) {
+    if (this.restoring || this.isDraftRestoreHeld(tabId)) return;
+    const tab = this.tabs.get(tabId);
+    if (tab && this.isErrorPageTarget(tab.target_id)) return;
+    const pending = this.scrollPositions?.pendingFor(tabId);
+    if (pending && normalizeDraftUrl(url) === pending.url) {
+      if (this.scrollRestoreTasks.has(tabId)) this.wakeScrollRestore(tabId);
+      else this.scheduleScrollPositionRestore(tabId, this.generation);
+    }
+  }
+  scheduleScrollPositionRestore(tabId, generation) {
+    if (!tabId || this.scrollRestoreTasks.has(tabId) || this.isDraftRestoreHeld(tabId)) return;
+    this.scrollRestoreTasks.add(tabId);
+    const pause = ms => new Promise(resolve => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.scrollRestoreTimers.delete(timer);
+        if (this.scrollRestoreWaiters?.get(tabId) === done) this.scrollRestoreWaiters.delete(tabId);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      timer.unref?.();
+      this.scrollRestoreTimers.add(timer);
+      this.scrollRestoreWaiters?.set(tabId, done);
+    });
+    const run = async () => {
+      const ramp = [50, 100, 150, 250, 400, 500];
+      let completeGrowing = 0;
+      let transientProbes = 0;
+      for (;;) {
+        if (this.generation !== generation || this.stopping || !this.isBrowserLive() || this.protection.unknown || this.isDraftRestoreHeld(tabId)) return;
+        const target = this.scrollPositions.pendingFor(tabId);
+        const tab = this.tabs.get(tabId);
+        if (!target || !tab || this.isErrorPageTarget(tab.target_id)) return;
+        let sawComplete = false;
+        try {
+          const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
+          // After complete page load + short settle (~600ms, 2 complete probes), allow ONE final clamped scroll and stop.
+          const allowClamp = completeGrowing >= 2;
+          const reply = await this.evaluateInScrollWorld(connection, sessionId, tab.target_id, buildRestoreScrollPositionExpression(target, { allowClamp }), 500);
+          const outcome = reply?.result?.value;
+          if (outcome?.status === "applied") {
+            this.scrollPositions.markRestored(tabId, { x: outcome.x, y: outcome.y });
+            void this.removeScrollRestoreScript(tabId);
+            if (outcome.clamped) void this.save().catch(() => {});
+            return;
+          } else if (outcome?.status === "not_scrollable") {
+            this.scrollPositions.clearPendingRestore(tabId, { drop: true });
+            void this.removeScrollRestoreScript(tabId);
+            void this.save().catch(() => {});
+            return;
+          } else if (outcome?.status === "cancelled" || outcome?.status === "user_scrolled") {
+            this.scrollPositions.clearPendingRestore(tabId, { drop: true });
+            void this.removeScrollRestoreScript(tabId);
+            return;
+          } else if (outcome?.status === "url_mismatch") {
+            if (typeof outcome.currentUrl === "string" && outcome.currentUrl.startsWith("chrome-error://")) {
+              return;
+            }
+            if (!isTransientDraftPageUrl(outcome.currentUrl)) {
+              this.scrollPositions.clearPendingRestore(tabId, { drop: true });
+              void this.removeScrollRestoreScript(tabId);
+              void this.save().catch(() => {});
+              return;
+            }
+            completeGrowing = 0;
+            transientProbes++;
+          } else if (outcome?.status === "growing" && outcome.readyState === "complete") {
+            sawComplete = true;
+            completeGrowing++;
+            transientProbes = 0;
+          } else {
+            completeGrowing = 0;
+            transientProbes++;
+          }
+        } catch {
+          completeGrowing = 0;
+          transientProbes++;
+        }
+        if (!sawComplete && transientProbes >= 60) return;
+        const waitMs = sawComplete ? 300 : (ramp[Math.max(0, transientProbes - 1)] ?? 1000);
+        await pause(waitMs);
+      }
+    };
+    void run().finally(() => {
+      this.scrollRestoreTasks.delete(tabId);
+      this.scrollRestoreWaiters?.delete(tabId);
+    });
+  }
   async stopNow({ recovering = false, preserveDesktop = false } = {}) {
     if (this.stopped && !this.browser && !this.chromium?.child && !this.chromium?.desktop?.isLive?.()
         && !this.displays.size && !this.displayTeardowns.size && !this.compositors.size
@@ -1680,7 +1945,7 @@ export class KernelBrowserHost {
       }
       this.clearFormDraftTimers();
       if (this.browser && this.tabs.size > 0 && !this.restoring && this.isBrowserLive()) {
-        await withinMs(Promise.all([this.snapshotTabHistories(), this.snapshotTabFormDrafts()]), 800);
+        await withinMs(Promise.all([this.snapshotTabHistories(), this.snapshotTabFormDrafts(), this.snapshotTabScrollPositions()]), 800);
         needSave = true;
       }
       if (needSave) await this.save().catch(() => {});
@@ -2008,6 +2273,7 @@ export class KernelBrowserHost {
     }
     this.tabHistory?.prune(this.tabs.keys());
     this.formDrafts?.prune(this.tabs.keys());
+    this.scrollPositions?.prune(this.tabs.keys());
     if (this.secretFilledDocs) {
       for (const id of [...this.secretFilledDocs.keys()]) {
         const liveTab = this.tabs.get(id);
@@ -2019,13 +2285,28 @@ export class KernelBrowserHost {
         if (!this.tabs.has(id)) { clearTimeout(timer); this.formDraftTimers.delete(id); }
       }
     }
-    let formDraftsChanged = false;
+    if (this.scrollPositionTimers) {
+      for (const [id, timer] of [...this.scrollPositionTimers.entries()]) {
+        if (!this.tabs.has(id)) { clearTimeout(timer); this.scrollPositionTimers.delete(id); }
+      }
+    }
+    if (this.scrollRestoreScripts) {
+      for (const id of [...this.scrollRestoreScripts.keys()]) {
+        if (!this.tabs.has(id)) void this.removeScrollRestoreScript(id);
+      }
+    }
+    let restoreStateChanged = false;
     for (const tab of this.tabs.values()) {
       if (this.isDraftRestoreHeld(tab.tab_id)) continue;
-      if (this.formDrafts?.noteLiveTab(tab.tab_id, tab.url, tab.document_id)) formDraftsChanged = true;
+      if (this.formDrafts?.noteLiveTab(tab.tab_id, tab.url, tab.document_id)) restoreStateChanged = true;
+      if (this.scrollPositions?.noteLiveTab(tab.tab_id, tab.url)) {
+        restoreStateChanged = true;
+        void this.removeScrollRestoreScript(tab.tab_id);
+      }
       this.schedulePendingFormDraftRestore(tab.tab_id, tab.url);
+      this.schedulePendingScrollPositionRestore(tab.tab_id, tab.url);
     }
-    if (formDraftsChanged && !this.restoring) void this.save().catch(() => {});
+    if (restoreStateChanged && !this.restoring) void this.save().catch(() => {});
     // A surviving Tab keeps its committed page size; only retired Tabs drop theirs.
     for (const map of [this.layouts, this.layoutRevisions]) for (const id of [...map.keys()]) if (!this.tabs.has(id)) map.delete(id);
     // A Tab that opened in the resized window is laid out at the window's size, not the canonical one.
@@ -2374,11 +2655,16 @@ export class KernelBrowserHost {
       this.tabs.set(id, { ...tab, document_id: documentId, ...(keepUrl ? { url: effectiveUrl } : {}) });
       this.commitsToRead.add(targetId);
       if (!this.restoring && !this.isDraftRestoreHeld(id)) {
-        if (keepUrl && this.formDrafts?.noteLiveTab(id, effectiveUrl, documentId)) {
-          void this.save().catch(() => {});
+        let changed = false;
+        if (keepUrl && this.formDrafts?.noteLiveTab(id, effectiveUrl, documentId)) changed = true;
+        if (keepUrl && this.scrollPositions?.noteLiveTab(id, effectiveUrl)) {
+          changed = true;
+          void this.removeScrollRestoreScript(id);
         }
+        if (changed) void this.save().catch(() => {});
         if (keepUrl && !this.isErrorPageTarget(targetId)) {
           this.schedulePendingFormDraftRestore(id, effectiveUrl);
+          this.schedulePendingScrollPositionRestore(id, effectiveUrl);
         }
       }
       return;
@@ -2392,6 +2678,7 @@ export class KernelBrowserHost {
       if (this.isDraftRestoreHeld(id)) return;
       const url = typeof frame?.url === "string" && !isTransientDraftPageUrl(frame.url) ? frame.url : tab.url;
       this.schedulePendingFormDraftRestore(id, url);
+      this.schedulePendingScrollPositionRestore(id, url);
       return;
     }
   }
@@ -2462,10 +2749,12 @@ export class KernelBrowserHost {
     const connection = await this.browser.ensureConnection();
     const sessionId = await this.browser.ensureTargetSession(connection, tab.target_id);
     this.tabHistory.noteTabCreated(tabId, deferred.url);
+    await this.installScrollRestoreScript(tabId, connection, sessionId);
     await sendNavigation(connection, deferred.url, sessionId);
     this.webBotAuthRestoreUrls.delete(tabId);
     tab.url = deferred.url;
     this.schedulePendingFormDraftRestore(tabId, tab.url);
+    this.schedulePendingScrollPositionRestore(tabId, tab.url);
     this.stateSignal.notify();
   }
   isDeferredUnloaded(tabId) {
@@ -2551,6 +2840,7 @@ export class KernelBrowserHost {
         }
       }
       this.tabHistory.noteTabCreated(tabId, deferred.url);
+      await this.installScrollRestoreScript(tabId, connection, sessionId);
       let committed = false;
       if (historyKey) {
         // Page.navigate can reply before the new renderer can read history.
@@ -2592,6 +2882,7 @@ export class KernelBrowserHost {
       const live = this.tabs.get(tabId) ?? tab;
       live.url = deferred.url;
       this.schedulePendingFormDraftRestore(tabId, live.url);
+      this.schedulePendingScrollPositionRestore(tabId, live.url);
       this.stateSignal.notify();
       return { resumed: true, committed };
     })().finally(() => { this.resumingRestoreTabs?.delete(tabId); });
@@ -2613,10 +2904,12 @@ export class KernelBrowserHost {
     const connection = await this.browser.ensureConnection();
     const sessionId = await this.browser.ensureTargetSession(connection, tab.target_id);
     this.tabHistory.noteTabCreated(tabId, url);
+    await this.installScrollRestoreScript(tabId, connection, sessionId);
     const sent = await sendNavigation(connection, url, sessionId);
     this.quarantinedRestoreUrls.delete(tabId);
     tab.url = url;
     this.schedulePendingFormDraftRestore(tabId, tab.url);
+    this.schedulePendingScrollPositionRestore(tabId, tab.url);
     await this.save().catch(() => {});
     this.stateSignal.notify();
     return sent;
@@ -2817,6 +3110,13 @@ export class KernelBrowserHost {
     if (command.action?.kind === 'selection' || hoverMove(command)) return;
     this.personInputAt.set(command.tab_id, Date.now());
     const inputKind = command.input?.kind === 'mirror' ? command.input.action?.kind : (command.input?.kind ?? command.action?.kind);
+    const keyName = command.input?.kind === 'mirror' ? command.input.action?.key : (command.input?.key ?? command.action?.key);
+    const isScrollKey = inputKind === 'key' && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(keyName);
+    const isScrollInput = ['scroll', 'scroll_to', 'wheel'].includes(inputKind) || isScrollKey;
+    if (isScrollInput) {
+      if (this.scrollPositions?.pendingFor(command.tab_id)) this.cancelPendingScrollRestore(command.tab_id);
+      this.scheduleScrollPositionCheckpoint(command.tab_id);
+    }
     if (!['move', 'leave', 'scroll', 'scroll_to', 'wheel', 'selection', 'focus', 'blur'].includes(inputKind)) {
       this.scheduleFormDraftCheckpoint(command.tab_id);
     }
@@ -3580,7 +3880,9 @@ export class KernelBrowserHost {
         : null;
       const tabUrls = [...this.tabs.values()].map(tab => tab.url).filter(url => typeof url === "string");
       const out = await signOutSite(connection, site, { keepaliveSession, tabUrls });
-      if (this.formDrafts.clearSite(site)) await this.save().catch(() => {});
+      const clearedDrafts = this.formDrafts.clearSite(site);
+      const clearedScrolls = this.scrollPositions.clearSite(site);
+      if (clearedDrafts || clearedScrolls) await this.save().catch(() => {});
       return out;
     }
     if (command.op === "configureWebBotAuth") {
@@ -4056,6 +4358,8 @@ export class KernelBrowserHost {
       this.quarantinedRestoreUrls.delete(tab.tab_id);
       this.deferredRestoreTabs.delete(tab.tab_id);
       this.formDrafts.delete(tab.tab_id);
+      this.scrollPositions.delete(tab.tab_id);
+      void this.removeScrollRestoreScript(tab.tab_id);
       this.savedFavicons.delete(tab.tab_id);
       this.pendingRestoreUrls.delete(tab.tab_id);
       for (const observed of this.observedDocuments.values()) observed.delete(tab.tab_id);
@@ -4232,8 +4536,15 @@ export class KernelBrowserHost {
       }
       this.header.invalidate(tab.tab_id);
       this.restoredOpeners.delete(tab.tab_id);
-      if (this.formDrafts?.noteLiveTab(tab.tab_id, targetUrl, navigated?.document_id ?? null)) void this.save().catch(() => {});
+      let navRestoreChanged = false;
+      if (this.formDrafts?.noteLiveTab(tab.tab_id, targetUrl, navigated?.document_id ?? null)) navRestoreChanged = true;
+      if (this.scrollPositions?.noteLiveTab(tab.tab_id, targetUrl)) {
+        navRestoreChanged = true;
+        void this.removeScrollRestoreScript(tab.tab_id);
+      }
+      if (navRestoreChanged) void this.save().catch(() => {});
       this.schedulePendingFormDraftRestore(tab.tab_id, targetUrl);
+      this.schedulePendingScrollPositionRestore(tab.tab_id, targetUrl);
       const stored = this.tabs.get(tab.tab_id);
       // Reading the pages waits for the same server: answer with what is known, later state reads bring the new document.
       if (navigated?.still_loading) {

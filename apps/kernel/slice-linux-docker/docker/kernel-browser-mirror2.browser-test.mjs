@@ -8499,3 +8499,51 @@ test("initial mirror reset waits for render-blocking stylesheet before first pai
   },
   { viewport_first: true }
 ));
+
+test("Row 3068: reading scroll position restores before first Mirror2 snapshot after real browser restart, leaves history.scrollRestoration untouched, stays invisible in isolated world, and survives Reload", { timeout: 30000 }, () => mirrored(
+  `<title>Long Article</title><style>body{margin:0}p{height:200px;margin:0;border-bottom:1px solid #ddd}</style>${Array.from({ length: 30 }, (_, i) => `<p id="p${i}">Section ${i}</p>`).join("")}`,
+  async ({ host, evaluate, tab_id }) => {
+    await evaluate("window.scrollTo(0, 1800); window.scrollY");
+    assert.equal(await evaluate("Math.round(window.scrollY)"), 1800);
+    await host.stop();
+
+    await host.start();
+    const evalAfter = async (expression) => {
+      const { connection, sessionId } = await host.browser.resolvePageTarget(host.tabs.get(tab_id).target_id);
+      const reply = await connection.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, sessionId);
+      assert(!reply.exceptionDetails, reply.exceptionDetails?.exception?.description);
+      return reply.result.value;
+    };
+    for (let i = 0; i < 400 && await evalAfter("location.protocol === 'http:' && document.readyState === 'complete'").catch(() => false) !== true; i++) {
+      await settle(25);
+    }
+    await host.request({ op: "state" });
+
+    // Subscribe Mirror2 and inspect the VERY FIRST reset snapshot packet: must already be at y=1800 (zero jump from 0).
+    const { subscription_id } = await host.request({ op: "mirror_subscribe", tab_id, generation: host.generation, device_scale_factor: 1, wire: 2 });
+    let packet = await host.request({ op: "mirror_next", subscription_id, generation: host.generation, after_sequence: 0, drift_nodes: [], wait_ms: 3000 });
+    if (packet.encoding === "deflate") {
+      const out = inflateRawSync(Buffer.from(packet.packet_base64, "base64"), { finishFlush: zlib.Z_SYNC_FLUSH });
+      packet = { ...JSON.parse(out.subarray(out.length - packet.packet_bytes)) };
+    }
+    const firstScrollY = Math.round(packet.header?.scroll?.[1] ?? packet.scroll?.[1] ?? -1);
+    assert.ok(Math.abs(firstScrollY - 1800) <= 2, `first Mirror2 snapshot after restart must already be at ~1800px (got ${firstScrollY})`);
+    assert.equal(await evalAfter("window.history.scrollRestoration"), "auto", "history.scrollRestoration must remain untouched");
+    assert.equal(await evalAfter("'__charioxScrollRestore' in window"), false, "scroll restore helper must run in isolated world invisible to page JS");
+
+    // Explicit Reload keeps scroll position in Chrome and in tabs.json.
+    const { connection, sessionId } = await host.browser.resolvePageTarget(host.tabs.get(tab_id).target_id);
+    const prevDoc = host.tabs.get(tab_id).document_id;
+    await connection.send("Page.reload", {}, sessionId);
+    for (let i = 0; i < 200; i++) {
+      const state = await host.request({ op: "state" });
+      const curDoc = state.tabs.find(t => t.tab_id === tab_id)?.document_id;
+      if (curDoc && curDoc !== prevDoc && await evalAfter("document.readyState === 'complete'").catch(() => false)) break;
+      await settle(25);
+    }
+    const afterReloadY = await evalAfter("Math.round(window.scrollY)");
+    assert.ok(Math.abs(afterReloadY - 1800) <= 2, `explicit reload must keep reading scroll position ~1800px (got ${afterReloadY})`);
+    await host.save();
+    assert.ok(Math.abs((host.scrollPositions.tabs.get(tab_id)?.y ?? 0) - 1800) <= 2, "registry keeps scroll position after explicit reload");
+  }
+));

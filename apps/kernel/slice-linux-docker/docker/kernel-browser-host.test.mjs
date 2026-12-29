@@ -8775,6 +8775,220 @@ test("Row 3067: unreachable server error page keeps form draft across a second r
   }
 }));
 
+test("Row 3068: reading scroll position survives restart in isolated world without touching history.scrollRestoration, survives reload/held/slow/offline tabs, and yields to user scroll", { timeout: 10000 }, async (t) => using(async ({ host, connection, pages, sent }, root) => {
+  const articleUrl = "https://reading.example.test/long-article";
+  const bgUrl = "https://reading.example.test/bg-article";
+  const otherUrl = "https://other.example.test/home";
+  const errorUrl = "chrome-error://chromewebdata/";
+  const scrollByTarget = new Map();
+  const pagePhaseByUrl = new Map([
+    [articleUrl, { url: articleUrl, readyState: "complete", maxY: 4000 }],
+    [bgUrl, { url: bgUrl, readyState: "complete", maxY: 4000 }],
+  ]);
+  const addedScripts = [];
+  const removedScripts = [];
+  let scriptIdSeq = 0;
+
+  const origSend = connection.send;
+  connection.send = async (method, params, sessionId) => {
+    if (method === "Page.addScriptToEvaluateOnNewDocument") {
+      const id = `scroll-script-${++scriptIdSeq}`;
+      addedScripts.push({ id, params, sessionId });
+      return { identifier: id };
+    }
+    if (method === "Page.removeScriptToEvaluateOnNewDocument") {
+      removedScripts.push(params?.identifier);
+      return {};
+    }
+    if (method === "Runtime.evaluate" && typeof params?.expression === "string") {
+      const targetId = typeof sessionId === "string" ? sessionId.replace(/^session-/, "") : "";
+      const targetUrl = pages.get(targetId)?.url ?? "about:blank";
+      const phase = pagePhaseByUrl.get(targetUrl) ?? { url: targetUrl, readyState: "complete", maxY: 4000 };
+      if (params.expression.includes("charioxScrollCapture")) {
+        const pos = scrollByTarget.get(targetId) ?? { x: 0, y: 0 };
+        return { result: { value: { url: phase.url, readyState: phase.readyState, x: pos.x, y: pos.y } } };
+      }
+      if (params.expression.includes("charioxScrollCancel")) {
+        return { result: { value: true } };
+      }
+      if (params.expression.includes("charioxScrollRestore")) {
+        assert.equal(params.contextId, 42, "scroll restore must evaluate in isolated world, not page main world");
+        const m = /const TARGET = (\{.*?\});/s.exec(params.expression);
+        const target = m ? JSON.parse(m[1]) : null;
+        if (!target || phase.url !== target.url) {
+          return { result: { value: { status: "url_mismatch", currentUrl: phase.url, readyState: phase.readyState } } };
+        }
+        if (phase.readyState === "loading") {
+          return { result: { value: { status: "loading", readyState: phase.readyState } } };
+        }
+        const cur = scrollByTarget.get(targetId) ?? { x: 0, y: 0 };
+        if (cur.y > 0 && Math.abs(cur.y - target.y) > 2) {
+          return { result: { value: { status: "user_scrolled", x: cur.x, y: cur.y, readyState: phase.readyState } } };
+        }
+        const allowClamp = params.expression.includes("const ALLOW_CLAMP = true;");
+        if (phase.maxY < target.y - 2 && !allowClamp) {
+          return { result: { value: { status: "growing", x: cur.x, y: cur.y, readyState: phase.readyState } } };
+        }
+        const appliedY = Math.min(target.y, phase.maxY);
+        scrollByTarget.set(targetId, { x: target.x, y: appliedY });
+        return { result: { value: { status: "applied", clamped: phase.maxY < target.y - 2, x: target.x, y: appliedY, readyState: phase.readyState } } };
+      }
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // 1. Open background and foreground tall pages, scroll both to reading positions, stop().
+  const bg = await host.request({ op: "open", url: bgUrl });
+  const fg = await host.request({ op: "open", url: articleUrl });
+  scrollByTarget.set(host.tabs.get(bg.tab_id).target_id, { x: 0, y: 2400 });
+  scrollByTarget.set(host.tabs.get(fg.tab_id).target_id, { x: 0, y: 1800 });
+  await host.stop();
+
+  const saved = JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8"));
+  assert.deepEqual(saved.tabs.find(x => x.tab_id === fg.tab_id)?.scroll_position, { url: articleUrl, x: 0, y: 1800 }, "foreground scroll_position persisted in tabs.json");
+  assert.deepEqual(saved.tabs.find(x => x.tab_id === bg.tab_id)?.scroll_position, { url: bgUrl, x: 0, y: 2400 }, "background scroll_position persisted in tabs.json");
+
+  // 2. Restart: isolated-world document-start script installed without touching history.scrollRestoration; front restores 1800px; background stays held across >30s + second restart.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const advanceMs = async (ms) => {
+    for (let elapsed = 0; elapsed < ms; elapsed += 100) {
+      t.mock.timers.tick(100);
+      for (let m = 0; m < 6; m++) await Promise.resolve();
+    }
+  };
+  try {
+    scrollByTarget.clear();
+    await host.start();
+    const scrollScripts = addedScripts.filter(s => s.params?.worldName === "chariox-scroll-restore");
+    assert.ok(scrollScripts.length >= 1, "must install document-start restore script in isolated world");
+    for (const s of scrollScripts) {
+      assert.equal(s.params.source.includes("scrollRestoration"), false, "must never touch history.scrollRestoration");
+    }
+    await advanceMs(400);
+    const fgTarget = host.tabs.get(fg.tab_id).target_id;
+    assert.deepEqual(scrollByTarget.get(fgTarget), { x: 0, y: 1800 }, "front tab restores saved 1800px reading position");
+    assert.equal(host.scrollPositions.pendingFor(fg.tab_id), null);
+    assert.ok(removedScripts.length >= 1, "one-shot document-start script is removed after restore completes");
+
+    // Explicit Reload on the same URL keeps scroll_position (unlike form drafts).
+    host.scrollPositions.noteLiveTab(fg.tab_id, articleUrl);
+    await host.save();
+    assert.deepEqual(
+      JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs.find(x => x.tab_id === fg.tab_id)?.scroll_position,
+      { url: articleUrl, x: 0, y: 1800 },
+      "explicit reload keeps saved scroll_position",
+    );
+
+    // Background tab stays deferred past 35s and across a second restart, then restores on wake.
+    assert.equal(host.deferredRestoreTabs.has(bg.tab_id), true);
+    await advanceMs(35_000);
+    assert.deepEqual(host.scrollPositions.pendingFor(bg.tab_id), { url: bgUrl, x: 0, y: 2400 });
+    await host.stop();
+    await host.start();
+    assert.deepEqual(host.scrollPositions.pendingFor(bg.tab_id), { url: bgUrl, x: 0, y: 2400 });
+    await host.request({ op: "show_tab", tab_id: bg.tab_id, generation: host.generation });
+    await advanceMs(400);
+    assert.deepEqual(scrollByTarget.get(host.tabs.get(bg.tab_id).target_id), { x: 0, y: 2400 }, "woken background tab restores 2400px after second restart");
+
+    // 3. Unreachable server error page keeps scroll_position across restart until Reload succeeds; person scroll cancels pending restore.
+    await host.stop();
+    await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+      generation: 10,
+      active_tab_id: "host-tab-scroll-offline",
+      tabs: [
+        { tab_id: "host-tab-scroll-offline", url: articleUrl, title: "Article", scroll_position: { url: articleUrl, x: 0, y: 1800 } },
+      ],
+    }));
+    pagePhaseByUrl.set(articleUrl, { url: errorUrl, readyState: "complete", maxY: 0 });
+    scrollByTarget.clear();
+    await host.start();
+    const frames = new Map();
+    host.browser.currentPageFrame = tid => frames.get(tid) ?? null;
+    const offTarget = host.tabs.get("host-tab-scroll-offline").target_id;
+    frames.set(offTarget, { connection, sessionId: `session-${offTarget}`, frame: { id: "frame-1", loaderId: "err-s1", url: errorUrl, unreachableUrl: articleUrl } });
+    host.browser.onDocumentCommitted?.(offTarget, "err-s1", `session-${offTarget}`, errorUrl);
+    await advanceMs(12_000);
+    assert.deepEqual(host.scrollPositions.pendingFor("host-tab-scroll-offline"), { url: articleUrl, x: 0, y: 1800 }, "error page keeps pending scroll_position");
+
+    // Server returns, reload succeeds -> restores!
+    pagePhaseByUrl.set(articleUrl, { url: articleUrl, readyState: "complete", maxY: 4000 });
+    frames.set(offTarget, { connection, sessionId: `session-${offTarget}`, frame: { id: "frame-1", loaderId: "live-s1", url: articleUrl } });
+    host.browser.onDocumentCommitted?.(offTarget, "live-s1", `session-${offTarget}`, articleUrl);
+    host.browser.onDocumentLoaded?.(offTarget, "live-s1", `session-${offTarget}`);
+    await advanceMs(400);
+    assert.deepEqual(scrollByTarget.get(offTarget), { x: 0, y: 1800 }, "reload after offline error page restores 1800px");
+    assert.equal(host.scrollPositions.pendingFor("host-tab-scroll-offline"), null, "scroll restore is now settled");
+
+    // 3b. Review #4901 P2: already-settled 1800px position -> failed reload while server is down -> stop/start must preserve 1800px!
+    pagePhaseByUrl.set(articleUrl, { url: errorUrl, readyState: "complete", maxY: 0 });
+    scrollByTarget.set(offTarget, { x: 0, y: 0 });
+    frames.set(offTarget, { connection, sessionId: `session-${offTarget}`, frame: { id: "frame-1", loaderId: "err-settled-1", url: errorUrl, unreachableUrl: articleUrl } });
+    host.browser.onDocumentCommitted?.(offTarget, "err-settled-1", `session-${offTarget}`, errorUrl);
+    await host.stop();
+    assert.deepEqual(
+      JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs.find(x => x.tab_id === "host-tab-scroll-offline")?.scroll_position,
+      { url: articleUrl, x: 0, y: 1800 },
+      "settled scroll_position must survive failed reload into chrome-error:// across stop/start",
+    );
+    pagePhaseByUrl.set(articleUrl, { url: articleUrl, readyState: "complete", maxY: 4000 });
+    scrollByTarget.clear();
+    await host.start();
+    await advanceMs(400);
+    assert.deepEqual(scrollByTarget.get(host.tabs.get("host-tab-scroll-offline").target_id), { x: 0, y: 1800 }, "restart after failed reload of settled tab restores 1800px when server returns");
+    // Real matching document intentionally scrolled back to top (0, 0) clears the settled position.
+    scrollByTarget.set(host.tabs.get("host-tab-scroll-offline").target_id, { x: 0, y: 0 });
+    await host.stop();
+    assert.equal(
+      JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs.find(x => x.tab_id === "host-tab-scroll-offline")?.scroll_position,
+      undefined,
+      "intentionally scrolling real matching page back to (0, 0) clears saved scroll_position",
+    );
+
+    // 4. stopNow() during a pending restore on an interactive y=0 page must NOT wipe scroll_position from tabs.json.
+    await host.stop();
+    await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+      generation: 11,
+      active_tab_id: "host-tab-scroll-interactive",
+      tabs: [
+        { tab_id: "host-tab-scroll-interactive", url: articleUrl, title: "Article", scroll_position: { url: articleUrl, x: 0, y: 1800 } },
+      ],
+    }));
+    pagePhaseByUrl.set(articleUrl, { url: articleUrl, readyState: "interactive", maxY: 600 });
+    scrollByTarget.clear();
+    await host.start();
+    assert.deepEqual(host.scrollPositions.pendingFor("host-tab-scroll-interactive"), { url: articleUrl, x: 0, y: 1800 });
+    await host.stop();
+    assert.deepEqual(
+      JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs.find(x => x.tab_id === "host-tab-scroll-interactive")?.scroll_position,
+      { url: articleUrl, x: 0, y: 1800 },
+      "stop() while pending restore is still at y=0 on interactive page must preserve scroll_position",
+    );
+
+    // 5. Never fight a person who already scrolled (viewer scroll input cancels pending restore immediately).
+    await host.stop();
+    await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+      generation: 12,
+      active_tab_id: "host-tab-user-wins",
+      tabs: [
+        { tab_id: "host-tab-user-wins", url: articleUrl, title: "Article", scroll_position: { url: articleUrl, x: 0, y: 1800 } },
+      ],
+    }));
+    pagePhaseByUrl.set(articleUrl, { url: articleUrl, readyState: "loading", maxY: 4000 });
+    scrollByTarget.clear();
+    await host.start();
+    assert.deepEqual(host.scrollPositions.pendingFor("host-tab-user-wins"), { url: articleUrl, x: 0, y: 1800 });
+    host.notePersonInput({ op: "input", tab_id: "host-tab-user-wins", input: { kind: "scroll", delta_y: 120 } });
+    assert.equal(host.scrollPositions.pendingFor("host-tab-user-wins"), null, "person scroll input immediately cancels pending scroll restore");
+
+    // Navigating to a different address drops scroll_position.
+    await host.request({ op: "navigate", tab_id: "host-tab-user-wins", generation: host.generation, url: otherUrl });
+    await host.save();
+    assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs.find(x => x.tab_id === "host-tab-user-wins")?.scroll_position, undefined);
+  } finally {
+    t.mock.timers.reset();
+  }
+}));
+
 test("Row 2372: background <video> pauses and freezes while an in-flight foreground request keeps host.running > 0, and background <audio> keeps playing", () => using(async ({ host, sent, connection }) => {
   const prevMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
   process.env.CHARIOX_KERNEL_BROWSER_MIRROR = "1";
