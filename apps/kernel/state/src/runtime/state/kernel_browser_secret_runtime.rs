@@ -150,7 +150,11 @@ impl KernelRuntimeState {
                                 | "display_input"
                         )
                     )));
-        let capture = method == "host.secret" && params["op"] == "capture";
+        let vault_secret_read = method == "host.secret"
+            && matches!(
+                params["op"].as_str(),
+                Some("capture" | "peek_password_save")
+            );
         let chosen_clipboard = method == "host.computer" && params["op"] == "clipboard_read";
         let tab = params["tab_id"].as_str().map(str::to_owned);
         if model_mutation && self.handoff_model_write_blocked(user, tab.as_deref()) {
@@ -250,9 +254,10 @@ impl KernelRuntimeState {
         .map_err(|_| host_error("MD-5: browser task failed".into()))?
         .map_err(|message| protection.scrub_error(&scope, message.into_daemon("kernel_browser")))?;
         crate::transport::kernel_browser_display::timing("protected_host_ipc", at);
-        // The capture reply is the value itself, headed for the Vault and never for the model:
-        // scrubbing it would store the redaction marker when the value is already protected.
-        if !protect || capture {
+        // Capture and pending password-save reads carry the secret straight to the Vault
+        // and never to any model or client: scrubbing them would store the redaction marker
+        // when the value is already protected in this Browser profile.
+        if !protect || vault_secret_read {
             return Ok(result);
         }
         // The agent explicitly chose to read its copied text. Field observations

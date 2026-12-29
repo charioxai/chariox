@@ -372,6 +372,30 @@ fn browser_password_save_rollback_preserves_single_field_protection_with_differe
                 "pre-existing protected target must remain in capture policy: {policy}"
             );
 
+            // Freeing one dummy provenance key and retrying Save to Vault for an already-protected
+            // password must store the real password bytes (not a redaction marker) in the Vault.
+            protection.drop_value(&scope, "pre-0", "", false).unwrap();
+            let saved = accept_save_password(&router)
+                .await
+                .expect("retry save for already-protected password must succeed");
+            let cred_id = saved["saved_to_vault"]["credential_id"]
+                .as_str()
+                .expect("saved_to_vault.credential_id");
+            let creds = crate::credential::load_user_credentials().unwrap();
+            assert_eq!(creds.len(), 2);
+            let service = crate::secret::RuntimeSecretService::with_vault_config(
+                creds,
+                &config.user_config.credential_vault,
+            )
+            .unwrap();
+            assert_eq!(
+                service
+                    .browser_secret_input_for_target_url(cred_id, &format!("{INVENTED_ORIGIN}/ok"))
+                    .unwrap(),
+                INVENTED_PASSWORD,
+                "saving an already-protected password on another site must store real bytes, not a redaction marker"
+            );
+
             router.runtime_state().shutdown_cleanup().await.unwrap();
         })
     });
