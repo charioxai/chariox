@@ -232,19 +232,12 @@ impl KernelRuntimeState {
             .await
             .map_err(map_locked_vault_error)?;
 
-        // Protect the saved password against model observation under the same Vault mutation guard.
-        // If protection fails, roll back the just-written Vault entry so saving never reports
-        // failure while leaving an entry behind in the Vault.
+        // Protect the saved password against model observation atomically under the same Vault
+        // mutation guard. `register_credential_value` rolls back only what it itself added on
+        // failure, preserving pre-existing masks (including single-field masks whose Vault value
+        // differs) and any concurrent fill.
         let protection = &self.owned.kernel_browser_secret_observations;
-        if let Err(error) = protection
-            .register_credential_source(scope, Some(&credential_id))
-            .and_then(|()| protection.register(scope, password))
-        {
-            // Preserve shared-value observation protection when another Vault credential still
-            // owns the same password bytes (fail-closed if checking other entries errors).
-            let retained =
-                other_vault_entry_holds_value(service, registry, &credential_id, password);
-            let _ = protection.drop_value(scope, &credential_id, password, retained);
+        if let Err(error) = protection.register_credential_value(scope, &credential_id, password) {
             let removed_meta = registry.remove(&credential_id);
             let removed_secret = service.delete_vault_secret(&credential_id);
             if removed_meta.is_err() || removed_secret.is_err() {
@@ -257,30 +250,6 @@ impl KernelRuntimeState {
         }
         Ok(())
     }
-}
-
-fn other_vault_entry_holds_value(
-    service: &crate::secret::RuntimeSecretService,
-    registry: &crate::credential::CharioxCredentialRegistry,
-    excluding_id: &str,
-    password: &str,
-) -> bool {
-    let Ok(entries) = registry.list() else {
-        return true;
-    };
-    for other in entries {
-        if other.id == excluding_id {
-            continue;
-        }
-        if let UserCredentialSourceConfig::Vault { key: other_key } = &other.source {
-            match service.vault_secret_for_dictation(other_key) {
-                Ok(Some(other_value)) if other_value.as_str() == password => return true,
-                Ok(_) => {}
-                Err(_) => return true,
-            }
-        }
-    }
-    false
 }
 
 fn map_locked_vault_error(error: DaemonError) -> DaemonError {

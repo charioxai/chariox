@@ -265,6 +265,119 @@ fn browser_password_save_rollback_preserves_shared_value_observation_protection(
 }
 
 #[test]
+fn browser_password_save_rollback_preserves_single_field_protection_with_different_vault_value() {
+    let _environment = crate::env_lock::lock();
+    run_test(|| {
+        Box::pin(async {
+            let temp = TestTempDir::new("row-3005-single-field-rollback");
+            let root = temp.path().to_path_buf();
+            let config = unlocked_vault_config(&root);
+            let app = DaemonApp::bootstrap(config.clone()).unwrap();
+            let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+            let script = root.join("controller.sh");
+            std::fs::write(&script, CONTROLLER).unwrap();
+            router.runtime_state().install_quiet_browser_fixture(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                &script,
+                &root,
+            );
+
+            // Seed a Vault entry whose stored whole value is a JSON payload (e.g. a payment card),
+            // completely different from INVENTED_PASSWORD, while Browser individually protected a
+            // single field + target whose characters match INVENTED_PASSWORD.
+            let card_id = "existing-payment-card";
+            let service = router
+                .runtime_state()
+                .home_runtime_secret_service()
+                .unwrap();
+            let registry = router.runtime_state().home_credential_registry();
+            let card_entry = crate::config::UserCredentialConfig {
+                id: card_id.into(),
+                description: Some("Payment card".into()),
+                source: crate::config::UserCredentialSourceConfig::Vault {
+                    key: card_id.into(),
+                },
+                allowed_hosts: vec!["https://shop.example.test".into()],
+                allowed_uses: vec![crate::config::UserCredentialUse::Browser],
+                injection: crate::config::UserCredentialInjectionConfig::Browser,
+                metadata: None,
+            };
+            registry.upsert(card_entry).unwrap();
+            service
+                .put_vault_secret(
+                    card_id,
+                    &format!(r#"{{"number":"4111-1111","holder":"{INVENTED_PASSWORD}"}}"#),
+                )
+                .unwrap();
+
+            let scope = crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            );
+            let protection = &router
+                .runtime_state()
+                .owned
+                .kernel_browser_secret_observations;
+            protection
+                .register_credential_source(&scope, Some(card_id))
+                .unwrap();
+            protection
+                .register_capture(
+                    &scope,
+                    "tab-card",
+                    "doc-card",
+                    "node-card-field",
+                    INVENTED_PASSWORD,
+                )
+                .unwrap();
+            // Fill the remaining 255 provenance slots so registering the new password save fails.
+            for index in 0..255 {
+                protection
+                    .register_credential_source(&scope, Some(&format!("pre-{index}")))
+                    .unwrap();
+            }
+
+            let err = accept_save_password(&router)
+                .await
+                .expect_err("protection key-cap failure must fail the new save");
+            assert!(
+                !err.to_string().contains(INVENTED_PASSWORD),
+                "error must never echo the password: {err}"
+            );
+
+            // The failed new save must be rolled back, while the pre-existing single-field mask
+            // AND its target must remain fully protected even though no whole Vault value equals it.
+            let creds = crate::credential::load_user_credentials().unwrap();
+            assert_eq!(creds.len(), 1);
+            assert_eq!(creds[0].id, card_id);
+            let masked = protection
+                .scrub_text_or_withhold(&scope, &format!("field {INVENTED_PASSWORD} end"));
+            assert!(
+                !masked.contains(INVENTED_PASSWORD),
+                "single-field protection must survive another save's rollback: {masked}"
+            );
+            assert!(
+                protection
+                    .controller_values(&scope)
+                    .unwrap()
+                    .iter()
+                    .any(|value| value.as_str() == INVENTED_PASSWORD),
+                "controller observation values must retain the single protected field"
+            );
+            let policy: serde_json::Value =
+                serde_json::from_str(&protection.capture_policy(&scope).unwrap()).unwrap();
+            assert!(
+                policy["targets"].as_array().is_some_and(|targets| targets
+                    .iter()
+                    .any(|t| t["node_ref"] == "node-card-field")),
+                "pre-existing protected target must remain in capture policy: {policy}"
+            );
+
+            router.runtime_state().shutdown_cleanup().await.unwrap();
+        })
+    });
+}
+
+#[test]
 fn browser_password_save_reports_saved_when_discard_fails_and_second_press_is_idempotent() {
     let _environment = crate::env_lock::lock();
     run_test(|| {
