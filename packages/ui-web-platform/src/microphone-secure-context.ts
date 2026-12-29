@@ -60,6 +60,6 @@ export function insecureMicrophoneMessage(env: SecurePageEnvironment = currentEn
   if (env.isSecureContext !== false) return null
   const httpsAddress = knownHttpsAddress(env.location)
   return httpsAddress
-    ? `The microphone needs an https address. Open ${httpsAddress} and try again.`
-    : "The microphone needs an https address. Open this page at its https address and try again."
+    ? `Open ${httpsAddress} to use the microphone.`
+    : "Open this page over https to use the microphone."
 }

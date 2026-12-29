@@ -639,7 +639,7 @@ test("row 1825: Talk and remote call audio uplink explain the https requirement 
   })
   await assert.rejects(
     createBrowserLiveAudioDriver().startUplink(() => {}),
-    { message: "The microphone needs an https address. Open this page at its https address and try again." },
+    { message: "Open this page over https to use the microphone." },
   )
 
   Object.defineProperty(globalThis, "location", {
@@ -648,7 +648,7 @@ test("row 1825: Talk and remote call audio uplink explain the https requirement 
   })
   await assert.rejects(
     createBrowserLiveAudioDriver().startUplink(() => {}),
-    { message: "The microphone needs an https address. Open https://staging.chariox.com/terminal and try again." },
+    { message: "Open https://staging.chariox.com/terminal to use the microphone." },
   )
 
   Object.defineProperty(globalThis, "isSecureContext", { value: true, configurable: true })

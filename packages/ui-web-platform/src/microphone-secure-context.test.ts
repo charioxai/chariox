@@ -24,12 +24,12 @@ test("row 1825: insecure named domain on default HTTP port offers the clean http
       isSecureContext: false,
       location: { protocol: "http:", hostname: "staging.chariox.com", port: "", pathname: "/terminal" },
     }),
-    "The microphone needs an https address. Open https://staging.chariox.com/terminal and try again.",
+    "Open https://staging.chariox.com/terminal to use the microphone.",
   )
 })
 
 test("row 1825: insecure LAN IP, .local host, bare hostname, or custom port never fabricates a broken https link", () => {
-  const generic = "The microphone needs an https address. Open this page at its https address and try again."
+  const generic = "Open this page over https to use the microphone."
   for (const location of [
     { protocol: "http:", hostname: "192.168.1.20", port: "43118", pathname: "/terminal" },
     { protocol: "http:", hostname: "10.0.0.5", port: "", pathname: "/terminal" },
@@ -62,7 +62,7 @@ test("row 1825: default environment reads globalThis.isSecureContext and globalT
   })
   assert.equal(
     insecureMicrophoneMessage(),
-    "The microphone needs an https address. Open this page at its https address and try again.",
+    "Open this page over https to use the microphone.",
   )
 
   Object.defineProperty(globalThis, "location", {
@@ -71,6 +71,6 @@ test("row 1825: default environment reads globalThis.isSecureContext and globalT
   })
   assert.equal(
     insecureMicrophoneMessage(),
-    "The microphone needs an https address. Open https://staging.chariox.com/terminal and try again.",
+    "Open https://staging.chariox.com/terminal to use the microphone.",
   )
 })

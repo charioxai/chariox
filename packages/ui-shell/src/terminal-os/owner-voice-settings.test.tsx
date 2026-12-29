@@ -102,7 +102,7 @@ test("row 1825: Recognize my voice explains the https requirement on an insecure
   const section = shell.doc.querySelector("[data-owner-voice]")!
   assert.equal(
     section.querySelector("[role='status']")!.textContent,
-    "The microphone needs an https address. Open this page at its https address and try again.",
+    "Open this page over https to use the microphone.",
   )
   assert.equal(section.querySelector<HTMLButtonElement>("[data-action='record-owner-voice']")!.disabled, true)
 })
@@ -124,7 +124,7 @@ test("row 1825: Recognize my voice offers the https address on an insecure named
   const section = shell.doc.querySelector("[data-owner-voice]")!
   assert.equal(
     section.querySelector("[role='status']")!.textContent,
-    "The microphone needs an https address. Open https://staging.chariox.com/terminal and try again.",
+    "Open https://staging.chariox.com/terminal to use the microphone.",
   )
   assert.equal(section.querySelector<HTMLButtonElement>("[data-action='record-owner-voice']")!.disabled, true)
 })

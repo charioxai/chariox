@@ -1404,13 +1404,13 @@ test("row 1825: dictation explains the https requirement on an insecure page and
   await shell.openRoom()
 
   await shell.click(mic)
-  assert.match(toast(shell), /The microphone needs an https address\. Open this page at its https address and try again\./)
+  assert.match(toast(shell), /Open this page over https to use the microphone\./)
 
   Object.defineProperty(globalThis, "location", {
     value: { protocol: "http:", hostname: "staging.chariox.com", port: "", pathname: "/terminal" },
     configurable: true,
   })
   await shell.click(mic)
-  assert.match(toast(shell), /The microphone needs an https address\. Open https:\/\/staging\.chariox\.com\/terminal and try again\./)
+  assert.match(toast(shell), /Open https:\/\/staging\.chariox\.com\/terminal to use the microphone\./)
   assert.deepEqual(logged.scopes(), ["dictation", "dictation"])
 })
