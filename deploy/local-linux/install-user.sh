@@ -14,10 +14,44 @@
 set -euo pipefail
 umask 077
 
+say() { printf '[chariox-install] %s\n' "$*"; }
+warn() { printf '[chariox-install] rollback warning: %s\n' "$*" >&2; }
+die() { printf '[chariox-install] error: %s\n' "$*" >&2; exit 1; }
+usage() { echo "usage: install-user.sh install --kernel PATH [--node PATH] | install-user.sh uninstall"; }
+
+validate_home() {
+  local h=${HOME:-}
+  [[ -n "$h" && "$h" == /* && "$h" != *$'\n'* && -d "$h" ]] \
+    || die "HOME must be set to an existing non-root directory of this user"
+  local real_home
+  real_home=$(realpath -e -- "$h" 2>/dev/null || true)
+  [[ -n "$real_home" && "$real_home" == /* && "$real_home" != "/" && -d "$real_home" ]] \
+    || die "HOME must be set to an existing non-root directory of this user"
+  local euid home_uid home_mode
+  euid=$(id -u)
+  home_uid=$(stat -L -c %u -- "$h" 2>/dev/null || true)
+  home_mode=$(stat -L -c %a -- "$h" 2>/dev/null || true)
+  [[ -n "$home_uid" && -n "$home_mode" ]] \
+    || die "HOME must be set to an existing non-root directory of this user"
+  if (( home_uid != euid )); then
+    if (( home_uid != 0 || (8#$home_mode & 022) != 0 )) || [[ ! -w "$h" ]]; then
+      die "HOME ($h) must be an existing directory owned by this user"
+    fi
+  fi
+  [[ -w "$h" ]] || die "HOME ($h) must be writable by this user"
+}
+
+case "${1:-}" in
+  -h|--help|help) usage; exit 0 ;;
+esac
+
+validate_home
+
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 BIN_DIR=$HOME/.local/bin
 LIB_DIR=$HOME/.local/lib/chariox
 RELEASES_DIR=$LIB_DIR/releases
+RELEASE_MARKER=.chariox-release
 CURRENT=$LIB_DIR/current
 KERNEL=$BIN_DIR/chariox-kernel
 CLI=$BIN_DIR/chariox
@@ -33,11 +67,6 @@ LOCK_DIR=$HOME/.local/share/chariox
 INSTALL_LOCK=$LOCK_DIR/.install.lock
 RUNNING_STATE_FILE=$LOCK_DIR/running-release.env
 SERVICE=chariox-kernel.service
-
-say() { printf '[chariox-install] %s\n' "$*"; }
-warn() { printf '[chariox-install] rollback warning: %s\n' "$*" >&2; }
-die() { printf '[chariox-install] error: %s\n' "$*" >&2; exit 1; }
-usage() { echo "usage: install-user.sh install --kernel PATH [--node PATH] | install-user.sh uninstall"; }
 
 TX_ACTIVE=0
 TX_COUNT=0
@@ -55,8 +84,37 @@ STAGED_NODE_ENV_LINE=
 RELOAD_REQUEST_FILES=()
 
 RUNNING_STATE_PID=
+RUNNING_STATE_START_TIME=
 RUNNING_STATE_PIDFILE_ID=
 RUNNING_STATE_RELEASE_ID=
+IN_USE_UNCERTAIN=0
+IN_USE_RELEASES=()
+
+is_valid_release_id() {
+  [[ "${1:-}" =~ ^[0-9a-f]{32}$ ]]
+}
+
+is_installer_owned_release_dir() {
+  local entry=$1
+  [[ -d "$entry" && ! -L "$entry" ]] || return 1
+  local name
+  name=$(basename -- "$entry")
+  is_valid_release_id "$name" || return 1
+  [[ -f "$entry/$RELEASE_MARKER" && ! -L "$entry/$RELEASE_MARKER" ]] || return 1
+  [[ "$(cat -- "$entry/$RELEASE_MARKER" 2>/dev/null || true)" == "release_id=$name" ]]
+}
+
+safe_remove_release_dir() {
+  local entry=$1
+  [[ -n "${RELEASES_DIR:-}" && -d "$RELEASES_DIR" && ! -L "$RELEASES_DIR" ]] || return 1
+  is_installer_owned_release_dir "$entry" || return 1
+  local real_releases real_entry
+  real_releases=$(realpath -e -- "$RELEASES_DIR" 2>/dev/null || true)
+  real_entry=$(realpath -e -- "$entry" 2>/dev/null || true)
+  [[ -n "$real_releases" && "$real_releases" == /* && "$real_releases" != "/" ]] || return 1
+  [[ -n "$real_entry" && "$real_entry" == "$real_releases/"* && "$(dirname -- "$real_entry")" == "$real_releases" ]] || return 1
+  rm -rf -- "$real_entry"
+}
 
 backup_target() {
   local dest=$1
@@ -88,24 +146,22 @@ backup_target() {
 }
 
 rollback_install() {
+  # Free any half-staged temporary release first to reclaim space on a nearly full disk.
+  if [[ -n "$STAGED_RELEASE_TMP" && -d "$STAGED_RELEASE_TMP" && ! -L "$STAGED_RELEASE_TMP" ]]; then
+    local real_releases real_tmp
+    real_releases=$(realpath -e -- "$RELEASES_DIR" 2>/dev/null || true)
+    real_tmp=$(realpath -e -- "$STAGED_RELEASE_TMP" 2>/dev/null || true)
+    if [[ -n "$real_releases" && "$real_releases" != "/" && -n "$real_tmp" && "$real_tmp" == "$real_releases/"* && "$(dirname -- "$real_tmp")" == "$real_releases" ]]; then
+      rm -rf -- "$real_tmp" 2>/dev/null || true
+    fi
+    STAGED_RELEASE_TMP=
+  fi
+  # Pass 1: flip symlinks and remove newly created paths first (needs no extra disk space).
   local i=$TX_COUNT
   while (( i > 0 )); do
     i=$((i - 1))
     local dest=${TX_TARGETS[$i]}
     case "${TX_KIND[$i]}" in
-      file)
-        local orig_mode=${TX_MODES[$i]}
-        local dest_dir restore_tmp
-        dest_dir=$(dirname -- "$dest")
-        restore_tmp=$(mktemp "$dest_dir/.$(basename -- "$dest").chariox-restore.XXXXXX") || {
-          warn "failed to create restore temp file for $dest"
-          continue
-        }
-        if ! install -m "$orig_mode" -- "$BACKUP_DIR/$i.bin" "$restore_tmp" || ! mv -f -- "$restore_tmp" "$dest"; then
-          rm -f -- "$restore_tmp" || warn "failed to remove temporary restore file $restore_tmp"
-          warn "failed to restore $dest"
-        fi
-        ;;
       symlink)
         local link_target=${TX_LINK_TARGETS[$i]}
         local dest_dir restore_dir restore_link
@@ -129,9 +185,35 @@ rollback_install() {
         ;;
     esac
   done
-  if [[ -n "$CREATED_RELEASE_DIR" && -d "$CREATED_RELEASE_DIR" && ! -L "$CREATED_RELEASE_DIR" ]]; then
-    rm -rf -- "$CREATED_RELEASE_DIR" 2>/dev/null || warn "failed to remove staged release $CREATED_RELEASE_DIR"
+  # Pass 2: now that $CURRENT no longer points to the new release, free it BEFORE restoring files.
+  if [[ -n "$CREATED_RELEASE_DIR" ]]; then
+    safe_remove_release_dir "$CREATED_RELEASE_DIR" 2>/dev/null \
+      || warn "failed to remove staged release $CREATED_RELEASE_DIR"
+    CREATED_RELEASE_DIR=
   fi
+  # Pass 3: restore regular file backups by moving (zero extra copies on the same filesystem).
+  i=$TX_COUNT
+  while (( i > 0 )); do
+    i=$((i - 1))
+    local dest=${TX_TARGETS[$i]}
+    if [[ "${TX_KIND[$i]}" != "file" ]]; then
+      continue
+    fi
+    local orig_mode=${TX_MODES[$i]}
+    if chmod "$orig_mode" -- "$BACKUP_DIR/$i.bin" 2>/dev/null && mv -f -- "$BACKUP_DIR/$i.bin" "$dest" 2>/dev/null; then
+      continue
+    fi
+    local dest_dir restore_tmp
+    dest_dir=$(dirname -- "$dest")
+    restore_tmp=$(mktemp "$dest_dir/.$(basename -- "$dest").chariox-restore.XXXXXX") || {
+      warn "failed to create restore temp file for $dest"
+      continue
+    }
+    if ! install -m "$orig_mode" -- "$BACKUP_DIR/$i.bin" "$restore_tmp" || ! mv -f -- "$restore_tmp" "$dest"; then
+      rm -f -- "$restore_tmp" || warn "failed to remove temporary restore file $restore_tmp"
+      warn "failed to restore $dest"
+    fi
+  done
 }
 
 cleanup_on_exit() {
@@ -241,7 +323,7 @@ release_file_matches() {
 
 release_dir_matches() {
   local dir=$1 cli_src=$2 kernel_src=$3 worker_src=$4 node_worker_src=$5 codec_src_dir=$6
-  [[ -d "$dir" && ! -L "$dir" ]] || return 1
+  is_installer_owned_release_dir "$dir" || return 1
   release_file_matches "$cli_src" "$dir/bin/chariox" 0755 || return 1
   release_file_matches "$kernel_src" "$dir/bin/chariox-kernel" 0755 || return 1
   release_file_matches "$worker_src" "$dir/bin/chariox-app-wasm-worker" 0555 || return 1
@@ -258,6 +340,7 @@ release_dir_matches() {
 # files it started with until hot reload completes.
 stage_release() {
   local release_id=$1 cli_src=$2 kernel_src=$3 worker_src=$4 node_worker_src=$5 codec_src_dir=$6
+  is_valid_release_id "$release_id" || die "invalid release identifier: $release_id"
   local release_dir="$RELEASES_DIR/$release_id"
   ensure_real_dir "$HOME/.local" 0755
   ensure_real_dir "$HOME/.local/lib" 0755
@@ -265,6 +348,19 @@ stage_release() {
   ensure_real_dir "$RELEASES_DIR" 0755
   if release_dir_matches "$release_dir" "$cli_src" "$kernel_src" "$worker_src" "$node_worker_src" "$codec_src_dir"; then
     return 0
+  fi
+  if [[ -e "$release_dir" || -L "$release_dir" ]]; then
+    local active_rel
+    active_rel=$(active_release_id || true)
+    if [[ "$active_rel" == "$release_id" ]]; then
+      die "refusing to overwrite active release directory $release_dir"
+    fi
+    if release_dir_in_use "$release_id"; then
+      die "refusing to overwrite running release directory $release_dir"
+    fi
+    if ! is_installer_owned_release_dir "$release_dir"; then
+      die "refusing to overwrite non-installer directory $release_dir"
+    fi
   fi
   local staging file
   staging=$(mktemp -d "$RELEASES_DIR/.release.chariox-new.XXXXXX") || die "failed to create release staging directory"
@@ -278,14 +374,11 @@ stage_release() {
   for file in "${CODEC_FILES[@]}"; do
     install -m 0644 -- "$codec_src_dir/$file" "$staging/lib/chariox/display-codecs/$file" || die "failed to stage $file"
   done
+  printf 'release_id=%s\n' "$release_id" > "$staging/$RELEASE_MARKER" || die "failed to write release marker"
+  chmod 0444 "$staging/$RELEASE_MARKER" || die "failed to set mode on release marker"
   chmod 0755 "$staging" || die "failed to set mode on $staging"
   if [[ -e "$release_dir" || -L "$release_dir" ]]; then
-    local active_rel
-    active_rel=$(active_release_id || true)
-    if [[ "$active_rel" == "$release_id" ]]; then
-      die "refusing to overwrite active release directory $release_dir"
-    fi
-    rm -rf -- "$release_dir" || die "failed to replace incomplete release $release_dir"
+    safe_remove_release_dir "$release_dir" || die "failed to replace incomplete release $release_dir"
   fi
   mv -T -- "$staging" "$release_dir" || die "failed to publish release $release_dir"
   STAGED_RELEASE_TMP=
@@ -298,7 +391,7 @@ active_release_id() {
   target=$(readlink -- "$CURRENT" 2>/dev/null || true)
   [[ "$target" == releases/* ]] || return 1
   local rel=${target#releases/}
-  [[ -n "$rel" && "$rel" != */* && "$rel" != "." && "$rel" != ".." ]] || return 1
+  is_valid_release_id "$rel" || return 1
   printf '%s\n' "$rel"
 }
 
@@ -423,6 +516,10 @@ commit_node_env() {
   return 0
 }
 
+service_active_state() {
+  systemctl --user show --property ActiveState --value "$SERVICE" 2>/dev/null || true
+}
+
 service_main_pid() {
   local pid
   pid=$(systemctl --user show --property MainPID --value "$SERVICE" 2>/dev/null || true)
@@ -433,8 +530,22 @@ service_main_pid() {
   return 1
 }
 
+# Field 22 (starttime) of /proc/$pid/stat is readable even under PR_SET_DUMPABLE(0) and distinguishes
+# a live process from a later process that reused the same PID.
+proc_start_time() {
+  local pid=$1 stat_line after_comm start
+  [[ -r "/proc/$pid/stat" ]] || return 1
+  IFS= read -r stat_line < "/proc/$pid/stat" || return 1
+  [[ "$stat_line" == *") "* ]] || return 1
+  after_comm=${stat_line##*) }
+  start=$(awk '{print $20}' <<<"$after_comm" 2>/dev/null || true)
+  [[ "$start" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$start"
+}
+
 read_running_state() {
   RUNNING_STATE_PID=
+  RUNNING_STATE_START_TIME=
   RUNNING_STATE_PIDFILE_ID=
   RUNNING_STATE_RELEASE_ID=
   [[ -f "$RUNNING_STATE_FILE" && ! -L "$RUNNING_STATE_FILE" ]] || return 1
@@ -442,6 +553,7 @@ read_running_state() {
   while IFS='=' read -r key val; do
     case "$key" in
       pid) RUNNING_STATE_PID=$val ;;
+      start_time) RUNNING_STATE_START_TIME=$val ;;
       pidfile_id) RUNNING_STATE_PIDFILE_ID=$val ;;
       release_id) RUNNING_STATE_RELEASE_ID=$val ;;
     esac
@@ -450,12 +562,12 @@ read_running_state() {
 }
 
 write_running_state() {
-  local pid=$1 pidfile_id=$2 release_id=$3
+  local pid=$1 start_time=$2 pidfile_id=$3 release_id=$4
   [[ ! -L "$RUNNING_STATE_FILE" ]] || die "$RUNNING_STATE_FILE must not be a symlink"
   local tmp
   tmp=$(mktemp "$LOCK_DIR/.running-release.chariox-new.XXXXXX") || return 0
   STAGED_TEMP_FILE=$tmp
-  if printf 'pid=%s\npidfile_id=%s\nrelease_id=%s\n' "$pid" "$pidfile_id" "$release_id" > "$tmp" \
+  if printf 'pid=%s\nstart_time=%s\npidfile_id=%s\nrelease_id=%s\n' "$pid" "$start_time" "$pidfile_id" "$release_id" > "$tmp" \
     && chmod 0600 "$tmp" \
     && mv -f -- "$tmp" "$RUNNING_STATE_FILE"; then
     STAGED_TEMP_FILE=
@@ -465,38 +577,65 @@ write_running_state() {
   fi
 }
 
-# Locates the kernel-owned pid file ($HOME/.chariox/state/kernel-pid/<port>.pid) naming PID
-# and prints "<dev:ino> <mtime_epoch>". Every kernel start and every SIGUSR2 hot reload writes
-# a fresh pid file via atomic rename, so its inode changes when the new program takes over even
-# when PR_SET_DUMPABLE(0) prevents reading /proc/$PID/exe as an ordinary user.
-kernel_pidfile_info() {
-  local pid=$1
-  local pid_dir="$HOME/.chariox/state/kernel-pid"
-  [[ -d "$pid_dir" && ! -L "$pid_dir" ]] || return 1
-  local file content
-  for file in "$pid_dir"/*.pid; do
-    [[ -f "$file" && ! -L "$file" ]] || continue
-    content=$(tr -d '[:space:]' < "$file" 2>/dev/null || true)
-    if [[ "$content" == "$pid" ]]; then
-      local info
-      info=$(stat -c '%d:%i %Y' -- "$file" 2>/dev/null || true)
-      if [[ -n "$info" ]]; then
-        printf '%s\n' "$info"
-        return 0
+# Lists every Chariox home configured for this user: the default ~/.chariox plus any CHARIOX_HOME
+# configured in ~/.config/chariox/kernel.env.
+chariox_pid_dirs() {
+  local dirs=()
+  local default_dir="$HOME/.chariox/state/kernel-pid"
+  if [[ -d "$default_dir" && ! -L "$default_dir" ]]; then
+    dirs+=("$default_dir")
+  fi
+  local kernel_env="$HOME/.config/chariox/kernel.env"
+  if [[ -f "$kernel_env" && -r "$kernel_env" ]]; then
+    local line val custom_dir
+    while IFS= read -r line; do
+      line=${line#"${line%%[![:space:]]*}"}
+      [[ "$line" == CHARIOX_HOME=* ]] || continue
+      val=${line#CHARIOX_HOME=}
+      val=${val%"${val##*[![:space:]]}"}
+      if [[ "$val" == \"*\" && "$val" == *\" ]]; then
+        val=${val#\"}; val=${val%\"}
+      elif [[ "$val" == \'*\' && "$val" == *\' ]]; then
+        val=${val#\'}; val=${val%\'}
       fi
-    fi
-  done
-  return 1
+      val=${val/#\~\//$HOME/}
+      val=${val/#\$HOME\//$HOME/}
+      [[ "$val" == /* && "$val" != "/" ]] || continue
+      custom_dir="$val/state/kernel-pid"
+      if [[ "$custom_dir" != "$default_dir" && -d "$custom_dir" && ! -L "$custom_dir" ]]; then
+        dirs+=("$custom_dir")
+      fi
+    done < "$kernel_env"
+  fi
+  if (( ${#dirs[@]} > 0 )); then
+    printf '%s\n' "${dirs[@]}"
+  fi
 }
 
-kernel_pidfile_id() {
-  local info
-  info=$(kernel_pidfile_info "$1" 2>/dev/null || true)
-  [[ -n "$info" ]] || return 1
-  printf '%s\n' "${info%% *}"
+# Builds a deterministic signature of ALL kernel pid files naming PID across all ports and homes
+# ("<path>=<dev:ino>;..."). Because every port is included, a stale pidfile on an old port can never
+# shadow a live port's pidfile inode change on SIGUSR2 hot reload.
+kernel_pidfile_sig() {
+  local pid=$1
+  local pid_dir file content dev_ino
+  local entries=()
+  while IFS= read -r pid_dir; do
+    [[ -n "$pid_dir" ]] || continue
+    for file in "$pid_dir"/*.pid; do
+      [[ -f "$file" && ! -L "$file" ]] || continue
+      content=$(tr -d '[:space:]' < "$file" 2>/dev/null || true)
+      if [[ "$content" == "$pid" ]]; then
+        dev_ino=$(stat -c '%d:%i' -- "$file" 2>/dev/null || true)
+        [[ -n "$dev_ino" ]] && entries+=("$file=$dev_ino")
+      fi
+    done
+  done < <(chariox_pid_dirs)
+  (( ${#entries[@]} > 0 )) || return 1
+  printf '%s\n' "${entries[@]}" | LC_ALL=C sort | paste -sd ';' -
 }
 
-# Returns 0 iff the running service PID is executing the exact currently installed $KERNEL release.
+# Returns 0 iff the running service PID is provably executing the exact currently installed $KERNEL.
+# In doubt, returns 1 so callers never prune an active release.
 kernel_pid_runs_installed() {
   local pid=$1
   local exe_target exe_id installed_id
@@ -508,31 +647,22 @@ kernel_pid_runs_installed() {
     [[ -n "$exe_id" && "$exe_id" == "$installed_id" ]]
     return $?
   fi
-  # Real production kernels call prctl(PR_SET_DUMPABLE, 0), so /proc/$pid/exe returns EACCES
-  # for the ordinary user. Fall back to the kernel's own pid file and our recorded running release.
-  systemctl --user is-active --quiet "$SERVICE" || return 1
-  local installed_rel pf_info pf_id pf_mtime current_mtime
+  # Real production kernels call prctl(PR_SET_DUMPABLE, 0), so /proc/$pid/exe returns EACCES.
+  # Require exact match on active service, MainPID, process start time, pidfile signature, and release.
+  [[ "$(service_active_state)" == "active" ]] || return 1
+  [[ "$(service_main_pid || true)" == "$pid" ]] || return 1
+  local installed_rel cur_start cur_pf
   installed_rel=$(active_release_id || true)
   [[ -n "$installed_rel" ]] || return 1
-  pf_info=$(kernel_pidfile_info "$pid" 2>/dev/null || true)
-  pf_id=${pf_info%% *}
-  pf_mtime=${pf_info#* }
-  [[ "$pf_mtime" != "$pf_info" ]] || pf_mtime=
-  current_mtime=$(stat -c '%Y' -- "$CURRENT" 2>/dev/null || true)
-  if read_running_state && [[ "$RUNNING_STATE_PID" == "$pid" ]]; then
-    if [[ "$RUNNING_STATE_RELEASE_ID" == "$installed_rel" ]]; then
-      return 0
-    fi
-    if [[ -n "$pf_id" && -n "$RUNNING_STATE_PIDFILE_ID" && "$pf_id" != "$RUNNING_STATE_PIDFILE_ID" \
-      && -n "$pf_mtime" && -n "$current_mtime" ]] && (( pf_mtime >= current_mtime )); then
-      return 0
-    fi
-    return 1
-  fi
-  if [[ -n "$pf_id" && -n "$pf_mtime" && -n "$current_mtime" ]] && (( pf_mtime >= current_mtime )); then
-    return 0
-  fi
-  return 1
+  cur_start=$(proc_start_time "$pid" || true)
+  [[ -n "$cur_start" ]] || return 1
+  cur_pf=$(kernel_pidfile_sig "$pid" 2>/dev/null || true)
+  [[ -n "$cur_pf" ]] || return 1
+  read_running_state || return 1
+  [[ "$RUNNING_STATE_PID" == "$pid" \
+    && -n "$RUNNING_STATE_START_TIME" && "$RUNNING_STATE_START_TIME" == "$cur_start" \
+    && -n "$RUNNING_STATE_PIDFILE_ID" && "$RUNNING_STATE_PIDFILE_ID" == "$cur_pf" \
+    && "$RUNNING_STATE_RELEASE_ID" == "$installed_rel" ]]
 }
 
 running_release_id_for_pid() {
@@ -544,45 +674,195 @@ running_release_id_for_pid() {
     if [[ "$clean" == "$RELEASES_DIR/"* ]]; then
       local tail=${clean#"$RELEASES_DIR/"}
       local rel=${tail%%/*}
-      if [[ -n "$rel" && "$rel" != "." && "$rel" != ".." ]]; then
+      if is_valid_release_id "$rel"; then
         printf '%s\n' "$rel"
         return 0
       fi
     fi
     return 1
   fi
-  if read_running_state && [[ "$RUNNING_STATE_PID" == "$pid" && -n "$RUNNING_STATE_RELEASE_ID" ]]; then
+  local cur_start
+  cur_start=$(proc_start_time "$pid" || true)
+  if [[ -n "$cur_start" ]] && read_running_state \
+    && [[ "$RUNNING_STATE_PID" == "$pid" && "$RUNNING_STATE_START_TIME" == "$cur_start" ]] \
+    && is_valid_release_id "$RUNNING_STATE_RELEASE_ID"; then
     printf '%s\n' "$RUNNING_STATE_RELEASE_ID"
     return 0
   fi
   return 1
 }
 
-# Removes superseded release directories ONLY after the service has taken over the active release.
-prune_old_releases() {
+# Inspects all living processes of this user and all Chariox pid files (excluding $1 if given,
+# which the caller verifies separately). Sets IN_USE_RELEASES and sets IN_USE_UNCERTAIN=1 whenever
+# another living Chariox process exists whose release cannot be read ("in doubt keep").
+scan_other_in_use_releases() {
+  local skip_pid=${1:-}
+  IN_USE_UNCERTAIN=0
+  IN_USE_RELEASES=()
   [[ -d "$RELEASES_DIR" && ! -L "$RELEASES_DIR" ]] || return 0
-  local keep_active keep_running=
-  keep_active=$(active_release_id || true)
-  [[ -n "$keep_active" ]] || return 0
-  if systemctl --user is-active --quiet "$SERVICE"; then
-    local pid
-    pid=$(service_main_pid || true)
-    if [[ -n "$pid" ]]; then
-      if ! kernel_pid_runs_installed "$pid"; then
+  local real_releases
+  real_releases=$(realpath -e -- "$RELEASES_DIR" 2>/dev/null || true)
+  if [[ -z "$real_releases" || "$real_releases" == "/" ]]; then
+    IN_USE_UNCERTAIN=1
+    return 0
+  fi
+
+  # 1. Check every Chariox pid file across all ports and configured CHARIOX_HOME directories.
+  local pid_dir file other_pid exe clean rel
+  while IFS= read -r pid_dir; do
+    [[ -n "$pid_dir" ]] || continue
+    for file in "$pid_dir"/*.pid; do
+      [[ -f "$file" && ! -L "$file" ]] || continue
+      other_pid=$(tr -d '[:space:]' < "$file" 2>/dev/null || true)
+      [[ "$other_pid" =~ ^[1-9][0-9]*$ ]] || continue
+      [[ "$other_pid" != "$skip_pid" && "$other_pid" != "$$" ]] || continue
+      [[ -d "/proc/$other_pid" ]] || continue
+      exe=$(readlink -- "/proc/$other_pid/exe" 2>/dev/null || true)
+      if [[ -z "$exe" ]]; then
+        IN_USE_UNCERTAIN=1
         return 0
       fi
-      keep_running=$(running_release_id_for_pid "$pid" || true)
+      clean=${exe% (deleted)}
+      if [[ "$clean" == "$real_releases/"* ]]; then
+        rel=${clean#"$real_releases/"}
+        rel=${rel%%/*}
+        is_valid_release_id "$rel" && IN_USE_RELEASES+=("$rel")
+      fi
+    done
+  done < <(chariox_pid_dirs)
+
+  # 2. Check all living processes of this user for mapped release binaries/codecs or non-dumpable
+  #    Chariox processes (e.g. a second Chariox started with another CHARIOX_HOME).
+  local map_file
+  while IFS= read -r map_file; do
+    [[ -n "$map_file" ]] || continue
+    other_pid=${map_file#/proc/}
+    other_pid=${other_pid%/maps}
+    [[ "$other_pid" != "$skip_pid" && "$other_pid" != "$$" ]] || continue
+    while IFS= read -r rel; do
+      is_valid_release_id "$rel" && IN_USE_RELEASES+=("$rel")
+    done < <(awk -v prefix="$real_releases/" '{i=index($0, prefix); if (i>0) {s=substr($0, i+length(prefix)); sub(/\/.*/, "", s); print s}}' "$map_file" 2>/dev/null | sort -u)
+  done < <(grep -Fl -- "$real_releases/" /proc/[0-9]*/maps 2>/dev/null || true)
+
+  local fd_link fd_target
+  while IFS= read -r fd_link; do
+    [[ -n "$fd_link" ]] || continue
+    other_pid=${fd_link#/proc/}
+    other_pid=${other_pid%%/*}
+    [[ "$other_pid" != "$skip_pid" && "$other_pid" != "$$" ]] || continue
+    fd_target=$(readlink -- "$fd_link" 2>/dev/null || true)
+    clean=${fd_target% (deleted)}
+    if [[ "$clean" == "$real_releases/"* ]]; then
+      rel=${clean#"$real_releases/"}
+      rel=${rel%%/*}
+      is_valid_release_id "$rel" && IN_USE_RELEASES+=("$rel")
     fi
-  fi
-  local entry name
+  done < <(find /proc/[0-9]*/fd -maxdepth 1 -type l -lname "$real_releases/*" 2>/dev/null || true)
+
+  local proc_dir comm argv0 real_bin real_lib real_argv0
+  real_bin=$(realpath -m -- "$BIN_DIR" 2>/dev/null || printf '%s' "$BIN_DIR")
+  real_lib=$(realpath -m -- "$LIB_DIR" 2>/dev/null || printf '%s' "$LIB_DIR")
+  for proc_dir in /proc/[0-9]*; do
+    [[ -r "$proc_dir/comm" ]] || continue
+    other_pid=${proc_dir#/proc/}
+    [[ "$other_pid" != "$skip_pid" && "$other_pid" != "$$" ]] || continue
+    IFS= read -r comm < "$proc_dir/comm" 2>/dev/null || continue
+    case "$comm" in
+      chariox|chariox-kernel|chariox-app-*)
+        # Only processes owned by our user matter.
+        if [[ -O "$proc_dir" ]]; then
+          exe=$(readlink -- "$proc_dir/exe" 2>/dev/null || true)
+          if [[ -z "$exe" ]]; then
+            IFS= read -r -d '' argv0 < "$proc_dir/cmdline" 2>/dev/null || argv0=
+            if [[ "$argv0" == /* ]]; then
+              real_argv0=$(realpath -m -- "$argv0" 2>/dev/null || printf '%s' "$argv0")
+              if [[ "$argv0" != "$BIN_DIR/"* && "$argv0" != "$LIB_DIR/"* && "$argv0" != "$RELEASES_DIR/"* \
+                && "$real_argv0" != "$real_bin/"* && "$real_argv0" != "$real_lib/"* && "$real_argv0" != "$real_releases/"* ]]; then
+                continue
+              fi
+            fi
+            IN_USE_UNCERTAIN=1
+            return 0
+          fi
+          clean=${exe% (deleted)}
+          if [[ "$clean" == "$real_releases/"* ]]; then
+            rel=${clean#"$real_releases/"}
+            rel=${rel%%/*}
+            is_valid_release_id "$rel" && IN_USE_RELEASES+=("$rel")
+          fi
+        fi
+        ;;
+    esac
+  done
+}
+
+# Returns 0 if release_id is (or may be) in use by the service or any living process of this user.
+release_dir_in_use() {
+  local target_rel=$1
+  local state service_pid="" running_rel=""
+  state=$(service_active_state)
+  case "$state" in
+    inactive|failed) ;;
+    active)
+      service_pid=$(service_main_pid || true)
+      [[ -n "$service_pid" ]] || return 0
+      running_rel=$(running_release_id_for_pid "$service_pid" || true)
+      if [[ -z "$running_rel" || "$running_rel" == "$target_rel" ]]; then
+        return 0
+      fi
+      ;;
+    *) return 0 ;;
+  esac
+  scan_other_in_use_releases "$service_pid"
+  (( IN_USE_UNCERTAIN == 0 )) || return 0
+  local rel
+  for rel in "${IN_USE_RELEASES[@]}"; do
+    [[ "$rel" == "$target_rel" ]] && return 0
+  done
+  return 1
+}
+
+# Removes superseded installer-owned release directories ONLY when every check is certain:
+# service state is unambiguous, the new release answers as running, and no other living process
+# of this user holds any release files open or runs from an unknown release. In doubt, keeps all.
+prune_old_releases() {
+  [[ -d "$RELEASES_DIR" && ! -L "$RELEASES_DIR" ]] || return 0
+  local keep_active keep_running= state service_pid=
+  keep_active=$(active_release_id || true)
+  [[ -n "$keep_active" ]] || return 0
+  state=$(service_active_state)
+  case "$state" in
+    inactive|failed) ;;
+    active)
+      service_pid=$(service_main_pid || true)
+      [[ -n "$service_pid" ]] || return 0
+      kernel_pid_runs_installed "$service_pid" || return 0
+      keep_running=$(running_release_id_for_pid "$service_pid" || true)
+      [[ -n "$keep_running" && "$keep_running" == "$keep_active" ]] || return 0
+      ;;
+    *) return 0 ;;
+  esac
+  scan_other_in_use_releases "$service_pid"
+  (( IN_USE_UNCERTAIN == 0 )) || return 0
+  local entry name in_use_rel keep
   for entry in "$RELEASES_DIR"/*; do
-    [[ -d "$entry" && ! -L "$entry" ]] || continue
+    is_installer_owned_release_dir "$entry" || continue
     name=$(basename -- "$entry")
+    keep=0
     if [[ "$name" == "$keep_active" || ( -n "$keep_running" && "$name" == "$keep_running" ) ]]; then
-      continue
+      keep=1
     fi
+    if (( keep == 0 )); then
+      for in_use_rel in "${IN_USE_RELEASES[@]}"; do
+        if [[ "$name" == "$in_use_rel" ]]; then
+          keep=1
+          break
+        fi
+      done
+    fi
+    (( keep == 0 )) || continue
     say "remove old release $entry"
-    rm -rf -- "$entry"
+    safe_remove_release_dir "$entry" || true
   done
 }
 
@@ -637,22 +917,40 @@ write_reload_deadline_files() {
 # release. If preparation is refused asynchronously, exits non-zero without cold-restarting
 # (preserving Vault unlock, live turns, and the running kernel's previous release directory) so
 # re-running install-user.sh detects the stale release and retries.
+record_started_running_state() {
+  local pid=$1 release_id=$2
+  local start_time pf="" exe tries=0
+  start_time=$(proc_start_time "$pid" || true)
+  exe=$(readlink -- "/proc/$pid/exe" 2>/dev/null || true)
+  pf=$(kernel_pidfile_sig "$pid" 2>/dev/null || true)
+  # Type=simple may return before a non-dumpable kernel finishes binding its socket and writing <port>.pid.
+  while [[ -z "$exe" && -z "$pf" ]] && (( tries < 10 )) && [[ "$(service_active_state)" == "active" ]]; do
+    sleep 0.1
+    pf=$(kernel_pidfile_sig "$pid" 2>/dev/null || true)
+    tries=$((tries + 1))
+  done
+  write_running_state "$pid" "$start_time" "$pf" "$release_id"
+}
+
 perform_hot_reload() {
   local prev_release_id=${1:-}
   local installed_release_id=${2:-}
   local timeout_secs=${CHARIOX_INSTALL_RELOAD_TIMEOUT_SECS:-30}
   [[ "$timeout_secs" =~ ^[1-9][0-9]*$ ]] || die "CHARIOX_INSTALL_RELOAD_TIMEOUT_SECS must be a positive integer"
 
-  local pre_pid pre_exe pre_pf
+  local pre_pid pre_start pre_exe pre_pf
   pre_pid=$(service_main_pid) || die "cannot observe $SERVICE MainPID to verify hot reload; check systemctl --user status $SERVICE"
+  pre_start=$(proc_start_time "$pre_pid" || true)
   pre_exe=$(readlink -- "/proc/$pre_pid/exe" 2>/dev/null || true)
-  pre_pf=$(kernel_pidfile_id "$pre_pid" 2>/dev/null || true)
-  if [[ -z "$pre_exe" ]]; then
+  pre_pf=$(kernel_pidfile_sig "$pre_pid" 2>/dev/null || true)
+  if [[ -z "$pre_exe" && -n "$pre_start" ]]; then
     # Remember which release the still-running non-dumpable PID started from if not yet recorded.
-    if ! read_running_state || [[ "$RUNNING_STATE_PID" != "$pre_pid" ]]; then
-      write_running_state "$pre_pid" "$pre_pf" "$prev_release_id"
+    if ! read_running_state || [[ "$RUNNING_STATE_PID" != "$pre_pid" || "$RUNNING_STATE_START_TIME" != "$pre_start" ]]; then
+      if is_valid_release_id "$prev_release_id"; then
+        write_running_state "$pre_pid" "$pre_start" "$pre_pf" "$prev_release_id"
+      fi
     elif [[ -z "$RUNNING_STATE_PIDFILE_ID" && -n "$pre_pf" ]]; then
-      write_running_state "$pre_pid" "$pre_pf" "$RUNNING_STATE_RELEASE_ID"
+      write_running_state "$pre_pid" "$pre_start" "$pre_pf" "$RUNNING_STATE_RELEASE_ID"
     fi
   fi
 
@@ -671,19 +969,19 @@ perform_hot_reload() {
     cleanup_reload_deadline_files
     say "reload $SERVICE failed; falling back to restart" >&2
     systemctl --user restart "$SERVICE"
-    local new_pid new_pf
+    local new_pid
     new_pid=$(service_main_pid || true)
     if [[ -n "$new_pid" ]]; then
-      new_pf=$(kernel_pidfile_id "$new_pid" 2>/dev/null || true)
-      write_running_state "$new_pid" "$new_pf" "$installed_release_id"
+      record_started_running_state "$new_pid" "$installed_release_id"
     fi
     return 0
   fi
 
-  local cur_pid cur_exe cur_pf active_state taken_over
+  local cur_pid cur_start cur_exe cur_pf active_state taken_over
   while true; do
+    active_state=$(service_active_state)
     cur_pid=$(service_main_pid || true)
-    if [[ -n "$cur_pid" ]] && systemctl --user is-active --quiet "$SERVICE"; then
+    if [[ "$active_state" == "active" && -n "$cur_pid" ]]; then
       taken_over=0
       cur_exe=$(readlink -- "/proc/$cur_pid/exe" 2>/dev/null || true)
       if [[ -n "$cur_exe" ]]; then
@@ -691,22 +989,28 @@ perform_hot_reload() {
           taken_over=1
         fi
       else
-        cur_pf=$(kernel_pidfile_id "$cur_pid" 2>/dev/null || true)
-        if [[ "$cur_pid" != "$pre_pid" ]]; then
+        cur_start=$(proc_start_time "$cur_pid" || true)
+        cur_pf=$(kernel_pidfile_sig "$cur_pid" 2>/dev/null || true)
+        if [[ "$cur_pid" != "$pre_pid" && -n "$cur_start" && -n "$cur_pf" ]]; then
           taken_over=1
-        elif [[ -n "$cur_pf" && "$cur_pf" != "$pre_pf" ]]; then
+        elif [[ -n "$pre_start" && -n "$cur_start" && "$cur_start" != "$pre_start" && -n "$cur_pf" ]]; then
+          taken_over=1
+        elif [[ "$cur_pid" == "$pre_pid" && -n "$pre_start" && "$cur_start" == "$pre_start" \
+          && -n "$pre_pf" && -n "$cur_pf" && "$cur_pf" != "$pre_pf" ]]; then
+          # Require a non-empty pre_pf so a Type=simple kernel writing its initial pidfile late
+          # cannot falsely look like a hot-reload takeover.
           taken_over=1
         fi
       fi
       if (( taken_over )); then
         cleanup_reload_deadline_files
-        cur_pf=$(kernel_pidfile_id "$cur_pid" 2>/dev/null || true)
-        write_running_state "$cur_pid" "$cur_pf" "$installed_release_id"
+        cur_start=$(proc_start_time "$cur_pid" || true)
+        cur_pf=$(kernel_pidfile_sig "$cur_pid" 2>/dev/null || true)
+        write_running_state "$cur_pid" "$cur_start" "$cur_pf" "$installed_release_id"
         say "reloaded $SERVICE (pid $cur_pid)"
         return 0
       fi
     fi
-    active_state=$(systemctl --user show --property ActiveState --value "$SERVICE" 2>/dev/null || true)
     if [[ "$active_state" == "failed" || "$active_state" == "inactive" ]]; then
       cleanup_reload_deadline_files
       die "$SERVICE stopped during hot reload ($active_state); see journalctl --user -u $SERVICE"
@@ -865,16 +1169,14 @@ case "$command" in
       systemctl --user start "$SERVICE"
       started_pid=$(service_main_pid || true)
       if [[ -n "$started_pid" ]]; then
-        started_pf=$(kernel_pidfile_id "$started_pid" 2>/dev/null || true)
-        write_running_state "$started_pid" "$started_pf" "$release_id"
+        record_started_running_state "$started_pid" "$release_id"
       fi
     elif (( cold_restart )); then
       say "restart $SERVICE"
       systemctl --user restart "$SERVICE"
       restarted_pid=$(service_main_pid || true)
       if [[ -n "$restarted_pid" ]]; then
-        restarted_pf=$(kernel_pidfile_id "$restarted_pid" 2>/dev/null || true)
-        write_running_state "$restarted_pid" "$restarted_pf" "$release_id"
+        record_started_running_state "$restarted_pid" "$release_id"
       fi
     elif (( reload_only )); then
       # Binary/worker/codec-only upgrades hot-reload via SIGUSR2 (ExecReload) so the
@@ -902,8 +1204,24 @@ case "$command" in
       if [[ -e "$path" || -L "$path" ]]; then say "remove $path"; rm -f -- "$path"; fi
     done
     if [[ -d "$RELEASES_DIR" && ! -L "$RELEASES_DIR" ]]; then
-      say "remove $RELEASES_DIR"
-      rm -rf -- "$RELEASES_DIR"
+      scan_other_in_use_releases ""
+      if (( IN_USE_UNCERTAIN == 0 )); then
+        for entry in "$RELEASES_DIR"/*; do
+          is_installer_owned_release_dir "$entry" || continue
+          name=$(basename -- "$entry")
+          keep=0
+          for in_use_rel in "${IN_USE_RELEASES[@]}"; do
+            if [[ "$name" == "$in_use_rel" ]]; then
+              keep=1
+              break
+            fi
+          done
+          (( keep == 0 )) || continue
+          say "remove $entry"
+          safe_remove_release_dir "$entry" || true
+        done
+      fi
+      rmdir -- "$RELEASES_DIR" 2>/dev/null || true
     fi
     rmdir -- "$CODEC_DIR" 2>/dev/null || true
     systemctl --user daemon-reload
