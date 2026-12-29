@@ -59,5 +59,8 @@ export const overviewStyles = `
 .terminal-os .key-binding { min-width: calc(var(--prompt-h) + var(--text-fade-width)); height: var(--density-row-compact); padding: 0 var(--density-pad-inline); border: var(--rule); border-bottom-width: calc(var(--density-pad-block) / 2); border-radius: var(--tooltip-pad-inline); background: var(--panel); color: var(--muted); font-family: var(--mono-font); font-variant-numeric: tabular-nums; font-weight: 500; cursor: var(--cursor-pointer); }
 .terminal-os .shortcut-help { line-height: normal; margin: 0; padding: var(--text-fade-width) var(--nav-icon-size) var(--nav-icon-size); color: var(--muted); flex: none; border-top: var(--rule); }
 .terminal-os .shortcut-sheet [role="alert"] { color: var(--danger); }
-@media (max-width: 42.5rem) { .terminal-os .overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 42.5rem) {
+  .terminal-os .overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .terminal-os .desk-delete-button { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
+}
 `

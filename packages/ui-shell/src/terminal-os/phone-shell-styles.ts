@@ -197,8 +197,11 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .agents-panel[data-phone-start-panel] .room-agent-primary[data-idle-dot="true"] { --room-agent-state-width: var(--density-row-compact); }
   .terminal-os .agents-panel[data-phone-start-panel] .room-agent-state .agent-dot.idle,
   .terminal-os .phone-assistant-menu .room-agent-state .agent-dot.idle { display: inline-block; background: var(--status-idle); }
-  .terminal-os .agents-panel[data-phone-start-panel] [data-start-back] { touch-action: none; }
+  .terminal-os .agents-panel[data-phone-start-panel] [data-start-back] { touch-action: none; min-width: var(--touch-target); min-height: var(--touch-target); }
   .terminal-os .agents-panel[data-phone-start-panel] [data-start-back] .icon { transform: rotate(180deg); }
+  .terminal-os .agents-panel[data-phone-start-panel] .agents-search { height: auto; min-height: var(--touch-target); }
+  .terminal-os .agents-panel[data-phone-start-panel] :is(.agents-filter, .agents-new-room, .assistants-machine-chip) { height: auto; min-height: var(--touch-target); }
+  .terminal-os .apps-launcher-sheet[data-phone-sheet] > .command-search { height: auto; min-height: var(--touch-target); }
   .terminal-os .agents-panel[data-phone-start-panel] .agents-section-action { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
   .terminal-os .agents-panel[data-phone-start-panel] .agents-section-header { height: auto; min-height: var(--touch-target); }
   .terminal-os .agents-panel[data-phone-start-panel] .agents-section-toggle { min-height: var(--touch-target); padding-inline-end: var(--density-gap); }
