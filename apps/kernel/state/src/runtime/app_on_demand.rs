@@ -70,6 +70,16 @@ fn authority_unavailable() -> DaemonError {
     )
 }
 fn format_app_start_failure(failure: Option<&str>, deferred: bool) -> String {
+    let configured_node =
+        std::env::var_os("CHARIOX_NODE_BIN").map(|value| value.to_string_lossy().into_owned());
+    format_app_start_failure_with_configured_node(failure, deferred, configured_node.as_deref())
+}
+
+fn format_app_start_failure_with_configured_node(
+    failure: Option<&str>,
+    deferred: bool,
+    configured_node: Option<&str>,
+) -> String {
     let detail = failure.map(str::trim).filter(|value| !value.is_empty());
     match detail {
         Some("app_worker_exited") => {
@@ -84,14 +94,36 @@ fn format_app_start_failure(failure: Option<&str>, deferred: bool) -> String {
         Some("app_lifecycle_authority") => {
             "This App cannot run because its publisher is not trusted.".into()
         }
+        Some("app_install_node_runtime_unavailable") => {
+            "This machine has no Node.js that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then restart Chariox."
+                .into()
+        }
+        Some("app_install_node_configured_unusable") => {
+            match configured_node
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Some(path) => format!(
+                    "Chariox is set to use the Node.js at {path}, which is gone or not accepted. Install Node.js 22 or newer with this machine's package manager, then reinstall Chariox."
+                ),
+                None => "Chariox is set to use a Node.js that is gone from this machine or not accepted. Install Node.js 22 or newer with this machine's package manager, then reinstall Chariox."
+                    .into(),
+            }
+        }
+        Some("app_wasm_runtime") => {
+            "The App runtime on this machine isn't installed correctly. Reinstall Chariox.".into()
+        }
+        Some("app_wasm_containment") => {
+            "This machine can't isolate the App safely. Install it on another machine.".into()
+        }
+        Some("app_install_node_package_requires_rebuild") => {
+            "This App was built for an older runtime. Ask the publisher for a newer version.".into()
+        }
         Some(reason) if reason.contains("memory") => {
             format!("The App ran out of memory while starting ({reason}).")
         }
         Some(reason) if reason.contains("timeout") || reason.contains("deadline") => {
             "The App took too long to start. Try again.".into()
-        }
-        Some(reason) if reason.contains("node") || reason.contains("runtime") => {
-            "The App runtime on this machine could not start this App.".into()
         }
         Some(reason) => format!("The App failed to start ({reason})."),
         None if deferred => {
@@ -763,7 +795,9 @@ fn starts_on_demand(
 
 #[cfg(test)]
 mod on_demand_tests {
-    use super::{format_app_start_failure, starts_on_demand};
+    use super::{
+        format_app_start_failure, format_app_start_failure_with_configured_node, starts_on_demand,
+    };
     use crate::durable_state::app_worker_lifecycle::{WorkerPhase, WorkerStatus};
 
     fn status(phase: WorkerPhase, desired_running: bool, failures: u32) -> WorkerStatus {
@@ -815,6 +849,52 @@ mod on_demand_tests {
             .contains("exited unexpectedly"));
         assert!(
             format_app_start_failure(Some("app_worker_memory_limit"), false).contains("memory")
+        );
+    }
+
+    #[test]
+    fn row2954_node_start_failures_use_exact_reason_codes_and_plain_sentences() {
+        assert_eq!(
+            format_app_start_failure(Some("app_install_node_runtime_unavailable"), false),
+            "This machine has no Node.js that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then restart Chariox."
+        );
+        assert_eq!(
+            format_app_start_failure_with_configured_node(
+                Some("app_install_node_configured_unusable"),
+                false,
+                Some("/usr/local/bin/node"),
+            ),
+            "Chariox is set to use the Node.js at /usr/local/bin/node, which is gone or not accepted. Install Node.js 22 or newer with this machine's package manager, then reinstall Chariox."
+        );
+        assert_eq!(
+            format_app_start_failure_with_configured_node(
+                Some("app_install_node_configured_unusable"),
+                false,
+                Some("   "),
+            ),
+            "Chariox is set to use a Node.js that is gone from this machine or not accepted. Install Node.js 22 or newer with this machine's package manager, then reinstall Chariox."
+        );
+        assert_eq!(
+            format_app_start_failure(Some("app_wasm_runtime"), false),
+            "The App runtime on this machine isn't installed correctly. Reinstall Chariox."
+        );
+        assert_eq!(
+            format_app_start_failure(Some("app_wasm_containment"), false),
+            "This machine can't isolate the App safely. Install it on another machine."
+        );
+        assert_eq!(
+            format_app_start_failure(Some("app_install_node_package_requires_rebuild"), false),
+            "This App was built for an older runtime. Ask the publisher for a newer version."
+        );
+        // Unrelated reasons that happen to contain "node" or "runtime" must not be collapsed
+        // into Node.js or generic runtime errors.
+        assert_eq!(
+            format_app_start_failure(Some("node_custom_crash"), false),
+            "The App failed to start (node_custom_crash)."
+        );
+        assert_eq!(
+            format_app_start_failure(Some("app_runtime_custom"), false),
+            "The App failed to start (app_runtime_custom)."
         );
     }
 }
