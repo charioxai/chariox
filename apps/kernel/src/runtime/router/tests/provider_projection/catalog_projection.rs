@@ -27,6 +27,10 @@ async fn get_provider_catalog_uses_warmed_projection_without_app_lock_inner() {
     );
     app.provider_catalog_projection_store()
         .update_scoped(&cache_key, catalog);
+    // Warm the process-wide executable/version probe cache before holding the app lock
+    // so a cold multi-candidate `opencode --version` probe does not consume the 100 ms
+    // lock-avoidance check.
+    let _ = crate::provider::provider_catalog_executables_revision(None);
     let app = Arc::new(Mutex::new(app));
     let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
 
@@ -155,6 +159,8 @@ fn mp08_mp10_mp11_catalog_revisions_use_owned_projection_without_app_lock() {
                 connected: vec!["codex".into()],
             },
         );
+        // Warm the process-wide executable/version probe cache before holding the app lock.
+        let _ = crate::provider::provider_catalog_executables_revision(None);
         let app = Arc::new(Mutex::new(app));
         let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
         let guard = app.lock().await;
