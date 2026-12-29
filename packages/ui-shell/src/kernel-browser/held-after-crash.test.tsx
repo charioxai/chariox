@@ -147,6 +147,7 @@ for (const embedded of [false, true]) {
     assert.ok(heldView, "held-back tab must render inside the page area with data-held-after-crash=true")
     assert.ok(heldView.classList.contains("kernel-browser-empty"), "held-back page uses the existing cannot-open page container")
     assert.equal(env.dom.window.document.querySelector(".kernel-browser-notice"), null, "held-back tab must not render a floating plate")
+    assert.equal(env.dom.window.document.querySelector(".kernel-browser-layer")?.getAttribute("data-background"), "true", "underlying page layer must stay hidden while held so prior page never bleeds through glass")
     const message = heldView.querySelector(".kernel-browser-empty-message")?.textContent?.trim() ?? ""
     assert.ok(message.length > 0 && message.length <= 90, `expected one short line, got "${message}"`)
     assert.doesNotMatch(message, /quarantin|renderer|crash|about:blank|kernel|MP-|MD-|process/i, `message must avoid technical words, got "${message}"`)
@@ -165,6 +166,7 @@ for (const embedded of [false, true]) {
 
     assert.deepEqual(navigated, ["about:blank"], "Reload must send navigate(about:blank) so the kernel resumes the held URL")
     assert.equal(env.dom.window.document.querySelector("[data-held-after-crash='true']"), null, "held-back view must disappear after Reload")
+    assert.equal(env.dom.window.document.querySelector(".kernel-browser-layer")?.getAttribute("data-background"), null, "underlying page layer must become visible again after Reload")
 
     // 3) Subsequent state refresh must never bring the held-back page back by itself.
     await act(async () => {
