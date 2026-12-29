@@ -46,6 +46,7 @@ import { applyAssistantResult as applyAssistantStateResult, applyAssistantResult
 import type { AssistantView } from "../assistants/assistants.js"
 import type { AssistantsResult } from "../requests/assistants.js"
 import { agentStatusOnKernel } from "../agent-status.js"
+import { agentWorkingKey, applyVisibleWorkingAndOffline, shouldReleaseOnAssistantResult, shouldReleaseOnOpenRoomState, shouldReleaseOnRowDelta, shouldReleaseOnSnapshot, type AcceptedWorkingHold } from "./prompt-working-hold.js"
 import { advanceConnectivity, applyDirectory, applyLinkStatus, applyMachineNames, applyMachinePresence, applyObservedMachineName, applyRemoteProtocols, kernelCameBack, kernelConnectivity, kernelPresenceValue, lostRecently, noKernels, rememberedPresence, withRememberedStops, type KernelsState } from "./kernels-store.js"
 import { startMachinesReader, type MachinesReader } from "./machines-reader.js"
 import { applyMachines, carryMachine, expireCarried, forgetMachineRequest, listMachinesRequest, machineKernelProtocols, nextCarriedExpiry, noMachines, offlineMachines, onlineMachineIds, readMachines, withoutMachine, type MachinesPayload, type MachinesState } from "./machines-store.js"
@@ -328,54 +329,176 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   const assistants = createStore<AssistantsState>(remembered.reduce((state, entry) => entry.snapshot ? applyAssistants(state, entry.kernel.kernelId, entry.snapshot) : state, noAssistants))
   /** What every view reads: an agent of a kernel that is down is offline, never working. The kernel's own report stays in `agents`. */
   const visibleAgents = createStore<AgentsState>(agents.get())
-  let shownAgents: { readonly from: AgentsState; readonly down: string; readonly starting: string; readonly state: AgentsState } | null = null
-  /** Agents whose program the kernel starts for a prompt of this client: its list calls them idle until a turn runs. */
-  let startingAgents: ReadonlySet<string> = new Set()
+  let shownAgents: { readonly from: AgentsState; readonly down: string; readonly held: string; readonly state: AgentsState } | null = null
+  /** What every view reads for Assistants: shares the exact same working-hold and offline rules as `visibleAgents`. */
+  const visibleAssistants = createStore<AssistantsState>(assistants.get())
+  let shownAssistants: { readonly from: AssistantsState; readonly down: string; readonly held: string; readonly state: AssistantsState } | null = null
+  /** Agents with an in-flight `SubmitPrompt` from this client (cold start). */
+  let sendingAgents: ReadonlySet<string> = new Set()
+  /** Agents whose `SubmitPrompt` was accepted by the kernel and are waiting for a newer list or Room state from that machine. */
+  const acceptedWorkingHolds = new Map<string, AcceptedWorkingHold>()
+  /** Effective working-hold keys (`sendingAgents` union `acceptedWorkingHolds`), shared by both `visibleAgents` and `visibleAssistants`. */
+  let workingHolds: ReadonlySet<string> = new Set()
+  /** Pending prompt row IDs already recorded into `acceptedWorkingHolds`. */
+  const seenAcceptedPromptRows = new Set<string>()
+  const rebuildWorkingHolds = (): boolean => {
+    const next = new Set<string>(sendingAgents)
+    for (const key of acceptedWorkingHolds.keys()) next.add(key)
+    if (next.size === workingHolds.size && [...next].every(key => workingHolds.has(key))) return false
+    workingHolds = next
+    return true
+  }
+  const hasAcceptedHold = (kernelId: KernelId): boolean => {
+    if (acceptedWorkingHolds.size === 0) return false
+    for (const hold of acceptedWorkingHolds.values()) if (hold.kernelId === kernelId) return true
+    return false
+  }
+  const clearKernelAcceptedHolds = (kernelId: KernelId): boolean => {
+    let removed = false
+    for (const [key, hold] of acceptedWorkingHolds) {
+      if (hold.kernelId !== kernelId) continue
+      acceptedWorkingHolds.delete(key)
+      removed = true
+    }
+    return removed && rebuildWorkingHolds()
+  }
+  const clearAllAcceptedHolds = (): boolean => {
+    seenAcceptedPromptRows.clear()
+    if (acceptedWorkingHolds.size === 0) return false
+    acceptedWorkingHolds.clear()
+    return rebuildWorkingHolds()
+  }
+  const dropOfflineKernelHolds = (): boolean => {
+    if (acceptedWorkingHolds.size === 0) return false
+    let removed = false
+    const byId = kernels.get().byId
+    for (const [key, hold] of acceptedWorkingHolds) {
+      const item = byId[hold.kernelId]
+      if (item && kernelPresenceValue(item).state === "offline") {
+        acceptedWorkingHolds.delete(key)
+        removed = true
+      }
+    }
+    return removed && rebuildWorkingHolds()
+  }
+  const settleAcceptedHoldsOnSnapshot = (kernelId: KernelId, snapshot: PublicSnapshot, readSentAt: number | null): boolean => {
+    if (acceptedWorkingHolds.size === 0) return false
+    let removed = false
+    for (const [key, hold] of acceptedWorkingHolds) {
+      if (hold.kernelId !== kernelId) continue
+      if (shouldReleaseOnSnapshot(hold, snapshot, readSentAt)) {
+        acceptedWorkingHolds.delete(key)
+        removed = true
+      }
+    }
+    return removed && rebuildWorkingHolds()
+  }
+  const settleAcceptedHoldsOnRowDelta = (kernelId: KernelId, change: RowsChange, previousSnapshot: PublicSnapshot | null): boolean => {
+    if (acceptedWorkingHolds.size === 0) return false
+    let removed = false
+    for (const [key, hold] of acceptedWorkingHolds) {
+      if (hold.kernelId !== kernelId) continue
+      if (shouldReleaseOnRowDelta(hold, change, previousSnapshot)) {
+        acceptedWorkingHolds.delete(key)
+        removed = true
+      }
+    }
+    return removed && rebuildWorkingHolds()
+  }
+  const settleAcceptedHoldsOnAssistantResult = (kernelId: KernelId, result: AssistantsResult, previousAssistants: readonly AssistantView[] | undefined): boolean => {
+    if (acceptedWorkingHolds.size === 0) return false
+    let removed = false
+    for (const [key, hold] of acceptedWorkingHolds) {
+      if (hold.kernelId !== kernelId) continue
+      if (shouldReleaseOnAssistantResult(hold, result, previousAssistants)) {
+        acceptedWorkingHolds.delete(key)
+        removed = true
+      }
+    }
+    return removed && rebuildWorkingHolds()
+  }
+  const settleAcceptedHoldsOnOpenRoom = (kernelId: KernelId, roomId: string, room: RoomSession) => {
+    if (acceptedWorkingHolds.size === 0) return
+    const readOrder = room.knownSessionStateReadOrder()
+    const roomAgents = room.state.get().agents
+    let removed = false
+    for (const [key, hold] of acceptedWorkingHolds) {
+      if (hold.kernelId !== kernelId || hold.sessionId !== roomId) continue
+      const agent = roomAgents.find(entry => entry.id === hold.agentId)
+      if (shouldReleaseOnOpenRoomState(hold, readOrder, agent?.status)) {
+        acceptedWorkingHolds.delete(key)
+        removed = true
+      }
+    }
+    if (removed && rebuildWorkingHolds()) {
+      publishAgents()
+      publishAssistants()
+    }
+  }
+  const offlineKernelSet = (ids: readonly string[]) =>
+    new Set(ids.filter(id => { const item = kernels.get().byId[id]; return item !== undefined && kernelPresenceValue(item).state === "offline" }))
   const publishAgents = () => {
     const state = agents.get()
-    const down = kernels.get().order.filter(id => state[id] && kernelPresenceValue(kernels.get().byId[id]!).state === "offline")
-    const key = down.join("\n")
-    const starting = [...startingAgents].join("\n")
-    if (shownAgents?.from !== state || shownAgents.down !== key || shownAgents.starting !== starting) {
-      const started = startingAgents.size === 0 ? state : Object.fromEntries(Object.entries(state).map(([id, byRoom]) => [id, Object.fromEntries(Object.entries(byRoom).map(([roomId, list]) =>
-        [roomId, list.some(agent => !agent.working && startingAgents.has(JSON.stringify([id, roomId, agent.id]))) ? list.map(agent => agent.working || !startingAgents.has(JSON.stringify([id, roomId, agent.id])) ? agent : { ...agent, status: "working" as const, working: true, waitingOn: null }) : list]))]))
-      shownAgents = { from: state, down: key, starting, state: down.length === 0 ? started : {
-        ...started,
-        ...Object.fromEntries(down.map(id => [id, Object.fromEntries(Object.entries(state[id]!).map(([roomId, list]) => [roomId, list.map(agent => ({ ...agent, status: agentStatusOnKernel(agent.status, true), working: false }))]))])),
-      } }
+    const offline = offlineKernelSet(Object.keys(state))
+    const key = [...offline].sort().join("\n")
+    const held = [...workingHolds].join("\n")
+    if (shownAgents?.from !== state || shownAgents.down !== key || shownAgents.held !== held) {
+      const next = offline.size === 0 && workingHolds.size === 0
+        ? state
+        : Object.fromEntries(Object.entries(state).map(([id, byRoom]) => {
+          const kernelOffline = offline.has(id)
+          return [id, Object.fromEntries(Object.entries(byRoom).map(([roomId, list]) => [
+            roomId,
+            applyVisibleWorkingAndOffline(
+              list,
+              kernelOffline,
+              workingHolds,
+              agent => agentWorkingKey(id as KernelId, roomId, agent.id),
+              agent => agent.working,
+              agent => ({ ...agent, status: "working" as const, working: true, waitingOn: null }),
+              agent => {
+                const status = agentStatusOnKernel(agent.status, true)
+                return !agent.working && agent.status === status ? agent : { ...agent, status, working: false }
+              },
+            ),
+          ]))]
+        }))
+      shownAgents = { from: state, down: key, held, state: next }
     }
     visibleAgents.update(() => shownAgents!.state)
   }
-  const stopPublishingAgents = [agents.subscribe(publishAgents), kernels.subscribe(publishAgents)]
-  publishAgents()
-  /** What every view reads for Assistants: mirrors `visibleAgents` so a cold-starting Assistant prompt counts as working immediately and an offline machine never shows an Assistant as working. */
-  const visibleAssistants = createStore<AssistantsState>(assistants.get())
-  let shownAssistants: { readonly from: AssistantsState; readonly down: string; readonly starting: string; readonly state: AssistantsState } | null = null
   const publishAssistants = () => {
     const state = assistants.get()
-    const down = kernels.get().order.filter(id => state[id] && kernelPresenceValue(kernels.get().byId[id]!).state === "offline")
-    const key = down.join("\n")
-    const starting = [...startingAgents].join("\n")
-    if (shownAssistants?.from !== state || shownAssistants.down !== key || shownAssistants.starting !== starting) {
-      const started = startingAgents.size === 0 ? state : Object.fromEntries(Object.entries(state).map(([id, list]) => [
-        id,
-        list.some(view => view.activity !== "working" && startingAgents.has(JSON.stringify([id, view.thread.session_id, view.thread.agent_id])))
-          ? list.map(view => view.activity === "working" || !startingAgents.has(JSON.stringify([id, view.thread.session_id, view.thread.agent_id])) ? view : { ...view, activity: "working" as const })
-          : list,
-      ]))
-      shownAssistants = {
-        from: state,
-        down: key,
-        starting,
-        state: down.length === 0 ? started : {
-          ...started,
-          ...Object.fromEntries(down.map(id => [id, state[id]!.map(view => view.activity === "idle" ? view : { ...view, activity: "idle" as const })])),
-        },
-      }
+    const offline = offlineKernelSet(Object.keys(state))
+    const key = [...offline].sort().join("\n")
+    const held = [...workingHolds].join("\n")
+    if (shownAssistants?.from !== state || shownAssistants.down !== key || shownAssistants.held !== held) {
+      const next = offline.size === 0 && workingHolds.size === 0
+        ? state
+        : Object.fromEntries(Object.entries(state).map(([id, list]) => [
+          id,
+          applyVisibleWorkingAndOffline(
+            list,
+            offline.has(id),
+            workingHolds,
+            view => agentWorkingKey(id as KernelId, view.thread.session_id, view.thread.agent_id),
+            view => view.activity === "working",
+            view => ({ ...view, activity: "working" as const }),
+            view => (view.activity === "idle" ? view : { ...view, activity: "idle" as const }),
+          ),
+        ]))
+      shownAssistants = { from: state, down: key, held, state: next }
     }
     visibleAssistants.update(() => shownAssistants!.state)
   }
-  const stopPublishingAssistants = [assistants.subscribe(publishAssistants), kernels.subscribe(publishAssistants)]
+  const publishOnKernelChange = () => {
+    dropOfflineKernelHolds()
+    publishAgents()
+    publishAssistants()
+  }
+  const stopPublishingAgents = [agents.subscribe(publishAgents), kernels.subscribe(publishOnKernelChange)]
+  const stopPublishingAssistants = [assistants.subscribe(publishAssistants)]
+  publishAgents()
   publishAssistants()
   const directoryPhase = createStore<DirectoryPhase>({ state: "loading" })
   const accountIdentities = createStore<AccountIdentities>(noAccountIdentities)
@@ -936,6 +1059,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       if (change && connection.inventory.reading()) connection.pendingRowChanges.push(change)
       const base = connection.staleSnapshot ?? connection.snapshot
       if (change && base) {
+        const holdsSettled = settleAcceptedHoldsOnRowDelta(kernelId, change, base)
         const provisional = applyRowsChanged(base, change)
         connection.staleSnapshot = provisional
         displayedSnapshots.set(kernelId, provisional)
@@ -944,12 +1068,15 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
         if (connection.watchProblem) rooms.update(state => markRoomListFailed(state, kernelId, connection.watchProblem!))
         agents.update(state => applyAgents(state, kernelId, provisional))
         assistants.update(state => applyAssistants(state, kernelId, provisional))
+        if (holdsSettled) { publishAgents(); publishAssistants() }
       }
       connection.inventory.revalidate("changed")
       return
     }
     connection.inventory.rowsApplied()
+    const holdsSettled = settleAcceptedHoldsOnRowDelta(kernelId, change, connection.snapshot)
     show(kernelId, connection, applyRowsChanged(connection.snapshot, change))
+    if (holdsSettled) { publishAgents(); publishAssistants() }
   }
 
   let carriedTimer: (() => void) | null = null
@@ -980,13 +1107,16 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
           connection.pendingRowChanges = []
           return
         }
+        const readSentAt = connection.readSentAt
         let merged = snapshot
         if (connection.pendingRowChanges.length > 0) {
           for (const change of connection.pendingRowChanges) merged = applyRowsChanged(merged, change)
           connection.pendingRowChanges = []
         }
         connection.readInvalidated = false
+        const holdsSettled = settleAcceptedHoldsOnSnapshot(kernelId, merged, readSentAt)
         show(kernelId, connection, merged)
+        if (holdsSettled) { publishAgents(); publishAssistants() }
       },
       failed: reason => { connection.snapshot = null; connection.readInvalidated = false; connection.pendingRowChanges = []; rooms.update(state => markRoomListFailed(state, kernelId, reason)) },
       readStarted: () => { connection.readSentAt = changes; connection.pendingRowChanges = []; connection.readInvalidated = false },
@@ -1006,7 +1136,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     connection = { link, stop: () => {}, watching: false, watchPending: false, watchAgain: false, watchFailures: 0, watchProblem: null, cancelWatchRetry: null, inventory, snapshot: initialSnapshot, staleSnapshot: provisionalBase, lastCatalogRevision: null, pendingRowChanges: [], readInvalidated: false, launch: reader, machines: machinesReader, readSentAt: null }
     const stopStatus = link.onStatus(() => onLinkStatus(kernelId, connection))
     const stopEvents = link.onEvent(event => {
-      if (event.event === "room_list_rows_changed" && !connection.inventory.reading() && restatesLists(kernelId, event as RowsChanged)) return
+      if (event.event === "room_list_rows_changed" && !connection.inventory.reading() && !hasAcceptedHold(kernelId) && restatesLists(kernelId, event as RowsChanged)) return
       onEvent(kernelId, connection, event)
     })
     connection.stop = () => { stopStatus(); stopEvents() }
@@ -1042,6 +1172,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
           for (const kernelId of kernels.get().order) {
             if (!present.has(kernelId)) {
               closeConnection(kernelId); failures.delete(kernelId); notBefore.delete(kernelId); unconsumedRemembered.delete(kernelId); displayedSnapshots.delete(kernelId); lastRelayMachineName.delete(kernelId)
+              clearKernelAcceptedHolds(kernelId)
               rooms.update(state => forgetKernelRooms(state, kernelId))
               agents.update(state => forgetKernelAgents(state, kernelId))
               assistants.update(state => forgetKernelAssistants(state, kernelId))
@@ -1142,6 +1273,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     machinesFrom = null
     carriedTimer?.(); carriedTimer = null
     dropRoomChanges()
+    clearAllAcceptedHolds()
     machines.update(() => noMachines)
     updateKernels(() => noKernels)
     rooms.update(() => noRooms)
@@ -1313,9 +1445,37 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   })
 
   const stopStartingAgents = prompts.pending.subscribe(() => {
-    const next = new Set(prompts.pending.get().filter(row => promptStarting([row], row.agent)).map(row => JSON.stringify([row.agent.kernelId, row.agent.sessionId, row.agent.agentId])))
-    if (next.size === startingAgents.size && [...next].every(key => startingAgents.has(key))) return
-    startingAgents = next
+    const rows = prompts.pending.get()
+    const currentRowIds = new Set(rows.map(row => row.id))
+    for (const seenId of seenAcceptedPromptRows) {
+      if (!currentRowIds.has(seenId)) seenAcceptedPromptRows.delete(seenId)
+    }
+    const nextSending = new Set(
+      rows
+        .filter(row => promptStarting([row], row.agent))
+        .map(row => agentWorkingKey(row.agent.kernelId, row.agent.sessionId, row.agent.agentId)),
+    )
+    for (const row of rows) {
+      if ((row.state !== "accepted" && row.state !== "queued") || seenAcceptedPromptRows.has(row.id)) continue
+      seenAcceptedPromptRows.add(row.id)
+      const kernel = kernels.get().byId[row.agent.kernelId]
+      if (kernel && kernelPresenceValue(kernel).state === "offline") continue
+      const key = agentWorkingKey(row.agent.kernelId, row.agent.sessionId, row.agent.agentId)
+      const snap = connections.get(row.agent.kernelId)?.snapshot ?? displayedSnapshots.get(row.agent.kernelId) ?? null
+      acceptedWorkingHolds.set(key, {
+        key,
+        kernelId: row.agent.kernelId,
+        sessionId: row.agent.sessionId,
+        agentId: row.agent.agentId,
+        acceptedOrder: ++changes,
+        acceptedRoomReadOrder: row.answeredRoomReadOrder ?? null,
+        baselineInventoryVersion: snap?.inventory_version ?? null,
+        baselineActivityRevision: snap?.activity_revision ?? null,
+        baselineGeneratedAtMs: typeof snap?.generated_at_ms === "number" ? snap.generated_at_ms : null,
+      })
+    }
+    sendingAgents = nextSending
+    if (!rebuildWorkingHolds()) return
     publishAgents()
     publishAssistants()
   })
@@ -1353,7 +1513,15 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     prompts: {
       ...prompts,
       // A request that the kernel answers clears what an earlier try ran into; one that ends in an error replaces it, so a repeated failure never flickers.
-      stop: (agent, scope) => settled(agent, "stop", async () => { const receipt = await prompts.stop(agent, scope); void refresh(agent.kernelId); return receipt }),
+      stop: (agent, scope) => settled(agent, "stop", async () => {
+        const receipt = await prompts.stop(agent, scope)
+        if (!receipt.startedNext && acceptedWorkingHolds.delete(agentWorkingKey(agent.kernelId, agent.sessionId, agent.agentId)) && rebuildWorkingHolds()) {
+          publishAgents()
+          publishAssistants()
+        }
+        void refresh(agent.kernelId)
+        return receipt
+      }),
       hideAgent: async (agent, hidden) => { await prompts.hideAgent(agent, hidden); void refresh(agent.kernelId) },
       hideSubAgents: async (agent, hidden) => { await prompts.hideSubAgents(agent, hidden); void refresh(agent.kernelId) },
       setAgentParent: async (agent, parent) => { await prompts.setAgentParent(agent, parent); void refresh(agent.kernelId) },
@@ -1441,6 +1609,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       let held = [room.knownSessionState(), room.attachment(), attaches(room)] as const
       const stopHolding = room.state.subscribe(() => {
         publishStopEnds()
+        settleAcceptedHoldsOnOpenRoom(kernelId, roomId, room)
         const next = [room.knownSessionState(), room.attachment(), attaches(room)] as const
         if (next.some((part, index) => part !== held[index])) { held = next; heldRoomChanged(kernelId, roomId) }
       })
@@ -1473,7 +1642,9 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     agents: { get: visibleAgents.get, subscribe: visibleAgents.subscribe, update: agents.update },
     assistants: { get: visibleAssistants.get, subscribe: visibleAssistants.subscribe, update: assistants.update },
     applyAssistantResult(kernelId, result) {
+      const holdsSettled = settleAcceptedHoldsOnAssistantResult(kernelId, result, assistants.get()[kernelId])
       assistants.update(state => applyAssistantStateResult(state, kernelId, result))
+      if (holdsSettled) publishAssistants()
       const connection = connections.get(kernelId)
       if (connection?.snapshot) {
         const nextSnapshot: PublicSnapshot = {
@@ -1706,6 +1877,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
           if (kernels.get().byId[kernelId]) {
             // Even if the refreshed directory failed, Cloud already accepted the unlink.
             closeConnection(kernelId)
+            clearKernelAcceptedHolds(kernelId)
             unconsumedRemembered.delete(kernelId)
             displayedSnapshots.delete(kernelId)
             rooms.update(state => forgetKernelRooms(state, kernelId))
@@ -1757,6 +1929,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       stopWatchingVisibility?.()
       stopPublishingKernels()
       stopStartingAgents()
+      clearAllAcceptedHolds()
       for (const stop of stopPublishingAgents) stop()
       for (const stop of stopPublishingAssistants) stop()
       removals.clear()

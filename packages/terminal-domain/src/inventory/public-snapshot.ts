@@ -68,6 +68,7 @@ export interface PublicSnapshot {
   readonly inventory_version: string
   readonly structural_version?: string
   readonly activity_revision?: string
+  readonly generated_at_ms?: number
   readonly projects?: readonly ProjectSource[]
   readonly provider_accounts?: readonly ProviderAccountSource[]
   readonly sessions: readonly InventorySessionSource[]

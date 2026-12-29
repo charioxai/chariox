@@ -15,7 +15,7 @@ export interface RowsChange {
   readonly assistants: readonly AssistantView[]
   readonly removedAssistantIds: readonly string[]
   readonly launchTarget: LaunchTarget | null
-  readonly versions: Pick<PublicSnapshot, "inventory_version" | "structural_version" | "activity_revision" | "schema_version">
+  readonly versions: Pick<PublicSnapshot, "inventory_version" | "structural_version" | "activity_revision" | "schema_version" | "generated_at_ms">
 }
 
 const emptyRows: readonly never[] = []
@@ -57,7 +57,13 @@ export function readRowsChanged(event: object): RowsChange | null {
   return {
     projects, sessions, removedProjectIds, removedSessionIds, assistants, removedAssistantIds,
     launchTarget: object(raw.launch_target) as LaunchTarget | null,
-    versions: { inventory_version: raw.inventory_version, structural_version: raw.structural_version as string, activity_revision: raw.activity_revision as string, schema_version: raw.schema_version as number },
+    versions: {
+      inventory_version: raw.inventory_version,
+      structural_version: raw.structural_version as string,
+      activity_revision: raw.activity_revision as string,
+      schema_version: raw.schema_version as number,
+      ...(typeof raw.generated_at_ms === "number" ? { generated_at_ms: raw.generated_at_ms } : {}),
+    },
   }
 }
 
