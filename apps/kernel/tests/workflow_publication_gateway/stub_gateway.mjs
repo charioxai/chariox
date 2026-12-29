@@ -19,7 +19,10 @@ if (!Number.isInteger(port) || port < 0 || port > 65535 || !sessionId || !public
   process.exit(2);
 }
 
-if (process.env.CHARIOX_PUBLICATION_EXIT_ON_STDIN_CLOSE === '1') {
+if (
+  process.env.CHARIOX_PUBLICATION_EXIT_ON_STDIN_CLOSE === '1' &&
+  process.env.CHARIOX_TEST_SURVIVE_KERNEL_EXIT !== '1'
+) {
   process.stdin.resume();
   process.stdin.once('end', () => process.exit(0));
   process.stdin.once('close', () => process.exit(0));
@@ -90,16 +93,17 @@ if (port === 0) {
       return;
     }
     if (req.url === '/.well-known/chariox/publication/status') {
-      const body = Buffer.from(
-        JSON.stringify({
-          status: 'running',
-          process_id: process.pid,
-          publication_id: publicationId,
-          runtime_session_id: sessionId,
-          runtime: { reachable: true },
-        }),
-        'utf8',
-      );
+      const payload = {
+        status: 'running',
+        publication_id: publicationId,
+        runtime_session_id: sessionId,
+        runtime: { reachable: true },
+      };
+      const spoofPid = Number(process.env.CHARIOX_TEST_SPOOF_HTTP_PID ?? '');
+      if (Number.isInteger(spoofPid) && spoofPid > 1) {
+        payload.process_id = spoofPid;
+      }
+      const body = Buffer.from(JSON.stringify(payload), 'utf8');
       res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': body.length, Connection: 'close' });
       res.end(body);
       return;

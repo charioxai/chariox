@@ -744,3 +744,42 @@ fn row3009_resolves_shipped_workflow_publication_gateway_matching_release_manife
     );
     assert!(!crashed.contains("/usr/") && !crashed.contains("exit status"));
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn adopted_process_identity_blocks_missing_or_reused_pid() {
+    let mut child = crate::process_spawn::async_command("sleep")
+        .arg("30")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn dummy process");
+    let pid = child.id().expect("child pid");
+    let real_identity = super::publication_process_identity(pid)
+        .expect("live process must have a verifiable identity marker");
+
+    assert_eq!(
+        super::verified_adopted_process(Some(pid), Some(&real_identity)),
+        Some(pid)
+    );
+    assert_eq!(super::verified_adopted_process(Some(pid), None), None);
+    assert_eq!(super::verified_adopted_process(Some(pid), Some("")), None);
+    assert_eq!(
+        super::verified_adopted_process(Some(pid), Some("stale-or-reused-identity")),
+        None
+    );
+
+    // A mismatched identity (PID reuse) must refuse to signal the live process.
+    super::stop_adopted_publication_pid(pid, "stale-or-reused-identity").await;
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "stop_adopted_publication_pid must not signal a process with a mismatched identity"
+    );
+
+    // The matching kernel-persisted identity stops the adopted process cleanly.
+    super::stop_adopted_publication_pid(pid, &real_identity).await;
+    let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+        .await
+        .expect("matching identity must terminate the adopted process")
+        .expect("wait on stopped child");
+    assert!(!status.success() || status.code().is_some());
+}

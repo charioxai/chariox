@@ -991,38 +991,33 @@ fn published_workflows_recover_across_real_kernel_restart() {
             .stop_keeping_state(std::time::Duration::from_secs(15))
             .await;
 
-        // 4. Surviving gateway on port_on: restore gateway file, launch a standalone stub_gateway
-        //    on port_on without stdin-close exit, start kernel #4, and verify kernel #4 adopts
-        //    the surviving gateway (exact same PID) instead of starting a second one.
+        // 4. Surviving gateway on port_on: restore gateway file, start kernel #4 with
+        //    CHARIOX_TEST_SURVIVE_KERNEL_EXIT=1 and a spoofed foreign PID in the HTTP status
+        //    response, stop kernel #4 while the gateway stays alive, then start kernel #5 and
+        //    verify kernel #5 adopts the surviving gateway by its kernel-persisted identity
+        //    (ignoring the untrusted HTTP process_id), stops the surviving gateway on Stop,
+        //    and leaves the foreign process alive.
         std::fs::write(&gateway_file, STUB_GATEWAY).unwrap();
-        let node_bin = scratch.join("tools/bin/node");
-        let mut survivor = std::process::Command::new(&node_bin)
-            .arg(&gateway_file)
-            .env("HOST", "127.0.0.1")
-            .env("PORT", port_on.to_string())
-            .env("CHARIOX_PUBLICATION_SESSION_ID", &session_id)
-            .env("CHARIOX_PUBLICATION_ID", &pub_on)
-            .env("CHARIOX_KERNEL_URL", "ws://127.0.0.1:1")
+        let mut foreign_child = std::process::Command::new("sleep")
+            .arg("60")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .expect("spawn surviving gateway");
-        let survivor_pid = survivor.id();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                if fetch_health_json(port_on).await.is_some() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("surviving gateway listens on port_on");
-
-        let kernel4 = real_kernel::start_binary(&installed_kernel, &scratch, &base_env, None);
+            .expect("spawn unrelated foreign process");
+        let foreign_pid = foreign_child.id();
+        let mut survive_env = base_env.clone();
+        survive_env.push((
+            "CHARIOX_TEST_SURVIVE_KERNEL_EXIT",
+            std::ffi::OsString::from("1"),
+        ));
+        survive_env.push((
+            "CHARIOX_TEST_SPOOF_HTTP_PID",
+            std::ffi::OsString::from(foreign_pid.to_string()),
+        ));
+        let kernel4 = real_kernel::start_binary(&installed_kernel, &scratch, &survive_env, None);
         let mut socket4 = connect(&kernel4).await;
-        let adopt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let survive_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             let on = get_publication_state(&mut socket4, &session_id, &pub_on).await;
             if on["status"].as_str() == Some("running")
@@ -1030,10 +1025,54 @@ fn published_workflows_recover_across_real_kernel_restart() {
             {
                 break;
             }
+            if std::time::Instant::now() >= survive_deadline {
+                let _ = foreign_child.kill();
+                let _ = foreign_child.wait();
+                panic!("kernel #4 did not recover pub_on before survival test: {on}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+        let survivor_pid = fetch_health_json(port_on)
+            .await
+            .and_then(|health| health["pid"].as_u64())
+            .and_then(|pid| u32::try_from(pid).ok())
+            .expect("surviving gateway PID from /health");
+        // Stop pub_taken before stopping kernel #4 so only pub_on stays alive as the survivor.
+        let _ = request(
+            &mut socket4,
+            json!({"ControlWorkflowPublicationRuntime": {
+                "session_id": session_id,
+                "publication_ref": pub_taken,
+                "action": "stop"
+            }}),
+        )
+        .await;
+        drop(socket4);
+        kernel4
+            .stop_keeping_state(std::time::Duration::from_secs(15))
+            .await;
+        let post_stop_health = fetch_health_json(port_on)
+            .await
+            .expect("surviving gateway stays alive after kernel #4 exits");
+        assert_eq!(
+            post_stop_health["pid"].as_u64(),
+            Some(u64::from(survivor_pid))
+        );
+
+        let kernel5 = real_kernel::start_binary(&installed_kernel, &scratch, &base_env, None);
+        let mut socket5 = connect(&kernel5).await;
+        let adopt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let on = get_publication_state(&mut socket5, &session_id, &pub_on).await;
+            if on["status"].as_str() == Some("running")
+                && on["open_url"].as_str() == Some(url_on.as_str())
+            {
+                break;
+            }
             if std::time::Instant::now() >= adopt_deadline {
-                let _ = survivor.kill();
-                let _ = survivor.wait();
-                panic!("kernel did not adopt surviving gateway on port_on: {on}");
+                let _ = foreign_child.kill();
+                let _ = foreign_child.wait();
+                panic!("kernel #5 did not adopt surviving gateway on port_on: {on}");
             }
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         }
@@ -1045,9 +1084,10 @@ fn published_workflows_recover_across_real_kernel_restart() {
             Some(u64::from(survivor_pid)),
             "kernel must adopt the surviving gateway without starting a second one"
         );
-        // Explicitly stopping the publication must stop the adopted surviving gateway too.
+        // Explicitly stopping the publication must stop the adopted surviving gateway
+        // and leave the unrelated foreign process whose PID appeared in HTTP status alive.
         request(
-            &mut socket4,
+            &mut socket5,
             json!({"ControlWorkflowPublicationRuntime": {
                 "session_id": session_id,
                 "publication_ref": pub_on,
@@ -1058,7 +1098,7 @@ fn published_workflows_recover_across_real_kernel_restart() {
         .expect("stop adopted publication");
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                if survivor.try_wait().unwrap().is_some() {
+                if fetch_health_json(port_on).await.is_none() {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -1066,7 +1106,13 @@ fn published_workflows_recover_across_real_kernel_restart() {
         })
         .await
         .expect("stopping adopted publication must stop the surviving gateway process");
-        drop(socket4);
-        drop(kernel4);
+        assert!(
+            foreign_child.try_wait().unwrap().is_none(),
+            "stopping adopted publication must ignore HTTP process_id and leave foreign process alive"
+        );
+        let _ = foreign_child.kill();
+        let _ = foreign_child.wait();
+        drop(socket5);
+        drop(kernel5);
     });
 }
