@@ -798,10 +798,22 @@ async fn answer_secret_with_username_result(
     // Debug output must never echo either password or username.
     let debug = format!("{request:?}");
     if let Some(secret) = reply {
-        assert!(!debug.contains(secret), "debug leaked password: {debug}");
+        assert!(
+            debug.contains("custom_reply: Some(\"[REDACTED]\")"),
+            "debug must redact password: {debug}"
+        );
+        if secret.len() >= 4 {
+            assert!(!debug.contains(secret), "debug leaked password: {debug}");
+        }
     }
     if let Some(user) = username {
-        assert!(!debug.contains(user), "debug leaked username: {debug}");
+        assert!(
+            debug.contains("username: Some(\"[REDACTED]\")"),
+            "debug must redact username: {debug}"
+        );
+        if user.trim().len() >= 4 {
+            assert!(!debug.contains(user), "debug leaked username: {debug}");
+        }
     }
     let command = KernelCommand::from_local_request_with_caller(
         "secret-signin-answer",
