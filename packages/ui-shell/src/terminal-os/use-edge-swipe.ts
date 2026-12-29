@@ -161,7 +161,7 @@ export function useEdgeSwipe(
       if (!foldedHandle) return false
       const rect = foldedHandle.getBoundingClientRect()
       if (rect.width > 0 && rect.height > 0) {
-        return touch.clientX >= rect.left && touch.clientX <= rect.right && touch.clientY >= rect.top
+        return touch.clientX >= rect.left && touch.clientX <= rect.right && touch.clientY >= rect.top && touch.clientY <= rect.bottom
       }
       const target = event.target as Node | null
       return Boolean(target && foldedHandle.contains(target))

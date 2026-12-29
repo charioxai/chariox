@@ -290,6 +290,20 @@ test("row 1810 + row 2535: phone home edge and folded handle share one 20px stri
     assert.equal(cornerEnd.defaultPrevented, false, `corner tap at x=${cornerX} leaves touchend unprevented`)
   }
 
+  // 1c. With a nonzero bottom safe-area inset, a centered tap on .phone-home-edge BELOW the 96x20 handle must NOT unfold the prompt.
+  {
+    const handle = shell.doc.querySelector<HTMLButtonElement>("[data-action='show-prompt']")!
+    handle.getBoundingClientRect = () => ({ top: 790, bottom: 810, left: 147, right: 243, width: 96, height: 20, x: 147, y: 790, toJSON() {} })
+    let belowEnd!: Event
+    await act(async () => {
+      touch(edge, "touchstart", 195, 828, 90)
+      assert.equal(handle.getAttribute("data-pressed"), null, "touch below the handle in safe-area inset must not highlight the handle")
+      belowEnd = touch(edge, "touchend", 195, 828, 130)
+    })
+    assert.equal(bar.getAttribute("data-phone-folded"), "true", "tap below the handle in safe-area inset must leave the prompt folded")
+    assert.equal(belowEnd.defaultPrevented, false, "tap below the handle leaves touchend unprevented")
+  }
+
   // 2. Tap with 5px trembling (dx=3, dy=-4, hypot=5 <= 8) on the handle unfolds without going Home and prevents trailing synthetic click.
   let tapEnd!: Event
   await act(async () => {
