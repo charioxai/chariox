@@ -637,4 +637,29 @@ test('row 1447: rebuilding a surviving original series preserves detached occurr
     ['Updated Crit', 'Guest Crit', 'Updated Crit'],
     'rebuilding surviving root without split preserves detached occurrence and keeps deleted occurrence absent',
   );
+
+  // 7. Deleting remaining series after scoped deletion/detachment and calling Undo preserves exclusions
+  //    without duplicating detached dates or restoring deleted dates, and keeps exdates internal.
+  const beforeDeleteAll = tools.calendar_events(span3).events;
+  const rootBeforeDelete = beforeDeleteAll[0];
+  await tools.calendar_delete({ id: rootBeforeDelete.id, revision: rootBeforeDelete.revision, scope: 'all' });
+  assert.deepEqual(
+    tools.calendar_events(span3).events.map((e) => e.title),
+    ['Guest Crit'],
+    'deleting the remaining series leaves the detached occurrence intact',
+  );
+  const undoInfo = tools.calendar_list().undo;
+  assert.ok(undoInfo?.changeId);
+  const restored = await tools.calendar_undo({ changeId: undoInfo.changeId });
+  assert.equal('exdates' in restored, false, 'public undo result must not expose internal exdates');
+  const afterUndo = tools.calendar_events(span3).events;
+  assert.deepEqual(
+    afterUndo.map((e) => ({ title: e.title, day: new Date(e.startMs).toISOString().slice(0, 10) })),
+    [
+      { title: 'Updated Crit', day: '2030-08-05' },
+      { title: 'Guest Crit', day: '2030-08-12' },
+      { title: 'Updated Crit', day: '2030-08-26' },
+    ],
+    'undoing series delete preserves both the detached 2nd date exclusion and deleted 3rd date exclusion',
+  );
 });

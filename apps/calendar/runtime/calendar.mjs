@@ -17,6 +17,9 @@ function range({ startMs, endMs }) {
 function visible({ remoteId, source, operationId, exdates, ...event }) {
   return event;
 }
+function restorable({ remoteId, source, operationId, ...event }) {
+  return event;
+}
 
 // Confirmation cards allow twelve rows of 400 characters. Keep addresses whole.
 function addRecipients(rows, label, addresses) {
@@ -158,15 +161,23 @@ export function createCalendar({
       }),
   };
 
-  function prepare(action, input, confirmed) {
+  function prepare(action, input, confirmed, undoing = false) {
     const old = action === 'create' ? null : store.event(input.id);
     if (old?.readOnly) throw Error('Change this recurring event in its source calendar.');
     if (action !== 'create' && (!old || input.revision !== old.revision))
       throw Error('Event changed. Refresh and try again.');
-    const { scope: requestedScope, ...fields } = input;
+    const { scope: requestedScope, exdates: inputExdates, ...fields } = input;
     const scope = requestedScope ?? 'all';
     if (!['this', 'future', 'all'].includes(scope)) throw Error('Choose which repeating events to change.');
-    const event = { location: '', notes: '', guests: [], reminderMinutes: -1, ...old, ...fields };
+    const event = {
+      location: '',
+      notes: '',
+      guests: [],
+      reminderMinutes: -1,
+      ...old,
+      ...fields,
+      ...(undoing && Array.isArray(inputExdates) && inputExdates.length ? { exdates: inputExdates } : {}),
+    };
     const calendar = store.calendars().find((c) => c.id === event.calendarId);
     if (!calendar || calendar.readOnly || (old && old.calendarId !== event.calendarId))
       throw Error('Choose a writable calendar.');
@@ -282,7 +293,7 @@ export function createCalendar({
     tools['calendar_' + action] = (input) => serial(() => apply(action, input, false));
   }
   async function apply(action, input, confirmed, undoing = false) {
-    const { calendar, event, old, scope } = prepare(action, input, confirmed);
+    const { calendar, event, old, scope } = prepare(action, input, confirmed, undoing);
     const detachedThis = action === 'edit' && scope === 'this' && Boolean(old?.seriesId);
     const splitFuture = action === 'edit' && scope === 'future' && Boolean(old?.seriesId) && old.id !== old.seriesId;
     const { updated, signature, recovered } = calendar.account
@@ -363,7 +374,7 @@ export function createCalendar({
       const { action, id, revision, old } = store.undo;
       if (action === 'create') return apply('delete', { id, revision }, false, true);
       if (action === 'edit') return apply('edit', { ...old, revision }, false, true);
-      return apply('create', visible(old), false, true);
+      return apply('create', restorable(old), false, true);
     });
 
   async function poll() {
