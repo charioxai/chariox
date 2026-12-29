@@ -338,7 +338,7 @@ mod tests {
                 "expected object with `kind`",
             ),
             (
-                serde_json::json!({"Call": {"command": {"op": "status", "extra": 1}}}),
+                serde_json::json!({"Call": {"command": {"op": "hangup", "call_id": "c", "extra": 1}}}),
                 "Call.command.extra:",
                 "unknown field `extra`",
             ),
@@ -419,6 +419,16 @@ mod tests {
             reply.contains(r#"Example: {"Assistants":{"action":"list"}}"#),
             "{reply}"
         );
+        assert!(reply.chars().count() < 600, "{reply}");
+
+        // 6. Required nullable field (`deserialize_with = "Option::deserialize"`) accepts `null`
+        // so diagnostics point at the actually missing sibling field, while omission is still required.
+        let deadline_null =
+            serde_json::json!({"SetAgentDeadline": {"session_id": "s", "deadline_ms": null}});
+        let err = serde_json::from_value::<LocalDaemonRequest>(deadline_null.clone()).unwrap_err();
+        let reply = message(DECODE_PREFIX, &err, Some(&deadline_null));
+        assert!(reply.contains("SetAgentDeadline:"), "{reply}");
+        assert!(reply.contains("missing field `agent_id`"), "{reply}");
         assert!(reply.chars().count() < 600, "{reply}");
 
         // 6. Enums using `#[serde(rename_all_fields = "camelCase")]` keep camelCase field names.

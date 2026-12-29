@@ -30,6 +30,7 @@ struct SerdeMember {
     rename_all: Option<String>,
     aliases: Vec<String>,
     default: bool,
+    deserialize_with: bool,
     flatten: bool,
     skip: bool,
     other: bool,
@@ -42,6 +43,7 @@ struct RawField {
     aliases: Vec<String>,
     ty: RawTy,
     optional: bool,
+    deserialize_with: bool,
     flatten: bool,
 }
 
@@ -49,7 +51,6 @@ struct RawField {
 enum RawVariantKind {
     Unit,
     Newtype(RawTy),
-    Tuple(Vec<RawTy>),
     Struct(Vec<RawField>, bool),
 }
 
@@ -68,7 +69,6 @@ enum RawItemKind {
         deny_unknown: bool,
         unit: bool,
         newtype: Option<RawTy>,
-        tuple: Option<Vec<RawTy>>,
     },
     Enum {
         container: SerdeContainer,
@@ -79,7 +79,6 @@ enum RawItemKind {
 
 #[derive(Clone, Debug)]
 struct RawItem {
-    full_path: String,
     module_path: String,
     crate_name: String,
     file: PathBuf,
@@ -90,11 +89,11 @@ struct RawItem {
 #[derive(Clone, Debug)]
 enum RawTy {
     String,
+    Uuid,
     Bool,
     Int,
     Float,
-    Null,
-    Array(Box<RawTy>),
+    Array,
     Map,
     Any,
     Option(Box<RawTy>),
@@ -179,7 +178,6 @@ fn main() {
     let mut emitted_types: Vec<EmittedType> = Vec::new();
     let mut emitted_fields: Vec<EmittedField> = Vec::new();
     let mut emitted_variants: Vec<EmittedVariant> = Vec::new();
-    let mut emitted_tuples: Vec<EmittedTy> = Vec::new();
     let mut emitted_aliases: Vec<String> = Vec::new();
 
     while let Some(full) = resolver.queue.pop_front() {
@@ -196,23 +194,12 @@ fn main() {
                 deny_unknown,
                 unit,
                 newtype,
-                tuple,
             } => {
                 if *unit {
                     EmittedType::UnitStruct
                 } else if let Some(inner) = newtype {
                     let (ty, _) = resolve_ty(inner);
                     EmittedType::NewtypeStruct(ty)
-                } else if let Some(elems) = tuple {
-                    let start = u16::try_from(emitted_tuples.len()).expect("tuples u16");
-                    for elem in elems {
-                        let (ty, _) = resolve_ty(elem);
-                        emitted_tuples.push(ty);
-                    }
-                    EmittedType::TupleStruct {
-                        start,
-                        len: u16::try_from(elems.len()).expect("tuple len u16"),
-                    }
                 } else {
                     let (start, len) = emit_fields(
                         fields,
@@ -231,78 +218,67 @@ fn main() {
                 container,
                 variants,
             } => {
-                let start = u16::try_from(emitted_variants.len()).expect("variants u16");
-                for variant in variants {
-                    let alias_start = u16::try_from(emitted_aliases.len()).expect("aliases u16");
-                    for alias in &variant.aliases {
-                        emitted_aliases.push(alias.clone());
-                    }
-                    let alias_len = u8::try_from(variant.aliases.len()).expect("alias len u8");
-                    let kind = match &variant.kind {
-                        RawVariantKind::Unit => EmittedVariantKind::Unit,
-                        RawVariantKind::Newtype(inner) => {
-                            let (ty, _) = resolve_ty(inner);
-                            EmittedVariantKind::Newtype(ty)
-                        }
-                        RawVariantKind::Tuple(elems) => {
-                            let t_start = u16::try_from(emitted_tuples.len()).expect("tuples u16");
-                            for elem in elems {
-                                let (ty, _) = resolve_ty(elem);
-                                emitted_tuples.push(ty);
-                            }
-                            EmittedVariantKind::Tuple {
-                                start: t_start,
-                                len: u16::try_from(elems.len()).expect("tuple len u16"),
-                            }
-                        }
-                        RawVariantKind::Struct(fields, deny_unknown) => {
-                            let (f_start, f_len) = emit_fields(
-                                fields,
-                                &mut resolve_ty,
-                                &mut emitted_fields,
-                                &mut emitted_aliases,
-                            );
-                            EmittedVariantKind::Struct {
-                                fields_start: f_start,
-                                fields_len: f_len,
-                                deny_unknown: *deny_unknown || container.deny_unknown,
-                            }
-                        }
-                    };
-                    emitted_variants.push(EmittedVariant {
-                        wire_name: variant.wire_name.clone(),
-                        aliases_start: alias_start,
-                        aliases_len: alias_len,
-                        kind,
-                        is_other: variant.is_other,
-                    });
-                }
-                let len = u16::try_from(variants.len()).expect("variants len u16");
                 if container.untagged {
-                    EmittedType::UntaggedEnum {
-                        variants_start: start,
-                        variants_len: len,
+                    EmittedType::NewtypeStruct(EmittedTy::Any)
+                } else {
+                    let start = u16::try_from(emitted_variants.len()).expect("variants u16");
+                    for variant in variants {
+                        let alias_start =
+                            u16::try_from(emitted_aliases.len()).expect("aliases u16");
+                        for alias in &variant.aliases {
+                            emitted_aliases.push(alias.clone());
+                        }
+                        let alias_len = u8::try_from(variant.aliases.len()).expect("alias len u8");
+                        let kind = match &variant.kind {
+                            RawVariantKind::Unit => EmittedVariantKind::Unit,
+                            RawVariantKind::Newtype(inner) => {
+                                let (ty, _) = resolve_ty(inner);
+                                EmittedVariantKind::Newtype(ty)
+                            }
+                            RawVariantKind::Struct(fields, deny_unknown) => {
+                                let (f_start, f_len) = emit_fields(
+                                    fields,
+                                    &mut resolve_ty,
+                                    &mut emitted_fields,
+                                    &mut emitted_aliases,
+                                );
+                                EmittedVariantKind::Struct {
+                                    fields_start: f_start,
+                                    fields_len: f_len,
+                                    deny_unknown: *deny_unknown || container.deny_unknown,
+                                }
+                            }
+                        };
+                        emitted_variants.push(EmittedVariant {
+                            wire_name: variant.wire_name.clone(),
+                            aliases_start: alias_start,
+                            aliases_len: alias_len,
+                            kind,
+                            is_other: variant.is_other,
+                        });
                     }
-                } else if let Some(tag) = &container.tag {
-                    if let Some(content) = &container.content {
-                        EmittedType::AdjacentEnum {
-                            tag: tag.clone(),
-                            content: content.clone(),
-                            variants_start: start,
-                            variants_len: len,
+                    let len = u16::try_from(variants.len()).expect("variants len u16");
+                    if let Some(tag) = &container.tag {
+                        if let Some(content) = &container.content {
+                            EmittedType::AdjacentEnum {
+                                tag: tag.clone(),
+                                content: content.clone(),
+                                variants_start: start,
+                                variants_len: len,
+                            }
+                        } else {
+                            EmittedType::InternEnum {
+                                tag: tag.clone(),
+                                variants_start: start,
+                                variants_len: len,
+                                deny_unknown: container.deny_unknown,
+                            }
                         }
                     } else {
-                        EmittedType::InternEnum {
-                            tag: tag.clone(),
+                        EmittedType::ExternEnum {
                             variants_start: start,
                             variants_len: len,
-                            deny_unknown: container.deny_unknown,
                         }
-                    }
-                } else {
-                    EmittedType::ExternEnum {
-                        variants_start: start,
-                        variants_len: len,
                     }
                 }
             }
@@ -326,21 +302,16 @@ fn main() {
     }
     out.push_str("];\n\n");
 
-    out.push_str("static TUPLE_ITEMS: &[FieldTy] = &[\n");
-    for ty in &emitted_tuples {
-        out.push_str(&format!("    {},\n", fmt_ty(*ty)));
-    }
-    out.push_str("];\n\n");
-
     out.push_str("static FIELDS: &[FieldDef] = &[\n");
     for field in &emitted_fields {
         out.push_str(&format!(
-            "    FieldDef {{ name: {:?}, aliases_start: {}, aliases_len: {}, ty: {}, optional: {}, flatten: {} }},\n",
+            "    FieldDef {{ name: {:?}, aliases_start: {}, aliases_len: {}, ty: {}, optional: {}, nullable: {}, flatten: {} }},\n",
             field.name,
             field.aliases_start,
             field.aliases_len,
             fmt_ty(field.ty),
             field.optional,
+            field.nullable,
             field.flatten,
         ));
     }
@@ -351,9 +322,6 @@ fn main() {
         let kind = match variant.kind {
             EmittedVariantKind::Unit => "VariantKind::Unit".to_string(),
             EmittedVariantKind::Newtype(ty) => format!("VariantKind::Newtype({})", fmt_ty(ty)),
-            EmittedVariantKind::Tuple { start, len } => {
-                format!("VariantKind::Tuple {{ start: {start}, len: {len} }}")
-            }
             EmittedVariantKind::Struct {
                 fields_start,
                 fields_len,
@@ -377,11 +345,6 @@ fn main() {
                 out.push_str(&format!(
                     "    TypeDef::NewtypeStruct({}),\n",
                     fmt_ty(*inner)
-                ));
-            }
-            EmittedType::TupleStruct { start, len } => {
-                out.push_str(&format!(
-                    "    TypeDef::TupleStruct {{ start: {start}, len: {len} }},\n"
                 ));
             }
             EmittedType::Struct {
@@ -421,14 +384,6 @@ fn main() {
                     "    TypeDef::AdjacentEnum {{ tag: {tag:?}, content: {content:?}, variants_start: {variants_start}, variants_len: {variants_len} }},\n"
                 ));
             }
-            EmittedType::UntaggedEnum {
-                variants_start,
-                variants_len,
-            } => {
-                out.push_str(&format!(
-                    "    TypeDef::UntaggedEnum {{ variants_start: {variants_start}, variants_len: {variants_len} }},\n"
-                ));
-            }
         }
     }
     out.push_str("];\n");
@@ -440,10 +395,10 @@ fn main() {
 #[derive(Clone, Copy)]
 enum EmittedTy {
     String,
+    Uuid,
     Bool,
     Int,
     Float,
-    Null,
     Array,
     Map,
     Any,
@@ -456,16 +411,13 @@ struct EmittedField {
     aliases_len: u8,
     ty: EmittedTy,
     optional: bool,
+    nullable: bool,
     flatten: bool,
 }
 
 enum EmittedVariantKind {
     Unit,
     Newtype(EmittedTy),
-    Tuple {
-        start: u16,
-        len: u16,
-    },
     Struct {
         fields_start: u16,
         fields_len: u16,
@@ -484,10 +436,6 @@ struct EmittedVariant {
 enum EmittedType {
     UnitStruct,
     NewtypeStruct(EmittedTy),
-    TupleStruct {
-        start: u16,
-        len: u16,
-    },
     Struct {
         fields_start: u16,
         fields_len: u16,
@@ -509,19 +457,15 @@ enum EmittedType {
         variants_start: u16,
         variants_len: u16,
     },
-    UntaggedEnum {
-        variants_start: u16,
-        variants_len: u16,
-    },
 }
 
 fn fmt_ty(ty: EmittedTy) -> String {
     match ty {
         EmittedTy::String => "FieldTy::String".into(),
+        EmittedTy::Uuid => "FieldTy::Uuid".into(),
         EmittedTy::Bool => "FieldTy::Bool".into(),
         EmittedTy::Int => "FieldTy::Int".into(),
         EmittedTy::Float => "FieldTy::Float".into(),
-        EmittedTy::Null => "FieldTy::Null".into(),
         EmittedTy::Array => "FieldTy::Array".into(),
         EmittedTy::Map => "FieldTy::Map".into(),
         EmittedTy::Any => "FieldTy::Any".into(),
@@ -548,7 +492,8 @@ fn emit_fields(
             aliases_start: alias_start,
             aliases_len: alias_len,
             ty,
-            optional: field.optional || is_opt,
+            optional: field.optional || (is_opt && !field.deserialize_with),
+            nullable: is_opt,
             flatten: field.flatten,
         });
     }
@@ -582,11 +527,11 @@ impl Resolver<'_> {
         }
         match raw {
             RawTy::String => (EmittedTy::String, false),
+            RawTy::Uuid => (EmittedTy::Uuid, false),
             RawTy::Bool => (EmittedTy::Bool, false),
             RawTy::Int => (EmittedTy::Int, false),
             RawTy::Float => (EmittedTy::Float, false),
-            RawTy::Null => (EmittedTy::Null, false),
-            RawTy::Array(_) => (EmittedTy::Array, false),
+            RawTy::Array => (EmittedTy::Array, false),
             RawTy::Map => (EmittedTy::Map, false),
             RawTy::Any => (EmittedTy::Any, false),
             RawTy::Option(inner) => {
@@ -850,27 +795,20 @@ fn collect_items(
                         deny_unknown: container.deny_unknown,
                         unit: true,
                         newtype: None,
-                        tuple: None,
                     },
                     Fields::Unnamed(unnamed) => {
                         let elems: Vec<RawTy> =
                             unnamed.unnamed.iter().map(|f| parse_type(&f.ty)).collect();
-                        if elems.len() == 1 {
-                            RawItemKind::Struct {
-                                fields: Vec::new(),
-                                deny_unknown: container.deny_unknown,
-                                unit: false,
-                                newtype: Some(elems[0].clone()),
-                                tuple: None,
-                            }
+                        let newtype = if elems.len() == 1 {
+                            Some(elems[0].clone())
                         } else {
-                            RawItemKind::Struct {
-                                fields: Vec::new(),
-                                deny_unknown: container.deny_unknown,
-                                unit: false,
-                                newtype: None,
-                                tuple: Some(elems),
-                            }
+                            Some(RawTy::Array)
+                        };
+                        RawItemKind::Struct {
+                            fields: Vec::new(),
+                            deny_unknown: container.deny_unknown,
+                            unit: false,
+                            newtype,
                         }
                     }
                     Fields::Named(named) => {
@@ -885,7 +823,6 @@ fn collect_items(
                                 deny_unknown: container.deny_unknown,
                                 unit: false,
                                 newtype: Some(fields[0].ty.clone()),
-                                tuple: None,
                             }
                         } else {
                             RawItemKind::Struct {
@@ -893,7 +830,6 @@ fn collect_items(
                                 deny_unknown: container.deny_unknown,
                                 unit: false,
                                 newtype: None,
-                                tuple: None,
                             }
                         }
                     }
@@ -925,7 +861,7 @@ fn collect_items(
                             if elems.len() == 1 {
                                 RawVariantKind::Newtype(elems[0].clone())
                             } else {
-                                RawVariantKind::Tuple(elems)
+                                RawVariantKind::Newtype(RawTy::Array)
                             }
                         }
                         Fields::Named(named) => {
@@ -1023,9 +959,8 @@ fn register_item(
         .or_default()
         .push(full_path.clone());
     out.insert(
-        full_path.clone(),
+        full_path,
         RawItem {
-            full_path,
             module_path: ctx.module_path.to_string(),
             crate_name: ctx.crate_name.to_string(),
             file: ctx.file.to_path_buf(),
@@ -1056,12 +991,15 @@ fn parse_named_fields(
             .rename
             .unwrap_or_else(|| apply_rename_all(ident, rename_all));
         let ty = parse_type(&f.ty);
-        let optional = default_all || member.default || matches!(ty, RawTy::Option(_));
+        let optional = default_all
+            || member.default
+            || (matches!(ty, RawTy::Option(_)) && !member.deserialize_with);
         fields.push(RawField {
             wire_name,
             aliases: member.aliases,
             ty,
             optional,
+            deserialize_with: member.deserialize_with,
             flatten: member.flatten,
         });
     }
@@ -1083,8 +1021,10 @@ fn parse_type(ty: &Type) -> RawTy {
             };
             let name = last.ident.to_string();
             match name.as_str() {
-                "String" | "str" | "PathBuf" | "Path" | "Uuid" | "Url" | "IpAddr"
-                | "SocketAddr" => RawTy::String,
+                "String" | "str" | "PathBuf" | "Path" | "Url" | "IpAddr" | "SocketAddr" => {
+                    RawTy::String
+                }
+                "Uuid" => RawTy::Uuid,
                 "bool" => RawTy::Bool,
                 "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64"
                 | "i128" | "isize" | "NonZeroU8" | "NonZeroU16" | "NonZeroU32" | "NonZeroU64"
@@ -1098,17 +1038,13 @@ fn parse_type(ty: &Type) -> RawTy {
                 "Box" | "Arc" | "Rc" | "Cow" => {
                     first_generic_type(&last.arguments).unwrap_or(RawTy::Any)
                 }
-                "Vec" | "VecDeque" | "BTreeSet" | "HashSet" => {
-                    let inner = first_generic_type(&last.arguments).unwrap_or(RawTy::Any);
-                    RawTy::Array(Box::new(inner))
-                }
+                "Vec" | "VecDeque" | "BTreeSet" | "HashSet" => RawTy::Array,
                 "BTreeMap" | "HashMap" | "Map" => RawTy::Map,
                 _ => RawTy::Named(full),
             }
         }
-        Type::Tuple(t) if t.elems.is_empty() => RawTy::Null,
-        Type::Array(a) => RawTy::Array(Box::new(parse_type(&a.elem))),
-        Type::Slice(s) => RawTy::Array(Box::new(parse_type(&s.elem))),
+        Type::Tuple(t) if t.elems.is_empty() => RawTy::Any,
+        Type::Array(_) | Type::Slice(_) => RawTy::Array,
         Type::Reference(r) => parse_type(&r.elem),
         Type::Group(g) => parse_type(&g.elem),
         Type::Paren(p) => parse_type(&p.elem),
@@ -1248,6 +1184,11 @@ fn parse_member_attrs(attrs: &[Attribute]) -> SerdeMember {
                 }
             } else if meta.path.is_ident("default") {
                 out.default = true;
+                if meta.input.peek(syn::Token![=]) {
+                    let _ = meta.value().and_then(|v| v.parse::<Expr>());
+                }
+            } else if meta.path.is_ident("deserialize_with") {
+                out.deserialize_with = true;
                 if meta.input.peek(syn::Token![=]) {
                     let _ = meta.value().and_then(|v| v.parse::<Expr>());
                 }

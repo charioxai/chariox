@@ -8,10 +8,10 @@ use serde_json::{Map, Value};
 #[derive(Clone, Copy)]
 enum FieldTy {
     String,
+    Uuid,
     Bool,
     Int,
     Float,
-    Null,
     Array,
     Map,
     Any,
@@ -25,6 +25,7 @@ struct FieldDef {
     aliases_len: u8,
     ty: FieldTy,
     optional: bool,
+    nullable: bool,
     flatten: bool,
 }
 
@@ -32,10 +33,6 @@ struct FieldDef {
 enum VariantKind {
     Unit,
     Newtype(FieldTy),
-    Tuple {
-        start: u16,
-        len: u16,
-    },
     Struct {
         fields_start: u16,
         fields_len: u16,
@@ -56,10 +53,6 @@ struct VariantDef {
 enum TypeDef {
     UnitStruct,
     NewtypeStruct(FieldTy),
-    TupleStruct {
-        start: u16,
-        len: u16,
-    },
     Struct {
         fields_start: u16,
         fields_len: u16,
@@ -81,10 +74,6 @@ enum TypeDef {
         variants_start: u16,
         variants_len: u16,
     },
-    UntaggedEnum {
-        variants_start: u16,
-        variants_len: u16,
-    },
 }
 
 include!(concat!(env!("OUT_DIR"), "/request_shapes.rs"));
@@ -99,12 +88,6 @@ fn variants_slice(start: u16, len: u16) -> &'static [VariantDef] {
     let start = usize::from(start);
     let end = start + usize::from(len);
     &VARIANTS[start..end]
-}
-
-fn tuple_slice(start: u16, len: u16) -> &'static [FieldTy] {
-    let start = usize::from(start);
-    let end = start + usize::from(len);
-    &TUPLE_ITEMS[start..end]
 }
 
 fn aliases_slice(start: u16, len: u8) -> &'static [&'static str] {
@@ -193,38 +176,6 @@ fn diagnose_type(
         TypeDef::NewtypeStruct(inner) => {
             diagnose_field_ty(inner, value, extra_allowed, path, depth + 1)
         }
-        TypeDef::TupleStruct { start, len } => {
-            let items = tuple_slice(start, len);
-            let Some(arr) = value.as_array() else {
-                return Some((
-                    join_path(path),
-                    format!(
-                        "invalid type: {}, expected a tuple of length {}",
-                        json_kind(value),
-                        items.len()
-                    ),
-                ));
-            };
-            if arr.len() != items.len() {
-                return Some((
-                    join_path(path),
-                    format!(
-                        "invalid length {}, expected a tuple of size {}",
-                        arr.len(),
-                        items.len()
-                    ),
-                ));
-            }
-            for (idx, (ty, item)) in items.iter().zip(arr.iter()).enumerate() {
-                path.push(idx.to_string());
-                let err = diagnose_field_ty(*ty, item, None, path, depth + 1);
-                path.pop();
-                if err.is_some() {
-                    return err;
-                }
-            }
-            None
-        }
         TypeDef::Struct {
             fields_start,
             fields_len,
@@ -289,40 +240,6 @@ fn diagnose_type(
                         },
                         VariantKind::Newtype(ty) => {
                             diagnose_field_ty(ty, inner, None, path, depth + 1)
-                        }
-                        VariantKind::Tuple { start, len } => {
-                            let items = tuple_slice(start, len);
-                            match inner.as_array() {
-                                Some(arr) if arr.len() == items.len() => {
-                                    let mut found = None;
-                                    for (idx, (ty, item)) in
-                                        items.iter().zip(arr.iter()).enumerate()
-                                    {
-                                        path.push(idx.to_string());
-                                        found = diagnose_field_ty(*ty, item, None, path, depth + 1);
-                                        path.pop();
-                                        if found.is_some() {
-                                            break;
-                                        }
-                                    }
-                                    found
-                                }
-                                Some(arr) => Some((
-                                    join_path(path),
-                                    format!(
-                                        "invalid length {}, expected a tuple of size {}",
-                                        arr.len(),
-                                        items.len()
-                                    ),
-                                )),
-                                None => Some((
-                                    join_path(path),
-                                    format!(
-                                        "invalid type: {}, expected a sequence",
-                                        json_kind(inner)
-                                    ),
-                                )),
-                            }
                         }
                         VariantKind::Struct {
                             fields_start,
@@ -433,7 +350,6 @@ fn diagnose_type(
                     path,
                     depth + 1,
                 ),
-                VariantKind::Tuple { .. } => None,
             }
         }
         TypeDef::AdjacentEnum {
@@ -506,12 +422,11 @@ fn diagnose_type(
                     path,
                     depth + 1,
                 ),
-                _ => None,
+                VariantKind::Unit => None,
             };
             path.pop();
             err
         }
-        TypeDef::UntaggedEnum { .. } => None,
     }
 }
 
@@ -539,7 +454,7 @@ fn diagnose_struct_fields(
             .iter()
             .find(|(k, _)| field_matches_key(field, k.as_str()));
         if let Some((key, val)) = present {
-            if val.is_null() && field.optional {
+            if val.is_null() && field.nullable {
                 continue;
             }
             path.push(key.clone());
@@ -646,7 +561,7 @@ fn diagnose_field_ty(
     depth: u8,
 ) -> Option<(String, String)> {
     match ty {
-        FieldTy::String => (!value.is_string()).then(|| {
+        FieldTy::String | FieldTy::Uuid => (!value.is_string()).then(|| {
             (
                 join_path(path),
                 format!("invalid type: {}, expected a string", json_kind(value)),
@@ -668,12 +583,6 @@ fn diagnose_field_ty(
             (
                 join_path(path),
                 format!("invalid type: {}, expected a number", json_kind(value)),
-            )
-        }),
-        FieldTy::Null => (!value.is_null()).then(|| {
-            (
-                join_path(path),
-                format!("invalid type: {}, expected null", json_kind(value)),
             )
         }),
         FieldTy::Array => (!value.is_array()).then(|| {
@@ -708,15 +617,6 @@ fn build_extern_variant_example(
             );
             Value::Object(map)
         }
-        VariantKind::Tuple { start, len } => {
-            let items = tuple_slice(start, len)
-                .iter()
-                .map(|ty| build_field_ty_example(*ty, variant.wire_name, None, depth + 1))
-                .collect();
-            let mut map = Map::new();
-            map.insert(variant.wire_name.to_string(), Value::Array(items));
-            Value::Object(map)
-        }
         VariantKind::Struct {
             fields_start,
             fields_len,
@@ -743,12 +643,6 @@ fn build_type_example(type_id: u16, field_name: &str, hint: Option<&Value>, dept
     match TYPES[usize::from(type_id)] {
         TypeDef::UnitStruct => Value::Null,
         TypeDef::NewtypeStruct(ty) => build_field_ty_example(ty, field_name, hint, depth + 1),
-        TypeDef::TupleStruct { start, len } => Value::Array(
-            tuple_slice(start, len)
-                .iter()
-                .map(|ty| build_field_ty_example(*ty, field_name, None, depth + 1))
-                .collect(),
-        ),
         TypeDef::Struct {
             fields_start,
             fields_len,
@@ -798,7 +692,6 @@ fn build_type_example(type_id: u16, field_name: &str, hint: Option<&Value>, dept
                     Value::Object(map) => map,
                     _ => Map::new(),
                 },
-                VariantKind::Tuple { .. } => Map::new(),
             };
             obj.insert(
                 tag.to_string(),
@@ -846,41 +739,8 @@ fn build_type_example(type_id: u16, field_name: &str, hint: Option<&Value>, dept
                         ),
                     );
                 }
-                VariantKind::Tuple { start, len } => {
-                    let items = tuple_slice(start, len)
-                        .iter()
-                        .map(|ty| build_field_ty_example(*ty, content, None, depth + 1))
-                        .collect();
-                    obj.insert(content.to_string(), Value::Array(items));
-                }
             }
             Value::Object(obj)
-        }
-        TypeDef::UntaggedEnum {
-            variants_start,
-            variants_len,
-        } => {
-            let variants = variants_slice(variants_start, variants_len);
-            let Some((variant, _)) = pick_safe_variant(variants) else {
-                return Value::Null;
-            };
-            match variant.kind {
-                VariantKind::Unit => Value::Null,
-                VariantKind::Newtype(ty) => {
-                    build_field_ty_example(ty, variant.wire_name, hint, depth + 1)
-                }
-                VariantKind::Struct {
-                    fields_start,
-                    fields_len,
-                    ..
-                } => build_struct_example(fields_slice(fields_start, fields_len), hint, depth + 1),
-                VariantKind::Tuple { start, len } => Value::Array(
-                    tuple_slice(start, len)
-                        .iter()
-                        .map(|ty| build_field_ty_example(*ty, variant.wire_name, None, depth + 1))
-                        .collect(),
-                ),
-            }
         }
     }
 }
@@ -911,10 +771,10 @@ fn build_struct_example(fields: &'static [FieldDef], hint: Option<&Value>, depth
 fn build_field_ty_example(ty: FieldTy, field_name: &str, hint: Option<&Value>, depth: u8) -> Value {
     match ty {
         FieldTy::String => Value::String(placeholder_string(field_name)),
+        FieldTy::Uuid => Value::String("00000000-0000-0000-0000-000000000000".to_string()),
         FieldTy::Bool => Value::Bool(false),
         FieldTy::Int => Value::Number(1.into()),
         FieldTy::Float => serde_json::json!(1.0),
-        FieldTy::Null => Value::Null,
         FieldTy::Array => Value::Array(Vec::new()),
         FieldTy::Map => Value::Object(Map::new()),
         FieldTy::Any => Value::Object(Map::new()),
@@ -1092,7 +952,6 @@ fn required_field_count(v: &VariantDef) -> usize {
     match v.kind {
         VariantKind::Unit => 0,
         VariantKind::Newtype(_) => 1,
-        VariantKind::Tuple { len, .. } => usize::from(len),
         VariantKind::Struct {
             fields_start,
             fields_len,
