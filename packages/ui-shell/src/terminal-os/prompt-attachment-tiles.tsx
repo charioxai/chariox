@@ -41,14 +41,24 @@ export const PromptAttachmentTiles = memo(function PromptAttachmentTiles({ attac
         const kind = picture ? "image" : attachment.mime === noteMime ? "note" : "file"
         const displayName = kind === "note" ? name : middleEllipsis(name)
         const content = picture ? <img src={picture} alt="" /> : <span className="prompt-file-glyph">{kind === "note" ? "NOTE" : extensionLabel(name)}</span>
+        const noteBody = (
+          <>
+            {content}
+            <span className="prompt-file-name">{displayName}</span>
+          </>
+        )
         return (
           <span key={attachment.url} className="prompt-file-tile" data-attachment-tile data-kind={kind} title={kind === "note" || displayName !== name ? name : undefined}>
-            {kind === "image" || kind === "note"
+            {kind === "note"
               ? onEdit
-                ? <button type="button" className="prompt-file-edit" data-action="edit-attachment" aria-label={kind === "note" ? `Edit note: ${name}` : `Edit ${name}`} onClick={event => onEdit(index, event.currentTarget.getBoundingClientRect())}>{content}</button>
-                : content
-              : content}
-            <span className="prompt-file-name">{displayName}</span>
+                ? <button type="button" className="prompt-file-edit" data-action="edit-attachment" aria-label={`Edit note: ${name}`} onClick={event => onEdit(index, event.currentTarget.getBoundingClientRect())}>{noteBody}</button>
+                : <span className="prompt-file-note-body">{noteBody}</span>
+              : <>
+                  {kind === "image" && onEdit
+                    ? <button type="button" className="prompt-file-edit" data-action="edit-attachment" aria-label={`Edit ${name}`} onClick={event => onEdit(index, event.currentTarget.getBoundingClientRect())}>{content}</button>
+                    : content}
+                  <span className="prompt-file-name">{displayName}</span>
+                </>}
             <ToolbarButton className="prompt-file-remove" data-action="remove-attachment" label={kind === "note" ? `Remove note: ${name}` : `Remove ${name}`} title={kind === "note" ? `Remove note: ${name}` : `Remove ${name}`} onClick={() => onRemove(index)}><Icon name="close" /></ToolbarButton>
           </span>
         )

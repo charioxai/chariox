@@ -40,4 +40,6 @@ test("Row 2925: note chip shows the NOTE kind once and leads with the note's own
   assert.equal(/^note:/i.test(label), false, `note label must not repeat 'Note:' prefix, got ${JSON.stringify(label)}`)
   assert.equal(label.includes("…") && label.endsWith("line"), false, `note label must not middle-truncate prose like a file extension, got ${JSON.stringify(label)}`)
   assert.equal(tile.getAttribute("title"), "Check the date and quote in this headline")
+  const editButton = tile.querySelector<HTMLButtonElement>("button.prompt-file-edit")!
+  assert.ok(editButton.contains(tile.querySelector(".prompt-file-name")!), "clicking a note's words on the wider tile must trigger edit")
 })
