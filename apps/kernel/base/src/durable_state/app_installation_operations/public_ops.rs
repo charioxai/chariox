@@ -205,6 +205,41 @@ impl DurableKernelStateStore {
             }))?;
         sql(rows.collect())
     }
+
+    /// Acquisition origin of the latest committed install/update operation for
+    /// `installation_id`, when recorded. Built-in bootstrap operations resolve
+    /// to `Library` so Store auto-updates cover Store and built-in Release Apps
+    /// while leaving file-installed (`LocalFile`) and dev Apps alone.
+    pub fn latest_committed_app_install_source(
+        &self,
+        owner: &str,
+        installation_id: &str,
+    ) -> Option<chariox_app_runtime::installation::channel::AcquisitionSource> {
+        let connection = self
+            .lock_connection("durable_state.latest_committed_app_install_source")
+            .ok()?;
+        let row: Option<(String, Option<String>)> = connection
+            .query_row(
+                "SELECT request_id, input_json FROM app_installation_operations
+                 WHERE owner_id = ?1 AND installation_id = ?2 AND phase = 'committed'
+                 ORDER BY generation DESC, updated_ms DESC
+                 LIMIT 1",
+                params![owner, installation_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()?;
+        let (request_id, recorded_input) = row?;
+        if request_id.starts_with("builtin-") {
+            return Some(chariox_app_runtime::installation::channel::AcquisitionSource::Library);
+        }
+        let json = recorded_input?;
+        let input = serde_json::from_str::<InstallInput>(&json).ok()?;
+        if input.session_id == "builtin" {
+            return Some(chariox_app_runtime::installation::channel::AcquisitionSource::Library);
+        }
+        Some(input.source)
+    }
 }
 /// The capabilities digest of the installation's active release.
 fn active_capabilities(

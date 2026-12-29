@@ -293,3 +293,54 @@ fn row_2425_store_install_progress_never_reports_awaiting_approval_for_staged_li
 
     store.fence_writer().unwrap();
 }
+
+#[test]
+fn row_2350_failed_auto_update_is_retained_past_keep_ended_until_updated() {
+    let root = crate::test_support::TestTempDir::new("store-progress-row2350");
+    let store = DurableKernelStateStore::open_owned(root.path().join("kernel.sqlite")).unwrap();
+    crate::durable_state::app_state::fixture_event_catalog(&store);
+
+    let installs = StoreInstalls::default();
+    let run = installs.begin(
+        "alice",
+        "com.example.state",
+        "2.0.0",
+        "store-auto-update-deadbeef",
+    );
+    run.failed("store_digest_mismatch");
+    // Backdate past KEEP_ENDED (300s): failed auto-update MUST remain readable while 1.0.0 is active.
+    if let Some(entry) = installs.lock().entries.first_mut() {
+        entry.ended = Instant::now().checked_sub(KEEP_ENDED + Duration::from_secs(60));
+    }
+    let retained = installs.read(&store, "alice");
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].step, StoreInstallStep::Failed);
+    assert_eq!(
+        retained[0].failure.as_deref(),
+        Some("store_digest_mismatch")
+    );
+
+    // Once active release is at >= 2.0.0, the stale failed auto-update clears automatically.
+    {
+        let conn = rusqlite::Connection::open(store.path()).unwrap();
+        let active_json: String = conn
+            .query_row(
+                "SELECT active_json FROM app_installations WHERE owner_id = 'alice' AND app_id = 'com.example.state'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut active: serde_json::Value = serde_json::from_str(&active_json).unwrap();
+        active["release"]["version"] = serde_json::Value::String("2.0.0".into());
+        conn.execute(
+            "UPDATE app_installations SET active_json = ?1 WHERE owner_id = 'alice' AND app_id = 'com.example.state'",
+            [serde_json::to_string(&active).unwrap()],
+        )
+        .unwrap();
+    }
+    assert!(
+        installs.read(&store, "alice").is_empty(),
+        "failed auto-update entry must clear once the App is updated to that version"
+    );
+    store.fence_writer().unwrap();
+}

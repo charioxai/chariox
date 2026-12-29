@@ -691,7 +691,10 @@ impl KernelRuntimeState {
         }
         if matches!(
             tool_name,
-            "chariox.store.list" | "chariox.store.get" | "chariox.store.install"
+            "chariox.store.list"
+                | "chariox.store.get"
+                | "chariox.store.install"
+                | "chariox.store.progress"
         ) {
             return crate::runtime::store::dispatch_store_tool(
                 self, auth_token, tool_name, arguments,
