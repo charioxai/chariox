@@ -323,7 +323,6 @@ export class BrowserMirror2Renderer {
   private tileSwaps = 0
   /** Row 488: the shown still kept beneath a new one until that has painted; every repaint of the tile draws it. */
   private tileUnder = new Map<string, { url: string; box: Pick<Mirror2Tile, "x" | "y" | "width" | "height"> }>()
-  private placeholderTiles = new WeakSet<Element>() // tiles showing the black placeholder (neither still nor poster)
   private tileBoxes = new Map<string, Pick<Mirror2Tile, "x" | "y" | "width" | "height">>()
   // YM-C1: tiles whose still is the kernel's clear still (a canvas proven clear): present (no placeholder), nothing painted.
   private clearTiles = new Set<string>()
@@ -3395,13 +3394,14 @@ export class BrowserMirror2Renderer {
       const fsBox = Boolean(record.state?.fullscreen) && element !== element.ownerDocument?.documentElement
       style.setProperty('box-sizing', 'border-box', 'important'); style.setProperty('width', fsBox ? '100%' : `${width}px`, 'important'); style.setProperty('height', fsBox ? '100%' : `${height}px`, 'important')
       style.setProperty('overflow', 'hidden', 'important'); style.setProperty('color', 'transparent', 'important')
-      // The black placeholder stands for protected masks and non-canvas HTML tiles without a still or poster;
-      // unpainted HTML <canvas> tiles keep the author's own background (transparent by default) like Chrome.
-      const needsPlaceholder = record.kind === 'mask' || (!this.tileUrls.has(record.id) && !this.posterUrl(record) && !(record.tag === 'canvas' && !record.ns))
-      if (needsPlaceholder) { style.setProperty('background-color', record.kind === 'tile' && element.namespaceURI === NS.svg ? 'transparent' : 'black', 'important'); this.placeholderTiles.add(element) }
-      else this.placeholderTiles.delete(element)
-      // A mask keeps the protected box: inline/contents boxes become inline blocks of the source size.
-      if (record.kind === 'mask') { style.setProperty('display', record.display === 'none' ? 'none' : !record.display || ['inline', 'contents'].includes(record.display) ? 'inline-block' : record.display, 'important'); style.setProperty('background-image', 'none', 'important'); element.setAttribute('aria-label', 'Protected content') }
+      // Only protected masks take a solid black cover; ordinary tiles keep the page's own background
+      // (or a video's poster) while waiting for a still or live region frame, never plain black.
+      if (record.kind === 'mask') {
+        style.setProperty('background-color', 'black', 'important')
+        style.setProperty('display', record.display === 'none' ? 'none' : !record.display || ['inline', 'contents'].includes(record.display) ? 'inline-block' : record.display, 'important')
+        style.setProperty('background-image', 'none', 'important')
+        element.setAttribute('aria-label', 'Protected content')
+      }
       if (record.kind === 'tile') { if (element.localName === 'iframe') element.setAttribute('sandbox', ''); else if (element.localName === 'video') this.tilePoster(record, element as HTMLElement); this.paintTile(record.id, element as HTMLElement) }
     }
   }
@@ -3594,9 +3594,6 @@ export class BrowserMirror2Renderer {
   private tilePoster(record: Mirror2Record, element: HTMLElement): void {
     const url = this.posterUrl(record)
     if (url) element.setAttribute('poster', url); else element.removeAttribute('poster')
-    // A poster that comes after the placeholder replaces it with the page's own background; one that goes brings the placeholder back.
-    if (url && this.placeholderTiles.has(element)) this.restoreAuthored(record, element)
-    else if (!url && !this.tileUrls.has(record.id) && !this.placeholderTiles.has(element)) this.opaqueLayout(record, element)
   }
   // The author's inline style again (shorthand and variable backgrounds included), then the tile's layout and paint over it.
   private restoreAuthored(record: Mirror2Record, element: HTMLElement): void {
@@ -4325,7 +4322,10 @@ export class BrowserMirror2Renderer {
         // A frame's child is its document: rebuild the frame's own document.
         if (this.records.get(op.id)?.kind === 'frame') {
           const nested = (node as HTMLIFrameElement).contentDocument
-          if (nested) this.forgetTree(nested)
+          if (nested) {
+            this.forgetTree(nested)
+            if (!op.nodes.length) nested.documentElement?.replaceChildren()
+          }
           this.hydrateFrames([{ frame: node as HTMLIFrameElement, id: op.id }], op.nodes, scrolls)
           break
         }

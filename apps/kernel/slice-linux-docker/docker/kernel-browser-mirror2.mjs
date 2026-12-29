@@ -40,15 +40,126 @@ const MIRROR_CHORDS = new Map([
   ['Ctrl+Shift+Enter', { key: 'Enter', modifiers: 10 }],
   ...['7', '8', '9', ',', '.'].map(token => [`Ctrl+Shift+${token}`, { key: token, modifiers: 10 }]),
 ]);
-import { Mirror2Regions, packetAffectsRegionLayout } from './kernel-browser-mirror2-regions.mjs';
+import { Mirror2Regions, packetAffectsRegionLayout, styleAttrOnlyCustomProps } from './kernel-browser-mirror2-regions.mjs';
 import { FontSubsets, needsFontGlyphs } from './kernel-browser-font-subset.mjs';
 
 const NON_GLYPH_ATTRS = new Set([
   'aria-valuenow', 'aria-valuetext', 'aria-valuemin', 'aria-valuemax',
   'chariox-density', 'chariox-intrinsic', 'chariox-wheel', 'chariox-password',
 ]);
-const STYLE_GLYPH_PATTERN = /(?:^|[;\s])(?:content\s*:|--)/i;
-export function opsMayNeedFontGlyphs(ops) {
+const FONT_STYLE_PROPS = new Set(['content', 'font', 'font-family', 'font-weight', 'font-style', 'font-stretch']);
+const stripCssComments = css => css.replace(/\/\*[\s\S]*?\*\//g, ' ');
+function collectVarRefs(value, out) {
+  let quote = '', escaped = false;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    if (escaped) { escaped = false; continue; }
+    if (quote) {
+      if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if ((ch === 'v' || ch === 'V') && /^var\s*\(\s*(--[A-Za-z0-9_-]+)/i.test(value.slice(i))) {
+      const m = /^var\s*\(\s*(--[A-Za-z0-9_-]+)/i.exec(value.slice(i));
+      if (m) { out.add(m[1]); i += m[0].length - 1; }
+    }
+  }
+}
+function scanCssFontVars(css, directVars, varDeps) {
+  if (typeof css !== 'string' || (!css.includes('--') && !/content|font/i.test(css))) return false;
+  const text = stripCssComments(css);
+  let changed = false, quote = '', escaped = false, paren = 0, start = 0;
+  const flushDecl = raw => {
+    const colon = raw.indexOf(':');
+    if (colon <= 0) return;
+    const rawProp = raw.slice(0, colon).trim();
+    const prop = rawProp.toLowerCase();
+    const val = raw.slice(colon + 1);
+    if (!val.includes('--')) return;
+    if (FONT_STYLE_PROPS.has(prop)) {
+      const before = directVars.size;
+      collectVarRefs(val, directVars);
+      if (directVars.size !== before) changed = true;
+    } else if (rawProp.startsWith('--')) {
+      const refs = new Set();
+      collectVarRefs(val, refs);
+      if (refs.size) {
+        let deps = varDeps.get(rawProp);
+        if (!deps) { deps = new Set(); varDeps.set(rawProp, deps); }
+        for (const ref of refs) if (!deps.has(ref)) { deps.add(ref); changed = true; }
+      }
+    }
+  };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (escaped) { escaped = false; continue; }
+    if (quote) {
+      if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '(') { paren++; continue; }
+    if (ch === ')' && paren > 0) { paren--; continue; }
+    if (paren === 0 && (ch === ';' || ch === '{' || ch === '}')) {
+      if (ch !== '{') flushDecl(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (start < text.length) flushDecl(text.slice(start));
+  return changed;
+}
+function resolveFontStyleVars(directVars, varDeps) {
+  const resolved = new Set(directVars);
+  const stack = [...directVars];
+  while (stack.length) {
+    const name = stack.pop();
+    const deps = varDeps.get(name);
+    if (!deps) continue;
+    for (const dep of deps) {
+      if (!resolved.has(dep)) { resolved.add(dep); stack.push(dep); }
+    }
+  }
+  return resolved;
+}
+export function extractFontStyleVars(sheets) {
+  const directVars = new Set(), varDeps = new Map();
+  for (const css of sheets ?? []) scanCssFontVars(css, directVars, varDeps);
+  return resolveFontStyleVars(directVars, varDeps);
+}
+function styleMayNeedFontGlyphs(styleText, fontStyleVars = null) {
+  if (typeof styleText !== 'string' || !styleText) return false;
+  const text = stripCssComments(styleText);
+  let quote = '', escaped = false, paren = 0, start = 0;
+  const checkDecl = raw => {
+    const colon = raw.indexOf(':');
+    if (colon <= 0) return false;
+    const rawProp = raw.slice(0, colon).trim();
+    const prop = rawProp.toLowerCase();
+    if (FONT_STYLE_PROPS.has(prop)) return true;
+    if (rawProp.startsWith('--')) return Boolean(fontStyleVars?.has(rawProp));
+    return false;
+  };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (escaped) { escaped = false; continue; }
+    if (quote) {
+      if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '(') { paren++; continue; }
+    if (ch === ')' && paren > 0) { paren--; continue; }
+    if (paren === 0 && ch === ';') {
+      if (checkDecl(text.slice(start, i))) return true;
+      start = i + 1;
+    }
+  }
+  return start < text.length && checkDecl(text.slice(start));
+}
+export function opsMayNeedFontGlyphs(ops, fontStyleVars = null) {
   if (!Array.isArray(ops) || !ops.length) return false;
   for (const op of ops) {
     if (!op) continue;
@@ -65,7 +176,7 @@ export function opsMayNeedFontGlyphs(ops) {
     if (op.op === 'attr') {
       if (NON_GLYPH_ATTRS.has(op.name)) continue;
       if (op.name === 'style') {
-        if (typeof op.value === 'string' && STYLE_GLYPH_PATTERN.test(op.value)) return true;
+        if (styleMayNeedFontGlyphs(op.value, fontStyleVars)) return true;
         continue;
       }
       if (op.name === 'placeholder' || op.name === 'value') {
@@ -232,7 +343,7 @@ const SNAPSHOT_MS = 120_000;
 export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
 // A page busy with its own work answers one question per pause: this many sources are asked for at once, not one after another.
 const READS_AT_ONCE = 8;
-const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
+const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PAGE_WHEEL_BURST_MS = 250, PAGE_WHEEL_DEFER_MAX_MS = 250, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
 // Trusted admission error: never constructed from page/CDP error strings.
 /** Row 1448: false for the packet a quiet page sends about once a second, which carries nothing. */
 export const packetChangesPage = packet => Boolean(packet.ops?.length) || Object.keys(packet).some(name => !['wire', 'sequence', 'ops'].includes(name));
@@ -1191,7 +1302,7 @@ export class Mirror2 {
   }
   stream(stream) {
     this.host.timing?.(`mirror2_subscribe ${this.service.streams.size}`, timestamp());
-    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, fallback: null, frames: new Map(), frameSlots: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
+    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, fallback: null, frames: new Map(), frameSlots: new Map(), deferredFrames: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, pageWheelScrollAt: 0, pageWheelDeferSince: 0, scrollDirY: 0, scrollDirX: 0, lastScrollPos: null, lastElementScrollPos: new Map(), scrollRebalancePending: false, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set(), fontStyleDirectVars: new Set(), fontStyleVarDeps: new Map(), fontStyleVars: new Set() });
     return stream;
   }
   // Closed shadow roots (owner decision: opaque regions): inspect only hosts
@@ -1646,10 +1757,12 @@ export class Mirror2 {
       this.cancelPostScrollRehover(stream);
       // Observer copy numbers start at a random value in each document.
       stream.snapshotCopy = undefined;
-      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
+      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0; stream.pageWheelScrollAt = 0; stream.pageWheelDeferSince = 0;
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
+      stream.fontStyleDirectVars = new Set(); stream.fontStyleVarDeps = new Map(); stream.fontStyleVars = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
+      stream.deferredFrames?.clear(); stream.scrollDirY = 0; stream.scrollDirX = 0; stream.lastScrollPos = null; stream.lastElementScrollPos?.clear(); stream.scrollRebalancePending = false;
       stream.pushedDeltas = this.pushedSince(world, stream, tab.document_id); stream.leavingNeedsResync = false; stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); stream.lastFocused = null; stream.hoverScrollEpoch = 0; stream.lastPointer = null;
     }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
@@ -1669,7 +1782,7 @@ export class Mirror2 {
         throw new BrowserActionError('stale_document_reference', 'browser mirror document retired');
     };
     const drain = () => {
-      const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
+      const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream) || this.pageWheelDeferring(stream);
       const args = command.flush ? `${holdContinuation},true` : holdContinuation ? 'true' : '';
       const known = stream.pushedDeltas?.length ?? 0, handed = stream.handed === true;
       stream.handed = true; // until the answer says that nothing was taken
@@ -1759,6 +1872,8 @@ export class Mirror2 {
           await this.resolveLossyAdopted(world, snap);
           const framesAt = timestamp();
           // Cross-origin frames: child DOM under the owner, or an opaque region.
+          stream.deferredFrames?.clear();
+          if (Array.isArray(snap.scroll) && snap.scroll.length === 2) stream.lastScrollPos = [Number(snap.scroll[0]) || 0, Number(snap.scroll[1]) || 0];
           const frames = await this.frames.attach(world, stream, snap.nodes.filter(r => r.foreign).map(r => r.id), maskPolicy(stream, policy), tab);
           this.host.timing?.('mirror2_frames', framesAt);
           return frames;
@@ -1767,7 +1882,13 @@ export class Mirror2 {
         // A pruned sheet's full text follows on a quiet packet; a viewer that retains it gets it by reference now.
         const known = new Set(stream.knownSheets ?? []);
         stream.deferredSheets = [];
-        for (const op of sheetOps) if (op.full) { if (known.has(sheetDigest(op.full))) op.css = op.full; else stream.deferredSheets.push({ op: 'css', id: op.id, css: op.full, prunedFull: true }); delete op.full; }
+        const fullCssTexts = [];
+        for (const op of sheetOps) {
+          fullCssTexts.push(op.full ?? op.css);
+          if (op.full) { if (known.has(sheetDigest(op.full))) op.css = op.full; else stream.deferredSheets.push({ op: 'css', id: op.id, css: op.full, prunedFull: true }); delete op.full; }
+        }
+        this.noteFontStyleVars(stream, { cssTexts: fullCssTexts }, true);
+        this.noteFontStyleVars(stream, { nodes: [...snap.nodes, ...frames.records], ops: [...(snap.ops ?? []), ...frames.ops, ...(frames.sheetOps ?? [])] });
         // Deliver smaller pruned component stylesheets ahead of huge bundles so hydrated subtrees are styled first.
         stream.deferredSheets.sort((a, b) => a.css.length - b.css.length);
         stream.deferredAt = Date.now(); stream.fullPending = snap.full_pending ?? 0;
@@ -1799,26 +1920,35 @@ export class Mirror2 {
       }
       if (delta.lossy_roots?.length) await this.resolveLossyAdopted(world, delta);
       if (delta.resync) { this.host.timing?.(`mirror2_reset drain_${delta.resync}`, started); return delta; }
-      const holdBulk = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
+      const holdBulk = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream) || this.pageWheelDeferring(stream);
       const ops = [], resources = [...delta.resources], childSheets = [...(delta.childSheets ?? [])];
       const scrollKey = JSON.stringify(delta.scroll);
+      let scrolled = false;
       if (scrollKey !== stream.pageScroll) {
         // The first position after a snapshot is not a scroll: it must not leave below-the-fold tiles pending
         // or tear down active direct region leases when the scroll position matches the snapshot.
         const previous = stream.pageScroll ?? (stream.sentScroll ? JSON.stringify(stream.sentScroll) : undefined);
-        const scrolled = previous !== undefined && scrollKey !== previous;
+        scrolled = previous !== undefined && scrollKey !== previous;
         stream.pageScroll = scrollKey;
+        this.noteScrollDirection(stream, delta.scroll);
         const reconciledAt = stream.reconciledScrolls?.get(scrollKey);
         if (scrolled && !(stream.scrollToInFlight > 0) && !(typeof reconciledAt === 'number' && Date.now() - reconciledAt < 500)) {
+          const scrollNow = Date.now();
           stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
-          stream.movedAt = Date.now();
+          stream.movedAt = scrollNow;
+          const pageWheelActive = this.pageWheelScrolling(stream, scrollNow);
+          if (pageWheelActive) stream.pageWheelScrollAt = scrollNow;
           if (stream.hasOpaque) stream.scrollTilesPending = true;
-          this.regions?.endDirectLeases?.(stream);
+          this.regions?.endDirectLeases?.(stream, null, pageWheelActive ? { preserveDirectVideo: true } : undefined);
         }
       }
       for (const op of delta.ops) {
         if (op.op === 'scroll') {
           stream.scrollEpoch = (stream.scrollEpoch ?? 0) + 1;
+          if (stream.deferredFrames?.size > 0) {
+            this.noteElementScrollDirection(stream, op.id, op.scroll);
+            stream.scrollRebalancePending = true;
+          }
           if (stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)) continue; // this viewer's own scroll
           stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
           if (stream.hasOpaque) { stream.movedAt = Date.now(); stream.scrollTilesPending = true; }
@@ -1831,11 +1961,20 @@ export class Mirror2 {
           resources.push(...(frames.resources ?? []));
         } else ops.push(op);
       }
+      let rebalanced = null;
+      if (stream.deferredFrames?.size > 0 && typeof this.frames.rebalance === 'function' && (scrolled || stream.scrollRebalancePending)) {
+        stream.scrollRebalancePending = false;
+        rebalanced = await this.frames.rebalance(stream, maskPolicy(stream, policy), tab, holdBulk);
+        if (rebalanced.ops?.length) ops.push(...rebalanced.ops);
+        if (rebalanced.sheetOps?.length) childSheets.push(...rebalanced.sheetOps);
+        if (rebalanced.resources?.length) resources.push(...rebalanced.resources);
+        if (rebalanced.opaqueGrew) { stream.tilesPending = true; stream.tilesAt = 0; }
+      }
       const handed = stream.handed === true; stream.handed = true;
       const children = await this.frames.drain(stream, maskPolicy(stream, policy), tab, holdBulk);
-      stream.handed = handed || this.carriesChange(children) || children.sheetOps?.length > 0;
+      stream.handed = handed || Boolean(rebalanced?.ops?.length) || this.carriesChange(children) || children.sheetOps?.length > 0;
       const childOps = children.ops.filter(op => !(op.op === 'scroll' && stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)));
-      return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...childOps]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed], ...(children.opaqueGrew ? { childOpaqueGrew: true } : {}) });
+      return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...childOps]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed], ...(children.opaqueGrew || rebalanced?.opaqueGrew ? { childOpaqueGrew: true } : {}) });
     };
     let resources = [], prunedOnly = false, leavingSource = false;
     if (staleBudgetFallback) {
@@ -1901,7 +2040,7 @@ export class Mirror2 {
         while (!reset && source.pressed > 0 && !source.ops?.length && !moved()) {
           const remaining = Math.min(source.pressed, holdDeadline - Date.now());
           if (remaining <= 0) break;
-          const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
+          const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream) || this.pageWheelDeferring(stream);
           const drained = await waitDrain(moveWatch, holdContinuation ? `${remaining},true` : `${remaining}`);
           this.askBehindRead(stream, world);
           const more = await processDelta(drained);
@@ -1916,9 +2055,10 @@ export class Mirror2 {
       // its positive native-font requirements still fence the paint handover.
       // Legacy viewers retain first-packet fonts; other resource bytes follow resourcesRide.
       const fontsAt = timestamp();
-      if (!reset && !this.inputBurst(stream)) await this.refreshFonts(stream, world);
+      const deferPageWheel = !reset && this.pageWheelDeferring(stream);
+      if (!reset && !this.inputBurst(stream) && !deferPageWheel) await this.refreshFonts(stream, world);
       prunedOnly = !reset && this.prunedSheetsOnly(stream, source);
-      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : this.bulkReady(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
+      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.inputBurst(stream) && !deferPageWheel && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : this.bulkReady(stream) && !deferPageWheel && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
       if (reset) this.host.timing?.('mirror2_fonts', fontsAt);
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
@@ -1941,17 +2081,18 @@ export class Mirror2 {
           continue;
         }
         const now = Date.now(), settle = stream.movedAt + SETTLE_MS - now, burst = (stream.inputAt ?? 0) + 250 - now;
-        const refine = Math.min(settle > 0 && (this.refinePending(stream) || stream.scrollTilesPending) ? settle + 1 : 500, burst > 0 ? burst + 1 : 500);
+        const pageWheelWait = this.pageWheelDeferWaitMs(stream, now);
+        const refine = Math.min(settle > 0 && (this.refinePending(stream) || stream.scrollTilesPending) ? settle + 1 : 500, burst > 0 ? burst + 1 : 500, pageWheelWait);
         await this.syncScriptFonts(world, tab);
         // Re-check kernel-side bulk eligibility after awaiting syncScriptFonts so a viewer ack that
         // arrived during the await delivers pending sheets or resources immediately instead of parking.
         if (this.sheetsDue(stream)) break;
-        if (this.bulkReady(stream) && !this.inputBurst(stream)) {
+        if (this.bulkReady(stream) && !this.inputBurst(stream) && !this.pageWheelDeferring(stream)) {
           resources = await this.materialize(world, stream, null, source.loaded);
           if (resources.length) break;
         }
         const waitMs = Math.max(1, Math.min(500, refine, this.inputTilesWaitMs(stream), deadline - Date.now()));
-        const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
+        const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream) || this.pageWheelDeferring(stream);
         const drained = await waitDrain(moveWatch, holdContinuation ? `${waitMs},true` : `${waitMs}`);
         assertLiveStream();
         this.askBehindRead(stream, world);
@@ -1960,7 +2101,7 @@ export class Mirror2 {
         assertNotCancelled(signal);
         if (more.resync) { reset = true; source = await read(moveWatch); this.register(stream, source); break; }
         this.register(stream, more); source = this.merge(source, more);
-        if (this.empty(stream, source)) {
+        if (this.empty(stream, source) && !this.inputBurst(stream) && !this.pageWheelDeferring(stream)) {
           await this.refreshFonts(stream, world);
           assertLiveStream();
           resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : [];
@@ -2011,9 +2152,11 @@ export class Mirror2 {
       else if (!reset && stream.deliveredSheets) for (const op of source?.ops ?? []) if (op.op === 'css') stream.deliveredSheets.delete(op.id);
       const deltaSheets = await this.sheetOps(world, source?.sheets, !reset, reset, reset ? null : (stream.deliveredSheets ??= new Map()));
       const newDeferred = [];
+      const deltaCssTexts = [];
       if (!reset && deltaSheets.length) {
         const known = new Set(stream.knownSheets ?? []);
         for (const op of deltaSheets) {
+          deltaCssTexts.push(op.full ?? op.css);
           if (op.full) {
             if (known.has(sheetDigest(op.full))) op.css = op.full;
             else newDeferred.push({ op: 'css', id: op.id, css: op.full, prunedFull: true });
@@ -2022,14 +2165,20 @@ export class Mirror2 {
         }
       }
       sheets = [...deltaSheets, ...(source?.childSheets ?? [])];
+      if (!reset && (deltaCssTexts.length || source?.childSheets?.length)) {
+        if (this.noteFontStyleVars(stream, { cssTexts: deltaCssTexts, ops: source?.childSheets }) && opsMayNeedFontGlyphs(source?.ops, stream.fontStyleVars)) {
+          stream.fontsDirty = true;
+        }
+      }
       // A pruned first-paint sheet's full text (and any bulk-held child stylesheets) follows without viewer input, once the page is quiet (or after 1 s).
       if (!reset && !fallback) {
         const replaced = new Set([...source.ops ?? [], ...sheets].filter(op => op.op === 'css').map(op => op.id));
         stream.deferredSheets = (stream.deferredSheets ?? []).filter(op => !replaced.has(op.id));
         const stylingDelta = this.hasStylingDomOps(source.ops);
         const prunedPending = stream.deferredSheets.length > 0 || stream.fullPending > 0;
-        const sheetBudget = stylingDelta && !this.recentInput(stream) ? 4 * RESOURCE_PACKET_BYTES : this.packetBytes(stream);
-        if ((this.sheetsDue(stream) && !(prunedOnly && resources.length)) || (stylingDelta && prunedPending)) {
+        const pageWheelDefer = this.pageWheelDeferring(stream);
+        const sheetBudget = stylingDelta && !this.recentInput(stream) && !this.pageWheelScrolling(stream) ? 4 * RESOURCE_PACKET_BYTES : this.packetBytes(stream);
+        if ((this.sheetsDue(stream) && !(prunedOnly && resources.length)) || (stylingDelta && prunedPending && !pageWheelDefer)) {
           sheets.push(...await this.dueSheets(world, stream, replaced, stylingDelta ? sheetBudget : undefined, stylingDelta));
         }
         sheets = this.sheetsWithinBudget(stream, sheets, stylingDelta ? sheetBudget : undefined, stylingDelta);
@@ -2084,9 +2233,10 @@ export class Mirror2 {
       }
       if (opaqueCount !== null) stream.opaqueCount = opaqueCount;
     }
-    const scrollStill = !reset && !sized && !fallback && (quietDom || !this.recentInput(stream)) && this.scrollTilesDue(stream);
-    const dueStill = !reset && !sized && !fallback && !this.recentInput(stream) && this.tilesDue(stream);
-    const still = reset || sized || inputStill || scrollStill || dueStill || (quietDom && !this.recentInput(stream) && !this.scrollingTiles(stream));
+    const pageWheelDefer = this.pageWheelDeferring(stream);
+    const scrollStill = !reset && !sized && !fallback && !pageWheelDefer && (quietDom || !this.recentInput(stream)) && this.scrollTilesDue(stream);
+    const dueStill = !reset && !sized && !fallback && !pageWheelDefer && !this.recentInput(stream) && this.tilesDue(stream);
+    const still = reset || sized || inputStill || scrollStill || dueStill || (quietDom && !pageWheelDefer && !this.recentInput(stream) && !this.scrollingTiles(stream));
     assertLiveStream();
     if (!fallback && !leavingSource) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill);
     mark('tiles');
@@ -2127,16 +2277,19 @@ export class Mirror2 {
     // Keep attrSequence tracking every attr op for region steadiness; clickSequence tracks only
     // morphs and semantic target attributes so hover/tooltip churn does not refuse clicks.
     // Row 1106: layout-affecting attribute changes (and morphs) on a region or its ancestors revalidate its lease.
-    const layoutChangedIds = [], attrChangedIds = [];
+    const layoutChangedIds = [], customVarStyleIds = [], attrChangedIds = [];
     for (const op of packet.ops ?? []) {
       if (op.op !== 'attr') continue;
       stream.attrSequence.set(op.id, sequence);
       attrChangedIds.push(op.id);
-      if (op.name === 'style' || op.name === 'class' || op.name === 'hidden' || op.name === 'open' || op.name === 'width' || op.name === 'height') layoutChangedIds.push(op.id);
+      if (op.name === 'style' && styleAttrOnlyCustomProps(op.value)) customVarStyleIds.push(op.id);
+      else if (op.name === 'style' || op.name === 'class' || op.name === 'hidden' || op.name === 'open' || op.name === 'width' || op.name === 'height') layoutChangedIds.push(op.id);
     }
     if (!reset) {
       for (const id of source?.changed ?? []) { stream.attrSequence.set(id, sequence); attrChangedIds.push(id); layoutChangedIds.push(id); }
       if (layoutChangedIds.length) this.regions?.endDirectLeasesForNodes?.(stream, layoutChangedIds);
+      const softIds = customVarStyleIds.filter(id => !layoutChangedIds.includes(id));
+      if (softIds.length) this.regions?.endDirectLeasesForNodes?.(stream, softIds, { preserveDirectVideo: true });
     }
     const clickSequence = stream.clickSequence ??= new Map();
     for (const id of [...(packet.ops ?? []).filter(op => op.op === 'attr' && !POINTER_COSMETIC_ATTR(op.name)).map(op => op.id), ...(reset ? [] : source?.changed ?? [])]) clickSequence.set(id, sequence);
@@ -2183,6 +2336,11 @@ export class Mirror2 {
     stream.handed = false;
     if (wireBytes >= BULK_PACKET_BYTES) stream.bulkSeq = sequence;
     if (!reset && packetAffectsRegionLayout(packet.ops)) this.regions.revalidateStreamLeases?.(stream);
+    if (!reset && !fallback) {
+      const doneNow = Date.now();
+      if (!this.pageWheelScrolling(stream, doneNow)) stream.pageWheelDeferSince = 0;
+      else if (!this.pageWheelDeferring(stream, doneNow)) stream.pageWheelDeferSince = doneNow;
+    }
     mark('serialize'); this.host.timing?.('mirror2_total', started);
     return wire;
   }
@@ -2305,7 +2463,7 @@ export class Mirror2 {
     }
     return delta;
   }
-  empty(stream, source) { return this.emptyDom(stream, source) && !this.tilesDue(stream) && !this.inputTilesDue(stream) && !(this.followsLayout(stream) && this.sizeDue(stream)); }
+  empty(stream, source) { return this.emptyDom(stream, source) && !this.tilesDue(stream) && !this.inputTilesDue(stream) && !(stream.scrollRebalancePending && stream.deferredFrames?.size > 0) && !(this.followsLayout(stream) && this.sizeDue(stream)); }
   // Protocol 1015: a stream whose viewer asked for `layout_delta` follows page size changes by delta: the viewer lays its
   // copy out itself. Deferred boxes (an incomplete copy) keep the old layout's geometry. Another width moves nearly every
   // box, so such a copy is read again; another height moves only what is sized or placed by the window's height, and the
@@ -2394,9 +2552,9 @@ export class Mirror2 {
     }
     return now;
   }
-  packetBytes(stream) { return this.recentInput(stream) ? INPUT_PACKET_BYTES : RESOURCE_PACKET_BYTES; }
+  packetBytes(stream) { return this.recentInput(stream) || this.pageWheelScrolling(stream) ? INPUT_PACKET_BYTES : RESOURCE_PACKET_BYTES; }
   bulkReady(stream) { return (stream.bulkSeq ?? 0) <= (stream.acked ?? 0); }
-  sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0 || Boolean(this.frames.hasPendingSheets?.(stream))) && !this.recentInput(stream) && this.bulkReady(stream); }
+  sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0 || Boolean(this.frames.hasPendingSheets?.(stream))) && !this.recentInput(stream) && !this.pageWheelDeferring(stream) && this.bulkReady(stream); }
   // Pruned first-paint full copies already have every active selector on the viewer; let ready
   // fonts and in-viewport images complete handover before shipping unused full CSS rules.
   // Any author-visible attribute or structural DOM op flushes prunedFull immediately so newly
@@ -2418,17 +2576,61 @@ export class Mirror2 {
   recentInput(stream) { return Date.now() - (stream.inputAt ?? 0) < QUIET_MS; }
   // Short burst hold so user click/key echoes never queue behind background continuation or image backfill.
   inputBurst(stream) { return Date.now() - (stream.inputAt ?? 0) < 250; }
+  // Smooth-wheel (`page_wheel=true`) input and coasting: keep scroll packets small and first, with a fixed cap
+  // so continuous scrolling still yields bounded catch-up packets for images, text, and stylesheets.
+  pageWheelScrolling(stream, now = Date.now()) {
+    return stream.pageWheel === true && now - (stream.pageWheelScrollAt ?? 0) < PAGE_WHEEL_BURST_MS;
+  }
+  pageWheelDeferring(stream, now = Date.now()) {
+    return this.pageWheelScrolling(stream, now) && now - (stream.pageWheelDeferSince ?? 0) < PAGE_WHEEL_DEFER_MAX_MS;
+  }
+  pageWheelDeferWaitMs(stream, now = Date.now()) {
+    if (!this.pageWheelDeferring(stream, now)) return 500;
+    const burstLeft = (stream.pageWheelScrollAt ?? 0) + PAGE_WHEEL_BURST_MS - now;
+    const capLeft = (stream.pageWheelDeferSince ?? 0) + PAGE_WHEEL_DEFER_MAX_MS - now;
+    return Math.max(1, Math.min(500, burstLeft + 1, capLeft + 1));
+  }
   refinePending(stream) { for (const entry of stream.resources.values()) if (entry.previewed && !entry.sent) return true; return false; }
   merge(a, b) { const lossy = [...(a.lossy_roots ?? []), ...(b.lossy_roots ?? [])]; return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], childSheets: [...(a.childSheets ?? []), ...(b.childSheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])], ...(lossy.length ? { lossy_roots: [...new Map(lossy).entries()] } : {}), ...(a.childOpaqueGrew || b.childOpaqueGrew ? { childOpaqueGrew: true } : {}) }; }
   // Unattached foreign frames are opaque regions (masked captures only).
   opaque(records, ids) {
     for (const record of records) if (record.foreign) { delete record.foreign; if (ids.includes(record.id)) { record.kind = 'tile'; record.reason = 'cross_origin_frame'; } }
   }
+  noteFontStyleVars(stream, source, reset = false) {
+    if (reset || !stream.fontStyleDirectVars) {
+      stream.fontStyleDirectVars = new Set();
+      stream.fontStyleVarDeps = new Map();
+      stream.fontStyleVars = new Set();
+    }
+    const directVars = stream.fontStyleDirectVars;
+    const varDeps = stream.fontStyleVarDeps ??= new Map();
+    let changed = false;
+    const scanText = css => { if (typeof css === 'string' && scanCssFontVars(css, directVars, varDeps)) changed = true; };
+    const scanRecord = r => {
+      if (!r) return;
+      if (typeof r.css === 'string') scanText(r.css);
+      if (Array.isArray(r.adopted)) for (const s of r.adopted) scanText(typeof s === 'string' ? s : s?.css);
+      if (typeof r.attrs?.style === 'string') scanText(r.attrs.style);
+    };
+    for (const css of source?.cssTexts ?? []) scanText(css);
+    for (const r of source?.nodes ?? []) scanRecord(r);
+    for (const op of source?.ops ?? []) {
+      if (!op) continue;
+      if (op.op === 'css') scanText(op.css);
+      else if (op.op === 'adopted') for (const s of op.sheets ?? []) scanText(typeof s === 'string' ? s : s?.css);
+      else if (op.op === 'children') for (const r of op.nodes ?? []) scanRecord(r);
+      else if (op.op === 'attr' && op.name === 'style') scanText(op.value);
+    }
+    for (const op of source?.childSheets ?? []) if (op?.op === 'css') scanText(op.css);
+    if (changed) stream.fontStyleVars = resolveFontStyleVars(directVars, varDeps);
+    return changed;
+  }
   // Resource bytes are kept by the renderer for the document's lifetime: a
   // same-document reset (lost base) does not send them again.
   register(stream, source) {
     for (const descriptor of source?.resources ?? []) if (!stream.resources.has(descriptor.key)) stream.resources.set(descriptor.key, { ...descriptor, state: 'new', tries: 0, sent: false });
-    if (opsMayNeedFontGlyphs(source?.ops)) stream.fontsDirty = true;
+    this.noteFontStyleVars(stream, source);
+    if (opsMayNeedFontGlyphs(source?.ops, stream.fontStyleVars)) stream.fontsDirty = true;
   }
   // A font sent as a subset follows the document: once the page shows a character the subset lacks, the face is cut again
   // and sent again under its key (the viewer styles the new bytes in place). Checked after DOM changes, at most once per
@@ -2452,12 +2654,39 @@ export class Mirror2 {
     }
     return due;
   }
+  noteScrollDirection(stream, nextScroll) {
+    if (!Array.isArray(nextScroll) || nextScroll.length !== 2) return;
+    const x = Number(nextScroll[0]) || 0, y = Number(nextScroll[1]) || 0;
+    const prev = stream.lastScrollPos;
+    stream.lastScrollPos = [x, y];
+    if (!prev) return;
+    const dx = x - prev[0], dy = y - prev[1];
+    if (dy !== 0) stream.scrollDirY = dy > 0 ? 1 : -1;
+    if (dx !== 0) stream.scrollDirX = dx > 0 ? 1 : -1;
+    if ((dx !== 0 || dy !== 0) && stream.deferredFrames?.size > 0) stream.scrollRebalancePending = true;
+  }
+  noteElementScrollDirection(stream, id, nextScroll) {
+    if (!id || !Array.isArray(nextScroll) || nextScroll.length !== 2) return;
+    const x = Number(nextScroll[0]) || 0, y = Number(nextScroll[1]) || 0;
+    const map = stream.lastElementScrollPos ?? (stream.lastElementScrollPos = new Map());
+    const prev = map.get(id) ?? [0, 0];
+    map.set(id, [x, y]);
+    if (map.size > 64) map.delete(map.keys().next().value);
+    const dx = x - prev[0], dy = y - prev[1];
+    if (dy !== 0) stream.scrollDirY = dy > 0 ? 1 : -1;
+    if (dx !== 0) stream.scrollDirX = dx > 0 ? 1 : -1;
+    if ((dx !== 0 || dy !== 0) && stream.deferredFrames?.size > 0) stream.scrollRebalancePending = true;
+  }
+  hasPresentedRegion(stream, id) {
+    if (typeof this.regions?.hasPresentedDisplay === 'function') return this.regions.hasPresentedDisplay(stream, id);
+    return Boolean(this.regions?.hasActiveDisplay?.(stream, id));
+  }
   scrollingTiles(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt < SETTLE_MS; }
   scrollTilesDue(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt >= SETTLE_MS; }
   tilesDue(stream) { return this.scrollTilesDue(stream) || (this.hasUnbackedTiles(stream) || stream.tilesPending) && Date.now() - stream.tilesAt >= TILE_REFRESH_MS && !this.recentInput(stream) && !this.scrollingTiles(stream); }
   hasUnbackedTiles(stream) {
     if (!stream.tileKeys) return false;
-    for (const id of stream.tileKeys.split(',')) if (id && !this.regions?.hasActiveDisplay?.(stream, id)) return true;
+    for (const id of stream.tileKeys.split(',')) if (id && !this.hasPresentedRegion(stream, id)) return true;
     return false;
   }
   inputTilesWaitMs(stream) {
@@ -3039,7 +3268,7 @@ export class Mirror2 {
     const current=()=>owner?owner.assertCurrent():assertCurrentDocument(world.connection,world.sessionId,tab.target_id,tab.document_id);
     await current();
     await this.protectTargets(world, tab, maskPolicy(stream, this.host.protection));
-    const boxes = [...(await this.evaluate(world, `${world.ref}.regionBoxes()`)).filter(b => !stream.frames.has(b.id)), ...await this.frames.regionBoxes(stream, world, tab, maskPolicy(stream, this.host.protection))];
+    const boxes = [...(await this.evaluate(world, `${world.ref}.regionBoxes()`)).filter(b => !stream.frames.has(b.id) && !stream.deferredFrames?.has(b.id)), ...await this.frames.regionBoxes(stream, world, tab, maskPolicy(stream, this.host.protection))];
     await current();
     assertNotCancelled(signal); return boxes;
   }
@@ -3060,7 +3289,7 @@ export class Mirror2 {
     const current = () => owner ? owner.assertCurrent() : assertCurrentDocument(world.connection, world.sessionId, tab.target_id, tab.document_id);
     await current();
     await this.protectTargets(world, tab, maskPolicy(stream, this.host.protection));
-    if (stream.frames.has(regionId)) {
+    if (stream.frames.has(regionId) || stream.deferredFrames?.has(regionId)) {
       await current();
       assertNotCancelled(signal);
       return { missing: 'frame' };
@@ -3070,14 +3299,14 @@ export class Mirror2 {
     assertNotCancelled(signal);
     return result && typeof result === 'object' ? result : { missing: 'shape' };
   }
-  async opaqueBoxes(world, stream) { return [...(await this.evaluate(world, `${world.ref}.opaqueBoxes()`)).filter(b => !b.foreign || !stream.frames.has(b.id)), ...await this.frames.opaqueBoxes(stream, world)]; }
+  async opaqueBoxes(world, stream, viewport = null) { return [...(await this.evaluate(world, `${world.ref}.opaqueBoxes()`)).filter(b => !b.foreign || (!stream.frames.has(b.id) && !stream.deferredFrames?.has(b.id))), ...await this.frames.opaqueBoxes(stream, world, viewport)]; }
   async tiles(world, tab, stream, reset, still, none = false, force = false) {
     // No opaque region in the page and no attached frame: nothing to place or capture. A DOM echo does not wait
     // for an evaluation in the page's next task (MP-08 click path, 8-12 ms behind a busy source page).
     if (none && !stream.frames.size) { stream.tileKeys = ''; stream.tilesPending = false; stream.hasOpaque = false; stream.scrollTilesPending = false; return []; }
     // MP-08/MP-10: a DOM packet right after viewer input carries no still; its regions (and the 25% budget)
     // are measured by the next quiet packet, so an echo does not wait for an evaluation in a busy page.
-    if (!reset && !still && this.recentInput(stream)) { stream.tilesPending = true; return []; }
+    if (!reset && !still && (this.recentInput(stream) || this.pageWheelDeferring(stream))) { stream.tilesPending = true; return []; }
     if (!reset && !force && !this.scrollTilesDue(stream) && !stream.tilesPending && stream.tileKeys && !this.hasUnbackedTiles(stream)) return [];
     if (!reset && !force && (Date.now() - stream.tilesAt < TILE_REFRESH_MS || (!still && stream.tileKeys !== ''))) {
       if (!stream.tileKeys) stream.tilesPending = true;
@@ -3085,12 +3314,16 @@ export class Mirror2 {
     }
     stream.tilesPending = false;
     const scrollMark = stream.movedAt;
-    let boxes = await this.opaqueBoxes(world, stream);
-    stream.tileKeys = boxes.map(b => b.id).join(',');
-    // Opaque regions over most of the viewport are carried by their region video leases alone (viewport-clipped): their
-    // lossless stills would be megabytes ahead of the page copy's handover. Media area never retires the page copy.
-    // A lease captures the browser's native window: a headless browser (always on macOS) has none, so the still stays.
     const viewport = this.host.pageSize(tab.tab_id);
+    const area = b => b.ink ?? b.box;
+    const visibleAreaOf = b => {
+      const [bx, by, bw, bh] = area(b);
+      const w = Math.max(0, Math.min(viewport.width, bx + bw) - Math.max(0, bx));
+      const h = Math.max(0, Math.min(viewport.height, by + bh) - Math.max(0, by));
+      return w * h;
+    };
+    let boxes = (await this.opaqueBoxes(world, stream, viewport)).filter(b => visibleAreaOf(b) > 0);
+    stream.tileKeys = boxes.map(b => b.id).join(',');
     const clearScrollTiles = () => { if (stream.movedAt === scrollMark) stream.scrollTilesPending = false; };
     if (!boxes.length) { if (reset || force || (still && this.scrollTilesDue(stream))) clearScrollTiles(); return []; }
     if (!still) return [];
@@ -3107,17 +3340,10 @@ export class Mirror2 {
     if (reset || !stream.opaqueStills) stream.opaqueStills = new Set();
     // Regions whose viewer still is a real picture (not CLEAR_STILL): a clear readback replaces one only when proven (own.flat).
     if (reset || !stream.realStills) stream.realStills = new Set();
-    // Skip redundant 1 Hz lossless PNG stills for regions already painted by an active live region video display
-    // before checking regionOverBudget so an active video lease never starves stills for other unbacked regions.
-    if (!reset && this.regions?.hasActiveDisplay) boxes = boxes.filter(b => !this.regions.hasActiveDisplay(stream, b.id));
+    // Row 2961: skip a still ONLY when a bound live region display has actually presented its first frame.
+    // Unbacked regions (including >60% viewport heroes) always receive a still, prioritized visible-first within STILL_PACKET_BYTES.
+    if (!reset) boxes = boxes.filter(b => !this.hasPresentedRegion(stream, b.id));
     if (!boxes.length) return [];
-    // Row 448: the refresh is done even when its leases carry the pixels. Left due, it ended every long poll at once:
-    // a static full-page canvas answered each credit with an empty packet (~1300 a second) and its leases churned.
-    // Only regions with a positive own box can open a region video lease; a 0x0 closed_shadow host paints via its ink still alone.
-    if (this.host.h264 !== false && this.host.chromium?.display && regionOverBudget(boxes.filter(b => b.box[2] > 0 && b.box[3] > 0), viewport)) {
-      boxes = boxes.filter(b => !(b.box[2] > 0 && b.box[3] > 0));
-      if (!boxes.length) return [];
-    }
     const scale = this.host.scales.get(tab.tab_id) ?? 1, out = [], shots = [];
     // A still that does not fit what is left of the packet's budget, even at the lowest density, follows at the next refresh.
     // T3: each region's own pixels may take an even share of what is left, so the first of two stills over one box (subvysion:
@@ -3127,9 +3353,13 @@ export class Mirror2 {
     const send = (id, { opaque, ...tile }) => { const digest = createHash('sha256').update(`${tile.x},${tile.y},${tile.width},${tile.height},${tile.data_base64}`).digest('hex'); if (stream.tileHashes.get(id) === digest) return; stream.tileHashes.set(id, digest); budget -= tile.data_base64.length; out.push({ node_id: id, ...tile }); if (opaque === true) stream.opaqueStills.add(id); else stream.opaqueStills.delete(id); if (tile.data_base64 === CLEAR_STILL) stream.realStills.delete(id); else stream.realStills.add(id); };
     // T3: a region an opaque still covers from above (coveredBy) is never seen: the regions on top take the budget first, and a
     // covered one is skipped while its cover's still in the viewer was proven opaque (opaqueStills); otherwise it is captured.
+    // Within each tier, unbacked tiles and larger visible regions take the packet budget first.
     const main = boxes.filter(b => !b.foreign && !slotOf(b.id)).map(b => b.id);
     const covers = main.length > 1 ? await this.evaluate(world, `${world.ref}.coveredBy(${JSON.stringify(main)})`, true).catch(() => ({})) ?? {} : {};
-    const order = [...boxes.filter(b => !covers[b.id]), ...boxes.filter(b => covers[b.id])], uncovered = order.length - Object.keys(covers).length;
+    const rankVisible = (a, b) => Number(stream.realStills.has(a.id)) - Number(stream.realStills.has(b.id)) || visibleAreaOf(b) - visibleAreaOf(a);
+    const uncoveredBoxes = boxes.filter(b => !covers[b.id]).sort(rankVisible);
+    const coveredBoxes = boxes.filter(b => covers[b.id]).sort(rankVisible);
+    const order = [...uncoveredBoxes, ...coveredBoxes], uncovered = uncoveredBoxes.length;
     for (const [index, b] of order.entries()) {
       // The cover's still that the viewer shows (now or before) must itself be proven opaque: a moving cover proven on one frame
       // and captured on the next can be transparent there.
@@ -3142,7 +3372,7 @@ export class Mirror2 {
       // YM-C1: a transformed, faded or stacked canvas whose own pixels read clear shows the page through it: a transparent
       // still replaces the viewer's placeholder (its screenshot would hold its compositing, applied again by the mirror).
       if (own?.clear) { if (b.distorted && b.distorted !== 'canvas') { if (own.flat || !stream.realStills.has(b.id)) send(b.id, { x: 0, y: 0, width: b.box[2], height: b.box[3], data_base64: CLEAR_STILL }); } else shots.push(b); }
-      else if (own) send(b.id, own);
+      else if (own && typeof own.data_base64 === 'string') send(b.id, own);
       // A distorted region's screenshot already holds its compositing: as the element's background the mirrored DOM
       // would apply the transform/opacity again, so such a region carries no still (its video lease shows it).
       // The canvas marker only selects video placement; its untransformed PNG fallback remains valid.
@@ -3155,7 +3385,6 @@ export class Mirror2 {
     if (budget <= 0) return out;
     boxes = shots;
     // A closed root's still covers what its content paints (ink), placed relative to its host's box.
-    const area = b => b.ink ?? b.box;
     const x0 = Math.max(0, Math.floor(Math.min(...boxes.map(b => area(b)[0])))), y0 = Math.max(0, Math.floor(Math.min(...boxes.map(b => area(b)[1]))));
     const x1 = Math.min(viewport.width, Math.ceil(Math.max(...boxes.map(b => area(b)[0] + area(b)[2])))), y1 = Math.min(viewport.height, Math.ceil(Math.max(...boxes.map(b => area(b)[1] + area(b)[3]))));
     if (x1 <= x0 || y1 <= y0) return out;
@@ -3179,8 +3408,10 @@ export class Mirror2 {
       stream.tilesAt = 0; stream.tilesPending = true; return out;
     }
     const frame = maskPixels(decoded, protectedRegions.map(r => [r.x - clip.x * scale, r.y - clip.y * scale, r.width, r.height]));
-    for (const b of boxes) {
+    for (const [index, b] of boxes.entries()) {
       if (budget <= 0) break;
+      const remaining = boxes.length - index;
+      const shotBudget = remaining > 1 ? Math.max(Math.min(budget, 16384), Math.floor(budget / remaining)) : budget;
       const { id, box } = b, [ax, ay, aw, ah] = area(b);
       const left = Math.max(ax, x0), top = Math.max(ay, y0), right = Math.min(ax + aw, x1), bottom = Math.min(ay + ah, y1);
       const x = Math.floor((left - x0) * scale), y = Math.floor((top - y0) * scale);
@@ -3189,7 +3420,7 @@ export class Mirror2 {
       let still = regionPixels(frame, x, y, w, h), data;
       const layers = videoLayers.get(id);
       if (layers?.length) still = withoutLayers(still, layers);
-      while ((data = encodePng(still.width, still.height, still.pixels)).length > budget && (still.width > 1 || still.height > 1)) still = halvePixels(still);
+      while ((data = encodePng(still.width, still.height, still.pixels)).length > shotBudget && (still.width > 1 || still.height > 1)) still = halvePixels(still);
       if (data.length <= budget) send(id, { x: x / scale + x0 - box[0], y: y / scale + y0 - box[1], width: w / scale, height: h / scale, data_base64: data });
     }
     return out;
@@ -3229,14 +3460,23 @@ export class Mirror2 {
     if (action.kind !== 'move' && !earlier) for (const id of [action.node_id, action.anchor_id, action.focus_id]) if (id && (changed.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target');
     const inputNow = Date.now();
     // Only interactive echo inputs (click/key/text/focus/set/selection) throttle background bytes;
-    // scroll, scroll_to, move, and leave must never starve newly-visible images, stylesheets, or continuation.
+    // scroll_to, move, and leave must never starve newly-visible images, stylesheets, or continuation.
+    // On `page_wheel=true` pages, forwarded `scroll` drives every viewer scroll frame from the kernel,
+    // so track a bounded priority window while scrolling and coasting.
     if (!['scroll', 'scroll_to', 'move', 'leave'].includes(action.kind)) stream.inputAt = inputNow;
-    else if (action.kind === 'scroll' || action.kind === 'scroll_to') stream.scrollInputAt = inputNow;
+    else if (action.kind === 'scroll' || action.kind === 'scroll_to') {
+      stream.scrollInputAt = inputNow;
+      if (action.kind === 'scroll' && stream.pageWheel === true) {
+        if (!this.pageWheelScrolling(stream, inputNow)) stream.pageWheelDeferSince = inputNow;
+        stream.pageWheelScrollAt = inputNow;
+      }
+    }
     // Scroll inputs use scrollTilesPending (SETTLE_MS) instead of 24 ms inputTilesDue so wheel
     // glides over pages with unbacked <video>/<canvas> tiles do not flood PNG stills mid-scroll;
-    // wheel events aimed directly at an opaque tile (e.g. map/chart zoom) still repaint promptly.
+    // wheel events aimed directly at an opaque tile (e.g. map/chart zoom) still repaint promptly
+    // unless `page_wheel=true` routes the wheel to full-page smooth scrolling.
     const tileInput = action.kind !== 'move' && action.kind !== 'leave' && action.kind !== 'scroll_to'
-      && (action.kind !== 'scroll' || stream.regionRecords?.get(action.node_id)?.kind === 'tile');
+      && (action.kind !== 'scroll' || (!stream.pageWheel && stream.regionRecords?.get(action.node_id)?.kind === 'tile'));
     if (tileInput) {
       if ((stream.tilesDirtyAt ?? 0) <= (stream.tilesInputAt ?? 0)) stream.tilesDirtyAt = inputNow;
       this.scheduleInputTileWake(stream);
@@ -3504,6 +3744,7 @@ export class Mirror2 {
           if (prevChildPos !== childPosKey) {
             stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
             this.schedulePostScrollRehover(stream, tab, world);
+            if (stream.deferredFrames?.size > 0) { stream.scrollRebalancePending = true; this.wake(stream); }
           } else if (stream.lastPointer && stream.lastPointer.document_id === tab.document_id && stream.lastPointer.scrollEpoch !== (stream.hoverScrollEpoch ?? 0)) {
             this.schedulePostScrollRehover(stream, tab, world);
           }
@@ -3521,6 +3762,8 @@ export class Mirror2 {
         const pos = Array.isArray(out) ? out : out.pos;
         const movedAt = Math.max((stream.movedAt ?? 0) + 1, Date.now());
         stream.movedAt = movedAt;
+        if (!action.node_id) this.noteScrollDirection(stream, pos);
+        else this.noteElementScrollDirection(stream, action.node_id, pos);
         const posKey = JSON.stringify(pos);
         // The copy the viewer shows by now was built before this scroll: it still has to hear of it.
         const shown = input.sequence >= stream.resetAt;
@@ -3539,6 +3782,7 @@ export class Mirror2 {
         if (prevPosKey !== posKey) {
           stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
           this.schedulePostScrollRehover(stream, tab, world);
+          if (stream.deferredFrames?.size > 0) { stream.scrollRebalancePending = true; this.wake(stream); }
         } else if (stream.lastPointer && stream.lastPointer.document_id === tab.document_id && stream.lastPointer.scrollEpoch !== (stream.hoverScrollEpoch ?? 0)) {
           this.schedulePostScrollRehover(stream, tab, world);
         }
