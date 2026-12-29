@@ -1371,6 +1371,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     if (!desktopHidden || !floatingOpen) return
     const barEl = phoneRouteRef.current.bar.current
     const doc = barEl?.ownerDocument ?? document
+    const view = doc.defaultView ?? window
     const onOutsidePointerDown = (event: PointerEvent) => {
       if (voiceOrDictationActiveRef.current) return
       if (isPromptOwnedOverlay(event.target, barEl, promptBox.current)) return
@@ -1384,11 +1385,20 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         closeDesktopFloating(false)
       }
     }
+    const onWindowBlur = () => {
+      if (voiceOrDictationActiveRef.current) return
+      const active = doc.activeElement as HTMLElement | null
+      if (!active || active.tagName !== "IFRAME") return
+      if (isPromptOwnedOverlay(active, barEl, promptBox.current)) return
+      closeDesktopFloating(false)
+    }
     doc.addEventListener("pointerdown", onOutsidePointerDown, true)
     doc.addEventListener("focusin", onFocusIn, true)
+    view.addEventListener("blur", onWindowBlur)
     return () => {
       doc.removeEventListener("pointerdown", onOutsidePointerDown, true)
       doc.removeEventListener("focusin", onFocusIn, true)
+      view.removeEventListener("blur", onWindowBlur)
     }
   }, [desktopHidden, floatingOpen, closeDesktopFloating])
   useEffect(() => {
@@ -1490,7 +1500,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     options?: { readonly shouldCommit?: () => boolean; readonly onCommitted?: () => void },
   ): Promise<boolean> => {
     if (!files.length) return true
-    if (desktopHiddenRef.current && !floatingOpenRef.current) openDesktopFloatingRef.current()
+    if (desktopHiddenRef.current && !floatingOpenRef.current) {
+      flushSync(() => openDesktopFloatingRef.current())
+      input.current?.focus()
+    }
     if (key === id) touchRecipient()
     if (loading.current.has(key)) return false
     loading.current.add(key); redraw(value => value + 1)

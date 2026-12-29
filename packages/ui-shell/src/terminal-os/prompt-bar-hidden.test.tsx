@@ -358,4 +358,35 @@ test("row 2924 agy1 part-3 breaks + point (a): fixed left/bottom origin, execCom
   })
   assert.equal(bar.dataset.desktopFloating, "true", "clicking inside .skill-picker must not dismiss floating prompt")
   skillEl.remove()
+
+  // Break 4 (agy1 Browser/Calendar iframe): window blur with activeElement=IFRAME dismisses floating prompt,
+  // while window blur with activeElement=textarea (switching OS windows) keeps floating open.
+  textarea.focus()
+  await act(async () => {
+    view.dispatchEvent(new view.Event("blur"))
+  })
+  assert.equal(bar.dataset.desktopFloating, "true", "window blur while textarea still active (OS window switch) must not dismiss floating prompt")
+
+  const iframe = shell.doc.createElement("iframe")
+  iframe.tabIndex = 0
+  shell.doc.body.append(iframe)
+  Object.defineProperty(shell.doc, "activeElement", { value: iframe, configurable: true })
+  await act(async () => {
+    view.dispatchEvent(new view.Event("blur"))
+  })
+  assert.equal(bar.dataset.desktopFloating, "false", "clicking into a Browser or App iframe (window blur -> activeElement IFRAME) must dismiss floating prompt")
+  delete (shell.doc as { activeElement?: unknown }).activeElement
+  iframe.remove()
+
+  // File/note attachment while hidden opens floating prompt AND focuses textarea so Enter sends or Escape dismisses immediately.
+  const fileInput = shell.doc.querySelector<HTMLInputElement>("input[type='file']")!
+  const sample = new view.File(["hello note"], "note.txt", { type: "text/plain" })
+  Object.defineProperty(fileInput, "files", { value: [sample], configurable: true })
+  await act(async () => {
+    fileInput.dispatchEvent(new view.Event("change", { bubbles: true }))
+    await new Promise(resolve => setTimeout(resolve, 40))
+  })
+  assert.equal(bar.dataset.desktopFloating, "true", "attaching a file or note while hidden opens the floating composer")
+  assert.equal(shell.doc.activeElement, textarea, "attaching a file or note while hidden focuses the floating textarea")
+  assert.ok(bar.textContent?.includes("note.txt"), "attached file tile renders inside the floating composer")
 })
