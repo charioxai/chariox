@@ -2468,3 +2468,108 @@ fn assistant_locks_vault_while_sitter_guest_and_external_stay_refused() {
         .join()
         .unwrap_or_else(|error| std::panic::resume_unwind(error));
 }
+
+#[test]
+fn row_2960_assistant_cloud_pairing_link_refusal_and_self_hosted_guidance() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let expected_refusal = "This machine is in Chariox Cloud and needs no pairing link. Open Chariox in the other browser and sign in with the same account.";
+                    let home = crate::test_support::TestWorktree::new("assistant_row_2960");
+                    std::env::set_var("CHARIOX_HOME", home.path().join("home"));
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    config.relay_url = Some("wss://cloud-relay.example.test".into());
+                    config.relay_token = Some("synthetic-cloud-relay-token".into());
+                    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+                        api_url: "https://cloud.example.test".into(),
+                        email: "owner@example.test".into(),
+                        account_id: "acct-1".into(),
+                        user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                        account_slug: "owner".into(),
+                        realm_id: "realm-1".into(),
+                        relay_url: "wss://cloud-relay.example.test".into(),
+                        issuer_id: "issuer-1".into(),
+                        kernel_credential: Some("synthetic-kernel-credential".into()),
+                        ..Default::default()
+                    });
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (_assistant, assistant_token, _) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    for req in [
+                        serde_json::json!({ "CreateTerminalPairingLink": {} }),
+                        serde_json::json!({ "CreateTerminalPairingLink": { "terminal_type": "web" } }),
+                    ] {
+                        let err = kernel_request(&router, &assistant_token, req.clone())
+                            .await
+                            .expect_err("Assistant on Cloud must be refused browser/untyped pairing link");
+                        assert!(
+                            err.contains(expected_refusal),
+                            "unexpected refusal for {req}: {err}"
+                        );
+                    }
+
+                    let terminals = serde_json::to_value(
+                        owner(&router, serde_json::json!({ "ListTerminals": null }))
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        terminals["TerminalsListed"]["terminals"]
+                            .as_array()
+                            .unwrap()
+                            .len(),
+                        0,
+                        "refused Cloud pairing links must leave ListTerminals empty"
+                    );
+
+                    let cli_link = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "CreateTerminalPairingLink": {
+                                "terminal_type": "cli",
+                                "alias": "Cloud CLI"
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("Assistant explicit CLI pairing link on Cloud must stay allowed");
+                    assert!(
+                        cli_link.get("TerminalPairingLinkCreated").is_some(),
+                        "{cli_link}"
+                    );
+
+                    let instructions = include_str!(
+                        "../../../../base/src/provider/assistant_runtime_instructions.md"
+                    );
+                    assert!(
+                        instructions.contains("Settings > Machines > Add this machine")
+                            && instructions.contains("Chariox Cloud"),
+                        "assistant instructions must state where to paste a self-hosted pairing link and how Cloud connects another browser"
+                    );
+                    let tool_desc =
+                        crate::runtime::state::tool_dispatch::sudo_tool_spec().description;
+                    assert!(
+                        tool_desc.contains("Settings > Machines > Add this machine")
+                            && tool_desc.contains("Chariox Cloud"),
+                        "chariox_kernel_request description must state where to paste a self-hosted pairing link and how Cloud connects another browser"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
