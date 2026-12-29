@@ -1622,7 +1622,8 @@ fn row2987_unsteerable_urgent_message_gives_way_out_honest_resend_and_arrival_no
         );
 
         // Once the recipient reads or starts its next turn for the delayed urgent message, the
-        // sender receives a `message_delivered` arrival line in its inbox.
+        // sender receives one `message_delivered` arrival line in its inbox (and reading again
+        // does not duplicate it).
         rooms
             .router
             .runtime_state
@@ -1633,22 +1634,64 @@ fn row2987_unsteerable_urgent_message_gives_way_out_honest_resend_and_arrival_no
                 &serde_json::json!({"sequence": seq}),
             )
             .expect("peer reads the delayed urgent message");
-        let sender_inbox = rooms.inbox(&rooms.home, rooms.sender.id()).await;
-        let delivered = sender_inbox
+        rooms
+            .router
+            .runtime_state
+            .read_agent_inbox(
+                &rooms.peer_room,
+                rooms.peer.id(),
+                None,
+                &serde_json::json!({"sequence": seq}),
+            )
+            .expect("second inbox read is idempotent");
+        let sender_inbox = rooms
+            .app
+            .lock()
+            .await
+            .durable_state_store()
+            .agent_inbox(&rooms.home, rooms.sender.id(), 0)
+            .unwrap();
+        let delivered_rows: Vec<_> = sender_inbox
             .iter()
-            .find(|event| {
+            .filter(|event| {
                 event.kind == crate::durable_state::agent_lifecycle::MESSAGE_DELIVERED
                     && event.payload["message_sequence"] == seq
             })
-            .unwrap_or_else(|| {
-                panic!("sender must receive a message_delivered line: {sender_inbox:?}")
-            });
+            .collect();
+        assert_eq!(
+            delivered_rows.len(),
+            1,
+            "sender must receive exactly one message_delivered line: {sender_inbox:?}"
+        );
+        let delivered = delivered_rows[0];
         assert_eq!(delivered.source_id, rooms.peer.id());
         assert!(
             delivered.payload["summary"]
                 .as_str()
                 .is_some_and(|s| s.contains(&seq.to_string()) && s.contains("arrived")),
             "arrival notice summary must be plain words naming sequence {seq}: {delivered:?}"
+        );
+        let read_view = rooms
+            .router
+            .runtime_state
+            .read_agent_inbox(
+                &rooms.home,
+                rooms.sender.id(),
+                None,
+                &serde_json::json!({"sequence": delivered.sequence}),
+            )
+            .expect("sender reads arrival notice through chariox.events.inbox");
+        let notice = &read_view["events"][0];
+        assert_eq!(notice["kind"], "message_delivered", "{read_view}");
+        assert_eq!(
+            notice["payload"]["delivery"], "read_in_inbox",
+            "{read_view}"
+        );
+        assert!(
+            notice["payload"]["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains(&seq.to_string()) && s.contains("arrived")),
+            "inbox view must carry plain-word arrival summary: {read_view}"
         );
     });
 }
