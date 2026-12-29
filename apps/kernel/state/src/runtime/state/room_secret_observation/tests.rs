@@ -669,15 +669,20 @@ fn undo_credential_value_preserves_preexisting_and_concurrent_fill_protection() 
 
     // (1) Pre-existing protected single field + target: undo removes only the failed save's key.
     store
+        .register_credential_source("room", Some("card-key"))
+        .unwrap();
+    store
         .register_capture("room", "tab-1", "doc-1", "node-card", "SharedFieldValue")
         .unwrap();
     let added_existing = store
         .register_credential_value("room", "save-key-1", "SharedFieldValue")
         .unwrap();
+    assert!(store.uses_vault_key("room", "card-key").unwrap());
     assert!(store.uses_vault_key("room", "save-key-1").unwrap());
     assert!(store
         .undo_credential_value("room", &added_existing)
         .unwrap());
+    assert!(store.uses_vault_key("room", "card-key").unwrap());
     assert!(!store.uses_vault_key("room", "save-key-1").unwrap());
     assert_eq!(
         store.scrub_text_or_withhold("room", "seen SharedFieldValue here"),
@@ -735,6 +740,10 @@ fn undo_credential_value_preserves_preexisting_and_concurrent_fill_protection() 
     let added_fresh = store
         .register_credential_value("room", "save-key-3", "OnlyThisSaveSecret")
         .unwrap();
+    assert!(
+        !format!("{added_fresh:?}").contains("OnlyThisSaveSecret"),
+        "Debug formatting of AddedCredentialObservation must redact value_added"
+    );
     assert_eq!(
         store.scrub_text_or_withhold("room", "seen OnlyThisSaveSecret here"),
         "seen [redacted] here"

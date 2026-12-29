@@ -54,7 +54,7 @@ enum PreviousValueState {
 
 /// Exact delta added by one `register_credential_value` call so rollback undoes only
 /// what that save itself added without removing pre-existing or concurrent protection.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AddedCredentialObservation {
     key_added: Option<String>,
     key_reg_gen: u64,
@@ -62,6 +62,22 @@ pub struct AddedCredentialObservation {
     value_added: Option<Zeroizing<String>>,
     value_reg_gen: u64,
     prev_state: PreviousValueState,
+}
+
+impl std::fmt::Debug for AddedCredentialObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddedCredentialObservation")
+            .field("key_added", &self.key_added)
+            .field("key_reg_gen", &self.key_reg_gen)
+            .field("value_hash", &self.value_hash)
+            .field(
+                "value_added",
+                &self.value_added.as_ref().map(|_| "[redacted]"),
+            )
+            .field("value_reg_gen", &self.value_reg_gen)
+            .field("prev_state", &self.prev_state)
+            .finish()
+    }
 }
 
 fn secret_value_hash(value: &str) -> String {

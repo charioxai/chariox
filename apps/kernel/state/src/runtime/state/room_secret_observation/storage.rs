@@ -201,6 +201,7 @@ impl RoomSecretObservations {
             recovered_artifacts: true,
             history_before_ms,
             redactor: None,
+            ..Default::default()
         }))
     }
 }
