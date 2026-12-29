@@ -147,7 +147,9 @@ pub fn prepare_secret_card_credential_and_choice(
                 }
                 text.to_owned()
             }
-            _ => "Username".to_owned(),
+            _ => crate::session::runtime_card_copy("credential_secret", "username_label")
+                .unwrap_or("Username")
+                .to_owned(),
         };
         let placeholder = match username_args.placeholder.as_deref().map(str::trim) {
             Some(text) if !text.is_empty() => {
@@ -177,7 +179,8 @@ pub fn prepare_secret_card_credential_and_choice(
         };
         let choice = crate::session::RuntimeInteractionCustomChoice::secret(
             "secret",
-            "Password",
+            crate::session::runtime_card_copy("credential_secret", "password_label")
+                .unwrap_or("Password"),
             prompt.placeholder.clone(),
             // No minimum-length barrier on existing account passwords: only empty is refused.
             Some(1),

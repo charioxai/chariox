@@ -288,7 +288,7 @@ export const InteractionCards = memo(function InteractionCards({ roomId, interac
 })
 
 const signInActionLabel = (action: "save" | "sign_in" | undefined): string =>
-  action === "sign_in" ? "Sign in" : "Save"
+  action === "sign_in" ? runtimeCardCopy.credential_secret.sign_in_action : runtimeCardCopy.credential_secret.save_action
 
 const signInBindingHost = (siteOrigin: string | undefined): string | null => {
   if (!siteOrigin) return null
@@ -323,13 +323,13 @@ const InteractionDetail = memo(function InteractionDetail({ browser, interaction
     if (!custom || pending) return
     const trimmedUser = username.trim()
     if (!trimmedUser) {
-      setValidation({ field: "username", text: `Enter your ${(custom.username?.label || "username").toLowerCase()}.` })
+      setValidation({ field: "username", text: runtimeCardCopy.credential_secret.missing_field_error.replace("{field}", (custom.username?.label || runtimeCardCopy.credential_secret.username_label).toLowerCase()) })
       usernameInput.current?.focus()
       return
     }
     // Rule 12: existing site passwords can be any non-empty length; only an empty box is refused.
     if (!reply.length) {
-      setValidation({ field: "password", text: `Enter your ${(custom.label || "password").toLowerCase()}.` })
+      setValidation({ field: "password", text: runtimeCardCopy.credential_secret.missing_field_error.replace("{field}", (custom.label || runtimeCardCopy.credential_secret.password_label).toLowerCase()) })
       passwordInput.current?.focus()
       return
     }
@@ -367,7 +367,7 @@ const InteractionDetail = memo(function InteractionDetail({ browser, interaction
             ) : null}
           </> : signIn ? <>
             {resolved.title ? <h3 className="signin-card-title" data-signin-title>{resolved.title}</h3> : null}
-            <p className="signin-card-subtitle" data-signin-subtitle>{signInHost ? `Will be saved in your Vault for ${signInHost}.` : resolved.message}</p>
+            <p className="signin-card-subtitle" data-signin-subtitle>{signInHost ? runtimeCardCopy.credential_secret.vault_binding_subtitle.replace("{host}", signInHost) : resolved.message}</p>
           </> : <p className="interaction-message">{resolved.message}</p>}
           {requesterInfo ? <div className="passkey-popup-requester" data-interaction-requester>
             {machine && interaction.cardType === "kernel_access_grant" ? <p className="passkey-popup-meta">{runtimeCardCopy.kernel_access_grant.origin_machine_label}: {machine}</p> : null}
@@ -387,11 +387,11 @@ const InteractionDetail = memo(function InteractionDetail({ browser, interaction
           {custom && signIn ? (
             <>
               <label className="work-editor-field"><span>{custom.username!.label}</span>
-                <input ref={usernameInput} className="ui-input" type="text" autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} data-autofocus={!custom.username!.value ? true : undefined} data-signin-username aria-invalid={validation?.field === "username" || undefined} aria-label={custom.username!.label} value={username} placeholder={custom.username!.placeholder || "Username or email"} disabled={pending} onKeyDown={event => { if (cancelPhoneField(event, () => setUsername(""))) return; if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); passwordInput.current?.focus() } }} onInput={event => { setUsername(event.currentTarget.value); if (validation?.field === "username") setValidation(null) }} />
+                <input ref={usernameInput} className="ui-input" type="text" autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} data-autofocus={!custom.username!.value ? true : undefined} data-signin-username aria-invalid={validation?.field === "username" || undefined} aria-label={custom.username!.label} value={username} placeholder={custom.username!.placeholder || runtimeCardCopy.credential_secret.username_placeholder} disabled={pending} onKeyDown={event => { if (cancelPhoneField(event, () => setUsername(""))) return; if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); passwordInput.current?.focus() } }} onInput={event => { setUsername(event.currentTarget.value); if (validation?.field === "username") setValidation(null) }} />
                 {validation?.field === "username" ? <span className="interaction-field-error" role="alert" data-signin-username-error>{validation.text}</span> : null}
               </label>
-              <label className="work-editor-field"><span>{custom.label || "Password"}</span>
-                <input ref={passwordInput} className="ui-input" type="password" autoComplete="current-password" data-autofocus={custom.username!.value ? true : undefined} data-signin-password aria-invalid={validation?.field === "password" || undefined} aria-label={custom.label || "Password"} value={reply} placeholder={custom.placeholder || "Password"} disabled={pending} onKeyDown={event => { if (cancelPhoneField(event, () => setReply(""))) return; if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); submitSignIn() } }} onInput={event => { setReply(event.currentTarget.value); if (validation?.field === "password") setValidation(null) }} />
+              <label className="work-editor-field"><span>{custom.label || runtimeCardCopy.credential_secret.password_label}</span>
+                <input ref={passwordInput} className="ui-input" type="password" autoComplete="current-password" data-autofocus={custom.username!.value ? true : undefined} data-signin-password aria-invalid={validation?.field === "password" || undefined} aria-label={custom.label || runtimeCardCopy.credential_secret.password_label} value={reply} placeholder={custom.placeholder || runtimeCardCopy.credential_secret.password_placeholder} disabled={pending} onKeyDown={event => { if (cancelPhoneField(event, () => setReply(""))) return; if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); submitSignIn() } }} onInput={event => { setReply(event.currentTarget.value); if (validation?.field === "password") setValidation(null) }} />
                 {validation?.field === "password" ? <span className="interaction-field-error" role="alert" data-signin-password-error>{validation.text}</span> : null}
               </label>
             </>

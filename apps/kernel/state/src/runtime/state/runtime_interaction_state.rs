@@ -896,7 +896,8 @@ impl KernelRuntimeState {
         let secret = custom_reply.ok_or_else(|| DaemonError::LocalTransport {
             operation: "credential secret card",
             message: if custom_choice.username().is_some() {
-                "Enter your password."
+                crate::session::runtime_card_copy("credential_secret", "missing_password_error")
+                    .unwrap_or("Enter your password.")
             } else {
                 "the secret is required"
             }

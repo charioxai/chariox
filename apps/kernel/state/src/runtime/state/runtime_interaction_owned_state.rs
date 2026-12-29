@@ -847,7 +847,8 @@ impl KernelRuntimeOwnedState {
             let reply = custom_reply.ok_or_else(|| DaemonError::LocalTransport {
                 operation: "resolve runtime interaction",
                 message: if custom_choice.username().is_some() {
-                    "Enter your password."
+                    crate::session::runtime_card_copy("credential_secret", "missing_password_error")
+                        .unwrap_or("Enter your password.")
                 } else {
                     "custom_reply is required for the custom choice"
                 }

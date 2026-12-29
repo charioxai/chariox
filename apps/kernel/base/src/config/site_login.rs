@@ -37,7 +37,10 @@ fn invalid(message: &str) -> DaemonError {
 pub fn validate_site_login_username(raw: &str) -> Result<String, DaemonError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(invalid("Enter your username."));
+        return Err(invalid(
+            crate::session::runtime_card_copy("credential_secret", "missing_username_error")
+                .unwrap_or("Enter your username."),
+        ));
     }
     if trimmed.chars().count() > MAX_SITE_LOGIN_USERNAME_CHARS
         || trimmed.chars().any(char::is_control)
@@ -51,7 +54,10 @@ pub fn validate_site_login_username(raw: &str) -> Result<String, DaemonError> {
 
 pub fn validate_site_login_password(raw: &str) -> Result<String, DaemonError> {
     if raw.is_empty() {
-        return Err(invalid("Enter your password."));
+        return Err(invalid(
+            crate::session::runtime_card_copy("credential_secret", "missing_password_error")
+                .unwrap_or("Enter your password."),
+        ));
     }
     if raw.len() > MAX_SITE_LOGIN_PASSWORD_BYTES {
         return Err(invalid("Password must be at most 16 KiB."));
