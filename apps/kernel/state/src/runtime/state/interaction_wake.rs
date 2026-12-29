@@ -463,15 +463,7 @@ impl KernelRuntimeOwnedState {
         let stored = secret_entry.is_some()
             && resolution.status == "answered"
             && resolution.choice_id.as_deref() == Some("secret");
-        let has_username = stored
-            && secret_entry.as_deref().is_some_and(|id| {
-                crate::credential::CharioxCredentialRegistry::user()
-                    .ok()
-                    .and_then(|registry| registry.get(id).ok().flatten())
-                    .is_some_and(|saved| {
-                        crate::config::vault_kind::VaultKind::is_site_login(&saved)
-                    })
-            });
+        let has_username = stored && resolution.site_login;
         self.durable_state_store
             .agent_lifecycle(Operation::WakeOccurred {
                 id: wake.id.clone(),

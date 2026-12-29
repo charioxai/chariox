@@ -77,14 +77,15 @@ impl KernelRuntimeState {
             let dom_node = snapshot
                 .dom_nodes
                 .iter()
-                .find(|node| node.node_ref == element_ref)
+                .find(|node| node.element_ref == element_ref)
                 .ok_or_else(|| DaemonError::LocalTransport {
                     operation: "runtime_tool_paste_secret_to_slice",
                     message: "browser username target was not found in the observed DOM snapshot"
                         .to_string(),
                 })?;
             if !crate::runtime::state::kernel_browser_secret_runtime::is_dom_node_username_target(
-                dom_node,
+                &dom_node.node_name,
+                &dom_node.attributes,
             ) {
                 return Err(DaemonError::LocalTransport {
                     operation: "runtime_tool_paste_secret_to_slice",

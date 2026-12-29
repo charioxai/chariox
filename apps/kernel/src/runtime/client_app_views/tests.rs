@@ -1480,7 +1480,7 @@ async fn client_app_view_vault_register_fill_and_invalidation_through_router_and
         allowed_hosts: vec!["github.com".into()],
         allowed_uses: vec![crate::config::UserCredentialUse::Browser],
         injection: crate::config::UserCredentialInjectionConfig::Browser,
-        metadata: Some(crate::config::UserCredentialMetadata {
+        metadata: Some(crate::config::UserCredentialMetadataConfig {
             use_binding: Some(crate::config::VaultUseBinding {
                 target: crate::config::VaultUseTarget::Site {
                     origin: "https://github.com".into(),
@@ -1492,7 +1492,8 @@ async fn client_app_view_vault_register_fill_and_invalidation_through_router_and
         }),
     };
     site_login_registry.upsert(site_login_entry).unwrap();
-    let site_login_service = router.runtime_state.home_runtime_secret_service().unwrap();
+    let site_login_service =
+        crate::secret::RuntimeSecretService::with_vault_config(vec![], &vault_cfg).unwrap();
     site_login_service
         .set_vault_secret("desktop-site-login", site_login_pair.canonical().as_str())
         .unwrap();

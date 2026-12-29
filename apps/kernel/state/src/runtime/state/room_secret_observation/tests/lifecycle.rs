@@ -982,7 +982,7 @@ async fn row_2989_post_password_protection_failure_rolls_back_prior_secret_site_
                 allowed_hosts: vec!["github.com".into()],
                 allowed_uses: vec![crate::config::UserCredentialUse::Browser],
                 injection: crate::config::UserCredentialInjectionConfig::Browser,
-                metadata: Some(crate::config::UserCredentialMetadata {
+                metadata: Some(crate::config::UserCredentialMetadataConfig {
                     session_id: Some(room_id.clone()),
                     use_binding: Some(crate::config::VaultUseBinding {
                         target: crate::config::VaultUseTarget::Site {
@@ -1176,7 +1176,7 @@ async fn row_2989_owner_handoff_save_preserves_site_login_username_on_same_origi
         allowed_hosts: vec!["example.com".into()],
         allowed_uses: vec![crate::config::UserCredentialUse::Browser],
         injection: crate::config::UserCredentialInjectionConfig::Browser,
-        metadata: Some(crate::config::UserCredentialMetadata {
+        metadata: Some(crate::config::UserCredentialMetadataConfig {
             use_binding: Some(crate::config::VaultUseBinding {
                 target: crate::config::VaultUseTarget::Site {
                     origin: "https://example.com".into(),

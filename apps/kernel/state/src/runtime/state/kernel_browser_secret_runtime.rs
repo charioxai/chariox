@@ -808,7 +808,7 @@ impl KernelRuntimeState {
             return Ok(SecretTargetUrls { node_url, page_url });
         }
         if target.username_target {
-            if !is_dom_node_username_target(node) {
+            if !is_dom_node_username_target(&node.node_name, &node.attributes) {
                 return Err(host_error(
                     "Username fill only accepts an observed editable text or email input (not search, address, free text, payment, or code fields).".into(),
                 ));
@@ -838,16 +838,16 @@ impl KernelRuntimeState {
 /// `email` — never into search, address, free text (`textarea`/`contenteditable`), payment, or
 /// code/OTP boxes. Shared between the kernel browser and Room controller paths.
 pub(crate) fn is_dom_node_username_target(
-    node: &crate::runtime::browser_controller_snapshot::BrowserDomNode,
+    node_name: &str,
+    attributes: &std::collections::BTreeMap<String, String>,
 ) -> bool {
-    if !node.node_name.eq_ignore_ascii_case("input")
-        || node.attributes.contains_key("disabled")
-        || node.attributes.contains_key("readonly")
+    if !node_name.eq_ignore_ascii_case("input")
+        || attributes.contains_key("disabled")
+        || attributes.contains_key("readonly")
     {
         return false;
     }
-    let input_type = node
-        .attributes
+    let input_type = attributes
         .get("type")
         .map(String::as_str)
         .map(str::trim)
@@ -856,14 +856,13 @@ pub(crate) fn is_dom_node_username_target(
     if !input_type.eq_ignore_ascii_case("text") && !input_type.eq_ignore_ascii_case("email") {
         return false;
     }
-    if node
-        .attributes
+    if attributes
         .get("role")
         .is_some_and(|role| role.trim().eq_ignore_ascii_case("searchbox"))
     {
         return false;
     }
-    if node.attributes.get("inputmode").is_some_and(|mode| {
+    if attributes.get("inputmode").is_some_and(|mode| {
         matches!(
             mode.trim().to_ascii_lowercase().as_str(),
             "numeric" | "decimal" | "tel" | "url" | "search"
@@ -871,7 +870,7 @@ pub(crate) fn is_dom_node_username_target(
     }) {
         return false;
     }
-    if let Some(autocomplete) = node.attributes.get("autocomplete") {
+    if let Some(autocomplete) = attributes.get("autocomplete") {
         if autocomplete_forbids_username(autocomplete) {
             return false;
         }

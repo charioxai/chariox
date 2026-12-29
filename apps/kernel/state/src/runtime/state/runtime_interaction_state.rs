@@ -698,7 +698,7 @@ impl KernelRuntimeState {
             .await?;
         // Row 539: a secret card's answer goes into the Vault entry it names before the card closes;
         // a refused store leaves the card open, and the agent only ever reads that it was stored.
-        let (_reservation, _vault_guard, undo) = if choice_id == "secret" {
+        let (_reservation, _vault_guard, undo, stored_has_username) = if choice_id == "secret" {
             match self
                 .store_card_secret(
                     session_id,
@@ -709,8 +709,13 @@ impl KernelRuntimeState {
                 )
                 .await?
             {
-                Some((reservation, guard, undo)) => (Some(reservation), Some(guard), Some(undo)),
-                None => (None, None, None),
+                Some((reservation, guard, undo, has_username)) => (
+                    Some(reservation),
+                    Some(guard),
+                    Some(undo),
+                    Some(has_username),
+                ),
+                None => (None, None, None, None),
             }
         } else if self
             .owned
@@ -722,7 +727,7 @@ impl KernelRuntimeState {
                 message: "The secret is being stored; answer again in a moment".into(),
             });
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
         let delivered_files = match files {
             Some(files) => {
@@ -738,6 +743,7 @@ impl KernelRuntimeState {
                 choice_id,
                 custom_reply,
                 username,
+                stored_has_username,
                 delivered_files.clone(),
                 caller_user_id,
                 authorization.verified,
@@ -853,6 +859,7 @@ impl KernelRuntimeState {
             super::runtime_interaction_owned_state::SecretStoreReservation,
             tokio::sync::OwnedRwLockWriteGuard<()>,
             super::room_secret_observation::lifecycle::VaultEntryRollback,
+            bool,
         )>,
         DaemonError,
     > {
@@ -954,15 +961,21 @@ impl KernelRuntimeState {
             &registry,
             &credential_to_store,
         )?;
-        self.upsert_vault_credential_locked(
-            &service,
-            &registry,
-            credential_to_store,
-            stored_value.as_str(),
-            request.overwrite,
-        )
-        .await?;
-        Ok(Some((reservation, vault_guard, undo)))
+        let upsert_result = self
+            .upsert_vault_credential_locked(
+                &service,
+                &registry,
+                credential_to_store,
+                stored_value.as_str(),
+                request.overwrite,
+            )
+            .await?;
+        Ok(Some((
+            reservation,
+            vault_guard,
+            undo,
+            upsert_result.has_username,
+        )))
     }
 
     /// Protocol 1101 (row 2409): validate, sanitize, and write private copies of files chosen by

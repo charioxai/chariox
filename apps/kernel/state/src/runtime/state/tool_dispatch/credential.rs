@@ -391,14 +391,11 @@ impl KernelRuntimeState {
                         args.overwrite,
                     )
                     .await?;
-                let has_username = registry.get(&result.credential_id)?.is_some_and(|saved| {
-                    crate::config::vault_kind::VaultKind::is_site_login(&saved)
-                });
                 let mut payload = serde_json::json!({
                     "credential_id": result.credential_id,
                     "status": "stored",
                 });
-                if has_username {
+                if result.has_username {
                     payload["has_username"] = true.into();
                 }
                 Ok(crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload })
@@ -1218,14 +1215,11 @@ impl KernelRuntimeState {
                 args.overwrite,
             )
             .await?;
-        let has_username = registry
-            .get(&result.credential_id)?
-            .is_some_and(|saved| crate::config::vault_kind::VaultKind::is_site_login(&saved));
         let mut payload = serde_json::json!({
             "credential_id": result.credential_id,
             "status": "stored",
         });
-        if has_username {
+        if result.has_username {
             payload["has_username"] = true.into();
         }
         Ok(crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload })

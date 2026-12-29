@@ -280,6 +280,9 @@ pub struct VaultCredentialUpsertResult {
     pub vault_key: String,
     pub stored: bool,
     pub metadata_path: PathBuf,
+    /// True when the normalized, persisted entry is a `SiteLogin` (holds an encrypted username + password).
+    #[serde(default)]
+    pub has_username: bool,
 }
 
 impl RuntimeSecretService {
@@ -1547,6 +1550,7 @@ impl RuntimeSecretService {
         self.set_vault_secret(&vault_key, secret)?;
         match registry.upsert(credential.clone()) {
             Ok((_credential, path)) => Ok(VaultCredentialUpsertResult {
+                has_username: crate::config::vault_kind::VaultKind::is_site_login(&credential),
                 credential_id: credential.id,
                 vault_key,
                 stored: true,

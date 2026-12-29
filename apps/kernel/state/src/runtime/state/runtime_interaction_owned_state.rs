@@ -294,6 +294,7 @@ impl KernelRuntimeOwnedState {
             choice_id,
             custom_reply,
             None,
+            None,
             delivered_files,
             caller_user_id,
             passkey_verified,
@@ -310,6 +311,7 @@ impl KernelRuntimeOwnedState {
         choice_id: &str,
         custom_reply: Option<&str>,
         username: Option<&str>,
+        stored_has_username: Option<bool>,
         delivered_files: Vec<crate::local::InteractionDeliveredFile>,
         caller_user_id: Option<&str>,
         passkey_verified: bool,
@@ -322,6 +324,7 @@ impl KernelRuntimeOwnedState {
             choice_id,
             custom_reply,
             username,
+            stored_has_username,
             delivered_files,
             caller_user_id,
             passkey_verified,
@@ -436,6 +439,7 @@ impl KernelRuntimeOwnedState {
             choice_id,
             custom_reply,
             None,
+            None,
             Vec::new(),
             caller_user_id,
             passkey_verified,
@@ -455,6 +459,7 @@ impl KernelRuntimeOwnedState {
         choice_id: &str,
         custom_reply: Option<&str>,
         username: Option<&str>,
+        stored_has_username: Option<bool>,
         delivered_files: Vec<crate::local::InteractionDeliveredFile>,
         caller_user_id: Option<&str>,
         passkey_verified: bool,
@@ -965,6 +970,7 @@ impl KernelRuntimeOwnedState {
             return Err(interaction_error("Kernel operation decision expired"));
         }
         self.record_task_question_answer(session_id, &interaction, choice_id, &resolved_reply)?;
+        let final_site_login = stored_has_username.unwrap_or(site_login_submitted);
         self.record_async_question_resolution(
             &interaction,
             &super::PendingInteractionResolution {
@@ -973,7 +979,7 @@ impl KernelRuntimeOwnedState {
                 reply: Some(resolved_reply.clone()),
                 files: delivered_files.clone(),
                 withdrawn: false,
-                site_login: site_login_submitted,
+                site_login: final_site_login,
             },
             caller_user_id,
             answerer,
@@ -1072,7 +1078,7 @@ impl KernelRuntimeOwnedState {
                 reply: Some(resolved_reply),
                 files: delivered_files,
                 withdrawn: false,
-                site_login: site_login_submitted,
+                site_login: final_site_login,
             });
         }
         // Release the interaction mutation lock before the durable snapshot read so
