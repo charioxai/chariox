@@ -272,7 +272,7 @@ export class DisplayStream {
     this.leaseStreak = leaseStreak;this.streak = 0;this.streakAt = -Infinity;
     this.leases = leases;
     this.pixels=new PixelWorker();Object.assign(this, binding); this.encoder = encoder; this.now = now; this.wait = wait;
-    this.sequence = 0; this.previous = null; this.exact = false; this.repair = null;this.repairSerial=null;
+    this.sequence = 0; this.hasShownFrame = false; this.previous = null; this.exact = false; this.repair = null;this.repairSerial=null;
     this.refillAt = now(); this.tokens = 0;
     this.expires = Date.now() + 60_000;
     this.timing = timing;
@@ -360,6 +360,7 @@ export class DisplayStream {
     this.endLease();this.leased=false;this.streak=0;
     if(!Number.isSafeInteger(afterSequence)||afterSequence<=this.sequence)return 0;
     const frames=afterSequence-this.sequence;this.sequence=afterSequence;
+    if(frames>0)this.hasShownFrame=true;
     if(!this.producer?.holdsVideo)this.regionSource?.dropStale?.();
     // Keep the continuous H.264 reference chain across a clean direct-lease end on an unprotected Tab display;
     // worker.rs automatically forces an IDR if any leased frame was discarded or stalled.
@@ -567,6 +568,7 @@ export class DisplayStream {
     // certifies only its damaged pixels; idle native verification still repairs
     // the untouched raster before the whole frame becomes exact.
     this.exact = source.native_tiles ? wasExact : !['video','stripes'].includes(payload.kind) && !this.repair; this.sequence++;
+    if(!bootstrap)this.hasShownFrame=true;
     this.deliveredExact = this.exact && !this.repair ? (source.refinerExact ?? null) : null;
     if(this.exact&&!wasExact)this.shiftHold=false;
     if(packet.reveal===true)this.revealNext=false;

@@ -103,10 +103,17 @@ function makeHarness(options: { compositedVideo?: boolean; withWorkerTrack?: boo
           el.parentNode = null
         }
       },
-      setAttribute(name: string, value: string) { attrs.set(name, String(value)) },
+      setAttribute(name: string, value: string) {
+        const s = String(value)
+        attrs.set(name, s)
+        if (name === 'style') style.cssText = s
+      },
       getAttribute(name: string) { return attrs.get(name) ?? null },
       hasAttribute(name: string) { return attrs.has(name) },
-      removeAttribute(name: string) { attrs.delete(name) },
+      removeAttribute(name: string) {
+        attrs.delete(name)
+        if (name === 'style') style._map.clear()
+      },
       toggleAttribute(name: string, force?: boolean) {
         const next = force === undefined ? !attrs.has(name) : force
         if (next) attrs.set(name, '')
@@ -371,6 +378,59 @@ test('Row 3058: retired position:fixed viewport overlay releases held snapshot i
     h.doc.defaultView.emitScroll(200)
     assert.equal(heldImgs().length, 0, 'scrolling away must immediately release fixed viewport held snapshot')
   } finally {
+    h.cleanup()
+  }
+})
+
+test('Row 2842: pre-captured video start picture stays visible across region attach until frame 1 draws and kernel CLEAR_STILL eviction frees blob cleanly', async () => {
+  const h = makeHarness()
+  const revoked: string[] = []
+  const origRevoke = URL.revokeObjectURL
+  URL.revokeObjectURL = (url: string) => { revoked.push(url) }
+  const CLEAR_STILL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII='
+  try {
+    const container: any = { ownerDocument: h.owner, append() {}, children: [], toggleAttribute() {} }
+    const renderer = new BrowserMirror2Renderer(container, async () => {}) as any
+    renderer.frame.contentDocument = h.doc
+    renderer.doc = h.doc
+    renderer.dom.set('root', h.doc)
+    renderer.dom.set('html', h.html)
+    renderer.dom.set('body', h.body)
+    renderer.currentSize = [1338, 575]
+
+    // 1. Pre-captured visible video keeps its background-image start picture across openMirror2RegionSurface
+    //    (stream requested, mirrorRegionMode === 'still') until present() actually draws frame 1 ('video').
+    const visRec = { id: 'v-vis', parent: 'body', kind: 'tile', tag: 'video', size: [400, 300] } as Mirror2Record
+    const visEl = renderer.create(visRec, h.doc) as any
+    visEl.getBoundingClientRect = () => ({ left: 0, top: 28, right: 400, bottom: 328, width: 400, height: 300, x: 0, y: 28 })
+    h.body.append(visEl)
+    renderer.showTile({ node_id: 'v-vis', x: 0, y: 0, width: 400, height: 300, data_base64: 'AAAA' }, visEl, 'blob:vis-start')
+    assert.ok(visEl.style.getPropertyValue('background-image').includes('blob:vis-start'))
+
+    const surface = await openMirror2RegionSurface(visEl, [400, 300], h.owner, () => () => {}, undefined, false)
+    assert.equal(visEl.dataset.mirrorRegionMode, 'still', 'region starts in still mode before first moving frame')
+    assert.ok(visEl.style.getPropertyValue('background-image').includes('blob:vis-start'), 'start picture must stay painted while stream is requested and undrawn')
+
+    surface.present({ width: 400, height: 300 } as HTMLCanvasElement, { x: 0, y: 0, width: 400, height: 300, scale: 1 })
+    assert.equal(visEl.dataset.mirrorRegionMode, 'video', 'mode flips to video only after first frame draws')
+    surface.close(false)
+
+    // 2. Kernel-driven eviction (CLEAR_STILL via tile()) revokes the old video blob immediately, clears background-image,
+    //    and allows a revisited still to paint cleanly again.
+    const offRec = { id: 'v-off', parent: 'body', kind: 'tile', tag: 'video', size: [400, 300] } as Mirror2Record
+    const offEl = renderer.create(offRec, h.doc) as any
+    h.body.append(offEl)
+    renderer.showTile({ node_id: 'v-off', x: 0, y: 0, width: 400, height: 300, data_base64: 'AAAA' }, offEl, 'blob:off-1')
+    assert.ok(offEl.style.getPropertyValue('background-image').includes('blob:off-1'))
+
+    renderer.tile({ node_id: 'v-off', x: 0, y: 0, width: 0, height: 0, data_base64: CLEAR_STILL })
+    assert.deepEqual(revoked, ['blob:off-1'], 'kernel CLEAR_STILL eviction must revoke evicted video blob immediately')
+    assert.equal(offEl.style.getPropertyValue('background-image'), '', 'evicted video still must clear background-image')
+
+    renderer.showTile({ node_id: 'v-off', x: 0, y: 0, width: 400, height: 300, data_base64: 'AAAA' }, offEl, 'blob:off-revisit')
+    assert.ok(offEl.style.getPropertyValue('background-image').includes('blob:off-revisit'), 'revisited video still must paint cleanly after prior eviction')
+  } finally {
+    URL.revokeObjectURL = origRevoke
     h.cleanup()
   }
 })

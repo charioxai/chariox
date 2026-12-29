@@ -81,6 +81,12 @@ export class Mirror2Regions {
     }
     return false;
   }
+  hasPresentedDisplay(stream, regionId) {
+    for (const lease of this.leases.values()) {
+      if (lease.mirror_subscription_id === stream.id && lease.region_id === regionId && lease.isAlive() && lease.hasPresentedDisplay?.()) return true;
+    }
+    return false;
+  }
   endDirectLeases(stream, scrollerId = null) {
     for (const lease of this.leases.values()) {
       if (lease.mirror_subscription_id === stream.id && regionInSubtree(stream, scrollerId, lease.region_id)) lease.endDirectLease?.();
@@ -500,7 +506,7 @@ export class Mirror2Regions {
             return await Promise.race([flushes,timeout]);
           }finally{clearTimeout(timer);}
         },
-        publishCurrent,publishBeside,isSteady:()=>attrStamp()===verifiedAttrSeq&&leaseMoved===verifiedMoved,matchesAnyNode:ids=>{for(const nid of ids)if(nodeAffectsAncestors(stream,nid,ancestorIds))return true;return false;},reconcileBoxes,isScrollPinned:()=>scrollPinned,reconcileScrollBox,markMoved:()=>{leaseMoved++;},hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>{leaseMoved++;scrollPinned=false;display?.endLease?.();},close:retire,
+        publishCurrent,publishBeside,isSteady:()=>attrStamp()===verifiedAttrSeq&&leaseMoved===verifiedMoved,matchesAnyNode:ids=>{for(const nid of ids)if(nodeAffectsAncestors(stream,nid,ancestorIds))return true;return false;},reconcileBoxes,isScrollPinned:()=>scrollPinned,reconcileScrollBox,markMoved:()=>{leaseMoved++;},hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),hasPresentedDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display&&!display.parked&&(display.hasShownFrame===true||(display.hasShownFrame===undefined&&Number(display.sequence)>0))),endDirectLease:()=>{leaseMoved++;scrollPinned=false;display?.endLease?.();},close:retire,
         // Row 1218 / 1127: private isolated-world handle for direct VideoFrame capture of untransformed
         // top-level <video> regions, including viewport/ancestor-clipped intersections >= 16px on each axis.
         // Returns null when composited, cross-frame, or clipped to an unusable sliver (< 16px).

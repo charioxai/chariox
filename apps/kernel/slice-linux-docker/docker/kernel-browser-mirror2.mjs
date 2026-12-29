@@ -449,6 +449,9 @@ function percentDecode(text) {
 export const regionArea = (boxes, {width,height}) => boxes.reduce((sum, { box, ink }) => { const [x, y, w, h] = ink ?? box; return sum + Math.max(0, Math.min(width, x + w) - Math.max(0, x)) * Math.max(0, Math.min(height, y + h) - Math.max(0, y)); }, 0);
 // Opaque regions are stills/region video over the mirrored page; only a viewport they mostly cover is the video's page.
 export const regionOverBudget = (boxes, viewport) => regionArea(boxes, viewport) > 0.6 * viewport.width * viewport.height;
+// Row 2842: bounded pre-capture of near-viewport <video> start pictures and compact budget for start-only stills.
+export const MAX_NEAR_VIDEO_STILLS = 4;
+export const NEAR_VIDEO_STILL_BUDGET = 96 * 1024;
 
 // Compact wire records (pre-order): [idDelta, parentBack, tag | kindCode, attrs | 0, extra].
 // parentBack 0 = the context parent (null for a snapshot root, the op id for
@@ -1649,7 +1652,7 @@ export class Mirror2 {
       stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
-      stream.hasOpaque = false; stream.scrollTilesPending = false;
+      stream.hasOpaque = false; stream.scrollTilesPending = false; stream.videoReadyGen = 0; stream.videoStills?.clear?.();
       stream.pushedDeltas = this.pushedSince(world, stream, tab.document_id); stream.leavingNeedsResync = false; stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); stream.lastFocused = null; stream.hoverScrollEpoch = 0; stream.lastPointer = null;
     }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
@@ -2084,11 +2087,16 @@ export class Mirror2 {
       }
       if (opaqueCount !== null) stream.opaqueCount = opaqueCount;
     }
+    const nextVideoReadyGen = Number.isInteger(source?.video_ready_gen) ? source.video_ready_gen : 0;
+    const videoReadyChanged = !reset && !fallback && nextVideoReadyGen > 0 && nextVideoReadyGen !== (stream.videoReadyGen ?? 0);
+    if (reset || Number.isInteger(source?.video_ready_gen)) stream.videoReadyGen = nextVideoReadyGen;
+    if (videoReadyChanged) stream.tilesPending = true;
     const scrollStill = !reset && !sized && !fallback && (quietDom || !this.recentInput(stream)) && this.scrollTilesDue(stream);
+    const videoReadyStill = videoReadyChanged && !sized && !this.recentInput(stream) && !this.scrollingTiles(stream);
     const dueStill = !reset && !sized && !fallback && !this.recentInput(stream) && this.tilesDue(stream);
-    const still = reset || sized || inputStill || scrollStill || dueStill || (quietDom && !this.recentInput(stream) && !this.scrollingTiles(stream));
+    const still = reset || sized || inputStill || scrollStill || videoReadyStill || dueStill || (quietDom && !this.recentInput(stream) && !this.scrollingTiles(stream));
     assertLiveStream();
-    if (!fallback && !leavingSource) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill);
+    if (!fallback && !leavingSource) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill || videoReadyStill);
     mark('tiles');
     if (await this.host.browser.appTabs?.flushDrafts(tab.target_id)) await this.host.sampleLane(tab).run('sample', () => this.host.save());
     // The page session's navigation events arrive in order with the replies above: a cached document equal to the
@@ -2455,9 +2463,13 @@ export class Mirror2 {
   scrollingTiles(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt < SETTLE_MS; }
   scrollTilesDue(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt >= SETTLE_MS; }
   tilesDue(stream) { return this.scrollTilesDue(stream) || (this.hasUnbackedTiles(stream) || stream.tilesPending) && Date.now() - stream.tilesAt >= TILE_REFRESH_MS && !this.recentInput(stream) && !this.scrollingTiles(stream); }
+  hasPresentedRegion(stream, id) {
+    if (typeof this.regions?.hasPresentedDisplay === 'function') return this.regions.hasPresentedDisplay(stream, id);
+    return Boolean(this.regions?.hasActiveDisplay?.(stream, id));
+  }
   hasUnbackedTiles(stream) {
     if (!stream.tileKeys) return false;
-    for (const id of stream.tileKeys.split(',')) if (id && !this.regions?.hasActiveDisplay?.(stream, id)) return true;
+    for (const id of stream.tileKeys.split(',')) if (id && !this.hasPresentedRegion(stream, id)) return true;
     return false;
   }
   inputTilesWaitMs(stream) {
@@ -3085,14 +3097,16 @@ export class Mirror2 {
     }
     stream.tilesPending = false;
     const scrollMark = stream.movedAt;
-    let boxes = await this.opaqueBoxes(world, stream);
+    const allBoxes = await this.opaqueBoxes(world, stream);
+    const nearVideos = allBoxes.filter(b => b.nearVideo);
+    let boxes = allBoxes.filter(b => !b.nearVideo);
     stream.tileKeys = boxes.map(b => b.id).join(',');
     // Opaque regions over most of the viewport are carried by their region video leases alone (viewport-clipped): their
     // lossless stills would be megabytes ahead of the page copy's handover. Media area never retires the page copy.
     // A lease captures the browser's native window: a headless browser (always on macOS) has none, so the still stays.
     const viewport = this.host.pageSize(tab.tab_id);
     const clearScrollTiles = () => { if (stream.movedAt === scrollMark) stream.scrollTilesPending = false; };
-    if (!boxes.length) { if (reset || force || (still && this.scrollTilesDue(stream))) clearScrollTiles(); return []; }
+    if (!boxes.length && !nearVideos.length) { if (reset || force || (still && this.scrollTilesDue(stream))) clearScrollTiles(); return []; }
     if (!still) return [];
     clearScrollTiles();
     const tileCaptureAt = Date.now();
@@ -3107,24 +3121,61 @@ export class Mirror2 {
     if (reset || !stream.opaqueStills) stream.opaqueStills = new Set();
     // Regions whose viewer still is a real picture (not CLEAR_STILL): a clear readback replaces one only when proven (own.flat).
     if (reset || !stream.realStills) stream.realStills = new Set();
-    // Skip redundant 1 Hz lossless PNG stills for regions already painted by an active live region video display
-    // before checking regionOverBudget so an active video lease never starves stills for other unbacked regions.
-    if (!reset && this.regions?.hasActiveDisplay) boxes = boxes.filter(b => !this.regions.hasActiveDisplay(stream, b.id));
-    if (!boxes.length) return [];
-    // Row 448: the refresh is done even when its leases carry the pixels. Left due, it ended every long poll at once:
-    // a static full-page canvas answered each credit with an empty packet (~1300 a second) and its leases churned.
-    // Only regions with a positive own box can open a region video lease; a 0x0 closed_shadow host paints via its ink still alone.
-    if (this.host.h264 !== false && this.host.chromium?.display && regionOverBudget(boxes.filter(b => b.box[2] > 0 && b.box[3] > 0), viewport)) {
-      boxes = boxes.filter(b => !(b.box[2] > 0 && b.box[3] > 0));
-      if (!boxes.length) return [];
+    // Row 2842: kernel-owned bounded FIFO/LRU of <video> stills so off-screen video stills stay <= MAX_NEAR_VIDEO_STILLS
+    // in lockstep between kernel and viewer (evictions emit CLEAR_STILL so scroll-back always re-captures cleanly).
+    if (reset || !stream.videoStills) stream.videoStills = new Set();
+    const visibleIds = new Set(boxes.map(b => b.id));
+    const currentNearIds = new Set(nearVideos.map(b => b.id));
+    const trackVideoStill = id => {
+      stream.videoStills.delete(id);
+      stream.videoStills.add(id);
+    };
+    const evictOffscreenVideoStills = () => {
+      let offscreenCount = 0;
+      for (const id of stream.videoStills) if (!visibleIds.has(id)) offscreenCount++;
+      while (offscreenCount > MAX_NEAR_VIDEO_STILLS) {
+        let victim = null;
+        for (const cand of stream.videoStills) {
+          if (!visibleIds.has(cand) && !currentNearIds.has(cand)) { victim = cand; break; }
+        }
+        if (!victim) {
+          for (const cand of stream.videoStills) {
+            if (!visibleIds.has(cand)) { victim = cand; break; }
+          }
+        }
+        if (!victim) break;
+        stream.videoStills.delete(victim);
+        stream.tileHashes.delete(victim);
+        stream.realStills.delete(victim);
+        stream.opaqueStills.delete(victim);
+        out.push({ node_id: victim, x: 0, y: 0, width: 0, height: 0, data_base64: CLEAR_STILL });
+        offscreenCount--;
+      }
+    };
+    // Skip redundant 1 Hz stills only once a live region display has actually shown a moving frame,
+    // never merely when the stream was requested before frame 1 is drawn.
+    if (!reset && (this.regions?.hasPresentedDisplay || this.regions?.hasActiveDisplay)) {
+      boxes = boxes.filter(b => !this.hasPresentedRegion(stream, b.id));
     }
+    // Row 448 + Row 2842: when regions exceed regionOverBudget, still allow one compact elementPixels start picture
+    // for an unbacked <video> (!realStills.has(id)) without ever falling through to viewport screenshots.
+    const overBudget = this.host.h264 !== false && this.host.chromium?.display && regionOverBudget(boxes.filter(b => b.box[2] > 0 && b.box[3] > 0), viewport);
+    if (overBudget) {
+      boxes = boxes
+        .filter(b => !(b.box[2] > 0 && b.box[3] > 0) || (b.video && !b.posterOnly && !stream.realStills.has(b.id)))
+        .map(b => (b.box[2] > 0 && b.box[3] > 0 ? { ...b, startOnly: true } : b));
+    }
+    const pendingNear = nearVideos
+      .filter(b => !b.foreign && !slotOf(b.id) && !stream.realStills.has(b.id) && !this.hasPresentedRegion(stream, b.id))
+      .slice(0, MAX_NEAR_VIDEO_STILLS);
+    if (!boxes.length && !pendingNear.length) return [];
     const scale = this.host.scales.get(tab.tab_id) ?? 1, out = [], shots = [];
     // A still that does not fit what is left of the packet's budget, even at the lowest density, follows at the next refresh.
     // T3: each region's own pixels may take an even share of what is left, so the first of two stills over one box (subvysion:
     // a hidden video under the canvas that paints it) cannot leave the one on top at a lower density; a share it leaves unused
     // goes to the regions after it.
     let budget = STILL_PACKET_BYTES;
-    const send = (id, { opaque, ...tile }) => { const digest = createHash('sha256').update(`${tile.x},${tile.y},${tile.width},${tile.height},${tile.data_base64}`).digest('hex'); if (stream.tileHashes.get(id) === digest) return; stream.tileHashes.set(id, digest); budget -= tile.data_base64.length; out.push({ node_id: id, ...tile }); if (opaque === true) stream.opaqueStills.add(id); else stream.opaqueStills.delete(id); if (tile.data_base64 === CLEAR_STILL) stream.realStills.delete(id); else stream.realStills.add(id); };
+    const send = (id, { opaque, ...tile }) => { const digest = createHash('sha256').update(`${tile.x},${tile.y},${tile.width},${tile.height},${tile.data_base64}`).digest('hex'); if (stream.tileHashes.get(id) === digest) return false; stream.tileHashes.set(id, digest); budget -= tile.data_base64.length; out.push({ node_id: id, ...tile }); if (opaque === true) stream.opaqueStills.add(id); else stream.opaqueStills.delete(id); if (tile.data_base64 === CLEAR_STILL) stream.realStills.delete(id); else stream.realStills.add(id); return true; };
     // T3: a region an opaque still covers from above (coveredBy) is never seen: the regions on top take the budget first, and a
     // covered one is skipped while its cover's still in the viewer was proven opaque (opaqueStills); otherwise it is captured.
     const main = boxes.filter(b => !b.foreign && !slotOf(b.id)).map(b => b.id);
@@ -3136,18 +3187,31 @@ export class Mirror2 {
       if (covers[b.id] && stream.opaqueStills.has(covers[b.id])) continue;
       // An unloaded <video poster> without native controls paints only its poster, which the viewer already renders from record.res.
       if (b.posterOnly && !stream.realStills.has(b.id)) continue;
-      const slot = slotOf(b.id), owner = slot ? stream.frameSlots.get(slot)?.child : world, share = Math.floor(budget / (index < uncovered ? uncovered - index : order.length - index));
+      const slot = slotOf(b.id), owner = slot ? stream.frameSlots.get(slot)?.child : world, rawShare = Math.floor(budget / (index < uncovered ? uncovered - index : order.length - index));
+      const share = b.startOnly ? Math.min(rawShare, NEAR_VIDEO_STILL_BUDGET) : rawShare;
+      if (share <= 0) continue;
       const own = b.foreign || !owner ? null : await this.evaluate(owner, `${owner.ref}.elementPixels(${JSON.stringify(slot ? localId(b.id) : b.id)},${scale},${share})`, true).catch(() => null);
       if (!own) stream.opaqueStills.delete(b.id); // no still of its own this time: it proves nothing
       // YM-C1: a transformed, faded or stacked canvas whose own pixels read clear shows the page through it: a transparent
       // still replaces the viewer's placeholder (its screenshot would hold its compositing, applied again by the mirror).
-      if (own?.clear) { if (b.distorted && b.distorted !== 'canvas') { if (own.flat || !stream.realStills.has(b.id)) send(b.id, { x: 0, y: 0, width: b.box[2], height: b.box[3], data_base64: CLEAR_STILL }); } else shots.push(b); }
-      else if (own) send(b.id, own);
+      if (own?.clear) { if (b.distorted && b.distorted !== 'canvas') { if (own.flat || !stream.realStills.has(b.id)) send(b.id, { x: 0, y: 0, width: b.box[2], height: b.box[3], data_base64: CLEAR_STILL }); } else if (!b.startOnly) shots.push(b); }
+      else if (own) { if (send(b.id, own) && b.video) trackVideoStill(b.id); }
       // A distorted region's screenshot already holds its compositing: as the element's background the mirrored DOM
       // would apply the transform/opacity again, so such a region carries no still (its video lease shows it).
       // The canvas marker only selects video placement; its untransformed PNG fallback remains valid.
-      else if (!b.distorted || b.distorted === 'canvas') shots.push(b);
+      else if (!b.startOnly && (!b.distorted || b.distorted === 'canvas')) shots.push(b);
     }
+    if (pendingNear.length && budget > 0) {
+      for (let i = 0; i < pendingNear.length && budget > 0; i++) {
+        const b = pendingNear[i];
+        const share = Math.min(Math.floor(budget / (pendingNear.length - i)), NEAR_VIDEO_STILL_BUDGET);
+        if (share <= 0) break;
+        const own = await this.evaluate(world, `${world.ref}.elementPixels(${JSON.stringify(b.id)},${scale},${share})`, true).catch(() => null);
+        if (!own || own.clear) continue;
+        if (send(b.id, own)) trackVideoStill(b.id);
+      }
+    }
+    evictOffscreenVideoStills();
     if (!shots.length) return out;
     // Do not block initial reset DOM delivery on a slow CDP viewport screenshot crop when a live display is present;
     // capture the crop on the immediately following credit once the page copy is already painted.

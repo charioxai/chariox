@@ -4429,6 +4429,17 @@ export class BrowserMirror2Renderer {
   private tile(tile: Mirror2Tile): void {
     const element = this.dom.get(tile.node_id) as HTMLElement | undefined; if (!element) return
     const shown = this.tileUrls.get(tile.node_id), shownBox = this.tileBoxes.get(tile.node_id)
+    const record = this.records.get(tile.node_id)
+    // Row 2842: kernel-driven eviction of an off-screen <video> still (CLEAR_STILL) immediately frees its blob
+    // and clears its background-image so viewer and kernel stay in exact lockstep.
+    if (tile.data_base64 === CLEAR_STILL && record?.kind === 'tile' && record.tag === 'video') {
+      if (shown?.startsWith('blob:')) URL.revokeObjectURL(shown)
+      const under = this.tileUnder.get(tile.node_id)
+      if (under?.url.startsWith('blob:')) URL.revokeObjectURL(under.url)
+      this.tileUrls.delete(tile.node_id); this.tileBoxes.delete(tile.node_id); this.clearTiles.delete(tile.node_id); this.tileTurns.delete(tile.node_id); this.tileUnder.delete(tile.node_id)
+      this.restoreAuthored(record, element)
+      return
+    }
     // The sandbox paints a canvas through its CSS background. A small first
     // still can paint without a blob fetch. Canonicalize before putting it in CSS.
     const url = !shown && element.localName === 'canvas' && tile.data_base64.length <= BULK_ACK_BYTES

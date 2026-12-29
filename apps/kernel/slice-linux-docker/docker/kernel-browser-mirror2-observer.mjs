@@ -1128,6 +1128,14 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }
         // Row 486: media events do not bubble; the capture listener sees play, pause and end of every mirrored element.
         for (const type of ['playing', 'pause', 'ended', 'emptied']) listen(type, wake);
+        // Row 2842: wake once when a near-viewport or visible <video> finishes decoding its first frame.
+        listen('loadeddata', event => {
+          const target = event?.target;
+          if (window === window.top && target?.namespaceURI === HTML && target.localName === 'video' && mirrored(target) && isReadyNearVideo(target)) {
+            videoReadyGen++;
+            wake();
+          }
+        });
         listen('scroll', event => { lastInputAt = performance.now(); const target = event.target; if (target === document || target === document.documentElement) { cachedScroll = [scrollX, scrollY]; noteRootScroll(); } recordScrollTarget(target); const scrollTarget = target.nodeType === 9 ? (target === document ? document.documentElement : target) : (target.ownerDocument && target.ownerDocument !== document && target === target.ownerDocument.documentElement ? target.ownerDocument : target); dirty.scroll.add(scrollTarget); wake(); });
         // A fragment navigation moves `:target` (the header, or a frame document's fragment op).
         if (root.nodeType === 9) {
@@ -2622,6 +2630,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // Row 486: whether a mirrored video or audio element is playing (not paused or ended, with data to play, muted or not).
     // The viewer keeps such a Tab warm. A video or audio is an opaque tile, so only those are looked at.
     let reportedPlaying = false;
+    let videoReadyGen = 0, reportedVideoReadyGen = 0;
     const mediaPlaying = () => { for (const id of opaque) { const node = nodes.get(id); if (node?.isConnected && node.namespaceURI === HTML && (node.localName === 'video' || node.localName === 'audio') && !node.paused && !node.ended && node.readyState > 2) return true; } return false; };
     // The room the page's own scrollbar takes beside each document, measured, and the axes whose bar the page itself hides. The
     // viewer gives its copy exactly this room; a document that was never named has neither.
@@ -2875,7 +2884,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const complete = () => continuation === null && document.readyState === 'complete';
     const header = (skipScrollLayout = false, deferFocusVisible = false) => {
       const { focused, focus_visible, selection, range } = focusState(deferFocusVisible); reported = JSON.stringify([focused, focus_visible, selection, range]);
-      reportedComplete = complete(); const font_failures = fontFailures(); reportedFonts = JSON.stringify(font_failures); reportedPlaying = mediaPlaying();
+      reportedComplete = complete(); const font_failures = fontFailures(); reportedFonts = JSON.stringify(font_failures); reportedPlaying = mediaPlaying(); reportedVideoReadyGen = videoReadyGen;
       const blockingSheets = blockingSheetsPending();
       reportedBlockingSheets = blockingSheets;
       const pendingImports = importsPending();
@@ -2890,7 +2899,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }
         return count;
       };
-      return { title: document.title, snapshot_complete: reportedComplete, ...(viewportFirst ? { snapshot_viewport_complete: viewportComplete } : {}), ...(blockingSheets ? { blocking_sheets: true } : {}), ...(pendingImports ? { pending_imports: true } : {}), font_failures, scroll: cachedScroll, focused, focus_visible, selection, fragment: fragmentOf(document), revision, opaque: opaque.size > 0, opaque_count: activeOpaqueCount(), closed_candidates: closedTodo.size > 0, full_pending: fullSheets.size, media_playing: reportedPlaying };
+      return { title: document.title, snapshot_complete: reportedComplete, ...(viewportFirst ? { snapshot_viewport_complete: viewportComplete } : {}), ...(blockingSheets ? { blocking_sheets: true } : {}), ...(pendingImports ? { pending_imports: true } : {}), font_failures, scroll: cachedScroll, focused, focus_visible, selection, fragment: fragmentOf(document), revision, opaque: opaque.size > 0, opaque_count: activeOpaqueCount(), closed_candidates: closedTodo.size > 0, full_pending: fullSheets.size, media_playing: reportedPlaying, ...(videoReadyGen > 0 ? { video_ready_gen: videoReadyGen } : {}) };
     };
     // The next pruned sheet's full text, while its node still has that text (a changed sheet already sent its own).
     const fullSheet = () => { for (const [id, text] of fullSheets) { fullSheets.delete(id); if (styleNodes.get(id)?.text === text) return { id, css: text }; } return null; };
@@ -3304,17 +3313,50 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return false;
     };
+    const NEAR_VIDEO_VIEWPORTS = 1.25;
+    const MAX_NEAR_VIDEO_STILLS = 4;
+    const nearVideoBounds = rect => {
+      const [x, y, width, height] = rect;
+      if (!(width > 0 && height > 0)) return -1;
+      const nearY = Math.max(200, Math.round(innerHeight * NEAR_VIDEO_VIEWPORTS));
+      const nearX = Math.max(200, Math.round(innerWidth * 0.5));
+      if (!(x < innerWidth + nearX && x + width > -nearX && y < innerHeight + nearY && y + height > -nearY)) return -1;
+      const dx = Math.max(0, -x - width, x - innerWidth);
+      const dy = Math.max(0, -y - height, y - innerHeight);
+      return Math.hypot(dx, dy);
+    };
+    const isReadyNearVideo = node => {
+      if (!node?.isConnected || node.namespaceURI !== HTML || node.localName !== 'video') return false;
+      if (node.readyState < 2 || !(node.videoWidth > 0 && node.videoHeight > 0)) return false;
+      if (invisible(node) || fullscreenOccluded(node)) return false;
+      if (Boolean(posterKey(node)) && node.paused && node.currentTime === 0) return false;
+      return nearVideoBounds(topBox(node)) >= 0;
+    };
     // Opaque regions visible now, in top-level viewport CSS pixels. A closed root's region also gives the box its content
-    // paints (ink), which its still covers.
+    // paints (ink), which its still covers. Also reports at most MAX_NEAR_VIDEO_STILLS nearest off-screen <video> tiles
+    // within NEAR_VIDEO_VIEWPORTS that already hold a decoded frame (readyState >= 2), tagged `nearVideo: true`.
     const opaqueBoxes = () => {
-      const out = [];
+      const out = [], nearVideos = [];
       for (const id of opaque) {
         const node = nodes.get(id);
         if (!node?.isConnected || kindOf.get(id) !== 'tile' && !foreign.has(id)) continue;
         if (fullscreenOccluded(node)) continue;
         const own = topBox(node), ink = closedInk(node, own), [x, y, width, height] = ink ?? own;
         const posterOnly = node.namespaceURI === HTML && node.localName === 'video' && node.readyState < 2 && !node.controls && Boolean(posterKey(node));
-        if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) { const cause = distorted(node), video = !cause && !posterOnly && node.namespaceURI === HTML && node.localName === 'video'; out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(video ? { video: true } : {}) }); }
+        if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) {
+          const cause = distorted(node), video = !cause && !posterOnly && node.namespaceURI === HTML && node.localName === 'video';
+          out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(video ? { video: true } : {}) });
+        } else if (window === window.top && !foreign.has(id) && node.namespaceURI === HTML && node.localName === 'video' && node.readyState >= 2 && node.videoWidth > 0 && node.videoHeight > 0 && !invisible(node) && !(Boolean(posterKey(node)) && node.paused && node.currentTime === 0)) {
+          const dist = nearVideoBounds(own);
+          if (dist >= 0) {
+            const cause = distorted(node);
+            nearVideos.push({ dist, entry: { id, box: own, view: [innerWidth, innerHeight], video: true, nearVideo: true, ...(cause ? { distorted: cause, tag: node.localName } : {}) } });
+          }
+        }
+      }
+      if (nearVideos.length) {
+        nearVideos.sort((a, b) => a.dist - b.dist);
+        for (const item of nearVideos.slice(0, MAX_NEAR_VIDEO_STILLS)) out.push(item.entry);
       }
       return out;
     };
@@ -4465,7 +4507,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       return continuation.hasInBand?.() ?? true;
     };
     // Credit long-poll: resolves on the next page change (or the bound).
-    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || (reportedBlockingSheets && !blockingSheetsPending()) || (reportedPendingImports && !importsPending()) || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuationDue()) || deferred.size > 0 || (records.length > 0 && !frameCoalescing()) || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
+    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || videoReadyGen !== reportedVideoReadyGen || complete() !== reportedComplete || (reportedBlockingSheets && !blockingSheetsPending()) || (reportedPendingImports && !importsPending()) || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuationDue()) || deferred.size > 0 || (records.length > 0 && !frameCoalescing()) || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
     // Credit long-poll. The delta is taken in the wake microtask, right after our
     // capture-phase listener or MutationObserver callback, so an echo does not
     // wait for the page's own handlers to finish their task. Non-input DOM mutations
