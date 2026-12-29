@@ -1052,6 +1052,7 @@ pub async fn start_publication_runtime_claimed(
         port,
         no_ingress,
         caller_claims_config.as_deref(),
+        auth_token_file.as_deref(),
     )
     .await
     {
@@ -1457,6 +1458,7 @@ pub async fn wait_for_publication_runtime_start(
     port: u16,
     no_ingress: bool,
     caller_claims_config: Option<&Path>,
+    auth_token_file: Option<&Path>,
 ) -> Result<(), String> {
     let deadline = Instant::now() + PUBLICATION_RUNTIME_START_TIMEOUT;
     loop {
@@ -1470,13 +1472,14 @@ pub async fn wait_for_publication_runtime_start(
                 stderr_suffix(&stderr),
             ));
         }
-        // A gateway with no ingress listens for nothing: it has started once it
-        // consumed its caller-claims config (a Cloud deployment's), which the
-        // kernel must not remove before.
+        // The child consumes one-shot startup files (local kernel auth token and, for Cloud
+        // deployments, caller-claims config) before becoming ready; the kernel must never delete
+        // them before the child has read and unlinked them.
+        let auth_consumed = auth_token_file.is_none_or(|path| !path.exists());
         let ready = if no_ingress {
-            caller_claims_config.is_none_or(|path| !path.exists())
+            caller_claims_config.is_none_or(|path| !path.exists()) && auth_consumed
         } else {
-            TcpStream::connect((host, port)).is_ok()
+            TcpStream::connect((host, port)).is_ok() && auth_consumed
         };
         if ready {
             return Ok(());
@@ -1485,7 +1488,7 @@ pub async fn wait_for_publication_runtime_start(
             let _ = child.kill().await;
             let stderr = publication_runtime_stderr(child).await;
             let waited_for = if no_ingress {
-                "read its deployment config".to_string()
+                "read its startup credentials and config".to_string()
             } else {
                 format!("listen on {host}:{port}")
             };

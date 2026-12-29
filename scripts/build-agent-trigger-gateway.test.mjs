@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -121,4 +121,49 @@ test('row 2411 & row 3009: build-agent-trigger-gateway ships both self-contained
   runPub.stdin.end();
   const exitCode = await new Promise((resolveCode) => runPub.once('close', resolveCode));
   assert.equal(exitCode, 0, 'closing parent stdin pipe must stop the packed server cleanly');
+
+  // Verify the real packed server consumes and unlinks a 0600 one-shot local auth token file at startup
+  // (as required for schedule-only/event-based publications before wait_for_publication_runtime_start completes).
+  const authTokenPath = join(scratch, 'chariox-workflow-publication-auth.token');
+  await writeFile(authTokenPath, 'packed-one-shot-local-token\n', { mode: 0o600 });
+  await chmod(authTokenPath, 0o600);
+  const authPort = await reserveLoopbackPort();
+  const runAuthPub = spawn(process.execPath, [relativeInvocation], {
+    cwd: emptyWorkdir,
+    env: {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      HOST: '127.0.0.1',
+      PORT: String(authPort),
+      CHARIOX_KERNEL_URL: 'ws://127.0.0.1:1',
+      CHARIOX_KERNEL_LOCAL_AUTH_TOKEN_FILE: authTokenPath,
+      CHARIOX_PUBLICATION_SESSION_ID: 'sess-packed-auth',
+      CHARIOX_PUBLICATION_WORKFLOW: 'wf-packed-auth',
+      CHARIOX_PUBLICATION_ENDPOINT: 'ep-packed-auth',
+      CHARIOX_PUBLICATION_EXIT_ON_STDIN_CLOSE: '1',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  context.after(() => {
+    try { runAuthPub.stdin.end(); } catch {}
+    try { runAuthPub.kill('SIGTERM'); } catch {}
+  });
+  const authStderr = [];
+  runAuthPub.stderr.on('data', (chunk) => authStderr.push(chunk));
+  let tokenConsumed = false;
+  const authDeadline = Date.now() + 10_000;
+  while (Date.now() < authDeadline) {
+    if (runAuthPub.exitCode !== null) {
+      assert.fail(`packed workflow publication server exited before consuming auth token (${runAuthPub.exitCode}): ${Buffer.concat(authStderr).toString('utf8')}`);
+    }
+    const stillExists = await stat(authTokenPath).then(() => true, () => false);
+    if (!stillExists) {
+      tokenConsumed = true;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.ok(tokenConsumed, `packed server did not consume one-shot auth token file: ${Buffer.concat(authStderr).toString('utf8')}`);
+  runAuthPub.stdin.end();
+  const authExitCode = await new Promise((resolveCode) => runAuthPub.once('close', resolveCode));
+  assert.equal(authExitCode, 0, 'closing parent stdin pipe must stop the authenticated packed server cleanly');
 });

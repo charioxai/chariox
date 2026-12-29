@@ -5,7 +5,7 @@
 // authenticated WebSocket upgrade to `CHARIOX_KERNEL_URL`) and exits cleanly
 // when the parent's stdin pipe closes.
 import { randomBytes } from 'node:crypto';
-import { readFileSync, statSync, unlinkSync } from 'node:fs';
+import { readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createConnection } from 'node:net';
 
@@ -14,7 +14,7 @@ const port = Number(process.env.PORT);
 const sessionId = process.env.CHARIOX_PUBLICATION_SESSION_ID;
 const publicationId = process.env.CHARIOX_PUBLICATION_ID;
 const kernelUrl = process.env.CHARIOX_KERNEL_URL;
-if (!Number.isInteger(port) || port < 1 || port > 65535 || !sessionId || !publicationId || !kernelUrl) {
+if (!Number.isInteger(port) || port < 0 || port > 65535 || !sessionId || !publicationId || !kernelUrl) {
   process.stderr.write('missing required workflow-publication environment variables\n');
   process.exit(2);
 }
@@ -23,6 +23,11 @@ if (process.env.CHARIOX_PUBLICATION_EXIT_ON_STDIN_CLOSE === '1') {
   process.stdin.resume();
   process.stdin.once('end', () => process.exit(0));
   process.stdin.once('close', () => process.exit(0));
+}
+
+const delayMs = Number(process.env.CHARIOX_TEST_AUTH_DELAY_MS ?? '0');
+if (delayMs > 0) {
+  await new Promise((resolve) => setTimeout(resolve, delayMs));
 }
 
 const tokenPath = process.env.CHARIOX_KERNEL_LOCAL_AUTH_TOKEN_FILE;
@@ -55,16 +60,23 @@ if (tokenPath) {
       resolve();
     });
   });
+  if (process.env.CHARIOX_TEST_AUTH_OK_MARKER) {
+    writeFileSync(process.env.CHARIOX_TEST_AUTH_OK_MARKER, 'ok\n');
+  }
 }
 
-const server = createServer((req, res) => {
-  if (req.url === '/health') {
-    const body = Buffer.from(JSON.stringify({ status: 'ok', publication_id: publicationId }), 'utf8');
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': body.length, Connection: 'close' });
-    res.end(body);
-    return;
-  }
-  res.writeHead(404, { Connection: 'close' });
-  res.end();
-});
-server.listen(port, host);
+if (port === 0) {
+  setInterval(() => {}, 60_000);
+} else {
+  const server = createServer((req, res) => {
+    if (req.url === '/health') {
+      const body = Buffer.from(JSON.stringify({ status: 'ok', publication_id: publicationId }), 'utf8');
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': body.length, Connection: 'close' });
+      res.end(body);
+      return;
+    }
+    res.writeHead(404, { Connection: 'close' });
+    res.end();
+  });
+  server.listen(port, host);
+}

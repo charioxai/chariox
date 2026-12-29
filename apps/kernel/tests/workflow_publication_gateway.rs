@@ -327,3 +327,158 @@ fn missing_workflow_publication_gateway_returns_one_plain_sentence() {
     );
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn release_layout_starts_schedule_only_publication_and_waits_for_auth_token_consumption() {
+    let scratch = std::env::temp_dir().join(format!("wpg-sched-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    for directory in ["bin", "codex-home", "record"] {
+        std::fs::create_dir_all(scratch.join(directory)).unwrap();
+    }
+    let installed_kernel = install_kernel_layout(&scratch, true);
+    let auth_marker = scratch.join("auth-ok");
+    std::fs::write(scratch.join("fake_codex.py"), FAKE_CODEX).unwrap();
+    write_executable(
+        &scratch.join("bin/codex"),
+        &format!(
+            "#!/bin/sh\nexec python3 {} \"$@\"\n",
+            scratch.join("fake_codex.py").display()
+        ),
+    );
+    let node_dirs = node_path(&scratch);
+    let path_with_node = std::env::join_paths(
+        std::iter::once(scratch.join("bin")).chain(std::env::split_paths(&node_dirs)),
+    )
+    .unwrap();
+    let kernel = real_kernel::start_binary(
+        &installed_kernel,
+        &scratch,
+        &[
+            ("PATH", path_with_node),
+            ("CHARIOX_CODEX_BIN", scratch.join("bin/codex").into()),
+            ("CHARIOX_FAKE_CODEX_RECORD", scratch.join("record").into()),
+            ("CODEX_HOME", scratch.join("codex-home").into()),
+            ("CHARIOX_TEST_AUTH_DELAY_MS", "250".into()),
+            ("CHARIOX_TEST_AUTH_OK_MARKER", auth_marker.clone().into()),
+        ],
+        None,
+    );
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut socket = connect(&kernel).await;
+            let session_id = create_session(&mut socket, &scratch).await;
+            let spawned = request(
+                &mut socket,
+                json!({"SpawnAgent": {"session_id": session_id, "alias": "worker",
+                    "provider": "codex", "model": "gpt-6-luna", "effort": "low",
+                    "worktree_id": null, "no_subscribe": true}}),
+            )
+            .await
+            .unwrap();
+            let agent_id = spawned["AgentSpawned"]["agent"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let created_workflow = request(
+                &mut socket,
+                json!({"CreateWorkflow": {"session_id": session_id, "alias": "sched-flow"}}),
+            )
+            .await
+            .unwrap();
+            let workflow_id = created_workflow["WorkflowCreated"]["workflow"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let added_node = request(
+                &mut socket,
+                json!({"AddWorkflowNode": {"session_id": session_id, "workflow_ref": workflow_id, "agent_id": agent_id}}),
+            )
+            .await
+            .unwrap();
+            let node_id = added_node["WorkflowNodeAdded"]["node"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let created_endpoint = request(
+                &mut socket,
+                json!({"CreateWorkflowEndpoint": {"session_id": session_id, "workflow_ref": workflow_id, "entry_node_id": node_id, "alias": "entry"}}),
+            )
+            .await
+            .unwrap();
+            let endpoint_id = created_endpoint["WorkflowEndpointCreated"]["endpoint"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            request(
+                &mut socket,
+                json!({"CreateWorkflowSchedule": {
+                    "session_id": session_id,
+                    "workflow_ref": workflow_id,
+                    "endpoint_ref": endpoint_id,
+                    "queue_ref": "default",
+                    "trigger": {"kind": "interval", "every_seconds": 300},
+                    "invocation_prompt": "scheduled prompt",
+                    "overlap_policy": "skip"
+                }}),
+            )
+            .await
+            .expect("schedule should be created");
+            let created_pub = request(
+                &mut socket,
+                json!({"CreateWorkflowPublication": {
+                    "session_id": session_id,
+                    "workflow_ref": workflow_id,
+                    "endpoint_ref": endpoint_id,
+                    "queue_ref": "default",
+                    "alias": "scheduled",
+                    "kind": "schedule_only"
+                }}),
+            )
+            .await
+            .expect("schedule_only publication should be created");
+            let publication_id = created_pub["WorkflowPublicationCreated"]["publication"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            request(
+                &mut socket,
+                json!({"ControlWorkflowPublicationRuntime": {
+                    "session_id": session_id,
+                    "publication_ref": publication_id,
+                    "action": "start",
+                    "host": "127.0.0.1"
+                }}),
+            )
+            .await
+            .expect("starting schedule_only publication must wait for auth token consumption");
+
+            // Give the child a brief beat after unlinking the token file to finish its WS auth check.
+            for _ in 0..20 {
+                if auth_marker.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(
+                auth_marker.exists(),
+                "no-ingress publication gateway must read the one-shot auth file before the kernel removes it"
+            );
+
+            request(
+                &mut socket,
+                json!({"ControlWorkflowPublicationRuntime": {
+                    "session_id": session_id,
+                    "publication_ref": publication_id,
+                    "action": "stop"
+                }}),
+            )
+            .await
+            .expect("stopping schedule_only publication must succeed");
+        });
+    let _ = std::fs::remove_dir_all(&scratch);
+}

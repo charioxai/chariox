@@ -456,9 +456,16 @@ async fn an_ingressless_gateway_starts_once_it_consumed_its_caller_claims_config
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("gateway");
-    super::wait_for_publication_runtime_start(&mut child, "127.0.0.1", 0, true, Some(&config))
-        .await
-        .expect("started once the config is consumed");
+    super::wait_for_publication_runtime_start(
+        &mut child,
+        "127.0.0.1",
+        0,
+        true,
+        Some(&config),
+        None,
+    )
+    .await
+    .expect("started once the config is consumed");
     assert!(!config.exists());
     let _ = child.kill().await;
 
@@ -470,12 +477,75 @@ async fn an_ingressless_gateway_starts_once_it_consumed_its_caller_claims_config
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("gateway");
-    let error =
-        super::wait_for_publication_runtime_start(&mut child, "127.0.0.1", 0, true, Some(&config))
-            .await
-            .expect_err("exited before starting");
+    let error = super::wait_for_publication_runtime_start(
+        &mut child,
+        "127.0.0.1",
+        0,
+        true,
+        Some(&config),
+        None,
+    )
+    .await
+    .expect_err("exited before starting");
     assert!(error.contains("exited before becoming ready"), "{error}");
     assert!(error.contains("no deployment config"), "{error}");
+}
+
+#[tokio::test]
+async fn no_ingress_gateway_waits_for_auth_token_consumption_before_reporting_started() {
+    let auth_token = std::env::temp_dir().join(format!(
+        "chariox-no-ingress-auth-{}.token",
+        std::process::id()
+    ));
+    struct Cleanup<'a>(&'a Path);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(self.0);
+        }
+    }
+    let _cleanup = Cleanup(&auth_token);
+    fs::write(&auth_token, "secret-token\n").expect("auth token");
+    let mut child = crate::process_spawn::async_command("sh")
+        .arg("-c")
+        .arg(format!("sleep 0.25; rm {}; sleep 5", auth_token.display()))
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("gateway");
+    super::wait_for_publication_runtime_start(
+        &mut child,
+        "127.0.0.1",
+        0,
+        true,
+        None,
+        Some(&auth_token),
+    )
+    .await
+    .expect("started only after auth token file is consumed");
+    assert!(!auth_token.exists());
+    let _ = child.kill().await;
+
+    fs::write(&auth_token, "secret-token\n").expect("auth token");
+    let mut child = crate::process_spawn::async_command("sh")
+        .arg("-c")
+        .arg("echo failed before reading auth token >&2; exit 1")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("gateway");
+    let error = super::wait_for_publication_runtime_start(
+        &mut child,
+        "127.0.0.1",
+        0,
+        true,
+        None,
+        Some(&auth_token),
+    )
+    .await
+    .expect_err("exited before consuming auth token");
+    assert!(error.contains("exited before becoming ready"), "{error}");
+    assert!(
+        error.contains("failed before reading auth token"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
