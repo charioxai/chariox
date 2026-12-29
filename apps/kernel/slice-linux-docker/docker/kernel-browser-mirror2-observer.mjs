@@ -1105,7 +1105,35 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const timed = new Set();
     const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
-    const dispose = () => { cancelFrameWake(); clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); blockingWaitCancel?.(); blockingWaitCancel = null; importWaitCancel?.(); importWaitCancel = null; clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; snapshotted = false; wakeWaiters(); return true; };
+    // Row 3080: while a streaming HTML document stays in readyState === 'loading', Chrome switches to it
+    // once first-contentful-paint fires; mirror that signal without ever switching to an unpainted white page.
+    let fcpPainted = false, paintObserver = null;
+    const hasFirstContentfulPaint = () => {
+      if (fcpPainted) return true;
+      try {
+        if (performance?.getEntriesByType?.('paint')?.some(entry => entry.name === 'first-contentful-paint')) {
+          fcpPainted = true;
+          paintObserver?.disconnect();
+          paintObserver = null;
+          return true;
+        }
+      } catch {}
+      return false;
+    };
+    if (window === window.top) {
+      try {
+        paintObserver = new PerformanceObserver(list => {
+          if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) {
+            fcpPainted = true;
+            paintObserver?.disconnect();
+            paintObserver = null;
+            if (viewportFirst && !viewportComplete) wake();
+          }
+        });
+        paintObserver.observe({ type: 'paint', buffered: true });
+      } catch {}
+    }
+    const dispose = () => { cancelFrameWake(); clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); paintObserver?.disconnect(); paintObserver = null; fcpPainted = false; listening.abort(); blockingWaitCancel?.(); blockingWaitCancel = null; importWaitCancel?.(); importWaitCancel = null; clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; snapshotted = false; wakeWaiters(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
@@ -2881,7 +2909,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const pendingImports = importsPending();
       reportedPendingImports = pendingImports;
       if (!skipScrollLayout) cachedScroll = [scrollX, scrollY];
-      if (viewportFirst && !viewportComplete && document.readyState !== 'loading' && !blockingSheets && !pendingImports && (deferral ? deferral.walked && !continuation?.hasInStack?.() : continuation === null)) viewportComplete = true;
+      const loadingPainted = document.readyState !== 'loading' || (hasFirstContentfulPaint() && records.length === 0);
+      if (viewportFirst && !viewportComplete && loadingPainted && !blockingSheets && !pendingImports && (deferral ? deferral.walked && !continuation?.hasInStack?.() : continuation === null)) viewportComplete = true;
       const activeOpaqueCount = () => {
         let count = 0;
         for (const id of opaque) {
@@ -4464,8 +4493,12 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (activeEl && !mirrored(activeEl) && continuation.promoteNode?.(activeEl)) return true;
       return continuation.hasInBand?.() ?? true;
     };
+    const viewportCompleteReady = () => viewportFirst && !viewportComplete
+      && (document.readyState !== 'loading' || (hasFirstContentfulPaint() && (records.length === 0 || !frameCoalescing())))
+      && !blockingSheetsPending() && !importsPending()
+      && (deferral ? deferral.walked && !continuation?.hasInStack?.() : continuation === null);
     // Credit long-poll: resolves on the next page change (or the bound).
-    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || (reportedBlockingSheets && !blockingSheetsPending()) || (reportedPendingImports && !importsPending()) || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuationDue()) || deferred.size > 0 || (records.length > 0 && !frameCoalescing()) || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
+    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || viewportCompleteReady() || (reportedBlockingSheets && !blockingSheetsPending()) || (reportedPendingImports && !importsPending()) || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuationDue()) || deferred.size > 0 || (records.length > 0 && !frameCoalescing()) || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
     // Credit long-poll. The delta is taken in the wake microtask, right after our
     // capture-phase listener or MutationObserver callback, so an echo does not
     // wait for the page's own handlers to finish their task. Non-input DOM mutations
