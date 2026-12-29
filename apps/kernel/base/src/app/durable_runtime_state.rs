@@ -893,6 +893,22 @@ impl DaemonApp {
             .into_iter()
             .map(|settlement| (settlement.session_id, settlement.agent_id))
             .collect::<BTreeSet<_>>();
+        let waiting_agents = self
+            .durable_state
+            .agent_tasks(None, None)?
+            .into_iter()
+            .filter(|task| {
+                task.state == crate::durable_state::agent_lifecycle::ExecutionState::Waiting
+            })
+            .map(|task| (task.room_id, task.agent_id))
+            .collect::<BTreeSet<_>>();
+        let stopped_deadline_agents = self
+            .durable_state
+            .agent_deadlines()?
+            .into_iter()
+            .filter(|deadline| deadline.stopped_at_ms.is_some())
+            .map(|deadline| (deadline.session_id, deadline.agent_id))
+            .collect::<BTreeSet<_>>();
         let sessions = self.sessions.read().store().list();
         let mut owned_candidates = Vec::new();
         for session in &sessions {
@@ -905,7 +921,11 @@ impl DaemonApp {
                     continue;
                 }
                 let key = (session_id.to_string(), agent.id().to_string());
-                if held_agents.contains(&key) || pending_remote_agents.contains(&key) {
+                if held_agents.contains(&key)
+                    || pending_remote_agents.contains(&key)
+                    || waiting_agents.contains(&key)
+                    || stopped_deadline_agents.contains(&key)
+                {
                     continue;
                 }
                 owned_candidates.push(key);
@@ -1979,6 +1999,8 @@ mod tests {
         let agent_started_again = named_agent("agent-started-again");
         let mut agent_archived_failed = named_agent("agent-archived-failed");
         agent_archived_failed.set_archived(true);
+        let agent_waiting_after_fail = named_agent("agent-waiting-after-fail");
+        let agent_deadline_ended_after_fail = named_agent("agent-deadline-ended-after-fail");
         let agent_idle = named_agent("agent-idle");
         session.set_focused_agent(Some(agent_failed.id().to_string()));
         let session_id = session.id().to_string();
@@ -2010,6 +2032,8 @@ mod tests {
                 &agent_cancelled,
                 &agent_started_again,
                 &agent_archived_failed,
+                &agent_waiting_after_fail,
+                &agent_deadline_ended_after_fail,
                 &agent_idle,
             ] {
                 app.durable_state_store()
@@ -2106,6 +2130,85 @@ mod tests {
                 "failed",
                 None,
             );
+            // Yielded turn whose provider run ended in failure while its task stays Waiting.
+            app.durable_state_store()
+                .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+                    owner: crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
+                    room: session_id.clone(),
+                    agent: "agent-waiting-after-fail".to_string(),
+                    prompt: "prompt-wait-1".to_string(),
+                    run: Some("run-6".to_string()),
+                    now: 100,
+                })
+                .expect("waiting task should begin");
+            app.durable_state_store()
+                .agent_lifecycle(
+                    crate::durable_state::agent_lifecycle::Operation::Subscribe {
+                        task: "prompt-wait-1".to_string(),
+                        prompt: "prompt-wait-1".to_string(),
+                        registration: crate::durable_state::agent_lifecycle::Registration {
+                            id: "reg-wait-1".to_string(),
+                            task_id: "prompt-wait-1".to_string(),
+                            source_id: "timer-wait-1".to_string(),
+                            obligation_id: None,
+                            source_cursor: 0,
+                            live: true,
+                            peer: false,
+                        },
+                    },
+                )
+                .expect("waiting registration should subscribe");
+            app.durable_state_store()
+                .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Yield {
+                    task: "prompt-wait-1".to_string(),
+                    prompt: "prompt-wait-1".to_string(),
+                    registrations: vec!["reg-wait-1".to_string()],
+                    cursor: 0,
+                    deadline: Some(9_999_999_999_999),
+                    reason: "waiting on timer".to_string(),
+                    now: 200,
+                })
+                .expect("waiting task should yield");
+            history.record_prompt_settlement(
+                false,
+                &session_id,
+                "agent-waiting-after-fail",
+                "prompt-wait-1",
+                Some("run-6"),
+                1_000,
+                "failed",
+                None,
+            );
+            // Failed turn whose agent was subsequently stopped by its deadline.
+            history.record_prompt_settlement(
+                false,
+                &session_id,
+                "agent-deadline-ended-after-fail",
+                "prompt-dl-1",
+                Some("run-7"),
+                1_000,
+                "failed",
+                None,
+            );
+            app.durable_state_store()
+                .agent_lifecycle(
+                    crate::durable_state::agent_lifecycle::Operation::SetDeadline {
+                        room: session_id.clone(),
+                        agent: "agent-deadline-ended-after-fail".to_string(),
+                        deadline: Some(500),
+                    },
+                )
+                .expect("deadline should arm");
+            app.durable_state_store()
+                .agent_lifecycle(
+                    crate::durable_state::agent_lifecycle::Operation::ReachDeadline {
+                        room: session_id.clone(),
+                        agent: "agent-deadline-ended-after-fail".to_string(),
+                        now: 1_500,
+                        stopped: true,
+                    },
+                )
+                .expect("deadline should mark stopped");
             event_seq_before = app
                 .durable_state_store()
                 .latest_event_sequence()
@@ -2154,6 +2257,8 @@ mod tests {
             "agent-cancelled",
             "agent-started-again",
             "agent-archived-failed",
+            "agent-waiting-after-fail",
+            "agent-deadline-ended-after-fail",
             "agent-idle",
         ] {
             assert_ne!(
@@ -2170,6 +2275,8 @@ mod tests {
             "agent-recovered",
             "agent-cancelled",
             "agent-started-again",
+            "agent-waiting-after-fail",
+            "agent-deadline-ended-after-fail",
             "agent-idle",
         ] {
             assert_ne!(
