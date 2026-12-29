@@ -167,6 +167,104 @@ fn browser_password_save_rolls_back_vault_entry_when_observation_protection_fail
 }
 
 #[test]
+fn browser_password_save_rollback_preserves_shared_value_observation_protection() {
+    let _environment = crate::env_lock::lock();
+    run_test(|| {
+        Box::pin(async {
+            let temp = TestTempDir::new("row-3005-shared-value-rollback");
+            let root = temp.path().to_path_buf();
+            let config = unlocked_vault_config(&root);
+            let app = DaemonApp::bootstrap(config.clone()).unwrap();
+            let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+            let script = root.join("controller.sh");
+            std::fs::write(&script, CONTROLLER).unwrap();
+            router.runtime_state().install_quiet_browser_fixture(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                &script,
+                &root,
+            );
+
+            // Seed an existing Vault credential on another site that owns the exact same password
+            // bytes and already has active observation protection in this browser scope.
+            let existing_id = "existing-shared-site";
+            let service = router
+                .runtime_state()
+                .home_runtime_secret_service()
+                .unwrap();
+            let registry = router.runtime_state().home_credential_registry();
+            let existing_entry = crate::config::UserCredentialConfig {
+                id: existing_id.into(),
+                description: Some("other.example.test (alice)".into()),
+                source: crate::config::UserCredentialSourceConfig::Vault {
+                    key: existing_id.into(),
+                },
+                allowed_hosts: vec!["https://other.example.test".into()],
+                allowed_uses: vec![crate::config::UserCredentialUse::Browser],
+                injection: crate::config::UserCredentialInjectionConfig::Browser,
+                metadata: None,
+            };
+            registry.upsert(existing_entry).unwrap();
+            service
+                .put_vault_secret(existing_id, INVENTED_PASSWORD)
+                .unwrap();
+
+            let scope = crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            );
+            let protection = &router
+                .runtime_state()
+                .owned
+                .kernel_browser_secret_observations;
+            protection
+                .register_credential_source(&scope, Some(existing_id))
+                .unwrap();
+            protection.register(&scope, INVENTED_PASSWORD).unwrap();
+            // Fill the remaining 255 provenance slots so registering the new save's key fails
+            // right after its Vault write.
+            for index in 0..255 {
+                protection
+                    .register_credential_source(&scope, Some(&format!("pre-{index}")))
+                    .unwrap();
+            }
+
+            let err = accept_save_password(&router)
+                .await
+                .expect_err("protection key-cap failure must fail the new save");
+            assert!(
+                !err.to_string().contains(INVENTED_PASSWORD),
+                "error must never echo the password: {err}"
+            );
+
+            // The failed new entry must be rolled back, while the existing credential AND its
+            // observation masking for the shared password bytes must remain intact.
+            let creds = crate::credential::load_user_credentials().unwrap();
+            assert_eq!(creds.len(), 1);
+            assert_eq!(creds[0].id, existing_id);
+            assert!(
+                protection.uses_vault_key(&scope, existing_id).unwrap(),
+                "existing credential provenance must stay registered"
+            );
+            let masked = protection
+                .scrub_text_or_withhold(&scope, &format!("visible {INVENTED_PASSWORD} end"));
+            assert!(
+                !masked.contains(INVENTED_PASSWORD),
+                "shared password bytes must stay masked after another entry's rollback: {masked}"
+            );
+            assert!(
+                protection
+                    .controller_values(&scope)
+                    .unwrap()
+                    .iter()
+                    .any(|value| value.as_str() == INVENTED_PASSWORD),
+                "controller observation values must retain the shared password"
+            );
+
+            router.runtime_state().shutdown_cleanup().await.unwrap();
+        })
+    });
+}
+
+#[test]
 fn browser_password_save_reports_saved_when_discard_fails_and_second_press_is_idempotent() {
     let _environment = crate::env_lock::lock();
     run_test(|| {

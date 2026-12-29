@@ -261,7 +261,30 @@ test("row 3005: answerDialog retires save_password at once on saved_to_vault eve
     false,
     "saved_to_vault reply must retire the save_password offer immediately so a second click cannot happen",
   )
+
+  // Even if host dismissal failed and a follow-up state reply still lists the saved dialog_id,
+  // the retired save_password offer must stay hidden and never reappear.
+  let includeSavedDialog = true
+  const originalSend = client.send
+  client.send = (async (req: { KernelBrowser?: { command?: { op?: string } } }, options?: { signal?: AbortSignal }) => {
+    const op = req.KernelBrowser?.command?.op
+    if (op === "state_wait") {
+      return { KernelBrowser: { result: { generation: 1, tabs: [], dialogs: includeSavedDialog ? [dialog] : [] } } }
+    }
+    return originalSend(req, options)
+  }) as typeof client.send
+
   releaseWait.fn?.()
   await poll
+  await controller.refreshWindowAccess(true)
+  assert.equal(
+    controller.dialogs.some(current => current.dialog_id === dialog.dialog_id),
+    false,
+    "retired save_password offer must stay hidden when a follow-up state reply still lists it",
+  )
+
+  includeSavedDialog = false
+  await controller.refreshWindowAccess(true)
+  assert.equal(controller.dialogs.length, 0)
   assert.equal(sent.filter(c => c.op === "dialog").length, 1)
 })

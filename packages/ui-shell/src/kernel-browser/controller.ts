@@ -77,6 +77,7 @@ const backgroundPrewarmQuietMs = 1_500
 export class KernelBrowserController {
   tabs: Tab[] = []
   dialogs: KernelBrowserDialog[] = []
+  private retiredSavePasswordDialogs = new Map<string, number>()
   // The agent that last acted in a Tab, per Tab (the kernel names only the latest activity).
   private actingAgents = new Map<string, BrowserActor>()
   // Client-side tab order preserved across state refreshes and updated by drag-to-reorder.
@@ -614,7 +615,7 @@ export class KernelBrowserController {
       this.actingAgents.clear(); this.tabOrder = []; this.activeTabId = null; this.nativeSelection = null; this.restoreFence = null; this.openFocusFence = null
       this.releaseUnusedSubscription(this.current)
       this.clearPageCaches()
-      ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.cannotStart = this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeOpening = false; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
+      ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.retiredSavePasswordDialogs.clear(); this.generation = 0; this.busy = false; this.cannotStart = this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeOpening = false; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
     }
     this.startRecovery()
   }
@@ -817,7 +818,8 @@ export class KernelBrowserController {
     } } })
     const result = response?.KernelBrowser?.result
     if (dialog.kind === "save_password" && action === "accept" && result?.saved_to_vault) {
-      // Saved is saved: retire this offer immediately and never turn a refresh hiccup into a failed-save error.
+      // Saved is saved: retire this offer immediately and keep it retired across refreshes if host dismissal failed.
+      this.retiredSavePasswordDialogs.set(dialog.dialog_id, dialog.generation)
       this.dialogs = this.dialogs.filter(current => current.dialog_id !== dialog.dialog_id)
       this.publish()
       void this.refreshWindowAccess(true).catch(() => {})
@@ -880,7 +882,13 @@ export class KernelBrowserController {
       const listed = this.tabs
       if (!scopedTabs.length) this.tabsCleared("machine reported no tabs")
       this.icons = tabIcons(scopedTabs, this.icons); this.tabs = this.orderedTabs(headerTabs(scopedTabs, client.localDaemonProtocolVersion, this.icons)); if (this.tabs.length) this.tabsSeen = true
-      this.dialogs = (client.localDaemonProtocolVersion ?? 0) >= browserDialogMinimumProtocol ? result.dialogs ?? [] : []
+      const incomingDialogs = (client.localDaemonProtocolVersion ?? 0) >= browserDialogMinimumProtocol ? result.dialogs ?? [] : []
+      for (const [retiredId, retiredGeneration] of this.retiredSavePasswordDialogs) {
+        if (retiredGeneration !== result.generation || !incomingDialogs.some(current => current.kind === "save_password" && current.dialog_id === retiredId && current.generation === retiredGeneration)) {
+          this.retiredSavePasswordDialogs.delete(retiredId)
+        }
+      }
+      this.dialogs = incomingDialogs.filter(current => !(current.kind === "save_password" && this.retiredSavePasswordDialogs.get(current.dialog_id) === current.generation))
       if (!this.reconnectView) { this.restarting = false; this.restartReason = null }
       this.targetDisconnected = false
       this.stateLoaded = true; this.browserStopped = false; this.stateApplied = issued; this.readFailures = 0; this.nextReadAt = 0

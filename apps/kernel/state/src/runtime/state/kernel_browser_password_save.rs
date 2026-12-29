@@ -240,7 +240,11 @@ impl KernelRuntimeState {
             .register_credential_source(scope, Some(&credential_id))
             .and_then(|()| protection.register(scope, password))
         {
-            let _ = protection.drop_value(scope, &credential_id, password, false);
+            // Preserve shared-value observation protection when another Vault credential still
+            // owns the same password bytes (fail-closed if checking other entries errors).
+            let retained =
+                other_vault_entry_holds_value(service, registry, &credential_id, password);
+            let _ = protection.drop_value(scope, &credential_id, password, retained);
             let removed_meta = registry.remove(&credential_id);
             let removed_secret = service.delete_vault_secret(&credential_id);
             if removed_meta.is_err() || removed_secret.is_err() {
@@ -253,6 +257,30 @@ impl KernelRuntimeState {
         }
         Ok(())
     }
+}
+
+fn other_vault_entry_holds_value(
+    service: &crate::secret::RuntimeSecretService,
+    registry: &crate::credential::CharioxCredentialRegistry,
+    excluding_id: &str,
+    password: &str,
+) -> bool {
+    let Ok(entries) = registry.list() else {
+        return true;
+    };
+    for other in entries {
+        if other.id == excluding_id {
+            continue;
+        }
+        if let UserCredentialSourceConfig::Vault { key: other_key } = &other.source {
+            match service.vault_secret_for_dictation(other_key) {
+                Ok(Some(other_value)) if other_value.as_str() == password => return true,
+                Ok(_) => {}
+                Err(_) => return true,
+            }
+        }
+    }
+    false
 }
 
 fn map_locked_vault_error(error: DaemonError) -> DaemonError {
