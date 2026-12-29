@@ -335,5 +335,17 @@ test("Row 3024: double-Send and typing during delayed IndexedDB hydration never 
     "typed during hydration",
     "typing during hydration must not be wiped when the pending send clears",
   )
+
+  // Reload after the successful send: edits typed while hydration was in flight must still be persisted,
+  // while the already-sent 8 MB attachment is gone from both the composer and IndexedDB.
+  await until("IndexedDB cleans up the sent 8 MB blob after send", () => idb.rows("attachments").size === 0)
+  await second.dispose()
+  const third = await openRoomPage(t, storage)
+  assert.equal(
+    third.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.value,
+    "typed during hydration",
+    "edits typed during delayed attachment hydration must survive a reload after send succeeds",
+  )
+  assert.equal(third.doc.querySelectorAll("[data-attachment-tile]").length, 0)
 })
 

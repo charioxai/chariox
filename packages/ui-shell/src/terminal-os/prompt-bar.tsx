@@ -1699,6 +1699,20 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
           drafts.current.set(key, kept)
           persist(key, kept)
         }
+      } else if (!shouldClearDraft) {
+        const kept = drafts.current.get(key)
+        if (kept) {
+          const sentUrls = new Set(readySent.attachments.map(attachment => attachment.url))
+          const remaining = sentUrls.size > 0
+            ? { ...kept, attachments: kept.attachments.filter(attachment => !sentUrls.has(attachment.url)) }
+            : kept
+          if (remaining.attachments.length !== kept.attachments.length) {
+            put(key, remaining, true)
+          } else if (remaining.text || remaining.attachments.length > 0) {
+            drafts.current.set(key, remaining)
+            persist(key, remaining)
+          }
+        }
       }
       cleared = draftEdits.current.get(key) ?? 0
       selections = skills.selections(key)
