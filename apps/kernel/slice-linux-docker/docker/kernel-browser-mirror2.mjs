@@ -655,10 +655,101 @@ export class ParsedSheets {
 const ARRIVAL_ISSUED = Symbol('mirror credit arrival');
 const MIRROR_YIELD = Object.freeze(Object.assign(new Error('mirror credit yields to a region operation'), { code: 'mirror_yield' }));
 const MAX_MIRROR2_URL_LENGTH = 8192;
+const RESPONSE_WAKE_COALESCE_MS = 16;
 const mirrorPacketUrl = url => typeof url === 'string' && url.length > 0 && url.length <= MAX_MIRROR2_URL_LENGTH ? url : undefined;
 
 export class Mirror2 {
-  constructor(service) { this.service = service; this.host = service.host; this.frames = new MirrorFrames(this); this.css = new MirrorCssEvents(); this.regions = new Mirror2Regions(this); this.parsedSheets = new ParsedSheets(); this.sanitizedSheets = new Map(); this.sanitizedChars = 0; this.fontSubsets = new FontSubsets(); this.pushConnections = new WeakSet(); this.pushSessions = new WeakMap(); this.host.visitedLinks?.listeners.add((origin, url) => this.visited(origin, url)); }
+  constructor(service) { this.service = service; this.host = service.host; this.frames = new MirrorFrames(this); this.css = new MirrorCssEvents(); this.regions = new Mirror2Regions(this); this.parsedSheets = new ParsedSheets(); this.sanitizedSheets = new Map(); this.sanitizedChars = 0; this.fontSubsets = new FontSubsets(); this.pushConnections = new WeakSet(); this.pushSessions = new WeakMap(); this.responseBodySources = new WeakSet(); this.host.visitedLinks?.listeners.add((origin, url) => this.visited(origin, url)); this.ensureResponseBodyWake(); }
+  ensureResponseBodyWake() {
+    const rb = this.host.browser?.responseBodies;
+    if (!rb?.listeners || this.responseBodySources.has(rb)) return;
+    this.responseBodySources.add(rb);
+    rb.listeners.add(event => this.onResponseSettled(event));
+  }
+  responseWorldMatchesEvent(world, event) {
+    if (!world || world.sessionId !== event.sessionId) return false;
+    const frameId = world.frame?.id;
+    const loaderId = world.documentId ?? world.frame?.loaderId;
+    if (event.frameId && frameId && event.frameId !== frameId) {
+      const sameOrigin = this.host.browser?.responseBodies?.sameOriginChildren?.(world);
+      if (!Array.isArray(sameOrigin)) return false;
+      return sameOrigin.some(child => child?.frameId === event.frameId && (!event.loaderId || !child.loaderId || child.loaderId === event.loaderId));
+    }
+    if (event.loaderId && loaderId && event.loaderId !== loaderId) return false;
+    return true;
+  }
+  liveDocumentForWake(stream, world) {
+    if (!stream || stream.wire !== 2 || stream.disposed || !world || stream.world !== world) return null;
+    if (stream.hiddenAt !== undefined) return null;
+    const tab = this.host.tabs?.get(stream.tab_id);
+    if (!tab) return null;
+    if (this.host.frozenTargets?.has(tab.target_id) || this.host.freezingTargets?.has(tab.target_id)) return null;
+    if (this.isLeaving(tab, world)) return null;
+    if (world.connection?.isOpen?.() === false) return null;
+    const expectedDoc = world.frame?.loaderId ?? stream.document_id ?? null;
+    const liveDoc = this.host.browser?.documentIdsByTarget?.get(tab.target_id) ?? tab.document_id;
+    if (liveDoc && expectedDoc && liveDoc !== expectedDoc) return null;
+    return expectedDoc ?? liveDoc ?? '';
+  }
+  canWakeForResponse(stream, expectedWorld, expectedDoc) {
+    const liveDoc = this.liveDocumentForWake(stream, expectedWorld);
+    if (liveDoc === null) return false;
+    if (expectedDoc && liveDoc && liveDoc !== expectedDoc) return false;
+    if (!this.bulkReady(stream) || this.inputBurst(stream) || (stream.regionWaiting ?? 0) > 0) return false;
+    return true;
+  }
+  onResponseSettled(event) {
+    if (!event?.sessionId || !event.urls?.size) return;
+    for (const stream of this.service.streams?.values?.() ?? []) {
+      if (!stream || stream.wire !== 2 || stream.disposed || !stream.world || !stream.resources?.size) continue;
+      const world = stream.world;
+      const expectedDoc = this.liveDocumentForWake(stream, world);
+      if (expectedDoc === null) continue;
+      const mainMatches = this.responseWorldMatchesEvent(world, event);
+      let matchingSlots = null;
+      if (stream.frameSlots?.size) {
+        for (const [slot, slotEntry] of stream.frameSlots) {
+          if (this.responseWorldMatchesEvent(slotEntry?.child, event)) {
+            (matchingSlots ??= new Set()).add(slot);
+          }
+        }
+      }
+      if (!mainMatches && !matchingSlots) continue;
+      let needed = false;
+      for (const entry of stream.resources.values()) {
+        if (entry.state !== 'waiting' && entry.state !== 'new' && entry.provisional !== true) continue;
+        const slot = entry.slot ?? 0;
+        if (slot === 0 ? !mainMatches : !matchingSlots?.has(slot)) continue;
+        const rawUrl = entry.url;
+        if (!rawUrl) continue;
+        const hashAt = rawUrl.indexOf('#');
+        const unhashed = hashAt >= 0 ? rawUrl.slice(0, hashAt) : rawUrl;
+        if (event.urls.has(rawUrl) || (unhashed !== rawUrl && event.urls.has(unhashed))) { needed = true; break; }
+      }
+      if (!needed) continue;
+      stream.responseSettledSeq = (stream.responseSettledSeq ?? 0) + 1;
+      if (this.canWakeForResponse(stream, world, expectedDoc)) this.scheduleResponseWake(stream, world, expectedDoc);
+    }
+  }
+  scheduleResponseWake(stream, expectedWorld, expectedDoc) {
+    if (!this.canWakeForResponse(stream, expectedWorld, expectedDoc)) return;
+    const elapsed = Date.now() - (stream.responseWakeAt ?? 0);
+    if (elapsed >= RESPONSE_WAKE_COALESCE_MS) {
+      if (stream.responseWakeTimer) { clearTimeout(stream.responseWakeTimer); stream.responseWakeTimer = null; }
+      stream.responseWakeAt = Date.now();
+      this.wake(stream);
+      return;
+    }
+    if (stream.responseWakeTimer) return;
+    const delay = Math.max(1, RESPONSE_WAKE_COALESCE_MS - elapsed);
+    stream.responseWakeTimer = setTimeout(() => {
+      stream.responseWakeTimer = null;
+      if (!this.canWakeForResponse(stream, expectedWorld, expectedDoc)) return;
+      stream.responseWakeAt = Date.now();
+      this.wake(stream);
+    }, delay);
+    stream.responseWakeTimer.unref?.();
+  }
   ensurePushBinding(connection, sessionId) {
     if (!connection || !sessionId) return;
     if (!this.pushConnections.has(connection) && typeof connection.subscribe === 'function') {
@@ -1183,6 +1274,7 @@ export class Mirror2 {
     stream.frozenWake?.(); stream.frozenWake = null;
     stream.pushWake?.(); stream.pushWake = null; stream.pushedDeltas = null;
     if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
+    if (stream.responseWakeTimer) { clearTimeout(stream.responseWakeTimer); stream.responseWakeTimer = null; }
     if (stream.askedFonts) this.host.browser?.responseBodies?.forgetFonts(stream.world);
     this.regions.retireStream(stream);
     stream.deflate?.close(); stream.deflate = null; this.css.release(stream.id);
@@ -1601,6 +1693,7 @@ export class Mirror2 {
     }
     const world = kept?.world ?? prewarmed ?? await this.world(tab, stream, patience), policy = this.host.protection;
     stream.world = world;
+    this.ensureResponseBodyWake();
     if (world.cssFailed) throw new Error('MP-11: mirror CSS observation unavailable');
     mark('world');
     const after = command.after_sequence;
@@ -1643,6 +1736,8 @@ export class Mirror2 {
     // Recent input guards its echo in the document it targeted: a followed link's click must not hold the new page's bytes.
     if (stream.document_id !== tab.document_id) {
       if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
+      if (stream.responseWakeTimer) { clearTimeout(stream.responseWakeTimer); stream.responseWakeTimer = null; }
+      stream.responseSettledSeq = 0;
       this.cancelPostScrollRehover(stream);
       // Observer copy numbers start at a random value in each document.
       stream.snapshotCopy = undefined;
@@ -1922,6 +2017,7 @@ export class Mirror2 {
       if (reset) this.host.timing?.('mirror2_fonts', fontsAt);
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
+      let retriedSettled = false;
       while (!reset && !resources.length && this.empty(stream, source) && !this.sheetsDue(stream) && Date.now() < deadline && stream.hurry === hurry && !(yieldable && stream.regionWaiting > 0) && !moved()) {
         if (this.isLeaving(tab, world)) {
           const pushed = this.takePushedDeltas(stream);
@@ -1946,10 +2042,13 @@ export class Mirror2 {
         // Re-check kernel-side bulk eligibility after awaiting syncScriptFonts so a viewer ack that
         // arrived during the await delivers pending sheets or resources immediately instead of parking.
         if (this.sheetsDue(stream)) break;
-        if (this.bulkReady(stream) && !this.inputBurst(stream)) {
+        const settledBefore = stream.responseSettledSeq ?? 0;
+        if (this.bulkReady(stream) && !this.inputBurst(stream) && !(yieldable && stream.regionWaiting > 0)) {
           resources = await this.materialize(world, stream, null, source.loaded);
           if (resources.length) break;
+          if (!retriedSettled && (stream.responseSettledSeq ?? 0) > settledBefore) { retriedSettled = true; continue; }
         }
+        retriedSettled = false;
         const waitMs = Math.max(1, Math.min(500, refine, this.inputTilesWaitMs(stream), deadline - Date.now()));
         const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
         const drained = await waitDrain(moveWatch, holdContinuation ? `${waitMs},true` : `${waitMs}`);
@@ -1963,7 +2062,10 @@ export class Mirror2 {
         if (this.empty(stream, source)) {
           await this.refreshFonts(stream, world);
           assertLiveStream();
-          resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : [];
+          resources = this.bulkReady(stream) && !this.inputBurst(stream) && !(yieldable && stream.regionWaiting > 0) ? await this.materialize(world, stream, null, more.loaded) : [];
+        } else if (this.bulkReady(stream) && !this.inputBurst(stream) && !(yieldable && stream.regionWaiting > 0) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || this.prunedSheetsOnly(stream, source))) {
+          const prunedRide = this.prunedSheetsOnly(stream, source);
+          resources = await this.materialize(world, stream, null, more.loaded, prunedRide);
         }
         if (this.empty(stream, source)) { assertLiveStream(); await this.askWheel(stream, world); }
       }

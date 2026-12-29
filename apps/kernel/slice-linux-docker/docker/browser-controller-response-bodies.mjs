@@ -27,7 +27,14 @@ const isEndlessStream = response => {
   return false;
 };
 export class BrowserResponseBodies {
-  constructor() { this.requests = new Map(); this.loaded = new Map(); this.frames = new Map(); this.settled = 0; }
+  constructor() { this.requests = new Map(); this.loaded = new Map(); this.frames = new Map(); this.settled = 0; this.listeners = new Set(); }
+  notifySettled(sessionId, entry) {
+    if (!this.listeners.size || !entry?.urls?.size) return;
+    const event = { sessionId, frameId: entry.frameId ?? null, loaderId: entry.loaderId ?? null, urls: entry.urls, type: entry.type ?? null };
+    for (const listener of this.listeners) {
+      try { listener(event); } catch {}
+    }
+  }
   clear() { this.requests.clear(); this.loaded.clear(); this.frames.clear(); }
   drop(sessionId) {
     for (const [id, entry] of this.requests) if (entry.sessionId === sessionId) this.requests.delete(id);
@@ -137,30 +144,39 @@ export class BrowserResponseBodies {
       if (url(address) && entry.urls.size < 8) entry.urls.add(address);
       if (typeof p.request?.method === 'string') entry.method = p.request.method.toUpperCase();
       if (typeof p.response?.status === 'number') entry.status = p.response.status;
+      if (typeof p.frameId === 'string') entry.frameId = p.frameId;
+      if (typeof p.loaderId === 'string') entry.loaderId = p.loaderId;
+      if (typeof p.type === 'string') entry.type = p.type;
       if (method === 'Network.responseReceived') {
         // Anchor body-streaming grace window at response headers so redirects/TTFB do not consume it.
         entry.responseAt ??= Date.now();
         if (!entry.stream && isEndlessStream(p.response)) {
           entry.stream = true;
           this.settled++;
+          this.notifySettled(sessionId, entry);
         }
       }
-      if (typeof p.frameId === 'string') entry.frameId = p.frameId;
-      if (typeof p.loaderId === 'string') entry.loaderId = p.loaderId;
-      if (typeof p.type === 'string') entry.type = p.type;
       this.requests.delete(id); this.requests.set(id, entry);
       if (this.requests.size > MAX) this.requests.delete(this.requests.keys().next().value);
     } else if (method === 'Network.loadingFinished') {
       const entry = this.requests.get(id); this.requests.delete(id);
       if (entry) this.settled++;
-      if (!entry || !entry.frameId || !entry.loaderId || !cacheableMethod(entry.method) || !cacheableStatus(entry.status)) return;
+      if (!entry || !entry.frameId || !entry.loaderId || !cacheableMethod(entry.method) || !cacheableStatus(entry.status)) {
+        if (entry) this.notifySettled(sessionId, entry);
+        return;
+      }
       for (const address of entry.urls) {
         const lookup = key(sessionId, entry.frameId, entry.loaderId, address);
         this.loaded.delete(lookup); this.loaded.set(lookup, entry);
         if (this.loaded.size > MAX) this.loaded.delete(this.loaded.keys().next().value);
       }
+      this.notifySettled(sessionId, entry);
     } else if (method === 'Network.loadingFailed') {
-      if (this.requests.delete(id)) this.settled++;
+      const entry = this.requests.get(id);
+      if (this.requests.delete(id)) {
+        this.settled++;
+        this.notifySettled(sessionId, entry);
+      }
     }
   }
   // Row 342 F3: the stylesheets this document has finished loading, known from Network events (the browser's, not the
