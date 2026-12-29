@@ -67,7 +67,11 @@ export const paneStripStyles = `
   .terminal-os .room-window-footer:not([data-sub-agents-footer]) :is(.room-footer-step, .pane-action) { min-width: var(--touch-target); min-height: var(--touch-target); width: var(--touch-target); height: var(--touch-target); }
   .terminal-os .room-shell.inner-panel-collapsed, .terminal-os .workflow-shell.inner-panel-collapsed { grid-template-columns: calc(var(--touch-target) + var(--size-4) * 2 + var(--px)) minmax(0, 1fr) !important; }
   .terminal-os .inner-panel-collapsed .inner-panel-head { min-height: calc(var(--touch-target) + var(--density-pad-block) * 2); height: auto; padding-block: var(--density-pad-block); }
+  .terminal-os .inner-panel-collapsed .inner-panel-head-actions { margin-left: 0; }
   .terminal-os .inner-panel-collapsed :is(.inner-panel-head button, .inner-panel-tabs .nav-row, .room-hidden > .nav-row) { min-width: var(--touch-target); min-height: var(--touch-target); }
+  .terminal-os .inner-panel-collapsed :is(.inner-panel-tabs .nav-row, .room-hidden > .nav-row) { justify-content: center; gap: 0; padding-inline: 0; }
+  .terminal-os .inner-panel-collapsed .inner-panel-tabs .nav-row.view-visible { padding-inline-end: calc(var(--px) * 2); }
+  .terminal-os .inner-panel-collapsed .room-section-items { padding-inline: var(--size-4); }
 }
 .terminal-os .room-hidden .nav-row-count { margin-left: auto; }
 .terminal-os .room-agent-item { position: relative; display: grid; }
