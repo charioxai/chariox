@@ -1200,7 +1200,7 @@ fn visitor_rights_reject_dotdot_symlinks_outside_readonly_shared_and_owners_own(
     std::fs::write(kernel.workspace.join(".git/config"), "GIT-CONFIG").unwrap();
     std::fs::write(kernel.workspace.join("AGENTS.md"), "OWNER-RULES").unwrap();
 
-    let (ada, ben) = (visitors_agent("ada"), visitors_agent("ben"));
+    let ada = visitors_agent("ada");
     let ada_place = VisitorPlace::of(ROOM, "ada");
     let ben_place = VisitorPlace::of(ROOM, "ben");
     ada_place.create().unwrap();

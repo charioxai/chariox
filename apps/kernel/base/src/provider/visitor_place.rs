@@ -757,6 +757,12 @@ fn sanitized_visitor_path(
 }
 
 #[cfg(target_os = "linux")]
+struct VisitorHookMounts<'a> {
+    real_node: Option<&'a Path>,
+    hook_dir: Option<&'a Path>,
+}
+
+#[cfg(target_os = "linux")]
 fn visible(
     program: &Path,
     shared: &Path,
@@ -764,8 +770,7 @@ fn visible(
     place: &VisitorPlace,
     project_dir: &Path,
     environment: &BTreeMap<String, String>,
-    real_node: Option<&Path>,
-    hook_dir: Option<&Path>,
+    hooks: VisitorHookMounts<'_>,
 ) -> (View, String) {
     let mut view = View {
         directory: PathBuf::from(FILES_MOUNT),
@@ -794,7 +799,7 @@ fn visible(
         ));
         RUNTIME_PROGRAM_MOUNT.to_string()
     };
-    if let Some(real) = real_node {
+    if let Some(real) = hooks.real_node {
         if !is_under_system_folder(real) {
             include_runtime_bin = true;
             view.mounts.push(Mount::ReadOnly(
@@ -841,7 +846,7 @@ fn visible(
     let mut hook_env_mounts: Vec<(String, String)> = Vec::new();
     let mut hook_dir_prefixes: Vec<PathBuf> = Vec::new();
     // The kernel's own files for this process; it writes its events there.
-    if let Some(hook_dir) = hook_dir {
+    if let Some(hook_dir) = hooks.hook_dir {
         hook_dir_prefixes.push(hook_dir.to_path_buf());
         if let Ok(canonical_hooks) = hook_dir.canonicalize() {
             if canonical_hooks != hook_dir {
@@ -994,8 +999,10 @@ pub fn fence(
         &place,
         &project_dir,
         &launch.pty_env,
-        real_node.as_deref(),
-        hook_dir.as_deref(),
+        VisitorHookMounts {
+            real_node: real_node.as_deref(),
+            hook_dir: hook_dir.as_deref(),
+        },
     );
     let (program, args) = super::state_confinement::confine_to_view(
         sandbox_program,
