@@ -11453,3 +11453,89 @@ test("passive state_wait read after freezing does not wake frozen tab or evaluat
   assert.equal(explicit.ok, true);
   assert.deepEqual(states(), ["frozen", "active"], "explicit op:state still wakes the frozen tab");
 }, { shownIdleMs: 50 }));
+
+test("Row 3075: live human Mirror2 viewer wheel with held inputCapture lease uses asyncScroll without awaiting slow renderer ack", () => using(async ({ host, connection, sent }) => {
+  const opened = await host.request({ op: "open", url: "https://example.com/mirror-wheel-async" });
+  host.browser.inputCapture = new BrowserInputCapture();
+  const tab = opened.tabs[0];
+  const hostTab = host.tabs.get(tab.tab_id);
+  const { sessionId } = await host.browser.resolvePageTarget(hostTab.target_id);
+  const releaseHold = await host.browser.inputCapture.hold(connection, sessionId, { knownVisible: true });
+  const stream = host.mirror.v2.stream({
+    id: "m-wheel", scope: "owner", audience: "owner", tab_id: tab.tab_id,
+    expires: Date.now() + 60_000, policy: host.protection,
+    releaseRender: async () => {}, initialDocument: tab.document_id, density: 1,
+  });
+  Object.assign(stream, {
+    wire: 2, document_id: tab.document_id, issued: 1, resetAt: 1,
+    world: { connection, sessionId, contextId: 1, ref: "obs", frame: { id: hostTab.target_id, loaderId: tab.document_id } },
+  });
+  host.mirror.streams.set("m-wheel", stream);
+  const origSend = connection.send.bind(connection);
+  let releaseWheel;
+  let wheelGate = new Promise(resolve => { releaseWheel = resolve; });
+  connection.send = async (method, params, sid) => {
+    if (method === "Runtime.evaluate" && typeof params?.expression === "string" && params.expression.includes(".point(")) {
+      return { result: { value: { x: 100, y: 100, visible: true } } };
+    }
+    if (method === "Runtime.evaluate" && typeof params?.expression === "string" && params.expression.includes(".hitCheck(")) {
+      return { result: { value: true } };
+    }
+    if (method === "Input.dispatchMouseEvent" && params?.type === "mouseWheel") {
+      sent.push({ method, params, sessionId: sid });
+      await wheelGate;
+      return {};
+    }
+    return origSend(method, params, sid);
+  };
+  try {
+    const req = host.request({
+      op: "input",
+      observed_by: "owner",
+      tab_id: tab.tab_id,
+      generation: opened.generation,
+      document_id: tab.document_id,
+      input: {
+        kind: "mirror",
+        subscription_id: "m-wheel",
+        sequence: 1,
+        action: { kind: "scroll", node_id: "n1", x: 10, y: 10, delta_x: 0, delta_y: 120 },
+      },
+    });
+    const outcome = await Promise.race([
+      req.then(() => "resolved"),
+      new Promise(resolve => setTimeout(() => resolve("stalled"), 200)),
+    ]);
+    assert.equal(outcome, "resolved", "live human Mirror2 wheel must return without waiting for frame-aligned mouseWheel ack");
+    assert.equal(sent.filter(c => c.method === "Input.dispatchMouseEvent" && c.params.type === "mouseWheel").length, 1);
+
+    // Without a held display lease (or for hidden stream), Mirror2 wheel falls back to awaiting the CDP ack synchronously.
+    releaseWheel();
+    await releaseHold();
+    wheelGate = new Promise(resolve => { releaseWheel = resolve; });
+    const unheldReq = host.request({
+      op: "input",
+      observed_by: "owner",
+      tab_id: tab.tab_id,
+      generation: opened.generation,
+      document_id: tab.document_id,
+      input: {
+        kind: "mirror",
+        subscription_id: "m-wheel",
+        sequence: 1,
+        action: { kind: "scroll", node_id: "n1", x: 10, y: 10, delta_x: 0, delta_y: 120 },
+      },
+    });
+    const unheldOutcome = await Promise.race([
+      unheldReq.then(() => "resolved"),
+      new Promise(resolve => setTimeout(() => resolve("stalled"), 80)),
+    ]);
+    assert.equal(unheldOutcome, "stalled", "unheld Mirror2 wheel must still await CDP ack synchronously");
+    releaseWheel();
+    await unheldReq;
+  } finally {
+    releaseWheel();
+    host.mirror.streams.delete("m-wheel");
+    await releaseHold();
+  }
+}));

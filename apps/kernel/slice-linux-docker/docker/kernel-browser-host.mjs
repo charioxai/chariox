@@ -4219,6 +4219,22 @@ export class KernelBrowserHost {
         // including the lifetime of hidden-target focus emulation. Only an
         // admitted human viewer with a live display lease owns the fast path.
         const viewerActive=()=>viewerPageInputActive(this,command,scope);
+        const isMirrorScroll=command.input?.kind==='mirror'&&command.input?.action?.kind==='scroll';
+        const mirrorScrollStream=!agentRequest&&!command._agent_input&&!command.focused_agent&&isMirrorScroll
+          ? this.mirror.streams.get(command.input.subscription_id) : null;
+        const mirrorScrollActive=()=>{
+          const lease=mirrorScrollStream?.world?.sessionId?this.browser.inputCapture?.displayLeases?.get(mirrorScrollStream.world.sessionId):null;
+          return Boolean(
+            mirrorScrollStream
+            && this.mirror.streams.get(mirrorScrollStream.id)===mirrorScrollStream
+            && mirrorScrollStream.scope===scope
+            && mirrorScrollStream.tab_id===tab.tab_id
+            && mirrorScrollStream.document_id===tab.document_id
+            && mirrorScrollStream.hiddenAt===undefined
+            && mirrorScrollStream.expires>Date.now()
+            && lease&&!lease.closing&&lease.isReady
+          );
+        };
         // MP-08/MP-10/MP-11: the input grant and document fence admit drags too; a DOM mirror needs no video lease.
         // Review #1016 P1: native whole-page input only while this Tab is Chrome's active Tab. A click, key or wheel
         // notch reads the owner snapshot, which Chrome's activation, resize and detach events retire; a miss reads live.
@@ -4249,8 +4265,8 @@ export class KernelBrowserHost {
           if(timestamp()-laneAt>250)this.timing('input_wait sample_lane',laneAt);
           const dispatch = async (inputTimestamp, inputToken) => {
             await this.paymentActions.beforeInput(this.browser, tab, command);
-            if (command.input.kind !== "scroll") await this.tabGroups?.openingInput?.(tab.target_id, Boolean(agentRequest));
-            return this.popupEvidence.capture(this.browser, tab, historyKey ? null : popupActionId(command), beginDispatch => inputHostTab(this.browser, tab, command.input, { uploadRoots: command._upload_roots, signal, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused: () => Boolean(this.arbiter?.chromeFocus), slow: (name, operation) => slowMark(this.timing, `input_wait ${name}`, operation), onDispatch: () => { onDispatch(); return beginDispatch(); }, viewport:{css_width:this.pageSize(tab.tab_id).width,css_height:this.pageSize(tab.tab_id).height}, asyncScroll: ()=>viewerActive()&&(handoverOrdered||owned?.attested&&typeof owned.valid==='function'&&owned.valid()), nativeWheel, nativeClick, nativeKey, resolveMirror: input => this.mirror.resolveInput(tab,input,scope,signal), navigateHistory: (direction, context) => this.tabHistory.navigateHistory(tab.tab_id, direction, { ...context, deferred: this.webBotAuthRestoreUrls.has(tab.tab_id) }) }));
+            if (command.input.kind !== "scroll" && !isMirrorScroll) await this.tabGroups?.openingInput?.(tab.target_id, Boolean(agentRequest));
+            return this.popupEvidence.capture(this.browser, tab, historyKey ? null : popupActionId(command), beginDispatch => inputHostTab(this.browser, tab, command.input, { uploadRoots: command._upload_roots, signal, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused: () => Boolean(this.arbiter?.chromeFocus), slow: (name, operation) => slowMark(this.timing, `input_wait ${name}`, operation), onDispatch: () => { onDispatch(); return beginDispatch(); }, viewport:{css_width:this.pageSize(tab.tab_id).width,css_height:this.pageSize(tab.tab_id).height}, asyncScroll: ()=>(viewerActive()&&(handoverOrdered||owned?.attested&&typeof owned.valid==='function'&&owned.valid()))||mirrorScrollActive(), nativeWheel, nativeClick, nativeKey, resolveMirror: input => this.mirror.resolveInput(tab,input,scope,signal), navigateHistory: (direction, context) => this.tabHistory.navigateHistory(tab.tab_id, direction, { ...context, deferred: this.webBotAuthRestoreUrls.has(tab.tab_id) }) }));
           };
           if (command.input.kind === 'upload') this.activeUploads.add(tab.tab_id);
           let result;

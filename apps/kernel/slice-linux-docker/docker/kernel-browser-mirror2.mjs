@@ -232,7 +232,7 @@ const SNAPSHOT_MS = 120_000;
 export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
 // A page busy with its own work answers one question per pause: this many sources are asked for at once, not one after another.
 const READS_AT_ONCE = 8;
-const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
+const NEAR_PX = 800, SETTLE_MS = 150, SCROLL_SHOT_SETTLE_MS = 300, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
 // Trusted admission error: never constructed from page/CDP error strings.
 /** Row 1448: false for the packet a quiet page sends about once a second, which carries nothing. */
 export const packetChangesPage = packet => Boolean(packet.ops?.length) || Object.keys(packet).some(name => !['wire', 'sequence', 'ops'].includes(name));
@@ -2084,11 +2084,18 @@ export class Mirror2 {
       }
       if (opaqueCount !== null) stream.opaqueCount = opaqueCount;
     }
+    const regionPending = !reset && !sized && (stream.regionWaiting ?? 0) > 0;
     const scrollStill = !reset && !sized && !fallback && (quietDom || !this.recentInput(stream)) && this.scrollTilesDue(stream);
     const dueStill = !reset && !sized && !fallback && !this.recentInput(stream) && this.tilesDue(stream);
     const still = reset || sized || inputStill || scrollStill || dueStill || (quietDom && !this.recentInput(stream) && !this.scrollingTiles(stream));
     assertLiveStream();
-    if (!fallback && !leavingSource) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill);
+    if (!fallback && !leavingSource) {
+      if (regionPending) {
+        if (still) stream.tilesPending = true;
+      } else {
+        tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill, inputStill);
+      }
+    }
     mark('tiles');
     if (await this.host.browser.appTabs?.flushDrafts(tab.target_id)) await this.host.sampleLane(tab).run('sample', () => this.host.save());
     // The page session's navigation events arrive in order with the replies above: a cached document equal to the
@@ -3071,7 +3078,7 @@ export class Mirror2 {
     return result && typeof result === 'object' ? result : { missing: 'shape' };
   }
   async opaqueBoxes(world, stream) { return [...(await this.evaluate(world, `${world.ref}.opaqueBoxes()`)).filter(b => !b.foreign || !stream.frames.has(b.id)), ...await this.frames.opaqueBoxes(stream, world)]; }
-  async tiles(world, tab, stream, reset, still, none = false, force = false) {
+  async tiles(world, tab, stream, reset, still, none = false, force = false, inputForced = false) {
     // No opaque region in the page and no attached frame: nothing to place or capture. A DOM echo does not wait
     // for an evaluation in the page's next task (MP-08 click path, 8-12 ms behind a busy source page).
     if (none && !stream.frames.size) { stream.tileKeys = ''; stream.tilesPending = false; stream.hasOpaque = false; stream.scrollTilesPending = false; return []; }
@@ -3095,8 +3102,10 @@ export class Mirror2 {
     if (!boxes.length) { if (reset || force || (still && this.scrollTilesDue(stream))) clearScrollTiles(); return []; }
     if (!still) return [];
     clearScrollTiles();
+    const prevTilesAt = stream.tilesAt;
     const tileCaptureAt = Date.now();
     stream.tilesAt = tileCaptureAt;
+    try {
     if (stream.tilesDirtyAt) {
       stream.tilesInputAt = Math.max(stream.tilesInputAt ?? 0, stream.tilesDirtyAt, Math.min(stream.inputAt || tileCaptureAt, tileCaptureAt));
       if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
@@ -3153,6 +3162,20 @@ export class Mirror2 {
     // capture the crop on the immediately following credit once the page copy is already painted.
     if (reset && this.host.h264 !== false && this.host.chromium?.display) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
     if (budget <= 0) return out;
+    // Never lock sampleLane/stream.chain behind a slow viewport screenshot crop while a region
+    // subscription is waiting to attach live video or while the viewer is actively wheel-scrolling.
+    if (!reset && (stream.regionWaiting ?? 0) > 0) {
+      stream.tilesAt = prevTilesAt;
+      stream.tilesPending = true;
+      return out;
+    }
+    const scrollInputAt = stream.scrollInputAt ?? 0;
+    if (!reset && !inputForced && scrollInputAt > 0 && Date.now() - scrollInputAt < SCROLL_SHOT_SETTLE_MS) {
+      stream.tilesPending = true;
+      stream.scrollTilesPending = true;
+      stream.movedAt = Math.max(stream.movedAt ?? 0, scrollInputAt + SCROLL_SHOT_SETTLE_MS - SETTLE_MS);
+      return out;
+    }
     boxes = shots;
     // A closed root's still covers what its content paints (ink), placed relative to its host's box.
     const area = b => b.ink ?? b.box;
@@ -3193,6 +3216,9 @@ export class Mirror2 {
       if (data.length <= budget) send(id, { x: x / scale + x0 - box[0], y: y / scale + y0 - box[1], width: w / scale, height: h / scale, data_base64: data });
     }
     return out;
+    } finally {
+      if (stream.tilesAt === tileCaptureAt) stream.tilesAt = Date.now();
+    }
   }
   async resolveInput(stream, tab, input, scope, signal, { late = false } = {}) {
     this.service.require(input.subscription_id, scope, this.host.generation);
@@ -3410,6 +3436,15 @@ export class Mirror2 {
       // Row 1448: a left click on the page itself asks the page once, as the last step before the press. Asking for the point
       // here and checking it again after the capture made each press wait for two answers. The capture must be held already:
       // else its own question about the page's visibility comes in between.
+      if (action.kind === 'scroll' && (!Number.isInteger(action.delta_x) || !Number.isInteger(action.delta_y))) throw new Error('MP-11: invalid mirror input');
+      if (late && !entry && action.kind === 'scroll' && this.host.browser.inputCapture?.displayLeases?.has(world.sessionId)) {
+        let pt, recheck = true;
+        return {
+          input: { kind: 'scroll', delta_x: action.delta_x, delta_y: action.delta_y }, fenced: true, resumeFocus: false,
+          aim: async again => { assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); const at = await askPage(); recheck = again; return pt = { x: at.x, y: at.y }; },
+          guard: async () => { assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); if (recheck) await call(`${m}.hitCheck(${JSON.stringify(pt)},${JSON.stringify(action.node_id)})`); recheck = false; },
+        };
+      }
       if (late && !entry && action.kind === 'click' && action.button === undefined && this.host.browser.inputCapture?.displayLeases?.has(world.sessionId)) {
         let pt, recheck = true;
         return {
@@ -3483,7 +3518,7 @@ export class Mirror2 {
       };
       if (action.kind === 'click') return { input: { kind: 'click', ...pt, ...(action.button === 'middle' ? { button: 'middle' } : {}) }, fenced: true, ...(visible ? { visible: true } : {}), guard, after: focusAfter };
       if (!Number.isInteger(action.delta_x) || !Number.isInteger(action.delta_y)) throw new Error('MP-11: invalid mirror input');
-      return { input: { kind: 'scroll', ...pt, delta_x: action.delta_x, delta_y: action.delta_y }, fenced: true, ...(visible ? { visible: true } : {}), guard };
+      return { input: { kind: 'scroll', ...pt, delta_x: action.delta_x, delta_y: action.delta_y }, fenced: true, resumeFocus: false, ...(visible ? { visible: true } : {}), guard };
     }
     if (action.kind === 'scroll_to') {
       if (action.node_id !== undefined && action.node_id !== null && !validId(action.node_id) || !Number.isFinite(action.x) || !Number.isFinite(action.y) || Math.abs(action.x) > 1e7 || Math.abs(action.y) > 1e7) throw new Error('MP-11: invalid mirror input');

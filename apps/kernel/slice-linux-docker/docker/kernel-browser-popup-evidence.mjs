@@ -102,4 +102,4 @@ export class BrowserPopupEvidence {
 
 // A wheel is no user activation, so it cannot open a window: it needs no observer installed in the page, whose renderer
 // round trips made a person's first scroll wait 5 s on a busy page (r55) and held the input lane behind it.
-export const popupActionId = command => command.input?.kind === 'scroll' ? null : command._action_id;
+export const popupActionId = command => (command.input?.kind === 'scroll' || (command.input?.kind === 'mirror' && command.input?.action?.kind === 'scroll')) ? null : command._action_id;
