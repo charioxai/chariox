@@ -281,3 +281,407 @@ fn a_cause_found_for_a_replaced_call_agent_is_not_recorded() {
     runtime.record_start_block(&chosen, Failed);
     assert_eq!(runtime.calls().start_block(), None);
 }
+
+#[test]
+fn row_2836_old_call_words_and_brief_survive_kernel_restarts_and_explicit_delete_removes_them() {
+    use crate::history::{
+        AgentHandoffBrief, HistoryEventTurnContext, OperationalHistoryStore, SessionHistoryEntry,
+    };
+    use crate::local::{
+        DeleteSessionRequest, GetSessionHistoryOutlineRequest, SearchRecallRequest,
+    };
+    use crate::terminal::TerminalOutputKind;
+
+    crate::test_support::isolated_env_test!();
+    let config = phone_config();
+    let (session_id, agent_id) = {
+        let harness = LocalRouterTestHarness::with_config(config.clone());
+        harness
+            .dispatch(LocalDaemonRequest::Call(CallRequest {
+                command: policy_with(stub_choice()),
+            }))
+            .unwrap();
+        let bound = harness
+            .runtime_state()
+            .calls()
+            .call_agent_ref()
+            .expect("call agent bound");
+        let store = OperationalHistoryStore::open(config.operational_history_path()).unwrap();
+        let turn = |prompt: Option<&str>| HistoryEventTurnContext {
+            prompt_id: prompt.map(str::to_owned),
+            ..Default::default()
+        };
+        let old_prompt =
+            "Phone call from Mia Berg (call call-7). Ask about CEDARNOTE_2836.\n\nCEDARNOTE_2836 \
+             Friday.\n\nYou are on the call now. Speak.";
+        store
+            .append_transcript(
+                &SessionHistoryEntry::user_prompt(
+                    &bound.session_id,
+                    "a-1",
+                    &bound.agent_id,
+                    old_prompt,
+                ),
+                turn(Some("p-old-call")),
+            )
+            .unwrap();
+        store
+            .append_transcript(
+                &SessionHistoryEntry::provider_output(
+                    &bound.session_id,
+                    "run-old",
+                    Some(&bound.agent_id),
+                    TerminalOutputKind::ProviderOutput,
+                    None,
+                    "She confirmed CEDARNOTE_2836 for Friday.".to_owned(),
+                ),
+                turn(Some("p-old-call")),
+            )
+            .unwrap();
+        store
+            .append_transcript(
+                &SessionHistoryEntry::provider_output(
+                    &bound.session_id,
+                    "run-old",
+                    Some(&bound.agent_id),
+                    TerminalOutputKind::ProviderOutput,
+                    None,
+                    "Follow-up summary: CEDARNOTE_2836.".to_owned(),
+                ),
+                turn(None),
+            )
+            .unwrap();
+        store
+            .save_agent_handoff_brief(
+                &bound.session_id,
+                &bound.agent_id,
+                &AgentHandoffBrief {
+                    brief: "Earlier call with Mia Berg covered CEDARNOTE_2836.".to_owned(),
+                    covered_through_sequence: 100,
+                },
+            )
+            .unwrap();
+        (bound.session_id, bound.agent_id)
+    };
+
+    // Restart twice through the real call-agent startup loop (`keep_call_agent_ready` with a Watching modem).
+    for start in 1..=2 {
+        let harness = LocalRouterTestHarness::with_config(config.clone());
+        let state = harness.runtime_state();
+        harness.block_on_test_task(state.reconcile_calls(ModemSignal::Modems));
+        assert!(
+            matches!(
+                state.calls().modem_state(),
+                crate::local::CallModemState::Watching { .. }
+            ),
+            "start {start}: fake modem must enter Watching state"
+        );
+        let ready_state = state.clone();
+        let ready_task =
+            harness.spawn_test_task(async move { ready_state.keep_call_agent_ready().await });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let warmed = harness.with_app(|app| {
+                app.providers()
+                    .get_run_for_agent(&session_id, &agent_id)
+                    .is_some()
+            });
+            if warmed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "start {start}: keep_call_agent_ready did not warm call agent in time"
+            );
+            harness
+                .block_on_test_task(async { tokio::time::sleep(Duration::from_millis(10)).await });
+        }
+        ready_task.abort();
+
+        let LocalDaemonResponse::RecallEvents { events, .. } = harness
+            .dispatch(LocalDaemonRequest::SearchRecall(SearchRecallRequest {
+                query: "CEDARNOTE_2836".into(),
+                session_id: Some(session_id.clone()),
+                agent_id: None,
+                provider: None,
+                model: None,
+                workflow_id: None,
+                machine_id: None,
+                repo_root: None,
+                worktree_path: None,
+                kind: None,
+                after_sequence: None,
+                limit: Some(20),
+            }))
+            .unwrap()
+        else {
+            panic!("expected RecallEvents");
+        };
+        let contents: Vec<&str> = events
+            .iter()
+            .filter_map(|event| event.content.as_deref())
+            .collect();
+        assert!(
+            contents
+                .iter()
+                .any(|text| text.contains("Ask about CEDARNOTE_2836")),
+            "start {start}: old call prompt must stay intact and searchable, got {contents:?}"
+        );
+        assert!(
+            contents
+                .iter()
+                .any(|text| text.contains("She confirmed CEDARNOTE_2836 for Friday.")),
+            "start {start}: old call answer must stay intact and searchable, got {contents:?}"
+        );
+        assert!(
+            contents
+                .iter()
+                .any(|text| text.contains("Follow-up summary: CEDARNOTE_2836.")),
+            "start {start}: old call summary must stay intact and searchable, got {contents:?}"
+        );
+
+        let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = harness
+            .dispatch(LocalDaemonRequest::GetSessionHistoryOutline(
+                GetSessionHistoryOutlineRequest {
+                    session_id: session_id.clone(),
+                    agent_ids: Some(vec![agent_id.clone()]),
+                    latest_prompt_count: Some(10),
+                    cursor: None,
+                    after_sequence: None,
+                    include_prefetched_content: true,
+                },
+            ))
+            .unwrap()
+        else {
+            panic!("expected SessionHistoryOutline");
+        };
+        let outline_json = serde_json::to_string(&agents).unwrap();
+        assert!(
+            outline_json.contains("Ask about CEDARNOTE_2836")
+                && outline_json.contains("She confirmed CEDARNOTE_2836 for Friday."),
+            "start {start}: old call words must remain readable in session outline: {outline_json}"
+        );
+
+        let store = OperationalHistoryStore::open(config.operational_history_path()).unwrap();
+        let brief = store
+            .load_agent_handoff_brief(&session_id, &agent_id)
+            .unwrap()
+            .expect("handoff brief must stay intact across restarts");
+        assert!(
+            brief.brief.contains("CEDARNOTE_2836"),
+            "start {start}: handoff brief content lost: {:?}",
+            brief.brief
+        );
+
+        if start == 2 {
+            // After restart, a new call started for another caller must not receive CEDARNOTE_2836
+            // from stored Room history or the stored handoff brief.
+            let run = harness.with_app(|app| {
+                app.providers()
+                    .get_run_for_agent(&session_id, &agent_id)
+                    .expect("warmed call agent run")
+                    .clone()
+            });
+            let token = run
+                .runtime_mcp_auth_token()
+                .expect("call agent MCP token")
+                .to_string();
+            harness.list_mcp_tools(&token);
+
+            let (modem, _) = state.calls().test_parts();
+            modem.simulate_incoming_call("0", "+491709990000").unwrap();
+            harness.block_on_test_task(state.reconcile_calls(ModemSignal::Calls));
+            let LocalDaemonResponse::Call {
+                result: CallResult::Status { status },
+            } = harness
+                .dispatch(LocalDaemonRequest::Call(CallRequest {
+                    command: CallCommand::Status,
+                }))
+                .unwrap()
+            else {
+                panic!("expected phone status");
+            };
+            let new_call = status
+                .open_calls
+                .into_iter()
+                .map(|open| open.call)
+                .find(|call| call.number.as_deref() == Some("+491709990000"))
+                .expect("new incoming call ringing");
+            harness
+                .dispatch(LocalDaemonRequest::Call(CallRequest {
+                    command: CallCommand::Answer {
+                        call_id: new_call.call_id.clone(),
+                        handler: CallHandlerChoice::Agent {
+                            instruction: "Take a message for Jonas.".into(),
+                        },
+                    },
+                }))
+                .unwrap();
+
+            let call_deadline = Instant::now() + Duration::from_secs(10);
+            let call_prompt = loop {
+                if let Some(prompt) = harness.with_app(|app| {
+                    app.sessions()
+                        .get_session(&session_id)
+                        .ok()
+                        .and_then(|session| session.active_prompt_for_agent(&agent_id).cloned())
+                }) {
+                    break prompt;
+                }
+                assert!(
+                    Instant::now() < call_deadline,
+                    "new call did not start a call-agent turn in time"
+                );
+                harness.block_on_test_task(async {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                });
+            };
+            assert!(
+                state.owned.calls.is_call_turn(call_prompt.id())
+                    || call_prompt.id().starts_with("phone-call-"),
+                "expected kernel phone-call turn id, got {}",
+                call_prompt.id()
+            );
+            assert!(
+                call_prompt
+                    .text_for_provider()
+                    .contains("Take a message for Jonas."),
+                "new call prompt missing instruction: {}",
+                call_prompt.text_for_provider()
+            );
+            assert!(
+                !call_prompt.text_for_provider().contains("CEDARNOTE_2836"),
+                "new call prompt leaked old call words: {}",
+                call_prompt.text_for_provider()
+            );
+            assert!(
+                state
+                    .owned
+                    .context_handoff_for_dispatch(
+                        &session_id,
+                        &agent_id,
+                        &run,
+                        call_prompt.id(),
+                        false,
+                    )
+                    .unwrap()
+                    .is_none(),
+                "new phone-call turn must not receive a context handoff from prior Room history"
+            );
+            let dispatched_call_prompt = state
+                .owned
+                .prompt_with_pending_context_handoff(
+                    &session_id,
+                    &agent_id,
+                    &run,
+                    call_prompt.id(),
+                    call_prompt.text_for_provider(),
+                    false,
+                )
+                .unwrap();
+            assert_eq!(
+                dispatched_call_prompt,
+                call_prompt.text_for_provider(),
+                "dispatched phone-call turn must not have prior Room history injected"
+            );
+            assert!(
+                !dispatched_call_prompt.contains("CEDARNOTE_2836"),
+                "dispatched phone-call turn leaked old call words: {dispatched_call_prompt}"
+            );
+
+            harness
+                .dispatch(LocalDaemonRequest::Call(CallRequest {
+                    command: CallCommand::Hangup {
+                        call_id: new_call.call_id,
+                    },
+                }))
+                .unwrap();
+            let hangup_deadline = Instant::now() + Duration::from_secs(10);
+            while state
+                .owned
+                .calls
+                .active_agent_call_of(&session_id, &agent_id)
+                .is_some()
+            {
+                assert!(
+                    Instant::now() < hangup_deadline,
+                    "new call did not clear active call state after Hangup"
+                );
+                harness.block_on_test_task(async {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                });
+            }
+
+            // Control check: once off the call, stored Room history/brief IS still live for a non-call turn.
+            let non_call_injected = state
+                .owned
+                .prompt_with_pending_context_handoff(
+                    &session_id,
+                    &agent_id,
+                    &run,
+                    "prompt-person-followup",
+                    "Follow up on Mia's call",
+                    false,
+                )
+                .unwrap();
+            assert!(
+                non_call_injected.contains("CEDARNOTE_2836"),
+                "control check expected stored CEDARNOTE_2836 in non-call handoff: {non_call_injected}"
+            );
+
+            // Explicit deletion by the person must still delete every word and handoff brief completely.
+            harness
+                .dispatch(LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+                    session_ref: session_id.clone(),
+                    workspace_id: None,
+                }))
+                .unwrap();
+            let LocalDaemonResponse::RecallEvents { events, .. } = harness
+                .dispatch(LocalDaemonRequest::SearchRecall(SearchRecallRequest {
+                    query: "CEDARNOTE_2836".into(),
+                    session_id: None,
+                    agent_id: None,
+                    provider: None,
+                    model: None,
+                    workflow_id: None,
+                    machine_id: None,
+                    repo_root: None,
+                    worktree_path: None,
+                    kind: None,
+                    after_sequence: None,
+                    limit: Some(20),
+                }))
+                .unwrap()
+            else {
+                panic!("expected RecallEvents after delete");
+            };
+            assert!(
+                events.is_empty(),
+                "explicit DeleteSession must remove all old call words from search: {events:?}"
+            );
+            assert!(
+                store
+                    .load_agent_handoff_brief(&session_id, &agent_id)
+                    .unwrap()
+                    .is_none(),
+                "explicit DeleteSession must remove handoff brief"
+            );
+            let history_dir = config
+                .operational_history_path()
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            for entry in std::fs::read_dir(&history_dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_file() {
+                    let bytes = std::fs::read(&path).unwrap();
+                    assert!(
+                        !bytes.windows(14).any(|chunk| chunk == b"CEDARNOTE_2836"),
+                        "explicit DeleteSession left deleted words in {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+}

@@ -19,6 +19,23 @@ pub fn call_turn_id(prompt_id: &str) -> String {
     format!("{CALL_TURN_PREFIX}{prompt_id}")
 }
 
+pub fn is_call_turn_id(prompt_id: &str) -> bool {
+    prompt_id.starts_with(CALL_TURN_PREFIX)
+}
+
+/// Whether `prompt_id` belongs to a kernel-started phone call or runs while `(session_id, agent_id)`
+/// is on an active call, so earlier Room turns or briefs from other callers must not be injected.
+pub fn is_call_prompt(
+    calls: &CallService,
+    session_id: &str,
+    agent_id: &str,
+    prompt_id: &str,
+) -> bool {
+    is_call_turn_id(prompt_id)
+        || calls.is_call_turn(prompt_id)
+        || calls.active_agent_call_of(session_id, agent_id).is_some()
+}
+
 /// Leaves of an agent's output on a call which tools it used, and an error: all it writes or thinks is about the call.
 pub fn take_out_call_words(chunks: &mut Vec<ProviderPromptChunk>) {
     chunks.retain_mut(|chunk| {
@@ -73,9 +90,7 @@ fn turn_holds_call_words(
         return true;
     }
     match prompt {
-        Some(prompt) => {
-            prompt.id().starts_with(CALL_TURN_PREFIX) && prompt.person_asked_at_ms().is_none()
-        }
+        Some(prompt) => is_call_turn_id(prompt.id()) && prompt.person_asked_at_ms().is_none(),
         // What comes after the turn has ended is still its own, until the agent has left its summary.
         None => calls.agent_call_of(session_id, agent_id).is_some(),
     }
@@ -89,27 +104,6 @@ impl KernelRuntimeState {
         prompt: Option<&PromptQueueItem>,
     ) -> bool {
         turn_holds_call_words(&self.owned.calls, session_id, agent_id, prompt)
-    }
-
-    /// Calls from before row 1967 left their words in the Room; after the first start there are none.
-    pub async fn take_out_old_call_words(&self) {
-        let Some(bound) = self.owned.calls.call_agent_ref() else {
-            return;
-        };
-        let history = self.owned.operational_history_store.clone();
-        let cleaned =
-            tokio::task::spawn_blocking(move || history.take_out_old_call_turns(&bound.session_id))
-                .await;
-        let error = match cleaned {
-            Ok(Ok(_)) => return,
-            Ok(Err(error)) => error.to_string(),
-            Err(error) => error.to_string(),
-        };
-        crate::logging::warn_with_fields(
-            "calls.agent",
-            "the words of old calls could not be taken out of the call agent's Room",
-            serde_json::json!({ "error": error }),
-        );
     }
 
     /// "The text of this call is in Recents", once for each call.

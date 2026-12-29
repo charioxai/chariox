@@ -2643,10 +2643,9 @@ impl KernelRuntimeState {
     }
 
     // Launch outside the modem loop: an incoming call must ring even during provider startup.
-    async fn keep_call_agent_ready(&self) {
+    pub async fn keep_call_agent_ready(&self) {
         let calls = &self.owned.calls;
         let mut previous = None;
-        let mut old_calls_cleaned = false;
         loop {
             let seen = calls.changes().sequence();
             if !matches!(
@@ -2656,9 +2655,6 @@ impl KernelRuntimeState {
             {
                 calls.changes().wait_for_change_after(seen).await;
                 continue;
-            }
-            if !std::mem::replace(&mut old_calls_cleaned, true) {
-                self.take_out_old_call_words().await;
             }
             match self.warm_call_agent(previous.as_deref()).await {
                 Ok(run) => previous = run,

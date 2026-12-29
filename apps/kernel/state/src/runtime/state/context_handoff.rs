@@ -557,7 +557,11 @@ impl super::KernelRuntimeOwnedState {
         prompt_id: &str,
         steering: bool,
     ) -> Result<Option<PendingAgentContextHandoff>, DaemonError> {
-        if steering {
+        // Phone-call turns started by the kernel are self-contained for the current call and
+        // must not carry earlier Room turns or stored briefs from other callers into a new call.
+        if steering
+            || super::call_room::is_call_prompt(&self.calls, session_id, agent_id, prompt_id)
+        {
             return Ok(None);
         }
         let started = std::time::Instant::now();
