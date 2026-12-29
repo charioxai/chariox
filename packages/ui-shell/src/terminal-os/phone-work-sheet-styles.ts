@@ -28,6 +28,16 @@ export const phoneWorkSheetStyles = `
     padding: env(safe-area-inset-top) max(0.625rem,env(safe-area-inset-right)) env(safe-area-inset-bottom) max(0.625rem,env(safe-area-inset-left));
     transform: translateZ(0); contain: layout style paint;
   }
+  /* Phone sheets must stay 100% opaque even when a look defines translucent --lens/--mist or PhoneBar is not mounted. */
+  .terminal-os[data-look] .shell .shell-overlay[data-has-phone-sheet="true"] > [data-phone-sheet],
+  .terminal-os[data-look] .shell .shell-overlay > [data-phone-sheet],
+  .terminal-os[data-look] .shell :is(.provider-menu,.session-flyout-panel)[data-phone-sheet],
+  .terminal-os[data-look] dialog.ds-modal[data-has-phone-sheet="true"],
+  .terminal-os[data-look] .shell [data-phone-sheet] > .phone-sheet-controls {
+    background: var(--tint, var(--panel));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
   /* An approval stands above notices. A sheet that opens over it puts it out of reach and keeps its own place on top. */
   .terminal-os .shell-overlay.passkey-popup-layer[data-has-phone-sheet="true"]:not([inert], [inert] *, [data-under-sheet], [data-under-sheet] *),
   .terminal-os .shell .shell-overlay.passkey-popup-layer:not([inert], [inert] *, [data-under-sheet], [data-under-sheet] *) > [data-phone-sheet] {
