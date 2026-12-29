@@ -10658,14 +10658,109 @@ test('row 2963: post-scroll DOM echo skips resourcesRide and still=false tiles w
   assert.equal(stream.tilesPending, true, 'skipped tile check stays pending for next quiet packet');
 });
 
-test('row 2963: scrollBurst suppresses tilesDue/scrollTilesDue on non-empty DOM echo and skips 0x0 tracking iframes', () => {
-  const mirror = new Mirror2({ host: { pageSize: () => ({ width: 1200, height: 800 }) }, streams: new Map() });
-  const stream = mirror.stream({ id: 's', tab_id: 't', document_id: 'D1', issued: 5, acked: 5 });
+test('row 2963: scrollBurst skips empty-delta child-frame drains, while-loop font refreshes, and non-empty DOM echo stills for main-doc scroll', async () => {
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const world = { frame: { id: 'T', loaderId: 'D1', url: 'https://example.test/' }, ref: 'obs', sessionId: 's1', connection: { isOpen: () => true, send: async () => ({ frameTree: { frame: { id: 'T', loaderId: 'D1' } } }) } };
+  const host = {
+    protection: 'none',
+    generation: 1,
+    tabs: new Map([['t', tab]]),
+    scales: new Map([['t', 1]]),
+    pageSize: () => ({ width: 390, height: 716 }),
+    browser: { connection: world.connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 's1']]), responseBodies: { settled: 1 } },
+    timing: Object.assign(() => {}, { event() {} }),
+  };
+  const service = { host, streams: new Map(), require: () => stream };
+  const mirror = new Mirror2(service);
+  const stream = mirror.stream({ id: 's-outlier', scope: 'owner', tab_id: 't', document_id: 'D1', policy: 'none' });
+  service.streams.set('s-outlier', stream);
+  stream.world = world;
+  stream.issued = 5;
+  stream.acked = 5;
+  stream.resetAt = 1;
+  stream.policy = 'none';
+  stream.layoutKey = mirror.layoutKey('t');
+  stream.header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,420]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+  stream.fontsDirty = true;
+  stream.fontsCheckedAt = 0;
   stream.scrollInputAt = Date.now();
+  stream.scrollInputSlot = 0;
   stream.movedAt = Date.now() - 500;
   stream.scrollTilesPending = true;
   stream.tilesPending = true;
   stream.tilesAt = 0;
-  assert.equal(mirror.scrollBurst(stream), true);
-  assert.equal(mirror.tilesDue(stream), false, 'tilesDue must not force still=true on post-scroll DOM echo');
+
+  // Empty intermediate post-scroll drain (before page scroll handler mutates header) must skip child-frame drain,
+  // hold continuation, skip while-loop refreshFonts, and ship the header DOM echo with still=false (no tile stall).
+  let childDrainCalls = 0;
+  let refreshFontCalls = 0;
+  let waitCalls = 0;
+  const tileStillArgs = [];
+  mirror.world = async () => world;
+  mirror.frames.drain = async () => { childDrainCalls++; return { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false }; };
+  mirror.refreshFonts = async () => { refreshFontCalls++; return false; };
+  mirror.syncScriptFonts = async () => false;
+  mirror.keepFullSheets = async () => {};
+  mirror.tiles = async (_w, _tab, _s, _reset, still) => { tileStillArgs.push(still); return []; };
+  mirror.askWheel = async () => {};
+  mirror.askWheelBackground = () => {};
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.drain(')) {
+      return { ops: [], sheets: [], resources: [], changed: [], scroll: [0, 420], snapshot_complete: true, loaded: 1, focused: null, focus_visible: false, selection: null, fragment: null, font_failures: [], media_playing: false };
+    }
+    if (expr.includes('.waitDrain(')) {
+      waitCalls++;
+      assert.ok(expr.includes(',true)'), `expected waitDrain to hold continuation during scrollBurst, got ${expr}`);
+      if (waitCalls === 1) {
+        return { ops: [], sheets: [], resources: [], changed: [], scroll: [0, 420], snapshot_complete: true, loaded: 1, focused: null, focus_visible: false, selection: null, fragment: null, font_failures: [], media_playing: false };
+      }
+      return { ops: [{ op: 'attr', id: 'n5', name: 'id', value: 'GlobalNavigation-Persistent' }], sheets: [], resources: [], changed: [], scroll: [0, 420], snapshot_complete: true, loaded: 1, focused: null, focus_visible: false, selection: null, fragment: null, font_failures: [], media_playing: false };
+    }
+    return {};
+  };
+  stream.ownScrolls.set(null, '[0,420]');
+  stream.sentScroll = [0, 420];
+  // Clear scrollTilesPending during waitDrain so empty() stays true for waitDrain testing, then re-arm before header echo.
+  stream.scrollTilesPending = false;
+  stream.tilesPending = false;
+
+  const wire = await mirror.next(stream, { subscription_id: 's-outlier', after_sequence: 5, generation: 1, wait_ms: 400 }, 'owner');
+  assert.ok(wire && !wire.fallback, `expected live post-scroll DOM echo packet, got ${JSON.stringify(wire)}`);
+  assert.equal(waitCalls, 2, 'expected two waitDrain polls before header mutation arrived');
+  assert.equal(childDrainCalls, 0, 'empty intermediate post-scroll drain must skip cross-origin child frame drain during main-doc scrollBurst');
+  assert.equal(refreshFontCalls, 0, 'while-loop must skip refreshFonts during scrollBurst');
+  assert.deepEqual(tileStillArgs, [false], 'post-scroll DOM echo must keep still=false even while tiles are pending');
+});
+
+test('row 2963: materialize aborts before at=0 when scroll arrives during setup and caps non-font resource bursts per packet', async () => {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const world = { frame: { loaderId: 'D1' }, ref: 'obs', connection: { isOpen: () => true } };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
+  const host = { tabs: new Map([['t', tab]]), browser: { documentIdsByTarget: new Map([['T', 'D1']]), responseBodies: { settled: 1 } }, timing: Object.assign(() => {}, { event() {} }) };
+  const mirror = new Mirror2({ host, streams: new Map() });
+  const makeEntries = (n) => new Map(Array.from({ length: n }, (_, i) => [`r${i + 1}`, { key: `r${i + 1}`, kind: 'image', url: `https://example.test/i${i + 1}.png`, state: 'new', tries: 0, sent: false }]));
+
+  // 1. Scroll arriving during nearImages setup aborts before even starting resource 0 readSource.
+  const s1 = mirror.stream({ id: 's-abort0', tab_id: 't', document_id: 'D1', issued: 10, acked: 10 });
+  s1.resources = makeEntries(4);
+  let reads1 = 0;
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('nearImages')) {
+      s1.scrollInputAt = Date.now() + 1;
+      return { all: [], near: [], hidden: [] };
+    }
+    return 1;
+  };
+  mirror.sourceBody = async () => { reads1++; return { body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 }; };
+  const out1 = await mirror.materialize(world, s1, null, 1);
+  assert.equal(out1.length, 0, 'materialize must abort immediately when scroll arrives during setup');
+  assert.equal(reads1, 0, 'resource 0 must not start reading after scroll arrives during setup');
+
+  // 2. Large burst of tiny images (e.g. 40 icons) is capped per packet so viewer main thread never stalls on 50+ blobs at once.
+  const s2 = mirror.stream({ id: 's-cap', tab_id: 't', document_id: 'D1', issued: 10, acked: 10 });
+  s2.resources = makeEntries(40);
+  mirror.evaluate = async (_w, expr) => expr.includes('nearImages') ? { all: [], near: [], hidden: [] } : 1;
+  mirror.sourceBody = async () => ({ body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 });
+  const out2 = await mirror.materialize(world, s2, null, 1);
+  assert.ok(out2.length > 0 && out2.length <= 16, `expected non-font batch capped to <=16 resources per packet, got ${out2.length}`);
 });
