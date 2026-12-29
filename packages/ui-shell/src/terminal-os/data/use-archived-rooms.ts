@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Archived Rooms: every kernel's archived Rooms from its `archived_rooms` feed, and Restore through the kernel.
-import { useEffect, useState } from "react"
-import type { KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
+import { useCallback, useEffect, useRef, useState } from "react"
+import { deviceLockResource, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 // From its own module, not the package index: it loads with Settings, not with the first paint.
 import { archivedRoomsResource, restoreArchivedRoom, type ArchivedRoom } from "@chariox/terminal-domain/dist/room/archived-rooms.js"
 
+import { useOptionalDataStore } from "./data-context.js"
 import { useKeyedAction } from "./use-action.js"
 
 export interface ArchivedRoomRow {
@@ -17,16 +18,124 @@ export interface ArchivedRoomRow {
 
 const rowKey = (row: ArchivedRoomRow) => JSON.stringify([row.kernelId, row.room.id])
 
+function sameArchivedRooms(a: readonly ArchivedRoom[] | undefined, b: readonly ArchivedRoom[]): boolean {
+  if (a === b) return true
+  if (!a || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!, y = b[i]!
+    if (x.id !== y.id || x.alias !== y.alias || x.project_id !== y.project_id || x.archived_at_ms !== y.archived_at_ms) return false
+  }
+  return true
+}
+
+function alreadyGoneReason(reason: string): boolean {
+  return /\b(not found|already (restored|active|deleted)|no such|missing)\b/i.test(reason)
+}
+
 /** Settings reads the feed as it opens, so the section has its rows when chosen. The rows in kernel order, each kernel's in the order its feed keeps; a Room being restored leaves at once and comes back if the kernel refuses. */
 export function useArchivedRooms(navigator: Navigator, kernels: readonly OutlineKernel[]) {
-  const [byKernel, setByKernel] = useState<ReadonlyMap<KernelId, readonly ArchivedRoom[]>>(new Map())
+  const dataStore = useOptionalDataStore()
+  const [retireEpoch, setRetireEpoch] = useState(0)
+  const [storeVersion, setStoreVersion] = useState(0)
+  useEffect(() => {
+    if (!dataStore) return
+    const stopRetire = dataStore.onRetired(() => setRetireEpoch(n => n + 1))
+    const stopSub = dataStore.subscribe(() => setStoreVersion(n => n + 1))
+    return () => { stopRetire(); stopSub() }
+  }, [dataStore])
+
+  const readCachedMap = useCallback((ids: readonly KernelId[]) => {
+    const next = new Map<KernelId, readonly ArchivedRoom[]>()
+    if (!dataStore) return next
+    for (const id of ids) {
+      const cached = dataStore.view(archivedRoomsResource, id, undefined)
+      if (cached.state === "data") next.set(id, cached.data)
+    }
+    return next
+  }, [dataStore])
+
+  const [byKernelScoped, setByKernelScoped] = useState<{ readonly epoch: number; readonly map: ReadonlyMap<KernelId, readonly ArchivedRoom[]> }>(() => ({
+    epoch: retireEpoch,
+    map: readCachedMap(kernels.map(kernel => kernel.id)),
+  }))
+  const byKernelRef = useRef<ReadonlyMap<KernelId, readonly ArchivedRoom[]>>(byKernelScoped.map)
+  byKernelRef.current = byKernelScoped.epoch === retireEpoch ? byKernelScoped.map : new Map()
+
+  const pointerHoldingRef = useRef(false)
+  const pendingUpdatesRef = useRef<Map<KernelId, readonly ArchivedRoom[]>>(new Map())
+
+  const commitKernelRooms = useCallback((kernelId: KernelId, rooms: readonly ArchivedRoom[], epoch: number) => {
+    if (dataStore) {
+      const existing = dataStore.view(archivedRoomsResource, kernelId, undefined)
+      if (existing.state !== "data" || !sameArchivedRooms(existing.data, rooms)) {
+        dataStore.put(archivedRoomsResource, kernelId, undefined, rooms)
+      }
+    }
+    setByKernelScoped(previous => {
+      const base = previous.epoch === epoch ? previous.map : new Map<KernelId, readonly ArchivedRoom[]>()
+      if (sameArchivedRooms(base.get(kernelId), rooms)) return previous.epoch === epoch ? previous : { epoch, map: base }
+      return { epoch, map: new Map(base).set(kernelId, rooms) }
+    })
+  }, [dataStore])
+
+  const holdReorder = useCallback((holding: boolean) => {
+    pointerHoldingRef.current = holding
+    if (!holding && pendingUpdatesRef.current.size > 0) {
+      const entries = [...pendingUpdatesRef.current.entries()]
+      pendingUpdatesRef.current.clear()
+      for (const [kernelId, rooms] of entries) commitKernelRooms(kernelId, rooms, retireEpoch)
+    }
+  }, [commitKernelRooms, retireEpoch])
+
   const kernelIds = kernels.map(kernel => kernel.id).join("\n")
   useEffect(() => {
-    const stops = kernelIds.split("\n").filter(Boolean).map(kernelId => navigator.watchKernelResource(kernelId as KernelId, archivedRoomsResource, undefined, {}, rooms => setByKernel(previous => new Map(previous).set(kernelId as KernelId, rooms))))
+    pendingUpdatesRef.current.clear()
+    const ids = kernelIds.split("\n").filter(Boolean) as KernelId[]
+    if (dataStore) {
+      setByKernelScoped(previous => {
+        const base = previous.epoch === retireEpoch ? previous.map : new Map<KernelId, readonly ArchivedRoom[]>()
+        let changed = previous.epoch !== retireEpoch
+        const next = new Map(base)
+        for (const id of ids) {
+          if (next.has(id)) continue
+          const cached = dataStore.view(archivedRoomsResource, id, undefined)
+          if (cached.state === "data") { next.set(id, cached.data); changed = true }
+        }
+        return changed ? { epoch: retireEpoch, map: next } : previous
+      })
+    }
+    const stops = ids.map(kernelId => navigator.watchKernelResource(kernelId, archivedRoomsResource, undefined, {}, rooms => {
+      if (pointerHoldingRef.current) {
+        const prevList = byKernelRef.current.get(kernelId)
+        const changed = prevList !== undefined && (prevList.length !== rooms.length || prevList.some((r, i) => r.id !== rooms[i]?.id))
+        if (changed) {
+          pendingUpdatesRef.current.set(kernelId, rooms)
+          return
+        }
+      }
+      commitKernelRooms(kernelId, rooms, retireEpoch)
+    }))
     return () => { for (const stop of stops) stop() }
-  }, [navigator, kernelIds])
+  }, [navigator, kernelIds, dataStore, retireEpoch, commitKernelRooms])
+
   const [restoring, setRestoring] = useState<ReadonlySet<string>>(new Set())
-  const all = kernels.flatMap(kernel => (byKernel.get(kernel.id) ?? []).map((room): ArchivedRoomRow => ({
+  // Read live from DataStore so sign-out, lock, or machine switch never shows a single frame of stale data.
+  // While the finger is down, freeze the rendered order to `byKernel` so background pushes never shift rows under a tap.
+  void storeVersion
+  const byKernel = byKernelScoped.epoch === retireEpoch ? byKernelScoped.map : new Map<KernelId, readonly ArchivedRoom[]>()
+  const roomsForKernel = (kernelId: KernelId): readonly ArchivedRoom[] | undefined => {
+    if (dataStore) {
+      const lock = dataStore.view(deviceLockResource, kernelId, undefined)
+      if (lock.state === "data" && lock.data.enforced_for_client && (lock.data.locked || lock.data.chariox_locked)) return undefined
+      if (pointerHoldingRef.current && byKernel.has(kernelId)) return byKernel.get(kernelId)
+      const live = dataStore.view(archivedRoomsResource, kernelId, undefined)
+      if (live.state === "data") return live.data
+      return byKernel.get(kernelId)
+    }
+    return byKernel.get(kernelId)
+  }
+
+  const all = kernels.flatMap(kernel => (roomsForKernel(kernel.id) ?? []).map((room): ArchivedRoomRow => ({
     kernelId: kernel.id, kernelName: kernel.name, room,
     projectName: room.project_id === null ? null : kernel.projects.find(project => project.id === room.project_id)?.name ?? null,
   })))
@@ -34,13 +143,19 @@ export function useArchivedRooms(navigator: Navigator, kernels: readonly Outline
   // A restored Room has left the kernel's list: forget it here too, so it shows again if it is archived again.
   useEffect(() => { setRestoring(current => { const keep = new Set(listed.split("\n")); const next = new Set([...current].filter(key => keep.has(key))); return next.size === current.size ? current : next }) }, [listed])
   const rows = all.filter(row => !restoring.has(rowKey(row)))
-  const loading = rows.length === 0 && kernels.some(kernel => kernel.connectivity.state === "connected" && !byKernel.has(kernel.id))
+  const loading = rows.length === 0 && kernels.some(kernel => kernel.connectivity.state === "connected" && roomsForKernel(kernel.id) === undefined)
+  const stale = rows.length > 0 && kernels.some(kernel => kernel.connectivity.state !== "connected" && (roomsForKernel(kernel.id)?.length ?? 0) > 0)
   const restore = useKeyedAction("settings.restore-room", rowKey, async (row: ArchivedRoomRow) => {
     setRestoring(current => new Set(current).add(rowKey(row)))
     const result = await restoreArchivedRoom(navigator, row.kernelId, row.room.id)
     if (result.changed) return
+    if (alreadyGoneReason(result.reason)) {
+      const current = roomsForKernel(row.kernelId) ?? []
+      commitKernelRooms(row.kernelId, current.filter(room => room.id !== row.room.id), retireEpoch)
+      return
+    }
     setRestoring(current => { const next = new Set(current); next.delete(rowKey(row)); return next })
     navigator.roomNotice.update(() => `Couldn’t restore ${(row.room.alias ?? row.room.id)}; it stays archived. ${result.reason}`)
   })
-  return { rows, loading, restore }
+  return { rows, loading, stale, holdReorder, restore }
 }

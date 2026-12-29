@@ -118,9 +118,11 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
     messages,
     contacts,
     loadingMessages,
+    stale,
     error,
     selectedThreadId,
     selectThread,
+    holdReorder,
     sendMessage,
     deleteMessage,
     deleteThread,
@@ -498,13 +500,28 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
         </div>
       ) : null}
 
+      {stale ? (
+        <div className="messages-stale-note" role="status" data-messages-stale="true">
+          Offline — showing last known conversations.
+        </div>
+      ) : null}
+
       <div className="messages-body">
         {showSidebar ? (
-          <aside className="messages-sidebar" aria-label="Message threads" data-messages-thread-list>
+          <aside
+            className="messages-sidebar"
+            aria-label="Message threads"
+            data-messages-thread-list
+            onPointerDown={() => holdReorder(true)}
+            onPointerUp={() => holdReorder(false)}
+            onPointerCancel={() => holdReorder(false)}
+          >
             {threads.length === 0 ? (
-              <div className="messages-empty" data-messages-empty>
-                No conversations yet. Tap New to send a text message.
-              </div>
+              threadsLoaded ? (
+                <div className="messages-empty" data-messages-empty>
+                  No conversations yet. Tap New to send a text message.
+                </div>
+              ) : null
             ) : (
               threads.map(thread => (
                 <OpenArea

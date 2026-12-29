@@ -124,3 +124,49 @@ test("row 2587: Settings > Archived Rooms does not spin forever when no machine 
   assert.equal(shell.doc.querySelector("[data-archived-rooms] [data-loading-mark]"), null)
   assert.equal(shell.doc.querySelector("[data-archived-rooms] [data-archived-rooms-empty]")?.textContent, "No archived Rooms yet.")
 })
+
+test("warm-cache slice 1 (Archived Rooms): warm reopen paints frame 1, holds reorder on pointerdown, drops already-gone room without error, stays readable offline, and clears on sign-out/lock", async t => {
+  const shell = await openArchive(t)
+  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Old spike", "Bug bash"])
+
+  // 1. Warm reopen: close Settings and reopen Archived Rooms -> cached rows present on frame 1 without LoadingMark!
+  await shell.click("[data-action='close-window']")
+  await shell.click("[data-dock-item='settings']")
+  await shell.click("[data-settings-section='archived']")
+  assert.equal(shell.doc.querySelector("[data-archived-rooms] [data-loading-mark]"), null, "warm reopen never flashes loading mark")
+  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Old spike", "Bug bash"], "warm reopen paints cached archived Rooms on frame 1")
+
+  // 2. Condition 3: quiet refresh does not shift rows while pointer is down; applies on pointerup!
+  const inv = shell.doc.querySelector<HTMLElement>("[data-archived-rooms] .settings-kernel-inventory")!
+  await act(async () => { inv.dispatchEvent(new window.Event("pointerdown", { bubbles: true })) })
+  await act(async () => {
+    shell.kernel.archivedRooms = [
+      ...shell.kernel.archivedRooms,
+      { id: "room-new", alias: "Release notes", project_id: null, archived_at_ms: Date.now() },
+    ]
+    await shell.kernel.pushResources()
+  })
+  await settle()
+  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Old spike", "Bug bash"], "list stays frozen while finger is down")
+  await act(async () => { inv.dispatchEvent(new window.Event("pointerup", { bubbles: true })) })
+  await settle()
+  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Old spike", "Bug bash", "Release notes"], "queued update applies smoothly after pointer lifts")
+
+  // 3. Condition 2: Restore on an already-restored/missing room evicts it quietly without an error notice!
+  shell.kernel.restoreRefusal = "Session not found"
+  await shell.click("[data-archived-room='room-old'] button")
+  await settle()
+  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Bug bash", "Release notes"], "already-gone room removed cleanly")
+  assert.doesNotMatch(shell.doc.body.textContent ?? "", /Couldn’t restore Old spike/, "no error notice in the person's face for an already-gone room")
+  shell.kernel.restoreRefusal = null
+
+  // 4. Condition 4: offline keeps known list readable with explicit stale indicator!
+  await act(async () => { shell.kernel.setStatus({ state: "reconnecting", reason: "offline", networkOffline: true }) })
+  await settle()
+  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Bug bash", "Release notes"], "known archived Rooms stay readable while offline")
+  assert.ok(shell.doc.querySelector("[data-archived-rooms-stale='true']"), "offline shows explicit stale note instead of pretending to be fresh")
+
+  // 5. Condition 1: sign-out/purge clears cached archived Rooms synchronously!
+  await act(async () => { await shell.navigator.data!.purge() })
+  assert.deepEqual(rows(shell), [], "sign-out/purge clears cached archived Rooms synchronously")
+})
