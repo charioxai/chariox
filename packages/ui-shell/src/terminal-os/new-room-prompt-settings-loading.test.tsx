@@ -5,7 +5,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
-import { createStore, noKernels, noLaunchState, type DirectoryPhase, type KernelId, type Navigator } from "@chariox/terminal-domain"
+import { applyDirectory, applyLinkStatus, createStore, noKernels, type DirectoryPhase, type KernelId, type LaunchState, type Navigator } from "@chariox/terminal-domain"
 import { NewRoomPromptSettings, resolveLoadingPromptField } from "./new-room-prompt-settings.js"
 
 test("Row 1600: resolveLoadingPromptField assigns Loading… to at most one pending prompt chip", () => {
@@ -41,20 +41,14 @@ test("Row 1600: resolveLoadingPromptField assigns Loading… to at most one pend
 
 test("Row 1600: desktop NewRoomPromptSettings never renders duplicate adjacent Loading… chips on cold open", async t => {
   const k1 = "k1" as KernelId
-  const kernels = createStore({
-    ...noKernels,
-    order: [k1],
-    byId: {
-      [k1]: {
-        id: k1,
-        name: "box-1",
-        link: { state: "ready", protocol: 1117 },
-        roomList: { state: "loading" },
-        remembered: false,
-      },
-    },
-  } as unknown as ReturnType<Navigator["kernels"]["get"]>)
-  const launch = createStore(noLaunchState)
+  const kernels = createStore(
+    applyLinkStatus(
+      applyDirectory(noKernels, [{ kernelId: k1, displayName: "box-1", issuer: "cloud", presence: "online" }]),
+      k1,
+      { state: "ready", protocol: 1117 },
+    ),
+  )
+  const launch = createStore<LaunchState>({ byKernel: {} })
   const directoryPhase = createStore<DirectoryPhase>({ state: "ready" })
   const navigator = {
     kernels,
