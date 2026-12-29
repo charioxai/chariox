@@ -408,7 +408,7 @@ async fn launch_gateway(
                 .owned
                 .config_projection
                 .snapshot()
-                .kernel_websocket_origin(),
+                .agent_cli_endpoint(),
         )
         .env("CHARIOX_PUBLICATION_EXIT_ON_STDIN_CLOSE", "1");
     // A kernel that requires its host's token has no laptop token file for the

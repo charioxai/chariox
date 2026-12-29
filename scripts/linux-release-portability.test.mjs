@@ -253,7 +253,7 @@ test('Row 1452: package-runtime-release.mjs rejects a host-built ELF whose GLIBC
   for (const name of ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2']) {
     await put(join(inputs, name), createMinimalLinuxElfFixture('linux-x64', 'codec', name), 0o644);
   }
-  for (const name of ['enrollment-observer.mjs', 'chariox-managed-bootstrap.service', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt']) {
+  for (const name of ['enrollment-observer.mjs', 'chariox-managed-bootstrap.service', 'agent-trigger-main.mjs', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt']) {
     await put(join(inputs, name), `stub-${name}\n`, 0o644);
   }
   const builtinApps = join(root, 'builtin-apps');
@@ -292,6 +292,7 @@ test('Row 1452: package-runtime-release.mjs rejects a host-built ELF whose GLIBC
       '--ffmpeg-license', join(inputs, 'COPYING.LGPLv2.1'),
       '--vaapi-license', join(inputs, 'COPYING.VAAPI-MIT'),
       '--ffmpeg-notice', join(inputs, 'FFMPEG-NOTICE.txt'),
+      '--agent-trigger-gateway', join(inputs, 'agent-trigger-main.mjs'),
       '--builtin-apps-dir', builtinApps,
       '--signing-key', keyPem,
       '--source', srcRepo,
@@ -324,6 +325,7 @@ test('Row 1452: package-runtime-release.mjs rejects a host-built ELF whose GLIBC
       '--ffmpeg-license', join(inputs, 'COPYING.LGPLv2.1'),
       '--vaapi-license', join(inputs, 'COPYING.VAAPI-MIT'),
       '--ffmpeg-notice', join(inputs, 'FFMPEG-NOTICE.txt'),
+      '--agent-trigger-gateway', join(inputs, 'agent-trigger-main.mjs'),
       '--builtin-apps-dir', builtinApps,
       '--signing-key', keyPem,
       '--source', srcRepo,

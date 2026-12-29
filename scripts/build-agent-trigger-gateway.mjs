@@ -12,6 +12,7 @@ import { chmod, copyFile, lstat, mkdir, readdir, readFile, rm } from 'node:fs/pr
 import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { gzipSync } from 'node:zlib';
 
 export const GATEWAY_ENTRY = 'agent-trigger-main.mjs';
 export const GATEWAY_ASSETS_DIR = 'agent-trigger-assets';
@@ -89,6 +90,20 @@ export async function buildAgentTriggerGateway({ output, repoRoot = REPO_ROOT, s
 
   await rm(outDir, { recursive: true, force: true });
   await mkdir(outDir, { recursive: true, mode: 0o755 });
+  const assetsDest = join(outDir, GATEWAY_ASSETS_DIR);
+  const assets = await copyRegularTree(assetsSource, assetsDest);
+  if (!assets.includes('viewer.js')) {
+    fail('bundled gateway assets are missing viewer.js');
+  }
+  // Embed the viewer asset tree inside `agent-trigger-main.mjs` so single-file
+  // managed/rented machine releases boot without a separate 100+ file directory.
+  const embeddedAssets = {};
+  for (const rel of assets) {
+    embeddedAssets[rel] = (await readFile(join(assetsDest, rel))).toString('base64');
+  }
+  const embeddedAssetsGzBase64 = gzipSync(Buffer.from(JSON.stringify(embeddedAssets), 'utf8'), {
+    level: 9,
+  }).toString('base64');
   const esbuild = await loadEsbuild(root);
   const entryDest = join(outDir, GATEWAY_ENTRY);
   await esbuild.build({
@@ -100,14 +115,12 @@ export async function buildAgentTriggerGateway({ output, repoRoot = REPO_ROOT, s
     target: 'node22',
     minify: true,
     banner: {
-      js: 'import { createRequire as __charioxCreateRequire } from "node:module"; const require = __charioxCreateRequire(import.meta.url);',
+      js:
+        'import { createRequire as __charioxCreateRequire } from "node:module"; const require = __charioxCreateRequire(import.meta.url);' +
+        ` globalThis.__charioxEmbeddedAgentTriggerAssetsGzBase64 = ${JSON.stringify(embeddedAssetsGzBase64)};`,
     },
   });
   await chmod(entryDest, 0o644);
-  const assets = await copyRegularTree(assetsSource, join(outDir, GATEWAY_ASSETS_DIR));
-  if (!assets.includes('viewer.js')) {
-    fail('bundled gateway assets are missing viewer.js');
-  }
   const entryBytes = await readFile(entryDest);
   return {
     output: outDir,

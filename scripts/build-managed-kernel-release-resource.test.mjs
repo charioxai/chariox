@@ -267,6 +267,7 @@ if [ "$1" = buildx ] && [ "$2" = build ]; then
   printf 'GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\\n' > "$destination/COPYING.LGPLv2.1"
   printf 'MIT License\\n' > "$destination/COPYING.VAAPI-MIT"
   printf 'FFmpeg 7.1.6 notice\\n' > "$destination/FFMPEG-NOTICE.txt"
+  printf 'export {};\\n' > "$destination/agent-trigger-main.mjs"
   printf '{"buildx.build.ref":"%s"}\\n' "$build_ref" > "$metadata_path"
   exit 0
 fi
@@ -609,6 +610,7 @@ test("managed release build requires a bounded, already-running Buildx builder b
   assert.doesNotMatch(trace.join("\n"), /--bootstrap|buildx create|buildx stop|buildx rm/)
   assert.deepEqual((await readdir(fixture.output)).sort(), [
     "COPYING.LGPLv2.1", "COPYING.VAAPI-MIT", "FFMPEG-NOTICE.txt",
+    "agent-trigger-main.mjs",
     "build-attestation.json", "build-attestation.sig", "builder-public-key", "builtin-apps",
     "chariox", "chariox-app-node-worker", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
@@ -621,6 +623,7 @@ test("managed release build requires a bounded, already-running Buildx builder b
     "chariox-app-package", "chariox-app-wasm-worker", "chariox-app-node-worker", "chariox",
     "libavcodec.so.61", "libavutil.so.59", "libva.so.2", "libva-drm.so.2", "libdrm.so.2",
     "COPYING.LGPLv2.1", "COPYING.VAAPI-MIT", "FFMPEG-NOTICE.txt",
+    "agent-trigger-main.mjs",
     "chariox-builtin-apps",
   ])
   assert.equal((await lstat(join(fixture.output, "libavcodec.so.61"))).mode & 0o777, 0o644)
@@ -631,6 +634,7 @@ test("managed release build requires a bounded, already-running Buildx builder b
   assert.equal((await lstat(join(fixture.output, "COPYING.LGPLv2.1"))).mode & 0o777, 0o644)
   assert.equal((await lstat(join(fixture.output, "COPYING.VAAPI-MIT"))).mode & 0o777, 0o644)
   assert.equal((await lstat(join(fixture.output, "FFMPEG-NOTICE.txt"))).mode & 0o777, 0o644)
+  assert.equal((await lstat(join(fixture.output, "agent-trigger-main.mjs"))).mode & 0o777, 0o644)
   const signature = Buffer.from(await readFile(join(fixture.output, "build-attestation.sig"), "utf8"), "base64")
   assert.equal(verify(null, attestation, fixture.keys.publicKey, signature), true)
 })
@@ -714,6 +718,7 @@ test("a post-rename directory-sync failure retains a prepared barrier for safe r
   assert.equal(await lstat(barrier.sourceDirectory).then(() => true, () => false), false)
   assert.deepEqual((await readdir(fixture.output)).sort(), [
     "COPYING.LGPLv2.1", "COPYING.VAAPI-MIT", "FFMPEG-NOTICE.txt",
+    "agent-trigger-main.mjs",
     "build-attestation.json", "build-attestation.sig", "builder-public-key", "builtin-apps",
     "chariox", "chariox-app-node-worker", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
@@ -901,6 +906,7 @@ test("managed release restart keeps the builder leased until the exact prior sou
   assert.equal(await readFile(originalSourceFile).then(() => true, () => false), false)
   assert.deepEqual((await readdir(fixture.output)).sort(), [
     "COPYING.LGPLv2.1", "COPYING.VAAPI-MIT", "FFMPEG-NOTICE.txt",
+    "agent-trigger-main.mjs",
     "build-attestation.json", "build-attestation.sig", "builder-public-key", "builtin-apps",
     "chariox", "chariox-app-node-worker", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",

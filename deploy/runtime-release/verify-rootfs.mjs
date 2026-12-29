@@ -8,6 +8,7 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path"
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex")
 const BUILD_TARGET = "x86_64-unknown-linux-gnu"
 const SLICE_RELAY_PATH = "/usr/lib/chariox/slice-build-context/apps/kernel/slice-linux-docker/prebuilt/chariox-relay"
+const AGENT_TRIGGER_GATEWAY_PATH = "/usr/local/share/chariox/agent-trigger-gateway/agent-trigger-main.mjs"
 const BUILTIN_APPS_PATH = "/usr/local/share/chariox/apps"
 function fail(message) {
   throw new Error(message)
@@ -236,10 +237,16 @@ async function verifyBuilderAttestation(
     fail("release manifest contains an incomplete display codec artifact set")
   }
   const attestsDisplayCodecs = codecCount === codecNames.length
+  const attestsAgentTriggerGateway = verifiedArtifactDigests.has("agent-trigger-main.mjs")
   if (!verifiedArtifactDigests.has("chariox-builtin-apps")) {
     fail("release manifest is missing required built-in Apps tree chariox-builtin-apps")
   }
-  const expectedCount = 3 + (attestsAppBinaries ? 3 : 0) + (attestsDisplayCodecs ? codecNames.length : 0) + 1
+  const expectedCount =
+    3 +
+    (attestsAppBinaries ? 3 : 0) +
+    (attestsDisplayCodecs ? codecNames.length : 0) +
+    (attestsAgentTriggerGateway ? 1 : 0) +
+    1
   if (
     attestation.schemaVersion !== 1 ||
     attestation.sourceCommit !== manifest.sourceCommit ||
@@ -263,6 +270,7 @@ async function verifyBuilderAttestation(
       ["chariox-app-node-worker", verifiedArtifactDigests.get("chariox-app-node-worker")],
     ] : []),
     ...(attestsDisplayCodecs ? codecNames.map((name) => [name, verifiedArtifactDigests.get(name)]) : []),
+    ...(attestsAgentTriggerGateway ? [["agent-trigger-main.mjs", verifiedArtifactDigests.get("agent-trigger-main.mjs")]] : []),
     ["chariox-builtin-apps", verifiedArtifactDigests.get("chariox-builtin-apps")],
   ]
   for (const [index, artifact] of attestation.artifacts.entries()) {
@@ -359,6 +367,11 @@ async function verifyRootfs(rootfs, expectedDigest, trustedKeyPath, trustedBuild
     if (typeof artifact.name !== "string" || !artifact.name || seen.has(artifact.name) || paths.has(artifact.path) || !/^sha256:[a-f0-9]{64}$/.test(artifact.sha256)) fail("release artifact is invalid or duplicated")
     const path = artifactPath(rootfs, artifact.path)
     const metadata = await lstat(path)
+    if (artifact.name === "agent-trigger-main.mjs") {
+      if (artifact.path !== AGENT_TRIGGER_GATEWAY_PATH || !metadata.isFile()) {
+        fail(`agent-trigger-main.mjs must be a regular file at ${AGENT_TRIGGER_GATEWAY_PATH}`)
+      }
+    }
     if (artifact.name === "chariox-builtin-apps") {
       if (artifact.path !== BUILTIN_APPS_PATH || !metadata.isDirectory()) {
         fail("chariox-builtin-apps must be a directory at /usr/local/share/chariox/apps")

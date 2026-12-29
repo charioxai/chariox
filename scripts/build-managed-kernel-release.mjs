@@ -31,6 +31,7 @@ const ARTIFACTS = [
   "COPYING.LGPLv2.1",
   "COPYING.VAAPI-MIT",
   "FFMPEG-NOTICE.txt",
+  "agent-trigger-main.mjs",
   "chariox",
   "chariox-app-node-worker",
   "chariox-app-package",
@@ -48,6 +49,7 @@ const LIBRARY_ARTIFACTS = new Set([
   "COPYING.LGPLv2.1",
   "COPYING.VAAPI-MIT",
   "FFMPEG-NOTICE.txt",
+  "agent-trigger-main.mjs",
   "libavcodec.so.61",
   "libavutil.so.59",
   "libdrm.so.2",
@@ -949,6 +951,7 @@ export async function runManagedKernelReleaseBuild(options, {
         { name: "COPYING.LGPLv2.1", sha256: await sha256File(join(pending, "COPYING.LGPLv2.1")) },
         { name: "COPYING.VAAPI-MIT", sha256: await sha256File(join(pending, "COPYING.VAAPI-MIT")) },
         { name: "FFMPEG-NOTICE.txt", sha256: await sha256File(join(pending, "FFMPEG-NOTICE.txt")) },
+        { name: "agent-trigger-main.mjs", sha256: await sha256File(join(pending, "agent-trigger-main.mjs")) },
         { name: "chariox-builtin-apps", sha256: builtinAppsDigest },
       ],
     }))

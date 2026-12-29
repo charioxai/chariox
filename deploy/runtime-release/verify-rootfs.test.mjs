@@ -45,6 +45,10 @@ async function shaTree(dir) {
 async function makeRootfsFixture(t, {
   codecNames = ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt'],
   attestedCodecNames = codecNames,
+  includeAgentTriggerGateway = true,
+  attestedAgentTriggerGateway = includeAgentTriggerGateway,
+  agentTriggerGatewayPath = '/usr/local/share/chariox/agent-trigger-gateway/agent-trigger-main.mjs',
+  tamperAgentTriggerGateway = false,
   includeBuiltinApps = true,
   attestedBuiltinApps = includeBuiltinApps,
   builtinAppsFiles = [
@@ -80,6 +84,7 @@ async function makeRootfsFixture(t, {
     ['COPYING.LGPLv2.1', Buffer.from('GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\n')],
     ['COPYING.VAAPI-MIT', Buffer.from('Permission is hereby granted, free of charge\n')],
     ['FFMPEG-NOTICE.txt', Buffer.from('FFmpeg 7.1.6 notice\n')],
+    ['agent-trigger-main.mjs', Buffer.from('export {};\n')],
   ])
 
   const relayPath = '/usr/lib/chariox/slice-build-context/apps/kernel/slice-linux-docker/prebuilt/chariox-relay'
@@ -108,6 +113,10 @@ async function makeRootfsFixture(t, {
         name,
         sha256: name === corruptAttestationDigestFor ? `sha256:${'f'.repeat(64)}` : sha(files.get(name)),
       })),
+      ...(attestedAgentTriggerGateway ? [{
+        name: 'agent-trigger-main.mjs',
+        sha256: corruptAttestationDigestFor === 'agent-trigger-main.mjs' ? `sha256:${'f'.repeat(64)}` : sha(files.get('agent-trigger-main.mjs')),
+      }] : []),
       ...(attestedBuiltinApps ? [{
         name: 'chariox-builtin-apps',
         sha256: corruptAttestationDigestFor === 'chariox-builtin-apps' ? `sha256:${'f'.repeat(64)}` : (builtinAppsDigest ?? `sha256:${'0'.repeat(64)}`),
@@ -122,6 +131,7 @@ async function makeRootfsFixture(t, {
     ['chariox-managed-bootstrap', '/usr/local/bin/chariox-managed-bootstrap', files.get('chariox-managed-bootstrap'), 0o755],
     ['chariox-relay', relayPath, files.get('chariox-relay'), 0o755],
     ...codecNames.map(name => [name, `/usr/local/lib/chariox/display-codecs/${name}`, files.get(name), 0o644]),
+    ...(includeAgentTriggerGateway ? [['agent-trigger-main.mjs', agentTriggerGatewayPath, files.get('agent-trigger-main.mjs'), 0o644]] : []),
     ['chariox-build-attestation', '/usr/lib/chariox/build-attestation.json', attestation, 0o644],
     ['chariox-build-attestation-signature', '/usr/lib/chariox/build-attestation.sig', attestationSig, 0o644],
     ['chariox-builder-public-key', '/usr/lib/chariox/builder-public-key', builderPub, 0o644],
@@ -136,6 +146,9 @@ async function makeRootfsFixture(t, {
   }
   if (tamperDiskFile) {
     await put(rootfs, `/usr/local/lib/chariox/display-codecs/${tamperDiskFile}`, Buffer.from('tampered\n'), 0o644)
+  }
+  if (tamperAgentTriggerGateway) {
+    await put(rootfs, agentTriggerGatewayPath, Buffer.from('tampered-gateway\n'), 0o644)
   }
   if (tamperBuiltinApps) {
     await put(rootfs, `${builtinAppsPath}/com.chariox.mail.chariox-app`, Buffer.from('tampered-mail\n'), 0o644)
@@ -217,4 +230,22 @@ test('verify-rootfs requires attested flat built-in Apps and refuses absence, in
   }))()
   assert.notEqual(nested.status, 0)
   assert.match(nested.stderr, /flat|built-in Apps/)
+})
+
+test('verify-rootfs validates attested agent-trigger-main.mjs path, digest, and tamper', async t => {
+  const unattested = (await makeRootfsFixture(t, { attestedAgentTriggerGateway: false }))()
+  assert.notEqual(unattested.status, 0)
+  assert.match(unattested.stderr, /builder attestation/)
+
+  const wrongDigest = (await makeRootfsFixture(t, { corruptAttestationDigestFor: 'agent-trigger-main.mjs' }))()
+  assert.notEqual(wrongDigest.status, 0)
+  assert.match(wrongDigest.stderr, /builder attestation artifacts do not match/)
+
+  const tampered = (await makeRootfsFixture(t, { tamperAgentTriggerGateway: true }))()
+  assert.notEqual(tampered.status, 0)
+  assert.match(tampered.stderr, /release artifact agent-trigger-main\.mjs is corrupted/)
+
+  const wrongPath = (await makeRootfsFixture(t, { agentTriggerGatewayPath: '/usr/local/share/chariox/wrong/agent-trigger-main.mjs' }))()
+  assert.notEqual(wrongPath.status, 0)
+  assert.match(wrongPath.stderr, /agent-trigger-main\.mjs must be a regular file/)
 })
