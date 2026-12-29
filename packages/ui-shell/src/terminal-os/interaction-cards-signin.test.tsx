@@ -34,6 +34,7 @@ function signInInteraction(overrides: Partial<RoomInteraction> = {}): RoomIntera
         label: "Username",
         placeholder: "Username or email",
         siteOrigin: "https://github.com",
+        action: "sign_in",
       },
     },
     ...overrides,
@@ -88,9 +89,9 @@ test("row 2989: stripe Sign in opens the sign-in card without answering empty, v
   const subtitle = detail.querySelector("[data-signin-subtitle]")?.textContent
   assert.equal(subtitle, "Will be saved in your Vault for github.com.")
 
-  // 3. Submit button says "Save", not "Sign in".
+  // 3. Submit button says "Sign in" when action="sign_in" is carried on the request.
   const saveBtn = detail.querySelector<HTMLButtonElement>("[data-signin-submit]")!
-  assert.equal(saveBtn.textContent, "Save")
+  assert.equal(saveBtn.textContent, "Sign in")
 
   // 4. Empty username shows field-local error strictly under Username (not under Password).
   await act(async () => { saveBtn.click() })
@@ -159,11 +160,15 @@ test("row 2989: center card Sign in opens editable prefilled sign-in card and wi
     )
   })
 
+  // Omitted action (e.g., older machine or save-only request) shows "Save" on both card and modal,
+  // while keeping "Will be saved in your Vault for github.com."
   const centerBtn = host.querySelector<HTMLButtonElement>('button[data-action="reply-interaction"]')
   assert.ok(centerBtn)
-  assert.equal(centerBtn.textContent, "Sign in")
+  assert.equal(centerBtn.textContent, "Save")
   await act(async () => { centerBtn.click() })
-  assert.equal(answers.length, 0, "clicking center card Sign in must open modal, not answer empty")
+  assert.equal(answers.length, 0, "clicking center card Save must open modal, not answer empty")
+  assert.equal(document.querySelector("[data-signin-subtitle]")?.textContent, "Will be saved in your Vault for github.com.")
+  assert.equal(document.querySelector<HTMLButtonElement>("[data-signin-submit]")?.textContent, "Save")
 
   const userInput = document.querySelector<HTMLInputElement>("[data-signin-username]")!
   const passInput = document.querySelector<HTMLInputElement>("[data-signin-password]")!

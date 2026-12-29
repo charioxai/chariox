@@ -188,6 +188,7 @@ pub fn prepare_secret_card_credential_and_choice(
             placeholder,
             value,
             site_origin: Some(site_origin),
+            action: username_args.action,
         });
         return Ok((credential, choice));
     }

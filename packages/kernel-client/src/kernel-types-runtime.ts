@@ -447,6 +447,7 @@ export type RuntimeInteractionUsernameField = {
   placeholder?: string | null
   value?: string | null
   site_origin?: string | null
+  action?: "save" | "sign_in" | null
 }
 
 export type RuntimeInteractionCustomChoice = {

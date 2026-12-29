@@ -242,6 +242,8 @@ export interface RoomInteractionUsernameField {
   readonly value?: string
   /** Kernel-owned site origin from the Vault entry's use_binding (never from agent title/message). */
   readonly siteOrigin?: string
+  /** Explicit action carried by protocol 1128 ("sign_in" when signing in right away, "save" or absent when only saving). */
+  readonly action?: "save" | "sign_in"
 }
 export interface RoomInteractionReply {
   readonly id: string
@@ -464,7 +466,8 @@ function readUsernameField(raw: unknown): RoomInteractionUsernameField | undefin
   const placeholder = text(field.placeholder)
   const value = text(field.value)
   const siteOrigin = text(field.site_origin)
-  return { label, ...(placeholder ? { placeholder } : {}), ...(value ? { value } : {}), ...(siteOrigin ? { siteOrigin } : {}) }
+  const action = field.action === "sign_in" || field.action === "save" ? field.action : undefined
+  return { label, ...(placeholder ? { placeholder } : {}), ...(value ? { value } : {}), ...(siteOrigin ? { siteOrigin } : {}), ...(action ? { action } : {}) }
 }
 
 /** The kernel counts a reply's characters, not its UTF-16 units. */

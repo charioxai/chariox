@@ -218,6 +218,17 @@ impl RuntimeInteractionChoice {
     }
 }
 
+/// Protocol 1128 (row 2989): what happens when the person submits a site sign-in card.
+/// Carried explicitly by the request (never guessed from the site). Older machines that omit it
+/// default to `Save`.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeInteractionSignInAction {
+    #[default]
+    Save,
+    SignIn,
+}
+
 /// Protocol 1128 (row 2989): username input metadata on a site sign-in secret card.
 /// `site_origin` is set strictly by the kernel from the Vault entry's `use_binding`, never
 /// from agent-supplied prompt text.
@@ -230,6 +241,8 @@ pub struct RuntimeInteractionUsernameField {
     pub value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<RuntimeInteractionSignInAction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

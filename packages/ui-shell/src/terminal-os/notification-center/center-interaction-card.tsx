@@ -149,7 +149,7 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
     })
   }
   if (interaction.customChoice && (unlock || interaction.customChoice.secret)) {
-    const text = unlock ? "Unlock" : interaction.customChoice.username ? "Sign in" : interaction.customChoice.label
+    const text = unlock ? "Unlock" : interaction.customChoice.username ? (interaction.customChoice.username.action === "sign_in" ? "Sign in" : "Save") : interaction.customChoice.label
     const isPrimary = !unlock && leading === undefined
     const disabled = held || pending
     buttons.push({

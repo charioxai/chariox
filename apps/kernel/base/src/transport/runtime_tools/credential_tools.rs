@@ -41,6 +41,10 @@ pub struct RequestCredentialSecretUsernameArgs {
     pub placeholder: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// What happens when the person submits the card: `sign_in` if the agent signs in right away,
+    /// `save` if it only stores the entry in the Vault. Defaults to `save` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<crate::session::RuntimeInteractionSignInAction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -504,7 +508,12 @@ pub fn credential_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
                                 "properties": {
                                     "label": {"type": "string", "minLength": 1, "maxLength": 80},
                                     "placeholder": {"type": "string", "maxLength": 120},
-                                    "value": {"type": "string", "maxLength": 512}
+                                    "value": {"type": "string", "maxLength": 512},
+                                    "action": {
+                                        "type": "string",
+                                        "enum": ["save", "sign_in"],
+                                        "description": "Set to sign_in when the agent will sign in right away after the person submits; set to save (or omit) when only saving to the Vault."
+                                    }
                                 },
                                 "additionalProperties": false
                             }
