@@ -1173,6 +1173,9 @@ pub fn apply_managed_provider_isolation(
             return super::visitor_place::fence(launch, request, shared);
         }
         let mut shared = request.skill_cache_roots.clone();
+        if let Some(root) = managed_prompt_attachment_root(request)? {
+            shared.push(root);
+        }
         if let Some((cli, socket)) = agent_cli(request) {
             launch
                 .pty_env_remove
@@ -1964,7 +1967,6 @@ fn managed_shared_temp_prompt_attachment_root(request: &LaunchProviderRequest) -
     )
 }
 
-#[cfg(target_os = "linux")]
 fn managed_prompt_attachment_root(
     request: &LaunchProviderRequest,
 ) -> Result<Option<PathBuf>, DaemonError> {
