@@ -1,6 +1,7 @@
 //! Queue row 274: a Claude login reaches another machine only as the Vault setup token (carried by the
 //! launch). A native-only login cannot cross, so a spawn on another machine with one is refused before
 //! anything exists there, and the owner gets ONE card on this computer to create the setup token.
+use super::peer_agent_outbound::PeerLook;
 use super::*;
 use crate::runtime::provider_auth_control::execute_start_provider_login_request;
 use crate::session::{
@@ -124,8 +125,12 @@ impl KernelRuntimeState {
             .owned
             .slice_store
             .resolve_by_worker_kernel_ref(worker_ref);
+        let look = match slice {
+            Some(_) => PeerLook::Once,
+            None => PeerLook::AwaitNextList,
+        };
         // A refusal here is the existing spawn path's to report.
-        let Ok(Some(_)) = self.look_for_peer(worker_ref, slice.is_none()).await else {
+        let Ok(Some(_)) = self.look_for_peer(worker_ref, look).await else {
             return Ok(());
         };
         let config = self.config_snapshot().await;

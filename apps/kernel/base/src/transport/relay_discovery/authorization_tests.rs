@@ -1346,6 +1346,49 @@ async fn an_ordered_start_does_not_wait_because_others_kept_trying() {
     }
 }
 
+// Both the Room and the spawn resolve the target before placement. With a stale list each
+// lookup misses the returning kernel and spends 0.75 s retrying.
+#[tokio::test]
+async fn an_ordered_start_does_not_lose_time_before_its_place_is_searched() {
+    let home = home(&[("one", true), ("two", false)]).await;
+    let route = home.app.remote_worker_route();
+    just_after_a_return(&home, &["two"], "two").await;
+    // More than the second between two questions, less than the 5 s the list is kept.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let ordered = tokio::time::Instant::now();
+    let mut resolved = Vec::new();
+    for look in ["the Room's", "the spawn's"] {
+        let peer = find_kernel_or_machine_for_start(&home.config, "two").await;
+        let kernels = found(peer.unwrap());
+        resolved.push(kernels.first().map(|kernel| kernel.kernel_id.clone()));
+        println!(
+            "SETTLE {look} look: {} after {:?}",
+            kernels.len(),
+            ordered.elapsed()
+        );
+    }
+    let placed = route
+        .worker_for_ordered_start("two", "codex", home.config.clone())
+        .await
+        .unwrap();
+    let took = ordered.elapsed();
+    let asked = home.account.lock().unwrap().lists - 6;
+    println!("SETTLE placed after {took:?}, list asked {asked} times");
+    assert_eq!(placed.kernel_id, "two");
+    assert_eq!(asked, 1, "the looks and the search share one question");
+    for kernel in resolved {
+        assert_eq!(
+            kernel.as_deref(),
+            Some("two"),
+            "stale list before placement"
+        );
+    }
+    assert!(
+        took < Duration::from_millis(1_400),
+        "{took:?}: the two looks before the search used the old list"
+    );
+}
+
 #[tokio::test]
 async fn twenty_starts_ordered_at_once_share_one_list_question() {
     let home = home(&[("one", true), ("two", false)]).await;
@@ -1367,10 +1410,15 @@ async fn ordered_starts_have_a_fixed_number_of_questions_a_minute() {
     let (config, account) = cloud_and_relay(&linked).await;
     let profile = config.cloud_relay.as_ref().unwrap();
     authorization::routing_directory(profile).await.unwrap();
+    let config = &config;
     let starts = names.iter().enumerate().map(|(agent, name)| async move {
         let begun = tokio::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(170 * agent as u64)).await;
         while begun.elapsed() < Duration::from_secs(59) {
+            // The Room's look, then the search for the place.
+            authorization::ask_before_a_start_is_settled(config, name)
+                .await
+                .unwrap();
             let since = tokio::time::Instant::now();
             let found = authorization::lists_online_for_start(profile, name, since);
             assert!(!found.await.unwrap());
@@ -1391,6 +1439,9 @@ async fn an_ordered_start_asks_nothing_during_clouds_429_wait() {
     metadata_discovery_config(&config).await.unwrap_err();
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     let since = tokio::time::Instant::now();
+    authorization::ask_before_a_start_is_settled(&config, "two")
+        .await
+        .unwrap();
     let found = authorization::lists_online_for_start(profile, "two", since).await;
     assert!(!found.unwrap(), "the last list serves");
     assert_eq!(reads.load(Ordering::SeqCst), 1);

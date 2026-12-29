@@ -223,6 +223,23 @@ pub async fn lists_online_for_start(
         .is_none_or(|directory| directory.holds(wanted)))
 }
 
+/// The Room waits for this lookup. Use the same share as placement, but leave any wait
+/// for the next permitted question to placement itself.
+pub(super) async fn ask_before_a_start_is_settled(
+    config: &DaemonConfig,
+    wanted: &str,
+) -> Result<(), DaemonError> {
+    let hosted = config
+        .relay_url
+        .as_deref()
+        .is_some_and(|url| config.relay_url_uses_cloud_profile(url));
+    if let Some(profile) = config.cloud_relay.as_ref().filter(|_| hosted) {
+        let since = tokio::time::Instant::now();
+        read_directory(profile, DirectoryUse::Start(wanted, since)).await?;
+    }
+    Ok(())
+}
+
 /// The peer sweep already gates these reads once per minute. A routing snapshot
 /// from before this sweep must not hide an unlink for another whole sweep.
 pub async fn peer_follow_membership(
