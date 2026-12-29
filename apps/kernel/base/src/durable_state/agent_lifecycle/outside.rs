@@ -475,9 +475,6 @@ pub fn apply(tx: &Transaction<'_>, mutation: Mutation) -> Result<Outcome, Daemon
                         "target event part ended unexpectedly; inspect the subscription",
                     ));
                 }
-                if let OutsideEventValue::AgentTree { root, .. } = &event.value {
-                    supersede_agent_tree(tx, &mut part, &event.kernel, &event.session_id, root)?;
-                }
                 append(tx, &mut part, &format!("remote-{}", event.cursor), &event)?;
                 part.remote_cursors.insert(kernel.clone(), event.cursor);
                 remove_ended_target(tx, &mut part, &event)?;
@@ -734,32 +731,6 @@ pub fn append_notification(
     put(tx, &part)?;
     Ok(part.latest)
 }
-/// An unread `agent_tree` notice only says "read this root again at its newest revision".
-/// Dropping older unread rows for the same `(kernel, session, root)` keeps a slow watcher's
-/// inbox from filling with superseded revisions while preserving cursor order.
-fn supersede_agent_tree(
-    tx: &Transaction<'_>,
-    part: &mut Part,
-    kernel: &str,
-    session_id: &str,
-    root: &str,
-) -> Result<(), DaemonError> {
-    let deleted = tx
-        .execute(
-            "DELETE FROM agent_inbox
-             WHERE room_id='' AND agent_id=?1 AND source_id=?2
-               AND json_extract(payload,'$.type')='agent_tree'
-               AND json_extract(payload,'$.session_id')=?3
-               AND json_extract(payload,'$.value.root')=?4",
-            params![part.id, kernel, session_id, root],
-        )
-        .map_err(sql)?;
-    if deleted > 0 {
-        part.counted = None;
-    }
-    Ok(())
-}
-
 pub fn publish(
     tx: &Transaction<'_>,
     occurrence: &str,
@@ -768,9 +739,6 @@ pub fn publish(
     let event = project(event.clone())?;
     for mut part in parts(tx)? {
         if part.ended.is_none() && matches(&part, &event) {
-            if let OutsideEventValue::AgentTree { root, .. } = &event.value {
-                supersede_agent_tree(tx, &mut part, &event.kernel, &event.session_id, root)?;
-            }
             append(tx, &mut part, occurrence, &event)?;
             remove_ended_target(tx, &mut part, &event)?;
             bound(tx, &mut part, inbox_limit()?)?;

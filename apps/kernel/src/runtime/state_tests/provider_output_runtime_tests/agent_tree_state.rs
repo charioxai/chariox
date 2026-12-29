@@ -241,14 +241,10 @@ async fn followers_hear_one_event_per_change() {
         .unwrap();
     team.runtime.publish_changed_agent_trees();
     let events = tree_events(&team);
-    assert_eq!(
-        events.len(),
-        1,
-        "newer tree notice supersedes unread older one: {events:?}"
-    );
-    assert_eq!(events[0].0, team.parent);
-    assert_eq!(events[0].1, read(&team).rev);
-    assert!(events[0].1 > first[0].1);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[1].0, team.parent);
+    assert_eq!(events[1].1, read(&team).rev);
+    assert!(events[1].1 > events[0].1);
 }
 
 // An older sub-agent the user places under a newer one stays in the tree, one level deeper, and
@@ -861,12 +857,8 @@ async fn contended_process_registry_or_observation_skips_tree_publication_withou
         initial.rev
     );
     let final_events = tree_events(&team);
-    assert_eq!(
-        final_events.len(),
-        1,
-        "cleared wait supersedes previous unread tree notice: {final_events:?}"
-    );
-    assert_eq!(final_events[0].1, cleared.rev);
+    assert_eq!(final_events.len(), 2, "{final_events:?}");
+    assert_eq!(final_events[1].1, cleared.rev);
 }
 
 // Row 561 P2: publish_changed_agent_trees must never block on ProviderProcessService (held during
@@ -950,9 +942,7 @@ async fn contended_provider_store_does_not_block_or_churn_tree_publication() {
         cleared.rev,
         initial.rev
     );
-    let final_events = tree_events(&team);
-    assert_eq!(final_events.len(), 1, "{final_events:?}");
-    assert_eq!(final_events[0].1, cleared.rev);
+    assert_eq!(tree_events(&team).len(), 2);
 }
 
 // Row 2999: a working sub-agent running a long command whose sampled `/proc` start clock jiggles
@@ -1096,8 +1086,8 @@ async fn row2999_working_sub_agent_command_jitter_and_activity_do_not_churn_tree
         "real deadline change during a long command must call record_session_change"
     );
     let deadline_events = tree_events(&team);
-    assert_eq!(deadline_events.len(), 1, "{deadline_events:?}");
-    assert_eq!(deadline_events[0].1, with_deadline.rev);
+    assert_eq!(deadline_events.len(), 2, "{deadline_events:?}");
+    assert_eq!(deadline_events[1].1, with_deadline.rev);
 
     observation.update_running_command_sample_for_test("ld", now + 1_503, 121_500);
     team.runtime.publish_changed_agent_trees();
@@ -1168,12 +1158,13 @@ async fn row2999_working_sub_agent_command_jitter_and_activity_do_not_churn_tree
     let stalled_events = tree_events(&team);
     assert_eq!(
         stalled_events.len(),
-        1,
-        "watcher inbox keeps only the superseding latest tree notice: {stalled_events:?}"
+        3,
+        "stalled transition must emit one notice: {stalled_events:?}"
     );
-    assert_eq!(stalled_events[0].1, stalled_tree.rev);
+    assert_eq!(stalled_events[2].1, stalled_tree.rev);
 
-    // 4. A real visible change (settling the turn) immediately emits another superseding notice.
+    // 4. A real visible change (settling the turn) immediately emits one more notice.
+    team.runtime.owned.active_turns.clear(&team.child_run);
     team.runtime
         .owned
         .durable_state_store
@@ -1193,8 +1184,8 @@ async fn row2999_working_sub_agent_command_jitter_and_activity_do_not_churn_tree
     assert_eq!(settled.nodes[0].outcome, Some(TurnOutcomeKind::Completed));
     assert!(settled.rev > stalled_tree.rev);
     let settled_events = tree_events(&team);
-    assert_eq!(settled_events.len(), 1, "{settled_events:?}");
-    assert_eq!(settled_events[0].1, settled.rev);
+    assert_eq!(settled_events.len(), 4, "{settled_events:?}");
+    assert_eq!(settled_events[3].1, settled.rev);
     assert!(
         team.runtime
             .session_projection_session_change_sequence(&team.room)
