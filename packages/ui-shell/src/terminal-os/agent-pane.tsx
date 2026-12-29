@@ -245,10 +245,10 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   }, [room.operationStatuses, agent.id])
   const interactionActions: InteractionActions = useMemo(() => ({
     browser: interactionBrowser,
-    answer: async (interaction, choiceId, reply, files) => {
+    answer: async (interaction, choiceId, reply, files, username) => {
       // A kernel decision is answered by its own rules (a typed reply is checked against its limits first).
-      if (decisions.some(decision => decision.id === interaction.id) || room.operationStatuses?.some(status => status.id === interaction.id)) { await session.respondToInteraction(interaction.id, interaction.customChoice?.id === choiceId ? { choiceId, reply: reply ?? "" } : { choiceId, ...(files ? { files } : {}) }); return }
-      const result = await session.answerInteraction(interaction.id, choiceId, reply, files); if (!result.answered && !result.closed) throw new Error(result.reason)
+      if (decisions.some(decision => decision.id === interaction.id) || room.operationStatuses?.some(status => status.id === interaction.id)) { await session.respondToInteraction(interaction.id, interaction.customChoice?.id === choiceId ? { choiceId, reply: reply ?? "", ...(username ? { username } : {}) } : { choiceId, ...(files ? { files } : {}) }); return }
+      const result = await session.answerInteraction(interaction.id, choiceId, reply, files, username); if (!result.answered && !result.closed) throw new Error(result.reason)
     },
     ...offerActions({
       kioskLink,

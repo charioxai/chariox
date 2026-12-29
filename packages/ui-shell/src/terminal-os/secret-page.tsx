@@ -107,7 +107,7 @@ const SecretPage = memo(function SecretPage({ navigator, kernelId, interactionId
   // A Room card stays while its Room shows it, also after an answer the kernel asked again for (a wrong passphrase);
   // "Answered" only once this page answered it and the Room no longer holds it.
   if (!entry && roomCard !== null && roomCard !== "absent") {
-    return <RoomCard linked={roomCard} answer={async (linked, choiceId, reply) => { await answerLinkedRoomCard(linked, choiceId, reply); setAnsweredHere(true) }} />
+    return <RoomCard linked={roomCard} answer={async (linked, choiceId, reply, username) => { await answerLinkedRoomCard(linked, choiceId, reply, username); setAnsweredHere(true) }} />
   }
   if (!entry && answeredHere && roomCard === "absent") {
     return <Card label="Answered" quiet><p className="interaction-message">Your answer reached {machine}. You can close this page.</p></Card>
@@ -161,9 +161,9 @@ function useLinkedRoomCard(navigator: Navigator, kernelId: KernelId, interaction
 }
 
 /** A Room card answered from its link, drawn as its Room draws it, as the Room shows it now. */
-const RoomCard = memo(function RoomCard({ linked, answer }: { readonly linked: LinkedRoomCard; readonly answer: (linked: LinkedRoomCard, choiceId: string, reply?: string) => Promise<void> }) {
+const RoomCard = memo(function RoomCard({ linked, answer }: { readonly linked: LinkedRoomCard; readonly answer: (linked: LinkedRoomCard, choiceId: string, reply?: string, username?: string) => Promise<void> }) {
   const actions = useMemo<InteractionActions>(() => ({
-    answer: (_card, choiceId, reply) => answer(linked, choiceId, reply),
+    answer: (_card, choiceId, reply, _files, username) => answer(linked, choiceId, reply, username),
     sudo: async () => { throw new Error("A sudo window is changed in its Room.") },
     // This page shows no passkey prompt: a choice that needs the passkey says so on the card.
     passkey: () => false,

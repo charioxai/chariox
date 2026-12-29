@@ -8,7 +8,7 @@ export type VaultUseTarget =
   | { readonly kind: "web_authn"; readonly origin: string; readonly rp_id: string }
   | { readonly kind: "any_site" }
   | { readonly kind: "wifi"; readonly ssid: string }
-export type VaultUseBinding = { readonly target: VaultUseTarget; readonly value_kind: "secret" | "payment_card" }
+export type VaultUseBinding = { readonly target: VaultUseTarget; readonly value_kind: "secret" | "payment_card" | "site_login" }
 
 /** A refusal of one field of the Use, so the form can show it beside that field. */
 export class VaultUseError extends Error {

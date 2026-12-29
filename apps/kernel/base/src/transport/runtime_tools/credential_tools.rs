@@ -33,6 +33,17 @@ pub struct RequestCredentialSecretArgs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestCredentialSecretUsernameArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestCredentialSecretPromptArgs {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,6 +56,10 @@ pub struct RequestCredentialSecretPromptArgs {
     pub max_length: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_sec: Option<u64>,
+    /// Row 2989: for a site browser sign-in card, ask the person for both username and password
+    /// on one card and store them encrypted together as a `site_login` Vault entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<RequestCredentialSecretUsernameArgs>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,7 +497,17 @@ pub fn credential_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
                             "placeholder": {"type": "string"},
                             "min_length": {"type": "integer", "minimum": 1},
                             "max_length": {"type": "integer", "minimum": 1},
-                            "timeout_sec": {"type": "integer", "minimum": 1}
+                            "timeout_sec": {"type": "integer", "minimum": 1},
+                            "username": {
+                                "type": "object",
+                                "description": "Optional site sign-in username field (only valid for site browser entries). Both username and password are stored encrypted together in the Vault.",
+                                "properties": {
+                                    "label": {"type": "string", "minLength": 1, "maxLength": 80},
+                                    "placeholder": {"type": "string", "maxLength": 120},
+                                    "value": {"type": "string", "maxLength": 512}
+                                },
+                                "additionalProperties": false
+                            }
                         },
                         "additionalProperties": false
                     },
@@ -704,7 +729,7 @@ fn credential_creation_schema() -> Value {
             "use_binding": {
                 "type":"object", "required":["target"], "additionalProperties":false,
                 "properties":{
-                    "value_kind":{"type":"string","enum":["secret","payment_card"],"default":"secret"},
+                    "value_kind":{"type":"string","enum":["secret","payment_card","site_login"],"default":"secret"},
                     "target":{"oneOf":[
                         {"type":"object","required":["kind","origin"],"additionalProperties":false,
                             "properties":{"kind":{"const":"site"},"origin":{"type":"string","description":"One canonical HTTPS origin (HTTP only on loopback)"}}},

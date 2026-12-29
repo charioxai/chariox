@@ -55,13 +55,17 @@ pub struct InteractionDeliveredFile {
     pub mime_type: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RespondToInteractionRequest {
     pub session_id: String,
     pub interaction_id: String,
     pub choice_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_reply: Option<String>,
+    /// Protocol 1128 (row 2989): username typed by the person on a site sign-in card.
+    /// Stored encrypted in the Vault alongside the password; never echoed to agents or logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
     /// The Chariox passkey (the vault passphrase), only for a choice marked
     /// `requires_passkey`. The kernel verifies it and never stores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,6 +77,25 @@ pub struct RespondToInteractionRequest {
     /// Protocol 1101 (row 2409): files chosen by the person to answer a file-request Question card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<InteractionFileReply>>,
+}
+
+impl fmt::Debug for RespondToInteractionRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RespondToInteractionRequest")
+            .field("session_id", &self.session_id)
+            .field("interaction_id", &self.interaction_id)
+            .field("choice_id", &self.choice_id)
+            .field(
+                "custom_reply",
+                &self.custom_reply.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
+            .field("passkey", &self.passkey)
+            .field("passkey_remember_minutes", &self.passkey_remember_minutes)
+            .field("files", &self.files)
+            .finish()
+    }
 }
 
 /// What an accepted answer did. An answer to a decision someone already closed is an error

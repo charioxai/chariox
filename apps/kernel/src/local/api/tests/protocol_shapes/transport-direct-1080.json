@@ -1,6 +1,6 @@
 {
-  "protocol_version": 1117,
-  "relay_peer_protocol_version": 483,
+  "protocol_version": 1128,
+  "relay_peer_protocol_version": 488,
   "local_terminal_connect": [
     {
       "local_terminal_connect": {}

@@ -597,6 +597,7 @@ pub async fn finish_adopted_waiting_tool_call(
                         .map(|lifetime| lifetime.agent_id.as_str()),
                 )
             };
+            let has_username = crate::config::vault_kind::VaultKind::is_site_login(credential);
             let service = state.home_runtime_secret_service()?;
             let registry = crate::credential::CharioxCredentialRegistry::user()?;
             let result = state
@@ -608,13 +609,14 @@ pub async fn finish_adopted_waiting_tool_call(
                     *overwrite,
                 )
                 .await?;
-            Ok(crate::transport::runtime_tools::RuntimeToolResult {
-                ok: true,
-                payload: serde_json::json!({
-                    "credential_id": result.credential_id,
-                    "status": "stored",
-                }),
-            })
+            let mut payload = serde_json::json!({
+                "credential_id": result.credential_id,
+                "status": "stored",
+            });
+            if has_username {
+                payload["has_username"] = true.into();
+            }
+            Ok(crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload })
         }
         WaitingToolCallKind::ActionCard {
             owner_user_id,

@@ -1146,6 +1146,7 @@ exit 1
                         interaction_id: interaction.id().into(),
                         choice_id: choice.into(),
                         custom_reply: Some("test-passphrase".into()),
+                        username: None,
                         passkey: None,
                         passkey_remember_minutes: None,
                         files: None,

@@ -1,0 +1,191 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import "./test-dom.js"
+import assert from "node:assert/strict"
+import test from "node:test"
+import { act } from "react"
+import { createRoot } from "react-dom/client"
+import { respondToInteractionRequest, type RoomInteraction } from "@chariox/terminal-domain"
+import { InteractionCards } from "./interaction-cards.js"
+import { renderCenterInteractionCard } from "./notification-center/center-interaction-card.js"
+import type { InteractionActions } from "./interaction-stripes.js"
+
+function signInInteraction(overrides: Partial<RoomInteraction> = {}): RoomInteraction {
+  return {
+    id: "secret-signin-1",
+    agentId: "agent-1",
+    shownInAgentId: "agent-1",
+    askerName: "Coder",
+    kind: "choice",
+    cardType: "vault_secret_request",
+    level: "critical",
+    title: "Sign in to GitHub",
+    message: "Enter your GitHub credentials.",
+    requestedAtMs: Date.now(),
+    choices: [{ id: "cancel", label: "Cancel", style: "danger", unlock: null, requiresPasskey: false }],
+    customChoice: {
+      id: "secret",
+      label: "Password",
+      placeholder: "Password",
+      minLength: 1,
+      maxLength: null,
+      secret: true,
+      username: {
+        label: "Username",
+        placeholder: "Username or email",
+        siteOrigin: "https://github.com",
+      },
+    },
+    ...overrides,
+  }
+}
+
+function setInputValue(input: HTMLInputElement, value: string) {
+  const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")
+  proto?.set?.call(input, value)
+  input.dispatchEvent(new window.Event("input", { bubbles: true }))
+}
+
+test("row 2989: stripe Sign in opens the sign-in card without answering empty, validates field-locally, allows 1-char password, and submits both", async t => {
+  const answers: { choiceId: string; reply?: string; username?: string }[] = []
+  const actions: InteractionActions = {
+    answer: async (_it, choiceId, reply, _files, username) => {
+      answers.push({ choiceId, ...(reply !== undefined ? { reply } : {}), ...(username !== undefined ? { username } : {}) })
+    },
+    sudo: async () => {},
+    passkey: () => false,
+  }
+
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+
+  await act(async () => {
+    root.render(
+      <InteractionCards
+        roomId="room-1"
+        interactions={[signInInteraction({ title: "Sign in to evil.example" })]}
+        actions={actions}
+        agentName="Coder"
+      />,
+    )
+  })
+
+  // 1. Clicking the stripe's "Sign in" button MUST open the card, NEVER submit empty.
+  const stripeBtn = host.querySelector<HTMLButtonElement>('button[data-action="reply-interaction"]')
+  assert.ok(stripeBtn, "stripe Sign in button rendered")
+  assert.equal(stripeBtn.textContent, "Sign in")
+  await act(async () => { stripeBtn.click() })
+  assert.equal(answers.length, 0, "clicking stripe Sign in must not answer empty")
+
+  // 2. Card shows kernel binding host even when the title names a different site.
+  const detail = document.querySelector('[data-signin-card="true"]')
+  assert.ok(detail, "sign-in card opened")
+  const subtitle = detail.querySelector("[data-signin-subtitle]")?.textContent
+  assert.equal(subtitle, "Will be saved in your Vault for github.com.")
+
+  // 3. Submit button says "Save", not "Sign in".
+  const saveBtn = detail.querySelector<HTMLButtonElement>("[data-signin-submit]")!
+  assert.equal(saveBtn.textContent, "Save")
+
+  // 4. Empty username shows field-local error strictly under Username (not under Password).
+  await act(async () => { saveBtn.click() })
+  assert.equal(answers.length, 0)
+  assert.equal(detail.querySelector("[data-signin-username-error]")?.textContent, "Enter your username.")
+  assert.equal(detail.querySelector("[data-signin-password-error]"), null)
+
+  // 5. Fill username, leave password empty -> field-local error under Password only.
+  const userInput = detail.querySelector<HTMLInputElement>("[data-signin-username]")!
+  const passInput = detail.querySelector<HTMLInputElement>("[data-signin-password]")!
+  await act(async () => { setInputValue(userInput, "  demo-user  ") })
+  await act(async () => { saveBtn.click() })
+  assert.equal(answers.length, 0)
+  assert.equal(detail.querySelector("[data-signin-username-error]"), null)
+  assert.equal(detail.querySelector("[data-signin-password-error]")?.textContent, "Enter your password.")
+
+  // 6. Short 1-character password is accepted (no minimum length barrier) and submits trimmed username + raw password.
+  await act(async () => { setInputValue(passInput, "x") })
+  await act(async () => { saveBtn.click() })
+  assert.deepEqual(answers, [{ choiceId: "secret", reply: "x", username: "demo-user" }])
+})
+
+test("row 2989: center card Sign in opens editable prefilled sign-in card and wire request carries username", async t => {
+  const answers: { choiceId: string; reply?: string; username?: string }[] = []
+  const actions: InteractionActions = {
+    answer: async (_it, choiceId, reply, _files, username) => {
+      answers.push({ choiceId, ...(reply !== undefined ? { reply } : {}), ...(username !== undefined ? { username } : {}) })
+    },
+    sudo: async () => {},
+    passkey: () => false,
+  }
+
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+
+  const prefilled = signInInteraction({
+    customChoice: {
+      id: "secret",
+      label: "Password",
+      placeholder: "Password",
+      minLength: 1,
+      maxLength: null,
+      secret: true,
+      username: {
+        label: "Username",
+        placeholder: "Username or email",
+        value: "prefilled-demo",
+        siteOrigin: "https://github.com",
+      },
+    },
+  })
+
+  await act(async () => {
+    root.render(
+      <InteractionCards
+        roomId="room-1"
+        interactions={[prefilled]}
+        actions={actions}
+        renderCard={ctx => renderCenterInteractionCard(ctx, { held: false, actions, menu: () => null })}
+      />,
+    )
+  })
+
+  const centerBtn = host.querySelector<HTMLButtonElement>('button[data-action="reply-interaction"]')
+  assert.ok(centerBtn)
+  assert.equal(centerBtn.textContent, "Sign in")
+  await act(async () => { centerBtn.click() })
+  assert.equal(answers.length, 0, "clicking center card Sign in must open modal, not answer empty")
+
+  const userInput = document.querySelector<HTMLInputElement>("[data-signin-username]")!
+  const passInput = document.querySelector<HTMLInputElement>("[data-signin-password]")!
+  assert.equal(userInput.value, "prefilled-demo")
+  await act(async () => {
+    setInputValue(userInput, "edited-demo")
+    setInputValue(passInput, "demo-pass-123")
+  })
+  await act(async () => { document.querySelector<HTMLButtonElement>("[data-signin-submit]")!.click() })
+  assert.deepEqual(answers, [{ choiceId: "secret", reply: "demo-pass-123", username: "edited-demo" }])
+
+  // Verify wire request shape with and without username.
+  const withUser = respondToInteractionRequest("room-1", "id-1", "secret", "demo-pass-123", null, null, "edited-demo")
+  assert.deepEqual(withUser, {
+    RespondToInteraction: {
+      session_id: "room-1",
+      interaction_id: "id-1",
+      choice_id: "secret",
+      custom_reply: "demo-pass-123",
+      username: "edited-demo",
+    },
+  })
+  const withoutUser = respondToInteractionRequest("room-1", "id-1", "cancel")
+  assert.equal("username" in withoutUser.RespondToInteraction, false)
+})

@@ -575,6 +575,35 @@ impl KernelRuntimeState {
         passkey_remember_minutes: Option<u32>,
         connection_class: Option<crate::local::KernelConnectionClass>,
     ) -> Result<crate::local::InteractionOutcome, DaemonError> {
+        self.answer_terminal_runtime_interaction_with_files_and_username(
+            session_id,
+            interaction_id,
+            choice_id,
+            custom_reply,
+            None,
+            files,
+            caller_user_id,
+            passkey,
+            passkey_remember_minutes,
+            connection_class,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn answer_terminal_runtime_interaction_with_files_and_username(
+        &self,
+        session_id: &str,
+        interaction_id: &str,
+        choice_id: &str,
+        custom_reply: Option<&str>,
+        username: Option<&str>,
+        files: Option<&[crate::local::InteractionFileReply]>,
+        caller_user_id: Option<&str>,
+        passkey: Option<&crate::local::ApprovalPasskey>,
+        passkey_remember_minutes: Option<u32>,
+        connection_class: Option<crate::local::KernelConnectionClass>,
+    ) -> Result<crate::local::InteractionOutcome, DaemonError> {
         let agent = self.answering_agent();
         // The session passes only a person's own identity. An owner's agent driving the Room
         // through reach answers as the owner its run acts for, which the kernel set on its caller.
@@ -670,7 +699,13 @@ impl KernelRuntimeState {
         // a refused store leaves the card open, and the agent only ever reads that it was stored.
         let (_reservation, _vault_guard, undo) = if choice_id == "secret" {
             match self
-                .store_card_secret(session_id, interaction_id, custom_reply, agent.is_some())
+                .store_card_secret(
+                    session_id,
+                    interaction_id,
+                    custom_reply,
+                    username,
+                    agent.is_some(),
+                )
                 .await?
             {
                 Some((reservation, guard, undo)) => (Some(reservation), Some(guard), Some(undo)),
@@ -696,11 +731,12 @@ impl KernelRuntimeState {
         };
         let resolved = self
             .owned
-            .resolve_attributed_terminal_runtime_interaction_with_files(
+            .resolve_attributed_terminal_runtime_interaction_with_files_and_username(
                 session_id,
                 interaction_id,
                 choice_id,
                 custom_reply,
+                username,
                 delivered_files.clone(),
                 caller_user_id,
                 authorization.verified,
@@ -809,6 +845,7 @@ impl KernelRuntimeState {
         session_id: &str,
         interaction_id: &str,
         custom_reply: Option<&str>,
+        username: Option<&str>,
         answered_by_agent: bool,
     ) -> Result<
         Option<(
@@ -850,12 +887,33 @@ impl KernelRuntimeState {
         }
         let secret = custom_reply.ok_or_else(|| DaemonError::LocalTransport {
             operation: "credential secret card",
-            message: "the secret is required".into(),
+            message: if custom_choice.username().is_some() {
+                "Enter your password."
+            } else {
+                "the secret is required"
+            }
+            .into(),
         })?;
-        super::runtime_interaction_owned_state::validate_runtime_interaction_custom_reply(
-            custom_choice,
-            secret,
-        )?;
+        let stored_value = if custom_choice.username().is_some() {
+            let typed_username = username.ok_or_else(|| DaemonError::LocalTransport {
+                operation: "credential secret card",
+                message: "Enter your username.".into(),
+            })?;
+            let login = crate::config::SiteLogin::new(typed_username, secret)?;
+            login.canonical()
+        } else {
+            if username.is_some() {
+                return Err(DaemonError::LocalTransport {
+                    operation: "credential secret card",
+                    message: "This card does not ask for a username.".into(),
+                });
+            }
+            super::runtime_interaction_owned_state::validate_runtime_interaction_custom_reply(
+                custom_choice,
+                secret,
+            )?;
+            zeroize::Zeroizing::new(secret.to_owned())
+        };
         let reservation = self
             .owned
             .reserve_secret_store(session_id, interaction_id)?;
@@ -874,7 +932,7 @@ impl KernelRuntimeState {
             &service,
             &registry,
             request.credential.clone(),
-            secret,
+            stored_value.as_str(),
             request.overwrite,
         )
         .await?;
@@ -1109,7 +1167,9 @@ impl SecretUndo {
             }
             match self.previous_entry {
                 Some(entry) => {
-                    self.registry.upsert(entry)?;
+                    // Use `rebind` so rolling back a same-site `Secret -> SiteLogin` upgrade
+                    // restores the exact previous `value_kind`, metadata, and description.
+                    self.registry.rebind(entry)?;
                 }
                 None => {
                     self.registry.remove(&self.credential_id)?;

@@ -115,6 +115,23 @@ impl KernelRuntimeState {
         );
         validate_password(&password)?;
 
+        // Row 2989: when a username was submitted alongside the password, store both encrypted
+        // together as a `SiteLogin` value and never embed the username in plaintext metadata.
+        let site_login = if !username.is_empty() {
+            Some(crate::config::SiteLogin::new(username, &password)?)
+        } else {
+            None
+        };
+        let value_kind = if site_login.is_some() {
+            VaultValueKind::SiteLogin
+        } else {
+            VaultValueKind::Secret
+        };
+        let stored_value = match &site_login {
+            Some(login) => login.canonical(),
+            None => password.clone(),
+        };
+
         let label = choose_label(
             request.prompt_text.as_deref(),
             default_prompt,
@@ -125,8 +142,14 @@ impl KernelRuntimeState {
         let credential_id =
             browser_password_credential_id(&exact_origin, username, &request.dialog_id);
         let now = crate::session::unix_epoch_ms();
-        let credential =
-            build_saved_password_credential(&credential_id, &label, &exact_origin, &user, now);
+        let credential = build_saved_password_credential(
+            &credential_id,
+            &label,
+            &exact_origin,
+            value_kind,
+            &user,
+            now,
+        );
 
         let registry = crate::credential::CharioxCredentialRegistry::user()?;
         let service = self.home_runtime_secret_service()?;
@@ -138,7 +161,7 @@ impl KernelRuntimeState {
                 &service,
                 &registry,
                 credential,
-                password.as_str(),
+                stored_value.as_str(),
                 false,
             )
             .await
@@ -154,11 +177,15 @@ impl KernelRuntimeState {
             })?;
         }
 
-        // Protect the saved password against model observation before retiring the prompt.
+        // Protect the saved password (and username when present) against model observation before
+        // retiring the prompt.
         let scope = KernelBrowserHost::profile_key(&user);
         let protection = &self.owned.kernel_browser_secret_observations;
         protection.register_credential_source(&scope, Some(&credential_id))?;
         protection.register(&scope, password.as_str())?;
+        if let Some(login) = &site_login {
+            protection.register(&scope, login.username())?;
+        }
 
         let mut result = self
             .kernel_browser_operation_admitted(
@@ -192,6 +219,7 @@ fn build_saved_password_credential(
     credential_id: &str,
     label: &str,
     exact_origin: &str,
+    value_kind: VaultValueKind,
     owner_user_id: &str,
     now_ms: u64,
 ) -> UserCredentialConfig {
@@ -211,7 +239,7 @@ fn build_saved_password_credential(
                     origin: exact_origin.to_owned(),
                 },
                 extra_targets: Vec::new(),
-                value_kind: VaultValueKind::Secret,
+                value_kind,
             }),
             created_by_kind: Some(PASSWORD_SAVE_KIND.into()),
             created_by_id: Some(owner_user_id.to_owned()),
@@ -244,7 +272,7 @@ fn validate_password(value: &str) -> Result<(), DaemonError> {
     Ok(())
 }
 
-fn sanitize_label(raw: &str, password: &str) -> Option<String> {
+fn sanitize_label(raw: &str, username: &str, password: &str) -> Option<String> {
     let cleaned: String = raw
         .chars()
         .filter(|c| !c.is_control())
@@ -253,7 +281,11 @@ fn sanitize_label(raw: &str, password: &str) -> Option<String> {
         .chars()
         .take(MAX_LABEL_CHARS)
         .collect();
-    if cleaned.is_empty() || cleaned == password || cleaned.contains(password) {
+    if cleaned.is_empty()
+        || cleaned == password
+        || cleaned.contains(password)
+        || (!username.is_empty() && (cleaned == username || cleaned.contains(username)))
+    {
         return None;
     }
     Some(cleaned)
@@ -266,22 +298,17 @@ fn choose_label(
     username: &str,
     password: &str,
 ) -> String {
-    if let Some(custom) = prompt_text.and_then(|raw| sanitize_label(raw, password)) {
+    if let Some(custom) = prompt_text.and_then(|raw| sanitize_label(raw, username, password)) {
         return custom;
     }
-    if let Some(default) = default_prompt.and_then(|raw| sanitize_label(raw, password)) {
+    if let Some(default) = default_prompt.and_then(|raw| sanitize_label(raw, username, password)) {
         return default;
     }
     let site = url::Url::parse(exact_origin)
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
         .unwrap_or_else(|| exact_origin.to_owned());
-    let fallback = if let Some(user) = sanitize_label(username, password) {
-        format!("{site} ({user})")
-    } else {
-        site
-    };
-    fallback.chars().take(MAX_LABEL_CHARS).collect()
+    site.chars().take(MAX_LABEL_CHARS).collect()
 }
 
 fn browser_password_credential_id(exact_origin: &str, username: &str, dialog_id: &str) -> String {
@@ -362,7 +389,7 @@ mod tests {
             ),
             "Work Account"
         );
-        // Never allow the password itself into the Vault entry label.
+        // Never allow the password or username itself into the plaintext Vault entry label.
         assert_eq!(
             choose_label(
                 Some(secret),
@@ -371,7 +398,17 @@ mod tests {
                 "alice",
                 secret
             ),
-            "example.com (alice)"
+            "example.com"
+        );
+        assert_eq!(
+            choose_label(
+                Some("alice@example.com"),
+                None,
+                "https://example.com",
+                "alice@example.com",
+                secret
+            ),
+            "example.com"
         );
         let id =
             browser_password_credential_id("http://127.0.0.1:41234", "alice@example.com", "dlg-1");
@@ -408,8 +445,9 @@ mod tests {
         let cred_id = browser_password_credential_id(&origin, "alice@example.com", "dlg-1414");
         let credential = build_saved_password_credential(
             &cred_id,
-            "accounts.example.com:8443 (alice@example.com)",
+            "accounts.example.com:8443",
             &origin,
+            VaultValueKind::Secret,
             "owner-1",
             1_700_000_000_000,
         );

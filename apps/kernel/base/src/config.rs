@@ -12,9 +12,14 @@ use serde::{Deserialize, Serialize};
 
 mod credentials;
 mod payment_card;
+mod site_login;
 pub mod state_check;
 pub use payment_card::PaymentCard;
 pub use payment_card::{PaymentCardField, PaymentCardSummary};
+pub use site_login::{
+    validate_site_login_password, validate_site_login_username, SiteLogin,
+    MAX_SITE_LOGIN_PASSWORD_BYTES, MAX_SITE_LOGIN_USERNAME_CHARS,
+};
 pub mod vault_kind;
 pub mod vault_use;
 pub use vault_use::{VaultUseBinding, VaultUseTarget, VaultValueKind};

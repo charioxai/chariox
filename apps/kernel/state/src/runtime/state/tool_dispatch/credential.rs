@@ -84,10 +84,13 @@ impl KernelRuntimeState {
                     operation: "runtime_tool_request_credential_secret",
                     message: format!("invalid tool arguments: {error}"),
                 })?;
-                let credential = stamp_runtime_credential_metadata(
-                    credential_from_runtime_input(args.credential)?,
-                    provider_run,
-                );
+                let (credential, custom_choice) = prepare_secret_card_credential_and_choice(
+                    stamp_runtime_credential_metadata(
+                        credential_from_runtime_input(args.credential)?,
+                        provider_run,
+                    ),
+                    &args.prompt,
+                )?;
 
                 let vault_key = match &credential.source {
                     crate::config::UserCredentialSourceConfig::Vault { key } => key.clone(),
@@ -101,7 +104,12 @@ impl KernelRuntimeState {
                     }
                 };
                 if let Some(max_length) = args.prompt.max_length {
-                    if max_length < args.prompt.min_length.unwrap_or(1) {
+                    let effective_min = if args.prompt.username.is_some() {
+                        1
+                    } else {
+                        args.prompt.min_length.unwrap_or(1)
+                    };
+                    if max_length < effective_min {
                         return Err(DaemonError::LocalTransport {
                             operation: "runtime_tool_request_credential_secret",
                             message:
@@ -135,13 +143,7 @@ impl KernelRuntimeState {
                             "cancel",
                             Some(crate::session::RuntimeInteractionChoiceStyle::Danger),
                         )],
-                        Some(crate::session::RuntimeInteractionCustomChoice::secret(
-                            "secret",
-                            "Secret",
-                            args.prompt.placeholder.clone(),
-                            args.prompt.min_length,
-                            args.prompt.max_length,
-                        )),
+                        Some(custom_choice.clone()),
                         args.prompt.timeout_sec,
                         Some("cancel".to_string()),
                     );
@@ -365,6 +367,7 @@ impl KernelRuntimeState {
                             .to_string(),
                     }
                 })?);
+                let has_username = crate::config::vault_kind::VaultKind::is_site_login(&credential);
                 let registry = crate::credential::CharioxCredentialRegistry::user()?;
                 let result = self
                     .upsert_observed_vault_credential(
@@ -375,13 +378,14 @@ impl KernelRuntimeState {
                         args.overwrite,
                     )
                     .await?;
-                Ok(crate::transport::runtime_tools::RuntimeToolResult {
-                    ok: true,
-                    payload: serde_json::json!({
-                        "credential_id": result.credential_id,
-                        "status": "stored",
-                    }),
-                })
+                let mut payload = serde_json::json!({
+                    "credential_id": result.credential_id,
+                    "status": "stored",
+                });
+                if has_username {
+                    payload["has_username"] = true.into();
+                }
+                Ok(crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload })
             }
             crate::transport::runtime_tools::HTTP_REQUEST_WITH_CREDENTIAL_TOOL => {
                 let args = serde_json::from_value::<
@@ -967,13 +971,16 @@ impl KernelRuntimeState {
             operation: "runtime_tool_request_credential_secret",
             message: format!("invalid tool arguments: {error}"),
         })?;
-        let credential = stamp_runtime_credential_metadata_for_agent(
-            credential_from_runtime_input(args.credential)?,
-            Some(agent.id()),
-            &context.home_session_id,
-            agent.provider(),
-            Some(&context.worker_provider_run_id),
-        );
+        let (credential, custom_choice) = prepare_secret_card_credential_and_choice(
+            stamp_runtime_credential_metadata_for_agent(
+                credential_from_runtime_input(args.credential)?,
+                Some(agent.id()),
+                &context.home_session_id,
+                agent.provider(),
+                Some(&context.worker_provider_run_id),
+            ),
+            &args.prompt,
+        )?;
 
         let vault_key = match &credential.source {
             crate::config::UserCredentialSourceConfig::Vault { key } => key.clone(),
@@ -986,7 +993,12 @@ impl KernelRuntimeState {
             }
         };
         if let Some(max_length) = args.prompt.max_length {
-            if max_length < args.prompt.min_length.unwrap_or(1) {
+            let effective_min = if args.prompt.username.is_some() {
+                1
+            } else {
+                args.prompt.min_length.unwrap_or(1)
+            };
+            if max_length < effective_min {
                 return Err(DaemonError::LocalTransport {
                     operation: "runtime_tool_request_credential_secret",
                     message: "prompt max_length must be greater than or equal to min_length"
@@ -1012,13 +1024,7 @@ impl KernelRuntimeState {
                     "cancel",
                     Some(crate::session::RuntimeInteractionChoiceStyle::Danger),
                 )],
-                Some(crate::session::RuntimeInteractionCustomChoice::secret(
-                    "secret",
-                    "Secret",
-                    args.prompt.placeholder.clone(),
-                    args.prompt.min_length,
-                    args.prompt.max_length,
-                )),
+                Some(custom_choice.clone()),
                 args.prompt.timeout_sec,
                 Some("cancel".to_string()),
             );
@@ -1158,6 +1164,7 @@ impl KernelRuntimeState {
                 message: "credential secret interaction resolved without a secret".to_string(),
             }
         })?);
+        let has_username = crate::config::vault_kind::VaultKind::is_site_login(&credential);
         let registry = crate::credential::CharioxCredentialRegistry::user()?;
         let result = self
             .upsert_observed_vault_credential(
@@ -1168,13 +1175,14 @@ impl KernelRuntimeState {
                 args.overwrite,
             )
             .await?;
-        Ok(crate::transport::runtime_tools::RuntimeToolResult {
-            ok: true,
-            payload: serde_json::json!({
-                "credential_id": result.credential_id,
-                "status": "stored",
-            }),
-        })
+        let mut payload = serde_json::json!({
+            "credential_id": result.credential_id,
+            "status": "stored",
+        });
+        if has_username {
+            payload["has_username"] = true.into();
+        }
+        Ok(crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload })
     }
 
     pub fn authorize_home_credential_context(

@@ -86,11 +86,11 @@ export function followLinkedRoomCard(navigator: Navigator, kernelId: KernelId, i
 }
 
 /** Answers the card in its Room as any client of that Room does; whether it closed is what the Room shows next. */
-export async function answerLinkedRoomCard(linked: LinkedRoomCard, choiceId: string, reply?: string): Promise<void> {
+export async function answerLinkedRoomCard(linked: LinkedRoomCard, choiceId: string, reply?: string, username?: string): Promise<void> {
   if (linked.decision) {
-    await linked.room.respondToInteraction(linked.card.id, linked.card.customChoice?.id === choiceId ? { choiceId, reply: reply ?? "" } : { choiceId })
+    await linked.room.respondToInteraction(linked.card.id, linked.card.customChoice?.id === choiceId ? { choiceId, reply: reply ?? "", ...(username ? { username } : {}) } : { choiceId })
     return
   }
-  const result = await linked.room.answerInteraction(linked.card.id, choiceId, reply)
+  const result = await linked.room.answerInteraction(linked.card.id, choiceId, reply, undefined, username)
   if (!result.answered && !result.closed) throw new Error(result.reason)
 }

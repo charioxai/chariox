@@ -293,7 +293,9 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// `ContactsChanged`, `ReadContactPhoto`), each of which keeps a full copy.
 /// Peer 482 (local 1106, row 2174): `RelayPeerEvent::LeasedRuntimeProjection` adds `notice_kinds` beside the
 /// unchanged texts in `notices`, so leased worker `Error`/`Status` kinds survive projection.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 483;
+/// Peer 488 (local 1128, row 2989): `VaultValueKind::SiteLogin` encrypted site username + password entries
+/// and `RemoteCredentialSecretInjection::BrowserUsername` for browser username fill on leased workers.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 488;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]

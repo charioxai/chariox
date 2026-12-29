@@ -153,6 +153,7 @@ fn interaction_requests_use_volatile_command_deduplication() {
         interaction_id: "interaction-1".to_string(),
         choice_id: "submit_callback".to_string(),
         custom_reply: Some("secret-callback".to_string()),
+        username: None,
         passkey: None,
         passkey_remember_minutes: None,
         files: None,

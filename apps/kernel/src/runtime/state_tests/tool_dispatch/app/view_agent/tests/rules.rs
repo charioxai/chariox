@@ -889,6 +889,7 @@ async fn a_passed_on_device_request_says_whether_the_owner_or_a_guest_asked() {
             interaction_id: "bluetooth-pair-1".into(),
             choice_id: "pair".into(),
             custom_reply: None,
+            username: None,
             passkey: None,
             passkey_remember_minutes: None,
             files: None,

@@ -162,19 +162,24 @@ export const InteractionCards = memo(function InteractionCards({ roomId, interac
   // A decision a sub-agent holds shows in its room agent's pane, so its card says in its own words who asks.
   const who = (interaction: RoomInteraction) => { const name = askedBy?.(interaction); return name ? `${name} · ` : "" }
   const asker = (interaction: RoomInteraction) => askedBy?.(interaction) ?? agentName ?? "An agent"
-  const send = async (interaction: RoomInteraction, choice: { readonly id: string; readonly requiresPasskey?: boolean; readonly unlock?: VaultUnlockDuration | null }, reply?: string) => {
+  const send = async (interaction: RoomInteraction, choice: { readonly id: string; readonly requiresPasskey?: boolean; readonly unlock?: VaultUnlockDuration | null }, reply?: string, username?: string) => {
     setProblem(null)
     if (choice.requiresPasskey) {
       if (!actions.passkey(roomId, interaction.id)) setProblem({ id: interaction.id, text: "This approval needs your Chariox passkey, and this browser did not receive its prompt. Approve it from a terminal that shows the passkey prompt." })
       return
     }
     setPending(interaction.id)
-    // An approval that is the act itself (a Vault unlock, a payment, files, a folder) keeps its card until the answer is in.
-    const leaves = !("unlock" in choice && choice.unlock) && !interaction.payment && !interaction.filePick && !(interaction.folderPick && reply !== undefined) && !interaction.hostAction && !interaction.fileExport
+    // An approval that is the act itself (a Vault unlock, a sign-in save, a payment, files, a folder) keeps its card until the answer is in.
+    const leaves = !("unlock" in choice && choice.unlock) && !interaction.payment && !interaction.filePick && !(interaction.folderPick && reply !== undefined) && !interaction.hostAction && !interaction.fileExport && !(interaction.customChoice?.username && choice.id === interaction.customChoice.id)
     if (leaves) { setAnswered(rows => new Map([...rows, [interaction.id, requestSignature(interaction)]])); setReading(null) }
     // The kernel removes an answered card; an acknowledgement alone must not close a same-id retry.
     // Accept and Save are the offered act itself: the dedicated request hands the payload to this client, which does it.
-    try { if (choice.id === "accept_host_action" && actions.acceptHostAction) await actions.acceptHostAction(interaction); else if (choice.id === "save_file" && actions.saveFile) await actions.saveFile(interaction); else await actions.answer(interaction, choice.id, reply) } catch (error) {
+    try {
+      if (choice.id === "accept_host_action" && actions.acceptHostAction) await actions.acceptHostAction(interaction)
+      else if (choice.id === "save_file" && actions.saveFile) await actions.saveFile(interaction)
+      else await actions.answer(interaction, choice.id, reply, undefined, username)
+      if (!leaves && interaction.customChoice?.username && choice.id === interaction.customChoice.id) setReading(null)
+    } catch (error) {
       setAnswered(rows => { const next = new Map(rows); next.delete(interaction.id); return next })
       reportUiError("interaction.answer", error)
       setProblem({ id: interaction.id, text: "unlock" in choice && choice.unlock ? copyWording.unlock.unavailable : refusal(error) })
@@ -277,7 +282,7 @@ export const InteractionCards = memo(function InteractionCards({ roomId, interac
           </article>
         )
       })}
-      {detail ? <InteractionDetail key={detail.id} browser={actions.browser} interaction={detail} asker={asker(detail)} askedByName={askedBy?.(detail) ?? null} room={roomTitle || null} machine={machineName || null} pending={held || pending === detail.id} problem={problem?.id === detail.id ? problem.text : null} noDanger={Boolean(renderCard)} onChoose={(choice, reply) => { void send(detail, choice, reply) }} onClose={() => setReading(null)} {...((actions.grantFiles && detail.filePick) || detail.fileRequest ? { onFiles: (files: readonly File[]) => { void chooseFiles(detail, files) } } : {})} {...(actions.inspectConfirmationInput ? { onInspectFullInput: () => actions.inspectConfirmationInput!(detail) } : {})} /> : null}
+      {detail ? <InteractionDetail key={detail.id} browser={actions.browser} interaction={detail} asker={asker(detail)} askedByName={askedBy?.(detail) ?? null} room={roomTitle || null} machine={machineName || null} pending={held || pending === detail.id} problem={problem?.id === detail.id ? problem.text : null} noDanger={Boolean(renderCard)} onChoose={(choice, reply, username) => { void send(detail, choice, reply, username) }} onClose={() => setReading(null)} {...((actions.grantFiles && detail.filePick) || detail.fileRequest ? { onFiles: (files: readonly File[]) => { void chooseFiles(detail, files) } } : {})} {...(actions.inspectConfirmationInput ? { onInspectFullInput: () => actions.inspectConfirmationInput!(detail) } : {})} /> : null}
     </>
   )
 })
@@ -359,7 +364,7 @@ const InteractionDetail = memo(function InteractionDetail({ browser, interaction
             ) : null}
           </> : signIn ? <>
             {resolved.title ? <h3 className="signin-card-title" data-signin-title>{resolved.title}</h3> : null}
-            <p className="signin-card-subtitle" data-signin-subtitle>{signInHost ? `Saved in your Vault for ${signInHost}.` : resolved.message}</p>
+            <p className="signin-card-subtitle" data-signin-subtitle>{signInHost ? `Will be saved in your Vault for ${signInHost}.` : resolved.message}</p>
           </> : <p className="interaction-message">{resolved.message}</p>}
           {requesterInfo ? <div className="passkey-popup-requester" data-interaction-requester>
             {machine && interaction.cardType === "kernel_access_grant" ? <p className="passkey-popup-meta">{runtimeCardCopy.kernel_access_grant.origin_machine_label}: {machine}</p> : null}

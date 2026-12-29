@@ -288,11 +288,40 @@ impl KernelRuntimeOwnedState {
         connection_class: Option<crate::local::KernelConnectionClass>,
         answerer: Option<&crate::runtime::command::KernelCaller>,
     ) -> Result<crate::local::InteractionOutcome, DaemonError> {
+        self.resolve_attributed_terminal_runtime_interaction_with_files_and_username(
+            session_id,
+            interaction_id,
+            choice_id,
+            custom_reply,
+            None,
+            delivered_files,
+            caller_user_id,
+            passkey_verified,
+            connection_class,
+            answerer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_attributed_terminal_runtime_interaction_with_files_and_username(
+        &self,
+        session_id: &str,
+        interaction_id: &str,
+        choice_id: &str,
+        custom_reply: Option<&str>,
+        username: Option<&str>,
+        delivered_files: Vec<crate::local::InteractionDeliveredFile>,
+        caller_user_id: Option<&str>,
+        passkey_verified: bool,
+        connection_class: Option<crate::local::KernelConnectionClass>,
+        answerer: Option<&crate::runtime::command::KernelCaller>,
+    ) -> Result<crate::local::InteractionOutcome, DaemonError> {
         self.resolve_runtime_interaction_routed_with_files(
             session_id,
             interaction_id,
             choice_id,
             custom_reply,
+            username,
             delivered_files,
             caller_user_id,
             passkey_verified,
@@ -406,6 +435,7 @@ impl KernelRuntimeOwnedState {
             interaction_id,
             choice_id,
             custom_reply,
+            None,
             Vec::new(),
             caller_user_id,
             passkey_verified,
@@ -424,6 +454,7 @@ impl KernelRuntimeOwnedState {
         interaction_id: &str,
         choice_id: &str,
         custom_reply: Option<&str>,
+        username: Option<&str>,
         delivered_files: Vec<crate::local::InteractionDeliveredFile>,
         caller_user_id: Option<&str>,
         passkey_verified: bool,
@@ -699,6 +730,14 @@ impl KernelRuntimeOwnedState {
                 "Choose at least one file to answer this request.",
             ));
         }
+        if username.is_some()
+            && interaction
+                .custom_choice()
+                .and_then(crate::session::RuntimeInteractionCustomChoice::username)
+                .is_none()
+        {
+            return Err(interaction_error("This card does not ask for a username."));
+        }
         let (choice_id, resolved_reply) = if take_host {
             (choice_id, "accept_host_action".to_owned())
         } else if choice_id == "files" && !delivered_files.is_empty() {
@@ -801,10 +840,32 @@ impl KernelRuntimeOwnedState {
             }
             let reply = custom_reply.ok_or_else(|| DaemonError::LocalTransport {
                 operation: "resolve runtime interaction",
-                message: "custom_reply is required for the custom choice".to_string(),
+                message: if custom_choice.username().is_some() {
+                    "Enter your password."
+                } else {
+                    "custom_reply is required for the custom choice"
+                }
+                .to_string(),
             })?;
-            validate_runtime_interaction_custom_reply(custom_choice, reply)?;
-            (choice_id, reply.to_string())
+            if custom_choice.username().is_some() {
+                let typed_username = username.ok_or_else(|| DaemonError::LocalTransport {
+                    operation: "resolve runtime interaction",
+                    message: "Enter your username.".to_string(),
+                })?;
+                let login = crate::config::SiteLogin::new(typed_username, reply)?;
+                // Blocking and forwarded sign-in cards carry the canonical SiteLogin pair to
+                // their Vault store; async secret cards already stored it via `store_card_secret`
+                // and never deliver `reply` to the agent.
+                let encoded = if interaction.secret_request().is_some() {
+                    String::new()
+                } else {
+                    login.canonical().to_string()
+                };
+                (choice_id, encoded)
+            } else {
+                validate_runtime_interaction_custom_reply(custom_choice, reply)?;
+                (choice_id, reply.to_string())
+            }
         } else {
             return Err(DaemonError::LocalTransport {
                 operation: "resolve runtime interaction",

@@ -339,7 +339,7 @@ export type VaultUseTarget =
 export type VaultUseBinding = {
   target: VaultUseTarget
   extra_targets?: VaultUseTarget[]
-  value_kind?: "secret" | "payment_card"
+  value_kind?: "secret" | "payment_card" | "site_login"
 }
 
 /** What the owner's Vault list shows about a saved card. */
@@ -441,6 +441,14 @@ export type PasskeyPrompt = {
   expires_at_ms: number
 }
 
+/** Protocol 1128 (row 2989): username field metadata on a site sign-in secret card. */
+export type RuntimeInteractionUsernameField = {
+  label: string
+  placeholder?: string | null
+  value?: string | null
+  site_origin?: string | null
+}
+
 export type RuntimeInteractionCustomChoice = {
   id: string
   label: string
@@ -449,6 +457,7 @@ export type RuntimeInteractionCustomChoice = {
   min_length?: number | null
   max_length?: number | null
   input_kind?: "text" | "secret" | null
+  username?: RuntimeInteractionUsernameField | null
 }
 
 export type RequestNativeProviderTurnInteractionRequest = {

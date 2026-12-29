@@ -1585,6 +1585,7 @@ async fn locked_phone_allows_emergency_calls_incoming_ring_and_privacy_safe_noti
                         interaction_id: interaction_id.into(),
                         choice_id: choice_id.into(),
                         custom_reply: custom_reply.map(str::to_owned),
+                        username: None,
                         passkey: None,
                         passkey_remember_minutes: None,
                         files: None,

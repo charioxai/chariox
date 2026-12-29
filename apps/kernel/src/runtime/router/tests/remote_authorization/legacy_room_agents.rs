@@ -398,6 +398,7 @@ async fn f4_legacy_decisions_inner() {
                 interaction_id: interaction_id.clone(),
                 choice_id: "cancel".into(),
                 custom_reply: None,
+                username: None,
                 passkey: None,
                 passkey_remember_minutes: None,
                 files: None,

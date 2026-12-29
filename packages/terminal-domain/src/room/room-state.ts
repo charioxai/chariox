@@ -105,7 +105,7 @@ export interface RoomDecision {
   readonly custom?: RoomInteractionReply
 }
 /** How the user answers a Room interaction: a fixed choice, or the custom choice with its typed reply. */
-export interface RoomAnswer { readonly choiceId: string; readonly reply?: string; readonly passkey?: string; readonly files?: readonly { readonly name: string; readonly contents_base64: string; readonly mime_type?: string }[] }
+export interface RoomAnswer { readonly choiceId: string; readonly reply?: string; readonly username?: string; readonly passkey?: string; readonly files?: readonly { readonly name: string; readonly contents_base64: string; readonly mime_type?: string }[] }
 export interface AgentSettings {
   readonly effort: string
   readonly serviceTier?: string
