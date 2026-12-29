@@ -2169,6 +2169,27 @@ mod tests {
                     now: 200,
                 })
                 .expect("waiting task should yield");
+            let crate::durable_state::agent_lifecycle::Outcome::Settled {
+                task: settled_wait, ..
+            } = app
+                .durable_state_store()
+                .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Settle {
+                    room: session_id.clone(),
+                    agent: "agent-waiting-after-fail".to_string(),
+                    prompt: "prompt-wait-1".to_string(),
+                    run: "run-6".to_string(),
+                    has_answer: false,
+                    cancelled: false,
+                    now: 300,
+                })
+                .expect("yielded task should settle into Waiting")
+            else {
+                panic!("expected Outcome::Settled for yielded task");
+            };
+            assert_eq!(
+                settled_wait.state,
+                crate::durable_state::agent_lifecycle::ExecutionState::Waiting
+            );
             history.record_prompt_settlement(
                 false,
                 &session_id,
