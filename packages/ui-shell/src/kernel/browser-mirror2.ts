@@ -401,7 +401,7 @@ export class BrowserMirror2Renderer {
   }
   private arrestWheelOnThumb = (event: Event): void => {
     const target = event.target as Element | null
-    if (!this.disposed && target?.classList?.contains?.('kernel-browser-scroll-thumb') && this.container.parentElement?.contains?.(target)) this.wheel.cancel()
+    if (!this.disposed && target?.classList?.contains?.('kernel-browser-scroll-thumb') && this.container.parentElement?.contains?.(target)) this.cancelWheelGlide()
   }
   private pointerFocus: string | null = null // a focus taken by a pointer press: its click focuses in the kernel
   // After the kernel acknowledged a viewer focus, packets already in flight (one per credit) may have been drained
@@ -2283,8 +2283,34 @@ export class BrowserMirror2Renderer {
     const top = topDoc.scrollingElement ?? topDoc.documentElement
     return top && (canMove(top, 'x', dx) || canMove(top, 'y', dy)) ? top : null
   }
+  private promoteRootScrollGlideIncluded(): void {
+    if (this.rootScrollGlideIncluded <= this.rootScrollIncluded) return
+    this.rootScrollIncluded = this.rootScrollGlideIncluded
+    if (!this.doc || !this.positionDue()) return
+    if (!this.targetScrolling(this.doc)) {
+      this.positionAskedFor = this.rootScrollExpected
+      this.onPositionDue?.()
+    } else {
+      this.scheduleDeferredScrollFlush()
+    }
+  }
+  private cancelWheelGlide(): void {
+    const stopped = this.wheel.stop()
+    if (stopped.length) {
+      for (const el of stopped) {
+        const doc = el.ownerDocument
+        const target: Node = el === doc.scrollingElement || el === doc.documentElement || el === doc.body ? doc : el
+        this.scrollTargets.delete(target)
+        this.applied.set(target, target.nodeType === 9
+          ? [(target as Document).defaultView?.scrollX ?? 0, (target as Document).defaultView?.scrollY ?? 0]
+          : [(target as Element).scrollLeft, (target as Element).scrollTop])
+        this.sendScrollPosition(target)
+      }
+    }
+    this.promoteRootScrollGlideIncluded()
+  }
   private clearScrollOwnership(): void {
-    this.rootScrollIncluded = Math.max(this.rootScrollIncluded, this.rootScrollGlideIncluded)
+    this.promoteRootScrollGlideIncluded()
     this.localScrollAt = this.localRootScrollAt = this.scrollAnsweredAt = -Infinity
     this.kernelOwnsScroll = true
     this.localScrollByTarget = new WeakMap()
@@ -2459,7 +2485,7 @@ export class BrowserMirror2Renderer {
       this.pendingSelectAll = null
       const e = event as PointerEvent, pid = e.pointerId ?? 0
       if (isPhoneKeyboardActive()) { const ed = this.editableMirrorControl(target(event)); if (ed) { this.suppressMirrorSystemKeyboard(ed); notifyBrowserKeyboardTap(this.phoneKeyboardTarget?.element === ed ? this.phoneKeyboardTarget : null) } }
-      if (e.pointerType === 'touch') this.wheel.cancel()
+      if (e.pointerType === 'touch') this.cancelWheelGlide()
       this.cancelPendingMove()
       if (this.queue.length) this.queue = this.queue.filter(entry => !pointerOnly(entry.action))
       // A secondary or middle press never starts or ends the tracked primary gesture.
@@ -3108,9 +3134,7 @@ export class BrowserMirror2Renderer {
     this.localScrollByTarget.set(target, at); this.kernelOwnsByTarget.set(target, false)
     if (target === this.doc) {
       this.localRootScrollAt = at
-      if (!this.wheel.active(this.doc) && this.rootScrollGlideIncluded > this.rootScrollIncluded) {
-        this.rootScrollIncluded = this.rootScrollGlideIncluded
-      }
+      if (!this.wheel.active(this.doc)) this.promoteRootScrollGlideIncluded()
       if (!fromWheel) this.keepPlaceWhileScrolling()
     }
     const planned = this.plannedScrollTarget(target)
@@ -3176,7 +3200,7 @@ export class BrowserMirror2Renderer {
         this.applied.set(target, target === doc ? [doc.defaultView!.scrollX, doc.defaultView!.scrollY] : [el.scrollLeft, el.scrollTop])
       }
     } finally { this.applying = prev }
-    this.rootScrollIncluded = Math.max(this.rootScrollIncluded, this.rootScrollGlideIncluded)
+    this.promoteRootScrollGlideIncluded()
     if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
     const targets = new Set<Node>(this.scrollTargets)
     this.scrollTargets = new Set()
@@ -3225,7 +3249,7 @@ export class BrowserMirror2Renderer {
       this.applied.set(target, target.nodeType === 9 ? [(target as Document).defaultView?.scrollX ?? 0, (target as Document).defaultView?.scrollY ?? 0] : [(target as Element).scrollLeft, (target as Element).scrollTop])
       this.sendScrollPosition(target)
     }
-    this.rootScrollIncluded = Math.max(this.rootScrollIncluded, this.rootScrollGlideIncluded)
+    this.promoteRootScrollGlideIncluded()
     this.localScrollAt = this.localRootScrollAt = this.scrollAnsweredAt = -Infinity
     this.localScrollByTarget = new WeakMap(); this.scrollAnsweredByTarget = new WeakMap()
     if (this.scrollPendingForDoc()) {
@@ -4057,7 +4081,7 @@ export class BrowserMirror2Renderer {
     }
     const mode = packet.document_mode ?? 'no-quirks'
     if (packet.reset && (this.documentId && packet.document_id !== this.documentId || mode !== this.navigation.mode)) {
-      this.wheel.cancel(); this.scrollTargets.clear()
+      this.wheel.cancel(); this.rootScrollGlideIncluded = 0; this.scrollTargets.clear()
       if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
       if (packet.document_id !== this.documentId) {
         this.cancelPendingMove()
@@ -4102,7 +4126,7 @@ export class BrowserMirror2Renderer {
       ? this.wheel.rootTarget(this.doc) ?? [this.frame.contentWindow!.scrollX, this.frame.contentWindow!.scrollY] : null
     if (packet.reset && packet.document_id !== this.documentId) {
       // Viewer scroll and hover intent belong to the document they came from, including their reply settle window.
-      this.wheel.cancel(); this.scrollTargets.clear()
+      this.wheel.cancel(); this.rootScrollGlideIncluded = 0; this.scrollTargets.clear()
       if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
       this.cancelPendingMove()
       if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
@@ -4187,7 +4211,7 @@ export class BrowserMirror2Renderer {
       // Release kept boxes and attach fonts before settling gutters and scroll positions so scroll clamping sees the final layout
       // height and initial resets avoid laying out twice.
       if (packet.snapshot_complete === true) this.releaseKept()
-      if (packet.reset) { this.deferred.clear(); this.deferredRoot = null; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.wheel.cancel(); this.scrollSentByTarget = new WeakMap() }
+      if (packet.reset) { this.deferred.clear(); this.deferredRoot = null; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.wheel.cancel(); this.rootScrollGlideIncluded = 0; this.scrollSentByTarget = new WeakMap() }
       for (const [element, x, y] of scrolls) {
         const doc = (element as Node).nodeType === 9 ? element as unknown as Document : element === element.ownerDocument.documentElement ? element.ownerDocument : null
         const target: Node = doc ?? element

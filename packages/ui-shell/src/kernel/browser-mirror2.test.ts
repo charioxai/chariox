@@ -1073,6 +1073,8 @@ test('Row 2961 (d): unbacked ordinary tiles never force a plain-black background
   renderer.opaqueLayout({ id: 'n13', parent: 'n2', kind: 'mask', tag: 'input', size: [200, 32] }, mask as unknown as Element)
   assert.deepEqual(mask._styles.get('background-color'), { value: 'black', priority: 'important' })
   assert.equal(mask._attrs.get('aria-label'), 'Protected content')
+})
+
 test('row 2963: wheel notch sends glide target scroll_to on frame 0 without duplicate intermediate sends and updates on retarget/stop', async () => {
   const prevRaf = globalThis.requestAnimationFrame, prevCancel = globalThis.cancelAnimationFrame
   let nextHandle = 1
@@ -1141,6 +1143,94 @@ test('row 2963: wheel notch sends glide target scroll_to on frame 0 without dupl
   r.arrestLocalScroll()
   await new Promise(resolve => setTimeout(resolve, 10))
   assert.deepEqual(sent.filter(a => a.kind === 'scroll_to').map(a => a.y), [420, 540, stoppedAt], 'stopping glide mid-way must sync actual stopped position')
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf
+    globalThis.cancelAnimationFrame = prevCancel
+  }
+})
+
+test('row 2963: mid-glide thumb/touch cancel syncs stopped position to Chrome, promotes rootScrollGlideIncluded, and kicks onPositionDue', async () => {
+  const prevRaf = globalThis.requestAnimationFrame, prevCancel = globalThis.cancelAnimationFrame
+  let nextHandle = 1
+  globalThis.requestAnimationFrame = () => nextHandle++
+  globalThis.cancelAnimationFrame = () => {}
+  try {
+    const sent: Array<{ kind: string; y?: number }> = []
+    let scrollY = 0
+    const win = {
+      scrollX: 0,
+      get scrollY() { return scrollY },
+      scrollTo: (opts: { left?: number; top?: number }) => { if (typeof opts?.top === 'number') scrollY = opts.top },
+      getComputedStyle: () => ({
+        overflowX: 'visible', overflowY: 'visible', display: 'block', visibility: 'visible', contain: 'none',
+        position: 'static', direction: 'ltr', writingMode: 'horizontal-tb', flexDirection: 'row', scrollSnapType: 'none', overscrollBehavior: 'auto',
+      }),
+    }
+    const docEl = {
+      nodeType: 1, localName: 'html', isConnected: true, scrollWidth: 800, clientWidth: 800, scrollHeight: 4000, clientHeight: 800,
+      ownerDocument: null as unknown, getRootNode: () => doc,
+    }
+    const body = { nodeType: 1, localName: 'body', isConnected: true, parentElement: docEl, ownerDocument: null as unknown, getRootNode: () => doc }
+    const doc = { nodeType: 9, documentElement: docEl, scrollingElement: docEl, body, defaultView: win }
+    docEl.ownerDocument = doc; body.ownerDocument = doc
+    const thumb = { classList: { contains: (c: string) => c === 'kernel-browser-scroll-thumb' } }
+    const iframe = {
+      dataset: {}, contentDocument: doc, contentWindow: win, style: {},
+      setAttribute() {}, removeAttribute() {}, addEventListener() {}, removeEventListener() {},
+    }
+    const container = {
+      ownerDocument: { createElement: () => iframe },
+      parentElement: { contains: (el: unknown) => el === thumb },
+      append: () => {}, children: [], toggleAttribute: () => {},
+    }
+    const r = paintedRenderer(container as unknown as HTMLElement, async action => { sent.push(action) }) as unknown as {
+      doc: unknown; documentId: string; sequence: number
+      wheel: { take: (e: unknown, t: unknown, now: number, d: unknown) => string; active: (t: Node) => boolean }
+      arrestWheelOnThumb: (e: unknown) => void
+      cancelWheelGlide: () => void
+      rootScrollIncluded: number
+      rootScrollExpected: number
+      rootScrollGlideIncluded: number
+      outdatedRoot: boolean
+      localRootScrollAt: number
+      scrollAnsweredAt: number
+      localScrollByTarget: WeakMap<Node, number>
+      scrollAnsweredByTarget: WeakMap<Node, number>
+      onPositionDue?: () => void
+      promoteRootScrollGlideIncluded: () => void
+    }
+    r.doc = doc; r.documentId = 'd1'; r.sequence = 5
+    let positionDueCalls = 0
+    r.onPositionDue = () => { positionDueCalls++ }
+
+    // 1. Start a 420px notch glide: frame 0 sends scroll_to(420) to Chrome while viewer stops at ~10px.
+    assert.equal(r.wheel.take({ deltaX: 0, deltaY: 420, deltaMode: 0, ctrlKey: false, shiftKey: false }, body, 1000, doc), 'scrolled')
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.deepEqual(sent.filter(a => a.kind === 'scroll_to').map(a => a.y), [420])
+    assert.equal(r.wheel.active(doc as unknown as Node), true)
+    assert.ok(r.rootScrollGlideIncluded >= 1, 'answered frame-0 scroll_to held in rootScrollGlideIncluded during glide')
+    assert.equal(r.rootScrollIncluded, 0, 'rootScrollIncluded stays 0 until glide ends or is cancelled')
+
+    // 2. Grab scrollbar thumb mid-glide: must sync stopped viewer scrollY back to Chrome and promote rootScrollGlideIncluded.
+    const stoppedY = scrollY
+    r.arrestWheelOnThumb({ target: thumb })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(r.wheel.active(doc as unknown as Node), false)
+    assert.deepEqual(sent.filter(a => a.kind === 'scroll_to').map(a => a.y), [420, stoppedY], 'thumb grab mid-glide must send stopped position back to Chrome')
+    assert.ok(r.rootScrollIncluded >= r.rootScrollExpected, 'rootScrollIncluded must be promoted after mid-glide cancel')
+
+    // 3. When outdatedRoot was set mid-glide and viewer is no longer actively scrolling, promoting rootScrollGlideIncluded kicks onPositionDue.
+    r.outdatedRoot = true
+    r.rootScrollExpected = 50
+    r.rootScrollIncluded = 40
+    r.rootScrollGlideIncluded = 50
+    r.localRootScrollAt = -Infinity
+    r.scrollAnsweredAt = -Infinity
+    r.localScrollByTarget = new WeakMap()
+    r.scrollAnsweredByTarget = new WeakMap()
+    r.promoteRootScrollGlideIncluded()
+    assert.equal(r.rootScrollIncluded, 50)
+    assert.equal(positionDueCalls, 1, 'promoting rootScrollGlideIncluded must kick onPositionDue when positionDue() becomes true')
   } finally {
     globalThis.requestAnimationFrame = prevRaf
     globalThis.cancelAnimationFrame = prevCancel

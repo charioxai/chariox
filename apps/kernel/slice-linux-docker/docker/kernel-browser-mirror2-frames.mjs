@@ -460,10 +460,13 @@ export class MirrorFrames {
       if (stream.frames.get(owner) !== entry) return part; // forgotten with the child that hosted it
       try {
         const loaderId = await this.loaderId(entry.child);
+        if (stream.frames.get(owner) !== entry) return part;
         if (loaderId !== entry.loaderId) throw new Error('navigated');
         const drainExpr = holdBulk ? `${entry.child.ref}.drain(true)` : `${entry.child.ref}.drain()`;
         let raw = await this.mirror.evaluate(entry.child, drainExpr, false, undefined, true);
+        if (stream.frames.get(owner) !== entry) return part;
         if (raw.closed_candidates && await this.mirror.markClosedHosts(entry.child, raw)) { raw = this.mirror.merge(raw, await this.mirror.evaluate(entry.child, drainExpr, false, undefined, true)); }
+        if (stream.frames.get(owner) !== entry) return part;
         if (raw.resync) throw new Error('resync');
         delete raw.closed_candidates; delete raw.full_pending; delete raw.turn; // Controller-private discovery signal never enters the strict rebased delta schema.
         // Row 486: a child frame's media playing joins the page's header (a player in a cross-origin frame plays for its Tab).
@@ -479,6 +482,7 @@ export class MirrorFrames {
           if (op.op !== 'children') { ops.push(op); continue; }
           const added = { records: op.nodes, ops: [], sheetOps: [], resources: [] };
           await this.nest(stream, entry, added, op.nodes, policy, tab, holdBulk);
+          if (stream.frames.get(owner) !== entry) return { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false };
           ops.push({ ...op, nodes: added.records }, ...added.ops);
           if (added.sheetOps.length) part.sheetOps.push(...added.sheetOps);
           resources.push(...added.resources);
@@ -494,8 +498,10 @@ export class MirrorFrames {
         if (!holdBulk && entry.pendingSheets?.length) {
           const pending = [...entry.pendingSheets];
           resolvedSheets = await this.sheetOps(entry.child, entry.slot, pending);
+          if (stream.frames.get(owner) !== entry) return { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false };
           entry.pendingSheets.splice(0, pending.length);
         }
+        if (stream.frames.get(owner) !== entry) return { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false };
         // Morphed child nodes (a new page node under a viewer id) are changed input targets too.
         part.ops.push(...ops); part.sheetOps.push(...resolvedSheets); part.changed.push(...delta.changed); part.resources.push(...resources);
         entry.focus = { focused: delta.focused, focus_visible: delta.focus_visible === true, selection: delta.selection };
@@ -504,12 +510,20 @@ export class MirrorFrames {
         if ((delta.fragment ?? null) !== entry.fragment) { entry.fragment = delta.fragment ?? null; part.ops.push({ op: 'fragment', id: entry.documentId, fragment: entry.fragment }); }
       } catch (error) {
         if (error?.mirrorReason === 'css_incomplete') throw error; // the page falls back to video
+        if (stream.frames.get(owner) !== entry) return part; // already forgotten by a navigated ancestor
         // New child document (or lost world): fresh snapshot replaces the owner's child.
         this.forget(stream, entry);
         try {
+          if (entry.hostSlot && !stream.frameSlots.has(entry.hostSlot)) return part;
           const host = this.hostWorld(stream, entry); if (!host) return part;
           const frame = (await getOwners(host)).get(entry.hostSlot ? localId(owner) : owner); if (!frame) return part;
+          if (entry.hostSlot && !stream.frameSlots.has(entry.hostSlot)) return part;
           const mounted = await this.mount(host, entry.hostSlot, stream, owner, frame, policy, tab, entry.depth, holdBulk);
+          if (entry.hostSlot && !stream.frameSlots.has(entry.hostSlot)) {
+            const current = stream.frames.get(owner);
+            if (current) this.forget(stream, current);
+            return part;
+          }
           part.ops.push({ op: 'children', id: owner, children: [mounted.records[0].id], nodes: mounted.records }, ...mounted.ops);
           if (mounted.sheetOps?.length) part.sheetOps.push(...mounted.sheetOps);
           part.resources.push(...mounted.resources);
@@ -517,10 +531,21 @@ export class MirrorFrames {
       }
       return part;
     };
-    const parts = await Promise.all(entries.map(drainOne));
-    for (const part of parts) {
-      out.ops.push(...part.ops); out.sheetOps.push(...part.sheetOps); out.resources.push(...part.resources); out.changed.push(...part.changed);
-      if (part.opaqueGrew) out.opaqueGrew = true;
+    // Drain level-by-level by depth so a navigated/failed parent forgets its nested descendants
+    // before the next depth level starts, while siblings at the same depth still drain concurrently.
+    const byDepth = new Map();
+    for (const pair of entries) {
+      const depth = pair[1]?.depth ?? 1;
+      let group = byDepth.get(depth);
+      if (!group) { group = []; byDepth.set(depth, group); }
+      group.push(pair);
+    }
+    for (const depth of [...byDepth.keys()].sort((a, b) => a - b)) {
+      const parts = await Promise.all(byDepth.get(depth).map(drainOne));
+      for (const part of parts) {
+        out.ops.push(...part.ops); out.sheetOps.push(...part.sheetOps); out.resources.push(...part.resources); out.changed.push(...part.changed);
+        if (part.opaqueGrew) out.opaqueGrew = true;
+      }
     }
     return out;
   }

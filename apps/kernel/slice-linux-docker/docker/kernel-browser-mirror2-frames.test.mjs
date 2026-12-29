@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -393,4 +395,53 @@ test("row 2963: MirrorFrames.owners and drain run child frames concurrently inst
   }
   await frames.drain(stream, { id: "p1" }, { tab_id: "t1" }, false);
   assert.ok(maxDrainInFlight >= 2, `expected drain() to drain attached frames concurrently, maxInFlight=${maxDrainInFlight}`);
+});
+
+test("row 2963: MirrorFrames.drain drains level-by-level so a navigated parent forgets its nested child before depth 2 runs", async () => {
+  let childDrained = false;
+  let childMounted = false;
+  const parentFrame = { id: "f-parent", url: "https://parent.example/" };
+  const childFrame = { id: "f-child", url: "https://child.example/" };
+  const connection = {
+    async send(method, params) {
+      if (method === "Page.getFrameTree") {
+        // Parent navigated to a new loaderId (forcing forget(parent) -> forget(child)).
+        return { frameTree: { frame: { id: "f-parent", loaderId: "L-parent-NEW" }, childFrames: [{ frame: { id: "f-child", loaderId: "L-child-NEW" } }] } };
+      }
+      if (method === "Target.getTargets") return { targetInfos: [] };
+      if (method === "DOM.getFrameOwner") return { backendNodeId: params.frameId === "f-parent" ? 1 : 2 };
+      if (method === "DOM.resolveNode") return { object: { objectId: `o-${params.backendNodeId}` } };
+      if (method === "Runtime.callFunctionOn") return { result: { value: params.objectId === "o-1" ? "n10" : "n20" } };
+      if (method === "Runtime.releaseObject") return {};
+      return {};
+    },
+  };
+  const topWorld = { connection, sessionId: "s", frame: { id: "top" }, ref: "obs" };
+  const frames = new MirrorFrames({
+    host: { browser: {} },
+    evaluate: async (w, expr) => {
+      if (w.frame.id === "f-child" && expr.includes(".drain(")) {
+        childDrained = true;
+        return { ops: [{ op: "text", id: "n2", text: "stale-child" }], changed: [], resources: [], sheets: [], focused: null, focus_visible: false, selection: null, scroll: [0, 0], fragment: null, media_playing: false };
+      }
+      return { ops: [], changed: [], resources: [], sheets: [], focused: null, focus_visible: false, selection: null, scroll: [0, 0], fragment: null, media_playing: false };
+    },
+    parentWorld: () => topWorld,
+  });
+  frames.mount = async (_host, _hostSlot, _stream, owner, frame) => {
+    if (frame.id === "f-child") childMounted = true;
+    return { records: [{ id: "n3000000001", parent: owner, kind: "document" }], ops: [], sheetOps: [], resources: [] };
+  };
+  const parentEntry = { slot: 1, owner: "n10", child: { connection, sessionId: "s", frame: parentFrame, ref: "obs" }, loaderId: "L-parent-OLD", hostSlot: 0, depth: 1, documentId: "n1000000001", scroll: "[0,0]", fragment: null, focus: { focused: null, focus_visible: false, selection: null }, playing: false, opaqueCount: 0, pendingSheets: [] };
+  const childEntry = { slot: 2, owner: "n1000000020", child: { connection, sessionId: "s", frame: childFrame, ref: "obs" }, loaderId: "L-child-OLD", hostSlot: 1, depth: 2, documentId: "n2000000001", scroll: "[0,0]", fragment: null, focus: { focused: null, focus_visible: false, selection: null }, playing: false, opaqueCount: 0, pendingSheets: [] };
+  const stream = {
+    frameSlot: 2,
+    frames: new Map([[parentEntry.owner, parentEntry], [childEntry.owner, childEntry]]),
+    frameSlots: new Map([[1, parentEntry], [2, childEntry]]),
+  };
+  const res = await frames.drain(stream, { id: "p1" }, { tab_id: "t1" }, false);
+  assert.equal(childDrained, false, "forgotten depth-2 child must never drain after its depth-1 parent navigated");
+  assert.equal(childMounted, false, "forgotten depth-2 child must never remount after its depth-1 parent navigated");
+  assert.equal(stream.frames.has(childEntry.owner), false, "depth-2 child remains removed from stream.frames");
+  assert.equal(res.ops.some(op => op.text === "stale-child"), false, "no stale depth-2 child ops may leak");
 });
