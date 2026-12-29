@@ -142,17 +142,17 @@ const MINIMUM_ID_SUFFIX_CHARS = 4
 const DIRECTORY_SUFFIX_RE = /^(.+?) \(([0-9A-Z]{4,})\)$/
 const KERNEL_ORDINAL_RE = /^(.+?)(-[2-9]\d*)$/
 
-/** Shortest uppercase alphanumeric tail of each machine ID (at least 4 chars) that distinguishes colliding machines. */
-function distinctIdSuffixes(machineIds: readonly string[]): ReadonlyMap<string, string> {
-  const tails = machineIds.map(machineId => ({ machineId, digits: machineId.replace(/[^0-9a-zA-Z]/g, "").toUpperCase() }))
+/** Shortest uppercase alphanumeric tail of each ID (at least 4 chars) that distinguishes colliding entries and avoids reserved suffixes. */
+function distinctIdSuffixes(ids: readonly string[], reserved: ReadonlySet<string> = new Set()): ReadonlyMap<string, string> {
+  const tails = ids.map(id => ({ id, digits: id.replace(/[^0-9a-zA-Z]/g, "").toUpperCase() }))
   const longest = Math.max(...tails.map(tail => tail.digits.length))
   for (let length = MINIMUM_ID_SUFFIX_CHARS; length <= longest; length += 1) {
     const candidates = tails.map(tail => tail.digits.slice(-length))
-    if (new Set(candidates).size === tails.length) {
-      return new Map(tails.map((tail, index) => [tail.machineId, candidates[index]!]))
+    if (new Set(candidates).size === tails.length && candidates.every(candidate => !reserved.has(candidate))) {
+      return new Map(tails.map((tail, index) => [tail.id, candidates[index]!]))
     }
   }
-  return new Map(tails.map(tail => [tail.machineId, tail.digits]))
+  return new Map(tails.map(tail => [tail.id, tail.digits]))
 }
 
 function splitDirectorySuffix(label: string): { readonly stem: string; readonly suffix: string | null } {
@@ -166,8 +166,9 @@ function formatMachineDisplayName(base: string, ordinal: string | null | undefin
 
 /**
  * The one place that turns each machine's base name into what the page shows, online and offline alike:
- * machines sharing a base name keep a distinct short ending (preserving the directory's ending when complete),
- * and a base name that exists once stands alone.
+ * machines on different computers keep their computer-level ending (preserving Cloud's ending when complete),
+ * running kernels that still share a displayed name (including two on one computer) get distinct kernel endings
+ * without changing their computer's `machineName`, and a name that exists once stands alone.
  */
 function disambiguateMachineNames(state: KernelsState): KernelsState {
   const baseOf = (item: KernelItem) => (item.rawMachineName ?? item.rawDisplayName ?? item.name).trim()
@@ -175,7 +176,14 @@ function disambiguateMachineNames(state: KernelsState): KernelsState {
   // Paired/self-hosted kernels without machineId participate once they have actually answered
   // (keeping unreached stale enrollment namesakes collapsible by listedKernels).
   const isDisambiguatedPeer = (item: KernelItem) => Boolean(item.machineId) || item.lastSeenAt !== null || item.connectivity.state === "connected"
+  // Running-kernel disambiguation excludes offline/stopped siblings on the same computer so one live kernel stands alone.
+  const isRunningPeer = (item: KernelItem) =>
+    isDisambiguatedPeer(item)
+    && kernelMachineIsUp(item)
+    && item.machinePresence !== "stopped"
+    && item.connectivity.state !== "offline"
 
+  // Pass 1: computer-level disambiguation (preserves Cloud endings and "-2" ordinals).
   const idsByBase = new Map<string, Set<string>>()
   const directorySuffixByIdentity = new Map<string, string>()
   for (const id of state.order) {
@@ -204,27 +212,82 @@ function disambiguateMachineNames(state: KernelsState): KernelsState {
       clashSuffixes.set(base, distinctIdSuffixes(list))
     }
   }
-  let changed = false
-  const byId: Record<string, KernelItem> = { ...state.byId }
+
+  type Pass1Row = {
+    readonly item: KernelItem
+    readonly hasMachine: boolean
+    readonly base: string
+    readonly computerSuffix: string | null
+    readonly nextMachineName: string | null
+    readonly pass1Name: string
+    readonly nextRawDisplayName: string | null | undefined
+  }
+  const pass1ById = new Map<KernelId, Pass1Row>()
+  const runningByDisplayName = new Map<string, KernelId[]>()
   for (const id of state.order) {
-    const item = byId[id]
+    const item = state.byId[id]
     if (!item || !isDisambiguatedPeer(item)) continue
     const base = baseOf(item)
     if (!base) continue
     if (item.machineName !== null && !item.rawMachineName) continue
     const identityKey = item.machineId ?? item.id
-    const suffix = clashSuffixes.get(base)?.get(identityKey) ?? null
+    const computerSuffix = clashSuffixes.get(base)?.get(identityKey) ?? null
     const hasMachine = item.rawMachineName != null
-    const nextMachineName = hasMachine ? formatMachineDisplayName(base, item.kernelOrdinal, suffix) : item.machineName
-    const nextName = hasMachine
-      ? (item.nameTracksMachine ? nextMachineName! : item.name)
-      : formatMachineDisplayName(base, null, suffix)
-    const nextRawDisplayName = !hasMachine ? (item.rawDisplayName ?? base) : item.rawDisplayName
+    const nextMachineName = hasMachine ? formatMachineDisplayName(base, item.kernelOrdinal, computerSuffix) : item.machineName
+    const pass1Name = hasMachine
+      ? (item.nameTracksMachine ? nextMachineName! : (item.rawDisplayName ?? item.name))
+      : formatMachineDisplayName(base, null, computerSuffix)
+    const nextRawDisplayName = !hasMachine
+      ? (item.rawDisplayName ?? base)
+      : (!item.nameTracksMachine ? (item.rawDisplayName ?? item.name) : item.rawDisplayName)
+    pass1ById.set(id, { item, hasMachine, base, computerSuffix, nextMachineName, pass1Name, nextRawDisplayName })
+    if (isRunningPeer(item)) {
+      const key = sameName(pass1Name)
+      let members = runningByDisplayName.get(key)
+      if (!members) { members = []; runningByDisplayName.set(key, members) }
+      members.push(id)
+    }
+  }
+
+  // Pass 2: running kernels whose Pass-1 display names still collide (such as two on one computer
+  // given the same name) get distinct kernel-ID endings while leaving `machineName` untouched.
+  const kernelDisambiguatedName = new Map<KernelId, string>()
+  for (const members of runningByDisplayName.values()) {
+    if (members.length <= 1) continue
+    const firstRow = pass1ById.get(members[0]!)!
+    const strippedSuffix = firstRow.computerSuffix && firstRow.pass1Name.endsWith(` (${firstRow.computerSuffix})`)
+      ? ` (${firstRow.computerSuffix})`
+      : null
+    const stemOf = (row: Pass1Row) => strippedSuffix && row.pass1Name.endsWith(strippedSuffix)
+      ? row.pass1Name.slice(0, -strippedSuffix.length)
+      : row.pass1Name
+    const stemKey = sameName(stemOf(firstRow))
+    const memberSet = new Set<KernelId>(members)
+    const reserved = new Set<string>()
+    for (const [otherId, otherRow] of pass1ById) {
+      if (memberSet.has(otherId) || !isRunningPeer(otherRow.item)) continue
+      const split = splitDirectorySuffix(otherRow.pass1Name)
+      if (split.suffix && sameName(split.stem) === stemKey) reserved.add(split.suffix)
+    }
+    const suffixes = distinctIdSuffixes(members, reserved)
+    for (const memberId of members) {
+      const row = pass1ById.get(memberId)!
+      kernelDisambiguatedName.set(memberId, formatMachineDisplayName(stemOf(row), null, suffixes.get(memberId)))
+    }
+  }
+
+  let changed = false
+  const byId: Record<string, KernelItem> = { ...state.byId }
+  for (const id of state.order) {
+    const row = pass1ById.get(id)
+    if (!row) continue
+    const { item, hasMachine, base, nextMachineName, pass1Name, nextRawDisplayName } = row
+    const nextName = kernelDisambiguatedName.get(id) ?? pass1Name
     const tracksBase = !hasMachine || item.nameTracksMachine
     const nextRenamed = item.renamed
       ? {
           to: nextName,
-          from: item.renamed.from.filter(value => value !== nextName && (!tracksBase || value !== base)),
+          from: item.renamed.from.filter(value => value !== nextName && value !== pass1Name && (!tracksBase || value !== base)),
           ...(item.renamed.fromMachine
             ? { fromMachine: item.renamed.fromMachine.filter(value => value !== nextMachineName && value !== base) }
             : {}),
@@ -273,11 +336,14 @@ export function applyKernelRenamed(
   const nextMachineName = hasSibling
     ? kernel.machineName
     : (kernel.machineName !== null || kernel.machineId ? trimmed : null)
-  const changed = kernel.name !== trimmed || kernel.machineName !== nextMachineName || Boolean(options?.reset && kernel.renamed)
+  const currentDisplayBase = kernel.rawMachineName != null
+    ? (kernel.nameTracksMachine ? `${kernel.rawMachineName}${kernel.kernelOrdinal ?? ""}` : (kernel.rawDisplayName ?? kernel.name))
+    : (kernel.rawDisplayName ?? kernel.name)
+  const changed = currentDisplayBase !== trimmed || kernel.machineName !== nextMachineName || Boolean(options?.reset && kernel.renamed)
   if (!changed) return state
   const from = options?.reset
     ? (kernel.name !== trimmed ? [kernel.name] : [])
-    : nextSuperseded(kernel.renamed?.from, [kernel.name, kernel.rawDisplayName], trimmed)
+    : nextSuperseded(kernel.renamed?.from, [kernel.name, kernel.rawDisplayName, kernel.nameTracksMachine ? kernel.rawMachineName : null], trimmed)
   const fromMachine = options?.reset
     ? []
     : nextSuperseded(kernel.renamed?.fromMachine, [kernel.machineName, kernel.rawMachineName], nextMachineName ?? trimmed)
@@ -290,9 +356,9 @@ export function applyKernelRenamed(
         name: trimmed,
         machineName: nextMachineName,
         ...(hasSibling
-          ? { nameTracksMachine: false }
+          ? { nameTracksMachine: false, rawDisplayName: trimmed }
           : nextMachineName !== null
-            ? { rawMachineName: trimmed, nameTracksMachine: true, kernelOrdinal: null }
+            ? { rawMachineName: trimmed, rawDisplayName: null, nameTracksMachine: true, kernelOrdinal: null }
             : { rawDisplayName: trimmed }),
         ...(from.length || fromMachine.length
           ? { renamed: { to: trimmed, from, ...(fromMachine.length ? { fromMachine } : {}) } }
@@ -475,6 +541,7 @@ export function applyDirectory(state: KernelsState, entries: readonly KernelEntr
       ),
     )
     const keepRename = staleName || staleMachine
+    const nextTracksMachine = keepRename ? (previous!.nameTracksMachine ?? entryTracksMachine) : entryTracksMachine
     byId[entry.kernelId] = {
       id: entry.kernelId,
       name: staleName ? previous!.renamed!.to : entry.displayName,
@@ -484,10 +551,10 @@ export function applyDirectory(state: KernelsState, entries: readonly KernelEntr
       machineId: entry.machineId ?? null,
       machineName: staleMachine ? (previous!.machineName ?? previous!.renamed!.to) : (entry.machineName ?? null),
       rawMachineName: staleMachine ? (previous!.rawMachineName ?? previous!.machineName ?? previous!.renamed!.to) : entryRawMachine,
-      rawDisplayName: entryRawMachine ? null : (staleName ? (previous!.rawDisplayName ?? previous!.renamed!.to) : entry.displayName),
+      rawDisplayName: nextTracksMachine ? null : (staleName ? (previous!.rawDisplayName ?? previous!.renamed!.to) : entry.displayName),
       directorySuffix: entrySuffix ?? previous?.directorySuffix ?? null,
       kernelOrdinal: staleMachine ? (previous!.kernelOrdinal ?? entryOrdinal) : entryOrdinal,
-      nameTracksMachine: keepRename ? (previous!.nameTracksMachine ?? entryTracksMachine) : entryTracksMachine,
+      nameTracksMachine: nextTracksMachine,
       issuer: entry.issuer,
       heartbeatAt: reported,
       heardAt: freshHeartbeat ? now : previous?.heardAt ?? null,
@@ -644,7 +711,7 @@ export function applyMachinePresence(state: KernelsState, machines: MachinesStat
     const machinePresenceNow: KernelMachinePresence = item.link?.state === "ready" ? "online" : stopped ? "stopped" : ownMachineUp ? "unknown" : listed
     if (machinePresenceNow !== item.machinePresence) next = { ...next, byId: { ...next.byId, [id]: { ...item, machinePresence: machinePresenceNow } } }
   }
-  return next
+  return next === state ? state : disambiguateMachineNames(next)
 }
 
 /**
@@ -785,7 +852,10 @@ export function applyKernelPresence(state: KernelsState, event: { readonly kerne
   const presence = event.state === "offline" ? "offline" as const : "online" as const
   const entries = state.order.map((id): KernelEntry => {
     const kernel = state.byId[id]!
-    const base = { kernelId: id, displayName: kernel.name, issuer: kernel.issuer, machineId: kernel.machineId ?? null, machineName: kernel.machineName, ...kernel.shared ? { shared: true as const } : {}, ...kernel.stale ? { stale: true as const } : {} }
+    const displayName = kernel.nameTracksMachine && kernel.machineName
+      ? kernel.machineName
+      : (kernel.rawDisplayName ?? kernel.name)
+    const base = { kernelId: id, displayName, issuer: kernel.issuer, machineId: kernel.machineId ?? null, machineName: kernel.machineName, ...kernel.shared ? { shared: true as const } : {}, ...kernel.stale ? { stale: true as const } : {} }
     return id === event.kernelId ? { ...base, presence, lastSeenAt: event.since } : { ...base, presence: kernel.presence, lastSeenAt: kernel.heartbeatAt }
   })
   return applyDirectory(state, entries, now)

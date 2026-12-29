@@ -13,6 +13,7 @@ import { kernelTooOldForUiSurface } from "@chariox/terminal-domain/dist/ui-surfa
 import type { ExecSummary } from "@chariox/kernel-client/run-command"
 import type { DiskUsageEntry, RoomDiskUsage } from "./disk-usage.js"
 import { kernelLastSeenText, shortKernelId } from "../../ui/kernel-removal-copy.js"
+import { splitMachineName } from "../machine-name.js"
 import { processRowFreshMs, type HealthProcess } from "../health/process-feed.js"
 import { remoteProcessSections } from "./remote-process-tree.js"
 
@@ -162,9 +163,15 @@ export function machineTree(outline: readonly OutlineKernel[], kernels: KernelsS
   return order.sort([...machines].map(([id, children]): MachineNode => {
     const orderedChildren = order.sort(children)
     const taggedChildren = orderedChildren.length > 1
-      ? orderedChildren.map(child => child.kind === "kernel" && child.kernelId
-        ? { ...child, detail: [shortKernelId(child.kernelId), child.detail].filter(Boolean).join(" · ") }
-        : child)
+      ? orderedChildren.map(child => {
+          if (child.kind !== "kernel" || !child.kernelId) return child
+          const outlineKernel = outlineByNodeId.get(child.id)
+          const split = splitMachineName(child.label)
+          // Same-computer kernel disambiguators belong on flat pickers/lists; under this computer row,
+          // each instance already carries its short kernel ID in detail, so keep the instance name unchanged.
+          const label = split.suffix && !(outlineKernel?.machineName?.endsWith(split.suffix)) ? split.base : child.label
+          return { ...child, label, detail: [shortKernelId(child.kernelId), child.detail].filter(Boolean).join(" · ") }
+        })
       : orderedChildren
     const first = taggedChildren[0], kernel = first ? outlineByNodeId.get(first.id) : undefined
     // A machine is as reachable as its most reachable kernel.
