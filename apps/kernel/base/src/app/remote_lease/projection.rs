@@ -31,6 +31,8 @@ mod test_run_identity;
 pub struct RemoteRuntimeProjectionOutcome {
     pub accepted: bool,
     pub completions: Vec<PromptCompletion>,
+    /// A retry decision committed with the removal of this exact prompt.
+    pub retry_ending: Option<String>,
     /// The leased turn failed on the worker's provider, and why. Substitutes
     /// rerun only local turns, so the home settles it without one.
     pub failure: Option<crate::provider::TurnOutcome>,
@@ -1965,6 +1967,32 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 )?;
                 self.app
                     .prompt_owner_finalize_active_prompt_cancellation(session_id, agent_id)?
+            } else if let Some(binding) = remote_execution.as_ref().filter(|_| {
+                active_prompt.workflow_run_id().is_none()
+                    && !self.app.sessions.is_ephemeral_session(session_id)
+                    && projected_failure.as_ref().is_some_and(|failure| {
+                        failure.retryable
+                            && failure.kind == crate::provider::TurnOutcomeKind::StreamEnded
+                    })
+            }) {
+                use crate::durable_state::remote_prompt_settlements::{
+                    RemotePromptEndingKind, RemotePromptSettlement,
+                };
+                let mut ending = RemotePromptSettlement::new(
+                    session_id,
+                    agent_id,
+                    active_prompt.clone(),
+                    Some(binding.leased_agent_id.clone()),
+                    provider_run_id,
+                    projected_settled_at_ms.unwrap_or_else(crate::session::unix_epoch_ms),
+                    projected_termination.clone(),
+                    projected_failure.clone(),
+                    None,
+                );
+                ending.kind = RemotePromptEndingKind::ProjectedRetry;
+                let completed = self.app.complete_projected_retry(binding, ending)?;
+                outcome.retry_ending = Some(completed.id().to_owned());
+                completed
             } else {
                 self.app
                     .prompt_owner_complete_active_prompt_only(session_id, agent_id)?
@@ -1976,12 +2004,14 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 self.app,
                 &projected_provider_run_id,
             );
-            if let Ok(agent) = self.app.agents.get_agent(agent_id) {
-                if agent.remote_execution().is_some() {
-                    let _ = self
-                        .app
-                        .agents
-                        .set_remote_execution_active_worker_provider_run_id(agent_id, None);
+            if outcome.retry_ending.is_none() {
+                if let Ok(agent) = self.app.agents.get_agent(agent_id) {
+                    if agent.remote_execution().is_some() {
+                        let _ = self
+                            .app
+                            .agents
+                            .set_remote_execution_active_worker_provider_run_id(agent_id, None);
+                    }
                 }
             }
             let _ =

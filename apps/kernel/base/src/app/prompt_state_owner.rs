@@ -188,6 +188,67 @@ impl DaemonApp {
         Ok(completed)
     }
 
+    /// Keep the retry decision with the exact removal. No observer can see
+    /// the turn leave before the restart finisher can find its input.
+    pub(super) fn complete_projected_retry(
+        &mut self,
+        binding: &crate::agent::RemoteAgentBinding,
+        mut ending: crate::durable_state::remote_prompt_settlements::RemotePromptSettlement,
+    ) -> Result<PromptQueueItem, DaemonError> {
+        use crate::durable_prompt_state::{CommittedAgentFields, CommittedWorkerRun};
+        let session_id = ending.session_id.clone();
+        let agent_id = ending.agent_id.clone();
+        let mut sessions = self.sessions.write();
+        let session = sessions.get_session(&session_id)?;
+        let prompt_id = ending.prompt.id().to_owned();
+        let completed = self
+            .prompt_state_owner
+            .complete_active_prompt_with_commit(
+                &session,
+                &agent_id,
+                Some(&prompt_id),
+                |active, queued| {
+                    let mut agents = self.agents.write();
+                    let agent = agents.get_agent(&agent_id)?;
+                    if agent.session_id() != session_id
+                        || agent.remote_execution() != Some(binding)
+                        || matches!(
+                            active.status(),
+                            PromptStatus::Cancelling | PromptStatus::Cancelled
+                        )
+                    {
+                        return Err(DaemonError::LocalTransport {
+                            operation: "save projected retry",
+                            message: "The leased turn changed before the retry could be saved.".into(),
+                        });
+                    }
+                    ending.prompt.set_status(PromptStatus::Completed);
+                    let mut mirrored = session.clone();
+                    mirrored.mirror_agent_prompt_state(&agent_id, None, queued.clone());
+                    let fields = CommittedAgentFields {
+                        state: Some(crate::agent::AgentState::Error),
+                        worker_run: Some(CommittedWorkerRun::Unbound),
+                    };
+                    crate::durable_prompt_state::append_durable_prompt_state_event_with_remote_settlement(
+                        &self.durable_state,
+                        &mirrored,
+                        ending,
+                        fields.clone(),
+                    )?;
+                    sessions.mirror_agent_prompt_state(&session_id, &agent_id, None, queued.clone())?;
+                    agents.apply_committed_agent_fields(&agent_id, &fields)?;
+                    Ok(())
+                },
+            )?
+            .ok_or_else(|| DaemonError::NoActivePrompt {
+                session_id: session_id.clone(),
+            })?;
+        drop(sessions);
+        self.provider_process_projection.invalidate();
+        self.refresh_prompt_owner_session_projection(&session_id)?;
+        Ok(completed)
+    }
+
     pub fn prompt_owner_complete_remote_receipt(
         &mut self,
         session_id: &str,

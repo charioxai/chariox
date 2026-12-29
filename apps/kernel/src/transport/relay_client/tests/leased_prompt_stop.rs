@@ -2202,3 +2202,59 @@ fn the_waiting_message_does_not_wait_for_the_file_changes_of_an_ended_turn() {
         world.end().await;
     });
 }
+
+/// Stop after the failed turn leaves the home and before any repeat has been queued.
+#[test]
+fn row2768_a_home_restarts_with_only_the_unanswered_turn_ending() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("projected-retry-gap", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        let first = world.message("recover this unanswered request").await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        let (reached, _hold_until_exit) =
+            crate::runtime::state::remote_prompt_ending_runtime::finisher_pause::pause_next(&first);
+        {
+            let mut worker = world.worker.lock().unwrap();
+            worker.provider_went_quiet = true;
+            worker.first_run_over = true;
+            worker.rest = true;
+        }
+        tokio::time::timeout(Duration::from_secs(10), reached.notified())
+            .await
+            .expect("home removed the turn without retaining its retry");
+        assert_eq!(world.active().await, None);
+        {
+            let mut app = world.app.lock().await;
+            assert!(app
+                .prompt_owner_peek_next_queued_prompt(&world.session_id, &world.agent_id)
+                .unwrap()
+                .is_none());
+            let ending = app
+                .durable_state_store()
+                .pending_remote_prompt_settlement(&world.session_id, &first)
+                .unwrap()
+                .expect("pending retry must survive a hard stop");
+            let failure = ending.failure.unwrap();
+            assert!(failure.retryable);
+            assert_eq!(failure.kind, crate::provider::TurnOutcomeKind::StreamEnded);
+        }
+        let world = world.restart_home().await;
+        let state = world.router.runtime_state();
+        let _recovery = world
+            .home
+            .run(async move { state.spawn_durable_restart_recovery() })
+            .await;
+        let repeat = format!("repeat:{first}");
+        world.waiting_message_runs(&repeat).await;
+        world.sweep().await;
+        {
+            let worker = world.worker.lock().unwrap();
+            assert_eq!(worker.submitted, [first, repeat]);
+            assert!(!worker.overlapped);
+        }
+        world.end().await;
+    });
+}
