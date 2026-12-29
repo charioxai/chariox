@@ -140,8 +140,31 @@ test("Row 2989: revealing a site sign-in Vault entry shows and copies username s
   await act(async () => copyPassBtn.click())
   assert.deepEqual(copied, ["octocat@example.com", "s3cret-pass"])
 
-  // Hiding clears both DOM fields.
+  // Hiding clears both DOM fields (including the retained username node).
   await act(async () => revealBtn.click())
   assert.equal(doc.querySelector("[data-vault-saved-username]"), null)
-  assert.equal(passInput?.value, "")
+  assert.equal(userInput.value, "", "retained username node must be cleared on hide")
+  assert.equal(passInput?.value, "", "retained password node must be cleared on hide")
+
+  // Visibility change clears both retained DOM nodes.
+  await act(async () => revealBtn.click())
+  const userBeforeVis = doc.querySelector<HTMLInputElement>("[data-vault-saved-username]")!
+  const passBeforeVis = doc.querySelector<HTMLInputElement>("[data-vault-saved-value]")!
+  assert.equal(userBeforeVis.value, "octocat@example.com")
+  assert.equal(passBeforeVis.value, "s3cret-pass")
+  Object.defineProperty(doc, "visibilityState", { configurable: true, value: "hidden" })
+  await act(async () => { doc.dispatchEvent(new win.Event("visibilitychange")) })
+  assert.equal(userBeforeVis.value, "", "retained username node must be cleared on visibilitychange")
+  assert.equal(passBeforeVis.value, "", "retained password node must be cleared on visibilitychange")
+  Object.defineProperty(doc, "visibilityState", { configurable: true, value: "visible" })
+
+  // Direct unmount while revealed clears both retained DOM nodes without clicking hide first.
+  await act(async () => revealBtn.click())
+  const userBeforeUnmount = doc.querySelector<HTMLInputElement>("[data-vault-saved-username]")!
+  const passBeforeUnmount = doc.querySelector<HTMLInputElement>("[data-vault-saved-value]")!
+  assert.equal(userBeforeUnmount.value, "octocat@example.com")
+  assert.equal(passBeforeUnmount.value, "s3cret-pass")
+  await act(async () => root.unmount())
+  assert.equal(userBeforeUnmount.value, "", "retained username node must be cleared on direct unmount")
+  assert.equal(passBeforeUnmount.value, "", "retained password node must be cleared on direct unmount")
 })
