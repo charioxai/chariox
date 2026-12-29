@@ -745,3 +745,456 @@ fn assert_words_gone(
     assert!(recalled(harness, &written.word).is_empty());
     assert!(!written.artifact.exists() && !written.legacy.exists());
 }
+
+fn approve_for(
+    harness: &LocalRouterTestHarness,
+    session_id: &str,
+    publication_id: &str,
+    deployment_id: &str,
+    release_id: &str,
+    package_digest: &str,
+) {
+    let request_id = format!("consent-{deployment_id}-{release_id}");
+    let request = || match harness
+        .dispatch(LocalDaemonRequest::PrepareDeploymentApps(
+            crate::local::PrepareDeploymentAppsRequest {
+                session_id: session_id.to_owned(),
+                request_id: request_id.clone(),
+                publication_ref: publication_id.to_owned(),
+                deployment_id: deployment_id.to_owned(),
+                release_id: release_id.to_owned(),
+                package_digest: package_digest.to_owned(),
+            },
+        ))
+        .unwrap()
+    {
+        LocalDaemonResponse::DeploymentAppsConsent { consent } => consent,
+        response => panic!("unexpected response: {response:?}"),
+    };
+    let asked = request();
+    if asked.status == crate::local::DeploymentAppsConsentStatus::Approved {
+        return;
+    }
+    harness
+        .dispatch(LocalDaemonRequest::RespondToInteraction(
+            crate::local::RespondToInteractionRequest {
+                session_id: session_id.to_owned(),
+                interaction_id: asked.interaction_id,
+                choice_id: "approve".into(),
+                custom_reply: None,
+                passkey: None,
+                passkey_remember_minutes: None,
+                files: None,
+            },
+        ))
+        .unwrap();
+    for _ in 0..200 {
+        if request().status == crate::local::DeploymentAppsConsentStatus::Approved {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the consent was not recorded for {deployment_id}");
+}
+
+struct RetiredAndLiveCopies {
+    root: PathBuf,
+    config: crate::DaemonConfig,
+    harness: LocalRouterTestHarness,
+    source_session_id: String,
+    project_id: String,
+    workflow_id: String,
+    retired_pub_id: String,
+    live_pub_id: String,
+    retired_copy_id: String,
+    live_copy_id: String,
+    written_retired: Written,
+    written_live: Written,
+}
+
+/// Sets up a source Room + workflow that owns TWO App-bound publications:
+/// 1) `pub1` materialized, given real words, disabled, retired across a REAL kernel restart (so
+///    `retired_copy_id` lives only in `retired_sessions` with `SessionStatus::Ended`);
+/// 2) `pub2` published on the same workflow after restart, materialized as a live hidden copy, and
+///    given real words.
+fn setup_retired_after_restart_and_live_copies(
+    label: &str,
+    word_retired: &str,
+    word_live: &str,
+) -> RetiredAndLiveCopies {
+    let root = temp_root(label);
+    let mut config = crate::DaemonConfig::for_tests();
+    config.user_config.state.path = Some(root.join("state.db").display().to_string());
+    let harness = harness_with_app_config(&root, config.clone());
+    let dep1 = deployed(&harness, label, true);
+    copy_installed(&harness);
+
+    let retired_copy_id = ensure(&harness, &dep1).unwrap().expect("first copy");
+    let written_retired = write_words(&harness, &config, &retired_copy_id, word_retired);
+    let before_retired = tables_with(&config, &written_retired.word);
+    for place in PLACES {
+        assert!(
+            before_retired.contains_key(place),
+            "nothing in `{place}`: {before_retired:?}"
+        );
+    }
+
+    // Disable pub1 and pump so its copy retires as `Ended` while keeping all words.
+    harness
+        .dispatch(LocalDaemonRequest::DisableWorkflowPublication(
+            crate::local::DisableWorkflowPublicationRequest {
+                session_id: dep1.graph.session_id.clone(),
+                publication_ref: dep1.publication.id().into(),
+            },
+        ))
+        .expect("disable pub1");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while harness
+        .runtime_state()
+        .fixture_session(&retired_copy_id)
+        .is_ok_and(|session| session.status() != crate::session::SessionStatus::Ended)
+        && std::time::Instant::now() < deadline
+    {
+        harness.pump_transport_runtime();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_words_stay(
+        &harness,
+        &config,
+        &retired_copy_id,
+        &written_retired,
+        &before_retired,
+    );
+
+    let source_session_id = dep1.graph.session_id.clone();
+    let project_id = harness
+        .runtime_state()
+        .fixture_session(&source_session_id)
+        .unwrap()
+        .project_id()
+        .to_owned();
+    let workflow_id = dep1.graph.workflow_id.clone();
+    let retired_pub_id = dep1.publication.id().to_owned();
+    let graph = dep1.graph;
+
+    // Real kernel restart: `retired_copy_id` now lives solely in `retired_sessions` (`Ended`).
+    drop(harness);
+    let harness = LocalRouterTestHarness::with_config(config.clone());
+    harness.runtime_state().app_control().fixture_app_storage();
+    assert_words_stay(
+        &harness,
+        &config,
+        &retired_copy_id,
+        &written_retired,
+        &before_retired,
+    );
+
+    // Publish a second App-bound publication on the same workflow and materialize a live copy.
+    let pub2 = publish(&harness, &graph, &format!("{label}-pub2"), "event_based");
+    harness
+        .dispatch(LocalDaemonRequest::ConfigureAppAutomation(
+            ConfigureAppAutomationRequest {
+                installation_id: "installed".into(),
+                automation_id: "reminders-2".into(),
+                expected_revision: 0,
+                event_name: "changed".into(),
+                session_id: source_session_id.clone(),
+                publication_ref: pub2.id().into(),
+                queue_ref: None,
+                scheduled: false,
+            },
+        ))
+        .expect("configure automation for pub2");
+    let (digest2, _) = export(&harness, &graph, pub2.id()).expect("export pub2");
+    let dep2 = "deployment-2";
+    approve_for(
+        &harness,
+        &source_session_id,
+        pub2.id(),
+        dep2,
+        RELEASE,
+        &digest2,
+    );
+    harness.with_app(|app| {
+        crate::durable_state::app_state::fixture_copy_installation(
+            &app.durable_state_store(),
+            DEFAULT_LOCAL_USER_ID,
+            "copy-2",
+            dep2,
+            crate::durable_state::app_state::fixture_inbox_package(),
+        )
+    });
+    let runtime = harness.runtime_state();
+    let live_copy_id = harness
+        .block_on_test_task(runtime.fixture_ensure_deployment_app_copy(
+            &source_session_id,
+            pub2.id(),
+            dep2,
+            RELEASE,
+            &digest2,
+        ))
+        .unwrap()
+        .expect("live copy");
+    drop(runtime);
+
+    let written_live = write_words(&harness, &config, &live_copy_id, word_live);
+    let before_live = tables_with(&config, &written_live.word);
+    for place in PLACES {
+        assert!(
+            before_live.contains_key(place),
+            "nothing in `{place}`: {before_live:?}"
+        );
+    }
+    assert_ne!(
+        harness
+            .runtime_state()
+            .fixture_session(&live_copy_id)
+            .unwrap()
+            .status(),
+        crate::session::SessionStatus::Ended
+    );
+
+    RetiredAndLiveCopies {
+        root,
+        config,
+        harness,
+        source_session_id,
+        project_id,
+        workflow_id,
+        retired_pub_id,
+        live_pub_id: pub2.id().to_owned(),
+        retired_copy_id,
+        live_copy_id,
+        written_retired,
+        written_live,
+    }
+}
+
+fn dispatch_under_live_pump(
+    harness: &LocalRouterTestHarness,
+    request: LocalDaemonRequest,
+) -> Result<LocalDaemonResponse, crate::DaemonError> {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pump_stop = std::sync::Arc::clone(&stop);
+    let pump_runtime = harness.runtime_state();
+    let pumper = harness.spawn_test_task(async move {
+        while !pump_stop.load(std::sync::atomic::Ordering::Acquire) {
+            pump_runtime.pump_transport_runtime().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    });
+    let result = harness.dispatch(request);
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    harness.block_on_test_task(pumper).unwrap();
+    result
+}
+
+fn verify_explicit_delete_with_failure_and_next_start_recovery(
+    label: &str,
+    word_retired: &str,
+    word_live: &str,
+    delete_request: impl Fn(&RetiredAndLiveCopies) -> LocalDaemonRequest,
+) {
+    // Part 1: Normal delete under an active maintenance pump (reconciling orphaned copies
+    // concurrently) succeeds cleanly and purges BOTH retired and live copies and all their words.
+    {
+        let setup = setup_retired_after_restart_and_live_copies(
+            &format!("{label}-race"),
+            &format!("{word_retired}a"),
+            &format!("{word_live}a"),
+        );
+        let req = delete_request(&setup);
+        dispatch_under_live_pump(&setup.harness, req)
+            .expect("explicit delete with retired + live copies must succeed under live pump");
+        assert!(setup
+            .harness
+            .runtime_state()
+            .fixture_session(&setup.retired_copy_id)
+            .is_err());
+        assert!(setup
+            .harness
+            .runtime_state()
+            .fixture_session(&setup.live_copy_id)
+            .is_err());
+        assert_words_gone(&setup.harness, &setup.config, &setup.written_retired);
+        assert_words_gone(&setup.harness, &setup.config, &setup.written_live);
+        let root = setup.root;
+        drop(setup.harness);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Part 2: If the retired copy really cannot be deleted right now (blocking directory at its
+    // legacy history path), the delete must still purge the live sibling copy and its words,
+    // must NOT report "done" (returns Err), and the next kernel start must finish purging the
+    // failed retired copy once the obstacle clears.
+    {
+        let setup = setup_retired_after_restart_and_live_copies(
+            &format!("{label}-fail"),
+            &format!("{word_retired}b"),
+            &format!("{word_live}b"),
+        );
+        let blocker = setup
+            .config
+            .session_history_root()
+            .join(format!("{}.jsonl", setup.retired_copy_id));
+        std::fs::create_dir_all(&blocker).unwrap();
+
+        let req = delete_request(&setup);
+        let err = setup
+            .harness
+            .dispatch(req)
+            .expect_err("explicit delete must fail when a copy cannot be deleted");
+        assert!(
+            !matches!(err, crate::DaemonError::SessionNotFound { .. }),
+            "real delete failure must not be misreported as SessionNotFound: {err:?}"
+        );
+        // The sibling live copy MUST NOT be skipped when the retired copy fails mid-loop.
+        assert!(
+            setup
+                .harness
+                .runtime_state()
+                .fixture_session(&setup.live_copy_id)
+                .is_err(),
+            "live sibling copy must still be deleted when retired copy fails"
+        );
+        assert_words_gone(&setup.harness, &setup.config, &setup.written_live);
+
+        // Clear the obstacle and restart the kernel: next start finishes the incomplete purge.
+        std::fs::remove_dir(&blocker).unwrap();
+        let config = setup.config;
+        let written_retired = setup.written_retired;
+        let written_live = setup.written_live;
+        let root = setup.root;
+        drop(setup.harness);
+
+        let restarted = LocalRouterTestHarness::with_config(config.clone());
+        restarted
+            .runtime_state()
+            .app_control()
+            .fixture_app_storage();
+        restarted.pump_transport_runtime();
+        assert_words_gone(&restarted, &config, &written_retired);
+        assert_words_gone(&restarted, &config, &written_live);
+        drop(restarted);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn deleting_workflow_with_post_restart_retired_and_live_copies_purges_all_and_recovers() {
+    verify_explicit_delete_with_failure_and_next_start_recovery(
+        "copy-del-wf-postrestart",
+        "crimsonibis49441",
+        "cobaltotter49442",
+        |setup| {
+            LocalDaemonRequest::ApplyWorkflowDesignOp(crate::local::ApplyWorkflowDesignOpRequest {
+                session_id: setup.source_session_id.clone(),
+                origin_client_id: "owner-client".into(),
+                op_id: "remove-wf-4944".into(),
+                op: crate::local::WorkflowDesignOp::WorkflowRemove {
+                    workflow_id: setup.workflow_id.clone(),
+                },
+            })
+        },
+    );
+}
+
+#[test]
+fn deleting_source_room_with_post_restart_retired_and_live_copies_purges_all_and_recovers() {
+    verify_explicit_delete_with_failure_and_next_start_recovery(
+        "copy-del-room-postrestart",
+        "vermilionjay49443",
+        "ceruleankite49444",
+        |setup| {
+            LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+                session_ref: setup.source_session_id.clone(),
+                workspace_id: None,
+            })
+        },
+    );
+}
+
+#[test]
+fn deleting_project_with_post_restart_retired_and_live_copies_purges_all_and_recovers() {
+    verify_explicit_delete_with_failure_and_next_start_recovery(
+        "copy-del-proj-postrestart",
+        "ambercrane49445",
+        "jadeheron49446",
+        |setup| {
+            LocalDaemonRequest::DeleteProject(DeleteProjectRequest {
+                project_id: setup.project_id.clone(),
+            })
+        },
+    );
+}
+
+#[test]
+fn concurrent_delete_deployment_copies_ignores_already_gone_copy_and_deletes_live_sibling() {
+    let setup = setup_retired_after_restart_and_live_copies(
+        "copy-del-concurrent",
+        "ochrelark49447",
+        "indigowren49448",
+    );
+    // Remove the workflow from the source Room so orphan reconciliation also targets both copies.
+    setup
+        .harness
+        .dispatch(LocalDaemonRequest::ApplyWorkflowDesignOp(
+            crate::local::ApplyWorkflowDesignOpRequest {
+                session_id: setup.source_session_id.clone(),
+                origin_client_id: "owner-client".into(),
+                op_id: "remove-wf-4944-conc".into(),
+                op: crate::local::WorkflowDesignOp::WorkflowRemove {
+                    workflow_id: setup.workflow_id.clone(),
+                },
+            },
+        ))
+        .expect("workflow remove succeeds");
+    // Re-running delete_deployment_copies_for_publications after copies are already gone is no error.
+    let pubs = vec![
+        (
+            DEFAULT_LOCAL_USER_ID.to_owned(),
+            setup.retired_pub_id.clone(),
+        ),
+        (DEFAULT_LOCAL_USER_ID.to_owned(), setup.live_pub_id.clone()),
+    ];
+    let runtime = setup.harness.runtime_state();
+    setup
+        .harness
+        .block_on_test_task(runtime.delete_deployment_copies_for_publications(&pubs))
+        .expect("deleting already-gone copies must not fail");
+    drop(runtime);
+
+    // Also test a live concurrent race directly between `delete_deployment_copies_for_publications`
+    // and `remove_orphaned_deployment_copies` on a fresh retired+live pair.
+    let root1 = setup.root;
+    drop(setup.harness);
+    let _ = std::fs::remove_dir_all(root1);
+
+    let setup2 = setup_retired_after_restart_and_live_copies(
+        "copy-del-join",
+        "saffrondove49449",
+        "tealsparrow49440",
+    );
+    let pubs2 = vec![
+        (
+            DEFAULT_LOCAL_USER_ID.to_owned(),
+            setup2.retired_pub_id.clone(),
+        ),
+        (DEFAULT_LOCAL_USER_ID.to_owned(), setup2.live_pub_id.clone()),
+    ];
+    let r1 = setup2.harness.runtime_state();
+    let r2 = setup2.harness.runtime_state();
+    let (res1, res2) = setup2.harness.block_on_test_task(async move {
+        tokio::join!(
+            r1.delete_deployment_copies_for_publications(&pubs2),
+            r2.delete_deployment_copies_for_publications(&pubs2),
+        )
+    });
+    res1.expect("first concurrent copy delete must succeed without SessionNotFound");
+    res2.expect("second concurrent copy delete must succeed without SessionNotFound");
+    assert_words_gone(&setup2.harness, &setup2.config, &setup2.written_retired);
+    assert_words_gone(&setup2.harness, &setup2.config, &setup2.written_live);
+    let root2 = setup2.root;
+    drop(setup2.harness);
+    let _ = std::fs::remove_dir_all(root2);
+}
