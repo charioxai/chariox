@@ -244,6 +244,12 @@ export class KernelBrowserController {
   homeOpened = false // the initial open settled: opened, or skipped for a viewer that had Tabs
   /** True while this controller is waiting on or running the initial home-tab open. */
   homeOpening = false
+  /** Typed URL currently opening before the first Tab attaches (replaces "Opening the home page…"). */
+  openingUrl: string | null = null
+  private homeSuperseded = false
+  private homeSupersedeWaiters = new Set<() => void>()
+  private homeOpenBusyToken = 0
+  private pendingHomeReplacement: { url: string; waiters: Array<() => void> } | null = null
   private homeRetry = false // the initial open found nothing out about the browser's Tabs: the next read that does decides it
   /** This viewer listed Tabs before: an empty list on a new connection is a restarting kernel restoring them, not a fresh browser. */
   private tabsSeen = false
@@ -574,6 +580,10 @@ export class KernelBrowserController {
     if (this.disposed) return
     this.disposed = true
     this.accessWait?.abort()
+    this.clearHomeReplacement()
+    for (const wake of [...this.homeSupersedeWaiters]) wake()
+    this.homeSupersedeWaiters.clear()
+    this.openingUrl = null
     for (const wake of this.disposeWaiters) wake()
     this.disposeWaiters.clear()
   }
@@ -614,7 +624,10 @@ export class KernelBrowserController {
       this.actingAgents.clear(); this.tabOrder = []; this.activeTabId = null; this.nativeSelection = null; this.restoreFence = null; this.openFocusFence = null
       this.releaseUnusedSubscription(this.current)
       this.clearPageCaches()
-      ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.cannotStart = this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeOpening = false; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
+      this.clearHomeReplacement()
+      for (const wake of [...this.homeSupersedeWaiters]) wake()
+      this.homeSupersedeWaiters.clear()
+      ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.homeOpenBusyToken = 0; this.cannotStart = this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeOpening = false; this.homeSuperseded = false; this.openingUrl = null; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
     }
     this.startRecovery()
   }
@@ -1061,9 +1074,33 @@ export class KernelBrowserController {
   /** A fresh, empty browser shows the home page once, like a new browser window. */
   /** The person asked again after the browser failed to open. */
   async retry(): Promise<void> {
-    this.readFailures = 0; this.nextReadAt = 0; this.cannotStart = this.error = null; this.homeOpened = false; this.homeRetry = false; this.publish()
+    this.clearHomeReplacement()
+    this.readFailures = 0; this.nextReadAt = 0; this.cannotStart = this.error = null; this.homeOpened = false; this.homeSuperseded = false; this.openingUrl = null; this.homeRetry = false; this.publish()
     await this.refreshWindowAccess()
     await this.openHome()
+  }
+  private validBrowserUrl(url: string): boolean {
+    try {
+      const parsed = new URL(url)
+      return (parsed.href === "about:blank" || ["https:", "http:"].includes(parsed.protocol)) && !parsed.username && !parsed.password
+    } catch {
+      return false
+    }
+  }
+  private clearHomeReplacement(): void {
+    const pending = this.pendingHomeReplacement
+    if (!pending) return
+    this.pendingHomeReplacement = null
+    for (const done of pending.waiters) done()
+  }
+  private supersedeHomeOpen(url: string): void {
+    this.homeSuperseded = true
+    this.homeOpened = true
+    this.homeOpening = false
+    this.homeRetry = false
+    if (!this.current) this.openingUrl = url
+    for (const wake of [...this.homeSupersedeWaiters]) wake()
+    this.homeSupersedeWaiters.clear()
   }
   /** Waits out any parked or in-flight state read, then ensures a fresh non-parked read completes after this call began. */
   private async readFreshStateAfterWait(): Promise<void> {
@@ -1081,25 +1118,25 @@ export class KernelBrowserController {
     }
   }
   async openHome(): Promise<void> {
-    if (this.disposed || this.recovering || this.reconnectView || this.homeOpened || this.homeOpening || !this.stateLoaded || this.current || this.tabs.length || this.busy) return
+    if (this.disposed || this.recovering || this.reconnectView || this.homeOpened || this.homeOpening || this.homeSuperseded || !this.stateLoaded || this.current || this.tabs.length || this.busy) return
     if (this.tabsSeen) { this.homeOpened = true; this.publish(); return }
     this.homeOpening = true
     let settle = true
     this.publish()
     try {
       const openHomeTab = async () => {
-        if (this.disposed) return
+        if (this.disposed || this.homeSuperseded) return
         const pending = this.open()
         this.pendingHomeOpen = pending
         try { await pending } finally { if (this.pendingHomeOpen === pending) this.pendingHomeOpen = null }
       }
       const runHome = async () => {
-        if (this.disposed) return
+        if (this.disposed || this.homeSuperseded) return
         // A stopped browser reads as empty, but starting it restores the Tabs it had: the home page opens only once the
         // started browser is confirmed empty. When that could not be read, the next trigger tries again.
         if (this.browserStopped) {
           const restored = await this.startRestoring()
-          if (this.disposed) return
+          if (this.disposed || this.homeSuperseded) return
           if (restored === "empty") { await openHomeTab(); return }
           if (restored === "failed") return
           if (restored === "unsettled" && this.binding === this.deps.bindingKey()) { settle = false; this.homeRetry = true }
@@ -1110,16 +1147,16 @@ export class KernelBrowserController {
       if (this.deps.coordinateHomeOpen) {
         for (let attempt = 0; attempt < 2; attempt++) {
           const waited = await this.deps.coordinateHomeOpen(runHome)
-          if (!waited || this.disposed) return
+          if (!waited || this.disposed || this.homeSuperseded) return
           await this.readFreshStateAfterWait()
-          if (this.disposed || this.tabs.length || this.current || this.tabsSeen) return
+          if (this.disposed || this.homeSuperseded || this.tabs.length || this.current || this.tabsSeen) return
         }
         return
       }
       await runHome()
     } finally {
       this.homeOpening = false
-      if (settle) this.homeOpened = true
+      if (settle || this.homeSuperseded) this.homeOpened = true
       this.publish()
     }
   }
@@ -1135,8 +1172,8 @@ export class KernelBrowserController {
    * or the view moved to another kernel meanwhile. "failed": Start itself was refused, so the reason is shown at once. */
   private async startRestoring(): Promise<"restored" | "empty" | "unsettled" | "failed"> {
     const client = this.deps.client(), binding = this.deps.bindingKey()
-    const current = () => !this.disposed && binding === this.deps.bindingKey() && client === this.deps.client()
-    if (!client || this.disposed) return "unsettled"
+    const current = () => !this.disposed && !this.homeSuperseded && binding === this.deps.bindingKey() && client === this.deps.client()
+    if (!client || this.disposed || this.homeSuperseded) return "unsettled"
     try { await this.guarded(client, binding).send({ KernelBrowser: { command: { op: "start" } } }) }
     catch (error) {
       if (!current()) return "unsettled"
@@ -1156,9 +1193,10 @@ export class KernelBrowserController {
       if (this.stateApplied <= startedAfter) {
         if (!current()) return "unsettled"
         await new Promise<void>(resolve => {
-          const done = () => { clearTimeout(timer); this.disposeWaiters.delete(done); resolve() }
+          const done = () => { clearTimeout(timer); this.disposeWaiters.delete(done); this.homeSupersedeWaiters.delete(done); resolve() }
           const timer = setTimeout(done, 250)
           this.disposeWaiters.add(done)
+          this.homeSupersedeWaiters.add(done)
         })
       }
     }
@@ -1182,7 +1220,7 @@ export class KernelBrowserController {
     await view.client.send({KernelBrowser:{command:{op:"paste_secret",credential_id:credentialId,tab_id:view.tab.tab_id,generation:view.generation}}})
   }
   async open(url: string = browserHomeUrl): Promise<void> {
-    await this.run("open", url)
+    await this.run("open", url, undefined, false, url === browserHomeUrl)
   }
   /** Row 1374: opens a requested web URL in a new foreground tab, waiting out any in-flight action and suppressing the cold home tab. */
   async openUrl(url: string, live: () => boolean = () => true): Promise<boolean> {
@@ -1195,7 +1233,36 @@ export class KernelBrowserController {
     await this.run("open", url, undefined, true)
     return !this.error
   }
-  async navigate(url: string): Promise<void> { await this.run("navigate", url) }
+  async navigate(url: string): Promise<void> {
+    this.sync()
+    const client = this.deps.client()
+    if (!client || (client.localDaemonProtocolVersion ?? 0) < multidomainMinimumProtocol) {
+      this.failAction("Update the connected machine for Browser (protocol 443)."); this.publish(); return
+    }
+    if (!this.validBrowserUrl(url)) {
+      this.failAction("Enter an http or https URL, or about:blank."); this.publish(); return
+    }
+    // Row 3037: Enter on a typed address stops the cold home page and navigates straight there in the same tab.
+    const replacingInFlightHome = this.busy && this.homeOpenBusyToken > 0 && this.homeOpenBusyToken === this.busyToken
+    if (!this.current || this.homeOpening || replacingInFlightHome) {
+      this.supersedeHomeOpen(url)
+      if (replacingInFlightHome) {
+        let done!: () => void
+        const wait = new Promise<void>(resolve => { done = resolve })
+        if (this.pendingHomeReplacement) {
+          this.pendingHomeReplacement.url = url
+          this.pendingHomeReplacement.waiters.push(done)
+        } else {
+          this.pendingHomeReplacement = { url, waiters: [done] }
+        }
+        this.publish()
+        await wait
+        return
+      }
+      this.publish()
+    }
+    await this.run("navigate", url)
+  }
   /** The last address got no answer in time. Its page may still open: a slow server answers after the machine's own limit. */
   addressUnanswered = false
   async reload(): Promise<void> { if (this.current) await this.run("navigate", this.current.tab.url) }
@@ -1293,7 +1360,7 @@ export class KernelBrowserController {
       await this.run("close", undefined, tabId)
     } finally { this.closing.delete(tabId); this.publish() }
   }
-  private async run(op: "open" | "navigate" | "close", url?: string, tabId?: string, activate = false): Promise<void> {
+  private async run(op: "open" | "navigate" | "close", url?: string, tabId?: string, activate = false, isHomeOpen = false): Promise<void> {
     this.historyAttempt++
     this.sync()
     // Navigations and closes may wait for a pending open/close instead of dropping silently.
@@ -1305,9 +1372,8 @@ export class KernelBrowserController {
     if (!client || (client.localDaemonProtocolVersion ?? 0) < multidomainMinimumProtocol) {
       this.failAction("Update the connected machine for Browser (protocol 443)."); this.publish(); return
     }
-    if (url !== undefined) {
-      try { const parsed = new URL(url); if ((parsed.href !== "about:blank" && !["https:", "http:"].includes(parsed.protocol)) || parsed.username || parsed.password) throw new Error() }
-      catch { this.failAction("Enter an http or https URL, or about:blank."); this.publish(); return }
+    if (url !== undefined && !this.validBrowserUrl(url)) {
+      this.failAction("Enter an http or https URL, or about:blank."); this.publish(); return
     }
     const old = this.current
     // An address submitted while no Tab is shown (the home page still opening, or the last Tab just closed) opens one.
@@ -1325,9 +1391,14 @@ export class KernelBrowserController {
     if (op === "open" || op === "close") { this.accessWait?.abort(); this.stateRevision = ""; this.lastState = null }
     const busy = op !== "navigate" ? ++this.busyToken : 0
     let idle = () => {}
-    if (busy) { this.busy = true; this.idle = new Promise<void>(resolve => { idle = resolve }) }
+    if (busy) {
+      this.busy = true
+      this.idle = new Promise<void>(resolve => { idle = resolve })
+      if (isHomeOpen) this.homeOpenBusyToken = busy
+    }
     this.publish()
     const guarded = this.guarded(client, binding, op === "open" ? undefined : target!.tab_id)
+    let replacementToRun: { readonly url: string; readonly waiters: Array<() => void>; readonly mode: "navigate" | "open" } | null = null
     try {
       // Without geometry negotiation the native host retains its default grid.
       const deviceScaleFactor = old?.deviceScaleFactor ?? (v2 ? browserDeviceScaleFactor() : 1)
@@ -1359,57 +1430,112 @@ export class KernelBrowserController {
           } finally { clearTimeout(timer) }
         }
       }
-      if (!current()) { await closeInlineSubscription(); return }
-      const scopedTabs = this.filterScopedTabs(result?.tabs ?? [], client.localDaemonProtocolVersion)
-      this.icons = tabIcons(scopedTabs, this.icons); this.tabs = this.orderedTabs(headerTabs(scopedTabs, client.localDaemonProtocolVersion, this.icons)); this.generation = result?.generation ?? 0; this.stateLoaded = true; if (this.tabs.length) this.tabsSeen = true
-      if (op === "close") {
-        // Clear cached state_wait baseline so a following unchanged reply can never resurrect the closed tab.
-        this.stateRevision = ""; this.lastState = null; this.tabsSeen = true; this.homeOpened = true; this.openFocusFence = null
-        this.activeTabId = result?.active_tab_id ?? (this.tabs.length ? this.activeTabId : null)
-        this.recent = this.recent.filter(view => view.tab.tab_id !== tabId)
-        if (this.current?.tab.tab_id === tabId) { this.releaseUnusedSubscription(this.current); this.current = null }
-      } else {
+      if (!current()) { await closeInlineSubscription(); if (isHomeOpen && busy) this.clearHomeReplacement(); return }
+      if (isHomeOpen && busy && this.pendingHomeReplacement) {
+        const replacement = this.pendingHomeReplacement
+        this.pendingHomeReplacement = null
+        // Row 3037: never attach or publish the superseded home page; close its inline mirror and reuse the same tab.
+        await closeInlineSubscription()
         const priorActive = this.activeTabId
-        if (op === "open") { this.stateRevision = ""; this.lastState = null }
-        const tab = op === "open" ? this.tabs.find(tab => tab.tab_id === result?.tab_id) : this.tabs.find(tab => tab.tab_id === old!.tab.tab_id)
-        if (!tab || !Number.isSafeInteger(result?.generation) || result!.generation <= 0) { await closeInlineSubscription(); throw new Error("Browser tab unavailable.") }
-        this.stillLoading = result?.still_loading === true
-        // A slow server: the answer came before its page, which can still open.
-        this.addressUnanswered = op === "navigate" && this.stillLoading
-        if (op === "navigate" && v2 && this.current === old && old) { old.tab = tab }
-        else {
-          // Opening a Tab must retain the page it leaves, just like selecting another Tab.
-          if (op === "open") this.recent = v2 && old?.generation === result.generation ? this.warm([old, ...this.retained.filter(view => view !== old && view.tab.tab_id !== old.tab.tab_id)], deviceScaleFactor) : []
+        const scopedTabs = this.filterScopedTabs(result?.tabs ?? [], client.localDaemonProtocolVersion)
+        this.icons = tabIcons(scopedTabs, this.icons)
+        this.generation = result?.generation ?? 0
+        this.stateLoaded = true
+        this.stateRevision = ""
+        this.lastState = null
+        const createdTab = scopedTabs.find(tab => tab.tab_id === result?.tab_id)
+        if (createdTab && Number.isSafeInteger(result?.generation) && result!.generation > 0) {
+          const replacedTabs = this.orderedTabs(headerTabs(scopedTabs, client.localDaemonProtocolVersion, this.icons)).map(tab =>
+            tab.tab_id === createdTab.tab_id ? { ...tab, url: replacement.url, title: "" } : tab,
+          )
+          this.tabs = replacedTabs
+          this.tabsSeen = true
+          const tabForNav = replacedTabs.find(tab => tab.tab_id === createdTab.tab_id) ?? { ...createdTab, url: replacement.url, title: "" }
+          this.recent = v2 && old?.generation === result.generation ? this.warm([old, ...this.retained.filter(view => view !== old && view.tab.tab_id !== old.tab.tab_id)], deviceScaleFactor) : []
           this.releaseUnusedSubscription(this.current)
-          this.current = { tab, generation: result.generation, attachmentRevision:revision, client: op === "open" ? guarded : old?.client ?? guarded, deviceScaleFactor, ...(inlineSubscription ? { initialMirrorSubscription: inlineSubscription } : {}) }
-        }
-        if (op === "open") {
-          // The opened Tab is what the person looks at now: a restore still running for the page they left must not take its place.
+          this.current = { tab: tabForNav, generation: result.generation, attachmentRevision: revision, client: guarded, deviceScaleFactor }
           this.reconnectView = null; this.restarting = false; this.restartReason = null
           const ignoredActiveIds = new Set<string>()
-          if (activate) for (const existing of this.tabs) if (existing.tab_id !== tab.tab_id) ignoredActiveIds.add(existing.tab_id)
-          if (old && old.tab.tab_id !== tab.tab_id) ignoredActiveIds.add(old.tab.tab_id)
-          if (priorActive && priorActive !== tab.tab_id) ignoredActiveIds.add(priorActive)
-          if (result?.active_tab_id && result.active_tab_id !== tab.tab_id) ignoredActiveIds.add(result.active_tab_id)
-          this.activeTabId = result?.active_tab_id ?? priorActive ?? tab.tab_id
-          this.openFocusFence = ignoredActiveIds.size > 0 || activate
-            ? { tabId: tab.tab_id, generation: result.generation, ignoredActiveIds, until: (this.deps.now?.() ?? Date.now()) + openFocusFenceMs, retryClaim: activate, reclaimed: false }
+          if (old && old.tab.tab_id !== tabForNav.tab_id) ignoredActiveIds.add(old.tab.tab_id)
+          if (priorActive && priorActive !== tabForNav.tab_id) ignoredActiveIds.add(priorActive)
+          if (result?.active_tab_id && result.active_tab_id !== tabForNav.tab_id) ignoredActiveIds.add(result.active_tab_id)
+          this.activeTabId = result?.active_tab_id ?? priorActive ?? tabForNav.tab_id
+          this.openFocusFence = ignoredActiveIds.size > 0
+            ? { tabId: tabForNav.tab_id, generation: result.generation, ignoredActiveIds, until: (this.deps.now?.() ?? Date.now()) + openFocusFenceMs, retryClaim: false, reclaimed: false }
             : null
+          replacementToRun = { url: replacement.url, waiters: replacement.waiters, mode: "navigate" }
+        } else {
+          this.tabs = this.orderedTabs(headerTabs(scopedTabs, client.localDaemonProtocolVersion, this.icons))
+          if (this.tabs.length) this.tabsSeen = true
+          replacementToRun = { url: replacement.url, waiters: replacement.waiters, mode: "open" }
         }
-        if (op === "open" && activate) {
-          this.stateRevision = ""; this.lastState = null; this.accessWait?.abort()
-          this.publish()
-          const claimedActive = await claimForeground(this.bandClient() ?? guarded, tab.tab_id, result.generation, true)
-          if (current() && this.current?.tab.tab_id === tab.tab_id && this.generation === result.generation) {
-            if (typeof claimedActive === "string" && claimedActive.length > 0) {
-              this.activeTabId = claimedActive
-              if (claimedActive !== tab.tab_id) this.openFocusFence?.ignoredActiveIds.add(claimedActive)
+      } else {
+        const scopedTabs = this.filterScopedTabs(result?.tabs ?? [], client.localDaemonProtocolVersion)
+        this.icons = tabIcons(scopedTabs, this.icons); this.tabs = this.orderedTabs(headerTabs(scopedTabs, client.localDaemonProtocolVersion, this.icons)); this.generation = result?.generation ?? 0; this.stateLoaded = true; if (this.tabs.length) this.tabsSeen = true
+        if (op === "close") {
+          // Clear cached state_wait baseline so a following unchanged reply can never resurrect the closed tab.
+          this.stateRevision = ""; this.lastState = null; this.tabsSeen = true; this.homeOpened = true; this.openFocusFence = null
+          this.activeTabId = result?.active_tab_id ?? (this.tabs.length ? this.activeTabId : null)
+          this.recent = this.recent.filter(view => view.tab.tab_id !== tabId)
+          if (this.current?.tab.tab_id === tabId) { this.releaseUnusedSubscription(this.current); this.current = null }
+        } else {
+          const priorActive = this.activeTabId
+          if (op === "open") { this.stateRevision = ""; this.lastState = null }
+          const tab = op === "open" ? this.tabs.find(tab => tab.tab_id === result?.tab_id) : this.tabs.find(tab => tab.tab_id === old!.tab.tab_id)
+          if (!tab || !Number.isSafeInteger(result?.generation) || result!.generation <= 0) { await closeInlineSubscription(); throw new Error("Browser tab unavailable.") }
+          this.stillLoading = result?.still_loading === true
+          // A slow server: the answer came before its page, which can still open.
+          this.addressUnanswered = op === "navigate" && this.stillLoading
+          if (op === "navigate" && v2 && this.current === old && old) { old.tab = tab }
+          else {
+            // Opening a Tab must retain the page it leaves, just like selecting another Tab.
+            if (op === "open") this.recent = v2 && old?.generation === result.generation ? this.warm([old, ...this.retained.filter(view => view !== old && view.tab.tab_id !== old.tab.tab_id)], deviceScaleFactor) : []
+            this.releaseUnusedSubscription(this.current)
+            this.current = { tab, generation: result.generation, attachmentRevision:revision, client: op === "open" ? guarded : old?.client ?? guarded, deviceScaleFactor, ...(inlineSubscription ? { initialMirrorSubscription: inlineSubscription } : {}) }
+          }
+          if (op === "open") {
+            // The opened Tab is what the person looks at now: a restore still running for the page they left must not take its place.
+            this.reconnectView = null; this.restarting = false; this.restartReason = null
+            const ignoredActiveIds = new Set<string>()
+            if (activate) for (const existing of this.tabs) if (existing.tab_id !== tab.tab_id) ignoredActiveIds.add(existing.tab_id)
+            if (old && old.tab.tab_id !== tab.tab_id) ignoredActiveIds.add(old.tab.tab_id)
+            if (priorActive && priorActive !== tab.tab_id) ignoredActiveIds.add(priorActive)
+            if (result?.active_tab_id && result.active_tab_id !== tab.tab_id) ignoredActiveIds.add(result.active_tab_id)
+            this.activeTabId = result?.active_tab_id ?? priorActive ?? tab.tab_id
+            this.openFocusFence = ignoredActiveIds.size > 0 || activate
+              ? { tabId: tab.tab_id, generation: result.generation, ignoredActiveIds, until: (this.deps.now?.() ?? Date.now()) + openFocusFenceMs, retryClaim: activate, reclaimed: false }
+              : null
+          }
+          if (op === "open" && activate) {
+            this.stateRevision = ""; this.lastState = null; this.accessWait?.abort()
+            this.publish()
+            const claimedActive = await claimForeground(this.bandClient() ?? guarded, tab.tab_id, result.generation, true)
+            if (current() && this.current?.tab.tab_id === tab.tab_id && this.generation === result.generation) {
+              if (typeof claimedActive === "string" && claimedActive.length > 0) {
+                this.activeTabId = claimedActive
+                if (claimedActive !== tab.tab_id) this.openFocusFence?.ignoredActiveIds.add(claimedActive)
+              }
             }
           }
         }
       }
     } catch (error) {
-      if (current()) {
+      if (isHomeOpen && busy && this.pendingHomeReplacement) {
+        const replacement = this.pendingHomeReplacement
+        this.pendingHomeReplacement = null
+        const why = browserCannotStart(browserFailureReason(error))
+        if (why) {
+          this.restarting = false
+          this.restartReason = null
+          this.cannotStart = why
+          this.openingUrl = null
+          this.failAction(why)
+          for (const done of replacement.waiters) done()
+        } else {
+          // Row 3037: a failed/offline home open must not block or leak an error onto the person's typed address.
+          replacementToRun = { url: replacement.url, waiters: replacement.waiters, mode: "open" }
+        }
+      } else if (current()) {
         this.addressUnanswered = op === "navigate" && (isTypingLinkFailure(error) || (error as { code?: unknown } | null)?.code === "local_transport_error")
         const why = browserCannotStart(browserFailureReason(error))
         if (why) {
@@ -1423,9 +1549,23 @@ export class KernelBrowserController {
       }
     } finally {
       // Whoever set busy clears it, even when a newer view superseded this action.
-      if (busy && busy === this.busyToken) this.busy = false
+      if (busy && busy === this.busyToken) {
+        this.busy = false
+        if (this.homeOpenBusyToken === busy) this.homeOpenBusyToken = 0
+      }
+      if (!replacementToRun && !this.pendingHomeReplacement && this.openingUrl && (op === "open" || op === "navigate") && current()) {
+        this.openingUrl = null
+      }
       idle()
-      if (current() || busy) this.publish()
+      if (!replacementToRun && (current() || busy)) this.publish()
+    }
+    if (replacementToRun) {
+      const { url: nextUrl, waiters, mode } = replacementToRun
+      try {
+        await this.run(mode, nextUrl)
+      } finally {
+        for (const done of waiters) done()
+      }
     }
   }
 }

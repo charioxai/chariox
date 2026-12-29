@@ -74,6 +74,17 @@ export function applyModalModeReport(cur: ModalModeState, mode: BrowserPaintMode
 }
 
 
+export function openingPlaceholderText(openingUrl: string | null): string {
+  if (!openingUrl) return "Opening the home page…"
+  try {
+    const host = new URL(openingUrl).host
+    if (host) return `Opening ${host}…`
+  } catch {
+    return "Opening the page…"
+  }
+  return "Opening the page…"
+}
+
 /** the kernel browser is a full window with Chromium-like chrome
  * (tab strip, toolbar, session controls). Status and errors float over the
  * page; nothing above the page explains the product. */
@@ -406,7 +417,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   }
   // A fresh browser's first open (cold Chrome on a new machine takes seconds) shows the home
   // Tab opening, never an empty strip over a blank page (BROWSER-UX-01).
-  const waiting = !current && !controller.error && !controller.cannotStart && (controller.busy || controller.homeOpening || !controller.stateLoaded || !controller.homeOpened)
+  const waiting = !current && !controller.error && !controller.cannotStart && (controller.busy || controller.homeOpening || !!controller.openingUrl || !controller.stateLoaded || !controller.homeOpened)
   // A browser that cannot start would otherwise keep the pane "opening" for ever: the wait is bounded, then Try again.
   // The bound counts the time the pane is open; mounted closed, it neither runs nor keeps an expired state.
   const [gaveUp, setGaveUp] = useState(false), [attempt, setAttempt] = useState(0)
@@ -668,7 +679,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
           <ChromePopups client={controller.bandClient() ?? current.client} tabId={bandTab.current!.tabId} generation={current.generation} deviceScaleFactor={current.deviceScaleFactor}
             windowGeneration={chromeWindow.window_generation} popups={popups} scale={liveResize ? 1 : native.box.width / pageSize.width} displayReady={controller.displayReadinessFor(current.generation, undefined, { windowGeneration: chromeWindow.window_generation, tabId: bandTab.current!.tabId })} onInputError={onBandError} onReply={onBandReply} /> : null}
       </div>
-      {opening && !layers.length ? <NewestPicture>{<BrowserPagePlaceholder role="status">Opening the home page…</BrowserPagePlaceholder>}</NewestPicture> : null}
+      {opening && !layers.length ? <NewestPicture>{<BrowserPagePlaceholder role="status">{openingPlaceholderText(controller.openingUrl)}</BrowserPagePlaceholder>}</NewestPicture> : null}
       {!current && !opening && !layers.length ? <BrowserPagePlaceholder className="kernel-browser-empty">
         {emptyFailed
           ? <div className="kernel-browser-empty-failed" role="alert">
