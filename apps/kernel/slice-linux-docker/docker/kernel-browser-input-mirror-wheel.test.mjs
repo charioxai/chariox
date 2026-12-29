@@ -88,11 +88,11 @@ test("Row 3060 part 2: caps unanswered wheel turns per tab and coalesces excess 
     },
   );
 
-  // Send 10 rapid wheel turns while Chrome has not acknowledged any of them yet.
+  // Send 10 rapid wheel turns at the same pointer position while Chrome has not acknowledged any yet.
   const deltas = [120, 120, 37, 83, 100, -20, 150, 50, 200, 60];
   const expectedTotalY = deltas.reduce((a, b) => a + b, 0);
   for (let i = 0; i < deltas.length; i++) {
-    await mirrorScroll(deltas[i], i % 2 === 0 ? 5 : -2, 200 + i, 300 + i);
+    await mirrorScroll(deltas[i], i % 2 === 0 ? 5 : -2, 200, 300);
   }
   const expectedTotalX = deltas.reduce((acc, _d, i) => acc + (i % 2 === 0 ? 5 : -2), 0);
 
@@ -110,11 +110,48 @@ test("Row 3060 part 2: caps unanswered wheel turns per tab and coalesces excess 
   assert.equal(wheelEvents().length, 3, `expected 8 queued turns to coalesce into 1 dispatch, got ${wheelEvents().length} total`);
   assert.equal(wheelEvents().reduce((s, e) => s + e.params.deltaY, 0), expectedTotalY, "exact vertical distance preserved");
   assert.equal(wheelEvents().reduce((s, e) => s + e.params.deltaX, 0), expectedTotalX, "exact horizontal distance preserved");
-  // Latest pointer coordinates carried on the coalesced dispatch.
-  assert.equal(wheelEvents()[2].params.x, 209);
-  assert.equal(wheelEvents()[2].params.y, 309);
+  assert.equal(wheelEvents()[2].params.x, 200);
+  assert.equal(wheelEvents()[2].params.y, 300);
   wheelAcks[2].resolve({});
   await new Promise(r => setImmediate(r));
+});
+
+test("Row 3060 part 2: distinct wheel positions keep separate ordered turns so earlier scroll stays on its target", async () => {
+  const { browser, tab, sent, wheelAcks } = wheelFixture();
+  const scrollAt = (x, y, deltaY) => inputHostTab(
+    browser,
+    tab,
+    { kind: "scroll", x, y, delta_x: 0, delta_y: deltaY },
+    { asyncScroll: true },
+  );
+
+  // Fill the 2 in-flight slots over pane A.
+  await scrollAt(120, 200, 100);
+  await scrollAt(120, 200, 100);
+  // Queue 120 px over pane A (coalesced 70 + 50), then move pointer to pane B and queue 90 px (40 + 50).
+  await scrollAt(120, 200, 70);
+  await scrollAt(120, 200, 50);
+  await scrollAt(840, 420, 40);
+  await scrollAt(840, 420, 50);
+
+  const wheelEvents = () => sent.filter(e => e.method === "Input.dispatchMouseEvent" && e.params.type === "mouseWheel");
+  assert.equal(wheelEvents().length, 2);
+
+  while (wheelAcks.length > 0) {
+    wheelAcks.shift().resolve({});
+    await new Promise(r => setImmediate(r));
+  }
+
+  assert.deepEqual(
+    wheelEvents().map(e => [e.params.x, e.params.y, e.params.deltaY]),
+    [
+      [120, 200, 100],
+      [120, 200, 100],
+      [120, 200, 120],
+      [840, 420, 90],
+    ],
+    "pane A keeps its 120 px turn and pane B receives its own 90 px turn in order",
+  );
 });
 
 test("Row 3060 part 2: coalescing splits bursts exceeding 10000 px without shortening or losing distance", async () => {

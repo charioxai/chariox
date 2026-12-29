@@ -177,11 +177,11 @@ function submitAsyncWheel(browser, tab, connection, sessionId, item) {
   const tail = state.pending.at(-1);
   if (
     tail
+    && tail.x === item.x
+    && tail.y === item.y
     && Math.abs(tail.deltaX + item.deltaX) <= ASYNC_WHEEL_STEP_MAX
     && Math.abs(tail.deltaY + item.deltaY) <= ASYNC_WHEEL_STEP_MAX
   ) {
-    tail.x = item.x;
-    tail.y = item.y;
     tail.deltaX += item.deltaX;
     tail.deltaY += item.deltaY;
     tail.stamp = item.stamp;
