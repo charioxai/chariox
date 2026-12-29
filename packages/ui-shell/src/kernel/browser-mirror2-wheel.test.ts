@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -158,5 +160,42 @@ test('Mirror2Wheel notifies onWrite synchronously on glide steps including post-
   wheel.settle()
   assert.equal(doc.defaultView.scrollY, 240)
   assert.equal(writes.length, beforeSettle + 1, 'settle() does not double-fire onWrite')
+  wheel.close()
+})
+
+test('row 2191: anchor shift balance survives across spaced glides and cancels ±1 px rounding between glides', () => {
+  const styles = new WeakMap<FakeEl, FakeStyle>()
+  const { doc, makeEl } = makeFakeDoc(styles)
+  const child = makeEl({}, { parentElement: doc.body })
+  const callbacks: FrameRequestCallback[] = []
+  const wheel = new Mirror2Wheel(fn => { callbacks.push(fn); return callbacks.length }, () => {}, () => true)
+
+  const finishGlide = (at: number) => {
+    const origNow = performance.now
+    performance.now = () => at
+    try { while (callbacks.length) callbacks.shift()!(at) } finally { performance.now = origNow }
+  }
+
+  // 1. +3 during notch 1, -2 during notch 2 -> cancels +1 px at the end of notch 2.
+  assert.equal(wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, child as unknown as Element, 100, doc as unknown as Document), 'scrolled')
+  doc.defaultView.scrollY += 3
+  assert.equal(wheel.shift(doc as unknown as Document, 0, 3, true), 0)
+  finishGlide(400)
+  assert.equal(doc.defaultView.scrollY, 123)
+
+  assert.equal(wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, child as unknown as Element, 500, doc as unknown as Document), 'scrolled')
+  doc.defaultView.scrollY -= 2
+  assert.equal(wheel.shift(doc as unknown as Document, 0, -2, true), 0)
+  finishGlide(800)
+  assert.equal(doc.defaultView.scrollY, 240)
+
+  // 2. +2 and -3 between glides (no active glide) -> returns +1 px correction immediately.
+  assert.equal(wheel.shift(doc as unknown as Document, 0, 2, true), 0)
+  assert.equal(wheel.shift(doc as unknown as Document, 0, -3, true), 1)
+
+  // 3. Clearing the anchor balance once the scroll settles stops an earlier growth from pairing with a later shrink.
+  assert.equal(wheel.shift(doc as unknown as Document, 0, 3, true), 0)
+  wheel.clearAnchorBalance(doc as unknown as Document)
+  assert.equal(wheel.shift(doc as unknown as Document, 0, -2, true), 0)
   wheel.close()
 })
