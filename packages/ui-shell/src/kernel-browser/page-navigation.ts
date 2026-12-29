@@ -83,13 +83,18 @@ export class BrowserNavigationTransition {
  private blocked = ''
  private held: HeldClickKeeper
  // A drain taken while this document's mirror still waits for resources: its kernel round trip overlaps that wait.
- private early: {serial:number;revision:number;packet:Promise<Mirror2Packet>} | undefined
+ private early: {serial:number;revision:number;scrollRevision:number;packet:Promise<Mirror2Packet>} | undefined
  // The parked Tab display's next frame, awaited between navigations; the next run takes it over.
  private pending: Promise<boolean | void> | undefined
  // Input made while the preview on screen rebinds a failed source: woken, in order, when the source is back or the preview ends.
  private rebinding: Array<() => void> = []
  // The shown preview of this document took input: the handover then waits for the kernel's answer to it.
  private touched = false
+ private scrollTouched = false
+ private scrollRevision = 0
+ private scrollInputs = new Set<Promise<unknown>>()
+ private pictureVersion = 0
+ private inputProofDelays = 0
  private showingHistory = false
  private historyPaintPending: string | undefined
  private parkedSince = 0
@@ -283,7 +288,7 @@ export class BrowserNavigationTransition {
   this.cancelBlankHold()
   this.clearPendingHistory()
   this.commitEpoch++
-  this.documentId=documentId;this.latest=undefined;this.serial++;this.attempts=0;this.blocked='';this.touched=false;this.previewFailed=false;this.showingHistory=preserveHistory;if(!preserveHistory)this.historyPaintPending=undefined;this.beganAt=performance.now()
+  this.documentId=documentId;this.latest=undefined;this.serial++;this.attempts=0;this.blocked='';this.touched=false;this.scrollTouched=false;this.inputProofDelays=0;this.previewFailed=false;this.showingHistory=preserveHistory;if(!preserveHistory)this.historyPaintPending=undefined;this.beganAt=performance.now()
   if(this.displayless){void this.consider();return}
   if(preserveHistory){
    // The lossless BFCache iframe is already painted: keep the Tab display parked instead of
@@ -354,6 +359,7 @@ export class BrowserNavigationTransition {
     }else frame=undefined
     if(!this.showingHistory&&changed!==false&&this.display.documentId===this.documentId&&this.display.viewport){
      if(!showingCurrent)this.options.diagnostic('navigation_preview','shown')
+     this.pictureVersion++
      this.presented={documentId:this.documentId!,viewport:{...this.display.viewport},cropped:this.display.region?.source_kind==='region'}
      this.showing=true;this.previewFailed=false;this.attempts=1 // a source that painted earned its retry: the next retired one rebinds again
      // Both already-painted surfaces switch without a gap. React receives
@@ -417,15 +423,22 @@ export class BrowserNavigationTransition {
  private rebound():void{for(const wake of this.rebinding.splice(0))wake()}
  input(input:KernelBrowserInput):Promise<unknown>{
   if(!this.showing)return Promise.reject(Error('Browser navigation display unavailable'))
-  this.revision++;this.touched=true;this.held.clear() // the user clicked again on the visible native page
+  const kind=(input as {kind:string}).kind
+  const passive=kind==='move'||kind==='leave'
+  const scroll=kind==='scroll'
+  if(!passive&&!scroll){this.revision++;this.touched=true;this.held.clear()} // the user clicked/typed again on the visible native page
+  else if(scroll){this.scrollRevision++;this.scrollTouched=true}
   // The preview stays on screen while its failed source rebinds: what the person does meanwhile waits for it (bounded), in order.
   const sent=this.display?this.display.input(input):new Promise<void>(resolve=>{
    const wake=()=>{clearTimeout(timer);resolve()}
    const timer=setTimeout(wake,REBIND_INPUT_MS)
    this.rebinding.push(wake)
   }).then(()=>{if(this.closed||!this.showing||!this.display)throw Error('Browser navigation display unavailable');return this.display.input(input)})
-  const pending=sent.then(reply=>{this.parked=(reply as {parked_input?:number}|null)?.parked_input??0;return reply});this.inputs.add(pending)
-  void pending.finally(()=>{this.inputs.delete(pending);void this.consider()}).catch(()=>{})
+  if(passive)return sent
+  const pending=sent.then(reply=>{this.parked=(reply as {parked_input?:number}|null)?.parked_input??0;return reply})
+  const bucket=scroll?this.scrollInputs:this.inputs
+  bucket.add(pending)
+  void pending.finally(()=>{bucket.delete(pending);if(!scroll||this.inputProofDelays<1)void this.consider()}).catch(()=>{})
   return pending
  }
  // A page still loading hands over once its mirrored viewport is filled; the rest streams in as normal deltas.
@@ -454,24 +467,24 @@ export class BrowserNavigationTransition {
   try{
    // Parked input is bound to this display; the handover retires it, and the kernel never re-binds it. Wait until it is admitted.
    // Taken before any wait: an input that starts during a probe or the receipts invalidates this drain.
-   const revision=this.revision
+   const revision=this.revision,scrollRevision=this.scrollRevision,pictureAtStart=this.pictureVersion
    if(await this.parkedBarrier())return this.block('parked_input')
    const mirror=this.options.mirror();if(!mirror||!await mirror.renderer.readyForHandover?.(this.progressive)){
     // Overlap an input drain with the renderer wait.
-    if(this.touched&&mirror&&mirror.renderer.documentId===doc&&!this.inputs.size&&!this.parked&&this.revision===revision&&(this.early?.serial!==serial||this.early.revision!==revision)){
-     const packet=mirror.synchronize();packet.catch(()=>{});this.early={serial,revision,packet}
+    if((this.touched||this.scrollTouched)&&mirror&&mirror.renderer.documentId===doc&&!this.inputs.size&&!this.scrollInputs.size&&!this.parked&&this.revision===revision&&this.scrollRevision===scrollRevision&&(this.early?.serial!==serial||this.early.revision!==revision||this.early.scrollRevision!==scrollRevision)){
+     const packet=mirror.synchronize();packet.catch(()=>{});this.early={serial,revision,scrollRevision,packet}
     }
     return this.block('renderer_first')
    }
-   await Promise.allSettled([...this.inputs])
+   await Promise.allSettled([...this.inputs,...this.scrollInputs])
    if(await this.parkedBarrier())return this.block('parked_input')
    if(this.pointerDown||browserCanvasInputState(this.options.canvas).composing)return this.block('typing')
    const early=this.early;this.early=undefined
    // The viewport can paint before the next credit rejects an oversized subtree.
    // Confirm recovery before hiding video when the snapshot is still partial; a complete
    // snapshot already passed byte/node budgets, and ordinary untouched navigations skip this round trip.
-   const needsDrain=this.touched
-   const reuse=early?.serial===serial&&early.revision===this.revision,drained=reuse?await early.packet:!needsDrain&&this.latest?this.latest:await mirror.synchronize()
+   const needsDrain=this.touched||this.scrollTouched
+   const reuse=early?.serial===serial&&early.revision===this.revision&&early.scrollRevision===this.scrollRevision,drained=reuse?await early.packet:!needsDrain&&this.latest?this.latest:await mirror.synchronize()
    // An early drain is older than packets applied during the wait (a live resize may have changed the viewport): show the newest.
    const latest=this.latest,fresh=reuse&&latest?.document_id===drained.document_id&&latest.sequence>drained.sequence?latest:drained
    judged=fresh
@@ -480,7 +493,20 @@ export class BrowserNavigationTransition {
    // Only a native paint of THIS document constrains its DOM presentation geometry.
    if(this.showing&&this.presented?.documentId===doc&&!this.mirrorViewport(fresh)&&(this.presented.viewport.width!==fresh.css_width||this.presented.viewport.height!==fresh.css_height))return this.block('geometry')
    if(!await mirror.renderer.readyForHandover?.(this.progressive))return this.block('renderer_second')
-   if(this.closed||this.serial!==serial||this.revision!==revision||this.inputs.size||this.parked||this.pointerDown)return this.block('input_during_proof')
+   if(this.closed||this.serial!==serial||this.parked||this.pointerDown)return this.block('input_during_proof')
+   const pictureChanged=this.pictureVersion!==pictureAtStart
+   const nonScrollInput=this.revision!==revision||this.inputs.size>0
+   const scrollChangedPicture=pictureChanged&&(this.scrollRevision!==scrollRevision||this.scrollInputs.size>0)
+   if(nonScrollInput||scrollChangedPicture){
+    // Row 2963(d): pointer movement and non-picture-changing wheels never restart the handover proof,
+    // and picture-changing input may delay handover at most once.
+    if(this.inputProofDelays<1){
+     this.inputProofDelays++
+     if(scrollChangedPicture)this.touched=true
+     this.recheck=true
+     return this.block('input_during_proof')
+    }
+   }
    const focus=browserCanvasInputState(this.options.canvas)
    if(focus.composing)return this.block('typing')
    // W0-T2: focus on the Browser window's own chrome (where Enter in its address leaves it) is the page's, as in Chrome, and so is

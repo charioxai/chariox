@@ -7,10 +7,14 @@ import { browserInputPoint, browserMirrorViewport, type BrowserViewport } from "
 // each mounted tab/generation retains its own subpixel motion.
 export function bindBrowserCanvasWheel(canvas: HTMLCanvasElement, send: (input: KernelBrowserInput) => void, viewport: () => BrowserViewport | null = () => browserMirrorViewport): () => void {
   const wheel = new WheelScrollAccumulator()
+  let lastViewport: BrowserViewport | null = null
   const onWheel = (event: WheelEvent) => {
     if (!event.isTrusted || event.ctrlKey) return
     const bounds = canvas.getBoundingClientRect()
-    const page = viewport()
+    const live = viewport()
+    if (live && live.width > 0 && live.height > 0) lastViewport = live
+    const page = (live && live.width > 0 && live.height > 0 ? live : lastViewport)
+      ?? (bounds.width > 0 && bounds.height > 0 ? { width: Math.round(bounds.width), height: Math.round(bounds.height) } : null)
     if (!page) return
     const point = browserInputPoint(bounds, event.clientX, event.clientY, page)
     if (!point) return

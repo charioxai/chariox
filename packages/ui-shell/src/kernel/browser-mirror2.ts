@@ -4539,6 +4539,41 @@ export class BrowserMirror2Renderer {
     const node = this.dom.get(nodeId)
     return !!node && node.nodeType === 1 && isTextEditableTarget(node as Element)
   }
+  /** Row 2963(c): replay a wheel turn held across redirect or handover once into this painted copy. */
+  replayHeldWheel(deltaX: number, deltaY: number, x: number, y: number): boolean {
+    if (this.disposed || !this.doc || !this.doc.defaultView || !this.navigation.painted) return false
+    const dx = Math.max(-WHEEL_STEP_MAX, Math.min(WHEEL_STEP_MAX, Math.round(deltaX)))
+    const dy = Math.max(-WHEEL_STEP_MAX, Math.min(WHEEL_STEP_MAX, Math.round(deltaY)))
+    if (!dx && !dy) return false
+    const doc = this.doc
+    const hitTarget = (typeof doc.elementFromPoint === 'function' ? doc.elementFromPoint(x, y) : null) ?? doc.body ?? doc.documentElement
+    if (!hitTarget) return false
+    let hasSubtreeWheel = false
+    for (let cur: Element | null = hitTarget, depth = 0; cur && depth < 512; depth++) {
+      if (cur.getAttribute?.('chariox-wheel') === '1') { hasSubtreeWheel = true; break }
+      cur = this.composedWheelParent(cur, doc)
+    }
+    const hitId = this.idOf(hitTarget)
+    const hitRecord = hitId ? this.records.get(hitId) : undefined
+    const isInteractiveTile = hitRecord?.kind === 'tile' && !(!hitRecord.ns && (hitRecord.tag === 'video' || hitRecord.tag === 'audio'))
+    if (!this.pageWheel && !hasSubtreeWheel && !isInteractiveTile) {
+      const taken = this.wheel.take(
+        { ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: dx, deltaY: dy } as WheelEvent,
+        hitTarget,
+        undefined,
+        doc,
+      )
+      if (taken === 'scrolled') return true
+    }
+    if (!hitId) return false
+    const hitEl = this.dom.get(hitId) as Element | undefined
+    const rect = hitEl?.getBoundingClientRect?.()
+    const rx = rect ? Math.round(x - rect.left) : Math.round(x)
+    const ry = rect ? Math.round(y - rect.top) : Math.round(y)
+    this.settleLocalScroll()
+    this.enqueue({ kind: 'scroll', node_id: hitId, x: rx, y: ry, delta_x: dx, delta_y: dy })
+    return true
+  }
   close(options?:{preserveFrame?:boolean;holdTyping?:Parameters<BrowserMirror2Renderer['holdPendingTyping']>[0]}): void {
     // A copy that failed by itself is closed before the view that takes over asks where the button came down.
     const pressed = options?.preserveFrame ? this.pressedAt : undefined
@@ -4610,15 +4645,11 @@ function mirrorTransportAction(action:Mirror2Input):Mirror2Action|null {
   if (!('modifiers' in action)) return action
   return { kind: 'key', key: mirrorChordKey(action) }
 }
-type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'pressedAt' | 'holdPendingTyping' | 'pin' | 'point' | 'resolve' | 'isTextEditable' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'onMaterialize' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'typeFor' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'takeTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
+type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'pressedAt' | 'holdPendingTyping' | 'pin' | 'point' | 'resolve' | 'isTextEditable' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'onMaterialize' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'typeFor' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'takeTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll' | 'replayHeldWheel'>>
 // A failure streak that outlives this with no packet is terminal (the runtime then
-// shows protected video and retries later); shorter streaks back off.
+// keeps the last good picture and retries Mirror2, or shows video if no picture exists yet).
 const FAILING_MS = 15_000
-// A renderer that answers late (a page still parsing) is busy, not failing: its timeouts get the longer bound.
-const BUSY_FAILING_MS = 120_000
-// Both are a kernel that answers late: its renderer timed out, or its serialized credits outlast the viewer's own request timeout.
-const cdpTimeout = (error: unknown): boolean => /browser_cdp_timeout|kernel request timed out/.test(String((error as Error | undefined)?.message ?? error))
-export async function attachBrowserMirror2(transport: Mirror2Transport, container: HTMLElement, binding: Binding, handlers: { failure(error: unknown): void; preparing?(packet: Mirror2Packet): void; beforeApply?(packet: Mirror2Packet): Promise<void> | undefined; prepareReset?(packet: Mirror2Packet): boolean; inputFailure?(error: unknown, kind: string): void; heldTyping?(action:Mirror2Action,page:string,pin?:Pin,at?:PagePoint):void; regions?(slots: Mirror2RegionSlot[]): void; regionInput?(id: string, action: Mirror2Action): Mirror2RegionSend | false; packet?(packet: Mirror2Packet): void; presented?(packet: Mirror2Packet): void; linkPress?(): void; timing?(sample:Mirror2Timing):void; diagnostic?(stage:string,error:unknown,sequence?:number):void }, { credits = CREDIT_WINDOW, liveCredits = undefined as (() => number) | undefined, waitMs = 2000, idleWaitMs = undefined as number | undefined, failingMs = FAILING_MS, busyFailingMs = BUSY_FAILING_MS, preserveFrameOnFailure=false, retention = undefined as Mirror2Retention | undefined, preattachedSubscription = undefined as Record<string, unknown> | undefined, renderer: createRenderer = (container: HTMLElement, send: ConstructorParameters<typeof BrowserMirror2Renderer>[1], retained?: Mirror2Retention): Renderer => new BrowserMirror2Renderer(container, send, undefined, retained) } = {}) {
+export async function attachBrowserMirror2(transport: Mirror2Transport, container: HTMLElement, binding: Binding, handlers: { failure(error: unknown): void; preparing?(packet: Mirror2Packet): void; beforeApply?(packet: Mirror2Packet): Promise<void> | undefined; prepareReset?(packet: Mirror2Packet): boolean; inputFailure?(error: unknown, kind: string): void; heldTyping?(action:Mirror2Action,page:string,pin?:Pin,at?:PagePoint):void; regions?(slots: Mirror2RegionSlot[]): void; regionInput?(id: string, action: Mirror2Action): Mirror2RegionSend | false; packet?(packet: Mirror2Packet): void; presented?(packet: Mirror2Packet): void; linkPress?(): void; timing?(sample:Mirror2Timing):void; diagnostic?(stage:string,error:unknown,sequence?:number):void }, { credits = CREDIT_WINDOW, liveCredits = undefined as (() => number) | undefined, waitMs = 2000, idleWaitMs = undefined as number | undefined, failingMs = FAILING_MS, preserveFrameOnFailure=false, retention = undefined as Mirror2Retention | undefined, preattachedSubscription = undefined as Record<string, unknown> | undefined, renderer: createRenderer = (container: HTMLElement, send: ConstructorParameters<typeof BrowserMirror2Renderer>[1], retained?: Mirror2Retention): Renderer => new BrowserMirror2Renderer(container, send, undefined, retained) } = {}) {
   if (!Number.isInteger(transport.protocolVersion) || transport.protocolVersion < browserMirror2MinimumProtocolVersion) throw Error('DOM mirror v2 requires protocol 550')
   const request = async (command: unknown, onWritten?:()=>void): Promise<any> => { const response = await transport.request({ KernelBrowser: { command } },onWritten?{onWritten}:undefined) as { KernelBrowser?: { result?: unknown } }; if (!response.KernelBrowser?.result) throw Error('invalid mirror response'); return response.KernelBrowser.result }
   const releaseHold = transport.prioritize?.() ?? (() => {})
@@ -4839,7 +4870,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
         if (generation === failGeneration) { failures++; failGeneration++; if(!closed) handlers.diagnostic?.(answered ? "mirror_apply_retry" : "mirror_credit_retry",error,applied) }
         if (answered) wantReset = true; else wantResend = true
         failingSince ||= performance.now()
-        if (!closed && (fatal(error) || terminal(error) || performance.now() - failingSince > (cdpTimeout(error) ? busyFailingMs : failingMs))) { closed = true; releasePriority(); releaseRetention(); handlers.diagnostic?.(fatal(error) ? "mirror_fatal" : terminal(error) ? "mirror_binding_retired" : "mirror_failing_streak",error,applied); inflater?.close(); renderer.close({preserveFrame:preserveFrameOnFailure,holdTyping:(action,page,pin,at)=>{const held=mirrorTransportAction(action);if(held)handlers.heldTyping?.(held,page,pin,at)}}); if (unavailable(error)) remoteClosed ??= Promise.resolve(); handlers.failure(error); if (!unavailable(error)) void closeRemote() }
+        if (!closed && (fatal(error) || terminal(error) || performance.now() - failingSince > failingMs)) { closed = true; releasePriority(); releaseRetention(); handlers.diagnostic?.(fatal(error) ? "mirror_fatal" : terminal(error) ? "mirror_binding_retired" : "mirror_failing_streak",error,applied); inflater?.close(); renderer.close({preserveFrame:preserveFrameOnFailure,holdTyping:(action,page,pin,at)=>{const held=mirrorTransportAction(action);if(held)handlers.heldTyping?.(held,page,pin,at)}}); if (unavailable(error)) remoteClosed ??= Promise.resolve(); handlers.failure(error); if (!unavailable(error)) void closeRemote() }
       })
       .finally(() => { outstanding.splice(outstanding.indexOf(entry), 1); if (outstanding[0] && !outstanding[0].oldestAt) outstanding[0].oldestAt = performance.now(); if (resend) resendOutstanding = false; inflight--; if (!closed) { if (failures) setTimeout(fill, Math.min(4000, 250 * 2 ** (failures - 1))); else queueMicrotask(fill) } })
   }
@@ -4874,7 +4905,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
         handlers.diagnostic?.('mirror_apply_retry', error, applied)
         wantReset = true
         failingSince ||= performance.now()
-        if (fatal(error) || terminal(error) || performance.now() - failingSince > (cdpTimeout(error) ? busyFailingMs : failingMs)) {
+        if (fatal(error) || terminal(error) || performance.now() - failingSince > failingMs) {
           closed = true; releasePriority(); releaseRetention(); handlers.diagnostic?.(fatal(error) ? 'mirror_fatal' : terminal(error) ? 'mirror_binding_retired' : 'mirror_failing_streak', error, applied); inflater?.close(); renderer.close({ preserveFrame: preserveFrameOnFailure, holdTyping: (action, page, pin, at) => { const held = mirrorTransportAction(action); if (held) handlers.heldTyping?.(held, page, pin, at) } }); if (unavailable(error)) remoteClosed ??= Promise.resolve(); handlers.failure(error); if (!unavailable(error)) void closeRemote()
         } else setTimeout(fill, Math.min(4000, 250 * 2 ** (failures - 1)))
       })
