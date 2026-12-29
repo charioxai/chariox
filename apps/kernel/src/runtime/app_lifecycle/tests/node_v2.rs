@@ -1410,6 +1410,7 @@ export async function migrate(_from, _to, { state }) {
     let progress_after_fail = control.store_installs().read(&store, &owner);
     let failed_entry = progress_after_fail
         .iter()
+        .rev()
         .find(|entry| entry.app_id == "com.example.row2350node.notes")
         .expect("failed auto-update must remain readable in StoreInstalls");
     assert_eq!(failed_entry.step, crate::local::StoreInstallStep::Failed);
