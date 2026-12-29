@@ -8,6 +8,12 @@ use std::{
 };
 
 const BASE: &str = include_str!("macos.sb");
+const APP_READ_BLOCK: &str = concat!(
+    "; Read-only App release payload and supervisor-owned host harness.\n",
+    "(allow file-read*\n",
+    "    (subpath (param \"RELEASE_ROOT\"))\n",
+    "    (literal (param \"HARNESS_FILE\")))\n",
+);
 
 pub(super) struct Profile {
     pub(super) text: CString,
@@ -40,7 +46,14 @@ fn profile_with_app(
     writable_dirs: &[PathBuf],
     extra_dylibs: &[PathBuf],
 ) -> io::Result<Profile> {
-    let mut text = BASE.to_owned();
+    let mut text = if app.is_some() {
+        BASE.to_owned()
+    } else {
+        let (before, after) = BASE
+            .split_once(APP_READ_BLOCK)
+            .ok_or_else(|| invalid("base Seatbelt profile missing App read block"))?;
+        format!("{before}{after}")
+    };
     let mut parameters = Vec::new();
     let mut parents: Vec<&Path> = Vec::new();
 
@@ -49,12 +62,6 @@ fn profile_with_app(
     collect_parents(node_bin, &mut parents);
 
     if let Some((release_root, harness_file)) = app {
-        text.push_str(
-            "\n; Read-only App release payload and supervisor-owned host harness.\n\
-             (allow file-read*\n\
-                 (subpath (param \"RELEASE_ROOT\"))\n\
-                 (literal (param \"HARNESS_FILE\")))\n",
-        );
         for (name, path) in [
             ("RELEASE_ROOT", release_root),
             ("HARNESS_FILE", harness_file),
@@ -175,6 +182,29 @@ mod tests {
     }
 
     #[test]
+    fn profile_keeps_app_read_block_in_original_base_position_byte_for_byte() {
+        let p = profile(
+            Path::new("/opt/node/bin/node"),
+            Path::new("/private/var/apps/release"),
+            Path::new("/private/tmp/harness/worker-host.mjs"),
+            &[],
+            &[],
+        )
+        .unwrap();
+        let text = p.text.to_str().unwrap();
+        assert!(
+            text.starts_with(BASE),
+            "App Seatbelt profile must preserve the exact macos.sb base byte-for-byte"
+        );
+        let app_read_pos = text.find(APP_READ_BLOCK).unwrap();
+        let sysctl_pos = text.find("(allow sysctl-read").unwrap();
+        assert!(
+            app_read_pos < sysctl_pos,
+            "App read block must stay at its original position before sysctl-read"
+        );
+    }
+
+    #[test]
     fn probe_profile_parameterizes_node_without_app_paths() {
         let p = probe_profile(
             Path::new("/opt/node/bin/node"),
@@ -184,6 +214,7 @@ mod tests {
         let text = p.text.to_str().unwrap();
         assert!(text.contains("(param \"NODE_BIN\")"));
         assert!(text.contains("(param \"NODE_DYLIB_0\")"));
+        assert!(text.contains("(allow sysctl-read"));
         assert!(!text.contains("RELEASE_ROOT"));
         assert!(!text.contains("HARNESS_FILE"));
         assert!(!text.contains("APP_FILES_0"));

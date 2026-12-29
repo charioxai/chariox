@@ -20,6 +20,10 @@
 (allow file-read*
     (literal "/dev/urandom")
     (literal "/dev/zero"))
+; Read-only App release payload and supervisor-owned host harness.
+(allow file-read*
+    (subpath (param "RELEASE_ROOT"))
+    (literal (param "HARNESS_FILE")))
 (allow sysctl-read
     (sysctl-name "hw.activecpu") (sysctl-name "hw.ncpu")
     (sysctl-name "hw.logicalcpu") (sysctl-name "hw.logicalcpu_max")
