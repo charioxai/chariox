@@ -2664,7 +2664,8 @@ test('Row 954: rapid crash loop quarantines tabs while preserving their URLs in 
     assert.equal(after2.tabs.find(t=>t.tab_id===safe.tab_id)?.url,'https://example.com/','other tab still restored');
     const quarantined=after2.tabs.find(t=>t.tab_id===bad.tab_id);
     assert.equal(quarantined?.url,'about:blank','crashing active tab is not re-opened on crash loop');
-    assert.match(quarantined?.title??'',/held back after browser crash/i);
+    assert.equal(quarantined?.held_after_crash,true,'crashing active tab reports held_after_crash');
+    assert.ok(quarantined?.title && !/crash|held back/i.test(quarantined.title),`held tab keeps page title or address, got ${quarantined?.title}`);
     assert.ok(logged.some(l=>l.includes('browser_restore_quarantined scope=active count=1 rapid_crashes=2')),`expected quarantine log, got ${JSON.stringify(logged)}`);
     const saved2=JSON.parse(await readFile(path.join(host.root,'tabs.json'),'utf8'));
     assert.equal(saved2.tabs.find(t=>t.tab_id===bad.tab_id)?.url,'https://console.cloud.google.com/auth/clients','tabs.json preserves quarantined tab URL');
