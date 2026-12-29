@@ -1121,8 +1121,17 @@ fn row2763_in_flight_delete_and_zero_revision_purge_before_final_fence_are_withh
                             public_history_owner_user_id: Some(proom.owner_user_id().into()),
                             ..Default::default()
                         };
-                        // Single 100,000-char append keeps public_history_revision at 0
-                        // (two separate appends with the same merge_key UPDATE the row and bump rev to 1).
+                        // Clear any session-creation events so this room starts with no
+                        // per-room revision row (`public_history_revision_locked` returns
+                        // `0 + public_history_build.epoch`). Capture that baseline and verify
+                        // both the single 100k append and the in-flight purge keep it unchanged.
+                        pstore
+                            .purge_session_history(proom.id(), &[pactor.id().to_owned()])
+                            .unwrap();
+                        let baseline_rev = {
+                            let _g = pstore.lock_public_history().unwrap();
+                            pstore.public_history_revision_locked(proom.id()).unwrap()
+                        };
                         let first = pstore
                             .append_transcript(
                                 &crate::history::SessionHistoryEntry::provider_output(
@@ -1140,8 +1149,8 @@ fn row2763_in_flight_delete_and_zero_revision_purge_before_final_fence_are_withh
                             let _g = pstore.lock_public_history().unwrap();
                             assert_eq!(
                                 pstore.public_history_revision_locked(proom.id()).unwrap(),
-                                0,
-                                "precondition: fresh room starts at revision 0"
+                                baseline_rev,
+                                "precondition: single append keeps per-room revision at baseline"
                             );
                         }
                         let offset = if cache_hit {
@@ -1176,8 +1185,8 @@ fn row2763_in_flight_delete_and_zero_revision_purge_before_final_fence_are_withh
                             let _g = pstore.lock_public_history().unwrap();
                             assert_eq!(
                                 pstore.public_history_revision_locked(proom.id()).unwrap(),
-                                0,
-                                "purge deletes revision row so revision returns to 0"
+                                baseline_rev,
+                                "purge deletes per-room revision row so effective revision returns to baseline"
                             );
                         }
                         assert!(
