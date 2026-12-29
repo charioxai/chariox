@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { Mirror2 } from "./kernel-browser-mirror2.mjs";
 import { MirrorFrames, rebaseRecord } from "./kernel-browser-mirror2-frames.mjs";
 
 test("MirrorFrames.owners does not starve a tab's OOPIF behind 65+ OOPIFs from another tab and skips known foreign-tab targets", async () => {
@@ -558,4 +559,230 @@ test("join 2961+2963: MirrorFrames.rebalance never sets morePending when no runn
   const res = await frames.rebalance(stream, {}, { tab_id: "t1" });
   assert.equal(res.ops.length, 0);
   assert.equal(Boolean(res.morePending), false, "no-progress rebalance must never return morePending=true");
+});
+
+test("row 2963: MirrorFrames.attach defers off-screen frames, caps delta batch to maxAttach=4 in parallel, and rebalance mounts bounded parallel waves", async () => {
+  const viewport = { width: 1280, height: 800 };
+  // 6 on-screen frames + 2 far off-screen frames (y = 5000, 5600)
+  const rects = {
+    n10: [0, 50, 300, 200],
+    n11: [320, 50, 300, 200],
+    n12: [640, 50, 300, 200],
+    n13: [960, 50, 300, 200],
+    n14: [0, 300, 300, 200],
+    n15: [320, 300, 300, 200],
+    n16: [0, 5000, 300, 200],
+    n17: [0, 5600, 300, 200],
+  };
+  let active = 0, maxActive = 0;
+  const frames = new MirrorFrames({
+    host: { pageSize: () => viewport },
+    evaluate: async (_w, expr) => expr.includes(".frameRects(") ? rects : null,
+    opaque: () => {},
+    regions: { retireSlot: () => {} },
+    parentWorld: s => s.world,
+  });
+  frames.owners = async () => new Map(Object.keys(rects).map((id, i) => [id, { id: `f-${i}`, url: `https://embed.example/${i}` }]));
+  frames.mount = async (_host, _hostSlot, stream, owner, frame) => {
+    active++;
+    maxActive = Math.max(maxActive, active);
+    await new Promise(r => setTimeout(r, owner === "n10" ? 35 : 10));
+    active--;
+    const slot = ++stream.frameSlot;
+    stream.frames.set(owner, { slot, owner, child: { frame }, hostSlot: 0, depth: 1 });
+    stream.deferredFrames?.delete(owner);
+    return {
+      records: [{ id: `n${slot * 1e6 + 1}`, parent: owner, kind: "document" }],
+      ops: [],
+      sheetOps: [],
+      resources: [],
+    };
+  };
+  const stream = {
+    tab_id: "t1",
+    world: { ref: "m" },
+    frameSlot: 0,
+    scrollDirY: 0,
+    scrollDirX: 0,
+    frames: new Map(),
+    frameSlots: new Map(),
+    deferredFrames: new Map(),
+    scrollRebalancePending: false,
+  };
+  const ids = Object.keys(rects);
+  const res = await frames.attach(stream.world, stream, ids, {}, { tab_id: "t1" }, 0, 1, false, null, { deferOffscreen: true, maxAttach: 4 });
+  assert.equal(stream.frames.size, 4, "delta attach mounts at most maxAttach=4 visible frames in one packet");
+  assert.equal(maxActive, 4, `delta attach runs up to 4 mounts in parallel (observed ${maxActive})`);
+  assert.deepEqual(res.records.map(r => r.parent), ["n10", "n11", "n12", "n13"], "parallel attach keeps deterministic priority order");
+  assert.equal(stream.deferredFrames.has("n14"), true, "overflow visible frame n14 deferred");
+  assert.equal(stream.deferredFrames.has("n16"), true, "off-screen frame n16 deferred");
+  assert.equal(stream.scrollRebalancePending, true, "overflow visible frames arm scrollRebalancePending");
+
+  // Rebalance mounts remaining frames in bounded parallel waves.
+  maxActive = 0;
+  const reb = await frames.rebalance(stream, {}, { tab_id: "t1" });
+  assert.equal(reb.ops.length, 4, "rebalance mounts remaining 4 frames in one wave");
+  assert.ok(maxActive >= 2, `rebalance mounts concurrently (observed ${maxActive})`);
+  assert.equal(stream.frames.size, 8);
+});
+
+test("row 2963: processDelta defers foreign frames during scrollBurst, skips child drain on scrollPacket, and skips scrollStill tiles during scrollBurst", async () => {
+  let attachCalls = 0, drainCalls = 0, tilesStillArgs = [];
+  const makeFixture = () => {
+    const tab = { tab_id: "t1", target_id: "T1", document_id: "D1", url: "https://www.cnbc.com/" };
+    const browser = {
+      documentIdsByTarget: new Map([["T1", "D1"]]),
+      sessionsByTarget: new Map([["T1", "S1"]]),
+      connection: { isOpen: () => true, send: async () => ({}) },
+    };
+    const world = { ref: "m", connection: browser.connection, sessionId: "S1", contextId: 1, frame: { id: "F1", loaderId: "D1", url: tab.url } };
+    const stream = {
+      id: "s1", wire: 2, tab_id: "t1", generation: 1, issued: 1, acked: 1, resetAt: 1,
+      document_id: "D1", policy: "p1", layoutKey: "1280x800#0", fallback: null,
+      world, frames: new Map(), frameSlots: new Map(), frameSlot: 0, deferredFrames: new Map(),
+      resources: new Map(), ownScrolls: new Map(), attrSequence: new Map(),
+      introduced: new Map(), identity: new Map(),
+      tileHashes: new Map(), opaqueStills: new Set(), realStills: new Set(),
+      header: {}, sentScroll: [0, 0], pageScroll: "[0,0]",
+      hasOpaque: true, scrollTilesPending: false, movedAt: 0, scrollInputAt: 0, scrollInputSlot: 0,
+    };
+    const host = {
+      protection: "p1", generation: 1, browser,
+      tabs: new Map([["t1", tab]]), scales: new Map([["t1", 1]]),
+      pageSize: () => ({ width: 1280, height: 800 }),
+      layoutRevision: () => 0,
+      displays: new Map(),
+    };
+    const service = { host, streams: new Map([["s1", stream]]), require: () => stream };
+    const mirror = new Mirror2(service);
+    mirror.world = async () => world;
+    mirror.syncScriptFonts = async () => false;
+    mirror.regions = { record() {}, revalidateStreamLeases() {}, endDirectLeases() {} };
+    mirror.frames.attach = async () => { attachCalls++; return { records: [], ops: [], sheetOps: [], opaque: [], resources: [] }; };
+    mirror.frames.drain = async () => { drainCalls++; return { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false }; };
+    mirror.tiles = async (_w, _t, _s, _reset, still, _noOpaque, force) => { tilesStillArgs.push({ still, force }); return []; };
+    return { mirror, stream };
+  };
+
+  // 1) During scrollBurst: foreign iframes added in processDelta are deferred to deferredFrames (0 attach calls) and scrollStill does NOT force tiles.
+  {
+    const { mirror, stream } = makeFixture();
+    stream.scrollInputAt = Date.now();
+    stream.scrollTilesPending = true;
+    stream.movedAt = Date.now() - 500; // SETTLE_MS elapsed, but still inside scrollBurst!
+    mirror.evaluate = async (_w, expr) => {
+      if (expr.includes(".drain(")) {
+        return {
+          ops: [{
+            op: "children", id: "n1", children: ["n30"],
+            nodes: [{ id: "n30", parent: "n1", kind: "frame", foreign: true, size: [400, 300] }],
+          }],
+          resources: [], sheets: [], changed: [], scroll: [0, 0],
+          focused: null, focus_visible: false, selection: null, fragment: null,
+          font_failures: [], snapshot_complete: true, opaque: true, loaded: 0,
+        };
+      }
+      return {};
+    };
+    await mirror.build(stream, { subscription_id: "s1", after_sequence: 1, generation: 1 }, "scope", Date.now() + 5000);
+    assert.equal(attachCalls, 0, "scrollBurst delta must defer foreign iframes instead of calling frames.attach()");
+    assert.equal(stream.deferredFrames.has("n30"), true, "deferred foreign iframe queued in deferredFrames");
+    assert.equal(stream.scrollRebalancePending, true, "scrollRebalancePending armed for post-burst rebalance");
+    assert.equal(tilesStillArgs[0].still, false, "scrollBurst must not run tiles() even when scrollTilesDue is true");
+    assert.equal(tilesStillArgs[0].force, false, "scrollStill must stay false during scrollBurst");
+  }
+
+  // 2) After scrollBurst (> 250 ms), a scrollPacket (scrollY moved) still skips frames.drain().
+  {
+    const { mirror, stream } = makeFixture();
+    stream.scrollInputAt = Date.now() - 350; // scrollBurst expired
+    mirror.evaluate = async (_w, expr) => {
+      if (expr.includes(".drain(")) {
+        return {
+          ops: [], resources: [], sheets: [], changed: [], scroll: [0, 420],
+          focused: null, focus_visible: false, selection: null, fragment: null,
+          font_failures: [], snapshot_complete: true, opaque: false, loaded: 0,
+        };
+      }
+      return {};
+    };
+    await mirror.build(stream, { subscription_id: "s1", after_sequence: 1, generation: 1 }, "scope", Date.now() + 5000);
+    assert.equal(drainCalls, 0, "scrollPacket (scrollY moved) skips frames.drain() even after 250ms scrollBurst");
+  }
+
+  // 3) Review P2: 8 visible delta frames outside burst mount <= 4 in packet 1 (no same-packet rebalance);
+  //    the remaining 4 mount only on the next credit's rebalance.
+  {
+    const tab = { tab_id: "t1", target_id: "T1", document_id: "D1", url: "https://www.figma.com/" };
+    const browser = {
+      documentIdsByTarget: new Map([["T1", "D1"]]),
+      sessionsByTarget: new Map([["T1", "S1"]]),
+      connection: { isOpen: () => true, send: async () => ({}) },
+    };
+    const world = { ref: "m", connection: browser.connection, sessionId: "S1", contextId: 1, frame: { id: "F1", loaderId: "D1", url: tab.url } };
+    const ids = ["n40", "n41", "n42", "n43", "n44", "n45", "n46", "n47"];
+    const rects = Object.fromEntries(ids.map((id, i) => [id, [(i % 4) * 200, Math.floor(i / 4) * 200, 180, 160]]));
+    const stream = {
+      id: "s1", wire: 2, tab_id: "t1", generation: 1, issued: 1, acked: 1, resetAt: 1,
+      document_id: "D1", policy: "p1", layoutKey: "1280x800#0", fallback: null,
+      world, frames: new Map(), frameSlots: new Map(), frameSlot: 0, deferredFrames: new Map(),
+      resources: new Map(), ownScrolls: new Map(), attrSequence: new Map(),
+      introduced: new Map(), identity: new Map(),
+      tileHashes: new Map(), opaqueStills: new Set(), realStills: new Set(),
+      header: {}, sentScroll: [0, 0], pageScroll: "[0,0]",
+      hasOpaque: false, scrollTilesPending: false, movedAt: 0, scrollInputAt: 0, scrollInputSlot: 0,
+    };
+    const host = {
+      protection: "p1", generation: 1, browser,
+      tabs: new Map([["t1", tab]]), scales: new Map([["t1", 1]]),
+      pageSize: () => ({ width: 1280, height: 800 }),
+      layoutRevision: () => 0,
+      displays: new Map(),
+    };
+    const service = { host, streams: new Map([["s1", stream]]), require: () => stream };
+    const mirror = new Mirror2(service);
+    mirror.world = async () => world;
+    mirror.syncScriptFonts = async () => false;
+    mirror.regions = { record() {}, revalidateStreamLeases() {}, endDirectLeases() {} };
+    mirror.tiles = async () => [];
+    mirror.frames.owners = async () => new Map(ids.map((id, i) => [id, { id: `f-${i}`, url: `https://embed.example/${i}` }]));
+    mirror.frames.mount = async (_host, _hostSlot, s, owner, frame, _p, _t, _d, _hb, releaseSlot) => {
+      releaseSlot?.();
+      const slot = ++s.frameSlot;
+      s.frames.set(owner, { slot, owner, child: { frame }, hostSlot: 0, depth: 1 });
+      s.deferredFrames?.delete(owner);
+      return { records: [{ id: `n${slot * 1e6 + 1}`, parent: owner, kind: "document" }], ops: [], sheetOps: [], resources: [] };
+    };
+    mirror.frames.drain = async () => ({ ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false });
+    let drainIdx = 0;
+    mirror.evaluate = async (_w, expr) => {
+      if (expr.includes(".frameRects(")) return rects;
+      if (expr.includes(".drain(")) {
+        drainIdx++;
+        if (drainIdx === 1) {
+          return {
+            ops: [{ op: "children", id: "n1", children: ids, nodes: ids.map(id => ({ id, parent: "n1", kind: "frame", foreign: true, size: [180, 160] })) }],
+            resources: [], sheets: [], changed: [], scroll: [0, 0],
+            focused: null, focus_visible: false, selection: null, fragment: null,
+            font_failures: [], snapshot_complete: true, opaque: false, loaded: 0,
+          };
+        }
+        return {
+          ops: [], resources: [], sheets: [], changed: [], scroll: [0, 0],
+          focused: null, focus_visible: false, selection: null, fragment: null,
+          font_failures: [], snapshot_complete: true, opaque: false, loaded: 0,
+        };
+      }
+      return {};
+    };
+    await mirror.build(stream, { subscription_id: "s1", after_sequence: 1, generation: 1 }, "scope", Date.now() + 5000);
+    assert.equal(stream.frames.size, 4, "first processDelta packet must mount <= 4 frames and defer rebalance to next credit");
+    assert.equal(stream.deferredFrames.size, 4, "remaining 4 frames stay deferred until next credit");
+    assert.equal(stream.scrollRebalancePending, true, "scrollRebalancePending stays armed for next credit");
+
+    stream.acked = stream.issued;
+    await mirror.build(stream, { subscription_id: "s1", after_sequence: stream.issued, generation: 1 }, "scope", Date.now() + 5000);
+    assert.equal(stream.frames.size, 8, "next credit rebalance mounts remaining 4 frames");
+    assert.equal(stream.deferredFrames.size, 0, "all deferred frames mounted");
+  }
 });

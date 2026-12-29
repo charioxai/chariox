@@ -10813,6 +10813,8 @@ test('join 2961+3058+2963: scroll packet ships before frames.rebalance, runs rig
   stream.pageScroll = '[0,0]';
   stream.lastScrollPos = [0, 0];
   stream.deferredFrames = new Map([['n10', { hostSlot: 0, depth: 1 }], ['n11', { hostSlot: 0, depth: 1 }]]);
+  stream.introduced = new Map();
+  stream.identity = new Map();
   stream.header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
   mirror.service.streams.set(stream.id, stream);
   mirror.world = async () => world;
@@ -10832,9 +10834,9 @@ test('join 2961+3058+2963: scroll packet ships before frames.rebalance, runs rig
     drain: async () => ({ ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false }),
     project: (_, source) => source,
     opaqueBoxes: async () => [],
-    rebalance: async (s) => {
+    rebalance: async (s, _policy, _tab, _holdBulk, exclude) => {
       rebalanceCalls++;
-      const next = [...s.deferredFrames.keys()][0];
+      const next = [...s.deferredFrames.keys()].find(id => !exclude?.has(id));
       if (next) s.deferredFrames.delete(next);
       return {
         ops: next ? [{ op: 'text', id: next, text: 'mounted' }] : [],
@@ -10911,4 +10913,51 @@ test('join 2961+3058+2963: scroll packet ships before frames.rebalance, runs rig
   assert.equal(rebalanceCalls, 2, 'continuous scrolling past SCROLL_ECHO_MS (400 ms) must run rebalance instead of starving');
   assert.equal(pkt3.ops.some(op => op.id === 'n11'), true, 'remaining deferred frame n11 mounts once anti-starvation cap expires');
   assert.equal(wakes, 0, 'no wake loop during continuous-scroll rebalance');
+
+  // 4. Lazy-loading continuous scroll: adding a new foreign frame during scrollBurst starts the deadline,
+  // and once SCROLL_ECHO_MS (400 ms) expires, a subsequent delta adding another foreign frame still rebalances
+  // the earlier queued frame while keeping the newly added frame deferred with a fresh deadline.
+  stream.scrollInputAt = Date.now();
+  stream.scrollRebalancePending = false;
+  stream.scrollRebalanceDeferredSince = 0;
+  deltaToReturn = {
+    snapshot_complete: true,
+    ops: [{ op: 'children', id: 'n1', children: ['n20'], nodes: [{ id: 'n20', parent: 'n1', kind: 'frame', tag: 'iframe', foreign: true, size: [400, 300] }] }],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 1200],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  const pkt4 = await mirror.next(stream, { subscription_id: 's-join-reb', generation: 1, after_sequence: pkt3.sequence, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 2, 'initial burst-deferred foreign frame n20 does not rebalance in same packet');
+  assert.equal(stream.deferredFrames.has('n20'), true);
+  assert.ok(stream.scrollRebalanceDeferredSince > 0, 'deferring a foreign frame during scrollBurst starts the anti-starvation deadline');
+
+  stream.scrollInputAt = Date.now();
+  stream.scrollRebalanceDeferredSince = Date.now() - 450;
+  deltaToReturn = {
+    snapshot_complete: true,
+    ops: [{ op: 'children', id: 'n1', children: ['n20', 'n21'], nodes: [{ id: 'n21', parent: 'n1', kind: 'frame', tag: 'iframe', foreign: true, size: [400, 300] }] }],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 1500],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  const pkt5 = await mirror.next(stream, { subscription_id: 's-join-reb', generation: 1, after_sequence: pkt4.sequence, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 3, 'expired deadline rebalances earlier frame n20 even when delta adds lazy frame n21');
+  assert.equal(pkt5.ops.some(op => op.id === 'n20' && op.text === 'mounted'), true, 'earlier deferred frame n20 mounts on expired deadline');
+  assert.equal(pkt5.ops.some(op => op.id === 'n21' && op.text === 'mounted'), false, 'newly added frame n21 stays deferred in this packet');
+  assert.equal(stream.deferredFrames.has('n21'), true, 'newly added frame n21 remains queued for follow-up rebalance');
+  assert.equal(stream.scrollRebalancePending, true, 'scrollRebalancePending stays armed for n21');
+  assert.ok(stream.scrollRebalanceDeferredSince >= Date.now() - 100, 'n21 gets a fresh anti-starvation deadline');
 });

@@ -1828,6 +1828,7 @@ export class Mirror2 {
         }
       }
       let deltaOwners = null;
+      const newlyDeferred = new Set();
       const getDeltaOwners = () => deltaOwners ??= this.frames.owners(world);
       for (const op of delta.ops) {
         if (op.op === 'scroll') {
@@ -1844,11 +1845,21 @@ export class Mirror2 {
           const foreign = op.nodes.filter(r => r.foreign);
           const zeroArea = foreign.filter(r => Array.isArray(r.size) && (r.size[0] <= 0 || r.size[1] <= 0)).map(r => r.id);
           const visible = foreign.filter(r => !(Array.isArray(r.size) && (r.size[0] <= 0 || r.size[1] <= 0))).map(r => r.id);
-          const frames = await this.frames.attach(world, stream, visible, maskPolicy(stream, policy), tab, 0, 1, holdBulk, getDeltaOwners);
-          this.opaque(op.nodes, [...frames.opaque, ...zeroArea]);
-          ops.push({ ...op, nodes: [...op.nodes, ...frames.records] }, ...frames.ops);
-          if (frames.sheetOps?.length) childSheets.push(...frames.sheetOps);
-          resources.push(...(frames.resources ?? []));
+          if (visible.length && (this.scrollBurst(stream) || this.inputBurst(stream) || holdBulk)) {
+            const deferred = stream.deferredFrames ??= new Map();
+            for (const id of visible) { deferred.set(id, { hostSlot: 0, depth: 1, pendingPublish: true }); newlyDeferred.add(id); }
+            stream.scrollRebalancePending = true;
+            this.opaque(op.nodes, zeroArea);
+            ops.push(op);
+          } else {
+            const frames = await this.frames.attach(world, stream, visible, maskPolicy(stream, policy), tab, 0, 1, holdBulk, getDeltaOwners, { deferOffscreen: true, maxAttach: 4 });
+            if (frames.deferredIds?.length) for (const id of frames.deferredIds) newlyDeferred.add(id);
+            else if (frames.deferred) for (const id of visible) if (stream.deferredFrames?.has(id)) newlyDeferred.add(id);
+            this.opaque(op.nodes, [...frames.opaque, ...zeroArea]);
+            ops.push({ ...op, nodes: [...op.nodes, ...frames.records] }, ...frames.ops);
+            if (frames.sheetOps?.length) childSheets.push(...frames.sheetOps);
+            resources.push(...(frames.resources ?? []));
+          }
         } else ops.push(op);
       }
       const scrollPacket = scrolled || ops.some(op => op.op === 'scroll');
@@ -1856,27 +1867,37 @@ export class Mirror2 {
       let rebalanced = null;
       if (stream.deferredFrames?.size > 0 && typeof this.frames.rebalance === 'function' && stream.scrollRebalancePending) {
         const rebalanceNow = Date.now();
-        // Let the scroll-answer packet ship first; run deferred-frame rebalance after the burst
-        // (matching skipChildDrain), bounded by SCROLL_ECHO_MS so continuous scrolling never starves.
-        const deferRebalance = !this.rebalanceCapExpired(stream, rebalanceNow)
-          && (scrollPacket || this.rebalanceDeferred(stream, ops.length, rebalanceNow));
+        // Let the scroll-answer packet (and any packet that already deferred/capped delta frames or held non-burst bulk)
+        // ship first; run deferred-frame rebalance on the next credit after the burst, bounded by SCROLL_ECHO_MS.
+        // If earlier deferred frames already hit SCROLL_ECHO_MS while a lazy-loading delta adds new foreign iframes,
+        // rebalance the earlier frames now while keeping this packet's newly added frames deferred.
+        const bulkHold = !this.bulkReady(stream) || this.sheetsDue(stream);
+        const deferredInPacket = newlyDeferred.size > 0;
+        const hasPriorDeferred = !deferredInPacket || [...stream.deferredFrames.keys()].some(id => !newlyDeferred.has(id));
+        const capExpired = this.rebalanceCapExpired(stream, rebalanceNow);
+        const deferRebalance = bulkHold
+          || (deferredInPacket && !(capExpired && hasPriorDeferred))
+          || (!capExpired && (scrollPacket || this.rebalanceDeferred(stream, ops.length, rebalanceNow)));
         if (deferRebalance) {
           if (!stream.scrollRebalanceDeferredSince) stream.scrollRebalanceDeferredSince = rebalanceNow;
         } else {
           stream.scrollRebalancePending = false;
           stream.scrollRebalanceDeferredSince = 0;
-          rebalanced = await this.frames.rebalance(stream, maskPolicy(stream, policy), tab, holdBulk);
+          const exclude = deferredInPacket ? newlyDeferred : undefined;
+          rebalanced = await this.frames.rebalance(stream, maskPolicy(stream, policy), tab, holdBulk, exclude);
           if (rebalanced.ops?.length) ops.push(...rebalanced.ops);
           if (rebalanced.sheetOps?.length) childSheets.push(...rebalanced.sheetOps);
           if (rebalanced.resources?.length) resources.push(...rebalanced.resources);
           if (rebalanced.opaqueGrew) { stream.tilesPending = true; stream.tilesAt = 0; }
-          if (rebalanced.morePending && stream.deferredFrames?.size > 0 && (rebalanced.ops?.length > 0)) {
+          const excludedRemaining = Boolean(exclude && [...exclude].some(id => stream.deferredFrames?.has(id)));
+          if ((rebalanced.morePending && stream.deferredFrames?.size > 0 && (rebalanced.ops?.length > 0)) || excludedRemaining) {
             stream.scrollRebalancePending = true;
+            if (excludedRemaining) stream.scrollRebalanceDeferredSince = rebalanceNow;
           }
         }
       }
       const handed = stream.handed === true; stream.handed = true;
-      const skipChildDrain = (this.scrollBurst(stream) && (stream.scrollInputSlot ?? 0) === 0) || (ops.length > 0 && (this.inputBurst(stream) || this.scrollBurst(stream)));
+      const skipChildDrain = scrollPacket || (this.scrollBurst(stream) && (stream.scrollInputSlot ?? 0) === 0) || (ops.length > 0 && (this.inputBurst(stream) || this.scrollBurst(stream)));
       const children = skipChildDrain ? { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false } : await this.frames.drain(stream, maskPolicy(stream, policy), tab, holdBulk);
       stream.handed = handed || Boolean(rebalanced?.ops?.length) || this.carriesChange(children) || children.sheetOps?.length > 0;
       const childOps = children.ops.filter(op => !(op.op === 'scroll' && stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)));
@@ -2129,9 +2150,9 @@ export class Mirror2 {
       }
       if (opaqueCount !== null) stream.opaqueCount = opaqueCount;
     }
-    const scrollStill = !reset && !sized && !fallback && (quietDom || (!this.recentInput(stream) && !this.recentScrollInput(stream))) && this.scrollTilesDue(stream);
+    const scrollStill = !reset && !sized && !fallback && !this.scrollBurst(stream) && !this.inputBurst(stream) && (quietDom || (!this.recentInput(stream) && !this.recentScrollInput(stream))) && this.scrollTilesDue(stream);
     const dueStill = !reset && !sized && !fallback && !this.recentInput(stream) && !this.recentScrollInput(stream) && this.tilesDue(stream);
-    const still = reset || sized || inputStill || scrollStill || dueStill || (quietDom && !this.recentInput(stream) && !this.scrollingTiles(stream));
+    const still = reset || sized || inputStill || scrollStill || dueStill || (quietDom && !this.recentInput(stream) && !this.scrollBurst(stream) && !this.scrollingTiles(stream));
     assertLiveStream();
     if (!fallback && !leavingSource) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill);
     mark('tiles');
