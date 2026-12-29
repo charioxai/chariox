@@ -755,7 +755,7 @@ test("row 2448: cold-starting an Assistant prompt marks navigator.assistants wor
     const link = links.get("k1")!.at(-1)!
     link.answer = request => {
       if ("GetRoomListSnapshot" in request) return reply({ ...snapshot([]), assistants: [idleAssistant] })
-      if ("AttachToSession" in request) return { SessionAttached: { attachment: { id: "att-1" } } }
+      if ("AttachSessionView" in request) return { SessionViewAttached: { attachment: { id: "att-1", session_id: "hidden-room-1" } } }
       if ("SubmitPrompt" in request) return new Promise(resolve => { releaseSubmit = resolve })
       return {}
     }
@@ -785,13 +785,13 @@ test("row 2448: cold-starting an Assistant prompt marks navigator.assistants wor
     )
     assert.equal(totals().working, 1, "Start totals must count a starting Assistant as 1 working within one second")
 
-    releaseSubmit!({ PromptSubmitted: { outcome: { prompt: { id: "p-1" } } } })
+    releaseSubmit!({ PromptSubmitted: { session_id: "hidden-room-1", outcome: { Started: { prompt: { id: "p-1" } } } } })
     await submitPromise
     await settle()
     assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "idle")
     assert.equal(totals().working, 0)
   } finally {
-    if (releaseSubmit) (releaseSubmit as (value: unknown) => void)({ PromptSubmitted: { outcome: { prompt: { id: "p-1" } } } })
+    if (releaseSubmit) (releaseSubmit as (value: unknown) => void)({ PromptSubmitted: { session_id: "hidden-room-1", outcome: { Started: { prompt: { id: "p-1" } } } } })
     await settle()
     await navigator.close()
   }

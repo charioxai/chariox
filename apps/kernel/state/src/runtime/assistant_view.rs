@@ -130,7 +130,7 @@ mod tests {
         let pane_status = RuntimeInteraction::new(
             "pane-status-1",
             "agent-asst",
-            RuntimeInteractionKind::Confirmation,
+            RuntimeInteractionKind::Choice,
             RuntimeInteractionLevel::Info,
             Some("Status".into()),
             "Background status only",
@@ -150,7 +150,7 @@ mod tests {
         let card = RuntimeInteraction::new(
             "card-1",
             "agent-asst",
-            RuntimeInteractionKind::Confirmation,
+            RuntimeInteractionKind::Choice,
             RuntimeInteractionLevel::Warning,
             Some("Approve?".into()),
             "Need your answer",
