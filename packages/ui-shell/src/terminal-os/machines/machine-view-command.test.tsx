@@ -260,7 +260,7 @@ test("row 2970: phone computer detail sheet shows each instance's short kernel i
     detail: button.querySelector("small")?.textContent ?? "",
   }))
   assert.deepEqual(childRows, [
-    { label: "round-m3", detail: "fb336986" },
-    { label: "round-m3", detail: "1ee727d4" },
+    { label: "round-m3 (6986)", detail: "fb336986" },
+    { label: "round-m3 (27D4)", detail: "1ee727d4" },
   ])
 })

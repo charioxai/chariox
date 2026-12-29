@@ -726,11 +726,11 @@ test("row 2346: two running machines on one computer given the same name are tol
   // sees only one machineId for "round-m3", and sends identical displayName/machineName "round-m3".
   const directory = new FakeDirectory()
   directory.entries = [
-    entry("kernel-fb336986", { displayName: "round-m3", issuer: "cloud", presence: "online", machineId: "m-b3", machineName: "round-m3" }),
-    entry("kernel-1ee727d4", { displayName: "round-m3", issuer: "cloud", presence: "online", machineId: "m-b3", machineName: "round-m3" }),
-    entry("kernel-aaaa1111", { displayName: "ns3042610", issuer: "cloud", presence: "online", machineId: "m-b3", machineName: "ns3042610" }),
-    entry("kernel-bbbb2222", { displayName: "ns3042610-2", issuer: "cloud", presence: "online", machineId: "m-b3", machineName: "ns3042610-2" }),
-    entry("kernel-dead9999", { displayName: "ns3042610", issuer: "cloud", presence: "offline", machineId: "m-b3", machineName: "ns3042610", lastSeenAt: 1000 }),
+    entry("kernel-fb336986", { displayName: "round-m3", issuer: "cloud", presence: "online", machineId: "m-workbox", machineName: "round-m3" }),
+    entry("kernel-1ee727d4", { displayName: "round-m3", issuer: "cloud", presence: "online", machineId: "m-workbox", machineName: "round-m3" }),
+    entry("kernel-aaaa1111", { displayName: "workbox", issuer: "cloud", presence: "online", machineId: "m-workbox", machineName: "workbox" }),
+    entry("kernel-bbbb2222", { displayName: "workbox-2", issuer: "cloud", presence: "online", machineId: "m-workbox", machineName: "workbox-2" }),
+    entry("kernel-dead9999", { displayName: "workbox", issuer: "cloud", presence: "offline", machineId: "m-workbox", machineName: "workbox", lastSeenAt: 1000 }),
     entry("kernel-c10020a7", { displayName: "box (20A7)", issuer: "cloud", presence: "online", machineId: "machine-000020a7", machineName: "box (20A7)" }),
     entry("kernel-c2009afb", { displayName: "box (9AFB)", issuer: "cloud", presence: "online", machineId: "machine-00009afb", machineName: "box (9AFB)" }),
   ]
@@ -754,8 +754,8 @@ test("row 2346: two running machines on one computer given the same name are tol
     const m3b = links.get("kernel-1ee727d4")!
     m3a.setStatus({ state: "ready", protocol: 1100, machineName: "round-m3" } as never)
     m3b.setStatus({ state: "ready", protocol: 1100, machineName: "round-m3" } as never)
-    links.get("kernel-aaaa1111")!.setStatus({ state: "ready", protocol: 1100, machineName: "ns3042610" } as never)
-    links.get("kernel-bbbb2222")!.setStatus({ state: "ready", protocol: 1100, machineName: "ns3042610" } as never)
+    links.get("kernel-aaaa1111")!.setStatus({ state: "ready", protocol: 1100, machineName: "workbox" } as never)
+    links.get("kernel-bbbb2222")!.setStatus({ state: "ready", protocol: 1100, machineName: "workbox" } as never)
     links.get("kernel-c10020a7")!.setStatus({ state: "ready", protocol: 1100, machineName: "box" } as never)
     links.get("kernel-c2009afb")!.setStatus({ state: "ready", protocol: 1100, machineName: "box" } as never)
     await settle()
@@ -767,16 +767,16 @@ test("row 2346: two running machines on one computer given the same name are tol
     assert.equal(navigator.kernels.get().byId["kernel-fb336986"]?.machineName, "round-m3")
     assert.equal(navigator.kernels.get().byId["kernel-1ee727d4"]?.machineName, "round-m3")
     // A name that exists once among running machines stands alone (offline sibling does not trigger a suffix).
-    assert.equal(navigator.kernels.get().byId["kernel-aaaa1111"]?.name, "ns3042610")
+    assert.equal(navigator.kernels.get().byId["kernel-aaaa1111"]?.name, "workbox")
     // "-2" and Cloud directory endings stay untouched.
-    assert.equal(navigator.kernels.get().byId["kernel-bbbb2222"]?.name, "ns3042610-2")
+    assert.equal(navigator.kernels.get().byId["kernel-bbbb2222"]?.name, "workbox-2")
     assert.equal(navigator.kernels.get().byId["kernel-c10020a7"]?.name, "box (20A7)")
     assert.equal(navigator.kernels.get().byId["kernel-c2009afb"]?.name, "box (9AFB)")
 
     // Re-emitting the same chosen alias on reconnect must not freeze a spurious rename override.
     m3b.emit({
       event: "relay_status_changed",
-      status: { daemon_id: "kernel-1ee727d4", machine_id: "m-b3", machine_alias: "round-m3", os_machine_name: "ns3042610", machine_name_chosen: true },
+      status: { daemon_id: "kernel-1ee727d4", machine_id: "m-workbox", machine_alias: "round-m3", os_machine_name: "workbox", machine_name_chosen: true },
     } as never)
     assert.equal(navigator.kernels.get().byId["kernel-1ee727d4"]?.name, "round-m3 (27D4)")
     assert.equal(navigator.kernels.get().byId["kernel-1ee727d4"]?.renamed, undefined)
@@ -784,7 +784,7 @@ test("row 2346: two running machines on one computer given the same name are tol
     // Renaming one sibling live to a unique name makes both stand alone immediately; stale directory must not revert it.
     m3b.emit({
       event: "relay_status_changed",
-      status: { daemon_id: "kernel-1ee727d4", machine_id: "m-b3", machine_alias: "round-m3-aux", os_machine_name: "ns3042610", machine_name_chosen: true },
+      status: { daemon_id: "kernel-1ee727d4", machine_id: "m-workbox", machine_alias: "round-m3-aux", os_machine_name: "workbox", machine_name_chosen: true },
     } as never)
     assert.equal(navigator.kernels.get().byId["kernel-fb336986"]?.name, "round-m3")
     assert.equal(navigator.kernels.get().byId["kernel-1ee727d4"]?.name, "round-m3-aux")
@@ -801,7 +801,7 @@ test("row 2346: two running machines on one computer given the same name are tol
     await settle()
     m3b.emit({
       event: "relay_status_changed",
-      status: { daemon_id: "kernel-1ee727d4", machine_id: "m-b3", machine_alias: "round-m3", os_machine_name: "ns3042610", machine_name_chosen: true },
+      status: { daemon_id: "kernel-1ee727d4", machine_id: "m-workbox", machine_alias: "round-m3", os_machine_name: "workbox", machine_name_chosen: true },
     } as never)
     assert.equal(navigator.kernels.get().byId["kernel-fb336986"]?.name, "round-m3 (6986)")
     assert.equal(navigator.kernels.get().byId["kernel-1ee727d4"]?.name, "round-m3 (27D4)")

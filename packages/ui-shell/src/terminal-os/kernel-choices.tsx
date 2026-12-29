@@ -18,7 +18,7 @@ import { KernelStatus } from "./kernel-status.js"
 import { MachineName, splitMachineName } from "./machine-name.js"
 import { KernelRestartButton } from "./kernel-restart-button.js"
 import { formatLocaleDateTime } from "./locale-format.js"
-import { siblingKernelTag } from "../ui/kernel-removal-copy.js"
+import { duplicateNameKernelTag } from "../ui/kernel-removal-copy.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
@@ -58,7 +58,7 @@ export const KernelRows = memo(function KernelRows({ kernels, selected, choose, 
     finally { setRemoving(ids => ids.filter(id => id !== kernel.id)) }
   }
   const rows = (items: readonly ListedKernel[]) => items.map(kernel => {
-    const tag = siblingKernelTag(kernel, items)
+    const tag = duplicateNameKernelTag(kernel, items)
     // The machine is the kernel's own name; it is only worth repeating when it says something else.
     const machine = kernel.machineName && kernel.machineName !== kernel.name && kernel.machineName !== splitMachineName(kernel.name).base ? kernel.machineName : null
     // A connected kernel is seen right now; "0m ago" would only repeat the green dot.

@@ -584,11 +584,18 @@ test("row 2346: narrow machine names keep bracketed short endings intact and tru
   assert.match(badgeHtml, /class="center-origin-head"[^>]*>.*class="center-origin-label">External process \(PID 58316\)<\/span><\/span>/)
 })
 
-test("row 2346: two same-named machines on one computer keep the same ending across agents list, Assistants, top bar, prompt bar, notices, and machine menu without changing Machines window names", async t => {
+test("row 2346: two same-named machines on one computer keep the same ending across every surface, omit duplicate menu subtitles, and preserve phone bracket spacing", async t => {
   animationFrames(t)
+  const { phoneWorkSheetStyles } = await import("./phone-work-sheet-styles.js")
+  const { phoneServiceStyles } = await import("./phone-service-styles.js")
+  assert.match(phoneWorkSheetStyles, /\.agent-option-choice span:not\(\.machine-name-suffix\)\s*\{\s*white-space:\s*normal/)
+  assert.match(phoneServiceStyles, /\.nav-row span:not\(\.machine-name-suffix\)/)
+
   const entries: KernelEntry[] = [
-    { kernelId: "kernel-fb336986" as KernelId, displayName: "round-m3", machineId: "m-b3", machineName: "round-m3", issuer: "cloud", presence: "online" },
-    { kernelId: "kernel-1ee727d4" as KernelId, displayName: "round-m3", machineId: "m-b3", machineName: "round-m3", issuer: "cloud", presence: "online" },
+    { kernelId: "kernel-fb336986" as KernelId, displayName: "round-m3", machineId: "m-workbox", machineName: "round-m3", issuer: "cloud", presence: "online" },
+    { kernelId: "kernel-1ee727d4" as KernelId, displayName: "round-m3", machineId: "m-workbox", machineName: "round-m3", issuer: "cloud", presence: "online" },
+    { kernelId: "kernel-aaaa1111" as KernelId, displayName: "workbox", machineId: "m-workbox", machineName: "workbox", issuer: "cloud", presence: "online" },
+    { kernelId: "kernel-bbbb2222" as KernelId, displayName: "workbox-2", machineId: "m-workbox", machineName: "workbox-2", issuer: "cloud", presence: "online" },
   ]
   const directory: KernelDirectory = {
     list: async () => entries,
@@ -616,6 +623,8 @@ test("row 2346: two same-named machines on one computer keep the same ending acr
   await settle()
   links.get("kernel-fb336986")!.setStatus({ state: "ready", protocol: 1100, machineName: "round-m3" } as KernelLinkStatus)
   links.get("kernel-1ee727d4")!.setStatus({ state: "ready", protocol: 1100, machineName: "round-m3" } as KernelLinkStatus)
+  links.get("kernel-aaaa1111")!.setStatus({ state: "ready", protocol: 1100, machineName: "workbox" } as KernelLinkStatus)
+  links.get("kernel-bbbb2222")!.setStatus({ state: "ready", protocol: 1100, machineName: "workbox" } as KernelLinkStatus)
   await settle()
 
   const SameComputerHarness = () => {
@@ -658,15 +667,17 @@ test("row 2346: two same-named machines on one computer keep the same ending acr
   const topBar = hostEl.querySelector('[data-surface="top-bar"]')!.textContent ?? ""
   assert.ok(topBar.includes("round-m3 (27D4)"), `top bar expected round-m3 (27D4), got "${topBar}"`)
 
-  // Agents list, Assistants list & filter, prompt bar, notices, machine menu
+  // Machine menu: every row is already distinct by its name, so no redundant second-line short ID is shown.
   const menuRows = [...hostEl.querySelectorAll('[data-surface="machine-menu"] [data-settings-kernel]')].map(row => ({
     id: row.getAttribute("data-settings-kernel"),
     name: row.querySelector("[data-owner-view-row]")?.textContent ?? "",
     detail: row.querySelector(".kernel-choice-name small")?.textContent ?? "",
   }))
   assert.deepEqual(menuRows, [
-    { id: "kernel-1ee727d4", name: "round-m3 (27D4)", detail: "1ee727d4" },
-    { id: "kernel-fb336986", name: "round-m3 (6986)", detail: "fb336986" },
+    { id: "kernel-1ee727d4", name: "round-m3 (27D4)", detail: "" },
+    { id: "kernel-fb336986", name: "round-m3 (6986)", detail: "" },
+    { id: "kernel-aaaa1111", name: "workbox", detail: "" },
+    { id: "kernel-bbbb2222", name: "workbox-2", detail: "" },
   ])
   const assistantsText = hostEl.querySelector('[data-surface="assistants"]')!.textContent ?? ""
   const filterButton = hostEl.querySelector<HTMLButtonElement>('[data-surface="assistants"] [data-assistants-window-machine-filter]')
@@ -676,14 +687,19 @@ test("row 2346: two same-named machines on one computer keep the same ending acr
   const filterMenuText = document.body.querySelector('[role="menu"][aria-label="Assistant machine"]')?.textContent ?? ""
   assert.ok(filterMenuText.includes("round-m3 (27D4)"), `assistants filter expected round-m3 (27D4), got "${filterMenuText}"`)
   assert.ok(filterMenuText.includes("round-m3 (6986)"), `assistants filter expected round-m3 (6986), got "${filterMenuText}"`)
-  for (const [id, expected] of [["kernel-fb336986", "round-m3 (6986)"], ["kernel-1ee727d4", "round-m3 (27D4)"]] as const) {
+  for (const [id, expected] of [
+    ["kernel-fb336986", "round-m3 (6986)"],
+    ["kernel-1ee727d4", "round-m3 (27D4)"],
+    ["kernel-aaaa1111", "workbox"],
+    ["kernel-bbbb2222", "workbox-2"],
+  ] as const) {
     assert.equal(hostEl.querySelector(`[data-surface="agents-list"] [data-agent-machine="${id}"]`)?.textContent, expected)
     assert.ok(assistantsText.includes(expected), `assistants expected ${expected}, got "${assistantsText}"`)
     assert.ok((hostEl.querySelector(`[data-prompt-for="${id}"]`)?.textContent ?? "").includes(expected), `prompt bar expected ${expected}`)
     assert.ok((hostEl.querySelector(`[data-notice-machine="${id}"]`)?.textContent ?? "").includes(expected), `notices expected ${expected}`)
   }
 
-  // Machines window (the window that names computers): computer row and instance labels stay "round-m3" with short kernel IDs in detail.
+  // Machines window: computer row keeps "round-m3" unchanged, while each instance carries the same machine name as every other surface plus its short kernel ID.
   const computer = hostEl.querySelector('[data-surface="machines-window"] [data-computer-label]')
   assert.equal(computer?.getAttribute("data-computer-label"), "round-m3")
   const instances = [...hostEl.querySelectorAll('[data-surface="machines-window"] [data-instance-label]')].map(el => ({
@@ -691,7 +707,9 @@ test("row 2346: two same-named machines on one computer keep the same ending acr
     detail: el.getAttribute("data-instance-detail"),
   }))
   assert.deepEqual(instances, [
-    { label: "round-m3", detail: "1ee727d4" },
-    { label: "round-m3", detail: "fb336986" },
+    { label: "round-m3 (27D4)", detail: "1ee727d4" },
+    { label: "round-m3 (6986)", detail: "fb336986" },
+    { label: "workbox", detail: "aaaa1111" },
+    { label: "workbox-2", detail: "bbbb2222" },
   ])
 })

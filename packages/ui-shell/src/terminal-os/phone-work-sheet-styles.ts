@@ -80,7 +80,7 @@ export const phoneWorkSheetStyles = `
   .terminal-os [data-phone-sheet] [data-work-detail] .work-icon-action { min-width: var(--touch-target); }
   .terminal-os [data-phone-sheet] [data-work-detail] [data-action="edit-queued-prompt"] { width: auto; justify-items: start; }
   .terminal-os [data-phone-sheet] [data-work-detail] .work-actions .button-ghost.button-compact { min-width: var(--touch-target); justify-content: flex-start; padding-inline: 0 var(--density-pad-inline); border-inline-start-width: 0; }
-  .terminal-os [data-phone-sheet] .agent-option-choice span { white-space: normal; }
+  .terminal-os [data-phone-sheet] .agent-option-choice span:not(.machine-name-suffix) { white-space: normal; }
   /* The invite's access rights take the whole width, so their lines stay short and Create link stays in view. */
   .terminal-os [data-phone-sheet] [data-room-invite] .agent-option-choices { grid-column: 1 / -1; }
   /* Skip off-screen card layout/paint and drop multi-card shadows in phone overview sheets (Rooms/Workflows/Desks). */

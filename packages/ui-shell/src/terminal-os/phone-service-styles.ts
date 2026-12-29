@@ -67,7 +67,7 @@ export const phoneServiceStyles = `
   .terminal-os .shell .settings-shell .settings-kernel-inventory .settings-kernel-management-row .kernel-choice-name > small { white-space: normal; overflow: visible; text-overflow: clip; }
   .terminal-os .shell .settings-shell .settings-kernel-management-row.settings-app-row { flex-wrap: nowrap; }
   .terminal-os .shell .settings-shell .settings-kernel-management-row > button:not(:where(.settings-app-action)) { min-height: var(--density-row); padding-inline: calc(var(--density-pad-inline) + var(--density-pad-block)); }
-  .terminal-os .settings-shell :is(.settings-account-text,.nav-row span,.settings-window-section) { white-space: normal; overflow-wrap: anywhere; }
+  .terminal-os .settings-shell :is(.settings-account-text,.nav-row span:not(.machine-name-suffix),.settings-window-section) { white-space: normal; overflow-wrap: anywhere; }
   .terminal-os .shell .settings-shell .settings-account-top-agents { padding-left: var(--density-pad-inline); }
   .terminal-os .shell .settings-shell .settings-account-top-agent-name { flex-basis: 100%; white-space: normal; overflow-wrap: anywhere; }
   .terminal-os .shell .settings-shell .settings-account-top-agent-detail { margin-left: 0; text-align: left; }
