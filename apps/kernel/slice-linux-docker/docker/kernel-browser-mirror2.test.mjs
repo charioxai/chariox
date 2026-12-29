@@ -10469,3 +10469,136 @@ test('Row 2961: inner overflow-scrolling container moves rebalance deferred fram
   assert.equal(rebalanceCalls, 3, 'upward element scroll op must trigger deferred-frame rebalance on fixed-root page');
   assert.equal(stream.scrollDirY, -1, 'element scroll op moving up must record upward scrollDirY');
 });
+
+test('Row 2961 (#4891 review P2): children + scroll in same Mirror2.next drain at 16-slot capacity preserves newly deferred frame owners while still pruning removed owners', async () => {
+  const tab = { tab_id: 't1', target_id: 'T1', document_id: 'D1' };
+  const connection = { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) };
+  const host = {
+    generation: 1,
+    protection: { unknown: false, targets: [], values: [] },
+    pageSize: () => ({ width: 1280, height: 800 }),
+    scales: new Map([['t1', 1]]),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    displayTarget: async () => tab,
+    mirrorTarget: async () => tab,
+    browser: {
+      connection,
+      documentIdsByTarget: new Map([['T1', 'D1']]),
+      sessionsByTarget: new Map([['T1', 's1']]),
+    },
+    tabs: new Map([['t1', tab]]),
+    displays: new Map(),
+    sampleLane: () => ({ run: async (_k, fn) => fn() }),
+    save: async () => {},
+  };
+  const streams = new Map();
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams });
+  const stream = mirror.stream({ id: 's-cap', scope: 'scope', audience: 'owner', tab_id: 't1', policy: host.protection });
+  streams.set('s-cap', stream);
+  stream.document_id = 'D1';
+  stream.policy = host.protection;
+  stream.issued = 1;
+  stream.acked = 1;
+  stream.resetAt = 1;
+  stream.handed = true;
+  stream.sentScroll = [0, 0];
+  stream.pageScroll = '[0,0]';
+  stream.lastScrollPos = [0, 0];
+  stream.introduced = new Map();
+  stream.identity = new Map();
+  stream.header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+
+  const world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T1', loaderId: 'D1' } };
+  stream.world = world;
+  mirror.world = async () => world;
+  mirror.encode = async (_s, packet) => packet;
+  mirror.tiles = async () => [];
+  mirror.frames.drain = async () => ({ ops: [], resources: [], changed: [], sheetOps: [] });
+  mirror.frames.owners = async () => new Map([['n200', { id: 'frame-200' }]]);
+
+  // Seed 16 attached top-level frames (full MAX_FRAMES capacity) + initial regionRecords.
+  const initialNodes = [{ id: 'n1', parent: null, kind: 'element', tag: 'body' }];
+  for (let i = 1; i <= 16; i += 1) {
+    const id = `e${i}`;
+    initialNodes.push({ id, parent: 'n1', kind: 'frame', tag: 'iframe', size: [400, 300] });
+    const entry = { slot: i, owner: id, hostSlot: 0, depth: 1, child: { connection, sessionId: `cs-${i}`, ref: `c${i}`, frame: { id: `ef-${i}` } } };
+    stream.frames.set(id, entry);
+    stream.frameSlots.set(i, entry);
+  }
+  stream.frameSlot = 16;
+  mirror.regions.record(stream, { reset: true, nodes: initialNodes });
+
+  // One genuinely removed owner from an earlier packet (not in regionRecords, not pendingPublish): MUST be pruned.
+  stream.deferredFrames.set('n_removed', { hostSlot: 0, depth: 1 });
+
+  let mountedNewFrame = false;
+  mirror.frames.mount = async (_h, _hs, s, owner) => {
+    const slot = mirror.frames.nextSlot(s);
+    const entry = { slot, owner, hostSlot: 0, depth: 1, child: { connection, sessionId: 'cs-new', ref: 'cnew', frame: { id: 'frame-200' } } };
+    s.frames.set(owner, entry);
+    s.frameSlots.set(slot, entry);
+    s.deferredFrames.delete(owner);
+    mountedNewFrame = true;
+    return { records: [{ id: `n${slot * 1e9 + 1}`, parent: owner, kind: 'document' }], ops: [], sheetOps: [], resources: [] };
+  };
+
+  // All 16 attached frames are currently visible/near so none can be evicted; new n200 is far below viewport.
+  let currentRects = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`e${i + 1}`, [0, i * 40, 400, 300]]));
+  currentRects.n200 = [0, 3200, 400, 300];
+  mirror.frames.measureRects = async () => currentRects;
+
+  // Drain 1: root scroll AND children op introducing new cross-origin frame n200 in the SAME packet at 16-slot cap.
+  const drain1 = {
+    snapshot_complete: true,
+    ops: [{
+      op: 'children',
+      id: 'n1',
+      children: [...Array.from({ length: 16 }, (_, i) => `e${i + 1}`), 'n200'],
+      nodes: [{ id: 'n200', parent: 'n1', kind: 'frame', tag: 'iframe', foreign: true, size: [400, 300] }],
+    }],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 300],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('drain') || expr.includes('waitDrain')) return drain1;
+    if (expr.includes('.opaqueBoxes()')) return [{ id: 'n200', box: [0, 3200, 400, 300], foreign: true }];
+    return null;
+  };
+
+  await mirror.next(stream, { subscription_id: 's-cap', generation: 1, after_sequence: 1, wait_ms: 50 }, 'scope');
+  assert.equal(stream.deferredFrames.has('n_removed'), false, 'already-removed deferred owner must still be pruned');
+  assert.equal(stream.deferredFrames.has('n200'), true, 'newly deferred owner from current children+scroll drain must survive rebalance');
+  assert.equal(stream.deferredFrames.get('n200')?.pendingPublish, undefined, 'pendingPublish clears once regions.record publishes the packet');
+  assert.equal(stream.regionRecords.has('n200'), true, 'regions.record registers newly inserted n200');
+  const opaqueAfterDrain1 = await mirror.opaqueBoxes(world, stream, { width: 1280, height: 800 });
+  assert.equal(opaqueAfterDrain1.some(b => b.id === 'n200'), false, 'deferred frame owner n200 must stay excluded from opaqueBoxes');
+
+  // Drain 2: later scroll brings n200 into view while e1 is far off-screen -> n200 mounts on scroll!
+  currentRects = { ...currentRects, e1: [0, -3000, 400, 300], n200: [0, 100, 400, 300] };
+  const drain2 = {
+    snapshot_complete: true,
+    ops: [],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 3100],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  mirror.evaluate = async (_w, expr) => (expr.includes('drain') || expr.includes('waitDrain') ? drain2 : null);
+  await mirror.next(stream, { subscription_id: 's-cap', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
+  assert.equal(mountedNewFrame, true, 'surviving deferred owner n200 must mount when later scrolled into view');
+  assert.equal(stream.frames.has('n200'), true);
+
+  mirror.dispose(stream);
+});

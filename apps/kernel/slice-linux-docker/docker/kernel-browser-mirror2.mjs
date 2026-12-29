@@ -2172,6 +2172,9 @@ export class Mirror2 {
       if (wheelOps.length) packet.ops = [...(packet.ops ?? []), ...wheelOps];
     }
     this.regions.record(stream, packet);
+    if (stream.deferredFrames?.size) {
+      for (const meta of stream.deferredFrames.values()) if (meta?.pendingPublish) delete meta.pendingPublish;
+    }
     if (!reset && attrChangedIds.length) this.regions?.noteAttrNodes?.(stream, attrChangedIds, sequence);
     if (reset) stream.sheetRefs = new Set(stream.knownSheets ?? []);
     dedupeMirrorSheets(packet, stream.sheetRefs ??= new Set());

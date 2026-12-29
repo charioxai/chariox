@@ -237,7 +237,8 @@ export class MirrorFrames {
     }
     this.forget(stream, entry, { evicting: true });
     if (entry.hostSlot === 0) {
-      (stream.deferredFrames ??= new Map()).set(entry.owner, { hostSlot: entry.hostSlot, depth: entry.depth });
+      const pendingPublish = Boolean(stream.regionRecords && !stream.regionRecords.has(entry.owner));
+      (stream.deferredFrames ??= new Map()).set(entry.owner, { hostSlot: entry.hostSlot, depth: entry.depth, ...(pendingPublish ? { pendingPublish: true } : {}) });
     }
     ops.push({ op: 'children', id: entry.owner, children: [], nodes: [] });
   }
@@ -305,7 +306,7 @@ export class MirrorFrames {
     }
     for (const item of candidates) {
       if ((stream.frameSlot ?? 0) >= 999) {
-        if (hostSlot === 0) (stream.deferredFrames ??= new Map()).set(item.id, { hostSlot, depth });
+        if (hostSlot === 0) (stream.deferredFrames ??= new Map()).set(item.id, { hostSlot, depth, pendingPublish: true });
         else out.opaque.push(item.id);
         continue;
       }
@@ -324,7 +325,7 @@ export class MirrorFrames {
           if (victim) {
             this.evict(stream, victim.entry, out.ops);
           } else {
-            (stream.deferredFrames ??= new Map()).set(item.id, { hostSlot, depth });
+            (stream.deferredFrames ??= new Map()).set(item.id, { hostSlot, depth, pendingPublish: true });
             continue;
           }
         } else {
@@ -345,8 +346,8 @@ export class MirrorFrames {
   async rebalance(stream, policy, tab, holdBulk = false) {
     const out = { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false };
     if (!stream.deferredFrames?.size) return out;
-    for (const owner of [...stream.deferredFrames.keys()]) {
-      if (stream.frames.has(owner) || (stream.regionRecords && !stream.regionRecords.has(owner))) {
+    for (const [owner, meta] of [...stream.deferredFrames]) {
+      if (stream.frames.has(owner) || (!meta?.pendingPublish && stream.regionRecords && !stream.regionRecords.has(owner))) {
         stream.deferredFrames.delete(owner);
       }
     }
