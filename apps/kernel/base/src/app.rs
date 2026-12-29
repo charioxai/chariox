@@ -415,9 +415,9 @@ impl DaemonApp {
             });
         }
         let managed_context_outbound =
-            crate::managed_context::outbound_service::ManagedContextOutboundOperationStore::open(
+            crate::managed_context::outbound_service::ManagedContextOutboundOperationStore::open_for_startup(
                 managed_context_root.join("managed-context-outbound"),
-            )?;
+            );
         crate::logging::info_with_fields(
             "daemon.startup",
             "durable state store opened",
@@ -1590,5 +1590,56 @@ mod tests {
             subscription.subscription_id == subscription_id
                 && subscription.kind == "workflow.output.final"
         }));
+    }
+
+    #[test]
+    fn row2909_failed_outbound_cleanup_does_not_block_bootstrap_and_keeps_files() {
+        let state_dir = TestTempDir::new("row2909-outbound-cleanup");
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.state.path = Some(state_dir.join("state.db").display().to_string());
+        let outbound_root = config
+            .private_runtime_state_root()
+            .join("managed-context-outbound");
+        crate::managed_context::outbound_service::create_private_directory(&outbound_root)
+            .expect("create outbound root");
+        let unresolved = outbound_root.join("bad.entry");
+        std::fs::write(&unresolved, b"keep-old-artifact").expect("seed unresolved entry");
+
+        let _app = DaemonApp::bootstrap(config)
+            .expect("failed startup cleanup of old outgoing transfers must not block startup");
+        assert_eq!(
+            std::fs::read(&unresolved).expect("unresolved entry must remain untouched"),
+            b"keep-old-artifact"
+        );
+    }
+
+    #[test]
+    fn row2909_damaged_outbound_root_file_is_kept_beside_and_bootstrap_starts() {
+        let state_dir = TestTempDir::new("row2909-outbound-file");
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.state.path = Some(state_dir.join("state.db").display().to_string());
+        let outbound_root = config
+            .private_runtime_state_root()
+            .join("managed-context-outbound");
+        std::fs::write(&outbound_root, b"old-outbound-file").expect("seed blocking file");
+
+        let _app = DaemonApp::bootstrap(config)
+            .expect("blocking file at managed-context-outbound must not block startup");
+        assert!(outbound_root.is_dir(), "fresh outbound directory is ready");
+        let backups: Vec<_> = std::fs::read_dir(state_dir.path())
+            .expect("list state dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("managed-context-outbound.damaged-"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "old file must be kept beside");
+        assert_eq!(
+            std::fs::read(&backups[0]).expect("preserved old file"),
+            b"old-outbound-file"
+        );
     }
 }
