@@ -3171,6 +3171,7 @@ export class Mirror2 {
     }
     const scrollInputAt = stream.scrollInputAt ?? 0;
     if (!reset && !inputForced && scrollInputAt > 0 && Date.now() - scrollInputAt < SCROLL_SHOT_SETTLE_MS) {
+      stream.tilesAt = prevTilesAt;
       stream.tilesPending = true;
       stream.scrollTilesPending = true;
       stream.movedAt = Math.max(stream.movedAt ?? 0, scrollInputAt + SCROLL_SHOT_SETTLE_MS - SETTLE_MS);

@@ -10304,6 +10304,7 @@ test('Row 3075: pending region subscriptions and active wheel scrolling defer sl
   const duringScroll = await origTiles(world, tab, stream, false, true, false, true);
   assert.equal(duringScroll.length, 0);
   assert.equal(shots, 0, 'active wheel scroll must not lock sampleLane with a viewport screenshot fallback');
+  assert.equal(stream.tilesAt, 0, 'deferred active-scroll screenshot must restore prior tilesAt instead of stamping completion');
   assert.equal(stream.tilesPending, true);
   assert.equal(stream.scrollTilesPending, true);
   assert.equal(mirror.scrollingTiles(stream), true, 'deferred screenshot arms settle window so credits do not spin');
