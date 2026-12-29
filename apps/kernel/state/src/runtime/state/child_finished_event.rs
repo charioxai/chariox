@@ -146,7 +146,7 @@ impl KernelRuntimeState {
         {
             return Ok(None);
         }
-        let finished_at_ms = self
+        let settled_at_ms = self
             .owned
             .operational_history_store
             .load_prompt_settlement_event(&task.room_id, &task.agent_id, &task.prompt_id)?
@@ -155,8 +155,9 @@ impl KernelRuntimeState {
                     .metadata
                     .get(crate::history::PROMPT_SETTLED_AT_MS_METADATA_KEY)?
                     .as_u64()
-            })
-            .unwrap_or_else(crate::session::unix_epoch_ms);
+            });
+        // The wire clock starts at prompt settlement, including any subsequent wait.
+        let finished_at_ms = settled_at_ms.unwrap_or_else(crate::session::unix_epoch_ms);
         let delivered_at_ms = crate::session::unix_epoch_ms();
         let finish_to_inbox_ms = delivered_at_ms.saturating_sub(finished_at_ms);
         let event_answer = child_finished_answer(task, &outcome, deadline_reached, public_answer);
@@ -193,6 +194,13 @@ impl KernelRuntimeState {
             }),
         );
         self.owned.tell_work_going_on(task, &mut event.payload)?;
+        self.attach_late_finish_note(
+            task,
+            settled_at_ms,
+            delivered_at_ms,
+            public_answer,
+            &mut event.payload,
+        );
         event.urgent = true;
         self.child_end_told(task, told_claim, Some(event))?;
         crate::logging::info_with_fields(
@@ -219,6 +227,154 @@ impl KernelRuntimeState {
             parent.id().to_owned(),
         )))
     }
+
+    /// Row 777: when a `child_finished` notice arrives a minute or more after its turn ended,
+    /// record one plain line saying how long ago the turn ended and whether the agent has worked
+    /// on since. Joins with any existing Row 1892 takeover note so there is never a second line.
+    fn attach_late_finish_note(
+        &self,
+        task: &AgentTaskExecution,
+        settled_at_ms: Option<u64>,
+        delivered_at_ms: u64,
+        public_answer: Option<&serde_json::Value>,
+        payload: &mut serde_json::Value,
+    ) {
+        const LATE_CHILD_FINISH_MS: u64 = 60_000;
+        let answer_prompt_id = public_answer
+            .and_then(|answer| answer["prompt_id"].as_str())
+            .filter(|prompt| !prompt.is_empty())
+            .unwrap_or(&task.prompt_id);
+        let ended_at_ms = if answer_prompt_id == task.prompt_id {
+            settled_at_ms
+        } else {
+            self.owned
+                .operational_history_store
+                .load_prompt_settlement_event(&task.room_id, &task.agent_id, answer_prompt_id)
+                .ok()
+                .flatten()
+                .and_then(|event| {
+                    event
+                        .metadata
+                        .get(crate::history::PROMPT_SETTLED_AT_MS_METADATA_KEY)?
+                        .as_u64()
+                })
+        };
+        let Some(ended_at_ms) = ended_at_ms else {
+            return;
+        };
+        let lag_ms = delivered_at_ms.saturating_sub(ended_at_ms);
+        if lag_ms < LATE_CHILD_FINISH_MS {
+            return;
+        }
+        let ago = format_elapsed_ago(lag_ms);
+        let when = format_utc_timestamp(ended_at_ms);
+        // A later turn is a reading reference only. Failure to look it up must not block delivery.
+        let later_turn_id = self
+            .owned
+            .operational_history_store
+            .load_latest_agent_settlement_event(&task.room_id, &task.agent_id)
+            .ok()
+            .flatten()
+            .filter(|event| {
+                event
+                    .metadata
+                    .get(crate::history::PROMPT_SETTLED_AT_MS_METADATA_KEY)
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|time| time > ended_at_ms)
+            })
+            .and_then(|event| event.prompt_id)
+            .filter(|id| id != answer_prompt_id);
+        let active_other_prompt = self
+            .owned
+            .session_store
+            .get_session(&task.room_id)
+            .ok()
+            .and_then(|session| {
+                self.owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, &task.agent_id)
+            })
+            .is_some_and(|prompt| prompt.id() != answer_prompt_id);
+        // Do not use `other_tasks_unfinished` here: an older parked wait is not work after this turn.
+        let taken_over = payload
+            .get("continues_in_task")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| !id.is_empty());
+        let worked_since = later_turn_id.is_some() || active_other_prompt || taken_over;
+
+        if let Some(existing) = payload
+            .get("note")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+            .map(str::to_owned)
+        {
+            let lead = if worked_since {
+                format!("This turn ended {ago} ({when}); the agent has worked on since.")
+            } else {
+                format!("This turn ended {ago} ({when}).")
+            };
+            payload["note"] = format!("{lead} {existing}").into();
+            return;
+        }
+
+        let waited = super::agent_task_completion::resolved_by_receipts(task)
+            || matches!(
+                task.reason.as_str(),
+                ledger::EXPIRED_WAIT_DEADLINE_REASON
+                    | ledger::EXPIRED_WAIT_WATCH_GONE_REASON
+                    | ledger::EXPIRED_WAIT_DEADLINE_AND_WATCH_GONE_REASON
+            );
+        let mut line = format!("This turn ended {ago} ({when}).");
+        if waited {
+            line.push_str(" The task waited after this turn.");
+        }
+        if worked_since {
+            match later_turn_id {
+                Some(id) => line.push_str(&format!(
+                    " The agent has worked on since and may have a newer answer (read a later turn with chariox.history.turn: agent_ref: {}, turn_ref: {id}).",
+                    task.agent_id
+                )),
+                None => {
+                    line.push_str(" The agent has worked on since and may have a newer answer.");
+                }
+            }
+        }
+        payload["note"] = line.into();
+    }
+}
+
+fn format_elapsed_ago(elapsed_ms: u64) -> String {
+    let total_minutes = elapsed_ms / 60_000;
+    if total_minutes < 60 {
+        if total_minutes == 1 {
+            "1 minute ago".into()
+        } else {
+            format!("{total_minutes} minutes ago")
+        }
+    } else {
+        let hours = total_minutes / 60;
+        let mins = total_minutes % 60;
+        if mins == 0 {
+            if hours == 1 {
+                "1 hour ago".into()
+            } else {
+                format!("{hours} hours ago")
+            }
+        } else {
+            format!("{hours}h {mins}m ago")
+        }
+    }
+}
+
+fn format_utc_timestamp(at_ms: u64) -> String {
+    i64::try_from(at_ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map_or_else(
+            || format!("{at_ms} ms since the Unix epoch"),
+            |t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+        )
 }
 
 fn child_finished_answer(

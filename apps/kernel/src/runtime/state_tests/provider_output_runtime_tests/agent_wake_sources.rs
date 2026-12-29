@@ -25,6 +25,7 @@ mod peer_task_follow;
 mod recurring_after_turn;
 mod row1035_earlier_wakes;
 mod row1892_taken_over;
+mod row777_late_finish;
 mod row868_waits;
 mod stale_waits;
 mod timer_ack_through;

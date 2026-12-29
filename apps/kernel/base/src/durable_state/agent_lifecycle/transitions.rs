@@ -974,15 +974,12 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             t.revision += 1;
             save(tx, &t)?;
             if correction {
+                // Move outcome_turn_prompt_id onto the correction prompt first so any wait this
+                // turn handled stays open for the correction (row 1854), while unrelated settled
+                // waits close at this turn's end instead of waiting behind the correction (row 777).
                 super::settled_waits::handling_goes_on(tx, &t)?;
-            } else {
-                super::settled_waits::finish_agent_waits(
-                    tx,
-                    &t.room_id,
-                    &t.agent_id,
-                    &t.prompt_id,
-                )?;
             }
+            super::settled_waits::finish_agent_waits(tx, &t.room_id, &t.agent_id, &t.prompt_id)?;
             Ok(Outcome::Settled {
                 task: t,
                 correction,
