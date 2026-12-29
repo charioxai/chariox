@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { applyScrollbarRoom, nativeScrollbarStyle, NO_GUTTER, type Mirror2Gutter } from './browser-mirror2-scrollbar.js'
 import { forwardsDrag, pageDragPoint, pointerFocusTarget, type MirrorPageDrag } from './browser-mirror2-drag.js'
+import { needsCoveringCaret, resolveCaretPoint } from './browser-mirror2-caret.js'
 import { mirror2AbsentFont, Mirror2FontStyle, patchMirror2FontSheet, mirror2RenderedFontReady, mirror2DocumentFontsReady, mirror2FontsHold, mirror2FontsWithin, mirror2HandoverOverdue } from './browser-mirror2-fonts.js'
 import { Mirror2SheetCache } from './browser-mirror2-sheets.js'
 import { Mirror2FontCache } from './browser-mirror2-font-cache.js'
@@ -705,7 +706,7 @@ export class BrowserMirror2Renderer {
     owner.addEventListener('pointerdown', this.arrestWheelOnThumb, { capture: true, passive: true })
     owner.addEventListener('pointerup', this.releasePointer, { capture: true, passive: true })
     owner.addEventListener('pointercancel', this.releasePointer, { capture: true, passive: true })
-    owner.defaultView?.addEventListener('blur', this.releasePointer)
+    try { owner.defaultView?.addEventListener('blur', this.releasePointer) } catch { /* detached or cross-origin owner window */ }
   }
   async ready(): Promise<void> {
     await this.navigation.loaded
@@ -1977,20 +1978,10 @@ export class BrowserMirror2Renderer {
       : { kind: 'selection', anchor_id: first.id, anchor_offset: start, focus_id: last.id, focus_offset: end }
   }
   private caretPointAt(doc: Document, x: number, y: number): { node: Node; offset: number } | null {
-    const roots = this.docShadowRoots(doc)
-    const caretDoc = doc as Document & {
-      caretPositionFromPoint?: (x: number, y: number, options?: { shadowRoots?: ShadowRoot[] }) => { offsetNode: Node | null; offset: number } | null
-    }
-    const pos = roots.length ? caretDoc.caretPositionFromPoint?.(x, y, { shadowRoots: roots }) : caretDoc.caretPositionFromPoint?.(x, y)
-    let node: Node | null | undefined = pos?.offsetNode
-    let offset = pos?.offset ?? 0
-    if (!node) {
-      const range = doc.caretRangeFromPoint?.(x, y)
-      node = range?.startContainer
-      offset = range?.startOffset ?? 0
-    }
-    if (!node || !node.isConnected || this.isMaskedNode(node)) return null
-    return { node, offset }
+    return resolveCaretPoint(doc, x, y, this.docShadowRoots(doc), node => this.isMaskedNode(node))
+  }
+  private needsCoveringTextCaret(doc: Document, x: number, y: number): boolean {
+    return needsCoveringCaret(doc, x, y, this.docShadowRoots(doc), node => this.isMaskedNode(node))
   }
   private syncSelection(doc: Document | null, force = false): void {
     if (doc && this.kept.size > 0 && !this.materializeRequested && this.selectionNearDeferred(doc)) this.requestFullMirror()
@@ -2567,6 +2558,15 @@ export class BrowserMirror2Renderer {
       if (activePointerId !== null && pid === activePointerId && e.pointerType !== 'touch' && (e.buttons & 1) === 0) { finishPrimary(e); return }
       if (activePointerId !== null && pid === activePointerId && origin && (e.buttons & 1) && Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > dragSlop(e)) {
         dragged = true
+        if (!linkDragAnchor && !nativePress && e.pointerType === 'mouse' && !e.shiftKey && hit
+          && composedClosest(hit.el, 'a[href]')
+          && !composedClosest(hit.el, 'input,textarea,select,button,[contenteditable]:not([contenteditable="false"])')
+          && this.needsCoveringTextCaret(doc, e.clientX, e.clientY)) {
+          const sel = doc.getSelection()
+          linkDragAnchor = sel?.anchorNode?.nodeType === 3 && sel.anchorNode.isConnected && !this.isMaskedNode(sel.anchorNode)
+            ? { node: sel.anchorNode, offset: sel.anchorOffset }
+            : this.caretPointAt(doc, origin.x, origin.y)
+        }
         if (linkDragAnchor) extendLinkDragSelection(e)
       }
       hover(e, hit)
@@ -4608,7 +4608,7 @@ export class BrowserMirror2Renderer {
     owner.removeEventListener('pointerdown', this.arrestWheelOnThumb, true)
     owner.removeEventListener('pointerup', this.releasePointer, true)
     owner.removeEventListener('pointercancel', this.releasePointer, true)
-    owner.defaultView?.removeEventListener('blur', this.releasePointer)
+    try { owner.defaultView?.removeEventListener('blur', this.releasePointer) } catch { /* detached or cross-origin window during teardown */ }
     if(options?.preserveFrame) {this.navigation.preserve();return}
     this.doc = null
     for (const url of [...this.resources.values(), ...this.sprites.values()]) if (url.startsWith('blob:')) URL.revokeObjectURL(url)
