@@ -15,6 +15,7 @@ use syn::{Attribute, Expr, Fields, GenericArgument, Item, Lit, PathArguments, Ty
 #[derive(Clone, Debug, Default)]
 struct SerdeContainer {
     rename_all: Option<String>,
+    rename_all_fields: Option<String>,
     tag: Option<String>,
     content: Option<String>,
     untagged: bool,
@@ -928,8 +929,14 @@ fn collect_items(
                             }
                         }
                         Fields::Named(named) => {
-                            let fields =
-                                parse_named_fields(named, member.rename_all.as_deref(), false);
+                            let fields = parse_named_fields(
+                                named,
+                                member
+                                    .rename_all
+                                    .as_deref()
+                                    .or(container.rename_all_fields.as_deref()),
+                                false,
+                            );
                             RawVariantKind::Struct(fields, member.deny_unknown)
                         }
                     };
@@ -1147,6 +1154,14 @@ fn parse_container_attrs(attrs: &[Attribute]) -> SerdeContainer {
                     if let Ok(Expr::Lit(expr_lit)) = value.parse::<Expr>() {
                         if let Lit::Str(s) = expr_lit.lit {
                             out.rename_all = Some(s.value());
+                        }
+                    }
+                }
+            } else if meta.path.is_ident("rename_all_fields") {
+                if let Ok(value) = meta.value() {
+                    if let Ok(Expr::Lit(expr_lit)) = value.parse::<Expr>() {
+                        if let Lit::Str(s) = expr_lit.lit {
+                            out.rename_all_fields = Some(s.value());
                         }
                     }
                 }

@@ -399,6 +399,55 @@ mod tests {
         );
         assert!(!tool_reply.contains("AliasSession"), "{tool_reply}");
         assert!(tool_reply.chars().count() < 600, "{tool_reply}");
+
+        // 5. Mutating ops whose names end in a read noun (`set_policy`, `set_default`, `ensure_default`)
+        // must still emit read-only examples (`status` / `list`), never mutating examples.
+        let bad_set_policy = serde_json::json!({"Call": {"command": {"op": "set_policy"}}});
+        let err = serde_json::from_value::<LocalDaemonRequest>(bad_set_policy.clone()).unwrap_err();
+        let reply = message(DECODE_PREFIX, &err, Some(&bad_set_policy));
+        assert!(
+            reply.contains(r#"Example: {"Call":{"command":{"op":"status"}}}"#),
+            "{reply}"
+        );
+        assert!(reply.chars().count() < 600, "{reply}");
+
+        let bad_set_default = serde_json::json!({"Assistants": {"action": "set_default"}});
+        let err =
+            serde_json::from_value::<LocalDaemonRequest>(bad_set_default.clone()).unwrap_err();
+        let reply = message(DECODE_PREFIX, &err, Some(&bad_set_default));
+        assert!(
+            reply.contains(r#"Example: {"Assistants":{"action":"list"}}"#),
+            "{reply}"
+        );
+        assert!(reply.chars().count() < 600, "{reply}");
+
+        // 6. Enums using `#[serde(rename_all_fields = "camelCase")]` keep camelCase field names.
+        let bad_camel = serde_json::json!({
+            "StartManagedContextTransfer": {
+                "ownerManaged": {
+                    "target": {},
+                    "contextSelection": {
+                        "kernelContext": "empty",
+                        "developmentSetup": {"kind": "empty"},
+                        "eventConnections": {
+                            "kind": "selected",
+                            "connectionIds": 123
+                        }
+                    }
+                }
+            }
+        });
+        let err = serde_json::from_value::<LocalDaemonRequest>(bad_camel.clone()).unwrap_err();
+        let reply = message(DECODE_PREFIX, &err, Some(&bad_camel));
+        assert!(
+            !reply.contains("unknown field `connectionIds`"),
+            "camelCase field from rename_all_fields must be recognized: {reply}"
+        );
+        assert!(
+            !reply.contains("connection_ids"),
+            "rename_all_fields must not suggest snake_case: {reply}"
+        );
+        assert!(reply.chars().count() < 600, "{reply}");
     }
 
     #[test]

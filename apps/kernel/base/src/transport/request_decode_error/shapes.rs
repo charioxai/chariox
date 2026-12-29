@@ -1008,16 +1008,18 @@ fn is_safe_read_variant(v: &VariantDef) -> bool {
 }
 
 fn is_read_verb(lower: &str) -> bool {
-    const READ_TOKENS: &[&str] = &[
-        "status", "list", "get", "read", "history", "areas", "health", "state", "info", "catalog",
-        "summary", "search", "inspect", "query", "peek", "stat", "check", "snapshot", "settings",
-        "policy", "preview", "person", "default", "ping",
+    const READ_VERBS: &[&str] = &[
+        "list", "get", "read", "search", "inspect", "query", "peek", "stat", "check", "preview",
+        "describe", "fetch", "lookup", "find", "count", "ping",
     ];
-    READ_TOKENS.iter().any(|tok| {
-        lower == *tok
-            || lower.starts_with(&format!("{tok}_"))
-            || lower.ends_with(&format!("_{tok}"))
-    })
+    const READ_NOUNS: &[&str] = &[
+        "status", "history", "areas", "health", "state", "info", "catalog", "summary", "snapshot",
+        "settings", "policy", "person", "default",
+    ];
+    READ_NOUNS.contains(&lower)
+        || READ_VERBS
+            .iter()
+            .any(|tok| lower == *tok || lower.starts_with(&format!("{tok}_")))
 }
 
 fn has_sensitive_name(lower: &str) -> bool {
