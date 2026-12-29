@@ -10,6 +10,7 @@ import { Overlay } from "../overlay.js"
 import { Icon } from "../icon.js"
 import { SecretKeyInput } from "../secret-key-input.js"
 import { VaultUseEdit } from "./vault-use-edit.js"
+import { vaultUseDisplay } from "./vault-use-display.js"
 
 const activityColumns: readonly DataTableColumn<VaultActivity>[] = [
   { key: "at", label: "Time", width: "38%", numeric: true, sort: { value: event => event.at, defaultDirection: "descending" } },
@@ -67,10 +68,10 @@ export const VaultEntryDetail = memo(function VaultEntryDetail({ entry, model, k
     setDeleting(false)
     if (!outcome.ok) setNotice(outcome.message)
   }
-  const useText = entry.usage ?? (entry.hosts.join(", ") || "—")
+  const use = vaultUseDisplay(entry)
   return <div className="vault-entry-detail" data-vault-detail>
     <h2>{entry.name}</h2>
-    <dl><div><dt>Kind</dt><dd>{entry.kind === "Generated password" ? "Password" : entry.kind}{entry.editableUse && !changingUse ? <> <button type="button" className="button-inverted vault-change-use" data-vault-change-use disabled={busy || !connected} onClick={() => { reveal.release(); setChangingUse(true); setEditing(false); setNotice(null) }}>Change</button></> : null}</dd></div><div><dt>Use</dt><dd><span className="vault-use-value" data-vault-use-value title={useText !== "—" ? useText : undefined}>{useText}</span></dd></div>{entry.paymentCard ? <><div><dt>Card</dt><dd>{[`${entry.paymentCard.brand ? `${entry.paymentCard.brand} ` : ""}ending ${entry.paymentCard.last4}`, `${String(entry.paymentCard.expiryMonth).padStart(2, "0")}/${String(entry.paymentCard.expiryYear % 100).padStart(2, "0")}`, ...(entry.paymentCard.name ? [entry.paymentCard.name] : [])].join(" · ")}</dd></div></> : null}{!entry.ownerCreated ? <div><dt>Used by agents as</dt><dd>{entry.uses.join(", ") || "—"}</dd></div> : null}<div><dt>Created by</dt><dd>{[creator ?? "Owner", entry.provider].filter(Boolean).join(" · ")}</dd></div>{entry.roomId ? <div><dt>Project / Room</dt><dd>{context ? `${context.project.name} / ${context.room.title}` : entry.roomId}</dd></div> : null}{entry.createdAt !== null ? <div><dt>Created</dt><dd>{dateAndClockTime(entry.createdAt)}</dd></div> : null}{entry.updatedAt !== null && entry.updatedAt !== entry.createdAt ? <div><dt>Updated</dt><dd>{dateAndClockTime(entry.updatedAt)}</dd></div> : null}</dl>
+    <dl><div><dt>Kind</dt><dd>{entry.kind === "Generated password" ? "Password" : entry.kind}{entry.editableUse && !changingUse ? <> <button type="button" className="button-inverted vault-change-use" data-vault-change-use disabled={busy || !connected} onClick={() => { reveal.release(); setChangingUse(true); setEditing(false); setNotice(null) }}>Change</button></> : null}</dd></div><div><dt>Use</dt><dd><span className="vault-use-value" data-vault-use-value title={use.title}>{use.text}</span></dd></div>{entry.paymentCard ? <><div><dt>Card</dt><dd>{[`${entry.paymentCard.brand ? `${entry.paymentCard.brand} ` : ""}ending ${entry.paymentCard.last4}`, `${String(entry.paymentCard.expiryMonth).padStart(2, "0")}/${String(entry.paymentCard.expiryYear % 100).padStart(2, "0")}`, ...(entry.paymentCard.name ? [entry.paymentCard.name] : [])].join(" · ")}</dd></div></> : null}{!entry.ownerCreated ? <div><dt>Used by agents as</dt><dd>{entry.uses.join(", ") || "—"}</dd></div> : null}<div><dt>Created by</dt><dd>{[creator ?? "Owner", entry.provider].filter(Boolean).join(" · ")}</dd></div>{entry.roomId ? <div><dt>Project / Room</dt><dd>{context ? `${context.project.name} / ${context.room.title}` : entry.roomId}</dd></div> : null}{entry.createdAt !== null ? <div><dt>Created</dt><dd>{dateAndClockTime(entry.createdAt)}</dd></div> : null}{entry.updatedAt !== null && entry.updatedAt !== entry.createdAt ? <div><dt>Updated</dt><dd>{dateAndClockTime(entry.updatedAt)}</dd></div> : null}</dl>
     {changingUse ? <VaultUseEdit entry={entry} busy={busy} connected={connected} save={changeUse} cancel={() => setChangingUse(false)} /> : null}
     {(entry.vaultKey || entry.ownerCreated) && !entry.paymentCard && !entry.wifiSsid ? <>
       {reveal.visible && reveal.hasUsername && !editing ? <div className="vault-secret-line" data-vault-username-row>

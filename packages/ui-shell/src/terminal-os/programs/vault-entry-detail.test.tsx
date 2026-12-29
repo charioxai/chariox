@@ -6,7 +6,9 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { JSDOM } from "jsdom"
 import type { OutlineKernel, VaultEntriesModel, VaultEntry } from "@chariox/terminal-domain"
+import { vaultEntries, vaultUseBinding } from "@chariox/terminal-domain/vault"
 import { VaultEntryDetail } from "./vault-entry-detail.js"
+import { VaultSecretTable } from "./vault-secret-table.js"
 import { vaultStyles } from "./vault-styles.js"
 
 test("Row 1697: pressing Replace on a Vault entry offers Cancel beside Save and exits replace mode cleanly", async t => {
@@ -274,7 +276,7 @@ test("Row 2989: revealed Username row uses its own two-column track (field + nat
   )
 })
 
-test("row 2989: Vault Use address stays single-line with ellipsis and full host on hover (never breaks mid-word)", async t => {
+test("row 2989: Vault Use display hides only https://, keeps http:// visible, exposes full origin on hover, and never breaks mid-word", async t => {
   const dom = new JSDOM("<!doctype html><html><head></head><body><div class='terminal-os'><div id='app'></div></div></body></html>", { url: "https://chariox.test/", pretendToBeVisual: true })
   const win = dom.window as unknown as Window & typeof globalThis
   const doc = win.document
@@ -292,24 +294,65 @@ test("row 2989: Vault Use address stays single-line with ellipsis and full host 
   })
 
   const longHost = "very-long-subdomain-for-release-verification.portal.example.com"
-  const entry: VaultEntry = {
-    id: "cred-long-host",
-    name: "Demo Portal",
-    kind: "Password",
-    usage: longHost,
-    hosts: [longHost],
-    uses: ["browser"],
-    creator: null,
-    provider: null,
-    roomId: null,
-    createdAt: null,
-    updatedAt: null,
-    vaultKey: "k-demo",
-    ownerCreated: false,
-    commandVariable: null,
-    editableUse: null,
-    paymentCard: null,
-  }
+  const entries = vaultEntries({
+    CredentialsListed: {
+      credentials: [
+        {
+          id: "cred-https-long",
+          description: "Demo Portal",
+          source: { type: "vault", key: "k-demo" },
+          injection: { kind: "browser" },
+          allowed_uses: ["browser"],
+          allowed_hosts: [longHost],
+          metadata: { created_by_kind: "owner_password", use_binding: vaultUseBinding("Password", `https://${longHost}`) },
+        },
+        {
+          id: "cred-https-local",
+          description: "Local HTTPS",
+          source: { type: "vault", key: "k-https-local" },
+          injection: { kind: "browser" },
+          allowed_uses: ["browser"],
+          allowed_hosts: ["localhost:8080"],
+          metadata: { created_by_kind: "owner_password", use_binding: vaultUseBinding("Password", "https://localhost:8080") },
+        },
+        {
+          id: "cred-http-local",
+          description: "Local HTTP",
+          source: { type: "vault", key: "k-http-local" },
+          injection: { kind: "browser" },
+          allowed_uses: ["browser"],
+          allowed_hosts: ["localhost:8080"],
+          metadata: { created_by_kind: "owner_password", use_binding: vaultUseBinding("Password", "http://localhost:8080") },
+        },
+        {
+          id: "cred-env-https",
+          description: "Cloudflare Token",
+          source: { type: "vault", key: "k-cf" },
+          injection: { kind: "env" },
+          allowed_uses: ["command"],
+          allowed_hosts: [],
+          metadata: { created_by_kind: "owner_command", use_binding: vaultUseBinding("Command secret", "https://api.cloudflare.com", "CLOUDFLARE_API_TOKEN") },
+        },
+        {
+          id: "cred-stdin-http",
+          description: "Local Stdin",
+          source: { type: "vault", key: "k-stdin" },
+          injection: { kind: "stdin" },
+          allowed_uses: ["command"],
+          allowed_hosts: [],
+          metadata: { created_by_kind: "owner_command", use_binding: vaultUseBinding("Command secret", "http://127.0.0.1:8080") },
+        },
+      ],
+    },
+  })
+
+  // Stored VaultEntry.usage always retains the full canonical origin for downstream callers.
+  assert.equal(entries[0]!.usage, `https://${longHost}`)
+  assert.equal(entries[1]!.usage, "https://localhost:8080")
+  assert.equal(entries[2]!.usage, "http://localhost:8080")
+  assert.equal(entries[3]!.usage, "CLOUDFLARE_API_TOKEN for https://api.cloudflare.com")
+  assert.equal(entries[4]!.usage, "stdin for http://127.0.0.1:8080")
+
   const kernel = { projects: [] } as unknown as OutlineKernel
   const model = {
     reveal: async () => ({ ok: true as const, value: "pw", username: "user" }),
@@ -319,14 +362,37 @@ test("row 2989: Vault Use address stays single-line with ellipsis and full host 
     delete: async () => ({ ok: true as const }),
   } as unknown as VaultEntriesModel
 
-  await act(async () => root.render(<VaultEntryDetail entry={entry} model={model} kernel={kernel} busy={false} onLocked={() => {}} />))
+  await act(async () => root.render(<VaultEntryDetail entry={entries[0]!} model={model} kernel={kernel} busy={false} onLocked={() => {}} />))
   const useEl = doc.querySelector<HTMLElement>("[data-vault-use-value]")
   assert.ok(useEl, "detail Use value element rendered with data-vault-use-value")
   assert.equal(useEl.textContent, longHost)
-  assert.equal(useEl.getAttribute("title"), longHost, "full Use value exposed on hover")
+  assert.equal(useEl.getAttribute("title"), `https://${longHost}`, "full canonical origin exposed on hover")
   const cs = win.getComputedStyle(useEl)
   assert.equal(cs.whiteSpace, "nowrap", "detail Use value never wraps mid-word")
   assert.equal(cs.overflow, "hidden", "detail Use value clips overflow cleanly")
   assert.equal(cs.textOverflow, "ellipsis", "detail Use value ends with ellipsis when too long")
   assert.match(vaultStyles, /\[data-vault-table\]\s+\.vault-use-cell\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/, "table Use cell truncates with ellipsis instead of breaking mid-word")
+
+  await act(async () => root.render(<VaultEntryDetail entry={entries[2]!} model={model} kernel={kernel} busy={false} onLocked={() => {}} />))
+  const httpUseEl = doc.querySelector<HTMLElement>("[data-vault-use-value]")!
+  assert.equal(httpUseEl.textContent, "http://localhost:8080", "http:// stays visible in Vault detail")
+  assert.equal(httpUseEl.getAttribute("title"), "http://localhost:8080")
+
+  await act(async () => root.render(<VaultSecretTable entries={entries} kernel={kernel} expanded={null} choose={() => {}} detail={() => null} close={() => {}} />))
+  const cells = [...doc.querySelectorAll<HTMLElement>("td.vault-use-cell")]
+  assert.deepEqual(
+    cells.map(cell => [cell.textContent, cell.getAttribute("title")]),
+    [
+      [longHost, `https://${longHost}`],
+      ["localhost:8080", "https://localhost:8080"],
+      ["http://localhost:8080", "http://localhost:8080"],
+      ["CLOUDFLARE_API_TOKEN for api.cloudflare.com", "CLOUDFLARE_API_TOKEN for https://api.cloudflare.com"],
+      ["stdin for http://127.0.0.1:8080", "stdin for http://127.0.0.1:8080"],
+    ],
+  )
+  const phoneMetas = [...doc.querySelectorAll<HTMLElement>(".vault-phone-meta")]
+  assert.equal(phoneMetas[1]!.textContent, "Password · localhost:8080")
+  assert.equal(phoneMetas[1]!.getAttribute("title"), "https://localhost:8080")
+  assert.equal(phoneMetas[2]!.textContent, "Password · http://localhost:8080")
+  assert.equal(phoneMetas[2]!.getAttribute("title"), "http://localhost:8080")
 })
