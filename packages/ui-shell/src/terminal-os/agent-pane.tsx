@@ -122,6 +122,17 @@ export interface CarriedPaneView {
 }
 export { AgentDot }
 
+/** Whether an open turn's live clock/spinner should stay hidden: unreachable, inline-confirm-only, or an already-idle/settled agent (Row 2918). */
+export function shouldHideTurnClock(
+  agent: Pick<RoomAgent, "status" | "starting">,
+  options: { readonly stopping: boolean; readonly inlineConfirmOnly: boolean; readonly awaiting: string | undefined },
+): boolean {
+  if (agent.status === "unreachable") return true
+  if (options.stopping) return false
+  if (options.inlineConfirmOnly) return true
+  return options.awaiting === undefined && !agent.starting && agent.status !== "working" && agent.status !== "waiting"
+}
+
 /** A sub-agent's pane is read: its transcript and header, with the path down from the Room agent. The person steers it through its parent, so nothing here sends to it. */
 export interface SubAgentView { readonly path: readonly AgentPathStep[]; readonly open: (agentId: string) => void; readonly settings: ReportedSettings; /** What the child waits on, from its node of the kernel's tree. */ readonly liveness?: RoomLiveness | undefined; /** Public failure reason from the agent tree when the sub-agent failed before or without a failed turn in its transcript. */ readonly reason?: string | undefined }
 
@@ -462,7 +473,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
         {creation?.machine ? machines?.renderProgress(creation.machine,
           cancelCreatingMachine ? () => { void cancelCreatingMachine(creation.id) } : undefined) : null}
         {creation?.progress ? <p className="pane-transcript-progress" role="status">{creation.progress}</p> : null}
-        {transcript ? <PaneWorkspaceContext.Provider value={agent.workspace?.id}><PaneWaitContext.Provider value={paneWait}><PanePlanContext.Provider value={plans}><RoomTranscript progressive={!restoring} initialParts={initialTranscriptParts} readOnly={subAgentPane} suppressLiveWait onContinue={continueTurn} status={stopping ? "Stopping…" : awaiting} statusSinceMs={stopping ? undefined : awaitingSince} liveness={liveness} hideClock={agent.status === "unreachable" || (!stopping && inlineConfirmOnly)} agentId={agent.id} transcript={shownTranscript!} roomNotices={agent.id === room.firstAgentId ? room.roomNotices : undefined} session={session} catalog={catalog} mentions={mentions} onMention={onMention} /></PanePlanContext.Provider></PaneWaitContext.Provider></PaneWorkspaceContext.Provider> : savingStopped(room.error) ? <div className="ap-error-final" role="alert" data-saving-stopped><p>This machine can no longer save, so this Room cannot be opened.</p><p className="ap-why">{savingStoppedAdvice(savingStoppedForGuest(room.error))}</p></div>
+        {transcript ? <PaneWorkspaceContext.Provider value={agent.workspace?.id}><PaneWaitContext.Provider value={paneWait}><PanePlanContext.Provider value={plans}><RoomTranscript progressive={!restoring} initialParts={initialTranscriptParts} readOnly={subAgentPane} suppressLiveWait onContinue={continueTurn} status={stopping ? "Stopping…" : awaiting} statusSinceMs={stopping ? undefined : awaitingSince} liveness={liveness} hideClock={shouldHideTurnClock(agent, { stopping, inlineConfirmOnly, awaiting })} agentId={agent.id} transcript={shownTranscript!} roomNotices={agent.id === room.firstAgentId ? room.roomNotices : undefined} session={session} catalog={catalog} mentions={mentions} onMention={onMention} /></PanePlanContext.Provider></PaneWaitContext.Provider></PaneWorkspaceContext.Provider> : savingStopped(room.error) ? <div className="ap-error-final" role="alert" data-saving-stopped><p>This machine can no longer save, so this Room cannot be opened.</p><p className="ap-why">{savingStoppedAdvice(savingStoppedForGuest(room.error))}</p></div>
           : openFailure ? <p className="pane-transcript-progress" role="alert" data-room-open-error>{openFailure}</p>
           : <div className="ap-skeleton" role="status" aria-label="Loading conversation"><i /><b /><b /></div>}
         {subAgent?.reason && !(shownTranscript?.turns.at(-1)?.outcome && turnOutcomeFailed(shownTranscript.turns.at(-1)!.outcome!)) ? <div className="ap-error-final" role="alert" data-sub-agent-failure-reason><p>{subAgent.reason}</p></div> : null}
