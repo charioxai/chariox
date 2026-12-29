@@ -1,0 +1,200 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Row 2350: reads failed automatic Store App updates for Settings > Apps and lets the person
+// retry an update with one button while the previous version stays running.
+import { useCallback, useEffect, useRef, useState } from "react"
+import type { KernelId, Navigator } from "@chariox/terminal-domain"
+import { installStoreApp, readStoreInstalls, type StoreInstallProgress } from "@chariox/terminal-domain/app-store"
+import { reportBackgroundReadError } from "../ui-error.js"
+
+const AUTO_UPDATE_REQUEST_PREFIX = "store-auto-update-"
+const RETRY_POLL_MS = 400
+const MAX_RETRY_POLLS = 150
+
+export interface AppAutoUpdateFailure {
+  readonly appId: string
+  readonly requestId: string
+  readonly failure: string | null
+}
+
+/** One plain sentence stating that the automatic update failed while the old version stays running. */
+export function formatAutoUpdateFailureSentence(version: string | null | undefined): string {
+  const clean = version?.split("+", 1)[0]?.trim()
+  return clean
+    ? `Automatic update failed; v${clean} is still running.`
+    : "Automatic update failed; the previous version is still running."
+}
+
+function collectAutoUpdateFailures(installs: readonly StoreInstallProgress[]): ReadonlyMap<string, AppAutoUpdateFailure> {
+  const latestByApp = new Map<string, StoreInstallProgress>()
+  // Entries come oldest-first from the kernel, so the last entry per appId is its latest state.
+  for (const item of installs) {
+    latestByApp.set(item.appId, item)
+  }
+  const failed = new Map<string, AppAutoUpdateFailure>()
+  for (const item of latestByApp.values()) {
+    if (item.step === "failed" && item.requestId.startsWith(AUTO_UPDATE_REQUEST_PREFIX)) {
+      failed.set(item.appId, {
+        appId: item.appId,
+        requestId: item.requestId,
+        failure: item.failure,
+      })
+    }
+  }
+  return failed
+}
+
+const isTerminalStep = (step: StoreInstallProgress["step"]): boolean =>
+  step === "installed" || step === "cancelled" || step === "failed"
+
+export function useAppAutoUpdateFailures(
+  navigator: Navigator | undefined,
+  kernelId: KernelId,
+  refreshKey: string,
+): {
+  readonly failures: ReadonlyMap<string, AppAutoUpdateFailure>
+  readonly retrying: ReadonlySet<string>
+  readonly retry: (appId: string) => void
+} {
+  const [failures, setFailures] = useState<ReadonlyMap<string, AppAutoUpdateFailure>>(() => new Map())
+  const [retrying, setRetrying] = useState<ReadonlySet<string>>(() => new Set())
+  const mountedRef = useRef(true)
+  const retryTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      for (const timer of retryTimersRef.current.values()) clearTimeout(timer)
+      retryTimersRef.current.clear()
+    }
+  }, [])
+
+  useEffect(() => {
+    setFailures(new Map())
+    setRetrying(new Set())
+    for (const timer of retryTimersRef.current.values()) clearTimeout(timer)
+    retryTimersRef.current.clear()
+  }, [kernelId])
+
+  useEffect(() => {
+    if (!navigator) return
+    let cancelled = false
+    void readStoreInstalls(request => navigator.requestKernel(kernelId, request))
+      .then(installs => {
+        if (cancelled || !mountedRef.current) return
+        setFailures(collectAutoUpdateFailures(installs))
+      })
+      .catch(error => {
+        reportBackgroundReadError("settings.apps.auto-update-failures", error)
+      })
+    return () => { cancelled = true }
+  }, [navigator, kernelId, refreshKey])
+
+  const clearRetrying = useCallback((appId: string) => {
+    const existing = retryTimersRef.current.get(appId)
+    if (existing !== undefined) {
+      clearTimeout(existing)
+      retryTimersRef.current.delete(appId)
+    }
+    if (!mountedRef.current) return
+    setRetrying(prev => {
+      if (!prev.has(appId)) return prev
+      const next = new Set(prev)
+      next.delete(appId)
+      return next
+    })
+  }, [])
+
+  const retry = useCallback((appId: string) => {
+    if (!navigator) return
+    setRetrying(prev => {
+      if (prev.has(appId)) return prev
+      const next = new Set(prev)
+      next.add(appId)
+      return next
+    })
+    const requester = (request: Parameters<Navigator["requestKernel"]>[1]) =>
+      navigator.requestKernel(kernelId, request)
+
+    const requestId = `store-retry-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`}`
+    void installStoreApp(requester, { appId, requestId })
+      .then(operation => {
+        if (!mountedRef.current) return
+        if (operation.phase === "committed") {
+          setFailures(prev => {
+            if (!prev.has(appId)) return prev
+            const next = new Map(prev)
+            next.delete(appId)
+            return next
+          })
+          clearRetrying(appId)
+          return
+        }
+        if (operation.phase === "failed" || operation.phase === "cancelled") {
+          setFailures(prev => {
+            const next = new Map(prev)
+            next.set(appId, {
+              appId,
+              requestId: operation.requestId,
+              failure: operation.failure,
+            })
+            return next
+          })
+          clearRetrying(appId)
+          return
+        }
+        let polls = 0
+        const poll = () => {
+          if (!mountedRef.current) return
+          polls += 1
+          void readStoreInstalls(requester)
+            .then(installs => {
+              if (!mountedRef.current) return
+              const match = [...installs].reverse().find(
+                item => item.requestId === operation.requestId || item.appId === appId,
+              )
+              if (match && isTerminalStep(match.step)) {
+                if (match.step === "installed") {
+                  setFailures(prev => {
+                    if (!prev.has(appId)) return prev
+                    const next = new Map(prev)
+                    next.delete(appId)
+                    return next
+                  })
+                } else {
+                  setFailures(prev => {
+                    const next = new Map(prev)
+                    next.set(appId, {
+                      appId,
+                      requestId: match.requestId,
+                      failure: match.failure,
+                    })
+                    return next
+                  })
+                }
+                clearRetrying(appId)
+                return
+              }
+              if (polls >= MAX_RETRY_POLLS) {
+                clearRetrying(appId)
+                return
+              }
+              const timer = setTimeout(poll, RETRY_POLL_MS)
+              retryTimersRef.current.set(appId, timer)
+            })
+            .catch(() => {
+              clearRetrying(appId)
+            })
+        }
+        const timer = setTimeout(poll, RETRY_POLL_MS)
+        retryTimersRef.current.set(appId, timer)
+      })
+      .catch(error => {
+        reportBackgroundReadError("settings.apps.auto-update-retry", error)
+        clearRetrying(appId)
+      })
+  }, [navigator, kernelId, clearRetrying])
+
+  return { failures, retrying, retry }
+}
