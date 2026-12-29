@@ -24,6 +24,7 @@ import {
 import { createKernelMessagesClient, messagesThreadDetailResource, messagesThreadsResource } from "@chariox/terminal-domain/messages"
 import { reportBackgroundReadError } from "../ui-error.js"
 import { useOptionalDataStore } from "./data-context.js"
+import { watchWindowPointerRelease } from "./pointer-reorder-hold.js"
 import { useContactsData } from "./use-contacts-client.js"
 import { refusedByLock, useReadsAfterUnlock } from "./use-reads-after-unlock.js"
 import { useOptionalResource } from "./use-resource.js"
@@ -307,9 +308,24 @@ export function useMessagesData(
     commitThreads(next)
   }, [commitThreads, scopeKey])
 
+  const stopPointerHoldRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => { stopPointerHoldRef.current?.(); stopPointerHoldRef.current = null }, [])
+
   const holdReorder = useCallback((holding: boolean) => {
+    stopPointerHoldRef.current?.()
+    stopPointerHoldRef.current = null
     pointerHoldingRef.current = holding
-    if (!holding && pendingThreadsRef.current) {
+    if (holding) {
+      stopPointerHoldRef.current = watchWindowPointerRelease(() => {
+        stopPointerHoldRef.current = null
+        pointerHoldingRef.current = false
+        if (pendingThreadsRef.current) {
+          const pending = pendingThreadsRef.current
+          pendingThreadsRef.current = null
+          if (pending.scope === scopeKey) commitThreads(pending.list)
+        }
+      })
+    } else if (pendingThreadsRef.current) {
       const pending = pendingThreadsRef.current
       pendingThreadsRef.current = null
       if (pending.scope === scopeKey) commitThreads(pending.list)
@@ -583,10 +599,10 @@ export function useMessagesData(
     }
   }, [client, deviceLocked, scopeKey, loadThreads, loadThread, startRead, publishStatus, setError])
 
-  const statusLoaded = !deviceLocked && ((localStatusLoaded.scope === scopeKey && localStatusLoaded.value) || rememberedStatus.state === "data")
-  const threadsLoaded = !deviceLocked && ((localThreadsLoaded.scope === scopeKey && localThreadsLoaded.value) || rememberedThreads.state === "data")
+  const statusLoaded = !hideData && ((localStatusLoaded.scope === scopeKey && localStatusLoaded.value) || rememberedStatus.state === "data")
+  const threadsLoaded = !hideData && ((localThreadsLoaded.scope === scopeKey && localThreadsLoaded.value) || rememberedThreads.state === "data")
   const kernelDisconnected = kernelId !== null && kernels.some(k => k.id === kernelId && k.connectivity.state !== "connected")
-  const stale = !deviceLocked && (threads.length > 0 || status !== null) && (!client || kernelDisconnected || (localOffline.scope === scopeKey && localOffline.value))
+  const stale = !hideData && (threads.length > 0 || status !== null) && (!client || kernelDisconnected || (localOffline.scope === scopeKey && localOffline.value))
 
   return {
     client,

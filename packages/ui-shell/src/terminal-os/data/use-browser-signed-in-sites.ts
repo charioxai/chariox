@@ -18,6 +18,7 @@ import {
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { pollWhileVisible } from "../visible-poll.js"
 import { useOptionalDataStore } from "./data-context.js"
+import { watchWindowPointerRelease } from "./pointer-reorder-hold.js"
 import { useKeyedAction } from "./use-action.js"
 
 export type BrowserSitesState =
@@ -211,9 +212,26 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
     commitKernelState(id, updater)
   }, [commitKernelState])
 
+  const stopPointerHoldRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => { stopPointerHoldRef.current?.(); stopPointerHoldRef.current = null }, [])
+
   const holdReorder = useCallback((holding: boolean) => {
+    stopPointerHoldRef.current?.()
+    stopPointerHoldRef.current = null
     pointerHoldingRef.current = holding
-    if (!holding && pendingUpdatesRef.current.size > 0) {
+    if (holding) {
+      stopPointerHoldRef.current = watchWindowPointerRelease(() => {
+        stopPointerHoldRef.current = null
+        pointerHoldingRef.current = false
+        if (mountedRef.current && pendingUpdatesRef.current.size > 0) {
+          const entries = [...pendingUpdatesRef.current.entries()]
+          pendingUpdatesRef.current.clear()
+          for (const [id, next] of entries) {
+            if (activeIdsRef.current.has(id)) commitKernelState(id, () => next)
+          }
+        }
+      })
+    } else if (pendingUpdatesRef.current.size > 0) {
       const entries = [...pendingUpdatesRef.current.entries()]
       pendingUpdatesRef.current.clear()
       for (const [id, next] of entries) {

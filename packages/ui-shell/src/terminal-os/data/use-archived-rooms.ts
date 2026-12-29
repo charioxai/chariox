@@ -7,6 +7,7 @@ import { deviceLockResource, type KernelId, type Navigator, type OutlineKernel }
 import { archivedRoomsResource, restoreArchivedRoom, type ArchivedRoom } from "@chariox/terminal-domain/dist/room/archived-rooms.js"
 
 import { useOptionalDataStore } from "./data-context.js"
+import { watchWindowPointerRelease } from "./pointer-reorder-hold.js"
 import { useKeyedAction } from "./use-action.js"
 
 export interface ArchivedRoomRow {
@@ -78,9 +79,24 @@ export function useArchivedRooms(navigator: Navigator, kernels: readonly Outline
     })
   }, [dataStore])
 
+  const stopPointerHoldRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => { stopPointerHoldRef.current?.(); stopPointerHoldRef.current = null }, [])
+
   const holdReorder = useCallback((holding: boolean) => {
+    stopPointerHoldRef.current?.()
+    stopPointerHoldRef.current = null
     pointerHoldingRef.current = holding
-    if (!holding && pendingUpdatesRef.current.size > 0) {
+    if (holding) {
+      stopPointerHoldRef.current = watchWindowPointerRelease(() => {
+        stopPointerHoldRef.current = null
+        pointerHoldingRef.current = false
+        if (pendingUpdatesRef.current.size > 0) {
+          const entries = [...pendingUpdatesRef.current.entries()]
+          pendingUpdatesRef.current.clear()
+          for (const [kernelId, rooms] of entries) commitKernelRooms(kernelId, rooms, retireEpoch)
+        }
+      })
+    } else if (pendingUpdatesRef.current.size > 0) {
       const entries = [...pendingUpdatesRef.current.entries()]
       pendingUpdatesRef.current.clear()
       for (const [kernelId, rooms] of entries) commitKernelRooms(kernelId, rooms, retireEpoch)

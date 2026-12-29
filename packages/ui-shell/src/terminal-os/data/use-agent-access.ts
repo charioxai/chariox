@@ -18,6 +18,7 @@ import { pollWhileVisible } from "../visible-poll.js"
 import { useKeyedAction } from "./use-action.js"
 import { useDataStore } from "./data-context.js"
 import { useHolders } from "./use-resource.js"
+import { watchWindowPointerRelease } from "./pointer-reorder-hold.js"
 
 export type DisplayedAgentAccessGrant = ExternalAgentAccessGrantRecord & {
   readonly kernelId: KernelId
@@ -231,20 +232,32 @@ export function useAgentAccess(
 
   const latestLiveGrantsRef = useRef<readonly DisplayedAgentAccessGrant[]>(liveGrants)
   latestLiveGrantsRef.current = liveGrants
+  const stopPointerHoldRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => { stopPointerHoldRef.current?.(); stopPointerHoldRef.current = null }, [])
 
   const holdReorder = useCallback((holding: boolean) => {
+    stopPointerHoldRef.current?.()
+    stopPointerHoldRef.current = null
     if (holding) {
       frozenGrantsRef.current = latestLiveGrantsRef.current
       setHoldingReorder(true)
+      stopPointerHoldRef.current = watchWindowPointerRelease(() => {
+        stopPointerHoldRef.current = null
+        frozenGrantsRef.current = null
+        setHoldingReorder(false)
+      })
     } else {
       frozenGrantsRef.current = null
       setHoldingReorder(false)
     }
   }, [])
 
-  // If the store retires or every kernel locks while pointer is down, drop the frozen snapshot immediately.
-  const grants = !retired && holdingReorder && frozenGrantsRef.current !== null && liveGrants.length > 0
-    ? frozenGrantsRef.current
+  // If the store retires or any kernel locks/leaves `byKernel` while pointer is down, drop locked kernels' grants immediately.
+  const visibleFrozen = !retired && holdingReorder && frozenGrantsRef.current !== null
+    ? frozenGrantsRef.current.filter(grant => byKernel.has(grant.kernelId))
+    : null
+  const grants = visibleFrozen && visibleFrozen.length > 0 && liveGrants.length > 0
+    ? visibleFrozen
     : liveGrants
 
   // An empty result requires every answering kernel to have returned an authoritative list; unknown inventories stay never-loaded.

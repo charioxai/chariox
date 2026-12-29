@@ -29,6 +29,7 @@ import { defaultEnvironmentForScript, extensionAgentFromGrantResponse, extension
 import { roomScopesFromResponse, type ScopeAgent } from "./programs/room-scope.js"
 import { plainFailureText } from "@chariox/terminal-domain"
 import { reportUiError } from "./ui-error.js"
+import { watchWindowPointerRelease } from "./data/pointer-reorder-hold.js"
 
 /** The groups the prototype's Node-extensions panel draws; skills are used through `$` in the prompt. */
 export const extensionGroups = [
@@ -153,6 +154,7 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
   let generation = 0
   let loadGeneration = 0
   let pointerHolding = false
+  let stopPointerHold: (() => void) | null = null
   let pendingRows: { readonly agentId: string; readonly rows: readonly ExtensionRow[]; readonly draft: readonly string[] } | null = null
   /** The agent whose list the machine has not given yet: what the person ticks for it meanwhile stays, also when a read fails and is made again. */
   let unanswered = seededAgentId
@@ -367,18 +369,31 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
     toggle(key) { set({ draft: state.get().draft.includes(key) ? state.get().draft.filter(candidate => candidate !== key) : [...state.get().draft, key], notice: null }) },
     search(text) { if (text !== state.get().search) set({ search: text }) },
     holdReorder(holding) {
+      stopPointerHold?.()
+      stopPointerHold = null
       pointerHolding = holding
-      if (!holding && pendingRows && !closed) {
-        const queued = pendingRows
-        pendingRows = null
-        if (state.get().agentId === queued.agentId) {
-          set({ rows: queued.rows, listed: true, draft: queued.draft })
-          keep(queued.agentId)
+      const flush = () => {
+        if (pendingRows && !closed) {
+          const queued = pendingRows
+          pendingRows = null
+          if (state.get().agentId === queued.agentId) {
+            set({ rows: queued.rows, listed: true, draft: queued.draft })
+            keep(queued.agentId)
+          }
         }
+      }
+      if (holding) {
+        stopPointerHold = watchWindowPointerRelease(() => {
+          stopPointerHold = null
+          pointerHolding = false
+          flush()
+        })
+      } else {
+        flush()
       }
     },
     apply,
     retry() { if (!closed && (state.get().phase === "failed" || state.get().stale)) void load() },
-    close() { closed = true; pendingRows = null; stopStatus() },
+    close() { closed = true; stopPointerHold?.(); stopPointerHold = null; pointerHolding = false; pendingRows = null; stopStatus() },
   }
 }
