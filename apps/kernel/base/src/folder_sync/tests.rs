@@ -1218,13 +1218,25 @@ async fn row2965_partial_resume_unpauses_and_reconciles_restored_peer_when_anoth
         .as_deref()
         .is_some_and(|e| e.contains("builder")));
 
-    // A must now pull B's local change even though C is still offline.
-    t.a.reconcile_once_for_test(&t.id).await.unwrap();
+    // A's background worker (woken by resume_sync) must now pull B's local change even though C
+    // is still offline, leaving B Synced and C Paused with its error.
+    let mut after_pull = t.a.get_sync_status(&t.id).unwrap();
+    for _ in 0..80 {
+        let b_synced = after_pull
+            .peers
+            .iter()
+            .find(|p| p.machine == "workstation")
+            .is_some_and(|p| p.state == FolderSyncState::Synced);
+        if b_synced && t.dir_a.join("from-b-while-c-offline.txt").exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        after_pull = t.a.get_sync_status(&t.id).unwrap();
+    }
     assert_eq!(
         fs::read_to_string(t.dir_a.join("from-b-while-c-offline.txt")).unwrap(),
         "from B"
     );
-    let after_pull = t.a.get_sync_status(&t.id).unwrap();
     assert_eq!(
         after_pull
             .peers
@@ -1247,15 +1259,21 @@ async fn row2965_partial_resume_unpauses_and_reconciles_restored_peer_when_anoth
     // Once C returns, a second resume restores C without disturbing B.
     t.online_c.store(true, Ordering::SeqCst);
     t.a.resume_sync(&t.id, "kernel-a").await.unwrap();
-    t.a.reconcile_once_for_test(&t.id).await.unwrap();
+    let mut all_synced = t.a.get_sync_status(&t.id).unwrap();
+    for _ in 0..80 {
+        if all_synced.state == FolderSyncState::Synced
+            && t.dir_c.join("from-b-while-c-offline.txt").exists()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        all_synced = t.a.get_sync_status(&t.id).unwrap();
+    }
     assert_eq!(
         fs::read_to_string(t.dir_c.join("from-b-while-c-offline.txt")).unwrap(),
         "from B"
     );
-    assert_eq!(
-        t.a.get_sync_status(&t.id).unwrap().state,
-        FolderSyncState::Synced
-    );
+    assert_eq!(all_synced.state, FolderSyncState::Synced);
 
     t.a.shutdown();
     t.b.shutdown();
