@@ -1164,7 +1164,6 @@ async fn row2999_working_sub_agent_command_jitter_and_activity_do_not_churn_tree
     assert_eq!(stalled_events[2].1, stalled_tree.rev);
 
     // 4. A real visible change (settling the turn) immediately emits one more notice.
-    team.runtime.owned.active_turns.clear(&team.child_run);
     team.runtime
         .owned
         .durable_state_store
@@ -1177,6 +1176,10 @@ async fn row2999_working_sub_agent_command_jitter_and_activity_do_not_churn_tree
             cancelled: false,
             now: now + 5_000,
         })
+        .unwrap();
+    team.runtime
+        .owned
+        .complete_local_prompt_without_advance(&team.room, &team.child, Some(&team.child_run))
         .unwrap();
     team.runtime.publish_changed_agent_trees();
     let settled = read(&team);
