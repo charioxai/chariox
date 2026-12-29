@@ -14,6 +14,8 @@ import { ProviderAccountsModel } from "@chariox/terminal-domain/dist/provider-ac
 import { Accounts } from "./settings-accounts.js"
 import { settingsAccountsStyles } from "./settings-accounts-styles.js"
 import { settingsWindowStyles } from "./settings-window-styles.js"
+import { buttonStyles } from "./button-styles.js"
+import { vaultStyles } from "./programs/vault-styles.js"
 
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 
@@ -291,4 +293,103 @@ test("row 1814: Vault passphrase sign-in challenge preserves leading and trailin
   await settle()
 
   assert.deepEqual(sentInputs, [passphraseWithSpaces], "submitting sends the exact passphrase including spaces")
+})
+
+test("row 1814: phone provider sign-in shows <=60-char computer hint and gives 44px touch targets + field spacing across Accounts and Vault", async t => {
+  t.mock.method(console, "error", () => {})
+  setProviderRegistry([{ id: "codex", display_name: "Codex", hosts_third_party_models: false, backends: [] }])
+
+  const view = document.defaultView ?? window
+  const origMatchMedia = view.matchMedia
+  view.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width"),
+    media: query,
+    onchange: null,
+    addListener() {},
+    removeListener() {},
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() { return false },
+  })) as unknown as typeof window.matchMedia
+
+  const registry = new ProviderAccountsRegistry({
+    kernels: createStore({ byId: { [kernelId]: { link: { state: "ready", protocol: 1090 } } } }),
+    requestKernel: async (_id: KernelId, request: Record<string, unknown>) => {
+      if ("ListProviderAccountProfiles" in request) return { ProviderAccountProfilesListed: { profiles: [unauthenticatedProfile] } }
+      if ("StartProviderLogin" in request) {
+        return { ProviderLoginStarted: { login: { login_id: "login-phone-hint", provider: "codex", account_profile: "default", login_kind: "terminal" } } }
+      }
+      if ("GetProviderLoginStatus" in request) {
+        return {
+          ProviderLoginStatus: {
+            login: {
+              login_id: "login-phone-hint",
+              provider: "codex",
+              account_profile: "default",
+              state: "running",
+              terminal_output_base64: Buffer.from("Paste your API key:\n").toString("base64"),
+              auth_url: "https://platform.openai.com/api-keys",
+              interaction: { custom_choice: { id: "key", label: "API key", placeholder: "Paste key" } },
+              message: "Paste your API key.",
+            },
+          },
+        }
+      }
+      if ("CancelProviderLogin" in request) {
+        return { ProviderLoginCancelled: { login: { login_id: "login-phone-hint", provider: "codex", account_profile: "default", state: "cancelled" } } }
+      }
+      return {}
+    },
+    relayPublicKey: async () => "",
+    watchKernelResource: () => () => {},
+  } as never)
+  registry.forKernel(kernelId, ProviderAccountsModel).show([unauthenticatedProfile])
+
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+    clearProviderRegistry()
+    view.matchMedia = origMatchMedia
+  })
+
+  await act(async () => {
+    root.render(<Accounts services={{ registry, openVault: () => {}, notify: () => {} }} kernels={[kernel]} kernel={kernel} />)
+  })
+  await settle()
+
+  await act(async () => { host.querySelector<HTMLButtonElement>("[data-action='account-sign-in']")!.click() })
+  await settle()
+  const confirmSignIn = [...document.querySelectorAll<HTMLButtonElement>("[data-account-login] button")]
+    .find(btn => btn.textContent?.trim() === "Sign in")
+  if (confirmSignIn) {
+    await act(async () => { confirmSignIn.click() })
+    await settle()
+  }
+  await settle()
+
+  const hint = document.querySelector<HTMLElement>("[data-account-login] [data-secret-key-remote-hint]")
+  assert.ok(hint, "phone provider sign-in must show computer-entry hint under the key field")
+  const text = hint!.textContent?.trim() ?? ""
+  assert.match(text, /computer.*Accounts\.$/, "hint explains doing provider sign-in from computer in Accounts")
+  assert.ok(text.length <= 60, `hint must be <= 60 chars, got ${text.length}: ${text}`)
+
+  // Phone touch-target rules must beat .button-inverted.button-inverted / .button-secondary.button-secondary (0,3,0)
+  // for Provider sign-in ("Open provider sign-in", "Copy link", "Send", "Use") and Vault ("Generate", "Save", "Cancel").
+  assert.match(
+    settingsAccountsStyles,
+    /@media \(max-width: 700px\)[\s\S]*\[data-account-login\][\s\S]*button-inverted\.button-inverted[\s\S]*min-height:\s*var\(--touch-target\);\s*height:\s*auto;/,
+    "phone provider sign-in buttons must override 28px button height to 44px touch target",
+  )
+  assert.match(
+    vaultStyles,
+    /@media \(max-width: 700px\)[\s\S]*\.vault-new-actions\s*>\s*:is\(\.button-inverted\.button-inverted,\s*\.button-secondary\.button-secondary\)[\s\S]*min-height:\s*var\(--touch-target\);\s*height:\s*auto;/,
+    "phone Vault Generate/Save/Cancel buttons must override 28px button height to 44px touch target",
+  )
+  assert.match(
+    buttonStyles,
+    /@media \(max-width: 700px\)\s*\{[^}]*\.secret-key-field\s*\{\s*flex-wrap:\s*wrap;\s*gap:\s*var\(--density-gap\)\s+var\(--density-pad-block\);/,
+    "phone SecretKeyInput must give vertical gap (--density-gap) between the field and its buttons below",
+  )
 })

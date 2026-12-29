@@ -76,6 +76,10 @@ export const settingsWindowStyles = `
 .terminal-os .settings-account-output { max-height: calc(var(--room-panel-w) + var(--density-gap) * 2.5); margin: 0 0 calc(var(--density-gap) + var(--density-pad-block) / 2); padding: var(--density-pad-inline); overflow: auto; border: var(--rule); border-radius: calc(var(--density-pad-block) * 1.5); background: var(--panel); color: var(--ink); white-space: pre-wrap; }
 .terminal-os .settings-account-input { display: flex; flex-wrap: wrap; align-items: center; gap: calc(var(--density-pad-block) * 1.5); margin-bottom: calc(var(--density-gap) + var(--density-pad-block) / 2); }
 .terminal-os .settings-account-input :is(.ui-input, .ui-select, .secret-key-field) { flex: 1 1 auto; min-width: 0; }
+@media (max-width: 700px) {
+  .terminal-os [data-account-login] :is(.button-inverted.button-inverted, .button-secondary.button-secondary) { min-height: var(--touch-target); height: auto; }
+  .terminal-os [data-account-login] .settings-account-input { gap: var(--density-gap); }
+}
 .terminal-os .settings-kernel .kernel-choice-name { display: grid; gap: calc(var(--density-pad-block) / 2); min-width: 0; flex: 1; text-align: left; }
 .terminal-os .settings-kernel > .agent-option-choice { flex: 1; min-width: 0; }
 .terminal-os .settings-window-title { margin: 0; color: var(--ink); font-weight: 600; }

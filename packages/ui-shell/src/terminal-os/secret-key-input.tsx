@@ -13,7 +13,7 @@ const MAX_REMOTE_API_KEY_HINT_CHARS = 60
 /** Plain-word one-line hint (at most 60 chars) shown beside long API key fields on the phone. */
 export function remoteApiKeyHint(
   machineName: string | null | undefined,
-  section: "Voice" | "Vault",
+  section: "Voice" | "Vault" | "Accounts",
 ): string {
   const cleaned = machineName?.trim()
   if (cleaned) {
