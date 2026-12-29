@@ -682,6 +682,7 @@ export class BrowserMirror2Renderer {
   // may show where the page stood before that scroll: its position is outdated, however late it is applied.
   private rootScrollExpected = 0 // the newest page scroll queued or sent (its queue serial); 0: none, or the kernel refused it
   rootScrollIncluded = 0 // the newest one answered: a packet asked for from now on includes it
+  private rootScrollGlideIncluded = 0 // answered while a root wheel glide is still animating locally; promoted when the glide ends
   private outdatedRoot = false // the last packet's position was outdated and differs from the copy's
   private positionAskedFor = 0
   onPositionDue: (() => void) | undefined // the kernel's position after the viewer's newest scroll is still unknown: ask for it
@@ -1508,7 +1509,10 @@ export class BrowserMirror2Renderer {
               if (echoFailed && target) this.scrollSentByTarget.delete(target)
             }
             if (next.action.kind === 'scroll_to' && next.action.node_id === null) {
-              if (!echoFailed) this.rootScrollIncluded = Math.max(this.rootScrollIncluded, next.serial)
+              if (!echoFailed) {
+                if (this.doc && this.wheel.active(this.doc)) this.rootScrollGlideIncluded = Math.max(this.rootScrollGlideIncluded, next.serial)
+                else this.rootScrollIncluded = Math.max(this.rootScrollIncluded, next.serial)
+              }
               else if (next.serial === this.rootScrollExpected) this.rootScrollExpected = 0 // it never arrives: the kernel's position counts
             }
             if (scrollDone && next.epoch.document_id === this.documentId && this.scrollCooldownSuppressed) {
@@ -2280,6 +2284,7 @@ export class BrowserMirror2Renderer {
     return top && (canMove(top, 'x', dx) || canMove(top, 'y', dy)) ? top : null
   }
   private clearScrollOwnership(): void {
+    this.rootScrollIncluded = Math.max(this.rootScrollIncluded, this.rootScrollGlideIncluded)
     this.localScrollAt = this.localRootScrollAt = this.scrollAnsweredAt = -Infinity
     this.kernelOwnsScroll = true
     this.localScrollByTarget = new WeakMap()
@@ -3084,6 +3089,15 @@ export class BrowserMirror2Renderer {
     if (this.applying || kernel && Math.abs(kernel[0] - now[0]!) < 1 && Math.abs(kernel[1] - now[1]!) < 1) return
     this.recordLocalScroll(target, now, false)
   }
+  private plannedScrollTarget(target: Node): [number, number] | null {
+    const raw = target.nodeType === 9 ? this.wheel.rootTarget(target as Document) : this.wheel.targetOf(target as Element)
+    if (!raw) return null
+    const clean = (v: number): number => Math.abs(v - Math.round(v)) < 0.01 ? Math.round(v) : v
+    return [clean(raw[0]), clean(raw[1])]
+  }
+  private sameScroll(sent: readonly [number, number] | undefined, x: number, y: number): boolean {
+    return !!sent && Math.abs(sent[0] - x) < 0.01 && Math.abs(sent[1] - y) < 0.01
+  }
   private recordLocalScroll(target: Node, now: readonly [number, number], fromWheel: boolean): void {
     this.applied.delete(target)
     // The viewer's own scroll is the last writer of this scroller.
@@ -3094,10 +3108,17 @@ export class BrowserMirror2Renderer {
     this.localScrollByTarget.set(target, at); this.kernelOwnsByTarget.set(target, false)
     if (target === this.doc) {
       this.localRootScrollAt = at
+      if (!this.wheel.active(this.doc) && this.rootScrollGlideIncluded > this.rootScrollIncluded) {
+        this.rootScrollIncluded = this.rootScrollGlideIncluded
+      }
       if (!fromWheel) this.keepPlaceWhileScrolling()
     }
+    const planned = this.plannedScrollTarget(target)
+    const desired: readonly [number, number] = planned ?? now
     const sent = this.scrollSentByTarget.get(target)
-    const alreadySent = !fromWheel && !!sent && sent[0] === now[0] && sent[1] === now[1]
+    // While a wheel glide is easing locally, frame 0 already sent its planned target to Chrome;
+    // skip intermediate frames with the same target, but keep the final post-glide mark pending.
+    const alreadySent = this.sameScroll(sent, desired[0], desired[1]) && (!fromWheel || !!planned)
     if (!alreadySent) {
       this.scrollTargets.add(target)
       // Flush the first scroll in a frame via microtask (avoiding an extra +16.7ms rAF delay after
@@ -3122,12 +3143,19 @@ export class BrowserMirror2Renderer {
   }
   private sendScrollPosition(target: Node): void {
     const doc = target.nodeType === 9 ? target as Document : null, id = this.ids.get(target)
+    const planned = this.plannedScrollTarget(target)
     if (doc) {
-      const x = doc.defaultView?.scrollX ?? 0, y = doc.defaultView?.scrollY ?? 0
+      const x = planned ? planned[0] : (doc.defaultView?.scrollX ?? 0)
+      const y = planned ? planned[1] : (doc.defaultView?.scrollY ?? 0)
+      const sent = this.scrollSentByTarget.get(target)
+      if (this.sameScroll(sent, x, y)) return
       this.scrollSentByTarget.set(target, [x, y])
       this.enqueue({ kind: 'scroll_to', node_id: doc === this.doc ? null : id ?? null, x, y })
     } else if (id) {
-      const x = (target as Element).scrollLeft, y = (target as Element).scrollTop
+      const x = planned ? planned[0] : (target as Element).scrollLeft
+      const y = planned ? planned[1] : (target as Element).scrollTop
+      const sent = this.scrollSentByTarget.get(target)
+      if (this.sameScroll(sent, x, y)) return
       this.scrollSentByTarget.set(target, [x, y])
       this.enqueue({ kind: 'scroll_to', node_id: id, x, y })
     }
@@ -3148,6 +3176,7 @@ export class BrowserMirror2Renderer {
         this.applied.set(target, target === doc ? [doc.defaultView!.scrollX, doc.defaultView!.scrollY] : [el.scrollLeft, el.scrollTop])
       }
     } finally { this.applying = prev }
+    this.rootScrollIncluded = Math.max(this.rootScrollIncluded, this.rootScrollGlideIncluded)
     if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
     const targets = new Set<Node>(this.scrollTargets)
     this.scrollTargets = new Set()
@@ -3196,6 +3225,7 @@ export class BrowserMirror2Renderer {
       this.applied.set(target, target.nodeType === 9 ? [(target as Document).defaultView?.scrollX ?? 0, (target as Document).defaultView?.scrollY ?? 0] : [(target as Element).scrollLeft, (target as Element).scrollTop])
       this.sendScrollPosition(target)
     }
+    this.rootScrollIncluded = Math.max(this.rootScrollIncluded, this.rootScrollGlideIncluded)
     this.localScrollAt = this.localRootScrollAt = this.scrollAnsweredAt = -Infinity
     this.localScrollByTarget = new WeakMap(); this.scrollAnsweredByTarget = new WeakMap()
     if (this.scrollPendingForDoc()) {
@@ -3222,9 +3252,8 @@ export class BrowserMirror2Renderer {
   }
   private clearPlaceholders(): void { for (const url of this.placeholders.values()) URL.revokeObjectURL(url); this.placeholders.clear() }
   private keysOf(raw: string): string[] { return [...raw.matchAll(resourcePattern)].map(m => m[1]!) }
-  private async addResource(resource: Mirror2Resource, ops?: Mirror2Op[]): Promise<void> {
-    const bytes = bytesOf(resource.data_base64)
-    if (await digest(bytes) !== resource.resource_id) throw Error('mirror resource digest')
+  private commitResource(resource: Mirror2Resource, bytes: Uint8Array, hash: string, ops?: Mirror2Op[]): void {
+    if (hash !== resource.resource_id) throw Error('mirror resource digest')
     // A tile can disappear on the same update that inserts its replacement.
     // Avoid a separate blob fetch before that image can paint.
     if (resource.mime_type === 'image/png' && resource.data_base64.length <= BULK_ACK_BYTES && this.counts.tile > 0 &&
@@ -4049,13 +4078,22 @@ export class BrowserMirror2Renderer {
     if (packet.reset) { this.clearRangeSync(); this.slices.clear() }
     else if (packet.document_id === this.documentId) this.flushRangeSync()
     const complete: Mirror2Resource[] = []
+    const staged: Array<{ retained: true; slice: Mirror2Resource } | { retained: false; resource: Mirror2Resource; bytes: Uint8Array; hash: Promise<string> }> = []
     for (const slice of packet.resources) {
-      if (slice.retained) { this.addRetained(slice); complete.push(slice); continue }
+      if (slice.retained) { staged.push({ retained: true, slice }); continue }
       const resource = this.assemble(slice)
       if (resource) {
-        await this.addResource(resource, !packet.reset && packet.resources.length === 1 ? packet.ops : undefined)
-        complete.push(resource)
+        const bytes = bytesOf(resource.data_base64)
+        const hash = digest(bytes)
+        hash.catch(() => {})
+        staged.push({ retained: false, resource, bytes, hash })
       }
+    }
+    const singleOps = !packet.reset && packet.resources.length === 1 ? packet.ops : undefined
+    for (const item of staged) {
+      if (item.retained) { this.addRetained(item.slice); complete.push(item.slice); continue }
+      this.commitResource(item.resource, item.bytes, await item.hash, singleOps)
+      complete.push(item.resource)
     }
     if (this.disposed || !this.doc) throw Error('mirror closed during validation')
     // A bounded loading-document resnapshot changes node ids, not the user's

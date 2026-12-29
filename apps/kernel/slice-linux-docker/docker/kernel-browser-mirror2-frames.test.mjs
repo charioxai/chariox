@@ -345,3 +345,52 @@ test("Row 2961 review P2 (2): failed rebalance mount removes broken owner from d
   frames.forget(stream, entry);
   assert.equal(stream.scrollRebalancePending, true, "detaching an attached frame with deferredFrames waiting arms one rebalance pass");
 });
+
+test("row 2963: MirrorFrames.owners and drain run child frames concurrently instead of serially", async () => {
+  let ownersInFlight = 0, maxOwnersInFlight = 0;
+  let drainInFlight = 0, maxDrainInFlight = 0;
+  const childFrames = Array.from({ length: 4 }, (_, i) => ({ id: `f${i + 1}`, url: `https://ad${i + 1}.example/` }));
+  const connection = {
+    async send(method, params = {}) {
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "top", loaderId: "L0" }, childFrames: childFrames.map(f => ({ frame: { ...f, loaderId: `L-${f.id}` } })) } };
+      if (method === "Target.getTargets") return { targetInfos: [] };
+      if (method === "DOM.getFrameOwner") {
+        ownersInFlight++; maxOwnersInFlight = Math.max(maxOwnersInFlight, ownersInFlight);
+        await new Promise(r => setTimeout(r, 20));
+        ownersInFlight--;
+        return { backendNodeId: Number(params.frameId.slice(1)) };
+      }
+      if (method === "DOM.resolveNode") return { object: { objectId: `o${params.backendNodeId}` } };
+      if (method === "Runtime.callFunctionOn") return { result: { value: `n${params.objectId.slice(1)}` } };
+      if (method === "Runtime.releaseObject") return {};
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const world = { connection, sessionId: "s", contextId: 1, frame: { id: "top" }, ref: "obs" };
+  const mirror = {
+    host: { browser: {} },
+    evaluate: async (_child, expr) => {
+      if (expr.includes(".drain(")) {
+        drainInFlight++; maxDrainInFlight = Math.max(maxDrainInFlight, drainInFlight);
+        await new Promise(r => setTimeout(r, 20));
+        drainInFlight--;
+        return { ops: [], changed: [], resources: [], sheets: [], focused: null, focus_visible: false, selection: null, scroll: [0, 0], fragment: null, media_playing: false };
+      }
+      return null;
+    },
+    parentWorld: () => world,
+  };
+  const frames = new MirrorFrames(mirror);
+  const owners = await frames.owners(world);
+  assert.equal(owners.size, 4);
+  assert.ok(maxOwnersInFlight >= 2, `expected owners() to resolve candidates concurrently, maxInFlight=${maxOwnersInFlight}`);
+
+  const stream = { frames: new Map(), frameSlots: new Map() };
+  for (let i = 0; i < 4; i++) {
+    const entry = { slot: i + 1, owner: `n${i + 1}`, child: { connection, sessionId: "s", frame: childFrames[i], ref: "obs" }, loaderId: `L-f${i + 1}`, hostSlot: 0, depth: 1, documentId: `n${(i + 1) * 1e9 + 1}`, scroll: "[0,0]", fragment: null, focus: { focused: null, focus_visible: false, selection: null }, playing: false, opaqueCount: 0, pendingSheets: [] };
+    stream.frames.set(entry.owner, entry);
+    stream.frameSlots.set(entry.slot, entry);
+  }
+  await frames.drain(stream, { id: "p1" }, { tab_id: "t1" }, false);
+  assert.ok(maxDrainInFlight >= 2, `expected drain() to drain attached frames concurrently, maxInFlight=${maxDrainInFlight}`);
+});

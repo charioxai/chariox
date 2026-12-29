@@ -133,14 +133,13 @@ export class MirrorFrames {
       else if (tabTargetId && ownerTarget && ownerTarget !== tabTargetId) continue;
       else otherOopif.push(entry);
     }
-    const candidates = [...inProcess, ...sameTabOopif, ...otherOopif];
+    const candidates = [...inProcess, ...sameTabOopif, ...otherOopif].slice(0, 256);
     const owners = new Map();
-    for (const frame of candidates.slice(0, 256)) {
-      if (owners.size >= 64) break;
+    const resolveOne = async (frame) => {
       try {
         const { backendNodeId } = await world.connection.send('DOM.getFrameOwner', { frameId: frame.id }, world.sessionId);
         const { object } = await world.connection.send('DOM.resolveNode', { backendNodeId, executionContextId: world.contextId }, world.sessionId);
-        if (!object?.objectId) continue;
+        if (!object?.objectId) return null;
         let reply;
         try {
           reply = await world.connection.send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: `function(){return ${world.ref}.idOfNode.call(this)}`, returnByValue: true }, world.sessionId, { timeoutMs: world.patience?.() });
@@ -148,8 +147,17 @@ export class MirrorFrames {
           await world.connection.send('Runtime.releaseObject', { objectId: object.objectId }, world.sessionId).catch(() => {});
         }
         const id = reply.result?.value;
-        if (typeof id === 'string' && /^n[1-9][0-9]*$/.test(id)) owners.set(id, frame); else this.failed('owner_id', id);
+        if (typeof id === 'string' && /^n[1-9][0-9]*$/.test(id)) return [id, frame];
+        this.failed('owner_id', id);
       } catch (error) { if (!frame.oopif) this.failed('owner', error); }
+      return null;
+    };
+    for (let at = 0; at < candidates.length && owners.size < 64; at += 8) {
+      const resolved = await Promise.all(candidates.slice(at, at + 8).map(resolveOne));
+      for (const hit of resolved) {
+        if (!hit || owners.size >= 64) continue;
+        owners.set(hit[0], hit[1]);
+      }
     }
     return owners;
   }
@@ -282,10 +290,10 @@ export class MirrorFrames {
   // Attach every foreign frame named in this packet's records (ids of `hostSlot`'s document); frames that cannot be
   // attached become opaque regions, while top-level frames deferred solely by MAX_FRAMES stay kind:'frame' so scroll
   // rebalancing can attach them ahead of the viewport without reloading Chrome's live iframe.
-  async attach(host, stream, foreignIds, policy, tab, hostSlot = 0, depth = 1, holdBulk = false) {
+  async attach(host, stream, foreignIds, policy, tab, hostSlot = 0, depth = 1, holdBulk = false, cachedOwners = null) {
     const out = { records: [], ops: [], sheetOps: [], opaque: [] };
     if (!foreignIds.length) return out;
-    const owners = depth > MAX_DEPTH ? new Map() : await this.owners(host);
+    const owners = depth > MAX_DEPTH ? new Map() : (cachedOwners ? await cachedOwners() : await this.owners(host));
     const candidates = [];
     for (const id of foreignIds) {
       const frame = owners.get(hostSlot ? localId(id) : id);
@@ -440,9 +448,16 @@ export class MirrorFrames {
   // Deltas of attached children; a navigated child is re-snapshotted under its owner.
   async drain(stream, policy, tab, holdBulk = false) {
     const out = { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false };
-    // Each child attached when the credit began, once: a re-mounted child re-enters the map and is drained next credit.
-    for (const [owner, entry] of [...stream.frames]) {
-      if (stream.frames.get(owner) !== entry) continue; // forgotten with the child that hosted it
+    const entries = [...stream.frames];
+    if (!entries.length) return out;
+    const ownersByHost = new Map();
+    const getOwners = host => {
+      if (!ownersByHost.has(host)) ownersByHost.set(host, this.owners(host));
+      return ownersByHost.get(host);
+    };
+    const drainOne = async ([owner, entry]) => {
+      const part = { ops: [], sheetOps: [], resources: [], changed: [], opaqueGrew: false };
+      if (stream.frames.get(owner) !== entry) return part; // forgotten with the child that hosted it
       try {
         const loaderId = await this.loaderId(entry.child);
         if (loaderId !== entry.loaderId) throw new Error('navigated');
@@ -454,7 +469,7 @@ export class MirrorFrames {
         // Row 486: a child frame's media playing joins the page's header (a player in a cross-origin frame plays for its Tab).
         entry.playing = raw.media_playing === true; delete raw.media_playing;
         if (Number.isInteger(raw.opaque_count)) {
-          if (raw.opaque_count > (entry.opaqueCount ?? 0)) out.opaqueGrew = true;
+          if (raw.opaque_count > (entry.opaqueCount ?? 0)) part.opaqueGrew = true;
           entry.opaqueCount = raw.opaque_count;
         }
         delete raw.opaque_count;
@@ -465,7 +480,7 @@ export class MirrorFrames {
           const added = { records: op.nodes, ops: [], sheetOps: [], resources: [] };
           await this.nest(stream, entry, added, op.nodes, policy, tab, holdBulk);
           ops.push({ ...op, nodes: added.records }, ...added.ops);
-          if (added.sheetOps.length) out.sheetOps.push(...added.sheetOps);
+          if (added.sheetOps.length) part.sheetOps.push(...added.sheetOps);
           resources.push(...added.resources);
         }
         if (raw.sheets?.length) {
@@ -482,24 +497,30 @@ export class MirrorFrames {
           entry.pendingSheets.splice(0, pending.length);
         }
         // Morphed child nodes (a new page node under a viewer id) are changed input targets too.
-        out.ops.push(...ops); out.sheetOps.push(...resolvedSheets); out.changed.push(...delta.changed); out.resources.push(...resources);
+        part.ops.push(...ops); part.sheetOps.push(...resolvedSheets); part.changed.push(...delta.changed); part.resources.push(...resources);
         entry.focus = { focused: delta.focused, focus_visible: delta.focus_visible === true, selection: delta.selection };
         // The child's window position is its header, not an op: forward its changes.
-        if (JSON.stringify(delta.scroll) !== entry.scroll) { entry.scroll = JSON.stringify(delta.scroll); out.ops.push({ op: 'scroll', id: entry.documentId, scroll: delta.scroll }); }
-        if ((delta.fragment ?? null) !== entry.fragment) { entry.fragment = delta.fragment ?? null; out.ops.push({ op: 'fragment', id: entry.documentId, fragment: entry.fragment }); }
+        if (JSON.stringify(delta.scroll) !== entry.scroll) { entry.scroll = JSON.stringify(delta.scroll); part.ops.push({ op: 'scroll', id: entry.documentId, scroll: delta.scroll }); }
+        if ((delta.fragment ?? null) !== entry.fragment) { entry.fragment = delta.fragment ?? null; part.ops.push({ op: 'fragment', id: entry.documentId, fragment: entry.fragment }); }
       } catch (error) {
         if (error?.mirrorReason === 'css_incomplete') throw error; // the page falls back to video
         // New child document (or lost world): fresh snapshot replaces the owner's child.
         this.forget(stream, entry);
         try {
-          const host = this.hostWorld(stream, entry); if (!host) continue;
-          const frame = (await this.owners(host)).get(entry.hostSlot ? localId(owner) : owner); if (!frame) continue;
+          const host = this.hostWorld(stream, entry); if (!host) return part;
+          const frame = (await getOwners(host)).get(entry.hostSlot ? localId(owner) : owner); if (!frame) return part;
           const mounted = await this.mount(host, entry.hostSlot, stream, owner, frame, policy, tab, entry.depth, holdBulk);
-          out.ops.push({ op: 'children', id: owner, children: [mounted.records[0].id], nodes: mounted.records }, ...mounted.ops);
-          if (mounted.sheetOps?.length) out.sheetOps.push(...mounted.sheetOps);
-          out.resources.push(...mounted.resources);
+          part.ops.push({ op: 'children', id: owner, children: [mounted.records[0].id], nodes: mounted.records }, ...mounted.ops);
+          if (mounted.sheetOps?.length) part.sheetOps.push(...mounted.sheetOps);
+          part.resources.push(...mounted.resources);
         } catch (error) { if (error?.mirrorReason === 'css_incomplete') throw error; }
       }
+      return part;
+    };
+    const parts = await Promise.all(entries.map(drainOne));
+    for (const part of parts) {
+      out.ops.push(...part.ops); out.sheetOps.push(...part.sheetOps); out.resources.push(...part.resources); out.changed.push(...part.changed);
+      if (part.opaqueGrew) out.opaqueGrew = true;
     }
     return out;
   }

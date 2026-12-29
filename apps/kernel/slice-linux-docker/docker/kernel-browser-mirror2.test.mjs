@@ -10602,3 +10602,70 @@ test('Row 2961 (#4891 review P2): children + scroll in same Mirror2.next drain a
 
   mirror.dispose(stream);
 });
+
+test('row 2963: materialize yields immediately when scroll_to arrives mid-batch and respects time budget', async () => {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const world = { frame: { loaderId: 'D1' }, ref: 'obs', connection: { isOpen: () => true } };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
+  const host = { tabs: new Map([['t', tab]]), browser: { documentIdsByTarget: new Map([['T', 'D1']]), responseBodies: { settled: 1 } }, timing: Object.assign(() => {}, { event() {} }) };
+  const mirror = new Mirror2({ host, streams: new Map() });
+  const makeEntries = (n) => new Map(Array.from({ length: n }, (_, i) => [`r${i + 1}`, { key: `r${i + 1}`, kind: 'image', url: `https://example.test/i${i + 1}.png`, state: 'new', tries: 0, sent: false }]));
+
+  // 1. Scroll arriving during resource 1 aborts the rest of the batch immediately so the next credit reads the post-scroll DOM delta.
+  const s1 = mirror.stream({ id: 's1', tab_id: 't', document_id: 'D1', issued: 10, acked: 10, resources: makeEntries(5) });
+  s1.resources = makeEntries(5);
+  mirror.evaluate = async (_w, expr) => expr.includes('nearImages') ? { all: [], near: [], hidden: [] } : 1;
+  let reads1 = 0;
+  mirror.sourceBody = async () => {
+    const idx = ++reads1;
+    await new Promise(r => setTimeout(r, 15));
+    if (idx === 1) s1.scrollInputAt = Date.now() + 1;
+    return { body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+  };
+  const out1 = await mirror.materialize(world, s1, null, 1);
+  assert.equal(out1.length, 1, `expected materialize to yield after 1st resource when scroll_to arrives, got ${out1.length}`);
+
+  // 2. Without new input, a slow batch still yields after the time budget once >=1 resource is materialized.
+  const s2 = mirror.stream({ id: 's2', tab_id: 't', document_id: 'D1', issued: 10, acked: 10, resources: makeEntries(8) });
+  s2.resources = makeEntries(8);
+  let reads2 = 0;
+  mirror.sourceBody = async () => {
+    const idx = ++reads2;
+    await new Promise(r => setTimeout(r, idx * 45));
+    return { body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+  };
+  const t0 = Date.now();
+  const out2 = await mirror.materialize(world, s2, null, 1);
+  const elapsed = Date.now() - t0;
+  assert.ok(out2.length >= 1 && out2.length <= 4, `expected materialize to time-slice slow batch (1..4 items), got ${out2.length} in ${elapsed}ms`);
+});
+
+test('row 2963: post-scroll DOM echo skips resourcesRide and still=false tiles while quiet packets still materialize', async () => {
+  const mirror = new Mirror2({ host: { pageSize: () => ({ width: 1200, height: 800 }) }, streams: new Map() });
+  const stream = mirror.stream({ id: 's', tab_id: 't', document_id: 'D1', issued: 5, acked: 5 });
+  stream.header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,420]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+  stream.scrollInputAt = Date.now();
+  const domEcho = { snapshot_complete: true, font_failures: [], scroll: [0, 420], focused: null, focus_visible: false, selection: null, fragment: null, media_playing: false, ops: [{ op: 'attr', id: 'n5', name: 'id', value: 'GlobalNavigation-Persistent' }] };
+  const quiet = { ...domEcho, ops: [] };
+  assert.equal(mirror.resourcesRide(stream, domEcho), false, 'post-scroll DOM echo must not queue behind background resources');
+  assert.equal(mirror.resourcesRide(stream, quiet), true, 'quiet post-scroll packet still materializes newly visible images');
+
+  let evalCalled = false;
+  mirror.evaluate = async () => { evalCalled = true; return []; };
+  const tiles = await mirror.tiles({}, { tab_id: 't' }, stream, false, false, false, false);
+  assert.deepEqual(tiles, []);
+  assert.equal(evalCalled, false, 'post-scroll still=false DOM echo must skip synchronous tileBoxes CDP evaluate');
+  assert.equal(stream.tilesPending, true, 'skipped tile check stays pending for next quiet packet');
+});
+
+test('row 2963: scrollBurst suppresses tilesDue/scrollTilesDue on non-empty DOM echo and skips 0x0 tracking iframes', () => {
+  const mirror = new Mirror2({ host: { pageSize: () => ({ width: 1200, height: 800 }) }, streams: new Map() });
+  const stream = mirror.stream({ id: 's', tab_id: 't', document_id: 'D1', issued: 5, acked: 5 });
+  stream.scrollInputAt = Date.now();
+  stream.movedAt = Date.now() - 500;
+  stream.scrollTilesPending = true;
+  stream.tilesPending = true;
+  stream.tilesAt = 0;
+  assert.equal(mirror.scrollBurst(stream), true);
+  assert.equal(mirror.tilesDue(stream), false, 'tilesDue must not force still=true on post-scroll DOM echo');
+});

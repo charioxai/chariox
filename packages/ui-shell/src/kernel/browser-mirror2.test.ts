@@ -1073,4 +1073,76 @@ test('Row 2961 (d): unbacked ordinary tiles never force a plain-black background
   renderer.opaqueLayout({ id: 'n13', parent: 'n2', kind: 'mask', tag: 'input', size: [200, 32] }, mask as unknown as Element)
   assert.deepEqual(mask._styles.get('background-color'), { value: 'black', priority: 'important' })
   assert.equal(mask._attrs.get('aria-label'), 'Protected content')
+test('row 2963: wheel notch sends glide target scroll_to on frame 0 without duplicate intermediate sends and updates on retarget/stop', async () => {
+  const prevRaf = globalThis.requestAnimationFrame, prevCancel = globalThis.cancelAnimationFrame
+  let nextHandle = 1
+  globalThis.requestAnimationFrame = () => nextHandle++
+  globalThis.cancelAnimationFrame = () => {}
+  try {
+  const sent: Array<{ kind: string; y?: number }> = []
+  let scrollY = 0
+  const win = {
+    scrollX: 0,
+    get scrollY() { return scrollY },
+    scrollTo: (opts: { left?: number; top?: number }) => { if (typeof opts?.top === 'number') scrollY = opts.top },
+    getComputedStyle: () => ({
+      overflowX: 'visible', overflowY: 'visible', display: 'block', visibility: 'visible', contain: 'none',
+      position: 'static', direction: 'ltr', writingMode: 'horizontal-tb', flexDirection: 'row', scrollSnapType: 'none', overscrollBehavior: 'auto',
+    }),
+  }
+  const docEl = {
+    nodeType: 1, localName: 'html', isConnected: true, scrollWidth: 800, clientWidth: 800, scrollHeight: 4000, clientHeight: 800,
+    ownerDocument: null as unknown, getRootNode: () => doc,
+  }
+  const body = { nodeType: 1, localName: 'body', isConnected: true, parentElement: docEl, ownerDocument: null as unknown, getRootNode: () => doc }
+  const doc = { nodeType: 9, documentElement: docEl, scrollingElement: docEl, body, defaultView: win }
+  docEl.ownerDocument = doc; body.ownerDocument = doc
+
+  const iframe = {
+    dataset: {}, contentDocument: doc, contentWindow: win, style: {},
+    setAttribute() {}, removeAttribute() {}, addEventListener() {}, removeEventListener() {},
+  }
+  const container = { ownerDocument: { createElement: () => iframe }, append: () => {}, children: [], toggleAttribute: () => {} }
+  const r = paintedRenderer(container as unknown as HTMLElement, async action => { sent.push(action) }) as unknown as {
+    doc: unknown; documentId: string; sequence: number
+    wheel: { take: (e: unknown, t: unknown, now: number, d: unknown) => string; step?: unknown; stop: () => Element[] }
+    wheelWritten: (el: Element) => void
+    arrestLocalScroll: () => void
+    scrollTargets: Set<Node>
+    flushScrollTargets: () => void
+  }
+  r.doc = doc; r.documentId = 'd1'; r.sequence = 5
+
+  // Frame 0 of a 420px notch: viewer smoothly starts at ~10px, but kernel immediately gets the glide target y=420!
+  const takeRes = r.wheel.take({ deltaX: 0, deltaY: 420, deltaMode: 0, ctrlKey: false, shiftKey: false }, body, 1000, doc)
+  assert.equal(takeRes, 'scrolled')
+  assert.ok(scrollY > 0 && scrollY < 100, `viewer smoothstep should start small, got ${scrollY}`)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(sent.filter(a => a.kind === 'scroll_to').map(a => a.y), [420], 'frame 0 must send glide target y=420 immediately')
+
+  // Subsequent intermediate glide frame: viewer advances smoothly, no duplicate scroll_to(420) is sent
+  // (even with sub-0.01px floating-point drift such as 419.99999999999994).
+  const glides = (r.wheel as unknown as { glides: Map<Element, { x: number; y: number; rx: number; ry: number }> }).glides
+  const g = glides.get(docEl as unknown as Element)
+  if (g) g.ry = 419.99999999999994 - g.y
+  r.wheelWritten(docEl as unknown as Element)
+  r.flushScrollTargets()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(sent.filter(a => a.kind === 'scroll_to').map(a => a.y), [420], 'intermediate glide frame with float drift must not send duplicate scroll_to')
+
+  // Retargeting mid-glide (+120 -> 540) sends the updated target y=540 immediately.
+  r.wheel.take({ deltaX: 0, deltaY: 120, deltaMode: 0, ctrlKey: false, shiftKey: false }, body, 1040, doc)
+  r.flushScrollTargets()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(sent.filter(a => a.kind === 'scroll_to').map(a => a.y), [420, 540], 'retargeting mid-glide must send updated target 540')
+
+  // Arresting the glide mid-way sends the actual stopped viewer scrollY.
+  const stoppedAt = scrollY
+  r.arrestLocalScroll()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(sent.filter(a => a.kind === 'scroll_to').map(a => a.y), [420, 540, stoppedAt], 'stopping glide mid-way must sync actual stopped position')
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf
+    globalThis.cancelAnimationFrame = prevCancel
+  }
 })
