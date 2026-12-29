@@ -10469,3 +10469,129 @@ test('Row 2961: inner overflow-scrolling container moves rebalance deferred fram
   assert.equal(rebalanceCalls, 3, 'upward element scroll op must trigger deferred-frame rebalance on fixed-root page');
   assert.equal(stream.scrollDirY, -1, 'element scroll op moving up must record upward scrollDirY');
 });
+
+test('smooth-wheel step 1: page_wheel scroll and coasting ship small scroll packets first and release heavy work after fixed cap', async () => {
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const tab = { tab_id: 'tab-1', target_id: 'tgt-1', document_id: 'doc-1', url: 'https://example.test/' };
+  const world = { connection, sessionId: 's1', ref: 'm', frame: { id: 'f1', loaderId: 'doc-1', url: 'https://example.test/' } };
+  const makeStream = pageWheel => ({
+    id: 'sub-1', wire: 2, tab_id: 'tab-1', document_id: 'doc-1', policy: 'none',
+    world, issued: 5, acked: 5, resetAt: 1, bulkSeq: 0, pageWheel, fallback: null, hurry: 0, chain: Promise.resolve(),
+    resources: new Map([['r1', { key: 'r1', kind: 'image', url: 'https://example.test/a.png', state: 'new', sent: false }]]),
+    attrSequence: new Map(), clickSequence: new Map(), identity: new Map(), introduced: new Map([['n1', 1]]),
+    ownScrolls: new Map(), reconciledScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    regionRecords: new Map([['n1', { parent: null, kind: 'tile', foreign: false, children: new Set() }]]),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}' }],
+    fullPending: 0, deferredAt: 0,
+    header: {
+      snapshot_complete: 'false', font_failures: '[]', scroll: '[0,0]', focused: 'null',
+      focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: String(pageWheel), media_playing: 'false',
+    },
+    sentScroll: [0, 0], pageScroll: '[0,0]',
+    tileKeys: 'n1', tilesAt: 0, tilesPending: true, hasOpaque: true, scrollTilesPending: false,
+    inputAt: 0, movedAt: 0, scrollInputAt: 0, fontsDirty: true, fontsCheckedAt: 0,
+  });
+
+  let drainArgs = [];
+  let materializeCalls = 0, refreshFontCalls = 0, tileCalls = [];
+  let nextScrollY = 120;
+  const setup = pageWheel => {
+    drainArgs = []; materializeCalls = 0; refreshFontCalls = 0; tileCalls = [];
+    const stream = makeStream(pageWheel);
+    const service = { require: () => stream, assertWebTab: () => {}, streams: new Map([['sub-1', stream]]) };
+    const host = {
+      protection: 'none', generation: 1,
+      tabs: new Map([['tab-1', tab]]), scales: new Map([['tab-1', 1]]),
+      displayTarget: async () => tab, mirrorTarget: async () => tab,
+      pageSize: () => ({ width: 1280, height: 720 }),
+      browser: { connection, documentIdsByTarget: new Map([['tgt-1', 'doc-1']]), sessionsByTarget: new Map([['tgt-1', 's1']]) },
+    };
+    const mirror = new Mirror2({ ...service, host });
+    stream.layoutKey = mirror.layoutKey('tab-1');
+    mirror.world = async () => world;
+    mirror.encode = async (_s, packet) => packet;
+    mirror.syncScriptFonts = async () => {};
+    mirror.protectTargets = async () => {};
+    mirror.askWheelBackground = () => {};
+    mirror.markClosedHosts = async () => false;
+    mirror.regions = { record() {}, endDirectLeases() {}, hasActiveDisplay: () => false, hasPresentedDisplay: () => false };
+    mirror.frames = {
+      drain: async () => ({ ops: [], sheetOps: [], resources: [], changed: [] }),
+      project: (_s, d) => d,
+      hasPendingSheets: () => false,
+    };
+    mirror.materialize = async (_w, s) => {
+      materializeCalls++;
+      return [{ key: 'r1', resource_id: 'res1', mime_type: 'image/png', data_base64: 'AAAA', budget: mirror.packetBytes(s) }];
+    };
+    mirror.refreshFonts = async () => { refreshFontCalls++; return false; };
+    mirror.tiles = async (_w, _t, _s, _r, still) => { tileCalls.push(still); return still ? [{ node_id: 'n1', x: 0, y: 0, width: 10, height: 10, data_base64: 'AAAA' }] : []; };
+    mirror.dueSheets = async () => [{ op: 'css', id: 's1', css: 'body{color:red}' }];
+    mirror.viewerOps = (_s, ops) => ops;
+    mirror.evaluate = async (_w, expr) => {
+      if (expr.includes('.point(')) return { x: 100, y: 100, visible: true };
+      if (expr.includes('.hitCheck(')) return true;
+      if (expr.includes('.scrollTo(')) return { pos: [0, nextScrollY] };
+      if (expr.includes('.drain(') || expr.includes('.waitDrain(')) {
+        drainArgs.push(expr);
+        return {
+          snapshot_complete: false, ops: [], changed: [], resources: [], sheets: [],
+          scroll: [0, nextScrollY], focused: null, focus_visible: false, selection: null,
+          fragment: null, font_failures: [], loaded: 0, opaque: true, pressed: 0,
+        };
+      }
+      return null;
+    };
+    return { mirror, stream };
+  };
+
+  // 1. page_wheel=true: forwarded scroll counts as input and defers heavy work so the scroll packet goes out small & first.
+  const { mirror, stream } = setup(true);
+  await mirror.resolveInput(stream, tab, { subscription_id: 'sub-1', sequence: 5, action: { kind: 'scroll', node_id: 'n1', x: 10, y: 10, delta_x: 0, delta_y: 120 } }, 'owner');
+  assert.equal(stream.tilesDirtyAt ?? 0, 0, 'page_wheel scroll over a video/tile must not arm 24 ms inputTilesDue');
+  assert.equal(mirror.packetBytes(stream), 24 * 1024, 'page_wheel scroll narrows packet budget to INPUT_PACKET_BYTES');
+
+  nextScrollY = 180;
+  const pkt1 = await mirror.next(stream, { subscription_id: 'sub-1', generation: 1, after_sequence: 5, wait_ms: 50 }, 'owner');
+  assert.deepEqual(pkt1.scroll, [0, 180], 'first packet delivers new scroll position');
+  assert.ok(drainArgs.at(-1)?.includes('.drain(true)'), 'continuation stands back during active page_wheel scroll');
+  assert.equal(materializeCalls, 0, 'materialize stands back during active page_wheel scroll');
+  assert.equal(refreshFontCalls, 0, 'refreshFonts stands back during active page_wheel scroll');
+  assert.equal(pkt1.resources, undefined, 'no 256 KB resource batch rides on the scroll packet');
+  assert.equal(pkt1.tiles, undefined, 'no still picture rides on the scroll packet');
+  assert.equal(pkt1.ops.some(op => op.op === 'css'), false, 'deferred sheets stand back during active page_wheel scroll');
+
+  // 2. While the page is still coasting (scroll changes without new wheel input), priority stays active.
+  stream.pageWheelScrollAt = Date.now() - 120;
+  nextScrollY = 340;
+  const pkt2 = await mirror.next(stream, { subscription_id: 'sub-1', generation: 1, after_sequence: pkt1.sequence, wait_ms: 50 }, 'owner');
+  assert.deepEqual(pkt2.scroll, [0, 340], 'coasting packet delivers updated scroll position');
+  assert.ok(Date.now() - stream.pageWheelScrollAt < 80, 'coasting scroll delta extends pageWheelScrollAt');
+  assert.equal(materializeCalls, 0, 'materialize still stands back while coasting within deferral cap');
+  assert.equal(refreshFontCalls, 0, 'refreshFonts still stands back while coasting within deferral cap');
+  assert.equal(pkt2.tiles, undefined, 'stills still stand back while coasting within deferral cap');
+
+  // 3. Fixed upper limit: continuous scrolling past the deferral cap lets one bounded catch-up pass run, then re-arms deferral.
+  stream.pageWheelDeferSince = Date.now() - 400;
+  nextScrollY = 500;
+  const pkt3 = await mirror.next(stream, { subscription_id: 'sub-1', generation: 1, after_sequence: pkt2.sequence, wait_ms: 50 }, 'owner');
+  assert.deepEqual(pkt3.scroll, [0, 500]);
+  assert.equal(materializeCalls > 0 || pkt3.ops.some(op => op.op === 'css'), true, 'heavy work is released once fixed deferral cap expires during continuous scrolling');
+  assert.equal(mirror.packetBytes(stream), 24 * 1024, 'catch-up packet during continuous page_wheel scroll stays bounded to 24 KiB');
+  // Next scroll tick immediately re-arms deferral for a fresh window.
+  const matBefore = materializeCalls;
+  const fontsBefore = refreshFontCalls;
+  nextScrollY = 620;
+  const pkt4 = await mirror.next(stream, { subscription_id: 'sub-1', generation: 1, after_sequence: pkt3.sequence, wait_ms: 50 }, 'owner');
+  assert.deepEqual(pkt4.scroll, [0, 620]);
+  assert.equal(materializeCalls, matBefore, 'fresh deferral window resumes after catch-up packet');
+  assert.equal(refreshFontCalls, fontsBefore, 'refreshFonts stands back again in fresh window');
+
+  // 4. Control: ordinary page (page_wheel=false) using local scroll_to is not slowed or capped.
+  const ctrl = setup(false);
+  nextScrollY = 240;
+  const sc = await ctrl.mirror.resolveInput(ctrl.stream, tab, { subscription_id: 'sub-1', sequence: 5, action: { kind: 'scroll_to', node_id: null, x: 0, y: 240 } }, 'owner');
+  await sc.perform();
+  assert.equal(ctrl.mirror.packetBytes(ctrl.stream), 256 * 1024, 'ordinary scroll_to keeps full 256 KiB budget');
+  assert.equal(ctrl.mirror.sheetsDue(ctrl.stream), true, 'ordinary scroll_to does not defer sheetsDue');
+});

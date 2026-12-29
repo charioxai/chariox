@@ -232,7 +232,7 @@ const SNAPSHOT_MS = 120_000;
 export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
 // A page busy with its own work answers one question per pause: this many sources are asked for at once, not one after another.
 const READS_AT_ONCE = 8;
-const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
+const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PAGE_WHEEL_BURST_MS = 250, PAGE_WHEEL_DEFER_MAX_MS = 250, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
 // Trusted admission error: never constructed from page/CDP error strings.
 /** Row 1448: false for the packet a quiet page sends about once a second, which carries nothing. */
 export const packetChangesPage = packet => Boolean(packet.ops?.length) || Object.keys(packet).some(name => !['wire', 'sequence', 'ops'].includes(name));
@@ -1191,7 +1191,7 @@ export class Mirror2 {
   }
   stream(stream) {
     this.host.timing?.(`mirror2_subscribe ${this.service.streams.size}`, timestamp());
-    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, fallback: null, frames: new Map(), frameSlots: new Map(), deferredFrames: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, scrollDirY: 0, scrollDirX: 0, lastScrollPos: null, lastElementScrollPos: new Map(), scrollRebalancePending: false, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
+    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, fallback: null, frames: new Map(), frameSlots: new Map(), deferredFrames: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, pageWheelScrollAt: 0, pageWheelDeferSince: 0, scrollDirY: 0, scrollDirX: 0, lastScrollPos: null, lastElementScrollPos: new Map(), scrollRebalancePending: false, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
     return stream;
   }
   // Closed shadow roots (owner decision: opaque regions): inspect only hosts
@@ -1646,7 +1646,7 @@ export class Mirror2 {
       this.cancelPostScrollRehover(stream);
       // Observer copy numbers start at a random value in each document.
       stream.snapshotCopy = undefined;
-      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
+      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0; stream.pageWheelScrollAt = 0; stream.pageWheelDeferSince = 0;
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
@@ -1670,7 +1670,7 @@ export class Mirror2 {
         throw new BrowserActionError('stale_document_reference', 'browser mirror document retired');
     };
     const drain = () => {
-      const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
+      const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream) || this.pageWheelDeferring(stream);
       const args = command.flush ? `${holdContinuation},true` : holdContinuation ? 'true' : '';
       const known = stream.pushedDeltas?.length ?? 0, handed = stream.handed === true;
       stream.handed = true; // until the answer says that nothing was taken
@@ -1802,7 +1802,7 @@ export class Mirror2 {
       }
       if (delta.lossy_roots?.length) await this.resolveLossyAdopted(world, delta);
       if (delta.resync) { this.host.timing?.(`mirror2_reset drain_${delta.resync}`, started); return delta; }
-      const holdBulk = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
+      const holdBulk = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream) || this.pageWheelDeferring(stream);
       const ops = [], resources = [...delta.resources], childSheets = [...(delta.childSheets ?? [])];
       const scrollKey = JSON.stringify(delta.scroll);
       let scrolled = false;
@@ -1815,8 +1815,10 @@ export class Mirror2 {
         this.noteScrollDirection(stream, delta.scroll);
         const reconciledAt = stream.reconciledScrolls?.get(scrollKey);
         if (scrolled && !(stream.scrollToInFlight > 0) && !(typeof reconciledAt === 'number' && Date.now() - reconciledAt < 500)) {
+          const scrollNow = Date.now();
           stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
-          stream.movedAt = Date.now();
+          stream.movedAt = scrollNow;
+          if (this.pageWheelScrolling(stream, scrollNow)) stream.pageWheelScrollAt = scrollNow;
           if (stream.hasOpaque) stream.scrollTilesPending = true;
           this.regions?.endDirectLeases?.(stream);
         }
@@ -1919,7 +1921,7 @@ export class Mirror2 {
         while (!reset && source.pressed > 0 && !source.ops?.length && !moved()) {
           const remaining = Math.min(source.pressed, holdDeadline - Date.now());
           if (remaining <= 0) break;
-          const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
+          const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream) || this.pageWheelDeferring(stream);
           const drained = await waitDrain(moveWatch, holdContinuation ? `${remaining},true` : `${remaining}`);
           this.askBehindRead(stream, world);
           const more = await processDelta(drained);
@@ -1934,9 +1936,10 @@ export class Mirror2 {
       // its positive native-font requirements still fence the paint handover.
       // Legacy viewers retain first-packet fonts; other resource bytes follow resourcesRide.
       const fontsAt = timestamp();
-      if (!reset && !this.inputBurst(stream)) await this.refreshFonts(stream, world);
+      const deferPageWheel = !reset && this.pageWheelDeferring(stream);
+      if (!reset && !this.inputBurst(stream) && !deferPageWheel) await this.refreshFonts(stream, world);
       prunedOnly = !reset && this.prunedSheetsOnly(stream, source);
-      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : this.bulkReady(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
+      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.inputBurst(stream) && !deferPageWheel && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : this.bulkReady(stream) && !deferPageWheel && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
       if (reset) this.host.timing?.('mirror2_fonts', fontsAt);
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
@@ -1959,17 +1962,18 @@ export class Mirror2 {
           continue;
         }
         const now = Date.now(), settle = stream.movedAt + SETTLE_MS - now, burst = (stream.inputAt ?? 0) + 250 - now;
-        const refine = Math.min(settle > 0 && (this.refinePending(stream) || stream.scrollTilesPending) ? settle + 1 : 500, burst > 0 ? burst + 1 : 500);
+        const pageWheelWait = this.pageWheelDeferWaitMs(stream, now);
+        const refine = Math.min(settle > 0 && (this.refinePending(stream) || stream.scrollTilesPending) ? settle + 1 : 500, burst > 0 ? burst + 1 : 500, pageWheelWait);
         await this.syncScriptFonts(world, tab);
         // Re-check kernel-side bulk eligibility after awaiting syncScriptFonts so a viewer ack that
         // arrived during the await delivers pending sheets or resources immediately instead of parking.
         if (this.sheetsDue(stream)) break;
-        if (this.bulkReady(stream) && !this.inputBurst(stream)) {
+        if (this.bulkReady(stream) && !this.inputBurst(stream) && !this.pageWheelDeferring(stream)) {
           resources = await this.materialize(world, stream, null, source.loaded);
           if (resources.length) break;
         }
         const waitMs = Math.max(1, Math.min(500, refine, this.inputTilesWaitMs(stream), deadline - Date.now()));
-        const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
+        const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream) || this.pageWheelDeferring(stream);
         const drained = await waitDrain(moveWatch, holdContinuation ? `${waitMs},true` : `${waitMs}`);
         assertLiveStream();
         this.askBehindRead(stream, world);
@@ -1978,7 +1982,7 @@ export class Mirror2 {
         assertNotCancelled(signal);
         if (more.resync) { reset = true; source = await read(moveWatch); this.register(stream, source); break; }
         this.register(stream, more); source = this.merge(source, more);
-        if (this.empty(stream, source)) {
+        if (this.empty(stream, source) && !this.inputBurst(stream) && !this.pageWheelDeferring(stream)) {
           await this.refreshFonts(stream, world);
           assertLiveStream();
           resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : [];
@@ -2046,8 +2050,9 @@ export class Mirror2 {
         stream.deferredSheets = (stream.deferredSheets ?? []).filter(op => !replaced.has(op.id));
         const stylingDelta = this.hasStylingDomOps(source.ops);
         const prunedPending = stream.deferredSheets.length > 0 || stream.fullPending > 0;
-        const sheetBudget = stylingDelta && !this.recentInput(stream) ? 4 * RESOURCE_PACKET_BYTES : this.packetBytes(stream);
-        if ((this.sheetsDue(stream) && !(prunedOnly && resources.length)) || (stylingDelta && prunedPending)) {
+        const pageWheelDefer = this.pageWheelDeferring(stream);
+        const sheetBudget = stylingDelta && !this.recentInput(stream) && !this.pageWheelScrolling(stream) ? 4 * RESOURCE_PACKET_BYTES : this.packetBytes(stream);
+        if ((this.sheetsDue(stream) && !(prunedOnly && resources.length)) || (stylingDelta && prunedPending && !pageWheelDefer)) {
           sheets.push(...await this.dueSheets(world, stream, replaced, stylingDelta ? sheetBudget : undefined, stylingDelta));
         }
         sheets = this.sheetsWithinBudget(stream, sheets, stylingDelta ? sheetBudget : undefined, stylingDelta);
@@ -2102,9 +2107,10 @@ export class Mirror2 {
       }
       if (opaqueCount !== null) stream.opaqueCount = opaqueCount;
     }
-    const scrollStill = !reset && !sized && !fallback && (quietDom || !this.recentInput(stream)) && this.scrollTilesDue(stream);
-    const dueStill = !reset && !sized && !fallback && !this.recentInput(stream) && this.tilesDue(stream);
-    const still = reset || sized || inputStill || scrollStill || dueStill || (quietDom && !this.recentInput(stream) && !this.scrollingTiles(stream));
+    const pageWheelDefer = this.pageWheelDeferring(stream);
+    const scrollStill = !reset && !sized && !fallback && !pageWheelDefer && (quietDom || !this.recentInput(stream)) && this.scrollTilesDue(stream);
+    const dueStill = !reset && !sized && !fallback && !pageWheelDefer && !this.recentInput(stream) && this.tilesDue(stream);
+    const still = reset || sized || inputStill || scrollStill || dueStill || (quietDom && !pageWheelDefer && !this.recentInput(stream) && !this.scrollingTiles(stream));
     assertLiveStream();
     if (!fallback && !leavingSource) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill);
     mark('tiles');
@@ -2201,6 +2207,11 @@ export class Mirror2 {
     stream.handed = false;
     if (wireBytes >= BULK_PACKET_BYTES) stream.bulkSeq = sequence;
     if (!reset && packetAffectsRegionLayout(packet.ops)) this.regions.revalidateStreamLeases?.(stream);
+    if (!reset && !fallback) {
+      const doneNow = Date.now();
+      if (!this.pageWheelScrolling(stream, doneNow)) stream.pageWheelDeferSince = 0;
+      else if (!this.pageWheelDeferring(stream, doneNow)) stream.pageWheelDeferSince = doneNow;
+    }
     mark('serialize'); this.host.timing?.('mirror2_total', started);
     return wire;
   }
@@ -2412,9 +2423,9 @@ export class Mirror2 {
     }
     return now;
   }
-  packetBytes(stream) { return this.recentInput(stream) ? INPUT_PACKET_BYTES : RESOURCE_PACKET_BYTES; }
+  packetBytes(stream) { return this.recentInput(stream) || this.pageWheelScrolling(stream) ? INPUT_PACKET_BYTES : RESOURCE_PACKET_BYTES; }
   bulkReady(stream) { return (stream.bulkSeq ?? 0) <= (stream.acked ?? 0); }
-  sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0 || Boolean(this.frames.hasPendingSheets?.(stream))) && !this.recentInput(stream) && this.bulkReady(stream); }
+  sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0 || Boolean(this.frames.hasPendingSheets?.(stream))) && !this.recentInput(stream) && !this.pageWheelDeferring(stream) && this.bulkReady(stream); }
   // Pruned first-paint full copies already have every active selector on the viewer; let ready
   // fonts and in-viewport images complete handover before shipping unused full CSS rules.
   // Any author-visible attribute or structural DOM op flushes prunedFull immediately so newly
@@ -2436,6 +2447,20 @@ export class Mirror2 {
   recentInput(stream) { return Date.now() - (stream.inputAt ?? 0) < QUIET_MS; }
   // Short burst hold so user click/key echoes never queue behind background continuation or image backfill.
   inputBurst(stream) { return Date.now() - (stream.inputAt ?? 0) < 250; }
+  // Smooth-wheel (`page_wheel=true`) input and coasting: keep scroll packets small and first, with a fixed cap
+  // so continuous scrolling still yields bounded catch-up packets for images, text, and stylesheets.
+  pageWheelScrolling(stream, now = Date.now()) {
+    return stream.pageWheel === true && now - (stream.pageWheelScrollAt ?? 0) < PAGE_WHEEL_BURST_MS;
+  }
+  pageWheelDeferring(stream, now = Date.now()) {
+    return this.pageWheelScrolling(stream, now) && now - (stream.pageWheelDeferSince ?? 0) < PAGE_WHEEL_DEFER_MAX_MS;
+  }
+  pageWheelDeferWaitMs(stream, now = Date.now()) {
+    if (!this.pageWheelDeferring(stream, now)) return 500;
+    const burstLeft = (stream.pageWheelScrollAt ?? 0) + PAGE_WHEEL_BURST_MS - now;
+    const capLeft = (stream.pageWheelDeferSince ?? 0) + PAGE_WHEEL_DEFER_MAX_MS - now;
+    return Math.max(1, Math.min(500, burstLeft + 1, capLeft + 1));
+  }
   refinePending(stream) { for (const entry of stream.resources.values()) if (entry.previewed && !entry.sent) return true; return false; }
   merge(a, b) { const lossy = [...(a.lossy_roots ?? []), ...(b.lossy_roots ?? [])]; return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], childSheets: [...(a.childSheets ?? []), ...(b.childSheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])], ...(lossy.length ? { lossy_roots: [...new Map(lossy).entries()] } : {}), ...(a.childOpaqueGrew || b.childOpaqueGrew ? { childOpaqueGrew: true } : {}) }; }
   // Unattached foreign frames are opaque regions (masked captures only).
@@ -3122,7 +3147,7 @@ export class Mirror2 {
     if (none && !stream.frames.size) { stream.tileKeys = ''; stream.tilesPending = false; stream.hasOpaque = false; stream.scrollTilesPending = false; return []; }
     // MP-08/MP-10: a DOM packet right after viewer input carries no still; its regions (and the 25% budget)
     // are measured by the next quiet packet, so an echo does not wait for an evaluation in a busy page.
-    if (!reset && !still && this.recentInput(stream)) { stream.tilesPending = true; return []; }
+    if (!reset && !still && (this.recentInput(stream) || this.pageWheelDeferring(stream))) { stream.tilesPending = true; return []; }
     if (!reset && !force && !this.scrollTilesDue(stream) && !stream.tilesPending && stream.tileKeys && !this.hasUnbackedTiles(stream)) return [];
     if (!reset && !force && (Date.now() - stream.tilesAt < TILE_REFRESH_MS || (!still && stream.tileKeys !== ''))) {
       if (!stream.tileKeys) stream.tilesPending = true;
@@ -3276,14 +3301,23 @@ export class Mirror2 {
     if (action.kind !== 'move' && !earlier) for (const id of [action.node_id, action.anchor_id, action.focus_id]) if (id && (changed.get(id) ?? 0) > input.sequence) throw new Error('MP-11: changed mirror input target');
     const inputNow = Date.now();
     // Only interactive echo inputs (click/key/text/focus/set/selection) throttle background bytes;
-    // scroll, scroll_to, move, and leave must never starve newly-visible images, stylesheets, or continuation.
+    // scroll_to, move, and leave must never starve newly-visible images, stylesheets, or continuation.
+    // On `page_wheel=true` pages, forwarded `scroll` drives every viewer scroll frame from the kernel,
+    // so track a bounded priority window while scrolling and coasting.
     if (!['scroll', 'scroll_to', 'move', 'leave'].includes(action.kind)) stream.inputAt = inputNow;
-    else if (action.kind === 'scroll' || action.kind === 'scroll_to') stream.scrollInputAt = inputNow;
+    else if (action.kind === 'scroll' || action.kind === 'scroll_to') {
+      stream.scrollInputAt = inputNow;
+      if (action.kind === 'scroll' && stream.pageWheel === true) {
+        if (!this.pageWheelScrolling(stream, inputNow)) stream.pageWheelDeferSince = inputNow;
+        stream.pageWheelScrollAt = inputNow;
+      }
+    }
     // Scroll inputs use scrollTilesPending (SETTLE_MS) instead of 24 ms inputTilesDue so wheel
     // glides over pages with unbacked <video>/<canvas> tiles do not flood PNG stills mid-scroll;
-    // wheel events aimed directly at an opaque tile (e.g. map/chart zoom) still repaint promptly.
+    // wheel events aimed directly at an opaque tile (e.g. map/chart zoom) still repaint promptly
+    // unless `page_wheel=true` routes the wheel to full-page smooth scrolling.
     const tileInput = action.kind !== 'move' && action.kind !== 'leave' && action.kind !== 'scroll_to'
-      && (action.kind !== 'scroll' || stream.regionRecords?.get(action.node_id)?.kind === 'tile');
+      && (action.kind !== 'scroll' || (!stream.pageWheel && stream.regionRecords?.get(action.node_id)?.kind === 'tile'));
     if (tileInput) {
       if ((stream.tilesDirtyAt ?? 0) <= (stream.tilesInputAt ?? 0)) stream.tilesDirtyAt = inputNow;
       this.scheduleInputTileWake(stream);
