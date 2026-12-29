@@ -3743,7 +3743,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // cookie window, cnn.com), lowest first, as [red, green, blue, alpha]. A still taken from the screen already holds them, and the
     // viewer's own copy draws them again. Only what is certain counts: one even colour over all of the video that shows.
     const layersOver = node => {
-      const own = clipAncestors(node, box(node)), left = Math.max(0, own[0]), top = Math.max(0, own[1]), right = Math.min(innerWidth, own[0] + own[2]), bottom = Math.min(innerHeight, own[1] + own[3]);
+      const nbox = box(node), own = clipAncestors(node, nbox), left = Math.max(0, own[0]), top = Math.max(0, own[1]), right = Math.min(innerWidth, own[0] + own[2]), bottom = Math.min(innerHeight, own[1] + own[3]);
       if (!(right - left > 2 && bottom - top > 2)) return [];
       const styleAt = at => (at.ownerDocument?.defaultView ?? window).getComputedStyle(at), level = style => style.position === 'static' ? 0 : Number(style.zIndex) || 0;
       const COLOUR = /^rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)$/, WIDE = /^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?\)$/;
@@ -3792,9 +3792,12 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       });
       // A solid cover (cookie dialog, consent iframe, banner) above a translucent backdrop must never be inverted by the
       // backdrop's alpha; full 5-point occlusion returns null so Mirror2.tiles skips baking the cover into the video still.
-      const opaqueHits = over.map(hits => hits.find(opaqueCover) ?? null);
-      const opaqueCount = opaqueHits.filter(Boolean).length;
+      // When a solid cover hides only part of the video, return the translucent layers together with the cover rects to
+      // exclude so exposed video strips still count the backdrop once while covered dialog pixels stay un-brightened.
+      const opaquePerPoint = over.map(hits => hits.filter(opaqueCover));
+      const opaqueCount = opaquePerPoint.filter(list => list.length > 0).length;
       if (opaqueCount === over.length) return null;
+      const allOpaque = new Set(opaquePerPoint.flat());
       const coversArea = at => {
         if (!at) return false;
         const [x, y, width, height] = box(at);
@@ -3802,9 +3805,19 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const oh = Math.max(0, Math.min(bottom, y + height) - Math.max(top, y));
         return ow * oh >= (right - left) * (bottom - top) * 0.1;
       };
-      if (opaqueCount >= 3 || opaqueHits.some(coversArea)) return [];
       for (const at of over[0].reverse()) if (!found.includes(at) && over.every(hits => hits.includes(at))) found.push(at);
-      return found.map(layer).filter(Boolean);
+      const layers = found.map(layer).filter(Boolean);
+      if (!layers.length) return [];
+      if (opaqueCount >= 3 || [...allOpaque].some(coversArea)) {
+        const exclude = [];
+        for (const at of allOpaque) {
+          const [x, y, width, height] = box(at);
+          const cx = Math.max(left, x), cy = Math.max(top, y), cx2 = Math.min(right, x + width), cy2 = Math.min(bottom, y + height);
+          if (cx2 > cx && cy2 > cy) exclude.push([cx - nbox[0], cy - nbox[1], cx2 - cx, cy2 - cy]);
+        }
+        if (exclude.length) return { layers, exclude };
+      }
+      return layers;
     };
     const elementPixels = async (id, scale, budget) => {
       const node = nodes.get(id);

@@ -3156,10 +3156,13 @@ export class Mirror2 {
     boxes = shots;
     const readVideoLayers = async b => {
       const slot = slotOf(b.id), owner = slot ? stream.frameSlots?.get(slot)?.child : world;
-      if (!owner) return [];
-      return this.evaluate(owner, `${owner.ref}.videoLayers(${JSON.stringify(slot ? localId(b.id) : b.id)})`).catch(() => []);
+      if (!owner) return { layers: [], exclude: [] };
+      const raw = await this.evaluate(owner, `${owner.ref}.videoLayers(${JSON.stringify(slot ? localId(b.id) : b.id)})`).catch(() => []);
+      if (raw === null) return null;
+      if (Array.isArray(raw)) return { layers: raw, exclude: [] };
+      return { layers: Array.isArray(raw?.layers) ? raw.layers : [], exclude: Array.isArray(raw?.exclude) ? raw.exclude : [] };
     };
-    const sameLayers = (a, b) => {
+    const sameQuads = (a, b) => {
       const la = a ?? [], lb = b ?? [];
       if (la.length !== lb.length) return false;
       for (let i = 0; i < la.length; i++) {
@@ -3167,14 +3170,15 @@ export class Mirror2 {
       }
       return true;
     };
+    const sameLayerState = (a, b) => sameQuads(a?.layers, b?.layers) && sameQuads(a?.exclude, b?.exclude);
     const videoLayers = new Map();
     const occludedVideos = new Set();
     for (const b of boxes) {
-      if (b.layers?.length) { videoLayers.set(b.id, b.layers); continue; }
+      if (b.layers?.length) { videoLayers.set(b.id, { layers: b.layers, exclude: [] }); continue; }
       if (!b.video || b.foreign) continue;
-      const layers = await readVideoLayers(b);
-      if (layers === null) { occludedVideos.add(b.id); continue; }
-      if (layers?.length) videoLayers.set(b.id, layers);
+      const state = await readVideoLayers(b);
+      if (state === null) { occludedVideos.add(b.id); continue; }
+      if (state.layers.length) videoLayers.set(b.id, state);
     }
     // Never bake an opaque cover (e.g. a cookie modal) into a video's fallback still; retry at the next refresh or input.
     if (occludedVideos.size) {
@@ -3197,7 +3201,7 @@ export class Mirror2 {
     for (const b of boxes) {
       if (b.layers?.length || !b.video || b.foreign) continue;
       const after = await readVideoLayers(b);
-      if (after === null || !sameLayers(videoLayers.get(b.id), after)) racedVideos.add(b.id);
+      if (after === null || !sameLayerState(videoLayers.get(b.id), after)) racedVideos.add(b.id);
     }
     if (racedVideos.size) {
       stream.tilesPending = true;
@@ -3219,8 +3223,15 @@ export class Mirror2 {
       const w = Math.min(frame.width, Math.ceil((right - x0) * scale)) - x, h = Math.min(frame.height, Math.ceil((bottom - y0) * scale)) - y;
       if (w <= 0 || h <= 0) continue;
       let still = regionPixels(frame, x, y, w, h), data;
-      const layers = videoLayers.get(id);
-      if (layers?.length) still = withoutLayers(still, layers);
+      const entry = videoLayers.get(id);
+      if (entry?.layers?.length) {
+        const ox = x / scale + x0 - box[0], oy = y / scale + y0 - box[1];
+        const excludePx = entry.exclude.map(([rx, ry, rw, rh]) => {
+          const ex = Math.floor((rx - ox) * scale), ey = Math.floor((ry - oy) * scale);
+          return [ex, ey, Math.ceil((rx + rw - ox) * scale) - ex, Math.ceil((ry + rh - oy) * scale) - ey];
+        });
+        still = withoutLayers(still, entry.layers, excludePx);
+      }
       while ((data = encodePng(still.width, still.height, still.pixels)).length > budget && (still.width > 1 || still.height > 1)) still = halvePixels(still);
       if (data.length <= budget) send(id, { x: x / scale + x0 - box[0], y: y / scale + y0 - box[1], width: w / scale, height: h / scale, data_base64: data });
     }

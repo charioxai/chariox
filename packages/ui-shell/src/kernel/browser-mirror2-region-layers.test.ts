@@ -149,10 +149,10 @@ test('Row 3087: withoutLayersFilter refuses inversion when an opaque cover sits 
   assert.equal(withoutLayersFilter(video), null, 'full opaque modal over backdrop disables scrim inversion')
 
   overlays = [centerModal]
-  assert.equal(withoutLayersFilter(video), null, 'centered opaque modal covering >=10% disables scrim inversion')
+  assert.equal(withoutLayersFilter(video), 'brightness(4.00000) contrast(1.00000)', 'partial centered opaque modal keeps scrim inversion so exposed video strips count the backdrop once')
 
   overlays = [bottomBanner]
-  assert.equal(withoutLayersFilter(video), null, 'bottom opaque banner covering >=10% disables scrim inversion')
+  assert.equal(withoutLayersFilter(video), 'brightness(4.00000) contrast(1.00000)', 'partial bottom opaque banner keeps scrim inversion so exposed video top counts the backdrop once')
 
   overlays = [consentIframe]
   assert.equal(withoutLayersFilter(video), null, 'opaque consent iframe over backdrop disables scrim inversion')

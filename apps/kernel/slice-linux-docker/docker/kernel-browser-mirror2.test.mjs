@@ -8806,6 +8806,7 @@ test('Row 3087: videoLayers refuses translucent inversion under an opaque cover 
   const scrim = makeNode('div', body, { x: 0, y: 0, width: 1280, height: 800 }, { position: 'fixed', backgroundColor: 'rgba(0, 0, 0, 0.75)' });
   const fullModal = makeNode('div', body, { x: 0, y: 0, width: 1280, height: 800 }, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
   const centerModal = makeNode('div', body, { x: 250, y: 140, width: 300, height: 260 }, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
+  const centerModalButton = makeNode('button', centerModal, { x: 340, y: 260, width: 120, height: 40 }, { position: 'relative', backgroundColor: 'rgb(1, 108, 162)' });
   const bottomBanner = makeNode('div', body, { x: 0, y: 360, width: 1280, height: 140 }, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
   const cornerBadge = makeNode('div', body, { x: 105, y: 105, width: 32, height: 24 }, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
   const secondCornerBadge = makeNode('div', body, { x: 660, y: 105, width: 32, height: 24 }, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
@@ -8820,6 +8821,8 @@ test('Row 3087: videoLayers refuses translucent inversion under an opaque cover 
     if (hitIn(scrim, x, y)) stack.unshift(scrim);
     if (mode === 'fullModal' && hitIn(fullModal, x, y)) stack.unshift(fullModal);
     if (mode === 'centerModal' && hitIn(centerModal, x, y)) stack.unshift(centerModal);
+    if (mode === 'centerModalWithButton' && hitIn(centerModal, x, y)) stack.unshift(centerModal);
+    if (mode === 'centerModalWithButton' && hitIn(centerModalButton, x, y)) stack.unshift(centerModalButton);
     if (mode === 'bottomBanner' && hitIn(bottomBanner, x, y)) stack.unshift(bottomBanner);
     if ((mode === 'cornerBadge' || mode === 'twoBadges') && hitIn(cornerBadge, x, y)) stack.unshift(cornerBadge);
     if (mode === 'twoBadges' && hitIn(secondCornerBadge, x, y)) stack.unshift(secondCornerBadge);
@@ -8847,9 +8850,11 @@ test('Row 3087: videoLayers refuses translucent inversion under an opaque cover 
     mode = 'consentIframe';
     assert.equal(obs.videoLayers(id), null, 'full consent iframe over backdrop marks video occluded');
     mode = 'centerModal';
-    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [], 'large centered opaque modal over backdrop refuses scrim inversion');
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), { layers: [[0, 0, 0, 0.75]], exclude: [[150, 40, 300, 260]] }, 'partial centered opaque modal preserves scrim for exposed strips and excludes modal rect');
+    mode = 'centerModalWithButton';
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), { layers: [[0, 0, 0, 0.75]], exclude: [[240, 160, 120, 40], [150, 40, 300, 260]] }, 'opaque child button inside centered modal still excludes the enclosing modal card rect');
     mode = 'bottomBanner';
-    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [], 'bottom opaque banner covering >=10% refuses scrim inversion');
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), { layers: [[0, 0, 0, 0.75]], exclude: [[0, 260, 600, 100]] }, 'partial bottom opaque banner preserves scrim for exposed top and excludes banner rect');
     mode = 'cornerBadge';
     assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [[0, 0, 0, 0.75]], 'tiny single-corner badge still preserves scrim inversion');
     mode = 'twoBadges';
@@ -8902,6 +8907,25 @@ test('Row 3087: Mirror2.tiles skips occluded video stills and discards stills ra
   assert.equal(shots, 1, 'screenshot ran once');
   assert.equal(racedTiles.length, 0, 'raced still whose layers changed during capture is discarded instead of blown out 4x');
   assert.equal(stream.tilesPending, true, 'raced still marks tilesPending for prompt clean re-capture');
+
+  // 3. Partial opaque modal over scrim: strips scrim from exposed video edges while keeping modal pixels un-brightened.
+  const partialPx = Buffer.alloc(16 * 16 * 4);
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+    const i = (y * 16 + x) * 4;
+    if (x >= 4 && x < 12) { partialPx[i] = 1; partialPx[i + 1] = 108; partialPx[i + 2] = 162; partialPx[i + 3] = 255; }
+    else { partialPx[i] = 50; partialPx[i + 1] = 38; partialPx[i + 2] = 22; partialPx[i + 3] = 255; }
+  }
+  const partialPng = encodePng(16, 16, partialPx);
+  mirror.host.screenshot = async () => ({ data_base64: partialPng });
+  layerAnswers = [{ layers: [[0, 0, 0, 0.75]], exclude: [[4, 0, 8, 16]] }];
+  stream.tilesAt = 0;
+  stream.tilesPending = false;
+  const partialTiles = await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false, true);
+  assert.equal(partialTiles.length, 1);
+  const { decodePng } = await import('./kernel-browser-pixels.mjs');
+  const decodedPartial = decodePng(partialTiles[0].data_base64);
+  assert.deepEqual([...decodedPartial.pixels.subarray(0, 3)], [200, 152, 88], 'exposed strip restored so mirrored backdrop counts once');
+  assert.deepEqual([...decodedPartial.pixels.subarray(6 * 4, 6 * 4 + 3)], [1, 108, 162], 'modal pixels inside excluded rect are not brightened to cyan');
 });
 
 test('Row 2271: Mirror2.build keeps tilesPending false for progress-bar ticks when opaque_count matches backed tiles, and sets it when a hidden or new tile may appear', async () => {

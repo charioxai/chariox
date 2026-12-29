@@ -68,19 +68,12 @@ function layersOver(video: Element): Layer[] {
     const hits = root.elementsFromPoint(left + (right - left) * x!, top + (bottom - top) * y!), index = hits.indexOf(video)
     return index < 0 ? [] : hits.slice(0, index)
   })
-  // Same rule as layersOver in kernel-browser-mirror2-observer.mjs: a solid cover above a translucent backdrop must never
-  // be brightened by the backdrop's alpha.
-  const opaqueHits = over.map(hits => hits.find(opaqueCover) ?? null)
-  const opaqueCount = opaqueHits.filter(Boolean).length
+  // Full 5-point occlusion by a solid cover (cookie dialog, consent iframe): no video pixels show outside the cover,
+  // so skip scrim inversion completely. When a solid cover hides only part of the video, keep the translucent backdrop
+  // layer so exposed video strips still count the backdrop once (the mirrored solid cover hides the pixels behind it,
+  // and syncRegionLayers drops the filter synchronously the moment the backdrop leaves the DOM).
+  const opaqueCount = over.filter(hits => hits.some(opaqueCover)).length
   if (opaqueCount === over.length) return []
-  const coversArea = (at: Element | null): boolean => {
-    if (!at) return false
-    const box = at.getBoundingClientRect()
-    const ow = Math.max(0, Math.min(right, box.right) - Math.max(left, box.left))
-    const oh = Math.max(0, Math.min(bottom, box.bottom) - Math.max(top, box.top))
-    return ow * oh >= (right - left) * (bottom - top) * 0.1
-  }
-  if (opaqueCount >= 3 || opaqueHits.some(coversArea)) return []
   for (const hit of [...over[0]!].reverse()) if (!found.includes(hit) && over.every(hits => hits.includes(hit))) found.push(hit)
   return found.map(layer).filter(one => one !== null)
 }
