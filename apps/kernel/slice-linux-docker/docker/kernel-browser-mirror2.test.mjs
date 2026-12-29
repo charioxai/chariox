@@ -10270,3 +10270,62 @@ test('Row 2961: tiles above 60% viewport still get stills until a bound live reg
   assert.deepEqual(ordered.map(t => t.node_id), ['nHero', 'nSmall'], 'off-screen tile dropped and visible tiles prioritized largest-first');
   assert.equal(pixelCalls.some(expr => expr.includes('"nOff"')), false, 'off-screen tile must never invoke elementPixels');
 });
+
+test('Row 2961: deferred kind=frame owners are excluded from opaqueBoxes/regionBoxes so tiles() never emits invalid mirror tile for a frame node', async () => {
+  const host = {
+    pageSize: () => ({ width: 1280, height: 800 }),
+    scales: new Map([['tab', 1]]),
+    browser: {
+      connection: { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'doc1' } } }) },
+      documentIdsByTarget: new Map([['target', 'doc1']]),
+    },
+    protection: {},
+  };
+  const mirror = new Mirror2({ host });
+  mirror.frames = {
+    opaqueBoxes: async () => [],
+    regionBoxes: async () => [],
+  };
+  mirror.protectTargets = async () => {};
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.opaqueBoxes()')) {
+      return [
+        { id: 'n17', box: [0, 0, 800, 500], foreign: true }, // deferred frame (kind: 'frame')
+        { id: 'n18', box: [0, 0, 800, 500], foreign: true }, // unattached opaque foreign tile (kind: 'tile')
+        { id: 'n19', box: [0, 0, 400, 300] },                // ordinary video tile
+      ];
+    }
+    if (expr.includes('.regionBoxes()')) {
+      return [
+        { id: 'n17', box: [0, 0, 800, 500], clip: [0, 0, 800, 500], media: false },
+        { id: 'n18', box: [0, 0, 800, 500], clip: [0, 0, 800, 500], media: false },
+      ];
+    }
+    return [];
+  };
+  const world = { ref: 'world', connection: host.browser.connection, sessionId: 's' };
+  const tab = { tab_id: 'tab', target_id: 'target', document_id: 'doc1' };
+  const stream = {
+    tab_id: 'tab',
+    world,
+    frames: new Map(),
+    deferredFrames: new Map([['n17', { hostSlot: 0, depth: 1 }]]),
+  };
+
+  const oboxes = await mirror.opaqueBoxes(world, stream, { width: 1280, height: 800 });
+  assert.deepEqual(
+    oboxes.map(b => b.id),
+    ['n18', 'n19'],
+    'deferred kind=frame owner n17 must be excluded from opaqueBoxes so tiles() never emits a tile for a kind=frame node',
+  );
+
+  const rboxes = await mirror.regionBoxes(stream, tab);
+  assert.deepEqual(
+    rboxes.map(b => b.id),
+    ['n18'],
+    'deferred kind=frame owner n17 must be excluded from regionBoxes',
+  );
+
+  const rbox = await mirror.regionBox(stream, tab, 'n17');
+  assert.deepEqual(rbox, { missing: 'frame' }, 'deferred kind=frame owner n17 must report missing=frame in regionBox');
+});

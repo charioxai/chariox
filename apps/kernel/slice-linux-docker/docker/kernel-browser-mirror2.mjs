@@ -1843,7 +1843,7 @@ export class Mirror2 {
         if (rebalanced.ops?.length) ops.push(...rebalanced.ops);
         if (rebalanced.sheetOps?.length) childSheets.push(...rebalanced.sheetOps);
         if (rebalanced.resources?.length) resources.push(...rebalanced.resources);
-        if (rebalanced.opaqueGrew) stream.tilesPending = true;
+        if (rebalanced.opaqueGrew) { stream.tilesPending = true; stream.tilesAt = 0; }
       }
       const handed = stream.handed === true; stream.handed = true;
       const children = await this.frames.drain(stream, maskPolicy(stream, policy), tab, holdBulk);
@@ -3068,7 +3068,7 @@ export class Mirror2 {
     const current=()=>owner?owner.assertCurrent():assertCurrentDocument(world.connection,world.sessionId,tab.target_id,tab.document_id);
     await current();
     await this.protectTargets(world, tab, maskPolicy(stream, this.host.protection));
-    const boxes = [...(await this.evaluate(world, `${world.ref}.regionBoxes()`)).filter(b => !stream.frames.has(b.id)), ...await this.frames.regionBoxes(stream, world, tab, maskPolicy(stream, this.host.protection))];
+    const boxes = [...(await this.evaluate(world, `${world.ref}.regionBoxes()`)).filter(b => !stream.frames.has(b.id) && !stream.deferredFrames?.has(b.id)), ...await this.frames.regionBoxes(stream, world, tab, maskPolicy(stream, this.host.protection))];
     await current();
     assertNotCancelled(signal); return boxes;
   }
@@ -3089,7 +3089,7 @@ export class Mirror2 {
     const current = () => owner ? owner.assertCurrent() : assertCurrentDocument(world.connection, world.sessionId, tab.target_id, tab.document_id);
     await current();
     await this.protectTargets(world, tab, maskPolicy(stream, this.host.protection));
-    if (stream.frames.has(regionId)) {
+    if (stream.frames.has(regionId) || stream.deferredFrames?.has(regionId)) {
       await current();
       assertNotCancelled(signal);
       return { missing: 'frame' };
@@ -3099,7 +3099,7 @@ export class Mirror2 {
     assertNotCancelled(signal);
     return result && typeof result === 'object' ? result : { missing: 'shape' };
   }
-  async opaqueBoxes(world, stream, viewport = null) { return [...(await this.evaluate(world, `${world.ref}.opaqueBoxes()`)).filter(b => !b.foreign || !stream.frames.has(b.id)), ...await this.frames.opaqueBoxes(stream, world, viewport)]; }
+  async opaqueBoxes(world, stream, viewport = null) { return [...(await this.evaluate(world, `${world.ref}.opaqueBoxes()`)).filter(b => !b.foreign || (!stream.frames.has(b.id) && !stream.deferredFrames?.has(b.id))), ...await this.frames.opaqueBoxes(stream, world, viewport)]; }
   async tiles(world, tab, stream, reset, still, none = false, force = false) {
     // No opaque region in the page and no attached frame: nothing to place or capture. A DOM echo does not wait
     // for an evaluation in the page's next task (MP-08 click path, 8-12 ms behind a busy source page).

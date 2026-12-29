@@ -392,7 +392,7 @@ export class MirrorFrames {
         out.ops.push({ op: 'children', id: item.owner, children: [mounted.records[0].id], nodes: mounted.records }, ...mounted.ops);
         if (mounted.sheetOps?.length) out.sheetOps.push(...mounted.sheetOps);
         out.resources.push(...mounted.resources);
-        if ((stream.frames.get(item.owner)?.opaqueCount ?? 0) > 0) out.opaqueGrew = true;
+        if ((stream.frames.get(item.owner)?.opaqueCount ?? 0) > 0 || mounted.records.some(r => r.kind === 'tile' || r.foreign)) out.opaqueGrew = true;
       } catch (error) {
         if (error?.mirrorReason === 'css_incomplete') throw error;
         this.failed('rebalance', error);
