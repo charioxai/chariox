@@ -19,8 +19,38 @@ interface RecoveryPart { readonly id: string; readonly sendId: string; readonly 
 interface StoredPromptDraft { readonly draft: PromptDraft; readonly recovery: readonly RecoveryPart[] }
 const emptyStoredDraft: StoredPromptDraft = { draft: emptyPromptDraft, recovery: [] }
 const draftLimit = 2 * 1024 * 1024
+export const draftAttachmentLimitBytes = draftLimit
 const singleAttachmentBytes = (attachment: PromptAttachment) => Math.ceil((attachment.contents_base64?.length ?? 0) * 3 / 4)
 const attachmentBytes = (draft: PromptDraft) => draft.attachments.reduce((sum, attachment) => sum + singleAttachmentBytes(attachment), 0)
+/** Client-side attachment whose bytes are kept outside localStorage (IndexedDB or in-memory file handle). */
+export const isExternalDraftAttachment = (attachment: Pick<PromptAttachment, "url" | "contents_base64">): boolean =>
+  attachment.contents_base64 == null && attachment.url.startsWith("chariox-terminal://")
+export const withoutExternalDraftAttachments = (draft: PromptDraft): PromptDraft =>
+  draft.attachments.some(isExternalDraftAttachment)
+    ? { ...draft, attachments: draft.attachments.filter(attachment => !isExternalDraftAttachment(attachment)) }
+    : draft
+/** Splits attachments that exceed the localStorage cap into lightweight stubs (`contents_base64` omitted) plus the offloaded payloads to keep in IndexedDB. */
+export function splitPromptDraftAttachments(draft: PromptDraft, limit = draftLimit): { readonly stored: PromptDraft; readonly offloaded: readonly PromptAttachment[] } {
+  if (attachmentBytes(draft) <= limit) return { stored: draft, offloaded: [] }
+  const storedAttachments: PromptAttachment[] = []
+  const offloaded: PromptAttachment[] = []
+  let inlineBytes = 0
+  for (const attachment of draft.attachments) {
+    if (isExternalDraftAttachment(attachment)) {
+      storedAttachments.push(attachment)
+      continue
+    }
+    const size = singleAttachmentBytes(attachment)
+    if (inlineBytes + size <= limit) {
+      storedAttachments.push(attachment)
+      inlineBytes += size
+    } else {
+      storedAttachments.push({ url: attachment.url, mime: attachment.mime, filename: attachment.filename })
+      offloaded.push(attachment)
+    }
+  }
+  return { stored: { ...draft, attachments: storedAttachments }, offloaded }
+}
 function isDraft(value: unknown): value is PromptDraft {
   if (!value || typeof value !== "object") return false
   const draft = value as PromptDraft
@@ -59,6 +89,18 @@ export function readUnacceptedPrompt(storage: ClientStorage, principal: string, 
   return attachmentBytes(joined) > draftLimit ? { ...joined, attachments: draft.attachments } : joined
 }
 export const readPromptDraft = (storage: ClientStorage, principal: string, id: string): PromptDraft => storage.read(draftKey(principal, id))?.draft ?? emptyPromptDraft
+/** All attachment URLs currently referenced by a destination's stored draft or pending recovery parts. */
+export function storedDraftAttachmentUrls(storage: ClientStorage, principal: string, id: string): readonly string[] {
+  const stored = storage.read(draftKey(principal, id))
+  if (!stored) return []
+  return [
+    ...stored.draft.attachments.map(attachment => attachment.url),
+    ...stored.recovery.flatMap(part => part.draft.attachments.map(attachment => attachment.url)),
+  ]
+}
+/** All destination ids currently indexed for recovery under this principal. */
+export const storedDraftDestinations = (storage: ClientStorage, principal: string): readonly string[] =>
+  storage.read(destinationKey(principal)) ?? []
 export function savePromptDraft(storage: ClientStorage, principal: string, id: string, draft: PromptDraft, restoredSendIds: readonly string[] = []): ClientStorageWrite {
   if (attachmentBytes(draft) > draftLimit) return { saved: false, reason: "Draft attachments exceed the 2 MB browser storage limit." }
   const current = storage.read(draftKey(principal, id)) ?? emptyStoredDraft
