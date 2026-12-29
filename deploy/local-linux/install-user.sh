@@ -577,7 +577,7 @@ write_running_state() {
   fi
 }
 
-# Lists every Chariox home configured for this user: the default ~/.chariox plus any CHARIOX_HOME
+# Lists every Chariox home configured for this user: the default $HOME/.chariox plus any CHARIOX_HOME
 # configured in ~/.config/chariox/kernel.env.
 chariox_pid_dirs() {
   local dirs=()
