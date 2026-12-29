@@ -663,3 +663,68 @@ test('row 1447: rebuilding a surviving original series preserves detached occurr
     'undoing series delete preserves both the detached 2nd date exclusion and deleted 3rd date exclusion',
   );
 });
+
+test('row 1447: reminder notices and confirmation previews use screen-friendly local time without ISO Z', async (t) => {
+  const raised = [];
+  const baseNow = Date.parse('2026-12-29T09:20:00Z'); // 10:20 Europe/Paris
+  const { tools, lifecycle, wake } = createCalendar({
+    file: ':memory:',
+    now: () => baseNow,
+    remote: { async sync() {} },
+    schedule: { set() {}, cancel() {} },
+    notifications: {
+      clear() {},
+      raise(notice) {
+        raised.push(notice);
+      },
+    },
+  });
+  t.after(() => lifecycle.shutdown());
+
+  // 1. All-day event today with location -> "Today, all day · Main Hall" (never "2026-12-29T00:00:00.000Z")
+  await tools.calendar_create({
+    calendarId: 'local',
+    title: 'All-Day Release',
+    location: 'Main Hall',
+    startMs: Date.parse('2026-12-29T00:00:00Z'),
+    endMs: Date.parse('2026-12-30T00:00:00Z'),
+    allDay: true,
+    timeZone: 'Europe/Paris',
+    reminderMinutes: 0,
+  });
+
+  // 2. Timed event today at 10:30 Europe/Paris (09:30Z) -> "Today 10:30" (no Z, no AM/PM)
+  await tools.calendar_create({
+    calendarId: 'local',
+    title: 'Half-Hour Coffee',
+    startMs: Date.parse('2026-12-29T09:30:00Z'),
+    endMs: Date.parse('2026-12-29T10:30:00Z'),
+    allDay: false,
+    timeZone: 'Europe/Paris',
+    reminderMinutes: 15,
+  });
+
+  // 3. Tomorrow timed event at 08:45 Europe/Paris (07:45Z) with 1-day alert -> "Tomorrow 08:45"
+  await tools.calendar_create({
+    calendarId: 'local',
+    title: 'Morning Sync',
+    startMs: Date.parse('2026-12-30T07:45:00Z'),
+    endMs: Date.parse('2026-12-30T08:15:00Z'),
+    allDay: false,
+    timeZone: 'Europe/Paris',
+    reminderMinutes: 1440,
+  });
+
+  await wake({ id: 'reminders' });
+  assert.equal(raised.length, 3, 'all three due reminders fire');
+  const allDayNotice = raised.find((n) => n.title === 'All-Day Release');
+  const timedNotice = raised.find((n) => n.title === 'Half-Hour Coffee');
+  const tomorrowNotice = raised.find((n) => n.title === 'Morning Sync');
+  assert.equal(allDayNotice?.body, 'Today, all day · Main Hall');
+  assert.equal(timedNotice?.body, 'Today 10:30');
+  assert.equal(tomorrowNotice?.body, 'Tomorrow 08:45');
+  for (const n of raised) {
+    assert.doesNotMatch(n.body, /T\d{2}:\d{2}:\d{2}/, 'notice body must never contain raw ISO timestamp');
+    assert.doesNotMatch(n.body, /\bZ\b|AM|PM/, 'notice body must never show Z or 12-hour AM/PM');
+  }
+});

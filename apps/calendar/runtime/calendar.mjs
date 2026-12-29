@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { occurrenceDay, occurrences } from './series.mjs';
-import { Store } from './store.mjs';
+import { Store, formatEventWhen } from './store.mjs';
 import { writeRemote } from './write.mjs';
 
 const { uiActions } = JSON.parse(readFileSync(new URL('../schemas/ui-actions.json', import.meta.url)));
@@ -244,7 +244,7 @@ export function createCalendar({
         Action: actions[suffix],
         Calendar: [calendar.account, calendar.name].filter(Boolean).join(' · '),
         Event: e.title,
-        When: new Date(e.startMs).toISOString() + ' – ' + new Date(e.endMs).toISOString(),
+        When: formatEventWhen(e),
         Response: action === 'respond' && e.response,
       };
       const rows = [];

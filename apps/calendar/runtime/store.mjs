@@ -5,6 +5,87 @@ export function key(...parts) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
+function safeZone(timeZone) {
+  if (timeZone) {
+    try {
+      new Intl.DateTimeFormat('en-CA', { timeZone }).format(0);
+      return timeZone;
+    } catch {}
+  }
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+}
+
+function civilDate(ms, timeZone) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(ms);
+  const f = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `${f.year}-${f.month}-${f.day}`;
+}
+
+function shiftCivilDate(ymd, deltaDays) {
+  const [y, m, d] = ymd.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + deltaDays)).toISOString().slice(0, 10);
+}
+
+function formatClock24(ms, timeZone) {
+  return new Intl.DateTimeFormat(undefined, {
+    timeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).format(ms);
+}
+
+function formatShortDate(ms, timeZone, includeYear) {
+  return new Intl.DateTimeFormat(undefined, {
+    timeZone,
+    month: 'short',
+    day: 'numeric',
+    ...(includeYear ? { year: 'numeric' } : {}),
+  }).format(ms);
+}
+
+export function formatReminderWhen(event, now) {
+  const zone = safeZone(event.timeZone);
+  const today = civilDate(now, zone);
+  const tomorrow = shiftCivilDate(today, 1);
+  const yesterday = shiftCivilDate(today, -1);
+  const eventDay = event.allDay ? new Date(event.startMs).toISOString().slice(0, 10) : civilDate(event.startMs, zone);
+  const dayLabel =
+    eventDay === today
+      ? 'Today'
+      : eventDay === tomorrow
+        ? 'Tomorrow'
+        : eventDay === yesterday
+          ? 'Yesterday'
+          : formatShortDate(event.startMs, event.allDay ? 'UTC' : zone, eventDay.slice(0, 4) !== today.slice(0, 4));
+  if (event.allDay) return `${dayLabel}, all day`;
+  return `${dayLabel} ${formatClock24(event.startMs, zone)}`;
+}
+
+export function formatEventWhen(event) {
+  const zone = safeZone(event.timeZone);
+  if (event.allDay) {
+    const startDay = new Date(event.startMs).toISOString().slice(0, 10);
+    const inclusiveEndMs = Math.max(event.startMs, event.endMs - 86400000);
+    const endDay = new Date(inclusiveEndMs).toISOString().slice(0, 10);
+    const startText = formatShortDate(event.startMs, 'UTC', true);
+    if (startDay === endDay) return `${startText}, all day`;
+    return `${startText} – ${formatShortDate(inclusiveEndMs, 'UTC', true)}, all day`;
+  }
+  const startDay = civilDate(event.startMs, zone);
+  const endDay = civilDate(event.endMs, zone);
+  const startDate = formatShortDate(event.startMs, zone, true);
+  const startClock = formatClock24(event.startMs, zone);
+  const endClock = formatClock24(event.endMs, zone);
+  if (startDay === endDay) return `${startDate}, ${startClock} – ${endClock}`;
+  return `${startDate}, ${startClock} – ${formatShortDate(event.endMs, zone, true)}, ${endClock}`;
+}
+
 export class Store {
   constructor(file) {
     this.db = new DatabaseSync(file);
@@ -376,7 +457,7 @@ export class Store {
         await notifications.raise({
           itemId: id,
           title: event.title.slice(0, 120),
-          body: [new Date(event.startMs).toISOString(), event.location].filter(Boolean).join(' · '),
+          body: [formatReminderWhen(event, now), event.location].filter(Boolean).join(' · '),
           itemData: { eventId: id, startMs: event.startMs, allDay: Boolean(event.allDay) },
         });
         this.db

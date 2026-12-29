@@ -77,8 +77,9 @@
       <input id="title" placeholder="Title" aria-label="Event title" required maxlength="160">
       <input id="location" placeholder="Location" aria-label="Location" maxlength="512">
       <label>All-day<input id="allDay" type="checkbox"></label>
-      <label>Starts<input id="start" type="datetime-local" required></label>
-      <label>Ends<input id="end" type="datetime-local" required></label>
+      <label>Starts<span class="when-inputs"><input id="startDate" type="date" aria-label="Start date" required><input id="startTime" type="text" inputmode="numeric" list="clock-times" pattern="([01]\d|2[0-3]):[0-5]\d" placeholder="09:00" maxlength="5" aria-label="Start time" required><input id="start" type="hidden"></span></label>
+      <label>Ends<span class="when-inputs"><input id="endDate" type="date" aria-label="End date" required><input id="endTime" type="text" inputmode="numeric" list="clock-times" pattern="([01]\d|2[0-3]):[0-5]\d" placeholder="10:00" maxlength="5" aria-label="End time" required><input id="end" type="hidden"></span></label>
+      <datalist id="clock-times"></datalist>
       <label>Time zone<select id="zone"></select></label>
       <label>Repeat<select id="repeat">
         <option value="">Never</option><option value="DAILY">Every day</option><option value="WEEKLY">Every week</option>

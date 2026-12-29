@@ -5,6 +5,16 @@ const detail = el('detail');
 const zones = new Set([systemZone, 'UTC', ...Intl.supportedValuesOf('timeZone')]);
 for (const zone of zones) el('zone').add(new Option(zone.replaceAll('_', ' '), zone));
 for (const option of el('reminder').options) el('second').add(option.cloneNode(true));
+const clockTimes = el('clock-times');
+if (clockTimes) {
+  for (let h = 0; h < 24; h++) {
+    for (const m of ['00', '30']) {
+      const opt = document.createElement('option');
+      opt.value = String(h).padStart(2, '0') + ':' + m;
+      clockTimes.append(opt);
+    }
+  }
+}
 
 let durationMs = 3600000;
 function alertLabel(minutes) {
@@ -15,17 +25,46 @@ function alertLabel(minutes) {
   return minutes + ' minutes before';
 }
 
+function normalizeTime(value) {
+  const trimmed = value.trim();
+  const short = /^(\d):([0-5]\d)$/.exec(trimmed);
+  return short ? '0' + short[1] + ':' + short[2] : trimmed;
+}
+
+function writeWhen(name, raw) {
+  const all = el('allDay').checked;
+  const datePart = raw.slice(0, 10);
+  const timePart = raw.length >= 16 ? raw.slice(11, 16) : name === 'start' ? '09:00' : '10:00';
+  el(name + 'Date').value = datePart;
+  if (!all) el(name + 'Time').value = timePart;
+  el(name).value = all ? datePart : datePart ? datePart + 'T' + timePart : '';
+}
+
+function syncWhen(name, normalize = false) {
+  const all = el('allDay').checked;
+  const datePart = el(name + 'Date').value;
+  if (all) {
+    el(name).value = datePart;
+    return;
+  }
+  const timeInput = el(name + 'Time');
+  const timePart = normalize ? normalizeTime(timeInput.value) : timeInput.value.trim();
+  if (normalize && timePart !== timeInput.value) timeInput.value = timePart;
+  el(name).value = datePart && /^([01]\d|2[0-3]):[0-5]\d$/.test(timePart) ? datePart + 'T' + timePart : '';
+}
+
 function dateInputs() {
   const all = el('allDay').checked;
   for (const name of ['start', 'end']) {
-    const input = el(name);
-    const value = input.value;
-    input.type = all ? 'date' : 'datetime-local';
-    input.value = all
-      ? value.slice(0, 10)
-      : value.length === 10
-        ? value + (name === 'start' ? 'T09:00' : 'T10:00')
-        : value;
+    const timeInput = el(name + 'Time');
+    const currentDate = el(name + 'Date').value || el(name).value.slice(0, 10);
+    const currentTime = timeInput.value || el(name).value.slice(11, 16) || (name === 'start' ? '09:00' : '10:00');
+    timeInput.hidden = all;
+    timeInput.required = !all;
+    if (currentDate) {
+      if (!all) timeInput.value = currentTime;
+      el(name).value = all ? currentDate : currentDate + 'T' + currentTime;
+    }
   }
   el('zone').parentElement.hidden = all;
   durationMs = all ? 86400000 : 3600000;
@@ -76,14 +115,16 @@ export function eventSheet(invoke, refresh) {
     return el('allDay').checked ? new Date(ms).toISOString().slice(0, 10) : wall(ms, el('zone').value);
   }
   function shiftEnd() {
+    syncWhen('start');
     const startMs = parseField('start');
     if (!Number.isFinite(startMs) || durationMs <= 0) return;
     const nextEnd = startMs + durationMs;
-    el('end').value = formatField(nextEnd);
+    writeWhen('end', formatField(nextEnd));
     original.start = startMs;
     original.end = nextEnd;
   }
   function trackDuration() {
+    syncWhen('end');
     const startMs = parseField('start');
     const endMs = parseField('end');
     if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
@@ -91,10 +132,20 @@ export function eventSheet(invoke, refresh) {
       original.end = endMs;
     }
   }
-  el('start').addEventListener('change', shiftEnd);
-  el('start').addEventListener('input', shiftEnd);
-  el('end').addEventListener('change', trackDuration);
-  el('end').addEventListener('input', trackDuration);
+  el('startDate').addEventListener('change', shiftEnd);
+  el('startDate').addEventListener('input', shiftEnd);
+  el('startTime').addEventListener('input', shiftEnd);
+  el('startTime').addEventListener('change', () => {
+    syncWhen('start', true);
+    shiftEnd();
+  });
+  el('endDate').addEventListener('change', trackDuration);
+  el('endDate').addEventListener('input', trackDuration);
+  el('endTime').addEventListener('input', trackDuration);
+  el('endTime').addEventListener('change', () => {
+    syncWhen('end', true);
+    trackDuration();
+  });
   const guestSuggestions = el('guest-suggestions');
   let guestSuggestTimer = null;
   let guestSuggestedFor = 0;
@@ -164,7 +215,7 @@ export function eventSheet(invoke, refresh) {
       ['end', event?.endMs ?? defaultEndMs],
     ]) {
       original[id] = ms;
-      el(id).value = allDay ? new Date(ms).toISOString().slice(0, 10) : wall(ms, zone);
+      writeWhen(id, allDay ? new Date(ms).toISOString().slice(0, 10) : wall(ms, zone));
     }
     durationMs = Math.max(allDay ? 86400000 : 60000, original.end - original.start);
     for (const field of ['title', 'location', 'notes', 'url', 'repeat'])
@@ -254,6 +305,8 @@ export function eventSheet(invoke, refresh) {
   el('form').addEventListener('input', clearRepeatScope);
   dialog.addEventListener('close', clearRepeatScope);
   el('save').onclick = () => {
+    syncWhen('start', true);
+    syncWhen('end', true);
     if (!el('form').reportValidity()) return;
     const allDay = el('allDay').checked;
     const timeZone = el('zone').value;

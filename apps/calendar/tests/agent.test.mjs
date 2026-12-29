@@ -232,3 +232,31 @@ test('row 1447: agent can pass scope this or future on repeating edit and delete
     ['Agent One-Off', 'Agent Split'],
   );
 });
+
+test('row 1447: meeting confirmation previews format When in local 24h time without ISO Z', async (t) => {
+  const { event, preview } = await connected(t);
+  const timedRows = preview('calendar_invite', {
+    calendarId: event.calendarId,
+    title: 'Design Sync',
+    startMs: Date.parse('2026-12-29T09:30:00Z'),
+    endMs: Date.parse('2026-12-29T10:30:00Z'),
+    timeZone: 'Europe/Paris',
+    guests: ['teammate@example.org'],
+  });
+  const timedWhen = timedRows.find((r) => r.label === 'When')?.value ?? '';
+  assert.match(timedWhen, /10:30 – 11:30/, 'timed preview uses 24-hour local range');
+  assert.doesNotMatch(timedWhen, /T\d{2}:\d{2}|Z\b|AM|PM/);
+
+  const allDayRows = preview('calendar_invite', {
+    calendarId: event.calendarId,
+    title: 'Company Offsite',
+    startMs: Date.parse('2026-12-29T00:00:00Z'),
+    endMs: Date.parse('2026-12-30T00:00:00Z'),
+    allDay: true,
+    timeZone: 'Europe/Paris',
+    guests: ['teammate@example.org'],
+  });
+  const allDayWhen = allDayRows.find((r) => r.label === 'When')?.value ?? '';
+  assert.match(allDayWhen, /all day/, 'all-day preview states all day');
+  assert.doesNotMatch(allDayWhen, /T\d{2}:\d{2}|Z\b|AM|PM/);
+});

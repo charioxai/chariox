@@ -216,11 +216,19 @@ nav [aria-pressed='true'] {
   padding: 16px 24px;
   display: flex;
   flex-direction: column;
+  min-height: 0;
   overflow: auto;
   touch-action: pan-y;
 }
+main:has(#grid.month) .dates {
+  padding: 10px 20px 8px;
+  overflow: hidden;
+}
 .period {
   margin-bottom: 12px;
+}
+main:has(#grid.month) .period {
+  margin-bottom: 6px;
 }
 h1 {
   font-weight: 650;
@@ -236,6 +244,11 @@ h1 {
   grid-template-rows: 28px;
   grid-auto-rows: minmax(64px, 1fr);
   flex: 1;
+  min-height: 0;
+}
+#grid.month {
+  grid-template-rows: 22px repeat(var(--month-weeks, 6), minmax(0, 1fr));
+  grid-auto-rows: unset;
 }
 #grid.year {
   grid-template-columns: repeat(auto-fit, minmax(156px, 1fr));
@@ -272,12 +285,13 @@ h1 {
 .date {
   border-top: 1px solid var(--chariox-line);
   border-radius: 0;
+  min-height: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 4px;
-  padding: 5px;
+  gap: 2px;
+  padding: 3px 4px;
 }
 .date.outside {
   color: var(--chariox-muted);
@@ -285,9 +299,11 @@ h1 {
 .date b {
   display: grid;
   place-items: center;
-  min-height: 32px;
-  width: 32px;
+  min-height: 26px;
+  width: 26px;
+  flex-shrink: 0;
   border-radius: var(--chariox-button-curve);
+  font-size: 13px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
@@ -306,9 +322,11 @@ h1 {
 .date span {
   background: var(--chariox-surface-selected);
   border-left: 3px solid var(--cal-color, var(--cal-0));
-  font-size: 12px;
+  font-size: 11px;
+  line-height: 1.25;
   width: 100%;
-  padding: 3px 6px;
+  flex-shrink: 0;
+  padding: 2px 5px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -317,12 +335,44 @@ h1 {
 }
 .date .more {
   width: 100%;
-  padding: 0 6px;
+  flex-shrink: 0;
+  padding: 0 5px;
   font-size: 11px;
+  line-height: 1.2;
   font-weight: 500;
   color: var(--chariox-muted);
   text-align: left;
   white-space: nowrap;
+}
+@media (max-height: 520px) {
+  main:has(#grid.month) .dates {
+    padding: 4px 16px;
+  }
+  main:has(#grid.month) .period {
+    margin-bottom: 2px;
+  }
+  #grid.month .date {
+    padding: 2px;
+    gap: 2px;
+  }
+  #grid.month .date b {
+    min-height: 22px;
+    width: 22px;
+    font-size: 12px;
+  }
+  #grid.month .date span {
+    font-size: 0;
+    padding: 0;
+    border-left: 0;
+    width: 5px;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--cal-color, var(--cal-0));
+  }
+  #grid.month .date span ~ span,
+  #grid.month .date .more {
+    display: none;
+  }
 }
 aside {
   border-left: 1px solid var(--chariox-line);
@@ -430,6 +480,23 @@ input[type='checkbox'] {
 }
 form label > * {
   max-width: 73%;
+}
+.when-inputs {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: 0 1 73%;
+}
+.when-inputs input[type='date'] {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.when-inputs input[type='text'] {
+  width: 5.5em;
+  flex: 0 0 auto;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 #title {
   font-weight: 600;

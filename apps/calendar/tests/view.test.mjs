@@ -8,6 +8,11 @@ import { SANDBOX } from '../../../packages/app-view-host/document.mjs';
 import { SOURCE_PREFIX, SOURCE_SUFFIX } from '../../../packages/app-view-host/bundle.mjs';
 
 const stage = process.env.CALENDAR_STAGE;
+async function fillWhen(page, name, value) {
+  const [datePart, timePart] = value.split('T');
+  await page.fill('#' + name + 'Date', datePart);
+  if (timePart) await page.fill('#' + name + 'Time', timePart);
+}
 test('packaged Calendar view on desktop and phone', { skip: !stage }, async (t) => {
   const browser = await chromium.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
@@ -293,8 +298,8 @@ test('all-day dates stay on the selected day east and west of UTC', { skip: !sta
     await page.click('#add');
     await page.fill('#title', 'Day off');
     await page.check('#allDay');
-    await page.fill('#start', '2030-01-01');
-    await page.fill('#end', '2030-01-02');
+    await fillWhen(page, 'start', '2030-01-01');
+    await fillWhen(page, 'end', '2030-01-02');
     await page.click('#save');
     await page.locator('#undo').waitFor({ timeout: 2000 });
     assert.match(await page.locator('#period').innerText(), /Jan 1$/);
@@ -363,7 +368,7 @@ test(
       }
       if (fall) {
         await page.fill('#title', 'Late hour');
-        await page.fill('#start', date + 'T01:15');
+        await fillWhen(page, 'start', date + 'T01:15');
         await page.click('#save');
         await page.click('#grid .event');
         await page.click('#edit');
@@ -906,7 +911,7 @@ test('editor preserves event duration when moving Start, detail sheet renders sa
   // Edit Client Sync (45 min): changing Start from 09:00 to 14:00 auto-shifts End to 14:45
   await page.click('#edit');
   await page.locator('#editor').waitFor({ state: 'visible' });
-  await page.fill('#start', '2030-01-02T14:00');
+  await fillWhen(page, 'start', '2030-01-02T14:00');
   assert.equal(await page.inputValue('#end'), '2030-01-02T14:45');
   await page.click('#save');
   await page.locator('#editor').waitFor({ state: 'hidden' });
@@ -920,18 +925,18 @@ test('editor preserves event duration when moving Start, detail sheet renders sa
   // New timed draft: moving Start earlier (09:00-10:00 -> 08:00) preserves 1-hour duration (-> 09:00)
   await page.click('#add');
   await page.fill('#title', 'Early Standup');
-  await page.fill('#start', '2030-01-10T09:00');
-  await page.fill('#end', '2030-01-10T10:00');
-  await page.fill('#start', '2030-01-10T08:00');
+  await fillWhen(page, 'start', '2030-01-10T09:00');
+  await fillWhen(page, 'end', '2030-01-10T10:00');
+  await fillWhen(page, 'start', '2030-01-10T08:00');
   assert.equal(await page.inputValue('#end'), '2030-01-10T09:00');
 
   // All-day draft duration preservation: moving earlier AND later preserves 2-day span
   await page.check('#allDay');
-  await page.fill('#start', '2030-01-10');
-  await page.fill('#end', '2030-01-12');
-  await page.fill('#start', '2030-01-08');
+  await fillWhen(page, 'start', '2030-01-10');
+  await fillWhen(page, 'end', '2030-01-12');
+  await fillWhen(page, 'start', '2030-01-08');
   assert.equal(await page.inputValue('#end'), '2030-01-10');
-  await page.fill('#start', '2030-01-13');
+  await fillWhen(page, 'start', '2030-01-13');
   assert.equal(await page.inputValue('#end'), '2030-01-15');
   await page.click('#cancel');
 
@@ -1806,4 +1811,149 @@ test('row 1447: Month view clearly marks today with an iOS-style circular badge 
     }
     await context.close();
   }
+});
+
+test('row 1447: Month view fits 5 and 6 weeks without cutoff, switches to dots at small heights, and editor uses 24-hour time', async (t) => {
+  const fixedNow = '2026-12-29T09:20:00Z';
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.parse(fixedNow),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'All-Day Release',
+    startMs: Date.parse('2026-12-29T00:00:00Z'),
+    endMs: Date.parse('2026-12-30T00:00:00Z'),
+    allDay: true,
+    timeZone: 'UTC',
+  });
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Half-Hour Coffee',
+    startMs: Date.parse('2026-12-29T10:30:00Z'),
+    endMs: Date.parse('2026-12-29T11:30:00Z'),
+    timeZone: 'UTC',
+  });
+  await app.tools.calendar_create({
+    calendarId: 'local',
+    title: 'Six-Week August Event',
+    startMs: Date.parse('2026-08-31T10:00:00Z'),
+    endMs: Date.parse('2026-08-31T11:00:00Z'),
+    timeZone: 'UTC',
+  });
+
+  const uiDir = new URL('../ui/', import.meta.url);
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  t.after(() => browser.close());
+
+  const openCal = async (width, height) => {
+    const context = await browser.newContext({ timezoneId: 'UTC', locale: 'en-US', viewport: { width, height } });
+    const page = await context.newPage();
+    await page.clock.setFixedTime(new Date(fixedNow));
+    page.setDefaultTimeout(3000);
+    await page.exposeFunction('invoke', async (name, input) => app.tools[name](input));
+    await page.route('https://calendar.test/**', (route) => {
+      const pathname = new URL(route.request().url()).pathname;
+      const file = pathname === '/' ? 'index.html' : pathname.slice(1);
+      const contentType = file.endsWith('.css')
+        ? 'text/css; charset=utf-8'
+        : file.endsWith('.mjs')
+          ? 'text/javascript; charset=utf-8'
+          : 'text/html; charset=utf-8';
+      return route.fulfill({ contentType, body: readFileSync(new URL(file, uiDir), 'utf8') });
+    });
+    await page.addInitScript(() => {
+      window.chariox = { call: (...args) => window.invoke(...args) };
+    });
+    await page.goto('https://calendar.test/');
+    await page.locator('#grid.month').waitFor();
+    return { context, page };
+  };
+
+  // 1. Desktop Calendar window inside 1440x900 (~1060x660): 5-week Dec 2026 fits completely without scroll or clipping today.
+  const { context, page } = await openCal(1060, 660);
+  const decMetrics = await page.evaluate(() => {
+    const dates = document.querySelector('.dates');
+    const cells = [...document.querySelectorAll('#grid.month .date')];
+    const last = cells.at(-1).getBoundingClientRect();
+    const today = document.querySelector('.date[aria-current="date"]').getBoundingClientRect();
+    const datesRect = dates.getBoundingClientRect();
+    return {
+      cellCount: cells.length,
+      scrollOverflowY: dates.scrollHeight - dates.clientHeight,
+      lastBottom: last.bottom,
+      todayBottom: today.bottom,
+      datesBottom: datesRect.bottom,
+    };
+  });
+  assert.equal(decMetrics.cellCount, 35, '5-week month (Dec 2026) renders 5 rows (35 cells), not 6');
+  assert.ok(decMetrics.scrollOverflowY <= 1, `5-week month must not scroll (overflow=${decMetrics.scrollOverflowY})`);
+  assert.ok(decMetrics.todayBottom <= decMetrics.datesBottom + 1, 'today cell in last week must not be cut at bottom');
+  assert.ok(decMetrics.lastBottom <= decMetrics.datesBottom + 1, 'last week row must fit completely inside .dates');
+
+  // 2. 6-week month (August 2026: Sat Aug 1 .. Mon Aug 31 spans 6 Mon-Sun weeks) also fits at 1060x660 without scroll or cutoff.
+  for (let i = 0; i < 4; i++) await page.click('#previous');
+  await page.getByRole('heading', { name: 'August 2026' }).waitFor();
+  const augMetrics = await page.evaluate(() => {
+    const dates = document.querySelector('.dates');
+    const cells = [...document.querySelectorAll('#grid.month .date')];
+    const last = cells.at(-1).getBoundingClientRect();
+    const datesRect = dates.getBoundingClientRect();
+    return {
+      cellCount: cells.length,
+      scrollOverflowY: dates.scrollHeight - dates.clientHeight,
+      lastBottom: last.bottom,
+      datesBottom: datesRect.bottom,
+    };
+  });
+  assert.equal(augMetrics.cellCount, 42, '6-week month (Aug 2026) renders 6 rows (42 cells)');
+  assert.ok(augMetrics.scrollOverflowY <= 1, `6-week month must not scroll at 1060x660 (overflow=${augMetrics.scrollOverflowY})`);
+  assert.ok(augMetrics.lastBottom <= augMetrics.datesBottom + 1, '6th week row must fit completely inside .dates');
+
+  // 3. Editor form displays 24-hour time inputs (never datetime-local AM/PM in en-US locale).
+  await page.click('#today');
+  await page.locator('.event', { hasText: 'Half-Hour Coffee' }).first().click();
+  await page.click('#edit');
+  await page.locator('#editor[open]').waitFor();
+  const editorInfo = await page.evaluate(() => ({
+    startType: document.getElementById('start')?.type,
+    endType: document.getElementById('end')?.type,
+    startTimeVisible: !document.getElementById('startTime')?.hidden,
+    startTimeValue: document.getElementById('startTime')?.value,
+    endTimeValue: document.getElementById('endTime')?.value,
+    startDateValue: document.getElementById('startDate')?.value,
+    hiddenStartValue: document.getElementById('start')?.value,
+  }));
+  assert.notEqual(editorInfo.startType, 'datetime-local', 'editor must not use browser-locale datetime-local AM/PM input');
+  assert.notEqual(editorInfo.endType, 'datetime-local', 'editor must not use browser-locale datetime-local AM/PM input');
+  assert.equal(editorInfo.startTimeVisible, true);
+  assert.equal(editorInfo.startDateValue, '2026-12-29');
+  assert.equal(editorInfo.startTimeValue, '10:30');
+  assert.equal(editorInfo.endTimeValue, '11:30');
+  assert.equal(editorInfo.hiddenStartValue, '2026-12-29T10:30');
+  await context.close();
+
+  // 4. Small desktop window height (1060x460): switches month event chips to compact dots and still fits without scroll.
+  const small = await openCal(1060, 460);
+  const dotMetrics = await small.page.evaluate(() => {
+    const dates = document.querySelector('.dates');
+    const chip = document.querySelector('.date span');
+    const cs = chip ? getComputedStyle(chip) : null;
+    return {
+      scrollOverflowY: dates.scrollHeight - dates.clientHeight,
+      chipFontSize: cs ? parseFloat(cs.fontSize) : null,
+      chipWidth: cs ? parseFloat(cs.width) : null,
+      chipHeight: cs ? parseFloat(cs.height) : null,
+    };
+  });
+  assert.ok(dotMetrics.scrollOverflowY <= 1, `short window month must not scroll (overflow=${dotMetrics.scrollOverflowY})`);
+  assert.equal(dotMetrics.chipFontSize, 0, 'short window switches month chips to dots (font-size: 0)');
+  assert.ok(dotMetrics.chipWidth <= 8 && dotMetrics.chipHeight <= 8, 'short window renders compact event dots');
+  await small.context.close();
 });

@@ -139,18 +139,22 @@ function dateButton(d, nextMode = 'day') {
   return button;
 }
 function monthGrid(days, events) {
+  const weeks = Math.round(days.length / 7);
+  grid.style.setProperty('--month-weeks', String(weeks));
+  grid.dataset.weeks = String(weeks);
+  const chipLimit = weeks >= 6 ? 1 : 2;
   for (const d of days.slice(0, 7)) grid.append(element('div', format(d, { weekday: 'short' }), 'weekday'));
   for (const d of days) {
     // First tap selects a day in Month view to update the split agenda (iOS Calendar); tapping the selected day drills into Day view.
     const button = dateButton(d, same(d, selected) ? 'day' : 'month');
     button.classList.toggle('outside', d.getMonth() !== selected.getMonth());
     const items = onDay(d, events);
-    for (const entry of items.slice(0, 2)) {
+    for (const entry of items.slice(0, chipLimit)) {
       const chip = element('span', entry.title);
       chip.style.setProperty('--cal-color', calendarColor(entry.calendarId));
       button.append(chip);
     }
-    if (items.length > 2) button.append(element('small', '+' + (items.length - 2) + ' more', 'more'));
+    if (items.length > chipLimit) button.append(element('small', '+' + (items.length - chipLimit) + ' more', 'more'));
     grid.append(button);
   }
 }
@@ -211,8 +215,13 @@ async function render() {
   const current = ++sequence;
   const first = mode === 'month' ? new Date(selected.getFullYear(), selected.getMonth(), 1) : selected;
   const timed = mode === 'day' || mode === 'week';
-  const begin = mode === 'month' || timed ? plus(first, -((first.getDay() + 6) % 7)) : first;
-  const count = { day: 7, week: 7, month: 42, year: 1, list: 90 }[mode];
+  const lead = (first.getDay() + 6) % 7;
+  const begin = mode === 'month' || timed ? plus(first, -lead) : first;
+  const monthWeeks =
+    mode === 'month'
+      ? Math.ceil((lead + new Date(selected.getFullYear(), selected.getMonth() + 1, 0).getDate()) / 7)
+      : 6;
+  const count = { day: 7, week: 7, month: monthWeeks * 7, year: 1, list: 90 }[mode];
   const days = Array.from({ length: count }, (_, i) => plus(begin, i));
   const end = new Date(Math.max(+plus(begin, count), +plus(selected, 8)));
   const [list, result] = await Promise.all([
