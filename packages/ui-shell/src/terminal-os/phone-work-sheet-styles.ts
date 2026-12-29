@@ -76,7 +76,10 @@ export const phoneWorkSheetStyles = `
   .terminal-os .phone-sheet-controls button { display: flex; align-items: center; gap: var(--density-pad-inline); min-height: var(--touch-target); padding: 0 var(--density-pad-inline) 0 var(--density-pad-block); border: 0; color: var(--muted); background: transparent; font-weight: 500; }
   .terminal-os .phone-sheet-controls .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
   .terminal-os [data-phone-sheet] :is(.agent-option-choices,.app-popup-body) { max-height: none; overflow: visible; }
+  .terminal-os .new-room-popup[data-phone-sheet] .room-setup-row { min-height: var(--touch-target); }
+  .terminal-os .new-room-popup[data-phone-sheet] .create-room-button { height: auto; min-height: var(--touch-target); }
   .terminal-os [data-phone-sheet] :is(.nav-row,.agent-option-choice,.work-icon-action,.work-editor-actions button,.work-editor-delete,.work-editor-save,[data-work-detail] .work-actions button) { min-height: var(--touch-target); height: auto; white-space: normal; overflow-wrap: anywhere; }
+  .terminal-os [data-phone-sheet] .nav-row-trailing-action { min-width: var(--touch-target); min-height: var(--touch-target); width: var(--touch-target); height: var(--touch-target); }
   .terminal-os [data-phone-sheet] [data-work-detail] .work-icon-action { min-width: var(--touch-target); }
   .terminal-os [data-phone-sheet] [data-work-detail] [data-action="edit-queued-prompt"] { width: auto; justify-items: start; }
   .terminal-os [data-phone-sheet] [data-work-detail] .work-actions .button-ghost.button-compact { min-width: var(--touch-target); justify-content: flex-start; padding-inline: 0 var(--density-pad-inline); border-inline-start-width: 0; }
