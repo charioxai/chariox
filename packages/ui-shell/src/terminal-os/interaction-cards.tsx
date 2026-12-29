@@ -323,13 +323,15 @@ const InteractionDetail = memo(function InteractionDetail({ browser, interaction
     if (!custom || pending) return
     const trimmedUser = username.trim()
     if (!trimmedUser) {
-      setValidation({ field: "username", text: runtimeCardCopy.credential_secret.missing_field_error.replace("{field}", (custom.username?.label || runtimeCardCopy.credential_secret.username_label).toLowerCase()) })
+      const label = (custom.username?.label || runtimeCardCopy.credential_secret.username_label).toLowerCase()
+      setValidation({ field: "username", text: runtimeCardCopy.credential_secret.missing_field_error.replace("{field}", () => label) })
       usernameInput.current?.focus()
       return
     }
     // Rule 12: existing site passwords can be any non-empty length; only an empty box is refused.
     if (!reply.length) {
-      setValidation({ field: "password", text: runtimeCardCopy.credential_secret.missing_field_error.replace("{field}", (custom.label || runtimeCardCopy.credential_secret.password_label).toLowerCase()) })
+      const label = (custom.label || runtimeCardCopy.credential_secret.password_label).toLowerCase()
+      setValidation({ field: "password", text: runtimeCardCopy.credential_secret.missing_field_error.replace("{field}", () => label) })
       passwordInput.current?.focus()
       return
     }
@@ -367,7 +369,7 @@ const InteractionDetail = memo(function InteractionDetail({ browser, interaction
             ) : null}
           </> : signIn ? <>
             {resolved.title ? <h3 className="signin-card-title" data-signin-title>{resolved.title}</h3> : null}
-            <p className="signin-card-subtitle" data-signin-subtitle>{signInHost ? runtimeCardCopy.credential_secret.vault_binding_subtitle.replace("{host}", signInHost) : resolved.message}</p>
+            <p className="signin-card-subtitle" data-signin-subtitle>{signInHost ? runtimeCardCopy.credential_secret.vault_binding_subtitle.replace("{host}", () => signInHost) : resolved.message}</p>
           </> : <p className="interaction-message">{resolved.message}</p>}
           {requesterInfo ? <div className="passkey-popup-requester" data-interaction-requester>
             {machine && interaction.cardType === "kernel_access_grant" ? <p className="passkey-popup-meta">{runtimeCardCopy.kernel_access_grant.origin_machine_label}: {machine}</p> : null}
