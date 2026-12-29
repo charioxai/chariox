@@ -257,3 +257,48 @@ test("moving between two Rooms that take no message, the prompt says why for the
   assert.equal(await front("window-2"), "This Room has no agent yet. Add one to start.")
   assert.equal(await front("window-1"), hidden)
 })
+
+test("row 3028: unfocused first-key capture and Backspace/Delete use execCommand so native Undo stays intact", async t => {
+  const shell = await mount(t)
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await shell.openRoom()
+  const area = input(shell)
+  const ViewKey = shell.doc.defaultView!.KeyboardEvent
+
+  const calls: Array<[string, boolean, string | undefined]> = []
+  ;(shell.doc as unknown as { execCommand: (cmd: string, ui?: boolean, val?: string) => boolean }).execCommand = (cmd, ui = false, val) => {
+    calls.push([cmd, ui, val])
+    const start = area.selectionStart ?? area.value.length
+    const end = area.selectionEnd ?? start
+    if (cmd === "insertText" && typeof val === "string") {
+      area.value = area.value.slice(0, start) + val + area.value.slice(end)
+      area.setSelectionRange(start + val.length, start + val.length)
+      return true
+    }
+    if (cmd === "delete") {
+      const from = start === end ? Math.max(0, start - 1) : start
+      area.value = area.value.slice(0, from) + area.value.slice(end)
+      area.setSelectionRange(from, from)
+      return true
+    }
+    if (cmd === "forwardDelete") {
+      const to = start === end ? Math.min(area.value.length, end + 1) : end
+      area.value = area.value.slice(0, start) + area.value.slice(to)
+      area.setSelectionRange(start, start)
+      return true
+    }
+    return false
+  }
+
+  // Blur textarea so typing routes through document-level unfocused first-key capture.
+  area.blur()
+  await act(async () => { shell.doc.body.dispatchEvent(new ViewKey("keydown", { key: "h", bubbles: true, cancelable: true })) })
+  assert.equal(area.value, "h")
+  assert.deepEqual(calls[0], ["insertText", false, "h"], "unfocused printable first key must insert via execCommand('insertText')")
+
+  // Blur again and press Backspace: must delete through execCommand('delete').
+  area.blur()
+  await act(async () => { shell.doc.body.dispatchEvent(new ViewKey("keydown", { key: "Backspace", bubbles: true, cancelable: true })) })
+  assert.equal(area.value, "")
+  assert.deepEqual(calls[1], ["delete", false, undefined], "unfocused Backspace must delete via execCommand('delete')")
+})

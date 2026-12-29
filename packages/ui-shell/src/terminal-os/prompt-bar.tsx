@@ -1304,18 +1304,25 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       if (phoneRouteRef.current.active && phoneRouteRef.current.folded) flushSync(() => phoneRouteRef.current.fold(false))
       if (element.readOnly) { element.focus(); return }
       const key = event.key || ""
-      // Insert the first typed character synchronously rather than relying on the browser to retarget
-      // an in-flight keydown after focus(), which drops the first letter in WebKit/Firefox and on buttons.
+      // Insert the first typed character synchronously through native execCommand("insertText") so browser Undo (Ctrl/Cmd+Z)
+      // tracks it cleanly and never resurrects a previously cleared draft (fallback to direct assignment if unsupported).
       if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.isComposing && key.length === 1) {
         event.preventDefault()
         element.focus()
         const start = element.selectionStart ?? element.value.length
         const end = element.selectionEnd ?? start
-        const next = element.value.slice(0, start) + key + element.value.slice(end)
-        const caret = start + key.length
-        element.value = next
-        element.setSelectionRange(caret, caret)
-        changeRef.current(next, caret)
+        element.setSelectionRange(start, end)
+        const doc = element.ownerDocument
+        const inserted = typeof doc.execCommand === "function" && doc.execCommand("insertText", false, key)
+        if (!inserted) {
+          const next = element.value.slice(0, start) + key + element.value.slice(end)
+          const caret = start + key.length
+          element.value = next
+          element.setSelectionRange(caret, caret)
+          changeRef.current(next, caret)
+        } else {
+          changeRef.current(element.value, element.selectionStart ?? element.value.length)
+        }
         return
       }
       if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.isComposing && (key === "Backspace" || key === "Delete")) {
@@ -1323,17 +1330,24 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         element.focus()
         const start = element.selectionStart ?? element.value.length
         const end = element.selectionEnd ?? start
-        let from = start
-        let to = end
-        if (from === to) {
-          if (key === "Backspace") from = Math.max(0, from - 1)
-          else to = Math.min(element.value.length, to + 1)
-        }
-        if (from !== to) {
-          const next = element.value.slice(0, from) + element.value.slice(to)
-          element.value = next
-          element.setSelectionRange(from, from)
-          changeRef.current(next, from)
+        element.setSelectionRange(start, end)
+        const doc = element.ownerDocument
+        const deleted = typeof doc.execCommand === "function" && doc.execCommand(key === "Backspace" ? "delete" : "forwardDelete", false)
+        if (!deleted) {
+          let from = start
+          let to = end
+          if (from === to) {
+            if (key === "Backspace") from = Math.max(0, from - 1)
+            else to = Math.min(element.value.length, to + 1)
+          }
+          if (from !== to) {
+            const next = element.value.slice(0, from) + element.value.slice(to)
+            element.value = next
+            element.setSelectionRange(from, from)
+            changeRef.current(next, from)
+          }
+        } else {
+          changeRef.current(element.value, element.selectionStart ?? element.value.length)
         }
         return
       }
