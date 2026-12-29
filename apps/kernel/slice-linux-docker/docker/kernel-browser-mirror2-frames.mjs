@@ -153,22 +153,29 @@ export class MirrorFrames {
   }
   // A child document mounted under its owner (an element of `host`, at slot `hostSlot`): its records, ops and resources in
   // viewer ids, with the cross-origin frames it hosts attached below it.
-  async mount(host, hostSlot, stream, owner, frame, policy, tab, depth, holdBulk = false) {
-    // A src mutation can replace the mirror owner while Chrome keeps its frame.
-    // Its observer belongs to this subscription: only the new owner may drain it.
-    for (const previous of [...stream.frames.values()]) if (previous.child.frame.id === frame.id) this.forget(stream, previous);
-    const slot = ++stream.frameSlot;
-    const child = await this.world(host, frame, stream.id);
-    const loaderId = await this.loaderId(child);
-    const snap = await this.snapshot(child, loaderId, policy, tab, slot, stream, holdBulk);
-    const entry = { slot, owner, child, loaderId, hostSlot, depth, documentId: rebaseId(snap.nodes[0].id, slot), scroll: JSON.stringify(snap.scroll), fragment: snap.fragment ?? null, focus: rebaseFocus(snap, slot), playing: snap.media_playing === true, opaqueCount: Number.isInteger(snap.opaque_count) ? snap.opaque_count : 0, pendingSheets: [...(snap.deferredRawSheets ?? [])] };
-    stream.frames.set(owner, entry); stream.frameSlots.set(slot, entry);
-    const records = snap.nodes.map(r => rebaseRecord(r, slot));
-    // The child's own fragment (its header) is its document record's (protocol 503).
-    records[0] = { ...records[0], parent: owner, ...(entry.fragment ? { fragment: entry.fragment } : {}) };
-    const out = { records, ops: [], sheetOps: [...snap.sheetOps], resources: snap.resources.map(d => ({ ...d, key: rebaseKey(d.key, slot), slot })) };
-    if (snap.scroll[0] || snap.scroll[1]) out.ops.push({ op: 'scroll', id: records[0].id, scroll: snap.scroll });
-    out.ops.push(...(snap.ops ?? []).map(op => rebaseOp(op, slot)));
+  async mount(host, hostSlot, stream, owner, frame, policy, tab, depth, holdBulk = false, releaseSlot = null) {
+    let entry, records, out;
+    try {
+      // A src mutation can replace the mirror owner while Chrome keeps its frame.
+      // Its observer belongs to this subscription: only the new owner may drain it.
+      for (const previous of [...stream.frames.values()]) if (previous.child.frame.id === frame.id) this.forget(stream, previous);
+      const slot = ++stream.frameSlot;
+      const child = await this.world(host, frame, stream.id);
+      const loaderId = await this.loaderId(child);
+      const snap = await this.snapshot(child, loaderId, policy, tab, slot, stream, holdBulk);
+      releaseSlot?.();
+      if (stream.frames.size >= MAX_FRAMES) throw new Error('MP-11: frame capacity exceeded');
+      entry = { slot, owner, child, loaderId, hostSlot, depth, documentId: rebaseId(snap.nodes[0].id, slot), scroll: JSON.stringify(snap.scroll), fragment: snap.fragment ?? null, focus: rebaseFocus(snap, slot), playing: snap.media_playing === true, opaqueCount: Number.isInteger(snap.opaque_count) ? snap.opaque_count : 0, pendingSheets: [...(snap.deferredRawSheets ?? [])] };
+      stream.frames.set(owner, entry); stream.frameSlots.set(slot, entry);
+      records = snap.nodes.map(r => rebaseRecord(r, slot));
+      // The child's own fragment (its header) is its document record's (protocol 503).
+      records[0] = { ...records[0], parent: owner, ...(entry.fragment ? { fragment: entry.fragment } : {}) };
+      out = { records, ops: [], sheetOps: [...snap.sheetOps], resources: snap.resources.map(d => ({ ...d, key: rebaseKey(d.key, slot), slot })) };
+      if (snap.scroll[0] || snap.scroll[1]) out.ops.push({ op: 'scroll', id: records[0].id, scroll: snap.scroll });
+      out.ops.push(...(snap.ops ?? []).map(op => rebaseOp(op, slot)));
+    } finally {
+      releaseSlot?.();
+    }
     await this.nest(stream, entry, out, records, policy, tab, holdBulk);
     return out;
   }
@@ -187,13 +194,44 @@ export class MirrorFrames {
     const out = { records: [], ops: [], sheetOps: [], opaque: [] };
     if (!foreignIds.length) return out;
     const owners = depth > MAX_DEPTH ? new Map() : await this.owners(host);
+    const resolved = [];
     for (const id of foreignIds) {
       const frame = owners.get(hostSlot ? localId(id) : id);
-      if (!frame || stream.frames.size >= MAX_FRAMES) { this.failed('unowned', `${owners.size} owners`); out.opaque.push(id); continue; }
-      try {
-        const mounted = await this.mount(host, hostSlot, stream, id, frame, policy, tab, depth, holdBulk);
-        out.records.push(...mounted.records); out.ops.push(...mounted.ops); if (mounted.sheetOps?.length) out.sheetOps.push(...mounted.sheetOps); out.resources = [...(out.resources ?? []), ...mounted.resources];
-      } catch (error) { this.failed('attach', error); out.opaque.push(id); }
+      if (!frame) { this.failed('unowned', `${owners.size} owners`); out.opaque.push(id); continue; }
+      resolved.push({ id, frame });
+    }
+    let at = 0;
+    while (at < resolved.length) {
+      const free = Math.max(0, MAX_FRAMES - stream.frames.size - (stream.framesMounting ?? 0));
+      if (free === 0) {
+        for (; at < resolved.length; at++) { this.failed('unowned', `${owners.size} owners`); out.opaque.push(resolved[at].id); }
+        break;
+      }
+      const batch = [];
+      const batchFrames = new Set();
+      while (at < resolved.length && batch.length < Math.min(4, free) && !batchFrames.has(resolved[at].frame.id)) {
+        batchFrames.add(resolved[at].frame.id);
+        batch.push(resolved[at++]);
+      }
+      stream.framesMounting = (stream.framesMounting ?? 0) + batch.length;
+      const results = await Promise.all(batch.map(async ({ id, frame }) => {
+        let released = false;
+        const releaseSlot = () => {
+          if (released) return;
+          released = true;
+          stream.framesMounting = Math.max(0, (stream.framesMounting ?? 0) - 1);
+        };
+        try { return { ok: true, id, mounted: await this.mount(host, hostSlot, stream, id, frame, policy, tab, depth, holdBulk, releaseSlot) }; }
+        catch (error) { this.failed('attach', error); return { ok: false, id }; }
+        finally { releaseSlot(); }
+      }));
+      for (const res of results) {
+        if (!res.ok) { out.opaque.push(res.id); continue; }
+        const { mounted } = res;
+        out.records.push(...mounted.records); out.ops.push(...mounted.ops);
+        if (mounted.sheetOps?.length) out.sheetOps.push(...mounted.sheetOps);
+        out.resources = [...(out.resources ?? []), ...mounted.resources];
+      }
     }
     return out;
   }
