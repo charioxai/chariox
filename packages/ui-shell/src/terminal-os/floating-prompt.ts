@@ -7,8 +7,56 @@ import { clientStorageChoiceKey, type ClientStorage } from "@chariox/terminal-do
 export const FLOATING_PROMPT_MIN_WIDTH = 390
 export const FLOATING_PROMPT_WIDE_THRESHOLD = 520
 export const FLOATING_PROMPT_MAX_WIDTH = 560
+export const FLOATING_PROMPT_MAX_HEIGHT = 280
 export const FLOATING_PROMPT_POINTER_GAP = 14
 export const FLOATING_PROMPT_EDGE_MARGIN = 14
+
+/**
+ * Single source of truth for direct floating attachments inside `.prompt-bar` (outside `.prompt-box`)
+ * that must float beside `.prompt-box` with `pointer-events: auto` while hidden-floating.
+ */
+export const PROMPT_FLOATING_ATTACHMENT_SELECTORS = [
+  ".skill-picker",
+  "[data-skill-picker]",
+  ".dictation-banner",
+] as const
+
+export const PROMPT_FLOATING_ATTACHMENT_SELECTOR = PROMPT_FLOATING_ATTACHMENT_SELECTORS.join(", ")
+
+/**
+ * Single source of truth for portaled or prompt-owned overlays/menus whose pointer/focus events
+ * belong to the active prompt and must NOT trigger floating click-outside dismissal.
+ */
+export const PROMPT_OWNED_OVERLAY_SELECTORS = [
+  "[data-prompt-owned]",
+  "[data-prompt-owned-dialog]",
+  "[data-stop-confirmation]",
+  ...PROMPT_FLOATING_ATTACHMENT_SELECTORS,
+  ".prompt-plus-menu",
+  ".provider-menu",
+  ".agent-option-submenu",
+  ".model-chooser-menu",
+  "[data-action='show-prompt-bar']",
+  "[data-screenshot-overlay]",
+  ".screenshot-capture-overlay",
+  "[data-notes-overlay]",
+  ".notes-overlay",
+] as const
+
+export const PROMPT_OWNED_OVERLAY_SELECTOR = PROMPT_OWNED_OVERLAY_SELECTORS.join(", ")
+
+/** True when `node` belongs to the PromptBar itself or any registered prompt-owned menu/dialog/overlay. */
+export function isPromptOwnedOverlay(
+  node: EventTarget | null,
+  promptBarEl: HTMLElement | null,
+  promptBoxEl: HTMLElement | null,
+): boolean {
+  const el = node && typeof (node as Element).closest === "function" ? (node as Element) : null
+  if (!el) return false
+  if (promptBoxEl?.contains(el)) return true
+  if (promptBarEl?.contains(el)) return true
+  return Boolean(el.closest(PROMPT_OWNED_OVERLAY_SELECTOR))
+}
 
 export interface FloatingPoint {
   readonly x: number
@@ -27,6 +75,16 @@ export interface FloatingViewportInsets {
   readonly left: number
   readonly right: number
   readonly bottom: number
+}
+
+export interface FloatingPromptPlacement {
+  readonly left: number
+  readonly verticalAnchor: "top" | "bottom"
+  readonly top: number | null
+  readonly bottom: number | null
+  readonly maxWidth: number
+  readonly maxHeight: number
+  readonly topInset: number
 }
 
 export function desktopPromptVisibilityKey(principal: string) {
@@ -77,8 +135,98 @@ export function computeFloatingPromptWidth({
 }
 
 /**
- * Places the floating prompt beside the mouse pointer (or centered in the focused window if pointer is outside/unmoved),
- * flipping away from right/bottom edges and clamping strictly inside the safe desktop viewport bounds.
+ * Computes the fixed placement of the floating prompt ONCE when it opens (at the first letter),
+ * kept unchanged until the box closes (re-clamped only if the viewport itself resizes):
+ * - Horizontal: reserves room for `effectiveMaxWidth` from the very first letter (`left` is offset left
+ *   near the right edge so growing from compact -> max width NEVER moves the box sideways).
+ * - Vertical: opens downward from a fixed `top` when `effectiveMaxHeight` fits below the pointer,
+ *   or anchors a fixed `bottom` edge near the bottom so multi-line/tile growth expands cleanly upward.
+ */
+export function resolveFloatingPromptPlacement({
+  pointer,
+  focusedWindow,
+  viewport,
+  insets,
+  maxWidth = FLOATING_PROMPT_MAX_WIDTH,
+  maxHeight = FLOATING_PROMPT_MAX_HEIGHT,
+  gap = FLOATING_PROMPT_POINTER_GAP,
+}: {
+  readonly pointer: FloatingPoint | null
+  readonly focusedWindow: FloatingRect | null
+  readonly viewport: { readonly width: number; readonly height: number }
+  readonly insets: FloatingViewportInsets
+  readonly maxWidth?: number
+  readonly maxHeight?: number
+  readonly gap?: number
+}): FloatingPromptPlacement {
+  const availW = Math.max(240, Math.floor(viewport.width - insets.left - insets.right))
+  const availH = Math.max(96, Math.floor(viewport.height - insets.top - insets.bottom))
+  const effectiveMaxWidth = Math.min(maxWidth, availW)
+  const effectiveMaxHeight = Math.min(maxHeight, availH)
+
+  const minLeft = insets.left
+  const maxLeft = Math.max(minLeft, viewport.width - insets.right - effectiveMaxWidth)
+
+  let rawLeft: number
+  if (pointer) {
+    // Clamp pointer into current viewport first so cross-monitor coordinates never push placement off-screen.
+    const px = Math.max(0, Math.min(viewport.width, pointer.x))
+    rawLeft = px + gap
+  } else if (focusedWindow && focusedWindow.width > 0 && focusedWindow.height > 0) {
+    rawLeft = focusedWindow.left + (focusedWindow.width - effectiveMaxWidth) / 2
+  } else {
+    rawLeft = minLeft + (availW - effectiveMaxWidth) / 2
+  }
+  const left = Math.round(Math.max(minLeft, Math.min(maxLeft, rawLeft)))
+
+  if (pointer) {
+    const py = Math.max(0, Math.min(viewport.height, pointer.y))
+    const candidateTop = Math.max(insets.top, py + gap)
+    if (candidateTop + effectiveMaxHeight <= viewport.height - insets.bottom) {
+      return {
+        left,
+        verticalAnchor: "top",
+        top: Math.round(candidateTop),
+        bottom: null,
+        maxWidth: effectiveMaxWidth,
+        maxHeight: availH,
+        topInset: insets.top,
+      }
+    }
+    const maxBottom = Math.max(insets.bottom, viewport.height - insets.top - effectiveMaxHeight)
+    const rawBottom = viewport.height - (py - gap)
+    const bottom = Math.round(Math.max(insets.bottom, Math.min(maxBottom, rawBottom)))
+    return {
+      left,
+      verticalAnchor: "bottom",
+      top: null,
+      bottom,
+      maxWidth: effectiveMaxWidth,
+      maxHeight: Math.max(96, viewport.height - insets.top - bottom),
+      topInset: insets.top,
+    }
+  }
+
+  const minTop = insets.top
+  const maxTop = Math.max(minTop, viewport.height - insets.bottom - effectiveMaxHeight)
+  const rawTop = focusedWindow && focusedWindow.width > 0 && focusedWindow.height > 0
+    ? focusedWindow.top + (focusedWindow.height - effectiveMaxHeight) / 2
+    : minTop + (availH - effectiveMaxHeight) / 2
+  const top = Math.round(Math.max(minTop, Math.min(maxTop, rawTop)))
+  return {
+    left,
+    verticalAnchor: "top",
+    top,
+    bottom: null,
+    maxWidth: effectiveMaxWidth,
+    maxHeight: Math.max(96, viewport.height - insets.bottom - top),
+    topInset: insets.top,
+  }
+}
+
+/**
+ * Legacy helper kept for existing tests: places a known box size within safe viewport bounds,
+ * using the same fixed-origin clamping rule.
  */
 export function clampFloatingPromptPosition({
   pointer,
@@ -95,35 +243,19 @@ export function clampFloatingPromptPosition({
   readonly size: { readonly width: number; readonly height: number }
   readonly gap?: number
 }): { readonly left: number; readonly top: number } {
-  const minLeft = insets.left
-  const maxLeft = Math.max(minLeft, viewport.width - insets.right - size.width)
-  const minTop = insets.top
-  const maxTop = Math.max(minTop, viewport.height - insets.bottom - size.height)
-
-  let left: number
-  let top: number
-
-  if (pointer) {
-    left = pointer.x + gap
-    if (left + size.width > viewport.width - insets.right) {
-      left = pointer.x - size.width - gap
-    }
-    top = pointer.y + gap
-    if (top + size.height > viewport.height - insets.bottom) {
-      top = pointer.y - size.height - gap
-    }
-  } else if (focusedWindow && focusedWindow.width > 0 && focusedWindow.height > 0) {
-    left = focusedWindow.left + (focusedWindow.width - size.width) / 2
-    top = focusedWindow.top + (focusedWindow.height - size.height) / 2
-  } else {
-    left = minLeft + (Math.max(0, viewport.width - insets.left - insets.right) - size.width) / 2
-    top = minTop + (Math.max(0, viewport.height - insets.top - insets.bottom) - size.height) / 2
-  }
-
-  return {
-    left: Math.round(Math.max(minLeft, Math.min(maxLeft, left))),
-    top: Math.round(Math.max(minTop, Math.min(maxTop, top))),
-  }
+  const placed = resolveFloatingPromptPlacement({
+    pointer,
+    focusedWindow,
+    viewport,
+    insets,
+    maxWidth: size.width,
+    maxHeight: size.height,
+    gap,
+  })
+  const top = placed.verticalAnchor === "top"
+    ? (placed.top ?? insets.top)
+    : Math.round(Math.max(insets.top, viewport.height - (placed.bottom ?? insets.bottom) - size.height))
+  return { left: placed.left, top }
 }
 
 /** Measures the single-line rendered width of text using the textarea's computed font (canvas fast-path with character fallback for jsdom). */

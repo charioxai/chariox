@@ -288,3 +288,74 @@ test("row 2924 commit 3 polish: Escape keeps draft with no badge, next letter ap
   assert.equal(bar.dataset.desktopFloating, "false", "Escape from prompt-box child dismisses floating prompt")
   assert.equal(shell.doc.activeElement, priorButton, "Escape from prompt-box child restores prior focus instead of dropping to body")
 })
+
+test("row 2924 agy1 part-3 breaks + point (a): fixed left/bottom origin, execCommand undo path, stop dialog & skill picker stay inside", async t => {
+  const storage = memoryStorage()
+  const shell = await startDesktop(t, { storage })
+  await shell.click("[data-action='hide-prompt-bar']")
+  const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const textarea = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  const view = shell.doc.defaultView!
+
+  // Break 2 (Undo): verify first-key capture invokes document.execCommand("insertText") so native browser Undo tracks it.
+  const execCalls: Array<[string, boolean, string | undefined]> = []
+  ;(shell.doc as unknown as { execCommand: (cmd: string, ui?: boolean, val?: string) => boolean }).execCommand = (cmd, ui = false, val) => {
+    execCalls.push([cmd, ui, val])
+    if (cmd === "insertText" && typeof val === "string") {
+      const start = textarea.selectionStart ?? textarea.value.length
+      const end = textarea.selectionEnd ?? start
+      textarea.value = textarea.value.slice(0, start) + val + textarea.value.slice(end)
+      textarea.setSelectionRange(start + val.length, start + val.length)
+      return true
+    }
+    return false
+  }
+
+  // Point (a): move pointer near right-bottom corner (x=1360, y=850) on 1440x900 viewport.
+  Object.defineProperty(view, "innerWidth", { value: 1440, configurable: true })
+  Object.defineProperty(view, "innerHeight", { value: 900, configurable: true })
+  await act(async () => {
+    view.dispatchEvent(new view.MouseEvent("pointermove", { clientX: 1360, clientY: 850 }))
+  })
+  await shell.press({ key: "a" })
+  assert.equal(bar.dataset.desktopFloating, "true")
+  assert.equal(textarea.value, "a")
+  assert.deepEqual(execCalls[0], ["insertText", false, "a"], "first character must insert through execCommand('insertText') for native Undo")
+  const initialLeft = bar.style.getPropertyValue("--fp-left")
+  const initialBottom = bar.style.getPropertyValue("--fp-bottom")
+  assert.equal(bar.dataset.desktopFloatingValign, "bottom", "near bottom edge anchors fixed lower edge")
+  assert.equal(initialLeft, "866px", "near right edge starts offset left so full 560px max width fits")
+
+  // Grow draft from 1 char -> long 70-char line: left and bottom MUST stay identical (0px jump!).
+  await act(async () => {
+    textarea.value = "a".repeat(75)
+    textarea.setSelectionRange(75, 75)
+    textarea.dispatchEvent(new view.Event("input", { bubbles: true }))
+  })
+  assert.equal(bar.style.getPropertyValue("--fp-left"), initialLeft, "growing horizontally must never move --fp-left")
+  assert.equal(bar.style.getPropertyValue("--fp-bottom"), initialBottom, "growing vertically near bottom must never move --fp-bottom")
+
+  // Break 3: clicking inside a portaled StopConfirmationDialog ([data-stop-confirmation]) keeps floating open.
+  const stopOverlay = shell.doc.createElement("div")
+  stopOverlay.className = "app-popup window-close-popup"
+  stopOverlay.innerHTML = `<div class="app-popup-body" data-stop-confirmation data-prompt-owned="true"><button id="confirm-stop-test">Stop</button></div>`
+  shell.doc.body.append(stopOverlay)
+  await act(async () => {
+    stopOverlay.querySelector("#confirm-stop-test")!.dispatchEvent(new view.MouseEvent("pointerdown", { bubbles: true, cancelable: true }))
+  })
+  assert.equal(bar.dataset.desktopFloating, "true", "clicking inside StopConfirmationDialog must not dismiss floating prompt")
+  stopOverlay.remove()
+
+  // Break 1: clicking inside [data-skill-picker] keeps floating open.
+  const skillEl = shell.doc.createElement("div")
+  skillEl.className = "skill-picker"
+  skillEl.setAttribute("data-skill-picker", "")
+  skillEl.setAttribute("data-prompt-owned", "true")
+  skillEl.innerHTML = `<button id="skill-opt-test">Review</button>`
+  bar.append(skillEl)
+  await act(async () => {
+    skillEl.querySelector("#skill-opt-test")!.dispatchEvent(new view.MouseEvent("pointerdown", { bubbles: true, cancelable: true }))
+  })
+  assert.equal(bar.dataset.desktopFloating, "true", "clicking inside .skill-picker must not dismiss floating prompt")
+  skillEl.remove()
+})

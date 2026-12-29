@@ -88,9 +88,9 @@ export function useSkillPicker({ navigator, agent, listed, projectId, draftId, t
     take: (id: string): readonly SkillChip[] => { const taken = chipsByDraft.current.get(id) ?? EMPTY_CHIPS; chipsByDraft.current.delete(id); return taken },
     restore: (id: string, taken: readonly SkillChip[]) => { if (taken.length) chipsByDraft.current.set(id, taken) },
     /** Returns true when the key belonged to the open picker. */
-    key: (event: { readonly key: string; readonly shiftKey: boolean; preventDefault(): void }): boolean => {
+    key: (event: { readonly key: string; readonly shiftKey: boolean; preventDefault(): void; stopPropagation?(): void }): boolean => {
       if (!open || !token) return false
-      if (event.key === "Escape") { event.preventDefault(); dismiss(); return true }
+      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation?.(); dismiss(); return true }
       if (rows.length === 0) return false
       if (event.key === "ArrowDown") { event.preventDefault(); setIndex((at + 1) % rows.length); return true }
       if (event.key === "ArrowUp") { event.preventDefault(); setIndex((at - 1 + rows.length) % rows.length); return true }

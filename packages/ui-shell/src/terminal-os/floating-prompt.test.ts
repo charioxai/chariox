@@ -1,8 +1,21 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import test from "node:test"
-import { clampFloatingPromptPosition, computeFloatingPromptWidth, FLOATING_PROMPT_MAX_WIDTH, FLOATING_PROMPT_MIN_WIDTH } from "./floating-prompt.js"
+import { JSDOM } from "jsdom"
+import {
+  clampFloatingPromptPosition,
+  computeFloatingPromptWidth,
+  FLOATING_PROMPT_MAX_HEIGHT,
+  FLOATING_PROMPT_MAX_WIDTH,
+  FLOATING_PROMPT_MIN_WIDTH,
+  isPromptOwnedOverlay,
+  PROMPT_FLOATING_ATTACHMENT_SELECTORS,
+  PROMPT_OWNED_OVERLAY_SELECTORS,
+  resolveFloatingPromptPlacement,
+} from "./floating-prompt.js"
+import { floatingPromptStyles } from "./floating-prompt-styles.js"
 
 test("row 2924: computeFloatingPromptWidth starts at minWidth for whole controls, grows horizontally with text, and caps at maxWidth", () => {
   assert.equal(computeFloatingPromptWidth({ textWidth: 0, availableWidth: 1200 }), FLOATING_PROMPT_MIN_WIDTH)
@@ -44,4 +57,90 @@ test("row 2924: outside or unmoved pointer centers floating prompt inside focuse
     size,
   })
   assert.deepEqual(pos, { left: 505, top: 405 })
+})
+
+test("row 2924 point (a): right edge starts offset left so maxWidth fits without moving sideways, and bottom edge anchors fixed bottom to grow upward", () => {
+  const insets = { top: 44, left: 76, right: 14, bottom: 32 }
+  const viewport = { width: 1440, height: 900 }
+
+  // Near right edge: from the first letter, left reserves full maxWidth (560) so growing 390 -> 560 never shifts left.
+  const rightMid = resolveFloatingPromptPlacement({ pointer: { x: 950, y: 200 }, focusedWindow: null, viewport, insets })
+  const rightEdge = resolveFloatingPromptPlacement({ pointer: { x: 1380, y: 200 }, focusedWindow: null, viewport, insets })
+  assert.equal(rightMid.left, viewport.width - insets.right - FLOATING_PROMPT_MAX_WIDTH)
+  assert.equal(rightEdge.left, viewport.width - insets.right - FLOATING_PROMPT_MAX_WIDTH)
+  assert.equal(rightEdge.left + FLOATING_PROMPT_MAX_WIDTH, viewport.width - insets.right)
+  assert.equal(rightEdge.verticalAnchor, "top")
+  assert.equal(rightEdge.top, 214)
+
+  // Near bottom edge: anchors a fixed lower edge (`bottom`) so multi-line growth expands cleanly upward.
+  const bottomRight = resolveFloatingPromptPlacement({ pointer: { x: 1350, y: 850 }, focusedWindow: null, viewport, insets })
+  assert.equal(bottomRight.left, 866)
+  assert.equal(bottomRight.verticalAnchor, "bottom")
+  assert.equal(bottomRight.top, null)
+  assert.equal(bottomRight.bottom, 64)
+  assert.ok((bottomRight.bottom ?? 0) >= insets.bottom)
+  assert.ok(viewport.height - (bottomRight.bottom ?? 0) - FLOATING_PROMPT_MAX_HEIGHT >= insets.top)
+
+  // Narrow window, 200% page zoom, and second-screen / out-of-bounds pointer stay strictly inside safe bounds.
+  for (const [label, vp, ptr] of [
+    ["narrow 720x900", { width: 720, height: 900 }, { x: 700, y: 860 }],
+    ["zoom 200% 720x450", { width: 720, height: 450 }, { x: 680, y: 420 }],
+    ["very narrow 480x360", { width: 480, height: 360 }, { x: 460, y: 340 }],
+    ["second screen positive x", { width: 1440, height: 900 }, { x: 2400, y: 1200 }],
+    ["second screen negative x", { width: 1440, height: 900 }, { x: -300, y: -50 }],
+  ] as const) {
+    const placed = resolveFloatingPromptPlacement({ pointer: ptr, focusedWindow: null, viewport: vp, insets })
+    assert.ok(placed.left >= insets.left, `${label}: left ${placed.left} < ${insets.left}`)
+    assert.ok(placed.left + placed.maxWidth <= vp.width - insets.right, `${label}: right overflow (${placed.left} + ${placed.maxWidth} > ${vp.width - insets.right})`)
+    if (placed.verticalAnchor === "top") {
+      assert.ok((placed.top ?? 0) >= insets.top, `${label}: top < inset`)
+    } else {
+      assert.ok((placed.bottom ?? 0) >= insets.bottom, `${label}: bottom < inset`)
+    }
+  }
+})
+
+test("row 2924 single overlay rule: every prompt-owned menu, skill picker, dictation banner, and stop dialog is covered by one registry and floating CSS", () => {
+  // 1. Every floating attachment selector is registered in BOTH PROMPT_OWNED_OVERLAY_SELECTORS and floatingPromptStyles.
+  for (const selector of PROMPT_FLOATING_ATTACHMENT_SELECTORS) {
+    assert.ok(
+      (PROMPT_OWNED_OVERLAY_SELECTORS as readonly string[]).includes(selector),
+      `attachment ${selector} must be in PROMPT_OWNED_OVERLAY_SELECTORS`,
+    )
+    assert.ok(
+      floatingPromptStyles.includes(selector),
+      `attachment ${selector} must be styled by floatingPromptStyles`,
+    )
+  }
+
+  // 2. Source audit: every menu/overlay rendered by PromptBar, SkillPickerMenu, and StopConfirmationDialog matches the registry.
+  const promptBarSrc = readFileSync(new URL("../../src/terminal-os/prompt-bar.tsx", import.meta.url), "utf8")
+  const skillMenuSrc = readFileSync(new URL("../../src/terminal-os/skill-picker-menu.tsx", import.meta.url), "utf8")
+  const stopSrc = readFileSync(new URL("../../src/terminal-os/stop-confirmation.tsx", import.meta.url), "utf8")
+  assert.match(promptBarSrc, /isPromptOwnedOverlay\(/, "prompt-bar.tsx must delegate to shared isPromptOwnedOverlay")
+  assert.doesNotMatch(promptBarSrc, /\.skill-picker-menu\b/, "stale .skill-picker-menu selector must not exist")
+  assert.match(skillMenuSrc, /data-prompt-owned="true"/, "SkillPickerMenu must mark itself prompt-owned")
+  assert.match(stopSrc, /data-prompt-owned="true"/, "StopConfirmationDialog must mark itself prompt-owned")
+  assert.match(promptBarSrc, /className="provider-menu prompt-plus-menu" data-prompt-owned="true"/, "plusMenu must mark itself prompt-owned")
+
+  // 3. DOM check: every registered overlay stays inside while unrelated external dialogs remain outside.
+  const dom = new JSDOM(`<!doctype html><html><body>
+    <div class="prompt-bar" data-prompt-bar>
+      <div class="prompt-box"><textarea data-prompt-input></textarea></div>
+      <div class="skill-picker" data-skill-picker data-prompt-owned="true"><button id="skill-row">Skill</button></div>
+      <div class="dictation-banner"><button id="dict-btn">Dismiss</button></div>
+      <div class="future-prompt-child"><button id="future-btn">Future</button></div>
+    </div>
+    <div class="app-popup window-close-popup"><div class="app-popup-body" data-stop-confirmation data-prompt-owned="true"><button id="stop-ok">Stop</button></div></div>
+    <div class="provider-menu prompt-plus-menu" data-prompt-owned="true"><button id="plus-item">Add</button></div>
+    <div class="model-chooser-menu"><button id="model-item">Model</button></div>
+    <div role="dialog" id="external-dialog"><button id="ext-btn">Calendar</button></div>
+  </body></html>`)
+  const doc = dom.window.document
+  const bar = doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const box = doc.querySelector<HTMLElement>(".prompt-box")!
+  for (const id of ["skill-row", "dict-btn", "future-btn", "stop-ok", "plus-item", "model-item"]) {
+    assert.equal(isPromptOwnedOverlay(doc.getElementById(id), bar, box), true, `#${id} must be recognized as prompt-owned`)
+  }
+  assert.equal(isPromptOwnedOverlay(doc.getElementById("ext-btn"), bar, box), false, "external dialog must NOT be prompt-owned")
 })

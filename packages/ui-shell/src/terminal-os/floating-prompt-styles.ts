@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Desktop hidden prompt area & Spotlight-style pointer-anchored floating prompt (Row 2924).
 // Pure Chariox tokens, zero ad-hoc font-size declarations (TS1 two-type-size compliant).
+import { PROMPT_FLOATING_ATTACHMENT_SELECTOR } from "./floating-prompt.js"
+
 export const floatingPromptStyles = `
 /* Collapse ONLY the bottom prompt grid row to 0px while keeping --prompt-h intact so .room-minimap, .overview-empty, and .key-binding never shrink. */
 .terminal-os .shell.prompt-hidden.variant-a {
@@ -146,14 +148,16 @@ export const floatingPromptStyles = `
   pointer-events: auto;
   box-shadow: var(--window-shadow) !important;
 }
-/* Hidden & floating (Spotlight mode): position the exact same .prompt-box near the pointer, growing dynamically. */
+/* Hidden & floating (Spotlight mode): fixed origin computed once on first letter; grows sideways from fixed left and downward (or upward near bottom edge). */
 .terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] > .prompt-box {
   position: fixed;
   left: var(--fp-left, 50%);
-  top: var(--fp-top, 50%);
+  top: var(--fp-top, auto);
+  bottom: var(--fp-bottom, auto);
   width: var(--fp-width, calc(390 * var(--px)));
-  max-width: min(calc(560 * var(--px)), calc(100vw - var(--dock-room, 64px) - calc(28 * var(--px))));
-  min-width: calc(390 * var(--px));
+  max-width: var(--fp-max-width, min(calc(560 * var(--px)), calc(100vw - var(--dock-room, 64px) - calc(28 * var(--px)))));
+  min-width: min(calc(390 * var(--px)), var(--fp-max-width, calc(390 * var(--px))));
+  max-height: var(--fp-max-height, calc(100vh - var(--system-row-h) - calc(48 * var(--px))));
   margin: 0;
   pointer-events: auto;
   border-color: color-mix(in srgb, var(--accent) 44%, var(--line));
@@ -164,12 +168,24 @@ export const floatingPromptStyles = `
 .terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] > .prompt-box:focus-within {
   border-color: var(--accent);
 }
-.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] > .dictation-banner {
+/* Single shared floating rule for all direct prompt attachments (skill picker, dictation banner): viewport-clamped and always clickable. */
+.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] > :is(${PROMPT_FLOATING_ATTACHMENT_SELECTOR}) {
   position: fixed;
   left: var(--fp-left, 50%);
-  top: max(calc(var(--system-row-h) + var(--size-6)), calc(var(--fp-top, 50%) - calc(44 * var(--px))));
+  right: auto;
   width: var(--fp-width, calc(390 * var(--px)));
+  max-width: var(--fp-max-width, min(calc(560 * var(--px)), calc(100vw - var(--dock-room, 64px) - calc(28 * var(--px)))));
+  top: auto;
+  bottom: calc(100vh - var(--fp-box-top, 50vh) + var(--density-gap));
+  max-height: min(calc(var(--px) * 240), max(calc(var(--px) * 96), calc(var(--fp-box-top, 50vh) - var(--fp-top-inset, 44px) - calc(var(--px) * 12))));
+  margin: 0;
   pointer-events: auto;
+  z-index: calc(var(--z-dropdown) + 20);
+}
+.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"][data-desktop-floating-attachment-side="below"] > :is(${PROMPT_FLOATING_ATTACHMENT_SELECTOR}) {
+  top: calc(var(--fp-box-bottom, 50vh) + var(--density-gap));
+  bottom: auto;
+  max-height: min(calc(var(--px) * 240), max(calc(var(--px) * 96), calc(100vh - var(--fp-box-bottom, 50vh) - calc(var(--px) * 24))));
 }
 .terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] .prompt-resize-handle {
   display: none;
@@ -258,8 +274,8 @@ export const floatingPromptStyles = `
   max-width: 9em;
   overflow: hidden;
 }
-/* Hide idle read-aloud and live-talk buttons when narrow; keep read-aloud visible whenever unmuted, speaking, or its menu is open. */
-.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"][data-desktop-floating-wide="false"] .prompt-toolbar > [data-action="toggle-mute"].muted:not([data-speaking="true"]):not([aria-expanded="true"]),
+/* Hide idle read-aloud and live-talk buttons when narrow; keep read-aloud visible whenever unmuted or speaking. */
+.terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"][data-desktop-floating-wide="false"] .prompt-toolbar > [data-action="toggle-mute"].muted:not([data-speaking="true"]),
 .terminal-os .prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"][data-desktop-floating-wide="false"] .prompt-toolbar > [data-action="toggle-voice-conversation"]:not(.active) {
   display: none;
 }

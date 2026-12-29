@@ -48,7 +48,7 @@ export function useStopConfirmation(storage: ClientStorage, agent: AgentRef | nu
   const confirm = (asked: Asked) => { if (dontAsk) saveStopWithoutAsking(storage, true); cancel(); stopWithin(asked) }
   const confirmation = asking && sameAgent(agent, asking.agent) ? (
     <Overlay label="Stop agent" className="app-popup window-close-popup" layer="app-popup-layer" onClose={cancel}>
-      <div className="app-popup-body" data-stop-confirmation>
+      <div className="app-popup-body" data-stop-confirmation data-prompt-owned="true">
         <p>{stopConfirmationText(asking.name, asking.scope.ends)}</p>
         <label className="machines-launch-check"><Checkbox data-action="stop-without-asking" checked={dontAsk} onChange={event => setDontAsk(event.target.checked)} /> Don't ask again</label>
         <div className="work-editor-actions">

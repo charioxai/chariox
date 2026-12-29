@@ -93,7 +93,7 @@ function interruptedNoteKey(principal: string, draftKey: string): ClientStorageK
 }
 import { PromptSettings } from "./prompt-settings.js"
 import { useCompact } from "./use-compact.js"
-import { clampFloatingPromptPosition, computeFloatingPromptWidth, FLOATING_PROMPT_EDGE_MARGIN, FLOATING_PROMPT_WIDE_THRESHOLD, measureSingleLineTextWidth, type FloatingPoint, type FloatingRect } from "./floating-prompt.js"
+import { computeFloatingPromptWidth, FLOATING_PROMPT_EDGE_MARGIN, FLOATING_PROMPT_WIDE_THRESHOLD, isPromptOwnedOverlay, measureSingleLineTextWidth, resolveFloatingPromptPlacement, type FloatingPoint, type FloatingPromptPlacement, type FloatingRect } from "./floating-prompt.js"
 import { startTalkEvent, unfoldPromptEvent, usePhonePrompt } from "./use-phone-prompt.js"
 import { DESKTOP_AUTO_MAX_ROWS, measureComposerDragBounds, PHONE_AUTO_MAX_ROWS, useComposerSize } from "./use-composer-size.js"
 import { isDictationLive, useDictation, type VoicePlaybackBridge } from "./use-dictation.js"
@@ -1371,20 +1371,14 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     if (!desktopHidden || !floatingOpen) return
     const barEl = phoneRouteRef.current.bar.current
     const doc = barEl?.ownerDocument ?? document
-    const isInsidePromptOverlay = (node: EventTarget | null) => {
-      const el = node && typeof (node as Element).closest === "function" ? (node as Element) : null
-      if (!el) return false
-      if (promptBox.current?.contains(el)) return true
-      return Boolean(el.closest(".prompt-plus-menu, .provider-menu, .skill-picker-menu, .dictation-banner, [data-action='show-prompt-bar'], .agent-option-submenu, .model-chooser-menu, [data-screenshot-overlay], .screenshot-capture-overlay, [data-notes-overlay], .notes-overlay, [data-prompt-owned-dialog]"))
-    }
     const onOutsidePointerDown = (event: PointerEvent) => {
       if (voiceOrDictationActiveRef.current) return
-      if (isInsidePromptOverlay(event.target)) return
+      if (isPromptOwnedOverlay(event.target, barEl, promptBox.current)) return
       closeDesktopFloating(false)
     }
     const onFocusIn = (event: FocusEvent) => {
       if (voiceOrDictationActiveRef.current) return
-      if (isInsidePromptOverlay(event.target)) return
+      if (isPromptOwnedOverlay(event.target, barEl, promptBox.current)) return
       const el = event.target as HTMLElement | null
       if (el && (el.matches("input, textarea, select, iframe") || el.isContentEditable || el.closest("[data-room-browser], [data-room-browser-pages], .kernel-browser-window, [data-room-bound-page], .xterm, [data-room-terminal], [data-room-terminal-screen], .terminal-screen, [data-notes-overlay], .notes-overlay, [role=textbox], [role=searchbox], [role=combobox], [role=spinbutton]"))) {
         closeDesktopFloating(false)
@@ -1438,17 +1432,24 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         element.focus()
         return
       }
-      // Insert the first typed character synchronously (including macOS Option-composed non-ASCII accents; bare Alt+letter blocked in shouldFocusPromptForKey) so fast typing never drops letters.
+      // Insert the first typed character synchronously through native execCommand("insertText") so browser Undo (Ctrl/Cmd+Z) tracks it cleanly and never resurrects cleared drafts (fallback to direct assignment in jsdom).
       if (!event.ctrlKey && !event.metaKey && (!event.altKey || key.charCodeAt(0) > 127) && !event.isComposing && key.length === 1) {
         event.preventDefault()
         element.focus()
         const start = element.selectionStart ?? element.value.length
         const end = element.selectionEnd ?? start
-        const next = element.value.slice(0, start) + key + element.value.slice(end)
-        const caret = start + key.length
-        element.value = next
-        element.setSelectionRange(caret, caret)
-        changeRef.current(next, caret)
+        element.setSelectionRange(start, end)
+        const doc = element.ownerDocument
+        const inserted = typeof doc.execCommand === "function" && doc.execCommand("insertText", false, key)
+        if (!inserted) {
+          const next = element.value.slice(0, start) + key + element.value.slice(end)
+          const caret = start + key.length
+          element.value = next
+          element.setSelectionRange(caret, caret)
+          changeRef.current(next, caret)
+        } else {
+          changeRef.current(element.value, element.selectionStart ?? element.value.length)
+        }
         return
       }
       if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.isComposing && (key === "Backspace" || key === "Delete")) {
@@ -1456,17 +1457,24 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         element.focus()
         const start = element.selectionStart ?? element.value.length
         const end = element.selectionEnd ?? start
-        let from = start
-        let to = end
-        if (from === to) {
-          if (key === "Backspace") from = Math.max(0, from - 1)
-          else to = Math.min(element.value.length, to + 1)
-        }
-        if (from !== to) {
-          const next = element.value.slice(0, from) + element.value.slice(to)
-          element.value = next
-          element.setSelectionRange(from, from)
-          changeRef.current(next, from)
+        element.setSelectionRange(start, end)
+        const doc = element.ownerDocument
+        const deleted = typeof doc.execCommand === "function" && doc.execCommand(key === "Backspace" ? "delete" : "forwardDelete", false)
+        if (!deleted) {
+          let from = start
+          let to = end
+          if (from === to) {
+            if (key === "Backspace") from = Math.max(0, from - 1)
+            else to = Math.min(element.value.length, to + 1)
+          }
+          if (from !== to) {
+            const next = element.value.slice(0, from) + element.value.slice(to)
+            element.value = next
+            element.setSelectionRange(from, from)
+            changeRef.current(next, from)
+          }
+        } else {
+          changeRef.current(element.value, element.selectionStart ?? element.value.length)
         }
         return
       }
@@ -2331,17 +2339,27 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       openDesktopFloating()
     }
   }, [desktopHidden, floatingOpen, dictationLive, voiceConversationActive, promptBannerProblem, sendRefusalNote, unlockedTalkRunning, openDesktopFloating])
+  const floatingPlacementRef = useRef<FloatingPromptPlacement | null>(null)
+  // Compute fixed horizontal & vertical origin ONCE per open (and re-clamp only on viewport resize) so growing from compact -> max width never shifts the box sideways.
   useLayoutEffect(() => {
     const barEl = phone.bar.current
-    const boxEl = promptBox.current
-    if (!barEl || !boxEl || !desktopFloating) {
+    if (!barEl || !desktopFloating) {
+      floatingPlacementRef.current = null
       barEl?.style.removeProperty("--fp-left")
       barEl?.style.removeProperty("--fp-top")
+      barEl?.style.removeProperty("--fp-bottom")
+      barEl?.style.removeProperty("--fp-max-width")
+      barEl?.style.removeProperty("--fp-max-height")
+      barEl?.style.removeProperty("--fp-top-inset")
+      barEl?.style.removeProperty("--fp-box-top")
+      barEl?.style.removeProperty("--fp-box-bottom")
       barEl?.style.removeProperty("--fp-width")
+      barEl?.removeAttribute("data-desktop-floating-valign")
+      barEl?.removeAttribute("data-desktop-floating-attachment-side")
       setFloatingWide(false)
       return
     }
-    const updatePosition = () => {
+    const applyOrigin = () => {
       const view = barEl.ownerDocument.defaultView ?? window
       const shell = barEl.closest<HTMLElement>(".shell")
       const systemBar = shell?.querySelector<HTMLElement>(":scope > .system-bar")
@@ -2350,7 +2368,40 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       const topInset = Math.round((systemBar?.getBoundingClientRect().bottom ?? 36) + 8)
       const leftInset = Math.round((!dockHidden ? (dockEl?.getBoundingClientRect().right ?? 64) : 0) + 12)
       const insets = { top: topInset, left: leftInset, right: FLOATING_PROMPT_EDGE_MARGIN, bottom: 32 }
-      const availableWidth = Math.max(390, view.innerWidth - insets.left - insets.right)
+      const placed = resolveFloatingPromptPlacement({
+        pointer: floatingAnchor?.pointer ?? null,
+        focusedWindow: floatingAnchor?.focusedWindow ?? null,
+        viewport: { width: view.innerWidth, height: view.innerHeight },
+        insets,
+      })
+      floatingPlacementRef.current = placed
+      barEl.style.setProperty("--fp-left", `${placed.left}px`)
+      barEl.style.setProperty("--fp-max-width", `${placed.maxWidth}px`)
+      barEl.style.setProperty("--fp-max-height", `${placed.maxHeight}px`)
+      barEl.style.setProperty("--fp-top-inset", `${placed.topInset}px`)
+      barEl.setAttribute("data-desktop-floating-valign", placed.verticalAnchor)
+      if (placed.verticalAnchor === "top" && placed.top !== null) {
+        barEl.style.setProperty("--fp-top", `${placed.top}px`)
+        barEl.style.setProperty("--fp-bottom", "auto")
+      } else {
+        barEl.style.setProperty("--fp-top", "auto")
+        barEl.style.setProperty("--fp-bottom", `${placed.bottom ?? insets.bottom}px`)
+      }
+    }
+    applyOrigin()
+    const view = barEl.ownerDocument.defaultView ?? window
+    view.addEventListener("resize", applyOrigin)
+    return () => view.removeEventListener("resize", applyOrigin)
+  }, [desktopFloating, floatingAnchor, phone.bar])
+  // Update dynamic width and floating attachment anchor bounds (for .skill-picker / .dictation-banner) without ever moving --fp-left or the fixed vertical edge.
+  useLayoutEffect(() => {
+    const barEl = phone.bar.current
+    const boxEl = promptBox.current
+    if (!barEl || !boxEl || !desktopFloating) return
+    const syncSizeAndAttachments = () => {
+      const view = barEl.ownerDocument.defaultView ?? window
+      const placed = floatingPlacementRef.current
+      const availableWidth = placed?.maxWidth ?? Math.max(240, view.innerWidth - 90)
       const textWidth = measureSingleLineTextWidth(displayedText, input.current)
       const width = computeFloatingPromptWidth({
         textWidth,
@@ -2360,22 +2411,26 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       const isWide = width >= FLOATING_PROMPT_WIDE_THRESHOLD
       setFloatingWide(prev => (prev === isWide ? prev : isWide))
       barEl.style.setProperty("--fp-width", `${width}px`)
-      const boxHeight = Math.max(84, Math.ceil(boxEl.getBoundingClientRect().height || boxEl.offsetHeight || 96))
-      const pos = clampFloatingPromptPosition({
-        pointer: floatingAnchor?.pointer ?? null,
-        focusedWindow: floatingAnchor?.focusedWindow ?? null,
-        viewport: { width: view.innerWidth, height: view.innerHeight },
-        insets,
-        size: { width, height: boxHeight },
-      })
-      barEl.style.setProperty("--fp-left", `${pos.left}px`)
-      barEl.style.setProperty("--fp-top", `${pos.top}px`)
+      const rect = boxEl.getBoundingClientRect()
+      const topInset = placed?.topInset ?? 44
+      const boxTop = rect.height > 0 ? Math.round(rect.top) : (placed?.top ?? topInset)
+      const boxBottom = rect.height > 0 ? Math.round(rect.bottom) : boxTop + 84
+      barEl.style.setProperty("--fp-box-top", `${boxTop}px`)
+      barEl.style.setProperty("--fp-box-bottom", `${boxBottom}px`)
+      const spaceAbove = boxTop - topInset
+      const spaceBelow = view.innerHeight - boxBottom
+      barEl.setAttribute("data-desktop-floating-attachment-side", spaceAbove < 140 && spaceBelow > spaceAbove ? "below" : "above")
     }
-    updatePosition()
+    syncSizeAndAttachments()
     const view = barEl.ownerDocument.defaultView ?? window
-    view.addEventListener("resize", updatePosition)
-    return () => view.removeEventListener("resize", updatePosition)
-  }, [desktopFloating, floatingAnchor, displayedText, hasAttachments, dictationLive, voiceConversationActive, promptBannerProblem, sendRefusalNote, panel, phone.bar])
+    const observer = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(syncSizeAndAttachments) : null
+    observer?.observe(boxEl)
+    view.addEventListener("resize", syncSizeAndAttachments)
+    return () => {
+      observer?.disconnect()
+      view.removeEventListener("resize", syncSizeAndAttachments)
+    }
+  }, [desktopFloating, floatingAnchor, displayedText, hasAttachments, dictationLive, voiceConversationActive, promptBannerProblem, sendRefusalNote, panel, skills.open, phone.bar])
   return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); if (panel) { setPanel(null); if (!desktopHidden || desktopFloating) input.current?.focus() } else if (desktopFloating) { closeDesktopFloating(true) } else if (!desktopHidden) { setPanel(null); input.current?.focus() } } }} data-prompt-bar data-desktop-hidden={desktopHidden ? "true" : undefined} data-desktop-floating={desktopHidden ? String(desktopFloating) : undefined} data-desktop-floating-wide={desktopFloating ? String(floatingWide) : undefined} data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictationLive ? "true" : undefined} data-unlocked-talk={unlockedTalkRunning && unlockedTalk ? unlockedTalk.talk.state : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
     onTouchStartCapture={event => {
       if (!compact) return
@@ -2624,7 +2679,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         return <button key={draft.draftId} type="button" className="link-button" data-action="reopen-returned-draft" data-draft-id={draft.draftId} onClick={() => { sendFirstPrompt.current = false; setSheet(null); setActiveReturnedDraftId(draft.draftId); setPanel("newRoom") }}>{label}</button>
       })}</p>
     })()}
-    {panel === "plus" ? createPortal(<div ref={plusMenu} className="provider-menu prompt-plus-menu" role="menu" aria-label="Add to the prompt">
+    {panel === "plus" ? createPortal(<div ref={plusMenu} className="provider-menu prompt-plus-menu" data-prompt-owned="true" role="menu" aria-label="Add to the prompt">
       <PhoneSheet opener={plus.current} back={() => setPanel(null)} deferFocus={phone.active} />
       {phone.active ? <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="hide-prompt" onClick={() => { setPanel(null); input.current?.blur(); phone.fold(true); phone.bar.current?.ownerDocument.defaultView?.requestAnimationFrame(() => phone.bar.current?.querySelector<HTMLButtonElement>(".phone-show-prompt")?.focus()) }}>Hide prompt</button> : null}
       {desktopFloating && !floatingWide ? <>
