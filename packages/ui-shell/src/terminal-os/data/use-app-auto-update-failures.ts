@@ -59,18 +59,21 @@ export function useAppAutoUpdateFailures(
   const [failures, setFailures] = useState<ReadonlyMap<string, AppAutoUpdateFailure>>(() => new Map())
   const [retrying, setRetrying] = useState<ReadonlySet<string>>(() => new Set())
   const mountedRef = useRef(true)
+  const kernelEpochRef = useRef(0)
   const retryTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      kernelEpochRef.current += 1
       for (const timer of retryTimersRef.current.values()) clearTimeout(timer)
       retryTimersRef.current.clear()
     }
   }, [])
 
   useEffect(() => {
+    kernelEpochRef.current += 1
     setFailures(new Map())
     setRetrying(new Set())
     for (const timer of retryTimersRef.current.values()) clearTimeout(timer)
@@ -80,9 +83,10 @@ export function useAppAutoUpdateFailures(
   useEffect(() => {
     if (!navigator) return
     let cancelled = false
+    const readEpoch = kernelEpochRef.current
     void readStoreInstalls(request => navigator.requestKernel(kernelId, request))
       .then(installs => {
-        if (cancelled || !mountedRef.current) return
+        if (cancelled || !mountedRef.current || kernelEpochRef.current !== readEpoch) return
         setFailures(collectAutoUpdateFailures(installs))
       })
       .catch(error => {
@@ -91,7 +95,8 @@ export function useAppAutoUpdateFailures(
     return () => { cancelled = true }
   }, [navigator, kernelId, refreshKey])
 
-  const clearRetrying = useCallback((appId: string) => {
+  const clearRetrying = useCallback((appId: string, expectedEpoch: number) => {
+    if (kernelEpochRef.current !== expectedEpoch) return
     const existing = retryTimersRef.current.get(appId)
     if (existing !== undefined) {
       clearTimeout(existing)
@@ -108,6 +113,12 @@ export function useAppAutoUpdateFailures(
 
   const retry = useCallback((appId: string) => {
     if (!navigator) return
+    const attemptEpoch = kernelEpochRef.current
+    const existing = retryTimersRef.current.get(appId)
+    if (existing !== undefined) {
+      clearTimeout(existing)
+      retryTimersRef.current.delete(appId)
+    }
     setRetrying(prev => {
       if (prev.has(appId)) return prev
       const next = new Set(prev)
@@ -117,10 +128,10 @@ export function useAppAutoUpdateFailures(
     const requester = (request: Parameters<Navigator["requestKernel"]>[1]) =>
       navigator.requestKernel(kernelId, request)
 
-    const requestId = `store-retry-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`}`
+    const requestId = `${AUTO_UPDATE_REQUEST_PREFIX}retry-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`}`
     void installStoreApp(requester, { appId, requestId })
       .then(operation => {
-        if (!mountedRef.current) return
+        if (!mountedRef.current || kernelEpochRef.current !== attemptEpoch) return
         if (operation.phase === "committed") {
           setFailures(prev => {
             if (!prev.has(appId)) return prev
@@ -128,7 +139,7 @@ export function useAppAutoUpdateFailures(
             next.delete(appId)
             return next
           })
-          clearRetrying(appId)
+          clearRetrying(appId, attemptEpoch)
           return
         }
         if (operation.phase === "failed" || operation.phase === "cancelled") {
@@ -141,18 +152,18 @@ export function useAppAutoUpdateFailures(
             })
             return next
           })
-          clearRetrying(appId)
+          clearRetrying(appId, attemptEpoch)
           return
         }
         let polls = 0
         const poll = () => {
-          if (!mountedRef.current) return
+          if (!mountedRef.current || kernelEpochRef.current !== attemptEpoch) return
           polls += 1
           void readStoreInstalls(requester)
             .then(installs => {
-              if (!mountedRef.current) return
+              if (!mountedRef.current || kernelEpochRef.current !== attemptEpoch) return
               const match = [...installs].reverse().find(
-                item => item.requestId === operation.requestId || item.appId === appId,
+                item => item.requestId === operation.requestId,
               )
               if (match && isTerminalStep(match.step)) {
                 if (match.step === "installed") {
@@ -173,26 +184,27 @@ export function useAppAutoUpdateFailures(
                     return next
                   })
                 }
-                clearRetrying(appId)
+                clearRetrying(appId, attemptEpoch)
                 return
               }
               if (polls >= MAX_RETRY_POLLS) {
-                clearRetrying(appId)
+                clearRetrying(appId, attemptEpoch)
                 return
               }
               const timer = setTimeout(poll, RETRY_POLL_MS)
               retryTimersRef.current.set(appId, timer)
             })
             .catch(() => {
-              clearRetrying(appId)
+              clearRetrying(appId, attemptEpoch)
             })
         }
         const timer = setTimeout(poll, RETRY_POLL_MS)
         retryTimersRef.current.set(appId, timer)
       })
       .catch(error => {
+        if (kernelEpochRef.current !== attemptEpoch) return
         reportBackgroundReadError("settings.apps.auto-update-retry", error)
-        clearRetrying(appId)
+        clearRetrying(appId, attemptEpoch)
       })
   }, [navigator, kernelId, clearRetrying])
 

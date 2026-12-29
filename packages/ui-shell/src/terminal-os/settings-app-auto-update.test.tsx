@@ -202,3 +202,152 @@ test("row 2350: successful or manual-only Store progress shows no auto-update fa
   assert.ok(!container.querySelector("[data-settings-app-auto-update-failure]"))
   assert.equal(formatAutoUpdateFailureSentence(null), "Automatic update failed; the previous version is still running.")
 })
+
+test("row 2350: retry uses store-auto-update- prefix so failed retries persist on reopen, ignores prior failed rows while polling, and drops stale kernel responses", async t => {
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://example.test/", pretendToBeVisual: true })
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Element: globalThis.Element,
+    HTMLButtonElement: globalThis.HTMLButtonElement,
+  }
+  Object.assign(globalThis, {
+    IS_REACT_ACT_ENVIRONMENT: true,
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Node: dom.window.Node,
+    Element: dom.window.Element,
+    HTMLButtonElement: dom.window.HTMLButtonElement,
+  })
+  const container = dom.window.document.createElement("div")
+  dom.window.document.body.appendChild(container)
+  const k1 = { id: "k1" as KernelId, name: "alpha", shared: false, connectivity: { state: "connected", protocol: 1120 } } as unknown as OutlineKernel
+  const k2 = { id: "k2" as KernelId, name: "beta", shared: false, connectivity: { state: "connected", protocol: 1120 } } as unknown as OutlineKernel
+  const store = createDataStore({ principal: "owner-1", persistence: null })
+  store.put(appInstallationsResource, k1.id, undefined, [sampleApp()])
+  store.put(builtinAppsMissingResource, k1.id, undefined, null)
+  store.put(appInstallationsResource, k2.id, undefined, [sampleApp()])
+  store.put(builtinAppsMissingResource, k2.id, undefined, null)
+
+  let k1Installs: Record<string, unknown>[] = [
+    { app_id: "com.chariox.todo", request_id: "store-auto-update-old", step: "failed", received_bytes: 0, total_bytes: null, failure: "old_err" },
+  ]
+  const k2Installs: Record<string, unknown>[] = []
+  let pollCount = 0
+  let sentRetryReqId = ""
+  let resolveSlowK1Install: ((value: Record<string, unknown>) => void) | null = null
+  let holdSecondInstall = false
+
+  const navigator = {
+    requestKernel: (id: KernelId, req: KernelRequest) => {
+      const storeReq = (req as Record<string, unknown>).Store as { action?: string; request_id?: string } | undefined
+      if (storeReq?.action === "progress") {
+        if (id === k1.id) {
+          pollCount += 1
+          // First poll after retry only shows the old failed row; second poll shows the new retry failing.
+          if (pollCount >= 3 && sentRetryReqId) {
+            k1Installs = [
+              ...k1Installs.filter(item => item.request_id !== sentRetryReqId),
+              { app_id: "com.chariox.todo", request_id: sentRetryReqId, step: "failed", received_bytes: 0, total_bytes: null, failure: "retry_failed" },
+            ]
+          }
+          return Promise.resolve({ Store: { result: { kind: "progress", installs: k1Installs } } })
+        }
+        return Promise.resolve({ Store: { result: { kind: "progress", installs: k2Installs } } })
+      }
+      if (storeReq?.action === "install") {
+        sentRetryReqId = storeReq.request_id ?? ""
+        if (holdSecondInstall) {
+          return new Promise<Record<string, unknown>>(resolve => { resolveSlowK1Install = resolve })
+        }
+        return Promise.resolve({
+          Store: {
+            result: {
+              kind: "install_started",
+              operation: {
+                request_id: sentRetryReqId,
+                phase: "preparing",
+                installation_id: "inst-todo",
+                generation: "2",
+                interaction_id: null,
+                failure: null,
+              },
+            },
+          },
+        })
+      }
+      return Promise.resolve({})
+    },
+    watchKernelResource: () => () => {},
+  } as unknown as Navigator
+
+  const root = createRoot(container)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    dom.window.close()
+    Object.assign(globalThis, prev)
+  })
+  const renderFor = (selected: OutlineKernel) => act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel: selected, select: () => {} }}>
+          <AppsSettings kernels={[k1, k2]} host={undefined} navigator={navigator} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+
+  await renderFor(k1)
+  await settle(60)
+  const retryBtn = () => container.querySelector<HTMLButtonElement>("[data-action='retry-app-auto-update']")!
+  assert.ok(retryBtn())
+
+  // 1. Trigger retry: requestId must start with store-auto-update-; first poll sees only old failed row so button stays Retrying…
+  await act(async () => { retryBtn().click() })
+  assert.ok(sentRetryReqId.startsWith("store-auto-update-"), `retry requestId must keep store-auto-update- prefix, got ${sentRetryReqId}`)
+  await settle(460)
+  assert.equal(retryBtn().disabled, true, "must not exit retrying by matching the prior failed store-auto-update-* record")
+
+  // 2. Second poll sees the new retry fail -> button re-enables AND failure stays visible across refresh/reopen.
+  await settle(460)
+  assert.equal(retryBtn().disabled, false, "exits retrying once matching requestId reaches terminal failure")
+  await renderFor(k1)
+  await settle(60)
+  assert.ok(
+    container.querySelector("[data-settings-app-auto-update-failure='inst-todo']"),
+    "failed manual retry must remain visible on re-read",
+  )
+
+  // 3. Start a slow retry on k1, switch to k2 before k1 answers -> stale k1 response must NOT leak into k2.
+  holdSecondInstall = true
+  await act(async () => { retryBtn().click() })
+  assert.ok(resolveSlowK1Install)
+  await renderFor(k2)
+  await settle(60)
+  assert.ok(!container.querySelector("[data-settings-app-auto-update-failure='inst-todo']"), "k2 has no failure")
+  await act(async () => {
+    resolveSlowK1Install!({
+      Store: {
+        result: {
+          kind: "install_started",
+          operation: {
+            request_id: sentRetryReqId,
+            phase: "failed",
+            installation_id: "inst-todo",
+            generation: "2",
+            interaction_id: null,
+            failure: "stale_k1_failure",
+          },
+        },
+      },
+    })
+  })
+  await settle(60)
+  assert.ok(
+    !container.querySelector("[data-settings-app-auto-update-failure='inst-todo']"),
+    "stale k1 retry failure must never leak into k2 state",
+  )
+})
