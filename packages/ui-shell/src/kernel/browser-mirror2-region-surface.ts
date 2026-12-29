@@ -11,7 +11,13 @@ import { keepTileInkLayout, paddingOrigin, registerTileInkPositionGuard, tileInk
 // A composited patch that just closed keeps its last frame for a moment: a retire and reopen (a fade, a scroll, a
 // moved box) must not flash the bare placeholder.
 const HOLD_MS = 1500
+const MAX_INPLACE_VIDEO_HOLDS = 8
+const INPLACE_BG_PROPS = ['background-image', 'background-repeat', 'background-origin', 'background-clip', 'background-position', 'background-size'] as const
+type SavedBgProp = { value: string; priority: string }
+type SavedBackground = Record<typeof INPLACE_BG_PROPS[number], SavedBgProp>
+type InPlaceHold = { url: string; box: { x: number; y: number; width: number; height: number }; saved: SavedBackground }
 const held = new WeakMap<Element, {node: HTMLElement; timer?: ReturnType<typeof setTimeout>; cleanup?: () => void}>()
+const inPlaceHeld = new Map<HTMLElement, InPlaceHold>()
 const patchMeta = new WeakMap<HTMLElement, { element: Element; owner: Document; place?: () => void }>()
 const fullscreenSyncHooks = new WeakMap<Document, Set<() => void>>()
 const registerFullscreenSync = (doc: Document, fn: () => void): (() => void) => {
@@ -28,7 +34,74 @@ const notifyFullscreenHooks = (doc: Document) => {
   if (!set || set.size === 0) return
   for (const fn of [...set]) fn()
 }
-export const releasePatch = (element: Element) => { const old = held.get(element); if (!old) return; held.delete(element); clearTimeout(old.timer); old.cleanup?.(); old.node.remove() }
+const readSavedBackground = (style: CSSStyleDeclaration): SavedBackground => ({
+  'background-image': { value: style.getPropertyValue('background-image'), priority: style.getPropertyPriority('background-image') },
+  'background-repeat': { value: style.getPropertyValue('background-repeat'), priority: style.getPropertyPriority('background-repeat') },
+  'background-origin': { value: style.getPropertyValue('background-origin'), priority: style.getPropertyPriority('background-origin') },
+  'background-clip': { value: style.getPropertyValue('background-clip'), priority: style.getPropertyPriority('background-clip') },
+  'background-position': { value: style.getPropertyValue('background-position'), priority: style.getPropertyPriority('background-position') },
+  'background-size': { value: style.getPropertyValue('background-size'), priority: style.getPropertyPriority('background-size') },
+})
+const applyInPlaceHoldStyle = (element: HTMLElement, entry: InPlaceHold): void => {
+  const style = element.style
+  if (!style?.setProperty) return
+  const [padLeft, padTop] = paddingOrigin(element)
+  const bx = entry.box.x - padLeft, by = entry.box.y - padTop
+  const savedBg = entry.saved['background-image'].value.trim()
+  const hasUnder = Boolean(savedBg) && savedBg.toLowerCase() !== 'none'
+  if (hasUnder) {
+    style.setProperty('background-image', `url("${entry.url}"), ${savedBg}`, 'important')
+    style.setProperty('background-repeat', `no-repeat, ${entry.saved['background-repeat'].value || 'no-repeat'}`, 'important')
+    style.setProperty('background-origin', `padding-box, ${entry.saved['background-origin'].value || 'padding-box'}`, 'important')
+    style.setProperty('background-clip', `border-box, ${entry.saved['background-clip'].value || 'border-box'}`, 'important')
+    style.setProperty('background-position', `${bx}px ${by}px, ${entry.saved['background-position'].value || '0% 0%'}`, 'important')
+    style.setProperty('background-size', `${entry.box.width}px ${entry.box.height}px, ${entry.saved['background-size'].value || 'auto'}`, 'important')
+  } else {
+    style.setProperty('background-image', `url("${entry.url}")`, 'important')
+    style.setProperty('background-repeat', 'no-repeat', 'important')
+    style.setProperty('background-origin', 'padding-box', 'important')
+    style.setProperty('background-clip', 'border-box', 'important')
+    style.setProperty('background-position', `${bx}px ${by}px`, 'important')
+    style.setProperty('background-size', `${entry.box.width}px ${entry.box.height}px`, 'important')
+  }
+  element.dataset.charioxVideoHeld = '1'
+}
+const releaseInPlaceHold = (element: Element): void => {
+  const target = element as HTMLElement
+  const entry = inPlaceHeld.get(target)
+  if (!entry) return
+  inPlaceHeld.delete(target)
+  const style = target.style
+  if (style?.setProperty) {
+    for (const prop of INPLACE_BG_PROPS) {
+      const prev = entry.saved[prop]
+      if (prev.value) style.setProperty(prop, prev.value, prev.priority)
+      else style.removeProperty(prop)
+    }
+  }
+  delete target.dataset.charioxVideoHeld
+}
+const setInPlaceHold = (element: HTMLElement, url: string, box: { x: number; y: number; width: number; height: number }): void => {
+  for (const cand of [...inPlaceHeld.keys()]) {
+    if (cand !== element && !cand.isConnected) releaseInPlaceHold(cand)
+  }
+  const existing = inPlaceHeld.get(element)
+  const saved = existing ? existing.saved : readSavedBackground(element.style)
+  const entry: InPlaceHold = { url, box, saved }
+  inPlaceHeld.delete(element)
+  inPlaceHeld.set(element, entry)
+  while (inPlaceHeld.size > MAX_INPLACE_VIDEO_HOLDS) {
+    let victim: HTMLElement | undefined
+    for (const cand of inPlaceHeld.keys()) {
+      if (cand !== element) { victim = cand; break }
+    }
+    if (!victim) break
+    releaseInPlaceHold(victim)
+  }
+  applyInPlaceHoldStyle(element, entry)
+}
+const releaseOverlayPatch = (element: Element) => { const old = held.get(element); if (!old) return; held.delete(element); clearTimeout(old.timer); old.cleanup?.(); old.node.remove() }
+export const releasePatch = (element: Element) => { releaseOverlayPatch(element); releaseInPlaceHold(element) }
 const release = releasePatch
 
 // Row 2842: paint a cropped region frame with integer-snapped seams and edge-clamp only narrow H.264
@@ -228,6 +301,18 @@ const position = (element: HTMLElement) => {
 }
 /** After the element's inline style was replaced or removed: the surface's positioning requirement stands (or is no longer needed). */
 export const keepRegionSurfaceLayout = (element: HTMLElement) => {
+  const heldInPlace = inPlaceHeld.get(element)
+  if (heldInPlace) {
+    if (!element.isConnected) {
+      releaseInPlaceHold(element)
+    } else {
+      const curBg = element.style?.getPropertyValue?.('background-image') ?? ''
+      if (!curBg.includes(heldInPlace.url)) {
+        heldInPlace.saved = readSavedBackground(element.style)
+        applyInPlaceHoldStyle(element, heldInPlace)
+      }
+    }
+  }
   if (!active.has(element)) return
   if (element.ownerDocument.defaultView?.getComputedStyle(element).position !== 'static') positioned.delete(element)
   else position(element)
@@ -666,6 +751,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       workerCallbackRegistered = true
       const tick = (_at: number, metadata: VideoFrameCallbackMetadata) => {
         if (closed) return
+        if (originalVideo && shownAt && inPlaceHeld.has(originalVideo)) releaseInPlaceHold(originalVideo)
         const presentedTs = Math.round(metadata.mediaTime * 1e6)
         if (Number.isSafeInteger(presentedTs) && presentedTs > lastPresentedMediaTimestamp) {
           lastPresentedMediaTimestamp = presentedTs
@@ -789,6 +875,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     if (workerCallback !== undefined) video.cancelVideoFrameCallback?.(workerCallback)
     workerCallback = undefined
     const holdDirectVideo = Boolean(holdVideoStill && originalVideo && stream && element.isConnected)
+    const holdInPlaceVideo = Boolean(!preserveFrame && !overlay && originalVideo && !holdDirectVideo && stream && shownAt && element.isConnected)
     const heldBox = (): { doc: Document; box: PatchBox } | null => {
       if (!element.isConnected) return null
       const r = rootRect(element, owner), view = r.doc.defaultView
@@ -800,6 +887,88 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     // Asked before a picture is captured and encoded: a region that retires off-screen, clipped away, or covered by fullscreen needs none.
     const hold = !coveredByFullscreen(element, owner) && (holdDirectVideo || (overlay && stream && validPlacement)) ? heldBox() : null
     const willHold = Boolean(hold || (shadow && element === element.ownerDocument.body && stream))
+    // Capture in-place retirement still for non-overlay <video> BEFORE detaching srcObject / stopping tracks,
+    // staying inside DOM stacking order (never a top-layer popover) so sticky headers/controls stay above the video
+    // and scrolling away and back never exposes a black empty surface before the next live frame paints.
+    let inPlaceUrl: string | null = null
+    if (holdInPlaceVideo && shownAt) {
+      const rawW = Math.max(1, Math.round(shownAt.width * shownAt.scale))
+      const rawH = Math.max(1, Math.round(shownAt.height * shownAt.scale))
+      const down = Math.max(1, rawW / 1920, rawH / 1080)
+      const cw = Math.max(1, Math.round(rawW / down))
+      const ch = Math.max(1, Math.round(rawH / down))
+      let captured = false
+      if (lastSnapshot && rawW > 0 && rawH > 0) {
+        try {
+          paint.width = rawW; paint.height = rawH
+          const ctx = paint.getContext('2d')
+          if (ctx) {
+            ctx.clearRect(0, 0, rawW, rawH)
+            if (lastSnapshot(ctx) !== false) captured = true
+          }
+        } catch { /* fall through */ }
+      }
+      if (!captured && workerTrack && video.readyState >= 2 && cw > 0 && ch > 0) {
+        try {
+          const vw = (video as HTMLVideoElement).videoWidth || lastWidth
+          const vh = (video as HTMLVideoElement).videoHeight || lastHeight
+          const padded = Boolean(vw > 0 && vh > 0 && (lastOffsetX > 0 || lastOffsetY > 0 || Math.abs(shownAt.width - width) > 2 || Math.abs(shownAt.height - height) > 2))
+          paint.width = cw; paint.height = ch
+          const ctx = paint.getContext('2d')
+          if (ctx) {
+            ctx.clearRect(0, 0, cw, ch)
+            if (padded && width > 0 && height > 0) {
+              const rx = vw / width, ry = vh / height
+              const sx = Math.max(0, Math.min(vw - 1, Math.round(shownAt.x * rx)))
+              const sy = Math.max(0, Math.min(vh - 1, Math.round(shownAt.y * ry)))
+              const sw = Math.max(1, Math.min(vw - sx, Math.round(shownAt.width * rx)))
+              const sh = Math.max(1, Math.min(vh - sy, Math.round(shownAt.height * ry)))
+              ctx.drawImage(video, sx, sy, sw, sh, 0, 0, cw, ch)
+            } else {
+              ctx.drawImage(video, 0, 0, cw, ch)
+            }
+            captured = true
+          }
+        } catch { /* fall through */ }
+      }
+      if (!captured && lastVideoFrame) {
+        try {
+          const fw = lastVideoFrame.displayWidth || cw, fh = lastVideoFrame.displayHeight || ch
+          if (fw > 0 && fh > 0) {
+            paint.width = cw; paint.height = ch
+            const ctx = paint.getContext('2d')
+            if (ctx) { ctx.clearRect(0, 0, cw, ch); ctx.drawImage(lastVideoFrame, 0, 0, cw, ch); captured = true }
+          }
+        } catch { /* closed frame */ }
+      }
+      if (!captured && paintHasFrame && paint.width > 0 && paint.height > 0) {
+        if (lastOffsetX > 0 || lastOffsetY > 0 || paint.width !== cw || paint.height !== ch) {
+          try {
+            const crop = owner.createElement('canvas')
+            crop.width = cw; crop.height = ch
+            const cctx = crop.getContext('2d')
+            if (cctx) {
+              const sx = Math.max(0, Math.min(paint.width - 1, Math.round(lastOffsetX)))
+              const sy = Math.max(0, Math.min(paint.height - 1, Math.round(lastOffsetY)))
+              const sw = Math.max(1, Math.min(paint.width - sx, rawW))
+              const sh = Math.max(1, Math.min(paint.height - sy, rawH))
+              cctx.drawImage(paint, sx, sy, sw, sh, 0, 0, cw, ch)
+              const u = crop.toDataURL?.('image/jpeg', 0.85) ?? ''
+              if (u.startsWith('data:image/')) inPlaceUrl = u
+              crop.width = crop.height = 1
+            }
+          } catch { /* fall through */ }
+        } else {
+          captured = true
+        }
+      }
+      if (!inPlaceUrl && captured) {
+        try {
+          const u = paint.toDataURL?.('image/jpeg', 0.85) ?? ''
+          if (u.startsWith('data:image/')) inPlaceUrl = u
+        } catch { /* ignore */ }
+      }
+    }
     // Capture retirement still BEFORE detaching video.srcObject / stopping tracks so drawImage(video) can read live decoded pixels when snapshot() returns false.
     if (willHold && lastSnapshot && lastWidth > 0 && lastHeight > 0) {
       try {
@@ -832,6 +1001,9 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
         const w = lastVideoFrame.displayWidth, h = lastVideoFrame.displayHeight
         if (w > 0 && h > 0) { paint.width = w; paint.height = h; paint.getContext('2d')?.drawImage(lastVideoFrame, 0, 0, w, h); paintHasFrame = true }
       } catch { /* closed frame */ }
+    }
+    if (inPlaceUrl && originalVideo && shownAt) {
+      setInPlaceHold(originalVideo, inPlaceUrl, { x: shownAt.x, y: shownAt.y, width: shownAt.width, height: shownAt.height })
     }
     video.pause()
     // Stopping the tracks leaves the paused picture in the retiring mirror.
@@ -878,7 +1050,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
         writePatchBox(snap, next.box); correctPatchBox(snap, next.box)
       }
       held.set(element, { node: snap, timer: setTimeout(() => release(element), HOLD_MS), cleanup: watchOverlayMovement(element, doc, owner, follow, false) })
-    } else if (overlay || originalVideo) release(element)
+    } else if (overlay || originalVideo) releaseOverlayPatch(element)
     if (iframe) { iframe.setAttribute('sandbox', ''); iframe.removeAttribute('srcdoc') }
     if (shadow) {
       // A document such as Chromium's PDF viewer has no readable still of its
@@ -976,7 +1148,10 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
           try { presentation.writeFrame(new ownerApi.VideoFrame(vf ?? source, { timestamp: workerLastTimestamp })) } catch { /* frame closed */ }
         }
         if (overlay && (placeDirty || !placed || !video.isConnected || performance.now() - lastPlacedAt >= 120)) place()
-      else if (originalVideo && held.has(element)) release(element)
+        else if (originalVideo) {
+          if (held.has(element)) releaseOverlayPatch(element)
+          if (!workerCallbackRegistered && inPlaceHeld.has(originalVideo)) releaseInPlaceHold(originalVideo)
+        }
         if (driver.dataset?.displaySubId) {
           if (video.dataset.charioxDisplaySubId !== driver.dataset.displaySubId) video.dataset.charioxDisplaySubId = driver.dataset.displaySubId
           if (element.dataset.charioxDisplaySubId !== driver.dataset.displaySubId) element.dataset.charioxDisplaySubId = driver.dataset.displaySubId
@@ -1011,7 +1186,10 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       if(writer)writer.present(presentation, directFrame ? frameInput : paint)
       else (stream.getVideoTracks()[0] as CanvasCaptureMediaStreamTrack).requestFrame()
       if (overlay && (placeDirty || !placed || !video.isConnected || performance.now() - lastPlacedAt >= 120)) place()
-      else if (originalVideo && held.has(element)) release(element)
+      else if (originalVideo) {
+        if (held.has(element)) releaseOverlayPatch(element)
+        if (inPlaceHeld.has(originalVideo)) releaseInPlaceHold(originalVideo)
+      }
       if (driver.dataset?.displaySubId) {
         if (video.dataset.charioxDisplaySubId !== driver.dataset.displaySubId) video.dataset.charioxDisplaySubId = driver.dataset.displaySubId
         if (element.dataset.charioxDisplaySubId !== driver.dataset.displaySubId) element.dataset.charioxDisplaySubId = driver.dataset.displaySubId

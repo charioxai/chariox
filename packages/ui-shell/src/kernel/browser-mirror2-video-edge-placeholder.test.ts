@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { BrowserMirror2Renderer } from './browser-mirror2.js'
-import { openMirror2RegionSurface } from './browser-mirror2-region-surface.js'
+import { keepRegionSurfaceLayout, openMirror2RegionSurface } from './browser-mirror2-region-surface.js'
 import type { Mirror2RegionSlot } from './browser-mirror2-regions.js'
 import type { Mirror2Packet, Mirror2Record } from './browser-mirror2-types.js'
 
@@ -431,6 +431,84 @@ test('Row 2842: pre-captured video start picture stays visible across region att
     assert.ok(offEl.style.getPropertyValue('background-image').includes('blob:off-revisit'), 'revisited video still must paint cleanly after prior eviction')
   } finally {
     URL.revokeObjectURL = origRevoke
+    h.cleanup()
+  }
+})
+
+test('Row 2842 + #4885/#4896: in-place worker-padded <video> keeps its last live picture in DOM stacking order across geometry_size retire/reopen and off-screen scroll-back until next frame paints', async () => {
+  const h = makeHarness({ withWorkerTrack: true })
+  const rvfc: { cb: ((at: number, meta: any) => void) | null } = { cb: null }
+  try {
+    // 1. Apple HomeView y=811 scenario: clipped worker-padded <video> (3008x580) closes on geometry_size retire.
+    const video = h.doc.createElement('video')
+    video.videoWidth = 3008
+    video.videoHeight = 580
+    video.readyState = 4
+    video.getBoundingClientRect = () => ({ left: -784, top: -34, right: 2224, bottom: 546, width: 3008, height: 580, x: -784, y: -34 })
+    video.requestVideoFrameCallback = (cb: (at: number, meta: any) => void) => { rvfc.cb = cb; return 1 }
+    video.cancelVideoFrameCallback = () => { rvfc.cb = null }
+    video.style.setProperty('background-image', 'url("blob:start-still")', 'important')
+    video.style.setProperty('background-position', '0px 0px', 'important')
+    video.style.setProperty('background-size', '3008px 580px', 'important')
+    h.body.append(video)
+
+    const s1 = await openMirror2RegionSurface(video, [3008, 580], h.owner, () => () => {}, undefined, false)
+    assert.ok(s1.sinkFactory, 'in-place video opens with worker track')
+    assert.deepEqual(s1.sinkSlotSize, [3008, 580], 'in-place video advertises full slot size for worker padding')
+    const src1: any = { width: 1440, height: 546 }
+    s1.present(src1, { x: 784, y: 34, width: 1440, height: 546, scale: 1, layered: true }, { sequence: 1, stream: 1, writtenAt: 10, mediaTimestamp: 100 })
+    assert.equal(video.dataset.mirrorRegionMode, 'video')
+
+    // Retire on geometry_size (preserveFrame=false): MUST keep last live frame in-place on video, ZERO top-layer popover!
+    s1.close(false)
+    assert.equal(video.srcObject, null, 'retired stream detaches srcObject')
+    assert.equal(h.html.children.filter((c: any) => c.hasAttribute?.('data-chariox-region-held')).length, 0, 'in-place video must NEVER mount a top-layer held popover over sticky bars')
+    const heldBg = video.style.getPropertyValue('background-image')
+    assert.ok(heldBg.includes('data:image/jpeg;base64,') && heldBg.includes('blob:start-still'), `in-place video must layer last live picture over existing start still, got ${heldBg}`)
+    assert.equal(video.style.getPropertyValue('background-position'), '784px 34px, 0px 0px')
+    assert.equal(video.style.getPropertyValue('background-size'), '1440px 546px, 3008px 580px')
+    assert.equal(video.dataset.charioxVideoHeld, '1')
+
+    // Style/size refresh while retired (active.has(video) === false) must preserve the in-place held picture via keepRegionSurfaceLayout!
+    video.style.setProperty('background-image', 'url("blob:start-still-v2")', 'important')
+    keepRegionSurfaceLayout(video)
+    const afterRefreshBg = video.style.getPropertyValue('background-image')
+    assert.ok(afterRefreshBg.includes('data:image/jpeg;base64,') && afterRefreshBg.includes('blob:start-still-v2'), `keepRegionSurfaceLayout must preserve in-place held picture after retirement, got ${afterRefreshBg}`)
+
+    // Reopen + abort before frame 1 arrives (continuous scroll): MUST keep the held picture intact!
+    const s2 = await openMirror2RegionSurface(video, [3008, 580], h.owner, () => () => {}, undefined, false)
+    assert.equal(video.dataset.charioxVideoHeld, '1', 'opening replacement stream must keep held picture until frame 1 paints')
+    s2.close(false)
+    assert.equal(video.dataset.charioxVideoHeld, '1', 'aborted reopen before frame 1 must NOT wipe held picture')
+    assert.ok(video.style.getPropertyValue('background-image').includes('data:image/jpeg;base64,'))
+
+    // Reopen #3 and present frame 1 + fire requestVideoFrameCallback: restores underlying start picture cleanly!
+    const s3 = await openMirror2RegionSurface(video, [3008, 580], h.owner, () => () => {}, undefined, false)
+    const src3: any = { width: 1440, height: 527 }
+    s3.present(src3, { x: 784, y: 53, width: 1440, height: 527, scale: 1, layered: true }, { sequence: 2, stream: 2, writtenAt: 20, mediaTimestamp: 200 })
+    assert.equal(video.dataset.charioxVideoHeld, '1', 'held picture stays until rVFC confirms frame 1 is actually painted')
+    assert.ok(rvfc.cb, 'requestVideoFrameCallback registered')
+    rvfc.cb(25, { mediaTime: 0.0002, presentationTime: 25, expectedDisplayTime: 25, presentedFrames: 1 })
+    assert.equal(video.dataset.charioxVideoHeld, undefined, 'held picture clears once rVFC paints frame 1')
+    assert.equal(video.style.getPropertyValue('background-image'), 'url("blob:start-still-v2")', 'restores prior background cleanly')
+    s3.close(false)
+
+    // 2. videojs.org scenario: video scrolls completely OFF-SCREEN before close(false), then scrolls back into view.
+    const vjs = h.doc.createElement('video')
+    vjs.videoWidth = 1000
+    vjs.videoHeight = 560
+    vjs.readyState = 4
+    vjs.getBoundingClientRect = () => ({ left: 0, top: 0, right: 1000, bottom: 560, width: 1000, height: 560, x: 0, y: 0 })
+    h.body.append(vjs)
+    const vs1 = await openMirror2RegionSurface(vjs, [1000, 560], h.owner, () => () => {}, undefined, false)
+    vs1.present({ width: 1000, height: 560 } as any, { x: 0, y: 0, width: 1000, height: 560, scale: 1 }, { sequence: 1, stream: 1, writtenAt: 10, mediaTimestamp: 100 })
+    // Scroll off-screen above viewport before closing:
+    vjs.getBoundingClientRect = () => ({ left: 0, top: -800, right: 1000, bottom: -240, width: 1000, height: 560, x: 0, y: -800 })
+    vs1.close(false)
+    assert.equal(vjs.dataset.charioxVideoHeld, '1', 'off-screen retired video must keep its last live picture in-place for scroll-back')
+    assert.ok(vjs.style.getPropertyValue('background-image').includes('data:image/jpeg;base64,'), 'off-screen retired video keeps last picture on background-image')
+    assert.equal(h.html.children.filter((c: any) => c.hasAttribute?.('data-chariox-region-held')).length, 0, 'zero top-layer popovers for off-screen video')
+  } finally {
     h.cleanup()
   }
 })

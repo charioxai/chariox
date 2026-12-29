@@ -4433,6 +4433,7 @@ export class BrowserMirror2Renderer {
     // Row 2842: kernel-driven eviction of an off-screen <video> still (CLEAR_STILL) immediately frees its blob
     // and clears its background-image so viewer and kernel stay in exact lockstep.
     if (tile.data_base64 === CLEAR_STILL && record?.kind === 'tile' && record.tag === 'video') {
+      releasePatch(element)
       if (shown?.startsWith('blob:')) URL.revokeObjectURL(shown)
       const under = this.tileUnder.get(tile.node_id)
       if (under?.url.startsWith('blob:')) URL.revokeObjectURL(under.url)
@@ -4461,6 +4462,7 @@ export class BrowserMirror2Renderer {
     }, 1000)
   }
   private showTile(tile: Mirror2Tile, element: HTMLElement, url: string): void {
+    if (element.dataset.mirrorRegionMode !== 'video') releasePatch(element)
     const first = !this.tileUrls.has(tile.node_id)
     this.tileUrls.set(tile.node_id, url)
     this.tileBoxes.set(tile.node_id, { x: tile.x, y: tile.y, width: tile.width, height: tile.height })
@@ -4471,7 +4473,6 @@ export class BrowserMirror2Renderer {
       // Remove the placeholder (or a poster's) by restoring author CSS.
       this.restoreAuthored(record, element)
     } else this.paintTile(tile.node_id, element)
-    if (element.dataset.mirrorRegionMode !== 'video') releasePatch(element)
   }
   /** Row 2780: crop the live navigation preview picture (composited via VideoSink snapshot when present,
    * falling back to `previewCanvas`) into each visible unbacked <video> tile right before hiding the
@@ -4552,6 +4553,7 @@ export class BrowserMirror2Renderer {
     style.setProperty('background-image', layers.map(([u]) => `url("${u}")`).join(', '), 'important'); style.setProperty('background-repeat', layers.map(() => 'no-repeat').join(', '), 'important')
     style.setProperty('background-origin', 'padding-box', 'important'); style.setProperty('background-clip', 'border-box', 'important')
     style.setProperty('background-position', layers.map(([, b]) => `${b.x - left}px ${b.y - top}px`).join(', '), 'important'); style.setProperty('background-size', layers.map(([, b]) => `${b.width}px ${b.height}px`).join(', '), 'important')
+    keepRegionSurfaceLayout(element)
   }
   /** a retry owns the unsent edits before the old renderer retires, in order, with the selection and
    * focus changes they depend on, each pinned to its place in this replica (ids restart in the replacement mirror).
