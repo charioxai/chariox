@@ -297,7 +297,7 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
         {depth === 0 ? <>{state(pathRow, waitingCount(current))}{screenNotes(pathRow).map(note => <p key={note.key}>{note}</p>)}</> : stateCell(current, waitingCount(current), pathRow)}
         <dl>{load(current).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
         {depth === 0 ? menu(pathRow) : actions(current)}
-        {ordered(current.children).map(child => <ActionControl key={child.id} action="machine.view"><button key={child.id} className="nav-row" onClick={event => { event.currentTarget.focus(); setPhonePath(path => [...path.slice(0, depth + 1), child.id]) }}>{child.label}</button></ActionControl>)}
+        {ordered(current.children).map(child => <ActionControl key={child.id} action="machine.view"><button key={child.id} className="nav-row phone-machine-child" data-phone-machine-child={child.id} onClick={event => { event.currentTarget.focus(); setPhonePath(path => [...path.slice(0, depth + 1), child.id]) }}><span>{child.label}</span>{child.detail ? <small>{child.detail}</small> : null}</button></ActionControl>)}
       </Overlay>)
       node = current.children.find(child => child.id === phonePath[depth + 1])
     }

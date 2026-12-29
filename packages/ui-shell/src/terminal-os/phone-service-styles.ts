@@ -78,6 +78,8 @@ export const phoneServiceStyles = `
   .terminal-os .phone-machine-detail dl > div { display: flex; justify-content: space-between; padding: var(--density-radius) 0; border-bottom: var(--rule); }
   .terminal-os .phone-machine-detail :is(.nav-row,.window-action), .terminal-os .phone-workflow-picker .nav-row { min-height: var(--touch-target); }
   .terminal-os .phone-machine-detail :is(.nav-row,strong,p), .terminal-os .phone-workflow-picker .nav-row { overflow-wrap: anywhere; white-space: normal; }
+  .terminal-os .phone-machine-detail .phone-machine-child { display: flex; flex-direction: column; align-items: flex-start; gap: calc(var(--density-pad-block) / 2); padding-block: var(--density-pad-block); text-align: left; }
+  .terminal-os .phone-machine-detail .phone-machine-child > small { color: var(--muted); line-height: 1.3; }
   .terminal-os .shell .workflow-workbench { box-sizing: border-box; padding: 0 0 var(--phone-prompt-reserve,4rem); }
   .terminal-os .shell .workflow-command-bar :is(.workflow-view-tabs,.workflow-view-overflow) { display: none; }
   .terminal-os .shell .workflow-command-bar { flex-wrap: wrap; }
