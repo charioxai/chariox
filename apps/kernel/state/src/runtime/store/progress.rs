@@ -122,6 +122,13 @@ impl StoreInstalls {
                         InstallPhase::AwaitingApproval => StoreInstallStep::AwaitingApproval,
                         InstallPhase::Starting => StoreInstallStep::Starting,
                         InstallPhase::Committed => StoreInstallStep::Installed,
+                        InstallPhase::Cancelled
+                            if super::auto_update::is_auto_update_request_id(
+                                &entry.progress.request_id,
+                            ) =>
+                        {
+                            StoreInstallStep::Failed
+                        }
                         InstallPhase::Cancelled => StoreInstallStep::Cancelled,
                         InstallPhase::Failed => StoreInstallStep::Failed,
                     };
@@ -146,7 +153,10 @@ impl StoreInstalls {
             let installs = self.lock();
             installs.entries.iter().any(|entry| {
                 entry.owner == owner
-                    && entry.progress.step == StoreInstallStep::Failed
+                    && matches!(
+                        entry.progress.step,
+                        StoreInstallStep::Failed | StoreInstallStep::Cancelled
+                    )
                     && super::auto_update::is_auto_update_request_id(&entry.progress.request_id)
             })
         };
@@ -188,7 +198,10 @@ impl StoreInstalls {
         let mut installs = self.lock();
         installs.entries.retain(|entry| {
             if entry.owner == owner
-                && entry.progress.step == StoreInstallStep::Failed
+                && matches!(
+                    entry.progress.step,
+                    StoreInstallStep::Failed | StoreInstallStep::Cancelled
+                )
                 && super::auto_update::is_auto_update_request_id(&entry.progress.request_id)
             {
                 if !active_versions_complete {

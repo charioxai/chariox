@@ -144,45 +144,59 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
       ...(app.generation ? { generation: app.generation } : {}),
     })
   }
+  const showAutoUpdateFailure = Boolean(
+    !needsUpdate && app.hasActiveRelease && app.channel !== "dev" && autoUpdateFailure && onRetryAutoUpdate,
+  )
+  const hasMoreMenu = Boolean((canOpen || canUpdate) && canUninstall)
+  const mainContent = (<>
+    <InstalledAppIcon icon={app.icon ?? null} compact />
+    <span className="settings-app-identity">
+      <span className="settings-kernel-name">{name}</span>
+      {hasRules || subtitle ? <small className="settings-app-meta">{[hasRules ? agentGroupsSummary(app.agentGroups, app.appId) : "", subtitle].filter(Boolean).join(" · ")}</small> : null}
+    </span>
+    {hasRules && !app.admissionPaused && !needsUpdate ? null : <small className="nav-row-count" data-settings-app-state>{state}</small>}
+    {hasRules || canUpdate || canOpen || canUninstall ? <span className="status-row-actions">
+      {hasRules ? <button type="button" className="button-secondary settings-app-action" data-action="app-agent-rules" aria-haspopup="dialog" aria-label={`What agents may do in ${name}`} onClick={() => setRulesOpen(true)}>Agents</button> : null}
+      {canUpdate ? <button type="button" className="button-secondary settings-app-action" data-action="update-installed-app" disabled={updating} aria-label={`Update ${name}`} onClick={appUpdate.startUpdate}>{updating ? "Updating…" : "Update"}</button> : null}
+      {canOpen ? <button type="button" className="button-secondary settings-app-action" data-action="open-installed-app" aria-label={`Open ${name}`} onClick={() => openApp!(kernel.id, { installationId: app.installationId, name, ...(app.windowMode ? { windowMode: app.windowMode } : {}) })}>Open</button> : null}
+      {hasMoreMenu ? <button ref={moreRef} type="button" className="button-secondary settings-app-action settings-app-more" data-action="app-row-menu" data-installation-id={app.installationId} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={`More actions for ${name}`} onClick={() => setMenuOpen(open => !open)}><Icon name="more-vertical" /></button>
+        : canUninstall ? <button type="button" className="button-danger settings-app-action" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}>Uninstall</button> : null}
+      {menuOpen && moreRef.current ? (
+        <DictationMenu trigger={moreRef.current} label={`${name} actions`} className="settings-app-uninstall-menu" below close={() => setMenuOpen(false)}>
+          <button type="button" className="nav-row nav-row-primary danger" role="menuitem" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}><Icon name="trash" /><span>Uninstall</span></button>
+        </DictationMenu>
+      ) : null}
+    </span> : null}
+  </>)
   return (<>
-    <div className="status-row settings-kernel settings-kernel-management-row settings-app-row" data-settings-installed-app={app.installationId} data-settings-app-id={app.appId} data-settings-kernel={kernel.id} data-has-view={String(app.hasView !== false)} data-app-state={state}>
-      <InstalledAppIcon icon={app.icon ?? null} compact />
-      <span className="settings-app-identity">
-        <span className="settings-kernel-name">{name}</span>
-        {hasRules || subtitle ? <small className="settings-app-meta">{[hasRules ? agentGroupsSummary(app.agentGroups, app.appId) : "", subtitle].filter(Boolean).join(" · ")}</small> : null}
-      </span>
-      {hasRules && !app.admissionPaused && !needsUpdate ? null : <small className="nav-row-count" data-settings-app-state>{state}</small>}
-      {hasRules || canUpdate || canOpen || canUninstall ? <span className="status-row-actions">
-        {hasRules ? <button type="button" className="button-secondary settings-app-action" data-action="app-agent-rules" aria-haspopup="dialog" aria-label={`What agents may do in ${name}`} onClick={() => setRulesOpen(true)}>Agents</button> : null}
-        {canUpdate ? <button type="button" className="button-secondary settings-app-action" data-action="update-installed-app" disabled={updating} aria-label={`Update ${name}`} onClick={appUpdate.startUpdate}>{updating ? "Updating…" : "Update"}</button> : null}
-        {canOpen ? <button type="button" className="button-secondary settings-app-action" data-action="open-installed-app" aria-label={`Open ${name}`} onClick={() => openApp!(kernel.id, { installationId: app.installationId, name, ...(app.windowMode ? { windowMode: app.windowMode } : {}) })}>Open</button> : null}
-        {(canOpen || canUpdate) && canUninstall ? <button ref={moreRef} type="button" className="button-secondary settings-app-action settings-app-more" data-action="app-row-menu" data-installation-id={app.installationId} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={`More actions for ${name}`} onClick={() => setMenuOpen(open => !open)}><Icon name="more-vertical" /></button>
-          : canUninstall ? <button type="button" className="button-danger settings-app-action" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}>Uninstall</button> : null}
-        {menuOpen && moreRef.current ? (
-          <DictationMenu trigger={moreRef.current} label={`${name} actions`} className="settings-app-uninstall-menu" below close={() => setMenuOpen(false)}>
-            <button type="button" className="nav-row nav-row-primary danger" role="menuitem" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}><Icon name="trash" /><span>Uninstall</span></button>
-          </DictationMenu>
-        ) : null}
-      </span> : null}
+    <div
+      className={`status-row settings-kernel settings-kernel-management-row settings-app-row${showAutoUpdateFailure ? " settings-app-row-with-failure" : ""}`}
+      data-settings-installed-app={app.installationId}
+      data-settings-app-id={app.appId}
+      data-settings-kernel={kernel.id}
+      data-has-view={String(app.hasView !== false)}
+      data-app-state={state}
+    >
+      {showAutoUpdateFailure ? (
+        <>
+          <div className="settings-app-row-main">{mainContent}</div>
+          <div className={`settings-app-auto-update-failure${hasMoreMenu ? " has-more-menu" : ""}`} data-settings-app-auto-update-failure={app.installationId}>
+            <small className="settings-app-auto-update-note">{formatAutoUpdateFailureSentence(app.version)}</small>
+            <button
+              type="button"
+              className="button-secondary settings-app-action"
+              data-action="retry-app-auto-update"
+              disabled={Boolean(retryingAutoUpdate)}
+              aria-label={`Try updating ${name} again`}
+              onClick={onRetryAutoUpdate}
+            >
+              {retryingAutoUpdate ? "Updating…" : "Try again"}
+            </button>
+          </div>
+        </>
+      ) : mainContent}
     </div>
     {needsUpdate && updateError ? <p className="settings-accounts-note" data-settings-app-update-error={app.installationId}>{updateError}</p> : null}
-    {!needsUpdate && app.hasActiveRelease && app.channel !== "dev" && autoUpdateFailure && onRetryAutoUpdate ? (
-      <div className="status-row settings-kernel settings-kernel-management-row" data-settings-app-auto-update-failure={app.installationId}>
-        <span className="settings-accounts-note">{formatAutoUpdateFailureSentence(app.version)}</span>
-        <span className="status-row-actions">
-          <button
-            type="button"
-            className="button-secondary settings-app-action"
-            data-action="retry-app-auto-update"
-            disabled={Boolean(retryingAutoUpdate)}
-            aria-label={`Try updating ${name} again`}
-            onClick={onRetryAutoUpdate}
-          >
-            {retryingAutoUpdate ? "Updating…" : "Try again"}
-          </button>
-        </span>
-      </div>
-    ) : null}
     {app.hasActiveRelease ? <AppAgentPermissions navigator={navigator} kernel={kernel} installationId={app.installationId} name={name} /> : null}
     {rulesOpen && navigator && hasRules ? <AppAgentRulesPopup navigator={navigator} kernelId={kernel.id} app={app} name={name} onClose={() => setRulesOpen(false)} /> : null}
   </>)

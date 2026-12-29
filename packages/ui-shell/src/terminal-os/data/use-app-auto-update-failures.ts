@@ -6,10 +6,18 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { installStoreApp, readStoreInstalls, type StoreInstallProgress } from "@chariox/terminal-domain/app-store"
 import { reportBackgroundReadError } from "../ui-error.js"
+import { pollWhileVisible } from "../visible-poll.js"
 
 const AUTO_UPDATE_REQUEST_PREFIX = "store-auto-update-"
 const RETRY_POLL_MS = 400
 const MAX_RETRY_POLLS = 150
+const DEFAULT_WATCH_INTERVAL_MS = 5_000
+let watchIntervalOverrideMs: number | null = null
+
+/** Test hook to shorten the visible Store progress watch interval without touching production defaults. */
+export function setAutoUpdateFailureWatchIntervalForTest(ms: number | null): void {
+  watchIntervalOverrideMs = ms
+}
 
 export interface AppAutoUpdateFailure {
   readonly appId: string
@@ -17,12 +25,12 @@ export interface AppAutoUpdateFailure {
   readonly failure: string | null
 }
 
-/** One plain sentence stating that the automatic update failed while the old version stays running. */
+/** One plain sentence stating that the update failed while the current version keeps working. */
 export function formatAutoUpdateFailureSentence(version: string | null | undefined): string {
   const clean = version?.split("+", 1)[0]?.trim()
   return clean
-    ? `Automatic update failed; v${clean} is still running.`
-    : "Automatic update failed; the previous version is still running."
+    ? `Could not update. v${clean} keeps working.`
+    : "Could not update. The previous version keeps working."
 }
 
 function collectAutoUpdateFailures(installs: readonly StoreInstallProgress[]): ReadonlyMap<string, AppAutoUpdateFailure> {
@@ -33,7 +41,10 @@ function collectAutoUpdateFailures(installs: readonly StoreInstallProgress[]): R
   }
   const failed = new Map<string, AppAutoUpdateFailure>()
   for (const item of latestByApp.values()) {
-    if (item.step === "failed" && item.requestId.startsWith(AUTO_UPDATE_REQUEST_PREFIX)) {
+    if (
+      (item.step === "failed" || item.step === "cancelled") &&
+      item.requestId.startsWith(AUTO_UPDATE_REQUEST_PREFIX)
+    ) {
       failed.set(item.appId, {
         appId: item.appId,
         requestId: item.requestId,
@@ -84,15 +95,24 @@ export function useAppAutoUpdateFailures(
     if (!navigator) return
     let cancelled = false
     const readEpoch = kernelEpochRef.current
-    void readStoreInstalls(request => navigator.requestKernel(kernelId, request))
-      .then(installs => {
+    const readOnce = async () => {
+      try {
+        const installs = await readStoreInstalls(request => navigator.requestKernel(kernelId, request))
         if (cancelled || !mountedRef.current || kernelEpochRef.current !== readEpoch) return
         setFailures(collectAutoUpdateFailures(installs))
-      })
-      .catch(error => {
+      } catch (error) {
         reportBackgroundReadError("settings.apps.auto-update-failures", error)
-      })
-    return () => { cancelled = true }
+        throw error
+      }
+    }
+    const stop = pollWhileVisible(readOnce, {
+      intervalMs: watchIntervalOverrideMs ?? DEFAULT_WATCH_INTERVAL_MS,
+      immediate: true,
+    })
+    return () => {
+      cancelled = true
+      stop()
+    }
   }, [navigator, kernelId, refreshKey])
 
   const clearRetrying = useCallback((appId: string, expectedEpoch: number) => {

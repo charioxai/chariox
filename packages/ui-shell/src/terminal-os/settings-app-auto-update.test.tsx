@@ -11,7 +11,7 @@ import { createDataStore, type AppInstallationRecord, type KernelId, type Kernel
 import { appInstallationsResource, builtinAppsMissingResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 
 import { DataProvider } from "./data/data-context.js"
-import { formatAutoUpdateFailureSentence } from "./data/use-app-auto-update-failures.js"
+import { formatAutoUpdateFailureSentence, setAutoUpdateFailureWatchIntervalForTest } from "./data/use-app-auto-update-failures.js"
 import { SelectedMachineContext } from "./selected-machine.js"
 import { AppsSettings } from "./settings-apps.js"
 
@@ -155,12 +155,13 @@ test("row 2350: failed automatic update keeps the old App openable, shows one pl
   await act(async () => { openBtn.click() })
   assert.deepEqual(opened, ["inst-todo"])
 
-  // One plain sentence (no internal error codes) + Try again button.
-  const failureRow = container.querySelector<HTMLElement>("[data-settings-app-auto-update-failure='inst-todo']")
-  assert.ok(failureRow, "renders failed automatic update row")
+  // One plain sentence inside the App's own row (no separating line, no internal error codes) + Try again button.
+  const appRow = container.querySelector<HTMLElement>("[data-settings-installed-app='inst-todo']")
+  const failureRow = appRow?.querySelector<HTMLElement>("[data-settings-app-auto-update-failure='inst-todo']")
+  assert.ok(failureRow, "renders failed automatic update notice inside the App's own row")
   assert.equal(
-    failureRow.querySelector(".settings-accounts-note")?.textContent,
-    "Automatic update failed; v1.0.0 is still running.",
+    failureRow.querySelector(".settings-app-auto-update-note")?.textContent,
+    "Could not update. v1.0.0 keeps working.",
   )
   assert.doesNotMatch(failureRow.textContent ?? "", /app_update_migration_failed|INTERNAL_DETAIL/)
 
@@ -200,7 +201,7 @@ test("row 2350: successful or manual-only Store progress shows no auto-update fa
     return {}
   })
   assert.ok(!container.querySelector("[data-settings-app-auto-update-failure]"))
-  assert.equal(formatAutoUpdateFailureSentence(null), "Automatic update failed; the previous version is still running.")
+  assert.equal(formatAutoUpdateFailureSentence(null), "Could not update. The previous version keeps working.")
 })
 
 test("row 2350: retry uses store-auto-update- prefix so failed retries persist on reopen, ignores prior failed rows while polling, and drops stale kernel responses", async t => {
@@ -350,4 +351,77 @@ test("row 2350: retry uses store-auto-update- prefix so failed retries persist o
     !container.querySelector("[data-settings-app-auto-update-failure='inst-todo']"),
     "stale k1 retry failure must never leak into k2 state",
   )
+})
+
+test("row 2350: stalled auto-update cancelled by kernel surfaces warning and Try again button", async t => {
+  const { container } = await mountAppsSettings(t, [sampleApp()], async request => {
+    const storeReq = request.Store as { action?: string } | undefined
+    if (storeReq?.action === "progress") {
+      return {
+        Store: {
+          result: {
+            kind: "progress",
+            installs: [
+              {
+                app_id: "com.chariox.todo",
+                request_id: "store-auto-update-stalled99",
+                step: "cancelled",
+                received_bytes: 0,
+                total_bytes: null,
+                failure: null,
+              },
+            ],
+          },
+        },
+      }
+    }
+    return {}
+  })
+  const note = container.querySelector("[data-settings-app-auto-update-failure='inst-todo']")
+  assert.ok(note, "stalled/cancelled automatic update surfaces warning in Settings > Apps")
+  assert.match(note.textContent ?? "", /Could not update\. v1\.0\.0 keeps working\./)
+  const retryBtn = container.querySelector<HTMLButtonElement>("[data-action='retry-app-auto-update']")
+  assert.ok(retryBtn && retryBtn.textContent?.trim() === "Try again", "stalled/cancelled automatic update offers Try again button")
+})
+
+test("row 2350: failure arriving after initial empty progress response surfaces while Settings stays open", async t => {
+  setAutoUpdateFailureWatchIntervalForTest(30)
+  t.after(() => { setAutoUpdateFailureWatchIntervalForTest(null) })
+
+  let progressReads = 0
+  let installs: Record<string, unknown>[] = []
+  const { container } = await mountAppsSettings(t, [sampleApp()], async request => {
+    const storeReq = request.Store as { action?: string } | undefined
+    if (storeReq?.action === "progress") {
+      progressReads += 1
+      return { Store: { result: { kind: "progress", installs } } }
+    }
+    return {}
+  })
+
+  assert.ok(progressReads >= 1, "initial progress read executed")
+  assert.equal(
+    container.querySelector("[data-settings-app-auto-update-failure='inst-todo']"),
+    null,
+    "no failure shown initially when Store progress is empty",
+  )
+
+  // Simulate a background automatic download failure (e.g. digest mismatch) while Settings stays open
+  // and app_installations never changes.
+  installs = [
+    {
+      app_id: "com.chariox.todo",
+      request_id: "store-auto-update-digest-late",
+      step: "failed",
+      received_bytes: 0,
+      total_bytes: null,
+      failure: "store_digest_mismatch",
+    },
+  ]
+  await settle(120)
+
+  const note = container.querySelector("[data-settings-app-auto-update-failure='inst-todo']")
+  assert.ok(note, "late failure must surface without remounting Settings > Apps")
+  assert.match(note.textContent ?? "", /Could not update\. v1\.0\.0 keeps working\./)
+  assert.ok(container.querySelector("[data-action='retry-app-auto-update']"), "Try again button appears live")
 })

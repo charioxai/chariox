@@ -230,8 +230,7 @@ impl KernelRuntimeState {
                 }
                 scope.runtime.stop_idle_apps(now_ms).await;
                 let owner = scope.runtime.kernel_owner_user_id();
-                crate::runtime::store::apply_deferred_store_updates(&scope.runtime, &owner, None)
-                    .await;
+                crate::runtime::store::trigger_deferred_store_updates(&scope.runtime, owner);
                 if scope.runtime.app_control().wake_pump().prune_due(now_ms) {
                     scope.runtime.prune_dormant_apps().await;
                 }

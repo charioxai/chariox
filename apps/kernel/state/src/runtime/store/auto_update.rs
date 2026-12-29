@@ -43,6 +43,10 @@ const AUTO_CHECK_MIN_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub const ALWAYS_IN_USE_MAX_DEFER: Duration = Duration::from_secs(24 * 60 * 60);
 /// Upper bound to wait for one sequential `BeginAppUpdate` operation to reach a terminal phase.
 const SEQUENTIAL_SETTLE_LIMIT: Duration = Duration::from_secs(120);
+/// Upper bound without progress before a still-non-terminal automatic update is cancelled
+/// through the kernel's normal cancel + cleanup path so the old version keeps running and
+/// later automatic updates can proceed.
+const STALLED_AUTO_UPDATE_LIMIT: Duration = Duration::from_secs(10 * 60);
 const SEQUENTIAL_SETTLE_POLL: Duration = Duration::from_millis(25);
 
 const AUTO_UPDATE_REQUEST_PREFIX: &str = "store-auto-update-";
@@ -184,6 +188,9 @@ struct InFlightAutoUpdate {
     update: PendingStoreUpdate,
     request_id: String,
     was_running: bool,
+    last_progress_phase: Option<InstallPhase>,
+    last_progress_attempt: Option<String>,
+    last_progress_at: Instant,
 }
 
 enum SettleOutcome {
@@ -213,6 +220,12 @@ impl AutoUpdateBeginGate {
             return Err(store_error(
                 AUTO_UPDATE_DEFERRED_CODE,
                 "kernel is shutting down",
+            ));
+        }
+        if self.deferred.has_any_in_flight(&self.owner) {
+            return Err(store_error(
+                AUTO_UPDATE_DEFERRED_CODE,
+                "Another automatic App update is still settling",
             ));
         }
         match revalidate_candidate(runtime, &self.owner, &self.pending).await {
@@ -257,6 +270,7 @@ struct AutoUpdateState {
     failed: BTreeMap<(String, String), FailedAttempt>,
     max_defer: Duration,
     settle_limit: Duration,
+    stalled_cancel_after: Duration,
 }
 
 impl Default for AutoUpdateState {
@@ -270,6 +284,7 @@ impl Default for AutoUpdateState {
             failed: BTreeMap::new(),
             max_defer: ALWAYS_IN_USE_MAX_DEFER,
             settle_limit: SEQUENTIAL_SETTLE_LIMIT,
+            stalled_cancel_after: STALLED_AUTO_UPDATE_LIMIT,
         }
     }
 }
@@ -280,6 +295,8 @@ impl Default for AutoUpdateState {
 #[derive(Clone, Default)]
 pub struct DeferredStoreUpdates {
     checking: Arc<AtomicBool>,
+    deferred_running: Arc<AtomicBool>,
+    deferred_rerun: Arc<AtomicBool>,
     applying: Arc<tokio::sync::Mutex<()>>,
     state: Arc<Mutex<AutoUpdateState>>,
 }
@@ -341,6 +358,14 @@ impl DeferredStoreUpdates {
             .any(|(entry_owner, _)| entry_owner == owner)
     }
 
+    /// True when `owner` has any non-terminal in-flight automatic Store update.
+    pub fn has_any_in_flight(&self, owner: &str) -> bool {
+        self.lock()
+            .in_flight
+            .keys()
+            .any(|(entry_owner, _)| entry_owner == owner)
+    }
+
     /// Clears deferred and failed cooldown entries when the user/agent explicitly retries or
     /// installs the App manually. Retained non-terminal `in_flight` operations stay gated until
     /// their durable status settles to terminal.
@@ -363,6 +388,30 @@ impl DeferredStoreUpdates {
             .in_flight
             .get(&(owner.to_owned(), installation_id.to_owned()))
             .cloned()
+    }
+
+    /// Updates the last observed `(phase, attempt)` progress marker and returns how long the
+    /// operation has stayed without progress.
+    fn observe_in_flight_progress(
+        &self,
+        owner: &str,
+        installation_id: &str,
+        phase: InstallPhase,
+        attempt: Option<&str>,
+    ) -> Duration {
+        let mut state = self.lock();
+        let key = (owner.to_owned(), installation_id.to_owned());
+        let Some(entry) = state.in_flight.get_mut(&key) else {
+            return Duration::ZERO;
+        };
+        if entry.last_progress_phase != Some(phase)
+            || entry.last_progress_attempt.as_deref() != attempt
+        {
+            entry.last_progress_phase = Some(phase);
+            entry.last_progress_attempt = attempt.map(str::to_owned);
+            entry.last_progress_at = Instant::now();
+        }
+        entry.last_progress_at.elapsed()
     }
 
     fn in_flight_installations(&self, owner: &str, only_installation: Option<&str>) -> Vec<String> {
@@ -401,6 +450,10 @@ impl DeferredStoreUpdates {
 
     fn settle_limit(&self) -> Duration {
         self.lock().settle_limit
+    }
+
+    fn stalled_cancel_after(&self) -> Duration {
+        self.lock().stalled_cancel_after
     }
 
     fn defer(&self, owner: &str, update: PendingStoreUpdate) {
@@ -481,6 +534,11 @@ impl DeferredStoreUpdates {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_settle_limit_for_test(&self, limit: Duration) {
         self.lock().settle_limit = limit;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_stalled_cancel_after_for_test(&self, limit: Duration) {
+        self.lock().stalled_cancel_after = limit;
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -605,12 +663,9 @@ pub async fn auto_update_store_apps(
     };
 
     // Reconcile any retained non-terminal auto-update operations before scanning for new work.
-    for inst in deferred.in_flight_installations(owner, None) {
-        if runtime.is_shutting_down() {
-            return;
-        }
+    {
         let _apply_guard = deferred.applying.lock().await;
-        let _ = reconcile_in_flight_locked(runtime, owner, &inst, &deferred).await;
+        let _ = reconcile_all_in_flight_locked(runtime, owner, &deferred).await;
     }
 
     let Ok(installed) = load_installed_map(runtime, owner).await else {
@@ -759,13 +814,73 @@ pub async fn auto_update_store_apps(
         ready_now.push(pending);
     }
 
-    // Condition 4: apply eligible updates strictly one after the other.
+    // Condition 4: apply eligible updates strictly one after the other. First reconcile any
+    // previously retained non-terminal operation; if any remains open, defer remaining candidates
+    // so they run only after it reaches terminal status.
+    if deferred.has_any_in_flight(owner) {
+        let _apply_guard = deferred.applying.lock().await;
+        let _ = reconcile_all_in_flight_locked(runtime, owner, &deferred).await;
+    }
     for pending in ready_now {
         if runtime.is_shutting_down() {
             return;
         }
+        if deferred.has_any_in_flight(owner) {
+            if deferred
+                .get_in_flight(owner, &pending.installation_id)
+                .is_none()
+            {
+                deferred.defer(owner, pending);
+            }
+            continue;
+        }
         apply_single_store_update(runtime, owner, pending).await;
     }
+}
+
+/// Signals a single-flight background task to apply deferred/in-flight automatic Store updates
+/// for `owner` without blocking the caller (for example `AppWakePump`'s inbox delivery pass).
+pub fn trigger_deferred_store_updates(runtime: &KernelRuntimeState, owner: String) {
+    if runtime.is_shutting_down() {
+        return;
+    }
+    let deferred = runtime.app_control().deferred_store_updates().clone();
+    if !deferred.has_any_pending(&owner) && !deferred.has_any_in_flight(&owner) {
+        return;
+    }
+    deferred.deferred_rerun.store(true, Ordering::Release);
+    if deferred
+        .deferred_running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let runtime = runtime.clone();
+    tokio::spawn(async move {
+        struct RunningGuard(Arc<AtomicBool>);
+        impl Drop for RunningGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        loop {
+            let guard = RunningGuard(Arc::clone(&deferred.deferred_running));
+            deferred.deferred_rerun.store(false, Ordering::Release);
+            apply_deferred_store_updates(&runtime, &owner, None).await;
+            drop(guard);
+            if runtime.is_shutting_down() || !deferred.deferred_rerun.load(Ordering::Acquire) {
+                break;
+            }
+            if deferred
+                .deferred_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
 }
 
 /// Applies deferred Store updates for `owner` once each App is idle (or past the always-in-use
@@ -779,29 +894,26 @@ pub async fn apply_deferred_store_updates(
         return;
     }
     let deferred = runtime.app_control().deferred_store_updates().clone();
-    let has_any = match only_installation {
-        Some(inst) => deferred.has_pending(owner, inst),
-        None => deferred.has_any_pending(owner),
-    };
+    let has_any = deferred.has_any_in_flight(owner)
+        || match only_installation {
+            Some(inst) => deferred.has_pending(owner, inst),
+            None => deferred.has_any_pending(owner),
+        };
     if !has_any {
         return;
     }
-    for inst in deferred.in_flight_installations(owner, only_installation) {
-        if runtime.is_shutting_down() {
+    {
+        let _apply_guard = deferred.applying.lock().await;
+        if reconcile_all_in_flight_locked(runtime, owner, &deferred).await {
             return;
         }
-        let _apply_guard = deferred.applying.lock().await;
-        let _ = reconcile_in_flight_locked(runtime, owner, &inst, &deferred).await;
     }
     let (entries, max_defer) = deferred.snapshot_deferred(owner, only_installation);
     for entry in entries {
-        if runtime.is_shutting_down() {
+        if runtime.is_shutting_down() || deferred.has_any_in_flight(owner) {
             return;
         }
         let inst = &entry.update.installation_id;
-        if deferred.get_in_flight(owner, inst).is_some() {
-            continue;
-        }
         let now_ms = crate::session::unix_epoch_ms();
         if is_app_in_use(runtime, owner, inst, now_ms).await {
             let past_ceiling = entry.first_deferred_at.elapsed() >= max_defer;
@@ -919,8 +1031,25 @@ async fn restart_worker_after_terminal_rollback(
     let _ = (runtime, owner, installation_id, was_running);
 }
 
+/// Reconciles every retained non-terminal auto-update operation for `owner` under the sequential
+/// apply lock. Returns `true` if any operation for `owner` is still non-terminal and must gate
+/// all other Apps for `owner`.
+async fn reconcile_all_in_flight_locked(
+    runtime: &KernelRuntimeState,
+    owner: &str,
+    deferred: &DeferredStoreUpdates,
+) -> bool {
+    for inst in deferred.in_flight_installations(owner, None) {
+        if runtime.is_shutting_down() {
+            return true;
+        }
+        let _ = reconcile_in_flight_locked(runtime, owner, &inst, deferred).await;
+    }
+    deferred.has_any_in_flight(owner)
+}
+
 /// Checks a retained non-terminal auto-update operation under the sequential apply lock.
-/// Returns `true` while the operation is still non-terminal and must continue gating the App.
+/// Returns `true` while the operation is still non-terminal and must continue gating the owner.
 async fn reconcile_in_flight_locked(
     runtime: &KernelRuntimeState,
     owner: &str,
@@ -933,19 +1062,69 @@ async fn reconcile_in_flight_locked(
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     runtime.app_control().installs().pump(runtime).await;
 
-    let store = runtime.durable_state_store().clone();
-    let owner_owned = owner.to_owned();
-    let req_owned = entry.request_id.clone();
-    let phase = tokio::task::spawn_blocking(move || {
-        store
-            .first_app_install_status(&owner_owned, &req_owned)
+    let read_op = || {
+        let store = runtime.durable_state_store().clone();
+        let owner_owned = owner.to_owned();
+        let req_owned = entry.request_id.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                store
+                    .first_app_install_status(&owner_owned, &req_owned)
+                    .ok()
+            })
+            .await
             .ok()
-            .map(|op| op.phase)
-    })
-    .await
-    .ok()
-    .flatten();
-    match phase {
+            .flatten()
+        }
+    };
+
+    let mut op = read_op().await;
+    if let Some(current) = op.as_ref() {
+        if matches!(
+            current.phase,
+            InstallPhase::Preparing | InstallPhase::AwaitingApproval | InstallPhase::Starting
+        ) {
+            let without_progress = deferred.observe_in_flight_progress(
+                owner,
+                installation_id,
+                current.phase,
+                current.attempt.as_deref(),
+            );
+            if without_progress >= deferred.stalled_cancel_after() {
+                #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+                {
+                    let _ = runtime
+                        .app_control()
+                        .installs()
+                        .cancel_operation(runtime, owner, &entry.request_id)
+                        .await;
+                    runtime.app_control().installs().pump(runtime).await;
+                }
+                #[cfg(not(any(
+                    target_os = "macos",
+                    all(target_os = "linux", target_env = "gnu")
+                )))]
+                {
+                    let cancel_store = runtime.durable_state_store().clone();
+                    let owner_owned = owner.to_owned();
+                    let req_owned = entry.request_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        cancel_store.cancel_first_app_install(
+                            &owner_owned,
+                            &req_owned,
+                            crate::runtime::app_operation_budget::AppOperationBudget::from_supervisor(
+                                || false,
+                            ),
+                        )
+                    })
+                    .await;
+                }
+                op = read_op().await;
+            }
+        }
+    }
+
+    match op.map(|current| current.phase) {
         Some(InstallPhase::Committed) => {
             deferred.finish_in_flight_committed(owner, installation_id);
             sync_store_installs(runtime, owner).await;
@@ -976,7 +1155,13 @@ async fn apply_single_store_update(
     let deferred = runtime.app_control().deferred_store_updates().clone();
     let _apply_guard = deferred.applying.lock().await;
 
-    if reconcile_in_flight_locked(runtime, owner, &pending.installation_id, &deferred).await {
+    if reconcile_all_in_flight_locked(runtime, owner, &deferred).await {
+        if deferred
+            .get_in_flight(owner, &pending.installation_id)
+            .is_none()
+        {
+            deferred.defer(owner, pending);
+        }
         return;
     }
 
@@ -1038,6 +1223,9 @@ async fn apply_single_store_update(
                         update: pending,
                         request_id,
                         was_running: false,
+                        last_progress_phase: Some(phase),
+                        last_progress_attempt: None,
+                        last_progress_at: Instant::now(),
                     },
                 );
             }
@@ -1084,6 +1272,9 @@ async fn apply_single_store_update(
                     update: pending.clone(),
                     request_id: request_id.clone(),
                     was_running,
+                    last_progress_phase: Some(InstallPhase::Preparing),
+                    last_progress_attempt: None,
+                    last_progress_at: Instant::now(),
                 },
             );
             run.handed_over();

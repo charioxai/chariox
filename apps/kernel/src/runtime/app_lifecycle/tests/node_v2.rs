@@ -1043,10 +1043,10 @@ export const handlers = {
 export default handlers;
 "#;
     let failing_migration_mjs = r#"
-export async function migrate(_from, _to, { state }) {
+export async function migrate(_from, to, { state }) {
   const existing = await state.get('items');
   await state.transact({
-    schemaVersion: 0,
+    schemaVersion: to,
     checks: [{ key: 'items', version: existing ? existing.version : null }],
     writes: [
       { tag: 'put', val: ['items', JSON.stringify(['corrupted-by-v11'])] },
@@ -1055,6 +1055,9 @@ export async function migrate(_from, _to, { state }) {
     occurrences: [],
     wakes: [],
   });
+  // Brief pause after committing so the test witness can observe the real SQLite write before
+  // the migration throws and triggers snapshot rollback.
+  await new Promise(resolve => setTimeout(resolve, 250));
   throw { code: 'NOTES_BAD_MIGRATION', message: 'failed after mutating state' };
 }
 "#;
@@ -1382,11 +1385,46 @@ export async function migrate(_from, _to, { state }) {
     );
 
     // 2. Phase A: publish v1.1.0 whose migration mutates data BEFORE failing!
+    // Poll SQLite from a witness thread while v1.1.0 runs so we prove `partial_write` actually
+    // committed via `state.transact` before the failure rolled it back.
     *served.lock().unwrap() = make_catalog("1.1.0", &v11_bad_pkg);
     crate::runtime::store::clear_catalog_cache_for_test();
+    let witness_stop = Arc::new(AtomicBool::new(false));
+    let saw_partial_write = Arc::new(AtomicBool::new(false));
+    let witness_stop_bg = Arc::clone(&witness_stop);
+    let saw_partial_bg = Arc::clone(&saw_partial_write);
+    let witness_path = store.path().to_path_buf();
+    let witness_thread = std::thread::spawn(move || {
+        use rusqlite::OptionalExtension;
+        while !witness_stop_bg.load(Ordering::Acquire) {
+            if let Ok(conn) = rusqlite::Connection::open(&witness_path) {
+                let _ = conn.busy_timeout(Duration::from_millis(50));
+                let val: Option<String> = conn
+                    .query_row(
+                        "SELECT value_json FROM app_state_values WHERE key='partial_write'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+                if val.as_deref() == Some("true") {
+                    saw_partial_bg.store(true, Ordering::Release);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
     rt.block_on(crate::runtime::store::auto_update_store_apps(
         &config, &state, &owner, true,
     ));
+    witness_stop.store(true, Ordering::Release);
+    let _ = witness_thread.join();
+    assert!(
+        saw_partial_write.load(Ordering::Acquire),
+        "test witness must observe partial_write committed in SQLite before rollback"
+    );
 
     // Old v1.0.0 stays active, snapshot rolled back partial writes, old worker runs & reads data!
     let inst_after_fail = store.get_app_installation(&owner, &id).unwrap();

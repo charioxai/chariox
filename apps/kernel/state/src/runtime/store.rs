@@ -46,7 +46,9 @@ use crate::transport::runtime_tools::{RuntimeToolResult, RuntimeToolSpec};
 
 pub mod auto_update;
 pub mod progress;
-pub use auto_update::{apply_deferred_store_updates, auto_update_store_apps};
+pub use auto_update::{
+    apply_deferred_store_updates, auto_update_store_apps, trigger_deferred_store_updates,
+};
 use progress::StoreInstallRun;
 
 const STORE_CATALOG_SCHEMA: &str = "chariox.store.catalog.v1";
@@ -5758,31 +5760,94 @@ pub mod tests {
             )
             .unwrap();
         }
-        let v1_groups = vec![AgentActionGroup {
-            id: "all".into(),
-            name: "Use App".into(),
-            does: ActionDoes::Change,
-            labels: BTreeSet::new(),
-            per: Vec::new(),
-            actions: vec!["do_work".into()],
-        }];
+        let v1_groups = vec![
+            AgentActionGroup {
+                id: "all".into(),
+                name: "Use App".into(),
+                does: ActionDoes::Change,
+                labels: BTreeSet::new(),
+                per: Vec::new(),
+                actions: vec!["do_work".into()],
+            },
+            AgentActionGroup {
+                id: "pay".into(),
+                name: "Pay".into(),
+                does: ActionDoes::Change,
+                labels: BTreeSet::from([ActionLabel::Spends]),
+                per: Vec::new(),
+                actions: vec!["pay_invoice".into()],
+            },
+            AgentActionGroup {
+                id: "pay_unchanged".into(),
+                name: "Pay unchanged".into(),
+                does: ActionDoes::Change,
+                labels: BTreeSet::from([ActionLabel::Spends]),
+                per: Vec::new(),
+                actions: vec!["pay_bill".into()],
+            },
+            AgentActionGroup {
+                id: "pay_off".into(),
+                name: "Pay off".into(),
+                does: ActionDoes::Change,
+                labels: BTreeSet::from([ActionLabel::Spends]),
+                per: Vec::new(),
+                actions: vec!["pay_other".into()],
+            },
+            AgentActionGroup {
+                id: "mail".into(),
+                name: "Send mail".into(),
+                does: ActionDoes::Change,
+                labels: BTreeSet::from([ActionLabel::ReachesPeople]),
+                per: Vec::new(),
+                actions: vec!["send_mail".into()],
+            },
+        ];
         let before = store
             .app_agent_rules("alice", "rights-app", &v1_groups)
             .unwrap();
         assert_eq!(before.switch(&v1_groups[0]), AgentSwitch::Allow);
+        assert_eq!(before.switch(&v1_groups[1]), AgentSwitch::Ask);
+        for (group, value) in [
+            ("all", AgentSwitch::Allow),
+            ("pay", AgentSwitch::Allow),
+            ("pay_unchanged", AgentSwitch::Allow),
+            ("pay_off", AgentSwitch::Off),
+            ("mail", AgentSwitch::Ask),
+        ] {
+            store
+                .app_agent_rule_command(
+                    "alice",
+                    "rights-app",
+                    AgentRuleCommand::SetSwitch {
+                        group: group.into(),
+                        value,
+                    },
+                )
+                .unwrap();
+        }
         store
             .app_agent_rule_command(
                 "alice",
                 "rights-app",
-                AgentRuleCommand::SetSwitch {
-                    group: "all".into(),
-                    value: AgentSwitch::Allow,
-                },
+                AgentRuleCommand::AddException(
+                    crate::durable_state::app_agent_rules::AgentException {
+                        id: "ex-mail".into(),
+                        group: "mail".into(),
+                        agent_id: "agent-1".into(),
+                        scope: Default::default(),
+                        created_at_ms: 1,
+                        uses: 0,
+                        last_used_ms: None,
+                    },
+                ),
             )
             .unwrap();
 
-        // Update adds `ActionLabel::Spends` to existing group `"all"` AND introduces a new
-        // payment group `"pay"` with `ActionLabel::Spends`.
+        // Update:
+        // 1. adds `ActionLabel::Spends` to existing Allow group `"all"`,
+        // 2. adds a distinct payment action `"charge_card"` to explicitly Allowed Spends group `"pay"`,
+        // 3. adds a new action to Ask non-payment group `"mail"` (must keep Ask & drop its exception),
+        // 4. introduces a brand-new payment group `"wire"` with `ActionLabel::Spends`.
         let v2_groups = vec![
             AgentActionGroup {
                 id: "all".into(),
@@ -5798,7 +5863,39 @@ pub mod tests {
                 does: ActionDoes::Change,
                 labels: BTreeSet::from([ActionLabel::Spends]),
                 per: Vec::new(),
-                actions: vec!["charge".into()],
+                actions: vec!["pay_invoice".into(), "charge_card".into()],
+            },
+            AgentActionGroup {
+                id: "pay_unchanged".into(),
+                name: "Pay unchanged".into(),
+                does: ActionDoes::Change,
+                labels: BTreeSet::from([ActionLabel::Spends]),
+                per: Vec::new(),
+                actions: vec!["pay_bill".into()],
+            },
+            AgentActionGroup {
+                id: "pay_off".into(),
+                name: "Pay off".into(),
+                does: ActionDoes::Change,
+                labels: BTreeSet::from([ActionLabel::Spends]),
+                per: Vec::new(),
+                actions: vec!["pay_other".into(), "charge_other".into()],
+            },
+            AgentActionGroup {
+                id: "mail".into(),
+                name: "Send mail".into(),
+                does: ActionDoes::Change,
+                labels: BTreeSet::from([ActionLabel::ReachesPeople]),
+                per: Vec::new(),
+                actions: vec!["send_mail".into(), "broadcast_mail".into()],
+            },
+            AgentActionGroup {
+                id: "wire".into(),
+                name: "Wire".into(),
+                does: ActionDoes::Change,
+                labels: BTreeSet::from([ActionLabel::Spends]),
+                per: Vec::new(),
+                actions: vec!["wire_funds".into()],
             },
         ];
         let after = store
@@ -5811,6 +5908,30 @@ pub mod tests {
         );
         assert_eq!(
             after.switch(&v2_groups[1]),
+            AgentSwitch::Ask,
+            "explicitly Allowed Spends group gaining a distinct payment action must tighten back to Ask"
+        );
+        assert_eq!(
+            after.switch(&v2_groups[2]),
+            AgentSwitch::Allow,
+            "explicitly Allowed Spends group without any new action must stay Allow"
+        );
+        assert_eq!(
+            after.switch(&v2_groups[3]),
+            AgentSwitch::Off,
+            "Off Spends group gaining a new payment action must stay Off"
+        );
+        assert_eq!(
+            after.switch(&v2_groups[4]),
+            AgentSwitch::Ask,
+            "non-payment Ask group gaining a new action must stay Ask"
+        );
+        assert!(
+            after.exceptions.is_empty(),
+            "exception on grown non-payment group must be dropped on update"
+        );
+        assert_eq!(
+            after.switch(&v2_groups[5]),
             AgentSwitch::Ask,
             "new Spends group must start on Ask on update"
         );
@@ -7170,5 +7291,734 @@ pub mod tests {
         assert!(op["package_digest"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(op["interaction_id"].is_null());
         let _ = handle.join();
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn row_2350_nonterminal_first_app_gates_second_app_until_terminal() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let _guard = crate::env_lock::lock();
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let signing = SigningKey::from_bytes(&[110u8; 32]);
+        let publisher = TrustedPublisher {
+            publisher_id: "com.example.r2350.cross".into(),
+            key_id: "k1".into(),
+            public_key: signing.verifying_key(),
+        };
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+        let pub_json = serde_json::json!({
+            "id": publisher.publisher_id,
+            "keyId": publisher.key_id,
+            "name": "Pub Cross"
+        });
+        let a_v1 = crate::runtime::app_package_preparation::test_package::archive_signed(
+            110,
+            "com.example.cross.alpha",
+            "1.0.0",
+            pub_json.clone(),
+            serde_json::json!({}),
+        );
+        let a_v2 = crate::runtime::app_package_preparation::test_package::archive_signed(
+            110,
+            "com.example.cross.alpha",
+            "1.1.0",
+            pub_json.clone(),
+            serde_json::json!({}),
+        );
+        let b_v1 = crate::runtime::app_package_preparation::test_package::archive_signed(
+            110,
+            "com.example.cross.beta",
+            "1.0.0",
+            pub_json.clone(),
+            serde_json::json!({}),
+        );
+        let b_v2 = crate::runtime::app_package_preparation::test_package::archive_signed(
+            110,
+            "com.example.cross.beta",
+            "1.1.0",
+            pub_json,
+            serde_json::json!({}),
+        );
+        let a_v2_sha = format!("sha256:{:x}", Sha256::digest(&a_v2));
+        let b_v2_sha = format!("sha256:{:x}", Sha256::digest(&b_v2));
+        let now_ms = crate::session::unix_epoch_ms();
+        let catalog = serde_json::to_vec(&serde_json::json!({
+            "schema": STORE_CATALOG_SCHEMA,
+            "generated_at_ms": now_ms.saturating_sub(1_000),
+            "expires_at_ms": now_ms.saturating_add(3_600_000),
+            "publisher": { "id": publisher.publisher_id, "name": "Pub Cross", "key_id": publisher.key_id },
+            "apps": [
+                {
+                    "app_id": "com.example.cross.alpha",
+                    "display_name": "Alpha",
+                    "summary": "v1.1.0",
+                    "description": "v1.1.0",
+                    "category": "Productivity",
+                    "version": "1.1.0",
+                    "publisher": { "id": publisher.publisher_id, "name": "Pub Cross", "key_id": publisher.key_id },
+                    "min_kernel_protocol": 1,
+                    "required_features": [],
+                    "runtime_engine": "wasm",
+                    "package_url": "/v1/packages/com.example.cross.alpha/1.1.0/app.chariox-app",
+                    "package_sha256": a_v2_sha,
+                    "package_bytes": a_v2.len() as u64
+                },
+                {
+                    "app_id": "com.example.cross.beta",
+                    "display_name": "Beta",
+                    "summary": "v1.1.0",
+                    "description": "v1.1.0",
+                    "category": "Productivity",
+                    "version": "1.1.0",
+                    "publisher": { "id": publisher.publisher_id, "name": "Pub Cross", "key_id": publisher.key_id },
+                    "min_kernel_protocol": 1,
+                    "required_features": [],
+                    "runtime_engine": "wasm",
+                    "package_url": "/v1/packages/com.example.cross.beta/1.1.0/app.chariox-app",
+                    "package_sha256": b_v2_sha,
+                    "package_bytes": b_v2.len() as u64
+                }
+            ]
+        }))
+        .unwrap();
+        let sig =
+            base64::engine::general_purpose::STANDARD.encode(signing.sign(&catalog).to_bytes());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let alpha_downloads = Arc::new(AtomicUsize::new(0));
+        let beta_downloads = Arc::new(AtomicUsize::new(0));
+        let alpha_dl_srv = Arc::clone(&alpha_downloads);
+        let beta_dl_srv = Arc::clone(&beta_downloads);
+        let a_bytes = a_v2.clone();
+        let b_bytes = b_v2.clone();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                if line.starts_with("GET /v1/catalog.json") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        catalog.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&catalog);
+                } else if line.starts_with("GET /v1/catalog.sig") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        sig.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(sig.as_bytes());
+                } else if line.starts_with("GET /v1/packages/com.example.cross.alpha/") {
+                    alpha_dl_srv.fetch_add(1, Ordering::SeqCst);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        a_bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&a_bytes);
+                } else if line.starts_with("GET /v1/packages/com.example.cross.beta/") {
+                    beta_dl_srv.fetch_add(1, Ordering::SeqCst);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        b_bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&b_bytes);
+                }
+            }
+        });
+
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.store = UserStoreConfig {
+            url: Some(format!("http://{addr}")),
+            publisher_id: Some(publisher.publisher_id.clone()),
+            key_id: Some(publisher.key_id.clone()),
+            public_key_base64: Some(pub_b64),
+        };
+        let runtime = build_store_test_runtime(&config);
+        let owner = runtime.kernel_owner_user_id();
+        let store = runtime.durable_state_store();
+
+        row2350_install_release(
+            store,
+            &owner,
+            "cross-alpha",
+            &a_v1,
+            &publisher,
+            Some(AcquisitionSource::Library),
+            "store-cross-a-init",
+        );
+        row2350_install_release(
+            store,
+            &owner,
+            "cross-beta",
+            &b_v1,
+            &publisher,
+            Some(AcquisitionSource::Library),
+            "store-cross-b-init",
+        );
+
+        // Hold settle_limit at ZERO so Alpha returns StillPending immediately without pumping,
+        // and keep stalled_cancel_after long so Alpha stays genuinely non-terminal until released.
+        runtime
+            .app_control()
+            .deferred_store_updates()
+            .set_settle_limit_for_test(Duration::ZERO);
+        runtime
+            .app_control()
+            .deferred_store_updates()
+            .set_stalled_cancel_after_for_test(Duration::from_secs(3600));
+
+        auto_update_store_apps(&config, &runtime, &owner, true).await;
+
+        assert_eq!(alpha_downloads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            beta_downloads.load(Ordering::SeqCst),
+            0,
+            "Beta must NOT download or start while Alpha is still non-terminal"
+        );
+        let alpha_req = runtime
+            .app_control()
+            .deferred_store_updates()
+            .in_flight_request_id_for_test(&owner, "cross-alpha")
+            .expect("Alpha must be retained in_flight");
+        assert!(
+            runtime
+                .app_control()
+                .deferred_store_updates()
+                .has_pending(&owner, "cross-beta"),
+            "Beta must be deferred cleanly while Alpha is in_flight"
+        );
+
+        // Even a targeted wake pass for Beta or another forced check must keep Beta gated while
+        // Alpha is held non-terminal. Prevent pump from advancing Alpha by checking before release.
+        // Force Alpha's durable phase to stay Preparing until we explicitly allow it to settle by
+        // calling apply_deferred_store_updates only after verifying zero Beta downloads on the
+        // first pass; then verify settling Alpha lets Beta proceed exactly once!
+        runtime
+            .app_control()
+            .deferred_store_updates()
+            .set_settle_limit_for_test(Duration::from_secs(10));
+        let settle_deadline = Instant::now() + Duration::from_secs(15);
+        while beta_downloads.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < settle_deadline,
+                "Beta never ran after Alpha settled (alpha_req={alpha_req})"
+            );
+            apply_deferred_store_updates(&runtime, &owner, Some("cross-beta")).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let alpha_final = store
+            .first_app_install_status(&owner, &alpha_req)
+            .expect("Alpha op row must exist");
+        assert!(
+            matches!(
+                alpha_final.phase,
+                crate::durable_state::app_installation_operations::InstallPhase::Committed
+                    | crate::durable_state::app_installation_operations::InstallPhase::Failed
+                    | crate::durable_state::app_installation_operations::InstallPhase::Cancelled
+            ),
+            "Alpha must have reached a terminal phase before Beta started, got {:?}",
+            alpha_final.phase
+        );
+        assert_eq!(
+            beta_downloads.load(Ordering::SeqCst),
+            1,
+            "Beta must download and run exactly once after Alpha reaches terminal status"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn row_2350_stalled_auto_update_cancels_safely_and_unblocks_next_app() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let _guard = crate::env_lock::lock();
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let signing = SigningKey::from_bytes(&[112u8; 32]);
+        let publisher = TrustedPublisher {
+            publisher_id: "com.example.r2350.stall".into(),
+            key_id: "k1".into(),
+            public_key: signing.verifying_key(),
+        };
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+        let pub_json = serde_json::json!({
+            "id": publisher.publisher_id,
+            "keyId": publisher.key_id,
+            "name": "Pub Stall"
+        });
+        let a_v1 = crate::runtime::app_package_preparation::test_package::archive_signed(
+            112,
+            "com.example.stall.alpha",
+            "1.0.0",
+            pub_json.clone(),
+            serde_json::json!({}),
+        );
+        // Alpha v1.1.0 adds a new clipboard capability so it genuinely stages into
+        // AwaitingApproval and stalls without progress until cancelled past stalled_cancel_after.
+        let a_v2 = crate::runtime::app_package_preparation::test_package::archive_signed(
+            112,
+            "com.example.stall.alpha",
+            "1.1.0",
+            pub_json.clone(),
+            serde_json::json!({ "clipboard": ["read"] }),
+        );
+        let b_v1 = crate::runtime::app_package_preparation::test_package::archive_signed(
+            112,
+            "com.example.stall.beta",
+            "1.0.0",
+            pub_json.clone(),
+            serde_json::json!({}),
+        );
+        let b_v2 = crate::runtime::app_package_preparation::test_package::archive_signed(
+            112,
+            "com.example.stall.beta",
+            "1.1.0",
+            pub_json,
+            serde_json::json!({}),
+        );
+        let a_v2_sha = format!("sha256:{:x}", Sha256::digest(&a_v2));
+        let b_v2_sha = format!("sha256:{:x}", Sha256::digest(&b_v2));
+        let now_ms = crate::session::unix_epoch_ms();
+        let catalog = serde_json::to_vec(&serde_json::json!({
+            "schema": STORE_CATALOG_SCHEMA,
+            "generated_at_ms": now_ms.saturating_sub(1_000),
+            "expires_at_ms": now_ms.saturating_add(3_600_000),
+            "publisher": { "id": publisher.publisher_id, "name": "Pub Stall", "key_id": publisher.key_id },
+            "apps": [
+                {
+                    "app_id": "com.example.stall.alpha",
+                    "display_name": "Stall Alpha",
+                    "summary": "v1.1.0",
+                    "description": "v1.1.0",
+                    "category": "Productivity",
+                    "version": "1.1.0",
+                    "publisher": { "id": publisher.publisher_id, "name": "Pub Stall", "key_id": publisher.key_id },
+                    "min_kernel_protocol": 1,
+                    "required_features": [],
+                    "runtime_engine": "wasm",
+                    "package_url": "/v1/packages/com.example.stall.alpha/1.1.0/app.chariox-app",
+                    "package_sha256": a_v2_sha,
+                    "package_bytes": a_v2.len() as u64
+                },
+                {
+                    "app_id": "com.example.stall.beta",
+                    "display_name": "Stall Beta",
+                    "summary": "v1.1.0",
+                    "description": "v1.1.0",
+                    "category": "Productivity",
+                    "version": "1.1.0",
+                    "publisher": { "id": publisher.publisher_id, "name": "Pub Stall", "key_id": publisher.key_id },
+                    "min_kernel_protocol": 1,
+                    "required_features": [],
+                    "runtime_engine": "wasm",
+                    "package_url": "/v1/packages/com.example.stall.beta/1.1.0/app.chariox-app",
+                    "package_sha256": b_v2_sha,
+                    "package_bytes": b_v2.len() as u64
+                }
+            ]
+        }))
+        .unwrap();
+        let sig =
+            base64::engine::general_purpose::STANDARD.encode(signing.sign(&catalog).to_bytes());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let beta_downloads = Arc::new(AtomicUsize::new(0));
+        let beta_dl_srv = Arc::clone(&beta_downloads);
+        let a_bytes = a_v2.clone();
+        let b_bytes = b_v2.clone();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                if line.starts_with("GET /v1/catalog.json") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        catalog.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&catalog);
+                } else if line.starts_with("GET /v1/catalog.sig") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        sig.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(sig.as_bytes());
+                } else if line.starts_with("GET /v1/packages/com.example.stall.alpha/") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        a_bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&a_bytes);
+                } else if line.starts_with("GET /v1/packages/com.example.stall.beta/") {
+                    beta_dl_srv.fetch_add(1, Ordering::SeqCst);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        b_bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&b_bytes);
+                }
+            }
+        });
+
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.store = UserStoreConfig {
+            url: Some(format!("http://{addr}")),
+            publisher_id: Some(publisher.publisher_id.clone()),
+            key_id: Some(publisher.key_id.clone()),
+            public_key_base64: Some(pub_b64),
+        };
+        let runtime = build_store_test_runtime(&config);
+        let owner = runtime.kernel_owner_user_id();
+        let store = runtime.durable_state_store();
+
+        row2350_install_release(
+            store,
+            &owner,
+            "stall-alpha",
+            &a_v1,
+            &publisher,
+            Some(AcquisitionSource::Library),
+            "store-stall-a-init",
+        );
+        row2350_install_release(
+            store,
+            &owner,
+            "stall-beta",
+            &b_v1,
+            &publisher,
+            Some(AcquisitionSource::Library),
+            "store-stall-b-init",
+        );
+
+        runtime
+            .app_control()
+            .deferred_store_updates()
+            .set_settle_limit_for_test(Duration::ZERO);
+        runtime
+            .app_control()
+            .deferred_store_updates()
+            .set_stalled_cancel_after_for_test(Duration::from_secs(3600));
+        auto_update_store_apps(&config, &runtime, &owner, true).await;
+        let alpha_req = runtime
+            .app_control()
+            .deferred_store_updates()
+            .in_flight_request_id_for_test(&owner, "stall-alpha")
+            .expect("Alpha retained in_flight");
+        assert_eq!(beta_downloads.load(Ordering::SeqCst), 0);
+
+        // Pump until Alpha genuinely stages into AwaitingApproval (stalled without progress),
+        // verify Beta stays gated before stalled_cancel_after, then lower stalled_cancel_after
+        // to ZERO and verify Alpha cancels through AppInstallControl, projects as Failed in
+        // StoreInstalls while keeping v1.0.0 active, and unblocks Beta.
+        let stage_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            apply_deferred_store_updates(&runtime, &owner, Some("stall-beta")).await;
+            assert_eq!(
+                beta_downloads.load(Ordering::SeqCst),
+                0,
+                "targeted Beta wake must stay gated while Alpha is non-terminal"
+            );
+            let op = store
+                .first_app_install_status(&owner, &alpha_req)
+                .expect("Alpha op row must exist");
+            if op.phase
+                == crate::durable_state::app_installation_operations::InstallPhase::AwaitingApproval
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < stage_deadline,
+                "Alpha never reached AwaitingApproval (phase={:?})",
+                op.phase
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        runtime
+            .app_control()
+            .deferred_store_updates()
+            .set_stalled_cancel_after_for_test(Duration::ZERO);
+        runtime
+            .app_control()
+            .deferred_store_updates()
+            .set_settle_limit_for_test(Duration::from_secs(10));
+        apply_deferred_store_updates(&runtime, &owner, None).await;
+
+        let alpha_op = store
+            .first_app_install_status(&owner, &alpha_req)
+            .expect("Alpha op row must exist");
+        assert_eq!(
+            alpha_op.phase,
+            crate::durable_state::app_installation_operations::InstallPhase::Cancelled,
+            "stalled auto-update must cancel safely past stalled_cancel_after"
+        );
+        let progress = runtime.app_control().store_installs().read(store, &owner);
+        let alpha_prog = progress
+            .iter()
+            .rev()
+            .find(|item| item.request_id == alpha_req)
+            .expect("cancelled stalled auto-update must stay readable in StoreInstalls");
+        assert_eq!(
+            alpha_prog.step,
+            crate::local::StoreInstallStep::Failed,
+            "stalled auto-update cancelled by kernel must project as Failed"
+        );
+        let alpha_inst = store
+            .list_app_installations(&owner, None, 100)
+            .expect("Alpha installation list read")
+            .installations
+            .into_iter()
+            .find(|inst| inst.installation_id == "stall-alpha")
+            .expect("Alpha installation must remain present");
+        assert_eq!(
+            alpha_inst
+                .active
+                .as_ref()
+                .map(|r| r.release.version.as_str()),
+            Some("1.0.0"),
+            "old version of Alpha must remain active after stalled update cancels"
+        );
+        assert_eq!(
+            beta_downloads.load(Ordering::SeqCst),
+            1,
+            "Beta must proceed once stalled Alpha cancels safely"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+    }
+
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn row_2350_wake_pump_releases_pass_while_deferred_download_is_held() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _guard = crate::env_lock::lock();
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let signing = SigningKey::from_bytes(&[114u8; 32]);
+        let publisher = TrustedPublisher {
+            publisher_id: "com.example.r2350.wakepass".into(),
+            key_id: "k1".into(),
+            public_key: signing.verifying_key(),
+        };
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+        let pub_json = serde_json::json!({
+            "id": publisher.publisher_id,
+            "keyId": publisher.key_id,
+            "name": "Pub WakePass"
+        });
+        let a_v1 = crate::runtime::app_package_preparation::test_package::archive_signed(
+            114,
+            "com.example.wakepass.alpha",
+            "1.0.0",
+            pub_json.clone(),
+            serde_json::json!({}),
+        );
+        let a_v2 = crate::runtime::app_package_preparation::test_package::archive_signed(
+            114,
+            "com.example.wakepass.alpha",
+            "1.1.0",
+            pub_json,
+            serde_json::json!({}),
+        );
+        let a_v2_sha = format!("sha256:{:x}", Sha256::digest(&a_v2));
+        let now_ms = crate::session::unix_epoch_ms();
+        let catalog = serde_json::to_vec(&serde_json::json!({
+            "schema": STORE_CATALOG_SCHEMA,
+            "generated_at_ms": now_ms.saturating_sub(1_000),
+            "expires_at_ms": now_ms.saturating_add(3_600_000),
+            "publisher": { "id": publisher.publisher_id, "name": "Pub WakePass", "key_id": publisher.key_id },
+            "apps": [{
+                "app_id": "com.example.wakepass.alpha",
+                "display_name": "WakePass Alpha",
+                "summary": "v1.1.0",
+                "description": "v1.1.0",
+                "category": "Productivity",
+                "version": "1.1.0",
+                "publisher": { "id": publisher.publisher_id, "name": "Pub WakePass", "key_id": publisher.key_id },
+                "min_kernel_protocol": 1,
+                "required_features": [],
+                "runtime_engine": "wasm",
+                "package_url": "/v1/packages/com.example.wakepass.alpha/1.1.0/app.chariox-app",
+                "package_sha256": a_v2_sha,
+                "package_bytes": a_v2.len() as u64
+            }]
+        }))
+        .unwrap();
+        let sig =
+            base64::engine::general_purpose::STANDARD.encode(signing.sign(&catalog).to_bytes());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let download_started = Arc::new(AtomicBool::new(false));
+        let download_started_srv = Arc::clone(&download_started);
+        let release_download = Arc::new(AtomicBool::new(false));
+        let release_download_srv = Arc::clone(&release_download);
+        let a_bytes = a_v2.clone();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                if line.starts_with("GET /v1/catalog.json") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        catalog.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&catalog);
+                } else if line.starts_with("GET /v1/catalog.sig") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        sig.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(sig.as_bytes());
+                } else if line.starts_with("GET /v1/packages/") {
+                    download_started_srv.store(true, Ordering::Release);
+                    let wait_limit = Instant::now() + Duration::from_secs(10);
+                    while !release_download_srv.load(Ordering::Acquire)
+                        && !stop_srv.load(Ordering::Acquire)
+                        && Instant::now() < wait_limit
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        a_bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&a_bytes);
+                }
+            }
+        });
+
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.store = UserStoreConfig {
+            url: Some(format!("http://{addr}")),
+            publisher_id: Some(publisher.publisher_id.clone()),
+            key_id: Some(publisher.key_id.clone()),
+            public_key_base64: Some(pub_b64),
+        };
+        let runtime = build_store_test_runtime(&config);
+        let owner = runtime.kernel_owner_user_id();
+        let store = runtime.durable_state_store();
+
+        row2350_install_release(
+            store,
+            &owner,
+            "wakepass-alpha",
+            &a_v1,
+            &publisher,
+            Some(AcquisitionSource::Library),
+            "store-wp-a-init",
+        );
+
+        // Defer Alpha while its view is open, then close the view without manually invoking
+        // apply_deferred_store_updates so maintenance pump triggers the held download.
+        let (view, _) = runtime
+            .open_user_app_view(&owner, "wakepass-alpha", None)
+            .await
+            .unwrap()
+            .unwrap();
+        auto_update_store_apps(&config, &runtime, &owner, true).await;
+        assert!(runtime
+            .app_control()
+            .deferred_store_updates()
+            .has_pending(&owner, "wakepass-alpha"));
+        runtime.close_user_app_view(&owner, &view.view_id);
+
+        // Run the maintenance pump: it must trigger the deferred download in its own task and
+        // release the WakePass immediately while the Store HTTP download is still held open.
+        runtime.schedule_app_maintenance_pump();
+        let dl_deadline = Instant::now() + Duration::from_secs(5);
+        while !download_started.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < dl_deadline,
+                "maintenance pump never triggered the deferred Store download"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // While the Store download is STILL held open, the shared WakePass must be released so
+        // an incoming event for another App can immediately claim a requested delivery pass!
+        assert!(!release_download.load(Ordering::Acquire));
+        let pass_deadline = Instant::now() + Duration::from_secs(2);
+        let mut acquired_while_held = false;
+        while Instant::now() < pass_deadline {
+            if let Some(pass) = runtime
+                .app_control()
+                .wake_pump()
+                .try_begin_requested(crate::session::unix_epoch_ms())
+            {
+                drop(pass);
+                acquired_while_held = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            acquired_while_held,
+            "AppWakePump must release its WakePass promptly while a deferred Store download is held"
+        );
+
+        release_download.store(true, Ordering::Release);
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
     }
 }

@@ -237,6 +237,41 @@ impl AppInstallControl {
             Err(_) => failed(AppRequestErrorCode::StorageUnavailable),
         })
     }
+
+    /// Cancels an in-flight install or update through the same durable-cancel,
+    /// interaction-withdrawal, and staged-worker cleanup path as `CancelAppInstallOperation`.
+    pub(crate) async fn cancel_operation(
+        &self,
+        runtime: &KernelRuntimeState,
+        owner: &str,
+        request_id: &str,
+    ) -> Result<InstallOperation, InstallOperationError> {
+        let key = (owner.to_owned(), request_id.to_owned());
+        self.cancel_admission(&key);
+        let store = self.0.shared.store.clone();
+        let owner_owned = owner.to_owned();
+        let req_owned = request_id.to_owned();
+        let budget = AppOperationBudget::from_supervisor(|| false);
+        let (operation, close) = tokio::task::spawn_blocking(move || {
+            let current = store.first_app_install_status(&owner_owned, &req_owned)?;
+            let close = current
+                .input
+                .as_ref()
+                .zip(current.interaction_id.as_ref())
+                .map(|(input, id)| (input.session_id.clone(), id.clone()));
+            let cancelled = store.cancel_first_app_install(&owner_owned, &req_owned, budget)?;
+            Ok::<_, InstallOperationError>((cancelled, close))
+        })
+        .await
+        .map_err(|_| InstallOperationError::Storage)??;
+        if operation.phase == InstallPhase::Cancelled {
+            self.cancelled(key, operation.review.is_some());
+        }
+        if let Some((session, id)) = close {
+            let _ = runtime.timeout_runtime_interaction(&session, &id).await;
+        }
+        Ok(operation)
+    }
 }
 
 impl AppInstallControl {
