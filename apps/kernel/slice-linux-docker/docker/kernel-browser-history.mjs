@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 664: per-Tab navigation history trimming, persistence, and restored back/forward traversal.
 import { navigationStillLoading } from "./browser-controller-compatibility.mjs";
 import { redactObservation } from "./browser-controller-snapshot.mjs";
@@ -757,5 +759,305 @@ export class TabFormDraftRegistry {
     const fields = sanitizeDraftFields(entry.fields, protectedValues);
     if (!fields.length) return null;
     return { url: draftUrl, fields };
+  }
+}
+
+// Row 3068: per-Tab main reading scroll position persistence across Browser restart.
+export const SCROLL_RESTORE_WORLD = "chariox-scroll-restore";
+export const SCROLL_POSITION_LIMIT = 10_000_000;
+export const SCROLL_POSITION_CHECKPOINT_MS = 1500;
+
+export function sanitizeScrollPosition(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  if (!Number.isFinite(raw.x) || !Number.isFinite(raw.y)) return null;
+  const x = Math.min(SCROLL_POSITION_LIMIT, Math.max(0, Math.round(raw.x)));
+  const y = Math.min(SCROLL_POSITION_LIMIT, Math.max(0, Math.round(raw.y)));
+  if (x === 0 && y === 0) return null;
+  return { x, y };
+}
+
+export const CAPTURE_SCROLL_POSITION_EXPRESSION = `(() => {
+  /* charioxScrollCapture */
+  const se = document.scrollingElement || document.documentElement || document.body;
+  const x = Math.max(0, Math.round(Number.isFinite(window.scrollX) ? window.scrollX : (se?.scrollLeft || 0)));
+  const y = Math.max(0, Math.round(Number.isFinite(window.scrollY) ? window.scrollY : (se?.scrollTop || 0)));
+  return { url: location.href, readyState: document.readyState, x, y };
+})()`;
+
+export const CANCEL_SCROLL_RESTORE_EXPRESSION = `(() => {
+  /* charioxScrollCancel */
+  globalThis.__charioxScrollRestore?.cancel?.();
+  return true;
+})()`;
+
+function scrollRestoreHelpersSource(target) {
+  return `
+  const TARGET = ${JSON.stringify({ url: target.url, x: target.x, y: target.y })};
+  const normUrl = () => { try { const u = new URL(location.href); u.hash = ""; return u.href; } catch { return ""; } };
+  const readScroll = () => {
+    const se = document.scrollingElement || document.documentElement || document.body;
+    const x = Math.max(0, Math.round(Number.isFinite(window.scrollX) ? window.scrollX : (se?.scrollLeft || 0)));
+    const y = Math.max(0, Math.round(Number.isFinite(window.scrollY) ? window.scrollY : (se?.scrollTop || 0)));
+    const maxX = Math.max(0, Math.round((se?.scrollWidth || 0) - (window.innerWidth || document.documentElement?.clientWidth || 0)));
+    const maxY = Math.max(0, Math.round((se?.scrollHeight || 0) - (window.innerHeight || document.documentElement?.clientHeight || 0)));
+    return { se, x, y, maxX, maxY };
+  };`;
+}
+
+export function buildScrollRestoreDocumentScript(target) {
+  return `(() => {
+  /* charioxScrollRestoreDoc */
+  if (window !== window.top) return;
+  ${scrollRestoreHelpersSource(target)}
+  const currentUrl = normUrl();
+  if (currentUrl !== TARGET.url) return;
+  const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "PageUp", "PageDown", "Home", "End", " "]);
+  let ro = null;
+  let settleTimer = null;
+  const onUserInput = (ev) => {
+    if (ev.type === "keydown" && !SCROLL_KEYS.has(ev.key)) return;
+    state.cancel();
+  };
+  const cleanup = () => {
+    if (ro) { try { ro.disconnect(); } catch {} ro = null; }
+    if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
+    for (const type of ["wheel", "touchstart", "pointerdown", "keydown"]) {
+      window.removeEventListener(type, onUserInput, true);
+    }
+    document.removeEventListener("readystatechange", onReady);
+    document.removeEventListener("DOMContentLoaded", onReady);
+    window.removeEventListener("load", onLoad);
+  };
+  const state = {
+    url: TARGET.url,
+    x: TARGET.x,
+    y: TARGET.y,
+    cancelled: false,
+    applied: false,
+    lastX: 0,
+    lastY: 0,
+    cancel() {
+      if (this.cancelled) return;
+      this.cancelled = true;
+      cleanup();
+    },
+    tryApply() {
+      if (this.cancelled) return { status: "cancelled", readyState: document.readyState };
+      const nowUrl = normUrl();
+      if (nowUrl !== TARGET.url) { cleanup(); return { status: "url_mismatch", currentUrl: nowUrl, readyState: document.readyState }; }
+      const { se, x, y, maxX, maxY } = readScroll();
+      if (!se) return { status: "loading", readyState: document.readyState };
+      if ((x !== 0 || y !== 0) && (Math.abs(x - this.lastX) > 2 || Math.abs(y - this.lastY) > 2)) {
+        this.cancel();
+        return { status: "user_scrolled", x, y, readyState: document.readyState };
+      }
+      if (maxX === 0 && maxY === 0) {
+        return { status: document.readyState === "loading" ? "loading" : "not_scrollable", x, y, maxX, maxY, readyState: document.readyState };
+      }
+      const wantX = Math.min(TARGET.x, maxX);
+      const wantY = Math.min(TARGET.y, maxY);
+      window.scrollTo({ left: wantX, top: wantY, behavior: "instant" });
+      const after = readScroll();
+      this.lastX = after.x;
+      this.lastY = after.y;
+      if (Math.abs(after.x - TARGET.x) <= 2 && Math.abs(after.y - TARGET.y) <= 2) {
+        this.applied = true;
+        cleanup();
+        return { status: "applied", x: after.x, y: after.y, readyState: document.readyState };
+      }
+      return { status: "partial", x: after.x, y: after.y, maxX: after.maxX, maxY: after.maxY, readyState: document.readyState };
+    },
+  };
+  globalThis.__charioxScrollRestore = state;
+  const attachObserver = () => {
+    if (ro || state.cancelled || state.applied || typeof ResizeObserver !== "function" || !document.documentElement) return;
+    try {
+      ro = new ResizeObserver(() => { state.tryApply(); });
+      ro.observe(document.documentElement);
+    } catch {}
+  };
+  const onReady = () => {
+    attachObserver();
+    state.tryApply();
+    if (!state.cancelled && !state.applied && typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => { state.tryApply(); });
+    }
+  };
+  const onLoad = () => {
+    onReady();
+    if (!state.cancelled && !state.applied && !settleTimer) {
+      settleTimer = setTimeout(() => { cleanup(); }, 3000);
+    }
+  };
+  for (const type of ["wheel", "touchstart", "pointerdown", "keydown"]) {
+    window.addEventListener(type, onUserInput, { capture: true, passive: true });
+  }
+  document.addEventListener("readystatechange", onReady);
+  document.addEventListener("DOMContentLoaded", onReady);
+  window.addEventListener("load", onLoad);
+  onReady();
+})()`;
+}
+
+export function buildRestoreScrollPositionExpression(target) {
+  return `(() => {
+  /* charioxScrollRestore */
+  ${scrollRestoreHelpersSource(target)}
+  const existing = globalThis.__charioxScrollRestore;
+  if (existing && existing.url === TARGET.url && existing.x === TARGET.x && existing.y === TARGET.y) {
+    if (existing.applied) return { status: "applied", x: existing.lastX, y: existing.lastY, readyState: document.readyState };
+    return existing.tryApply();
+  }
+  const currentUrl = normUrl();
+  if (currentUrl !== TARGET.url) return { status: "url_mismatch", currentUrl, readyState: document.readyState };
+  if (document.readyState === "loading") return { status: "loading", readyState: document.readyState };
+  const { se, x, y, maxX, maxY } = readScroll();
+  if (!se) return { status: "loading", readyState: document.readyState };
+  if (x !== 0 || y !== 0) {
+    if (Math.abs(x - TARGET.x) <= 2 && Math.abs(y - TARGET.y) <= 2) {
+      return { status: "applied", x, y, readyState: document.readyState };
+    }
+    return { status: "user_scrolled", x, y, readyState: document.readyState };
+  }
+  if (maxX === 0 && maxY === 0) {
+    return { status: "not_scrollable", x, y, maxX, maxY, readyState: document.readyState };
+  }
+  const wantX = Math.min(TARGET.x, maxX);
+  const wantY = Math.min(TARGET.y, maxY);
+  window.scrollTo({ left: wantX, top: wantY, behavior: "instant" });
+  const after = readScroll();
+  if (Math.abs(after.x - TARGET.x) <= 2 && Math.abs(after.y - TARGET.y) <= 2) {
+    return { status: "applied", x: after.x, y: after.y, readyState: document.readyState };
+  }
+  return { status: "partial", x: after.x, y: after.y, maxX: after.maxX, maxY: after.maxY, readyState: document.readyState };
+})()`;
+}
+
+export class TabScrollPositionRegistry {
+  constructor() {
+    this.tabs = new Map();
+  }
+
+  clear() {
+    this.tabs.clear();
+  }
+
+  delete(tabId) {
+    return this.tabs.delete(tabId);
+  }
+
+  prune(liveTabIds) {
+    const live = liveTabIds instanceof Set ? liveTabIds : new Set(liveTabIds);
+    for (const id of this.tabs.keys()) {
+      if (!live.has(id)) this.tabs.delete(id);
+    }
+  }
+
+  restoreTab(tabId, savedTab, protectedValues = []) {
+    const raw = savedTab?.scroll_position;
+    if (!raw || typeof raw !== "object") return false;
+    const url = normalizeDraftUrl(raw.url, protectedValues);
+    if (!url) return false;
+    const pos = sanitizeScrollPosition(raw);
+    if (!pos) return false;
+    this.tabs.set(tabId, { url, x: pos.x, y: pos.y, pending: true });
+    return true;
+  }
+
+  pendingFor(tabId) {
+    const entry = this.tabs.get(tabId);
+    if (!entry?.pending) return null;
+    return { url: entry.url, x: entry.x, y: entry.y };
+  }
+
+  markRestored(tabId, appliedPos = null) {
+    const entry = this.tabs.get(tabId);
+    if (!entry) return false;
+    if (appliedPos) {
+      const pos = sanitizeScrollPosition(appliedPos);
+      if (!pos) {
+        this.tabs.delete(tabId);
+        return true;
+      }
+      entry.x = pos.x;
+      entry.y = pos.y;
+    }
+    entry.pending = false;
+    return true;
+  }
+
+  clearPendingRestore(tabId, { drop = false, settledPos = null } = {}) {
+    const entry = this.tabs.get(tabId);
+    if (!entry) return false;
+    if (drop) return this.tabs.delete(tabId);
+    if (!entry.pending) return false;
+    const pos = settledPos ? sanitizeScrollPosition(settledPos) : null;
+    if (!pos) return this.tabs.delete(tabId);
+    entry.x = pos.x;
+    entry.y = pos.y;
+    entry.pending = false;
+    return true;
+  }
+
+  // Explicit Reload on the same URL keeps the scroll place (Chrome keeps it too); only a different address drops it.
+  noteLiveTab(tabId, url) {
+    const entry = this.tabs.get(tabId);
+    if (!entry || isTransientDraftPageUrl(url)) return false;
+    const normalized = normalizeDraftUrl(url);
+    if (!normalized || normalized !== entry.url) {
+      this.tabs.delete(tabId);
+      return true;
+    }
+    return false;
+  }
+
+  observe(tabId, rawUrl, rawPos, { protectedValues = [] } = {}) {
+    const prev = this.tabs.get(tabId);
+    const url = normalizeDraftUrl(rawUrl, protectedValues);
+    const pos = url ? sanitizeScrollPosition(rawPos) : null;
+    if (!url || !pos) {
+      if (!prev) return false;
+      this.tabs.delete(tabId);
+      return true;
+    }
+    const next = { url, x: pos.x, y: pos.y, pending: false };
+    const changed = !prev || prev.url !== next.url || prev.x !== next.x || prev.y !== next.y || prev.pending !== next.pending;
+    this.tabs.set(tabId, next);
+    return changed;
+  }
+
+  redact(protectedValues = []) {
+    if (!protectedValues.length) return false;
+    let changed = false;
+    for (const [tabId, entry] of [...this.tabs.entries()]) {
+      if (!normalizeDraftUrl(entry.url, protectedValues)) {
+        this.tabs.delete(tabId);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  clearSite(site) {
+    let changed = false;
+    for (const [tabId, entry] of [...this.tabs.entries()]) {
+      if (hostMatchesSite(entry.url, site)) {
+        this.tabs.delete(tabId);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  serialize(tabId, currentSafeUrl, protectedValues = []) {
+    const entry = this.tabs.get(tabId);
+    if (!entry) return null;
+    const scrollUrl = normalizeDraftUrl(entry.url, protectedValues);
+    if (!scrollUrl) return null;
+    const currentUrl = currentSafeUrl && currentSafeUrl !== "about:blank" ? normalizeDraftUrl(currentSafeUrl, protectedValues) : null;
+    if (currentUrl && currentUrl !== scrollUrl) return null;
+    const pos = sanitizeScrollPosition(entry);
+    if (!pos) return null;
+    return { url: scrollUrl, x: pos.x, y: pos.y };
   }
 }

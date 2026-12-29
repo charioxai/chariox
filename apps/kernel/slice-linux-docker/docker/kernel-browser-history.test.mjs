@@ -1,6 +1,7 @@
 // Row 664: focused unit tests for TabHistoryRegistry trimming, restoration, redaction, and edge cases.
 import test from "node:test";
 import assert from "node:assert/strict";
+import vm from "node:vm";
 import {
   HISTORY_ENTRY_LIMIT,
   TabHistoryRegistry,
@@ -9,6 +10,12 @@ import {
   FORM_DRAFT_VALUE_LIMIT,
   FORM_DRAFT_TOTAL_BYTES,
   TabFormDraftRegistry,
+  TabScrollPositionRegistry,
+  sanitizeScrollPosition,
+  buildScrollRestoreDocumentScript,
+  buildRestoreScrollPositionExpression,
+  CANCEL_SCROLL_RESTORE_EXPRESSION,
+  isTransientDraftPageUrl,
   normalizeDraftUrl,
   isSensitiveFieldMeta,
 } from "./kernel-browser-history.mjs";
@@ -1009,4 +1016,147 @@ test("Row 2520: partial restore keeps unmatched fields pending until they mount 
   reg2.clearPendingRestore("host-tab-2");
   assert.equal(reg2.pendingFor("host-tab-2"), null);
   assert.deepEqual(reg2.serialize("host-tab-2", url, []).fields.map(f => f.id), ["subject"]);
+});
+
+test("Row 3068: TabScrollPositionRegistry persists non-zero reading place, preserves across explicit reload, redacts Vault URLs, and drops on address change or sign_out_site", () => {
+  assert.equal(isTransientDraftPageUrl("about:blank"), true);
+  assert.equal(isTransientDraftPageUrl("chrome-error://chromewebdata/"), true);
+  assert.equal(isTransientDraftPageUrl("https://reading.example.com/a"), false);
+  assert.equal(sanitizeScrollPosition({ x: 0, y: 0 }), null);
+  assert.equal(sanitizeScrollPosition({ x: -5, y: 0 }), null);
+  assert.deepEqual(sanitizeScrollPosition({ x: 12.4, y: 1800.6 }), { x: 12, y: 1801 });
+
+  const reg = new TabScrollPositionRegistry();
+  const url = "https://reading.example.com/article?id=9#sec2";
+  assert.equal(reg.observe("host-tab-1", url, { x: 0, y: 1800 }, { protectedValues: ["tok-secret"] }), true);
+  assert.deepEqual(reg.serialize("host-tab-1", "https://reading.example.com/article?id=9", ["tok-secret"]), {
+    url: "https://reading.example.com/article?id=9",
+    x: 0,
+    y: 1800,
+  });
+
+  // Explicit reload on same URL keeps scroll position; chrome-error and about:blank also keep it.
+  assert.equal(reg.noteLiveTab("host-tab-1", "https://reading.example.com/article?id=9"), false);
+  assert.equal(reg.noteLiveTab("host-tab-1", "chrome-error://chromewebdata/"), false);
+  assert.equal(reg.noteLiveTab("host-tab-1", "about:blank"), false);
+  assert.deepEqual(reg.serialize("host-tab-1", url, []), { url: "https://reading.example.com/article?id=9", x: 0, y: 1800 });
+
+  // Restore into fresh registry across restart.
+  const restarted = new TabScrollPositionRegistry();
+  assert.equal(restarted.restoreTab("host-tab-1", { scroll_position: reg.serialize("host-tab-1", url, []) }), true);
+  assert.deepEqual(restarted.pendingFor("host-tab-1"), { url: "https://reading.example.com/article?id=9", x: 0, y: 1800 });
+  // Navigating to a different address drops it.
+  assert.equal(restarted.noteLiveTab("host-tab-1", "https://reading.example.com/other"), true);
+  assert.equal(restarted.pendingFor("host-tab-1"), null);
+
+  // Vault-protected URL is excluded & redacted; sign_out_site clears matching domain only.
+  assert.equal(reg.observe("host-tab-secret", "https://reading.example.com/?k=vault-secret-9", { x: 0, y: 500 }, { protectedValues: ["vault-secret-9"] }), false);
+  assert.equal(reg.observe("host-tab-2", "https://other.org/long", { x: 0, y: 900 }), true);
+  assert.equal(reg.clearSite("example.com"), true);
+  assert.equal(reg.serialize("host-tab-1", url, []), null);
+  assert.deepEqual(reg.serialize("host-tab-2", "https://other.org/long", []), { url: "https://other.org/long", x: 0, y: 900 });
+
+  // Scrolling back to top (0, 0) clears the saved entry.
+  assert.equal(reg.observe("host-tab-2", "https://other.org/long", { x: 0, y: 0 }), true);
+  assert.equal(reg.serialize("host-tab-2", "https://other.org/long", []), null);
+});
+
+test("Row 3068: document-start scroll restore script runs in isolated world, never touches history.scrollRestoration, handles growing height, and yields immediately to user scroll", () => {
+  const url = "https://reading.example.com/long";
+  const makeEnv = ({ scrollHeight = 4000, readyState = "interactive", isIframe = false } = {}) => {
+    const winListeners = new Map();
+    const docListeners = new Map();
+    let scrollRestorationWrites = 0;
+    const history = {
+      _sr: "auto",
+      get scrollRestoration() { return this._sr; },
+      set scrollRestoration(v) { scrollRestorationWrites++; this._sr = v; },
+    };
+    const docEl = { scrollWidth: 1280, scrollHeight, clientWidth: 1280, clientHeight: 800, scrollLeft: 0, scrollTop: 0 };
+    const win = {
+      location: { href: url },
+      history,
+      innerWidth: 1280,
+      innerHeight: 800,
+      scrollX: 0,
+      scrollY: 0,
+      scrollTo(opts) {
+        const left = typeof opts === "object" ? opts.left : opts;
+        const top = typeof opts === "object" ? opts.top : arguments[1];
+        const maxX = Math.max(0, docEl.scrollWidth - win.innerWidth);
+        const maxY = Math.max(0, docEl.scrollHeight - win.innerHeight);
+        win.scrollX = Math.min(maxX, Math.max(0, Math.round(left || 0)));
+        win.scrollY = Math.min(maxY, Math.max(0, Math.round(top || 0)));
+        docEl.scrollLeft = win.scrollX;
+        docEl.scrollTop = win.scrollY;
+      },
+      addEventListener(type, fn) { (winListeners.get(type) ?? winListeners.set(type, new Set()).get(type)).add(fn); },
+      removeEventListener(type, fn) { winListeners.get(type)?.delete(fn); },
+      dispatch(type, ev = {}) { for (const fn of [...(winListeners.get(type) ?? [])]) fn({ type, ...ev }); },
+    };
+    win.window = win;
+    win.top = isIframe ? {} : win;
+    const document = {
+      readyState,
+      scrollingElement: docEl,
+      documentElement: docEl,
+      body: docEl,
+      addEventListener(type, fn) { (docListeners.get(type) ?? docListeners.set(type, new Set()).get(type)).add(fn); },
+      removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
+      dispatch(type) { for (const fn of [...(docListeners.get(type) ?? [])]) fn({ type }); },
+    };
+    let resizeCb = null;
+    class FakeResizeObserver {
+      constructor(cb) { resizeCb = cb; }
+      observe() {}
+      disconnect() { resizeCb = null; }
+    }
+    const ctx = vm.createContext({
+      window: win,
+      document,
+      location: win.location,
+      URL,
+      ResizeObserver: FakeResizeObserver,
+      setTimeout,
+      clearTimeout,
+    });
+    ctx.globalThis = ctx;
+    return { ctx, win, document, docEl, getScrollRestorationWrites: () => scrollRestorationWrites, triggerResize: () => resizeCb?.() };
+  };
+
+  // 1. Growing page: starts at 1400px (maxY=600 -> partial), grows to 4000px -> ResizeObserver applies exact 1800px; history.scrollRestoration untouched!
+  const env1 = makeEnv({ scrollHeight: 1400, readyState: "interactive" });
+  vm.runInContext(buildScrollRestoreDocumentScript({ url, x: 0, y: 1800 }), env1.ctx);
+  assert.equal(env1.win.scrollY, 600, "clamps to current maxY while page is still growing");
+  env1.docEl.scrollHeight = 4000;
+  env1.triggerResize();
+  assert.equal(env1.win.scrollY, 1800, "reaches exact 1800px once layout grows");
+  assert.equal(env1.getScrollRestorationWrites(), 0, "must never write history.scrollRestoration");
+  const probe1 = vm.runInContext(buildRestoreScrollPositionExpression({ url, x: 0, y: 1800 }), env1.ctx);
+  assert.equal(probe1.status, "applied");
+
+  // 2. Person already scrolled (wheel or scrollY moved away) -> cancels immediately and never yanks back!
+  const env2 = makeEnv({ scrollHeight: 1400, readyState: "interactive" });
+  vm.runInContext(buildScrollRestoreDocumentScript({ url, x: 0, y: 1800 }), env2.ctx);
+  assert.equal(env2.win.scrollY, 600);
+  env2.win.dispatch("wheel");
+  env2.docEl.scrollHeight = 4000;
+  env2.win.scrollTo({ left: 0, top: 200 });
+  env2.triggerResize();
+  assert.equal(env2.win.scrollY, 200, "must never fight a person after wheel input");
+  const probe2 = vm.runInContext(buildRestoreScrollPositionExpression({ url, x: 0, y: 1800 }), env2.ctx);
+  assert.equal(probe2.status, "cancelled");
+
+  // 3. Host-side cancel expression cancels in-page restore state cleanly.
+  const env3 = makeEnv({ scrollHeight: 1400, readyState: "interactive" });
+  vm.runInContext(buildScrollRestoreDocumentScript({ url, x: 0, y: 1800 }), env3.ctx);
+  vm.runInContext(CANCEL_SCROLL_RESTORE_EXPRESSION, env3.ctx);
+  env3.docEl.scrollHeight = 4000;
+  env3.triggerResize();
+  assert.equal(env3.win.scrollY, 600, "host cancel stops further automatic scroll restoration");
+
+  // 4. Child iframe does not apply top-level scroll restore.
+  const env4 = makeEnv({ scrollHeight: 4000, readyState: "complete", isIframe: true });
+  vm.runInContext(buildScrollRestoreDocumentScript({ url, x: 0, y: 1800 }), env4.ctx);
+  assert.equal(env4.win.scrollY, 0, "iframe must not inherit top-frame scroll restore");
 });

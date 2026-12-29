@@ -1699,6 +1699,8 @@ export class Mirror2 {
         stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.frames.clear(); stream.frameSlots.clear(); stream.frameSlot = 0; stream.pageScroll = undefined;
         for (const [key, entry] of stream.resources) if (entry.slot) stream.resources.delete(key); else if (!entry.sent || entry.sentAt > (stream.acked ?? 0)) { entry.sent = false; entry.offset = 0; }
         if (world.snapshotPending?.policy !== policy) await this.protectTargets(world, tab, maskPolicy(stream, policy), '', patience);
+        // Row 3068: apply any pending reading scroll restore before taking the first snapshot so the viewer never jumps from top.
+        if (this.host.scrollPositions?.pendingFor?.(tab.tab_id)) await this.host.applyPendingScrollRestoreNow?.(tab.tab_id);
         // Row 342 F3: the document's loaded stylesheets start reading now, alongside the snapshot that names them.
         this.prefetchSheets(world);
         const snapshotAt = timestamp();
