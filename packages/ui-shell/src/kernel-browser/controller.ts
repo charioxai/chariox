@@ -811,10 +811,18 @@ export class KernelBrowserController {
     if (!client || (client.localDaemonProtocolVersion ?? 0) < browserDialogMinimumProtocol) throw new Error("Update the connected machine for browser dialogs (protocol 630).")
     this.sync()
     if (!this.dialogs.some(current => current.dialog_id === dialog.dialog_id && current.tab_id === dialog.tab_id && current.document_id === dialog.document_id && current.generation === dialog.generation)) throw new Error("This browser dialog changed or is no longer waiting. Refresh Browser.")
-    await this.guarded(client, binding).send({ KernelBrowser: { command: {
+    const response = await this.guarded(client, binding).send<{ KernelBrowser?: { result?: Result & { saved_to_vault?: { credential_id?: string } } } }>({ KernelBrowser: { command: {
       op: "dialog", tab_id: dialog.tab_id, generation: dialog.generation, document_id: dialog.document_id, dialog_id: dialog.dialog_id, action,
       ...(promptText === undefined ? {} : { prompt_text: promptText }),
     } } })
+    const result = response?.KernelBrowser?.result
+    if (dialog.kind === "save_password" && action === "accept" && result?.saved_to_vault) {
+      // Saved is saved: retire this offer immediately and never turn a refresh hiccup into a failed-save error.
+      this.dialogs = this.dialogs.filter(current => current.dialog_id !== dialog.dialog_id)
+      this.publish()
+      void this.refreshWindowAccess(true).catch(() => {})
+      return
+    }
     await this.refreshWindowAccess(true)
   }
   /** Background reads park on the kernel revision. A user action interrupts that wait and reads now;

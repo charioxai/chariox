@@ -130,37 +130,55 @@ impl KernelRuntimeState {
 
         let registry = crate::credential::CharioxCredentialRegistry::user()?;
         let service = self.home_runtime_secret_service()?;
-        {
-            let _mutation = self.vault_observation_mutation_guard().await;
-            // If the Vault is locked, this fails before discarding the pending prompt so the
-            // person can unlock the Vault and click Save to Vault again.
-            self.upsert_vault_credential_locked(
-                &service,
-                &registry,
-                credential,
-                password.as_str(),
-                false,
-            )
-            .await
-            .map_err(|error| {
-                if crate::secret::is_chariox_vault_locked_error(&error) {
-                    host_error(
-                        "The Vault is locked. Unlock the Vault, then click Save to Vault again."
-                            .into(),
-                    )
-                } else {
-                    error
-                }
-            })?;
-        }
-
-        // Protect the saved password against model observation before retiring the prompt.
         let scope = KernelBrowserHost::profile_key(&user);
         let protection = &self.owned.kernel_browser_secret_observations;
-        protection.register_credential_source(&scope, Some(&credential_id))?;
-        protection.register(&scope, password.as_str())?;
+        let saved_label = {
+            let _mutation = self.vault_observation_mutation_guard().await;
+            let existing = registry.get(&credential_id)?;
+            if let Some(existing) = existing.filter(|entry| {
+                is_same_saved_browser_password(entry, &credential_id, &exact_origin)
+            }) {
+                let holds_value = service
+                    .vault_slot_holds_value(&credential_id)
+                    .map_err(map_locked_vault_error)?;
+                if holds_value {
+                    // A prior press for this dialog already stored the entry in the Vault.
+                    // Ensure observation protection stays registered and do not create a second entry.
+                    protection.register_credential_source(&scope, Some(&credential_id))?;
+                    protection.register(&scope, password.as_str())?;
+                    existing.description.unwrap_or(label)
+                } else {
+                    self.store_and_protect_browser_password(
+                        &service,
+                        &registry,
+                        credential,
+                        &scope,
+                        password.as_str(),
+                        true,
+                    )
+                    .await?;
+                    label
+                }
+            } else {
+                // If the Vault is locked, this fails before discarding the pending prompt so the
+                // person can unlock the Vault and click Save to Vault again.
+                self.store_and_protect_browser_password(
+                    &service,
+                    &registry,
+                    credential,
+                    &scope,
+                    password.as_str(),
+                    false,
+                )
+                .await?;
+                label
+            }
+        };
 
-        let mut result = self
+        // The entry is now durably saved in the Vault and protected against observation.
+        // Dismiss the host prompt best-effort: if discarding fails after saving, the reply must
+        // still report success so the person is not told saving failed when the Vault already holds it.
+        let mut result = match self
             .kernel_browser_operation_admitted(
                 &user,
                 Some(admission),
@@ -172,20 +190,98 @@ impl KernelRuntimeState {
                     "dialog_id": request.dialog_id,
                 }),
             )
-            .await?;
-        super::kernel_browser_favicons::name_favicons(&mut result, None);
+            .await
+        {
+            Ok(mut result) => {
+                super::kernel_browser_favicons::name_favicons(&mut result, None);
+                result
+            }
+            Err(_) => {
+                tracing::warn!(
+                    dialog_id = %request.dialog_id,
+                    credential_id = %credential_id,
+                    "saved browser password to Vault, but closing the browser prompt failed"
+                );
+                json!({})
+            }
+        };
         if let Some(object) = result.as_object_mut() {
             object.insert(
                 "saved_to_vault".into(),
                 json!({
                     "credential_id": credential_id,
-                    "label": label,
+                    "label": saved_label,
                     "origin": exact_origin,
                 }),
             );
         }
         Ok(Some(result))
     }
+
+    async fn store_and_protect_browser_password(
+        &self,
+        service: &crate::secret::RuntimeSecretService,
+        registry: &crate::credential::CharioxCredentialRegistry,
+        credential: UserCredentialConfig,
+        scope: &str,
+        password: &str,
+        overwrite: bool,
+    ) -> Result<(), DaemonError> {
+        let credential_id = credential.id.clone();
+        self.upsert_vault_credential_locked(service, registry, credential, password, overwrite)
+            .await
+            .map_err(map_locked_vault_error)?;
+
+        // Protect the saved password against model observation under the same Vault mutation guard.
+        // If protection fails, roll back the just-written Vault entry so saving never reports
+        // failure while leaving an entry behind in the Vault.
+        let protection = &self.owned.kernel_browser_secret_observations;
+        if let Err(error) = protection
+            .register_credential_source(scope, Some(&credential_id))
+            .and_then(|()| protection.register(scope, password))
+        {
+            let _ = protection.drop_value(scope, &credential_id, password, false);
+            let removed_meta = registry.remove(&credential_id);
+            let removed_secret = service.delete_vault_secret(&credential_id);
+            if removed_meta.is_err() || removed_secret.is_err() {
+                tracing::warn!(
+                    credential_id = %credential_id,
+                    "failed to roll back newly saved browser password after observation protection failed"
+                );
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+fn map_locked_vault_error(error: DaemonError) -> DaemonError {
+    if crate::secret::is_chariox_vault_locked_error(&error) {
+        host_error("The Vault is locked. Unlock the Vault, then click Save to Vault again.".into())
+    } else {
+        error
+    }
+}
+
+fn is_same_saved_browser_password(
+    existing: &UserCredentialConfig,
+    credential_id: &str,
+    exact_origin: &str,
+) -> bool {
+    existing.id == credential_id
+        && matches!(
+            &existing.source,
+            UserCredentialSourceConfig::Vault { key } if key == credential_id
+        )
+        && existing.allowed_hosts.len() == 1
+        && existing.allowed_hosts[0] == exact_origin
+        && existing.allowed_uses == [UserCredentialUse::Browser]
+        && existing.injection == UserCredentialInjectionConfig::Browser
+        && existing
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.created_by_kind.as_deref())
+            == Some(PASSWORD_SAVE_KIND)
 }
 
 fn build_saved_password_credential(

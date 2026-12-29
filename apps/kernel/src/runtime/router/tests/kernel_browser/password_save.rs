@@ -1,0 +1,255 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Row 3005: Browser "Save to Vault" must tell the truth when a post-Vault step fails,
+//! and a second press must not fail with a duplicate or create a second entry.
+use super::*;
+use crate::local::KernelBrowserDialogAction;
+use crate::test_temp_dir::TestTempDir;
+
+const INVENTED_ORIGIN: &str = "https://accounts.example.test";
+const INVENTED_USER: &str = "alex@example.test";
+const INVENTED_PASSWORD: &str = "InventedPass!3005-not-real";
+
+/// Scripted browser host for `host.secret` (`peek_password_save` / `discard_password_save`).
+/// If `$1/fail-discard` exists, `discard_password_save` fails once (removing the flag file)
+/// while leaving the pending save dialog open on the host.
+const CONTROLLER: &str = r##"set -eu
+while IFS= read -r request; do
+ id=${request#*:}; id=${id%%,*}
+ case "$request" in
+  *'"method":"health"'*) result='{"state":"ready","process_id":'$$',"diagnostic_code":null}' ;;
+  *'"method":"host.end_waits"'*) result='{}' ;;
+  *'"op":"peek_password_save"'*)
+   if [ -f "$1/discarded" ]; then
+     result='{"found":false}'
+   else
+     result='{"found":true,"dialog_id":"dlg-3005","target_id":"target-1","origin":"https://accounts.example.test","username":"alex@example.test","password":"InventedPass!3005-not-real","default_prompt":"accounts.example.test (alex@example.test)"}'
+   fi ;;
+  *'"op":"discard_password_save"'*)
+   printf 'x' >> "$1/discard-calls"
+   if [ -f "$1/fail-discard" ]; then
+     rm -f "$1/fail-discard"
+     printf '{"id":%s,"ok":false,"error":{"code":"host_unavailable","message":"browser host lost during discard"}}\n' "$id"
+     continue
+   fi
+   touch "$1/discarded"
+   result='{"generation":1,"tabs":[{"tab_id":"host-tab-fixture","document_id":"doc-1","url":"https://accounts.example.test/login","title":"Sign in"}],"dialogs":[]}' ;;
+  *'"method":"host.browser"'*)
+   result='{"generation":1,"tabs":[{"tab_id":"host-tab-fixture","document_id":"doc-1"}]}' ;;
+  *'"method":"shutdown"'*)
+   printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"
+   exit 0 ;;
+  *) result='{}' ;;
+ esac
+ printf '{"id":%s,"ok":true,"result":%s}\n' "$id" "$result"
+done
+"##;
+
+fn unlocked_vault_config(root: &std::path::Path) -> DaemonConfig {
+    std::env::set_var("HOME", root.join("home"));
+    std::env::set_var("CHARIOX_HOME", root.join("state"));
+    let mut config = DaemonConfig::for_tests();
+    let vault = root.join("vault/vault.enc");
+    std::fs::create_dir_all(vault.parent().unwrap()).unwrap();
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = vault.display().to_string();
+    crate::secret::create_chariox_encrypted_vault_for_test(&vault, "test-passphrase-3005").unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault,
+        "test-passphrase-3005",
+        crate::secret::VaultUnlockLease::TtlMinutes(30),
+    )
+    .unwrap();
+    config
+}
+
+async fn accept_save_password(router: &CommandRouter) -> Result<Value, DaemonError> {
+    let command = KernelBrowserCommand::Dialog {
+        tab_id: "host-tab-fixture".into(),
+        generation: 1,
+        document_id: "doc-1".into(),
+        dialog_id: "dlg-3005".into(),
+        action: KernelBrowserDialogAction::Accept,
+        prompt_text: None,
+    };
+    let request = LocalDaemonRequest::KernelBrowser(KernelBrowserRequest { command });
+    let response =
+        Box::pin(router.dispatch(terminal_command("row-3005-save", &request), request)).await?;
+    let LocalDaemonResponse::KernelBrowser { result } = response else {
+        panic!("expected KernelBrowser response");
+    };
+    Ok(result)
+}
+
+#[test]
+fn browser_password_save_rolls_back_vault_entry_when_observation_protection_fails() {
+    let _environment = crate::env_lock::lock();
+    run_test(|| {
+        Box::pin(async {
+            let temp = TestTempDir::new("row-3005-protect-fail");
+            let root = temp.path().to_path_buf();
+            let config = unlocked_vault_config(&root);
+            let scope = crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            );
+            let app = DaemonApp::bootstrap(config.clone()).unwrap();
+            let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+            let script = root.join("controller.sh");
+            std::fs::write(&script, CONTROLLER).unwrap();
+            router.runtime_state().install_quiet_browser_fixture(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                &script,
+                &root,
+            );
+
+            // Fill observation provenance keys to their 256-entry cap so Vault write succeeds
+            // first and the subsequent observation-protection step fails.
+            let protection = &router
+                .runtime_state()
+                .owned
+                .kernel_browser_secret_observations;
+            for idx in 0..256 {
+                protection
+                    .register_credential_source(&scope, Some(&format!("pre-{idx}")))
+                    .unwrap();
+            }
+
+            let err = accept_save_password(&router)
+                .await
+                .expect_err("protection failure must fail the save request");
+            assert!(
+                !err.to_string().contains(INVENTED_PASSWORD),
+                "error must never echo the password: {err}"
+            );
+
+            // Because saving reported failure, nothing may remain in the registry or encrypted Vault.
+            let creds = crate::credential::load_user_credentials().unwrap();
+            assert!(
+                creds.is_empty(),
+                "failed save must not leave an entry in credential registry: {creds:?}"
+            );
+            assert!(
+                !root.join("discard-calls").exists(),
+                "failed protection must not discard the pending save prompt"
+            );
+
+            // Free one observation key slot: pressing Save to Vault again must succeed cleanly once
+            // (and must not collide with any orphaned Vault slot from the rolled-back attempt).
+            protection.drop_value(&scope, "pre-0", "", false).unwrap();
+            let saved = accept_save_password(&router)
+                .await
+                .expect("retry after protection recovery must succeed");
+            let cred_id = saved["saved_to_vault"]["credential_id"]
+                .as_str()
+                .expect("saved_to_vault.credential_id");
+            assert_eq!(saved["saved_to_vault"]["origin"], INVENTED_ORIGIN);
+
+            let creds = crate::credential::load_user_credentials().unwrap();
+            assert_eq!(creds.len(), 1);
+            assert_eq!(creds[0].id, cred_id);
+            let service = crate::secret::RuntimeSecretService::with_vault_config(
+                creds,
+                &config.user_config.credential_vault,
+            )
+            .unwrap();
+            assert_eq!(
+                service
+                    .browser_secret_input_for_target_url(cred_id, &format!("{INVENTED_ORIGIN}/app"))
+                    .unwrap(),
+                INVENTED_PASSWORD
+            );
+            assert!(root.join("discarded").exists());
+
+            router.runtime_state().shutdown_cleanup().await.unwrap();
+        })
+    });
+}
+
+#[test]
+fn browser_password_save_reports_saved_when_discard_fails_and_second_press_is_idempotent() {
+    let _environment = crate::env_lock::lock();
+    run_test(|| {
+        Box::pin(async {
+            let temp = TestTempDir::new("row-3005-discard-fail");
+            let root = temp.path().to_path_buf();
+            let config = unlocked_vault_config(&root);
+            let app = DaemonApp::bootstrap(config.clone()).unwrap();
+            let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+            let script = root.join("controller.sh");
+            std::fs::write(&script, CONTROLLER).unwrap();
+            std::fs::write(root.join("fail-discard"), b"1").unwrap();
+            router.runtime_state().install_quiet_browser_fixture(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                &script,
+                &root,
+            );
+
+            // Press 1: Vault save and observation protection succeed, then discard_password_save fails.
+            // The answer must tell the truth: saved is saved.
+            let first = accept_save_password(&router).await.expect(
+                "once saved and protected in Vault, discard failure must not report failure",
+            );
+            let cred_id = first["saved_to_vault"]["credential_id"]
+                .as_str()
+                .expect("saved_to_vault.credential_id")
+                .to_owned();
+            assert_eq!(first["saved_to_vault"]["origin"], INVENTED_ORIGIN);
+            assert_eq!(
+                first["saved_to_vault"]["label"],
+                format!("accounts.example.test ({INVENTED_USER})")
+            );
+            assert!(
+                !first.to_string().contains(INVENTED_PASSWORD),
+                "reply must never echo the password"
+            );
+
+            let creds_after_first = crate::credential::load_user_credentials().unwrap();
+            assert_eq!(creds_after_first.len(), 1);
+            assert_eq!(creds_after_first[0].id, cred_id);
+            let scope = crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            );
+            assert!(
+                router
+                    .runtime_state()
+                    .owned
+                    .kernel_browser_secret_observations
+                    .uses_vault_key(&scope, &cred_id)
+                    .unwrap(),
+                "saved password must be protected against observation"
+            );
+
+            // Press 2 (same pending dialog still open on host): must succeed idempotently,
+            // create no second entry, and close the lingering dialog cleanly.
+            let second = accept_save_password(&router)
+                .await
+                .expect("second press for the same saved dialog must succeed without duplicating");
+            assert_eq!(second["saved_to_vault"]["credential_id"], cred_id);
+            let creds_after_second = crate::credential::load_user_credentials().unwrap();
+            assert_eq!(
+                creds_after_second.len(),
+                1,
+                "second press must not create a second Vault entry"
+            );
+            assert!(
+                root.join("discarded").exists(),
+                "second press should discard the lingering prompt on the host"
+            );
+
+            let service = crate::secret::RuntimeSecretService::with_vault_config(
+                creds_after_second,
+                &config.user_config.credential_vault,
+            )
+            .unwrap();
+            assert_eq!(
+                service
+                    .browser_secret_input_for_target_url(&cred_id, &format!("{INVENTED_ORIGIN}/ok"))
+                    .unwrap(),
+                INVENTED_PASSWORD
+            );
+
+            router.runtime_state().shutdown_cleanup().await.unwrap();
+        })
+    });
+}

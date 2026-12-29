@@ -7,7 +7,8 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import type { KernelBrowserDialog } from "@chariox/kernel-client/kernel-browser"
 import { BrowserDialog } from "./BrowserDialog.js"
-import type { KernelBrowserController } from "./controller.js"
+import { KernelBrowserController } from "./controller.js"
+import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import { Overlay } from "../terminal-os/overlay.js"
 import { screenshotStyles } from "../styles/screenshot.js"
 
@@ -200,4 +201,67 @@ test("Overlay with beside and deferFocus does not steal focus after animation fr
 
   for (const run of queued) run()
   assert.equal(document.activeElement, pageControl)
+})
+
+test("row 3005: answerDialog retires save_password at once on saved_to_vault even when a parked state poll is in flight", async () => {
+  const dialog: KernelBrowserDialog = {
+    dialog_id: "dlg-save-3005",
+    tab_id: "tab-1",
+    generation: 1,
+    document_id: "doc-1",
+    kind: "save_password",
+    message: "Save password for accounts.example.test to Vault?",
+    origin: "https://accounts.example.test",
+    default_prompt: "accounts.example.test",
+  }
+  const releaseWait = { fn: null as (() => void) | null }
+  const sent: Array<Record<string, unknown>> = []
+  const client = {
+    localDaemonProtocolVersion: 1117,
+    send: async (req: { KernelBrowser?: { command?: { op?: string } } }, options?: { signal?: AbortSignal }) => {
+      const op = req.KernelBrowser?.command?.op
+      sent.push(req.KernelBrowser?.command ?? {})
+      if (op === "dialog") {
+        return {
+          KernelBrowser: {
+            result: {
+              saved_to_vault: {
+                credential_id: "browser-login-accounts-example-test-0123456789",
+                label: "accounts.example.test",
+                origin: "https://accounts.example.test",
+              },
+            },
+          },
+        }
+      }
+      if (op === "state_wait") {
+        await new Promise<void>((resolve) => {
+          releaseWait.fn = resolve
+          options?.signal?.addEventListener("abort", () => resolve(), { once: true })
+        })
+        return { KernelBrowser: { result: { generation: 1, tabs: [], dialogs: [] } } }
+      }
+      return { KernelBrowser: { result: { generation: 1, tabs: [], dialogs: [] } } }
+    },
+  } as unknown as UserAppKernelClient
+
+  const controller = new KernelBrowserController({
+    client: () => client,
+    bindingKey: () => "local",
+    withoutBand: true,
+  })
+  controller.dialogs = [dialog]
+
+  // Simulate an active parked state_wait so refreshWindowAccess(true) returns before updating dialogs.
+  const poll = controller.refreshWindowAccess(false, 10_000)
+  await controller.answerDialog(dialog, "accept")
+
+  assert.equal(
+    controller.dialogs.some(current => current.dialog_id === dialog.dialog_id),
+    false,
+    "saved_to_vault reply must retire the save_password offer immediately so a second click cannot happen",
+  )
+  releaseWait.fn?.()
+  await poll
+  assert.equal(sent.filter(c => c.op === "dialog").length, 1)
 })

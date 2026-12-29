@@ -8,6 +8,7 @@ mod computer;
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 mod film;
 mod implicit_start;
+mod password_save;
 mod screenshot;
 mod secret_fill;
 mod state_wait;
