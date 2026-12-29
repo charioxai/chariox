@@ -437,3 +437,103 @@ test("row 3037: Enter before openHome starts suppresses home page, invalid URL f
   assert.equal(openingPlaceholderText("https://docs.example.org/guide"), "Opening docs.example.org…")
   assert.equal(openingPlaceholderText("about:blank"), "Opening the page…")
 })
+
+test("row 3037: address submitted while closing superseded home inline mirror coalesces, wins, and settles all waiters", async () => {
+  const tabs: TabRecord[] = []
+  const calls: Array<{ op: string; url?: string; tab_id?: string; subscription_id?: string }> = []
+  const homeOpenGate = deferred<void>()
+  const mirrorCloseStarted = deferred<void>()
+  const mirrorCloseGate = deferred<void>()
+
+  const client: UserAppKernelClient = {
+    localDaemonProtocolVersion: 1051,
+    async send<T>(command: unknown): Promise<T> {
+      const cmd = (command as { KernelBrowser?: { command?: Record<string, unknown> } }).KernelBrowser?.command
+      if (!cmd) throw new Error("unexpected command")
+      if (cmd.op === "state" || cmd.op === "state_wait") {
+        return { KernelBrowser: { result: { generation: 1, tabs: [...tabs], active_tab_id: tabs[0]?.tab_id ?? null } } } as T
+      }
+      if (cmd.op === "open") {
+        const url = String(cmd.url ?? browserHomeUrl)
+        calls.push({ op: "open", url })
+        if (url === browserHomeUrl) {
+          await homeOpenGate.promise
+          const homeTab: TabRecord = { tab_id: "tab-home", url, title: "Home", document_id: "doc-home" }
+          tabs.push(homeTab)
+          return {
+            KernelBrowser: {
+              result: {
+                generation: 1,
+                tab_id: homeTab.tab_id,
+                tabs: [...tabs],
+                active_tab_id: homeTab.tab_id,
+                mirror_subscription: { subscription_id: "sub-home-inline" },
+              },
+            },
+          } as T
+        }
+        const typedTab: TabRecord = { tab_id: `tab-${tabs.length + 1}`, url, title: "Typed", document_id: `doc-${tabs.length + 1}` }
+        tabs.push(typedTab)
+        return {
+          KernelBrowser: {
+            result: {
+              generation: 1,
+              tab_id: typedTab.tab_id,
+              tabs: [...tabs],
+              active_tab_id: typedTab.tab_id,
+            },
+          },
+        } as T
+      }
+      if (cmd.op === "mirror_close") {
+        calls.push({ op: "mirror_close", subscription_id: String(cmd.subscription_id ?? "") })
+        mirrorCloseStarted.resolve()
+        await mirrorCloseGate.promise
+        return { KernelBrowser: { result: { ok: true } } } as T
+      }
+      if (cmd.op === "close") {
+        const tabId = String(cmd.tab_id ?? "")
+        calls.push({ op: "close", tab_id: tabId })
+        const idx = tabs.findIndex(tab => tab.tab_id === tabId)
+        if (idx >= 0) tabs.splice(idx, 1)
+        return { KernelBrowser: { result: { generation: 1, tabs: [...tabs], active_tab_id: tabs[0]?.tab_id ?? null } } } as T
+      }
+      return { KernelBrowser: { result: { ok: true } } } as T
+    },
+  }
+
+  const controller = new KernelBrowserController({
+    client: () => client,
+    bindingKey: () => "kernel-close-race",
+    withoutBand: true,
+    ownerScope: "person",
+  })
+
+  await controller.refreshWindowAccess(true)
+  const homePromise = controller.openHome()
+  await new Promise(resolve => setTimeout(resolve, 10))
+
+  // Submit URL A while home open is in flight, then let home open return so mirror_close starts.
+  const firstNav = controller.navigate("http://127.0.0.1:4001/first")
+  homeOpenGate.resolve()
+  await mirrorCloseStarted.promise
+
+  // Submit URL B while mirror_close for the superseded home inline subscription is still awaiting.
+  const secondNav = controller.navigate("http://127.0.0.1:4001/second")
+  mirrorCloseGate.resolve()
+
+  const settled = await Promise.race([
+    Promise.all([homePromise, firstNav, secondNav]).then(() => "settled" as const),
+    new Promise<"timed_out">(resolve => setTimeout(() => resolve("timed_out"), 1000)),
+  ])
+  assert.equal(settled, "settled", "both URL A and URL B navigate() promises must settle")
+
+  assert.deepEqual(calls, [
+    { op: "open", url: browserHomeUrl },
+    { op: "mirror_close", subscription_id: "sub-home-inline" },
+    { op: "open", url: "http://127.0.0.1:4001/second" },
+    { op: "close", tab_id: "tab-home" },
+  ])
+  assert.equal(controller.current?.tab.url, "http://127.0.0.1:4001/second")
+  assert.deepEqual(tabs.map(t => t.url), ["http://127.0.0.1:4001/second"])
+})

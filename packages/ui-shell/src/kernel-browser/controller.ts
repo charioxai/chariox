@@ -1498,10 +1498,13 @@ export class KernelBrowserController {
       }
       if (!current()) { await closeInlineSubscription(); if (isHomeOpen && busy) this.clearHomeReplacement(); return }
       if (isHomeOpen && busy && this.pendingHomeReplacement) {
+        // Row 3037: never attach or publish the superseded home page; close its inline mirror while keeping
+        // pendingHomeReplacement live so a later address submitted during mirror_close coalesces and wins.
+        await closeInlineSubscription()
+        if (!current()) { this.clearHomeReplacement(); return }
         const replacement = this.pendingHomeReplacement
         this.pendingHomeReplacement = null
-        // Row 3037: never attach or publish the superseded home page; close its inline mirror and reuse the same tab.
-        await closeInlineSubscription()
+        if (!replacement) return
         const priorActive = this.activeTabId
         const scopedTabs = this.filterScopedTabs(result?.tabs ?? [], client.localDaemonProtocolVersion)
         this.icons = tabIcons(scopedTabs, this.icons)
