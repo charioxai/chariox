@@ -661,6 +661,102 @@ fn a_dropped_value_stays_dropped_in_a_room_not_yet_loaded_after_restart() {
 }
 
 #[test]
+fn undo_credential_value_preserves_preexisting_and_concurrent_fill_protection() {
+    let root = TestRoot::new();
+    let path = root.path().join("observations");
+    let key = crate::transport::relay_crypto::generate_private_key_base64();
+    let store = RoomSecretObservations::new(path, BTreeSet::new()).with_identity(&key);
+
+    // (1) Pre-existing protected single field + target: undo removes only the failed save's key.
+    store
+        .register_credential_source("room", Some("card-key"))
+        .unwrap();
+    store
+        .register_capture("room", "tab-1", "doc-1", "node-card", "SharedFieldValue")
+        .unwrap();
+    let added_existing = store
+        .register_credential_value("room", "save-key-1", "SharedFieldValue")
+        .unwrap();
+    assert!(store.uses_vault_key("room", "card-key").unwrap());
+    assert!(store.uses_vault_key("room", "save-key-1").unwrap());
+    assert!(store
+        .undo_credential_value("room", &added_existing)
+        .unwrap());
+    assert!(store.uses_vault_key("room", "card-key").unwrap());
+    assert!(!store.uses_vault_key("room", "save-key-1").unwrap());
+    assert_eq!(
+        store.scrub_text_or_withhold("room", "seen SharedFieldValue here"),
+        "seen [redacted] here"
+    );
+    let policy: serde_json::Value =
+        serde_json::from_str(&store.capture_policy("room").unwrap()).unwrap();
+    assert!(policy["targets"]
+        .as_array()
+        .is_some_and(|targets| targets.iter().any(|t| t["node_ref"] == "node-card")));
+
+    // (2) Concurrent fill of the same value between save and undo: undo removes only the save's key
+    // and leaves both the value and the concurrent fill's target protected.
+    let added_concurrent = store
+        .register_credential_value("room", "save-key-2", "ConcurrentFillSecret")
+        .unwrap();
+    store
+        .register_capture(
+            "room",
+            "tab-2",
+            "doc-2",
+            "node-fill",
+            "ConcurrentFillSecret",
+        )
+        .unwrap();
+    assert!(store
+        .undo_credential_value("room", &added_concurrent)
+        .unwrap());
+    assert!(!store.uses_vault_key("room", "save-key-2").unwrap());
+    assert_eq!(
+        store.scrub_text_or_withhold("room", "seen ConcurrentFillSecret here"),
+        "seen [redacted] here"
+    );
+    let policy2: serde_json::Value =
+        serde_json::from_str(&store.capture_policy("room").unwrap()).unwrap();
+    assert!(policy2["targets"]
+        .as_array()
+        .is_some_and(|targets| targets.iter().any(|t| t["node_ref"] == "node-fill")));
+
+    // (2b) Concurrent targetless fill (`register`) of the same value between save and undo also stays protected.
+    let added_concurrent_plain = store
+        .register_credential_value("room", "save-key-2b", "ConcurrentPlainSecret")
+        .unwrap();
+    store.register("room", "ConcurrentPlainSecret").unwrap();
+    assert!(store
+        .undo_credential_value("room", &added_concurrent_plain)
+        .unwrap());
+    assert!(!store.uses_vault_key("room", "save-key-2b").unwrap());
+    assert_eq!(
+        store.scrub_text_or_withhold("room", "seen ConcurrentPlainSecret here"),
+        "seen [redacted] here"
+    );
+
+    // (3) Fresh value with no pre-existing protection and no concurrent fill: undo removes both key and value.
+    let added_fresh = store
+        .register_credential_value("room", "save-key-3", "OnlyThisSaveSecret")
+        .unwrap();
+    assert!(
+        !format!("{added_fresh:?}").contains("OnlyThisSaveSecret"),
+        "Debug formatting of AddedCredentialObservation must redact value_added"
+    );
+    assert_eq!(
+        store.scrub_text_or_withhold("room", "seen OnlyThisSaveSecret here"),
+        "seen [redacted] here"
+    );
+    assert!(store.undo_credential_value("room", &added_fresh).unwrap());
+    assert!(!store.uses_vault_key("room", "save-key-3").unwrap());
+    assert_eq!(
+        store.scrub_text_or_withhold("room", "seen OnlyThisSaveSecret here"),
+        "seen OnlyThisSaveSecret here"
+    );
+}
+
+#[test]
 fn vault_echo_scrubs_nested_tool_text_and_simple_transforms_and_room_isolation() {
     let root = TestRoot::new();
     let store = RoomSecretObservations::new(root.path().join("observations"), BTreeSet::new());

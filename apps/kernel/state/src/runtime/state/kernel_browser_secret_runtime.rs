@@ -150,7 +150,8 @@ impl KernelRuntimeState {
                                 | "display_input"
                         )
                     )));
-        let capture = method == "host.secret" && params["op"] == "capture";
+        let vault_secret_capture = method == "host.secret" && params["op"] == "capture";
+        let peek_password_save = method == "host.secret" && params["op"] == "peek_password_save";
         let chosen_clipboard = method == "host.computer" && params["op"] == "clipboard_read";
         let tab = params["tab_id"].as_str().map(str::to_owned);
         if model_mutation && self.handoff_model_write_blocked(user, tab.as_deref()) {
@@ -250,9 +251,43 @@ impl KernelRuntimeState {
         .map_err(|_| host_error("MD-5: browser task failed".into()))?
         .map_err(|message| protection.scrub_error(&scope, message.into_daemon("kernel_browser")))?;
         crate::transport::kernel_browser_display::timing("protected_host_ipc", at);
-        // The capture reply is the value itself, headed for the Vault and never for the model:
-        // scrubbing it would store the redaction marker when the value is already protected.
-        if !protect || capture {
+        // `host.secret` `capture` returns only `{ value }` straight to the Vault and never
+        // to any model or client: scrubbing it would store the redaction marker when the
+        // value is already protected in this Browser profile.
+        if !protect || vault_secret_capture {
+            return Ok(result);
+        }
+        if peek_password_save {
+            // Preserve protocol keys (`found`, `dialog_id`, `target_id`), the trusted
+            // binding `origin`, and the exact `password` bytes on their way into the Vault.
+            // Scrub only the label-bearing fields (`username`, `default_prompt`); when
+            // masking alters either, clear it and flag the masking so the caller falls
+            // back to the site alone rather than storing a label containing the mask.
+            let mut result = result;
+            if let Some(map) = result.as_object_mut() {
+                if let Some(orig) = map
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                {
+                    let scrubbed = protection.scrub(&scope, orig.clone())?;
+                    if scrubbed != orig {
+                        map.insert("username".to_string(), Value::String(String::new()));
+                        map.insert("username_masked".to_string(), Value::Bool(true));
+                    }
+                }
+                if let Some(orig) = map
+                    .get("default_prompt")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                {
+                    let scrubbed = protection.scrub(&scope, orig.clone())?;
+                    if scrubbed != orig {
+                        map.remove("default_prompt");
+                        map.insert("default_prompt_masked".to_string(), Value::Bool(true));
+                    }
+                }
+            }
             return Ok(result);
         }
         // The agent explicitly chose to read its copied text. Field observations

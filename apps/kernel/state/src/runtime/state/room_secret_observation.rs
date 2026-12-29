@@ -44,12 +44,54 @@ pub struct RoomSecretObservations {
     pub history_retention_checks: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviousValueState {
+    Absent,
+    Live,
+    Retired,
+    Stored,
+}
+
+/// Exact delta added by one `register_credential_value` call so rollback undoes only
+/// what that save itself added without removing pre-existing or concurrent protection.
+#[derive(Clone)]
+pub struct AddedCredentialObservation {
+    key_added: Option<String>,
+    key_reg_gen: u64,
+    value_hash: String,
+    value_added: Option<Zeroizing<String>>,
+    value_reg_gen: u64,
+    prev_state: PreviousValueState,
+}
+
+impl std::fmt::Debug for AddedCredentialObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddedCredentialObservation")
+            .field("key_added", &self.key_added)
+            .field("key_reg_gen", &self.key_reg_gen)
+            .field("value_hash", &self.value_hash)
+            .field(
+                "value_added",
+                &self.value_added.as_ref().map(|_| "[redacted]"),
+            )
+            .field("value_reg_gen", &self.value_reg_gen)
+            .field("prev_state", &self.prev_state)
+            .finish()
+    }
+}
+
+fn secret_value_hash(value: &str) -> String {
+    format!("{:x}", Sha256::digest(value.as_bytes()))
+}
+
 #[derive(Default)]
 struct Protection {
     values: Vec<Zeroizing<String>>,
     retired_values: Vec<Zeroizing<String>>,
     stored_values: Vec<Zeroizing<String>>,
     vault_keys: BTreeSet<String>,
+    value_registrations: BTreeMap<String, u64>,
+    key_registrations: BTreeMap<String, u64>,
     provenance_known: bool,
     unknown: bool,
     targets: Vec<serde_json::Value>,
@@ -220,6 +262,11 @@ impl RoomSecretObservations {
                 return Err(protection_error());
             }
             protection.vault_keys.insert(key.to_string());
+            let entry = protection
+                .key_registrations
+                .entry(key.to_string())
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
         }
         if protection.values.is_empty() && !protection.unknown {
             protection.provenance_known = true;
@@ -323,6 +370,9 @@ impl RoomSecretObservations {
             protection.unknown = true;
             return Err(protection_error());
         }
+        let hash = secret_value_hash(value);
+        let reg = protection.value_registrations.entry(hash).or_insert(0);
+        *reg = reg.saturating_add(1);
         if live && !live_known {
             protection.retired_values.retain(|v| v.as_str() != value);
             protection.stored_values.retain(|v| v.as_str() != value);
@@ -431,6 +481,225 @@ impl RoomSecretObservations {
             self.register_target(room, secret, target)?;
         }
         Ok(())
+    }
+
+    /// Atomically register a Vault credential key and its live protected value.
+    /// If validation or persistence fails, restores only what this call itself added
+    /// so pre-existing protection (including single-field masks whose Vault value differs)
+    /// and any concurrent fill remain intact.
+    pub fn register_credential_value(
+        &self,
+        room: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<AddedCredentialObservation, DaemonError> {
+        let room = self.room_key(room);
+        let _history_guard = self
+            .public_history
+            .as_ref()
+            .map(|store| store.lock_public_history())
+            .transpose()?;
+        if let Some(store) = &self.public_history {
+            store.flush_public_history_appends_locked()?;
+        }
+        let added = {
+            let mut rooms = self.rooms.lock().map_err(|_| protection_error())?;
+            if !rooms.contains_key(room) {
+                rooms.insert(room.into(), self.initial(room)?);
+            }
+            let protection = rooms.get_mut(room).ok_or_else(protection_error)?;
+            let trimmed_key = key.trim();
+            let key_was_present =
+                !trimmed_key.is_empty() && protection.vault_keys.contains(trimmed_key);
+            if !trimmed_key.is_empty() && !key_was_present && protection.vault_keys.len() >= 256 {
+                return Err(protection_error());
+            }
+            let has = |values: &[Zeroizing<String>]| values.iter().any(|v| v.as_str() == value);
+            let prev_state = if has(&protection.values) {
+                PreviousValueState::Live
+            } else if has(&protection.retired_values) {
+                PreviousValueState::Retired
+            } else if has(&protection.stored_values) {
+                PreviousValueState::Stored
+            } else {
+                PreviousValueState::Absent
+            };
+            let invalid = value.is_empty()
+                || (prev_state == PreviousValueState::Absent && protection.value_count() >= 256);
+            if invalid {
+                protection.unknown = true;
+                protection.redactor = None;
+                protection.revision = protection.revision.saturating_add(1);
+                return Err(protection_error());
+            }
+
+            let prev_provenance_known = protection.provenance_known;
+            let mut key_added = None;
+            let mut key_reg_gen = 0;
+            if !trimmed_key.is_empty() {
+                if !key_was_present {
+                    protection.vault_keys.insert(trimmed_key.to_string());
+                    key_added = Some(trimmed_key.to_string());
+                }
+                let entry = protection
+                    .key_registrations
+                    .entry(trimmed_key.to_string())
+                    .or_insert(0);
+                *entry = entry.saturating_add(1);
+                key_reg_gen = *entry;
+            }
+            if protection.values.is_empty() && !protection.unknown {
+                protection.provenance_known = true;
+            }
+            let hash = secret_value_hash(value);
+            let reg = protection
+                .value_registrations
+                .entry(hash.clone())
+                .or_insert(0);
+            *reg = reg.saturating_add(1);
+            let value_reg_gen = *reg;
+            let mut value_added = None;
+            if prev_state != PreviousValueState::Live {
+                protection.retired_values.retain(|v| v.as_str() != value);
+                protection.stored_values.retain(|v| v.as_str() != value);
+                protection.values.push(Zeroizing::new(value.to_string()));
+                value_added = Some(Zeroizing::new(value.to_string()));
+                protection.redactor = None;
+                protection.revision = protection.revision.saturating_add(1);
+            }
+            if let Err(error) = self.persist_marker(room, protection) {
+                if let Some(ref added_key) = key_added {
+                    protection.vault_keys.remove(added_key);
+                }
+                protection.provenance_known = prev_provenance_known;
+                if let Some(ref added_val) = value_added {
+                    protection
+                        .values
+                        .retain(|known| known.as_str() != added_val.as_str());
+                    match prev_state {
+                        PreviousValueState::Retired => {
+                            protection.retired_values.push(added_val.clone())
+                        }
+                        PreviousValueState::Stored => {
+                            protection.stored_values.push(added_val.clone())
+                        }
+                        PreviousValueState::Absent | PreviousValueState::Live => {}
+                    }
+                    protection.redactor = None;
+                }
+                return Err(error);
+            }
+            AddedCredentialObservation {
+                key_added,
+                key_reg_gen,
+                value_hash: hash,
+                value_added,
+                value_reg_gen,
+                prev_state,
+            }
+        };
+
+        if let Some(store) = &self.public_history {
+            let candidates: Vec<_> = secret_spellings(value)
+                .iter()
+                .map(|variant| {
+                    let encoded =
+                        serde_json::to_string(variant.as_str()).expect("encode secret variant");
+                    Zeroizing::new(encoded[1..encoded.len() - 1].to_owned())
+                })
+                .collect();
+            if let Err(error) = store.retain_public_history_locked(
+                if self.worker_room.is_some() {
+                    None
+                } else {
+                    Some(room)
+                },
+                Some(&candidates[..]),
+                &|document| {
+                    #[cfg(any(test, feature = "test-support"))]
+                    self.history_retention_checks
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.scrub(room, document.clone())
+                        .is_ok_and(|clean| clean == *document)
+                },
+            ) {
+                let _ = self.undo_credential_value_locked_history(room, &added);
+                return Err(error);
+            }
+        }
+        Ok(added)
+    }
+
+    /// Undo only what `added` itself inserted, preserving any pre-existing protection
+    /// and anything added by another fill or target registration in between.
+    pub fn undo_credential_value(
+        &self,
+        room: &str,
+        added: &AddedCredentialObservation,
+    ) -> Result<bool, DaemonError> {
+        let room = self.room_key(room);
+        let _history_guard = self
+            .public_history
+            .as_ref()
+            .map(|store| store.lock_public_history())
+            .transpose()?;
+        self.undo_credential_value_locked_history(room, added)
+    }
+
+    fn undo_credential_value_locked_history(
+        &self,
+        room: &str,
+        added: &AddedCredentialObservation,
+    ) -> Result<bool, DaemonError> {
+        let mut rooms = self.rooms.lock().map_err(|_| protection_error())?;
+        if !rooms.contains_key(room) {
+            if std::fs::symlink_metadata(self.marker(room)).is_err() {
+                return Ok(false);
+            }
+            rooms.insert(room.into(), self.initial(room)?);
+        }
+        let protection = rooms.get_mut(room).ok_or_else(protection_error)?;
+        let mut changed = false;
+        if let Some(ref added_key) = added.key_added {
+            if protection.key_registrations.get(added_key) == Some(&added.key_reg_gen)
+                && protection.vault_keys.remove(added_key)
+            {
+                changed = true;
+            }
+        }
+        if let Some(ref added_val) = added.value_added {
+            let untouched_since_save = protection.value_registrations.get(&added.value_hash)
+                == Some(&added.value_reg_gen)
+                && !protection
+                    .targets
+                    .iter()
+                    .any(|target| target["value_hash"] == added.value_hash);
+            if untouched_since_save {
+                let before = protection.values.len();
+                protection
+                    .values
+                    .retain(|known| known.as_str() != added_val.as_str());
+                if protection.values.len() != before {
+                    match added.prev_state {
+                        PreviousValueState::Retired => {
+                            protection.retired_values.push(added_val.clone())
+                        }
+                        PreviousValueState::Stored => {
+                            protection.stored_values.push(added_val.clone())
+                        }
+                        PreviousValueState::Absent | PreviousValueState::Live => {}
+                    }
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        protection.redactor = None;
+        protection.revision = protection.revision.saturating_add(1);
+        self.persist_marker(room, protection)?;
+        Ok(true)
     }
 
     /// Remove this key's provenance. Another key owning the same bytes keeps

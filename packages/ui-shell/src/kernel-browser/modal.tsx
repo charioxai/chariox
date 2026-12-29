@@ -681,7 +681,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
       {notice ? <p className="kernel-browser-notice" role={!embedded && !pageStopped && !restarting && failure ? "alert" : "status"}>{notice}</p> : null}
 
     </div>
-  </section>{open && controller.dialogs[0] ? <BrowserDialog key={JSON.stringify([controller.dialogs[0].tab_id, controller.dialogs[0].generation, controller.dialogs[0].document_id, controller.dialogs[0].dialog_id])} dialog={controller.dialogs[0]} controller={controller} viewport={pageArea.element} /> : null}</>
+  </section>{open && controller.dialogs[0] ? <BrowserDialog key={JSON.stringify([controller.dialogs[0].tab_id, controller.dialogs[0].generation, controller.dialogs[0].kind === "save_password" ? "" : controller.dialogs[0].document_id, controller.dialogs[0].dialog_id])} dialog={controller.dialogs[0]} controller={controller} viewport={pageArea.element} /> : null}</>
 }
 
 type Area = { left: number; top: number; width: number; height: number }
