@@ -267,6 +267,7 @@ if [ "$1" = buildx ] && [ "$2" = build ]; then
   printf 'GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\\n' > "$destination/COPYING.LGPLv2.1"
   printf 'MIT License\\n' > "$destination/COPYING.VAAPI-MIT"
   printf 'FFmpeg 7.1.6 notice\\n' > "$destination/FFMPEG-NOTICE.txt"
+  printf 'export {};\\n' > "$destination/workflow-publication-main.mjs"
   printf '{"buildx.build.ref":"%s"}\\n' "$build_ref" > "$metadata_path"
   exit 0
 fi
@@ -613,6 +614,7 @@ test("managed release build requires a bounded, already-running Buildx builder b
     "chariox", "chariox-app-node-worker", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
     "libavcodec.so.61", "libavutil.so.59", "libdrm.so.2", "libva-drm.so.2", "libva.so.2",
+    "workflow-publication-main.mjs",
   ])
   const attestation = await readFile(join(fixture.output, "build-attestation.json"))
   const parsedAttestation = JSON.parse(attestation.toString("utf8"))
@@ -621,6 +623,7 @@ test("managed release build requires a bounded, already-running Buildx builder b
     "chariox-app-package", "chariox-app-wasm-worker", "chariox-app-node-worker", "chariox",
     "libavcodec.so.61", "libavutil.so.59", "libva.so.2", "libva-drm.so.2", "libdrm.so.2",
     "COPYING.LGPLv2.1", "COPYING.VAAPI-MIT", "FFMPEG-NOTICE.txt",
+    "workflow-publication-main.mjs",
     "chariox-builtin-apps",
   ])
   assert.equal((await lstat(join(fixture.output, "libavcodec.so.61"))).mode & 0o777, 0o644)
@@ -718,6 +721,7 @@ test("a post-rename directory-sync failure retains a prepared barrier for safe r
     "chariox", "chariox-app-node-worker", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
     "libavcodec.so.61", "libavutil.so.59", "libdrm.so.2", "libva-drm.so.2", "libva.so.2",
+    "workflow-publication-main.mjs",
   ])
   assert.match(await readFile(join(fixture.output, "build-attestation.sig"), "utf8"), /^[A-Za-z0-9+/]+=*\n?$/)
   const trace = await readFile(fixture.trace, "utf8")
@@ -905,6 +909,7 @@ test("managed release restart keeps the builder leased until the exact prior sou
     "chariox", "chariox-app-node-worker", "chariox-app-package", "chariox-app-wasm-worker",
     "chariox-kernel", "chariox-managed-bootstrap", "chariox-relay",
     "libavcodec.so.61", "libavutil.so.59", "libdrm.so.2", "libva-drm.so.2", "libva.so.2",
+    "workflow-publication-main.mjs",
   ])
 })
 

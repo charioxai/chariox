@@ -5,7 +5,7 @@ import { createHash, generateKeyPairSync, sign } from "node:crypto"
 import { chmod, mkdir, readFile, readdir, writeFile } from "node:fs/promises"
 import { dirname, join, relative } from "node:path"
 import { spawnSync } from "node:child_process"
-import { AGENT_TRIGGER_GATEWAY, AGENT_TRIGGER_GATEWAY_ENTRY, SLICE_CONTEXT, SLICE_PROVISIONER } from "../../scripts/release-bundle.mjs"
+import { AGENT_TRIGGER_GATEWAY, AGENT_TRIGGER_GATEWAY_ENTRY, SLICE_CONTEXT, SLICE_PROVISIONER, WORKFLOW_PUBLICATION_GATEWAY_ENTRY } from "../../scripts/release-bundle.mjs"
 import { SLICE_DOCKERFILE } from "../../scripts/slice-build-context.mjs"
 const sha = b => createHash("sha256").update(b).digest("hex")
 export async function setupFixture(root, { version = "0.3.0", platform = "linux-x64", keys = generateKeyPairSync("ed25519"), kernel } = {}) {
@@ -23,6 +23,7 @@ export async function setupFixture(root, { version = "0.3.0", platform = "linux-
   await put("bin/chariox-app-wasm-worker", "synthetic WASM worker; never executed\n", 0o555)
   await put("bin/chariox-app-node-worker", "synthetic Node worker; never executed\n", 0o555)
   await put(`${AGENT_TRIGGER_GATEWAY}/${AGENT_TRIGGER_GATEWAY_ENTRY}`, "export {}\n", 0o644)
+  await put(`${AGENT_TRIGGER_GATEWAY}/${WORKFLOW_PUBLICATION_GATEWAY_ENTRY}`, "export {}\n", 0o644)
   await put(`${AGENT_TRIGGER_GATEWAY}/agent-trigger-assets/viewer.js`, "export {}\n", 0o644)
   await put(`${SLICE_CONTEXT}/apps/kernel/slice-linux-docker/runtime-source-roots.txt`, "apps/kernel\n")
   await put(`${SLICE_CONTEXT}/${SLICE_PROVISIONER}`, "#!/bin/sh\n", 0o755)

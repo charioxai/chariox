@@ -57,6 +57,7 @@ async function createFixture(root, arch = 'linux-x64') {
     ['ffmpeg-license', 'COPYING.LGPLv2.1'],
     ['vaapi-license', 'COPYING.VAAPI-MIT'],
     ['ffmpeg-notice', 'FFMPEG-NOTICE.txt'],
+    ['workflow-publication-gateway', 'workflow-publication-main.mjs'],
   ]
   const elfKinds = new Map([
     ['kernel', 'executable'], ['bootstrap', 'executable'], ['app-package', 'executable'],

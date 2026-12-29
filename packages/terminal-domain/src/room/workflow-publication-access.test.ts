@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { publicationOpenUrl, publicationRuntimeError, publicationStatus, publicationViewerUrl, workflowPublicationRuntimeOutcome } from "./workflow-publication-access.js"
+import { plainPublicationRuntimeError, publicationOpenUrl, publicationRuntimeError, publicationStatus, publicationViewerUrl, workflowPublicationRuntimeOutcome } from "./workflow-publication-access.js"
 
 test("MP-08 a trigger's status follows what the kernel reports", () => {
   assert.deepEqual(publicationStatus({ enabled: false, status: "running" }), { label: "disabled", tone: "warning" })
@@ -32,4 +32,17 @@ test("MP-08 the kernel's start answer names what happened and where the trigger 
   assert.deepEqual(workflowPublicationRuntimeOutcome({ WorkflowPublicationRuntimeControlled: { status: "started", message: " ok ", local_url: "http://127.0.0.1:8788/hook" } }, "start"), { status: "started", message: "ok", url: "http://127.0.0.1:8788/hook" })
   assert.deepEqual(workflowPublicationRuntimeOutcome({ WorkflowPublicationRuntimeControlled: { status: "running", viewer_url: "https://v.example/", open_url: "https://o.example/" } }, "inspect"), { status: "running", message: null, url: "https://v.example/" })
   assert.deepEqual(workflowPublicationRuntimeOutcome({}, "stop"), { status: "stop requested", message: null, url: null })
+})
+
+test("row 3009: start failure text is one plain sentence without file paths, commands, or env vars", () => {
+  const missingOld = plainPublicationRuntimeError("chariox-cli was not found beside `/usr/local/bin/chariox-kernel`; set CHARIOX_CLI_BIN to enable publication runtime lifecycle")
+  assert.equal(missingOld, "This machine is missing the workflow trigger server; update or reinstall Chariox and try again.")
+  assert.doesNotMatch(missingOld, /chariox-cli|CHARIOX_CLI_BIN|\/usr\//)
+
+  const missingNew = plainPublicationRuntimeError("This machine is missing the workflow trigger server. Reinstall or update Chariox, then try Start again.")
+  assert.doesNotMatch(missingNew, /chariox-cli|CHARIOX_|\/usr\//)
+
+  const rawPath = plainPublicationRuntimeError("spawn /opt/chariox/bin/node ENOENT")
+  assert.equal(rawPath, "The trigger could not start on this machine; try Start again.")
+  assert.doesNotMatch(rawPath, /\/opt\/|node/)
 })

@@ -570,3 +570,74 @@ async fn a_recovered_runtime_that_exits_soon_waits_before_relaunching() {
             .await
     );
 }
+
+#[test]
+fn row3009_resolves_shipped_workflow_publication_gateway_matching_release_manifests_and_fails_plainly(
+) {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root");
+    let release_bundle = fs::read_to_string(repo_root.join("scripts/release-bundle.mjs"))
+        .expect("read release-bundle.mjs");
+    let boot_release =
+        fs::read_to_string(repo_root.join("deploy/runtime-release/boot-release.mjs"))
+            .expect("read boot-release.mjs");
+    let extract_quoted = |source: &str, needle: &str| -> String {
+        let after = source
+            .split_once(needle)
+            .unwrap_or_else(|| panic!("missing `{needle}`"))
+            .1;
+        let start = after.find('\'').expect("opening quote") + 1;
+        let rest = &after[start..];
+        let end = rest.find('\'').expect("closing quote");
+        rest[..end].to_string()
+    };
+    let gateway_dir = extract_quoted(&release_bundle, "export const AGENT_TRIGGER_GATEWAY = ");
+    let gateway_file = extract_quoted(
+        &release_bundle,
+        "export const WORKFLOW_PUBLICATION_GATEWAY_ENTRY = ",
+    );
+    let shipped_relative = format!("{gateway_dir}/{gateway_file}");
+    let expected_boot_path = format!("/usr/local/{shipped_relative}");
+    assert!(
+        boot_release.contains(&format!("['{gateway_file}', '{expected_boot_path}']")),
+        "boot-release.mjs must ship {gateway_file} at {expected_boot_path}"
+    );
+
+    let temp = crate::test_support::TestTempDir::new("row3009-pub-gateway");
+    let kernel = temp.path().join("bin/chariox-kernel");
+    let entry = temp.path().join(&shipped_relative);
+    fs::create_dir_all(kernel.parent().unwrap()).unwrap();
+    fs::create_dir_all(entry.parent().unwrap()).unwrap();
+    fs::write(&kernel, "").unwrap();
+    fs::write(&entry, "export {};\n").unwrap();
+
+    let resolved =
+        super::resolve_workflow_publication_gateway_entry_from(None, Some(&kernel), true)
+            .expect("resolve shipped workflow publication gateway");
+    assert_eq!(resolved, entry.canonicalize().unwrap());
+
+    fs::remove_file(&entry).unwrap();
+    let missing = super::resolve_workflow_publication_gateway_entry_from(None, Some(&kernel), true)
+        .expect_err("missing gateway must fail");
+    let text = missing.to_string();
+    assert!(
+        text.contains("This machine is missing the workflow trigger server."),
+        "expected plain missing-server sentence, got: {text}"
+    );
+    assert!(
+        !text.contains("chariox-cli")
+            && !text.contains("CHARIOX_")
+            && !text.contains(&kernel.display().to_string()),
+        "failure must contain no command, env var, or path: {text}"
+    );
+
+    let busy = super::plain_publication_start_failure("listen EADDRINUSE 127.0.0.1:4123", 4123);
+    assert!(busy.contains("Port 4123 is already in use."));
+    let crashed = super::plain_publication_start_failure(
+        "publication gateway exited before becoming ready with status exit status: 1: /usr/local/bin/node error",
+        4123,
+    );
+    assert!(!crashed.contains("/usr/") && !crashed.contains("exit status"));
+}

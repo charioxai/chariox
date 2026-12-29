@@ -43,6 +43,7 @@ const ARTIFACTS = [
   "libdrm.so.2",
   "libva-drm.so.2",
   "libva.so.2",
+  "workflow-publication-main.mjs",
 ]
 const LIBRARY_ARTIFACTS = new Set([
   "COPYING.LGPLv2.1",
@@ -53,6 +54,7 @@ const LIBRARY_ARTIFACTS = new Set([
   "libdrm.so.2",
   "libva-drm.so.2",
   "libva.so.2",
+  "workflow-publication-main.mjs",
 ])
 const REQUIRED_OPTIONS = ["source-repository", "source-commit", "builder-signing-key", "builtin-apps-dir", "output", "builder"]
 const BUILDER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/
@@ -949,6 +951,7 @@ export async function runManagedKernelReleaseBuild(options, {
         { name: "COPYING.LGPLv2.1", sha256: await sha256File(join(pending, "COPYING.LGPLv2.1")) },
         { name: "COPYING.VAAPI-MIT", sha256: await sha256File(join(pending, "COPYING.VAAPI-MIT")) },
         { name: "FFMPEG-NOTICE.txt", sha256: await sha256File(join(pending, "FFMPEG-NOTICE.txt")) },
+        { name: "workflow-publication-main.mjs", sha256: await sha256File(join(pending, "workflow-publication-main.mjs")) },
         { name: "chariox-builtin-apps", sha256: builtinAppsDigest },
       ],
     }))

@@ -933,21 +933,51 @@ pub async fn start_publication_runtime_claimed(
     } else {
         Some(publication_local_url(&host, port))
     };
-    let mut command = crate::process_spawn::async_command(resolve_chariox_cli_bin()?);
+    let gateway_entry = match resolve_workflow_publication_gateway_entry() {
+        Ok(path) => path,
+        Err(error) => {
+            let _ = mark_publication_runtime_error(
+                runtime_state,
+                &request.session_id,
+                publication.id(),
+                &error.to_string(),
+            );
+            return Err(error);
+        }
+    };
+    let node_bin = match super::agent_trigger_gateway::resolve_local_gateway_node(
+        "start workflow publication runtime",
+        "workflow trigger server",
+    )
+    .await
+    {
+        Ok(path) => path,
+        Err(error) => {
+            let _ = mark_publication_runtime_error(
+                runtime_state,
+                &request.session_id,
+                publication.id(),
+                &error.to_string(),
+            );
+            return Err(error);
+        }
+    };
+    let mut command = crate::process_spawn::async_command(node_bin);
     command
-        .arg("serve")
-        .arg("source")
-        .arg(copy_session_id.as_deref().unwrap_or(&request.session_id))
-        .arg(publication.id())
-        .arg(port.to_string())
-        .arg("--host")
-        .arg(&host)
+        .arg(&gateway_entry)
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .env("HOST", &host)
+        .env("PORT", port.to_string())
+        .env(
+            "CHARIOX_PUBLICATION_SESSION_ID",
+            copy_session_id.as_deref().unwrap_or(&request.session_id),
+        )
+        .env("CHARIOX_PUBLICATION_ID", publication.id())
+        .env("CHARIOX_KERNEL_URL", &kernel_url);
     exit_gateway_with_kernel(&mut command);
-    command.arg("--kernel-url").arg(&kernel_url);
     if let Some(deployment_id) = launch_context.cloud_deployment_id.as_deref() {
-        command.arg("--cloud-deployment").arg(deployment_id);
+        command.env("CHARIOX_PUBLICATION_CLOUD_DEPLOYMENT_ID", deployment_id);
     }
     let caller_claims_config = launch_context
         .binding
@@ -957,11 +987,53 @@ pub async fn start_publication_runtime_claimed(
     if let Some(path) = caller_claims_config.as_ref() {
         command.env("CHARIOX_PUBLICATION_CALLER_CLAIMS_CONFIG_FILE", path);
     }
+    let auth_token_file =
+        chariox_kernel_base::boundary_helpers::configured_kernel_local_auth_token()
+            .map(|token| {
+                write_one_shot_private_file(
+                    "chariox-workflow-publication-auth",
+                    ".token",
+                    token.as_bytes(),
+                )
+            })
+            .transpose()
+            .map_err(|error| {
+                if let Some(path) = caller_claims_config.as_ref() {
+                    let _ = fs::remove_file(path);
+                }
+                tracing::warn!(error = %error, "failed to write one-shot workflow publication auth token");
+                let message =
+                    "The workflow trigger server could not prepare its local credential. Try Start again."
+                        .to_string();
+                let _ = mark_publication_runtime_error(
+                    runtime_state,
+                    &request.session_id,
+                    publication.id(),
+                    &message,
+                );
+                publication_runtime_error("start workflow publication runtime", message)
+            })?;
+    if let Some(path) = auth_token_file.as_ref() {
+        command.env(
+            chariox_kernel_base::boundary_constants::KERNEL_LOCAL_AUTH_TOKEN_FILE_ENV,
+            path,
+        );
+    }
     let mut child = command.spawn().map_err(|error| {
         if let Some(path) = caller_claims_config.as_ref() {
             let _ = fs::remove_file(path);
         }
-        let message = format!("failed to launch chariox publication gateway: {error}");
+        if let Some(path) = auth_token_file.as_ref() {
+            let _ = fs::remove_file(path);
+        }
+        tracing::warn!(
+            entry = %gateway_entry.display(),
+            error = %error,
+            "failed to spawn workflow publication gateway"
+        );
+        let message =
+            "The workflow trigger server could not start on this machine. Try Start again."
+                .to_string();
         let _ = mark_publication_runtime_error(
             runtime_state,
             &request.session_id,
@@ -974,7 +1046,7 @@ pub async fn start_publication_runtime_claimed(
         }
     })?;
     let process_id = child.id();
-    if let Err(message) = wait_for_publication_runtime_start(
+    if let Err(detail) = wait_for_publication_runtime_start(
         &mut child,
         &host,
         port,
@@ -986,6 +1058,16 @@ pub async fn start_publication_runtime_claimed(
         if let Some(path) = caller_claims_config.as_ref() {
             let _ = fs::remove_file(path);
         }
+        if let Some(path) = auth_token_file.as_ref() {
+            let _ = fs::remove_file(path);
+        }
+        tracing::warn!(
+            session_id = %request.session_id,
+            publication_id = %publication.id(),
+            detail = %detail,
+            "workflow publication gateway failed to become ready"
+        );
+        let message = plain_publication_start_failure(&detail, port);
         let _ = mark_publication_runtime_error(
             runtime_state,
             &request.session_id,
@@ -998,6 +1080,9 @@ pub async fn start_publication_runtime_claimed(
         });
     }
     if let Some(path) = caller_claims_config.as_ref() {
+        let _ = fs::remove_file(path);
+    }
+    if let Some(path) = auth_token_file.as_ref() {
         let _ = fs::remove_file(path);
     }
     register_launched_runtime(
@@ -2019,38 +2104,90 @@ pub fn is_package_digest_mismatch(error: &DaemonError) -> bool {
     )
 }
 
-pub fn resolve_chariox_cli_bin() -> Result<PathBuf, DaemonError> {
-    if let Some(value) = std::env::var_os("CHARIOX_CLI_BIN") {
-        return Ok(PathBuf::from(value));
+const WORKFLOW_PUBLICATION_GATEWAY_ENTRY_ENV: &str = "CHARIOX_WORKFLOW_PUBLICATION_GATEWAY_ENTRY";
+const WORKFLOW_PUBLICATION_GATEWAY_RELATIVE: &str =
+    "share/chariox/agent-trigger-gateway/workflow-publication-main.mjs";
+const SYSTEM_WORKFLOW_PUBLICATION_GATEWAY_ENTRY: &str =
+    "/usr/local/share/chariox/agent-trigger-gateway/workflow-publication-main.mjs";
+
+pub fn resolve_workflow_publication_gateway_entry_from(
+    explicit: Option<PathBuf>,
+    exe: Option<&Path>,
+    is_test_harness: bool,
+) -> Result<PathBuf, DaemonError> {
+    let missing = || {
+        publication_runtime_error(
+            "start workflow publication runtime",
+            "This machine is missing the workflow trigger server. Reinstall or update Chariox, then try Start again.",
+        )
+    };
+    if let Some(path) = explicit {
+        if path.is_file() {
+            return Ok(path.canonicalize().unwrap_or(path));
+        }
+        tracing::warn!(
+            path = %path.display(),
+            "explicit workflow publication gateway entry does not exist"
+        );
+        return Err(missing());
     }
-    let current = std::env::current_exe().map_err(|error| DaemonError::LocalTransport {
-        operation: "start workflow publication runtime",
-        message: format!("failed to resolve current kernel executable: {error}"),
-    })?;
-    let dir = current
-        .parent()
-        .ok_or_else(|| DaemonError::LocalTransport {
-            operation: "start workflow publication runtime",
-            message: format!(
-                "failed to resolve executable directory for `{}`",
-                current.display()
-            ),
-        })?;
-    let candidate = dir.join(if cfg!(windows) {
-        "chariox-cli.exe"
+    if let Some(dir) = exe.and_then(Path::parent) {
+        for candidate in [
+            dir.join("..").join(WORKFLOW_PUBLICATION_GATEWAY_RELATIVE),
+            dir.join("agent-trigger-gateway/workflow-publication-main.mjs"),
+        ] {
+            if candidate.is_file() {
+                return Ok(candidate.canonicalize().unwrap_or(candidate));
+            }
+        }
+        if !is_test_harness {
+            if matches!(
+                dir.file_name().and_then(|name| name.to_str()),
+                Some("debug" | "release")
+            ) {
+                if let Some(repo_root) = dir.parent().and_then(Path::parent) {
+                    for candidate in [
+                        repo_root.join(
+                            "apps/server/dist/agent-trigger-gateway/workflow-publication-main.mjs",
+                        ),
+                        repo_root.join("apps/server/dist/index.js"),
+                    ] {
+                        if candidate.is_file() {
+                            return Ok(candidate.canonicalize().unwrap_or(candidate));
+                        }
+                    }
+                }
+            }
+            let system_entry = Path::new(SYSTEM_WORKFLOW_PUBLICATION_GATEWAY_ENTRY);
+            if system_entry.is_file() {
+                return Ok(system_entry.to_path_buf());
+            }
+        }
+    }
+    Err(missing())
+}
+
+pub fn resolve_workflow_publication_gateway_entry() -> Result<PathBuf, DaemonError> {
+    let explicit = std::env::var_os(WORKFLOW_PUBLICATION_GATEWAY_ENTRY_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let exe = std::env::current_exe().ok();
+    resolve_workflow_publication_gateway_entry_from(
+        explicit,
+        exe.as_deref(),
+        chariox_kernel_base::is_test_harness(),
+    )
+}
+
+pub fn plain_publication_start_failure(detail: &str, port: u16) -> String {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("eaddrinuse") || lower.contains("address already in use") {
+        format!("Port {port} is already in use. Stop the other service or choose another port, then try Start again.")
+    } else if lower.contains("did not listen") || lower.contains("did not read") {
+        "The workflow trigger server did not become ready in time. Try Start again.".to_string()
     } else {
-        "chariox-cli"
-    });
-    if candidate.exists() {
-        return Ok(candidate);
+        "The workflow trigger server stopped before it was ready. Try Start again.".to_string()
     }
-    Err(DaemonError::LocalTransport {
-        operation: "start workflow publication runtime",
-        message: format!(
-            "chariox-cli was not found beside `{}`; set CHARIOX_CLI_BIN to enable publication runtime lifecycle",
-            current.display()
-        ),
-    })
 }
 
 pub fn publication_runtime_process_key(session_id: &str, publication_id: &str) -> String {

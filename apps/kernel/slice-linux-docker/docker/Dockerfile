@@ -177,6 +177,9 @@ RUN --mount=type=bind,from=cli-source,target=/src \
     && cp -a /src/. . \
     && pnpm install --frozen-lockfile \
     && pnpm --filter @chariox/cli run build \
+    && pnpm --filter @chariox/server run build \
+    && node scripts/build-agent-trigger-gateway.mjs --output /out/agent-trigger-gateway --skip-compile \
+    && cp /out/agent-trigger-gateway/workflow-publication-main.mjs /out/workflow-publication-main.mjs \
     && version="$(awk -F '"' '/^version = / {print $2; exit}' apps/kernel/Cargo.toml)" \
     && bun apps/cli/scripts/compile.mjs --target "$cli_target" --outfile /out/chariox --version "$version" \
     && node -e 'const fs=require("fs");const b=fs.readFileSync("/out/chariox");if(b.subarray(0,4).toString("hex")!=="7f454c46"||b.readUInt16LE(18)!==Number(process.argv[1])){console.error("unexpected CLI ELF machine:", b.readUInt16LE(18), "expected:", process.argv[1]);process.exit(1)}' "$expected_e_machine" \
@@ -200,6 +203,7 @@ COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/libdrm.so.2 /libdrm.s
 COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/COPYING.LGPLv2.1 /COPYING.LGPLv2.1
 COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/COPYING.VAAPI-MIT /COPYING.VAAPI-MIT
 COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/FFMPEG-NOTICE.txt /FFMPEG-NOTICE.txt
+COPY --from=cli-builder /out/workflow-publication-main.mjs /workflow-publication-main.mjs
 
 FROM node:26-bookworm-slim@sha256:367679cf9792759492a486e4aa4b421764d71a9546a6dae8aab81a99eb797b3e AS selkies-build
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \

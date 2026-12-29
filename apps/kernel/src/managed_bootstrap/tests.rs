@@ -3168,6 +3168,7 @@ fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
     )
     .unwrap();
     }
+    fs::write(inputs.join("workflow-publication-main.mjs"), "export {};\n").unwrap();
 
     let packager = repo_root.join("scripts/package-runtime-release.mjs");
     let missing_builtin = Command::new("node")
@@ -3252,6 +3253,11 @@ fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
             inputs.join("COPYING.VAAPI-MIT").to_str().unwrap(),
             "--ffmpeg-notice",
             inputs.join("FFMPEG-NOTICE.txt").to_str().unwrap(),
+            "--workflow-publication-gateway",
+            inputs
+                .join("workflow-publication-main.mjs")
+                .to_str()
+                .unwrap(),
             "--builtin-apps-dir",
             builtin_apps_input.to_str().unwrap(),
             "--signing-key",
