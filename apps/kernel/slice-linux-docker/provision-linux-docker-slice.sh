@@ -985,7 +985,6 @@ build_standard_runtime_image() {
       --build-arg "CHARIOX_RELAY_PEER_PROTOCOL_VERSION=$SLICE_RELAY_PEER_PROTOCOL_VERSION" \
       --build-arg "CHARIOX_RUNTIME_SOURCE_REVISION=$SLICE_RUNTIME_SOURCE_REVISION" \
       --build-arg "CHARIOX_SOURCE_COMMIT=${CHARIOX_SOURCE_COMMIT:-}" \
-      --build-arg "CHARIOX_RELEASE_VERSION=${CHARIOX_RELEASE_VERSION:-}" \
       -f "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/Dockerfile" \
       -t "$image" \
       "$REPO_ROOT"
@@ -1005,7 +1004,6 @@ build_standard_runtime_image() {
     --build-arg "CHARIOX_RELAY_PEER_PROTOCOL_VERSION=$SLICE_RELAY_PEER_PROTOCOL_VERSION" \
     --build-arg "CHARIOX_RUNTIME_SOURCE_REVISION=$SLICE_RUNTIME_SOURCE_REVISION" \
     --build-arg "CHARIOX_SOURCE_COMMIT=${CHARIOX_SOURCE_COMMIT:-}" \
-    --build-arg "CHARIOX_RELEASE_VERSION=${CHARIOX_RELEASE_VERSION:-}" \
     -f "$REPO_ROOT/apps/kernel/slice-linux-docker/docker/Dockerfile" \
     -t "$image" \
     "$REPO_ROOT"

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! A Room terminal viewer subscribes once and the kernel pushes the output as the program
 //! writes it: no read request per page, raw bytes, the summary only when it changed, and the
 //! Room's terminals (the viewer's tabs) without a list request.

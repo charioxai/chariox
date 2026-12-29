@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use crate::app::DaemonApp;
 use crate::error::DaemonError;
 use crate::provider::{
@@ -203,21 +201,27 @@ impl DaemonApp {
                     started.previous_active_run_id.as_deref(),
                 ) {
                     Ok(Some(resumed_run)) => {
-                        self.record_internal_notice(
+                        self.record_notice(
                             run.session_id(),
                             Some(resumed_run.id()),
                             recipients,
-                            "Provider switch failed; resumed the previous provider run automatically.",
+                            format!(
+                                "Provider switch failed for session `{}`. Chariox resumed the previous provider run `{}` automatically.",
+                                run.session_id(),
+                                resumed_run.id()
+                            ),
                         );
                     }
                     Ok(None) => {}
                     Err(resume_error) => {
-                        self.record_error_notice(
+                        self.record_notice(
                             run.session_id(),
                             None,
                             recipients,
                             format!(
-                                "Provider switch failed and the previous provider could not be resumed: {resume_error}"
+                                "Provider switch failed for session `{}` and Chariox could not resume the previous provider run: {}",
+                                run.session_id(),
+                                resume_error
                             ),
                         );
                     }
@@ -387,15 +391,16 @@ impl DaemonApp {
             crate::agent::ProviderResumeClearOutcome::Superseded { .. }
             | crate::agent::ProviderResumeClearOutcome::Required => return Ok(false),
         }
-        self.record_error_notice(
+        self.record_notice(
             started.run.session_id(),
             Some(started.run.id()),
             self.attachments
                 .list_session_attachment_ids(started.run.session_id()),
             crate::provider::provider_resume_failure_notice(provider, &stale_provider_session_id)
                 .unwrap_or_else(|| {
-                    "The previous provider session is no longer available. The next turn will start fresh."
-                        .to_string()
+                    format!(
+                        "Provider session `{stale_provider_session_id}` is no longer available. Chariox cleared it from the agent profile so the next prompt can start a new durable provider session."
+                    )
                 }),
         );
         Ok(true)
@@ -579,7 +584,7 @@ impl DaemonApp {
             let recipients = self
                 .attachments
                 .list_session_attachment_ids(&request.session_id);
-            self.record_internal_notice_for_agent(
+            self.record_notice_for_agent(
                 &request.session_id,
                 None,
                 request.agent_id.as_deref(),

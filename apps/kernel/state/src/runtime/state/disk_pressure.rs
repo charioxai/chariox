@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! A disk running out of room (OF-39): idle temp folders are trimmed, and
 //! harder while a volume is below its floor. The kernel deletes nothing but its
 //! own scratch, decides nothing about content and sends no agent a prompt about

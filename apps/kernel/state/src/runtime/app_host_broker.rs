@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Shared backend SDK and view-host path for clipboard write and link open.
 //! Neither raises an approval card: a person press or an agent acting on the
 //! person's words succeeds directly, and an unsolicited App call is refused

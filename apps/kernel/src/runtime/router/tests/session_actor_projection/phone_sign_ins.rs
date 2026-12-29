@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row 1926: the person signs in another device at their phone's screen, and every machine tells it
 //! in the Inbox. Against a stand-in Cloud that keeps what this machine asks it.
 use super::*;

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! What a conversation of OpenCode tells the kernel while it runs.
 
 use super::{session::OpenCodeSessionStatus, OpenCodeMessageInfo, OpenCodePart};

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Kernel control-plane owner for `FILES-FOLDER-01` permanent folder grants and
 //! pending `host.pick_folder` requests.
 //!

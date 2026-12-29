@@ -96,18 +96,6 @@ fn an_app_of_the_contract_before_needs_an_update() {
 }
 
 #[test]
-fn row_2412_an_app_of_a_newer_contract_asks_to_update_chariox() {
-    let mut fixture = with(groups());
-    fixture.manifest.app_contract_version = 4;
-    let bytes = packed(&fixture, &[]);
-    let error = verify(&bytes, &policy()).unwrap_err();
-    assert!(
-        error.message.contains("newer version of Chariox"),
-        "{error}"
-    );
-}
-
-#[test]
 fn a_forgotten_action_is_named() {
     let message = changed(|value| {
         value[0]["actions"] = json!(["clear_list"]);

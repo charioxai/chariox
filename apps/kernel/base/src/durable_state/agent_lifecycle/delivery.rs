@@ -1,9 +1,6 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: inbox ordering and exact receipt policy.
+use super::QUEUED_MESSAGE;
 use super::*;
-use super::{QUEUED_MESSAGE, WAKE_KIND};
 /// A receipt or submission binding for one row settles every row of its
 /// batch: they share one prompt, so they share its exact outcome.
 pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError> {
@@ -389,7 +386,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             let steer_urgent = target.is_some() && e.urgent && e.attempted_at_ms.is_none();
             let urgent_bypass = idle_urgent || steer_urgent;
             let correlated = super::WORK_CORRELATED.replace("?3", "?5");
-            let earlier:i64=tx.query_row(&format!("SELECT count(*) FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence<>?3 AND CASE WHEN json_valid(payload) THEN (?4=1 AND json_extract(payload,'$.state') IN ('submitting','uncertain')) OR (?4=0 AND json_extract(payload,'$.state') IN ('submitting','uncertain','blocked')) OR (sequence<?3 AND json_extract(payload,'$.state')='pending' AND {WAKE_KIND} AND NOT ({QUEUED_MESSAGE}) AND (?5 IS NULL OR {correlated}) AND (?4=0 OR (?6=1 AND json_extract(payload,'$.urgent')=1 AND json_extract(payload,'$.attempted_at_ms') IS NULL))) ELSE 1 END"),params![room,agent,sql_integer(sequence)?,urgent_bypass,work,steer_urgent],|r|r.get(0)).map_err(sql)?;
+            let earlier:i64=tx.query_row(&format!("SELECT count(*) FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence<>?3 AND CASE WHEN json_valid(payload) THEN (?4=1 AND json_extract(payload,'$.state') IN ('submitting','uncertain')) OR (?4=0 AND json_extract(payload,'$.state') IN ('submitting','uncertain','blocked')) OR (sequence<?3 AND json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' AND NOT ({QUEUED_MESSAGE}) AND (?5 IS NULL OR {correlated}) AND (?4=0 OR (?6=1 AND json_extract(payload,'$.urgent')=1 AND json_extract(payload,'$.attempted_at_ms') IS NULL))) ELSE 1 END"),params![room,agent,sql_integer(sequence)?,urgent_bypass,work,steer_urgent],|r|r.get(0)).map_err(sql)?;
             if earlier != 0 {
                 return Err(error("earlier recipient delivery must settle first"));
             }
@@ -1121,7 +1118,7 @@ fn prompt_events(
 /// only fresh urgent rows, a sudo-bound wake only rows of the work task.
 pub fn batch_member(event: &InboxEvent, steer: bool, work: Option<&str>) -> bool {
     event.state == "pending"
-        && !matches!(event.kind.as_str(), "work_cancelled" | "access_ended")
+        && event.kind != "work_cancelled"
         && !(steer && (!event.urgent || event.attempted_at_ms.is_some()))
         && work.is_none_or(|work| super::work_correlated(event, work))
 }
@@ -1217,37 +1214,17 @@ pub fn woken_task<'a>(
         .find(|t| t.state == ExecutionState::Waiting && names_task(e, t))
 }
 
-/// Whether an inbox row carries words of a guest or an agent on another kernel, from the row
-/// itself: those rows never share a turn with the owner's.
-///
-/// Compared with `KernelRuntimeState::is_from_a_guests_agent` (in `chariox-kernel-state`), this
-/// durable-layer check intentionally fails closed on the row payload alone:
-/// - a peer-kernel call-ended notice (`sender_kernel_id` set) is treated as guest/outside here
-///   (at worst splitting a batch smaller);
-/// - a local guest-owned sender lacking `"for_a_guest": true` in its payload is caught at the
-///   runtime layer by `delivery_batch` (`is_from_a_guests_agent`).
-///
-/// Row 2775: once an owner's own agent on another
-/// machine counts as the owner's, update this check to match that rule.
-pub fn row_for_a_guest(event: &InboxEvent) -> bool {
-    event.kind == "message"
-        && (event.payload["for_a_guest"] == true || !event.payload["sender_kernel_id"].is_null())
-}
-
 /// Whether `e` is for `t`'s wait: a row other than a message that names it by `task_id` or
 /// among its `task_ids`.
 pub fn names_task(e: &InboxEvent, t: &AgentTaskExecution) -> bool {
     e.kind != "message"
         && t.room_id == e.room_id
         && t.agent_id == e.agent_id
-        && names_task_id(e, &t.task_id)
-}
-
-fn names_task_id(e: &InboxEvent, task_id: &str) -> bool {
-    e.payload.get("task_id").and_then(serde_json::Value::as_str) == Some(task_id)
-        || e.payload["task_ids"]
-            .as_array()
-            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(task_id)))
+        && (e.payload.get("task_id").and_then(serde_json::Value::as_str)
+            == Some(t.task_id.as_str())
+            || e.payload["task_ids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(t.task_id.as_str()))))
 }
 
 /// A task `prompt` resumed whose wait it still holds for its send: the prompt took the task
@@ -1278,60 +1255,34 @@ pub fn batch_woken_task<'a>(
     })
 }
 
-/// The one task and one trust boundary a prompt carries. Rows are taken in order against the tasks
-/// as admission leaves them, so planning a batch and admitting it agree: once a prompt wakes a
-/// task, a row that would wake another one is not part of it, and words of a guest or an outside
-/// agent never share a prompt with the owner's.
+/// The one task a prompt resumes. Rows are taken in order against the tasks as
+/// admission leaves them, so planning a batch and admitting it agree: once a
+/// prompt wakes a task, a row that would wake another one is not part of it.
 pub struct WakeSlot {
     waiting: Vec<AgentTaskExecution>,
-    woken: Option<(String, bool)>,
-    for_a_guest: Option<bool>,
+    woken: bool,
 }
 
 impl WakeSlot {
     pub fn new(tasks: Vec<AgentTaskExecution>) -> Self {
         Self {
             waiting: tasks,
-            woken: None,
-            for_a_guest: None,
+            woken: false,
         }
     }
 
-    /// A prompt whose trust boundary is already fixed (e.g. a queued notification prompt adopting
-    /// pending wakes at promotion).
-    pub fn for_trust(tasks: Vec<AgentTaskExecution>, for_a_guest: bool) -> Self {
-        Self {
-            waiting: tasks,
-            woken: None,
-            for_a_guest: Some(for_a_guest),
-        }
-    }
-
-    /// Takes `e` into the prompt; false when it crosses the prompt's trust boundary or wakes a
-    /// task besides the one the prompt already resumes.
+    /// Takes `e` into the prompt; false when it wakes a task besides the one
+    /// the prompt already resumes.
     pub fn take(&mut self, e: &InboxEvent) -> bool {
-        let next_waiting = woken_task(&self.waiting, e).map(|t| (t.task_id.clone(), t.for_a_guest));
-        if next_waiting.is_some() && self.woken.is_some() {
+        let Some(task_id) = woken_task(&self.waiting, e).map(|t| t.task_id.clone()) else {
+            return true;
+        };
+        if self.woken {
             return false;
         }
-        let resumed_same_task_guest = self
-            .woken
-            .as_ref()
-            .is_some_and(|(id, guest)| *guest && e.kind != "message" && names_task_id(e, id));
-        let guest = row_for_a_guest(e)
-            || next_waiting.as_ref().is_some_and(|(_, guest)| *guest)
-            || resumed_same_task_guest;
-        if let Some(expected) = self.for_a_guest {
-            if guest != expected {
-                return false;
-            }
-        }
-        self.for_a_guest = Some(guest);
-        if let Some((task_id, task_guest)) = next_waiting {
-            self.woken = Some((task_id.clone(), task_guest));
-            // Admission turns the woken task Working: it no longer waits.
-            self.waiting.retain(|t| t.task_id != task_id);
-        }
+        self.woken = true;
+        // Admission turns the woken task Working: it no longer waits.
+        self.waiting.retain(|t| t.task_id != task_id);
         true
     }
 }
@@ -1342,16 +1293,9 @@ pub fn admit_promoted_wakes(
     agent: &str,
     prompt: &str,
     sequences: &[u64],
-    for_a_guest: bool,
 ) -> Result<(), DaemonError> {
     let now = crate::session::unix_epoch_ms();
-    // Refuse a guest's row in an owner's turn; if a guest wrote into an active notification turn
-    // after owner rows were chosen, storing those owner rows under the now-guest turn is harmless.
-    let mut slot = if for_a_guest {
-        WakeSlot::new(live_tasks(tx, room, agent)?)
-    } else {
-        WakeSlot::for_trust(live_tasks(tx, room, agent)?, false)
-    };
+    let mut slot = WakeSlot::new(live_tasks(tx, room, agent)?);
     for sequence in sequences {
         let mut event = get_event(tx, room, agent, *sequence)?;
         if event.state != "pending"

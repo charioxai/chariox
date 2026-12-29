@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Remote worker projection drains and run-binding recovery.

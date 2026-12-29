@@ -26,26 +26,19 @@ test("project rows expose nonzero runtime badges and separate collaboration coun
     ],
   } as SessionListEntry & { workflows: Array<{ id: string; activity: { working: boolean } }> }
 
-  const previous = process.env.TZ
-  try {
-    process.env.TZ = "Asia/Tokyo"
-    const rows = roomListProjectRows(
-      { focus: "project-entry", projectIndex: 0 },
-      [project],
-      [session],
-      { inventoryLoading: false, loadingText: "loading", titleWidth: 24 },
-    )
-    const row = rows.find((candidate) => candidate.id === `project-entry:${project.id}`)
+  const rows = roomListProjectRows(
+    { focus: "project-entry", projectIndex: 0 },
+    [project],
+    [session],
+    { inventoryLoading: false, loadingText: "loading", titleWidth: 24 },
+  )
+  const row = rows.find((candidate) => candidate.id === `project-entry:${project.id}`)
 
-    assert.equal(row?.focused, true)
-    assert.equal(
-      row?.value,
-      "1970-01-01 09:00 · 1 session · 7 agents · 2 WORKING · 2 IDLE · 2 DONE · 1 ERROR · 2 workflows · 1 RUNNING · 3 collaborators joined · 2 invitations pending",
-    )
-  } finally {
-    if (previous === undefined) delete process.env.TZ
-    else process.env.TZ = previous
-  }
+  assert.equal(row?.focused, true)
+  assert.equal(
+    row?.value,
+    "1970-01-01 00:00 UTC · 1 session · 7 agents · 2 WORKING · 2 IDLE · 2 DONE · 1 ERROR · 2 workflows · 1 RUNNING · 3 collaborators joined · 2 invitations pending",
+  )
 })
 
 test("project rows hide archived projects until the archive filter is enabled", () => {

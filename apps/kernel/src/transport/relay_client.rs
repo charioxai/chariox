@@ -127,9 +127,7 @@ pub(crate) use peer_client::{
 use peer_client::{resolve_pending_peer_response, RelayPeerResponseEnvelope};
 #[cfg(test)]
 pub(crate) use peer_direct::PEER_DIRECT_DISCONNECTED_CODE;
-#[cfg(test)]
-use peer_events::handle_daemon_peer_event;
-use peer_events::pump_leased_projection_events;
+use peer_events::{handle_daemon_peer_event, pump_leased_projection_events};
 use peer_requests::handle_daemon_peer_request;
 #[cfg(test)]
 pub(crate) use peer_requests::send_authenticated_peer_request_for_test;

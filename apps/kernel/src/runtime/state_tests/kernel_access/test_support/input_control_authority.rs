@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use super::session_authority::{external_command, runtime};
 use super::worker_spy::WorkerSpy;
 use super::*;

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! `chariox.kernels.enroll` against a stand-in Cloud: one owner card, the owner's answer, the owner's kernel decides.
 use super::*;
 use crate::local::KernelConnectionClass;

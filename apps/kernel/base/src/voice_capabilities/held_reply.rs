@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row 1334: the service starts a reply before it is certain that the caller has finished. The reply waits here,
 //! unheard, until the call says so; when the caller goes on instead, it is dropped and leaves the conversation.
 use super::duplex::{DuplexEvent, ReplyUsage};

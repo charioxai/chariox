@@ -10,67 +10,47 @@ import {
 import { projectTerminalHistoryEntry } from "./terminal/history-output-records.js"
 import { terminalOutputEntryShouldRenderInTurn } from "./terminal/terminal-output-render-policy.js"
 
-test("row 2174 / row 2950: the page renders notices by the kernel's notice_kind field (error only; status, internal, missing and unknown hidden)", () => {
+test("row 2174: the page renders notices by the kernel's notice_kind field, not text patterns", () => {
   for (const notice of [
-    "Queued prompt ended without running: Vault locked. Send it again once the Vault is unlocked.",
-    "Agent lost its worker lease: revoked.",
-    'Account "Work" could not sign in and was removed.',
+    "Queued prompt `p1` for agent `a` ended without running: Vault locked. Send it again once the Vault is unlocked.",
+    "Deferred prompt for agent a: it is running sudo-bound work for its owner.",
+    "Waiting for worker capacity on b3.",
+    "A message from agent-1 is waiting for worker, which you stopped. It is delivered after your next prompt to worker, or once worker gets a new parent.",
+    "Stopping the provider is taking longer than usual.",
+    "Agent `a` lost its worker lease: revoked.",
+    "No substitute is left for this turn.",
+    'Account "Work" could not sign in and was removed. writer now uses the default Codex account.',
   ]) {
-    assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane(notice, "error"), true, notice)
-    assert.equal(terminalRuntimeNoticeEntryRole("error"), "error")
+    assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane(notice, "status"), true, notice)
+    assert.equal(terminalRuntimeNoticeEntryRole("status"), "status")
     const projected = projectTerminalHistoryEntry(
-      { entry_index: 7, entry: { kind: "notice", notice_kind: "error", session_id: "r", provider_run_id: "run", agent_id: "a", text: notice } },
+      { entry_index: 7, entry: { kind: "notice", notice_kind: "status", session_id: "r", provider_run_id: "run", agent_id: "a", text: notice } },
       { fallbackAgentId: "a", mergeScope: "turn" },
     )
     assert.equal(projected.state, "projected", notice)
     if (projected.state === "projected") {
-      assert.equal(projected.entry.role, "error")
-      assert.equal(projected.entry.noticeKind, "error")
+      assert.equal(projected.entry.role, "status")
+      assert.equal(projected.entry.noticeKind, "status")
       assert.equal(terminalOutputEntryShouldRenderInTurn(projected.entry), true)
     }
   }
 
-  for (const hiddenKind of ["status", "internal", undefined, "future_kind"] as const) {
-    assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane("any wording", hiddenKind as never), false)
-    const hidden = projectTerminalHistoryEntry(
-      { entry_index: 9, entry: { kind: "notice", ...(hiddenKind !== undefined ? { notice_kind: hiddenKind } : {}), session_id: "r", provider_run_id: "run", agent_id: "a", text: "Wake 'build' fired" } },
-      { fallbackAgentId: "a", mergeScope: "turn" },
-    )
-    assert.equal(hidden.state, "ignored")
-  }
-
-  const deadlineHidden = projectTerminalHistoryEntry(
-    {
-      entry_index: 10,
-      entry: {
-        kind: "notice",
-        notice_kind: "internal",
-        notice_reason: "agent_deadline_reached",
-        text: "Agent worker's time limit ended at 2026-12-28 12:30:00 UTC.",
-      },
-    },
+  const errorNotice = projectTerminalHistoryEntry(
+    { entry_index: 8, entry: { kind: "notice", notice_kind: "error", session_id: "r", provider_run_id: "run", agent_id: "a", text: "Owner action failed for agent a: timeout." } },
     { fallbackAgentId: "a", mergeScope: "turn" },
   )
-  assert.equal(deadlineHidden.state, "ignored", "deadline ended notice must obey the one rule when its card stands there")
+  assert.equal(errorNotice.state, "projected")
+  if (errorNotice.state === "projected") {
+    assert.equal(errorNotice.entry.role, "error")
+    assert.equal(terminalOutputEntryShouldRenderInTurn(errorNotice.entry), true)
+  }
 
-  const senderDeadlineRefusal = projectTerminalHistoryEntry(
-    {
-      entry_index: 11,
-      entry: {
-        kind: "notice",
-        notice_kind: "error",
-        notice_reason: "agent_deadline_reached",
-        text: "The target’s available time ended. Start another agent to continue.",
-      },
-    },
+  const internalNotice = projectTerminalHistoryEntry(
+    { entry_index: 9, entry: { kind: "notice", notice_kind: "internal", session_id: "r", provider_run_id: "run", agent_id: "a", text: "Attachment `x` queued prompt `p` for agent `a`." } },
     { fallbackAgentId: "a", mergeScope: "turn" },
   )
-  assert.equal(senderDeadlineRefusal.state, "projected", "sender deadline refusal emitted as error stays visible")
-  if (senderDeadlineRefusal.state === "projected") {
-    assert.equal(senderDeadlineRefusal.entry.role, "error")
-    assert.equal(senderDeadlineRefusal.entry.noticeKind, "error")
-    assert.equal(senderDeadlineRefusal.entry.noticeReason, "agent_deadline_reached")
-  }
+  assert.equal(internalNotice.state, "ignored")
+  assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane("any wording", "internal"), false)
 })
 
 test("a permission change is said in the words of the menu", () => {
@@ -108,44 +88,51 @@ test("row 2589: model switch notice uses display name in plain prose and omits r
   )
 })
 
-test("row 2175 / row 2950: real error and usage-over notices render while status notices stay hidden", () => {
-  const shown = [
+test("row 2175: kernel notices about cost, time limits, sudo, sign-in, lost context, settings, wakes and workflows render", () => {
+  const notices = [
+    "Chariox acquired boat-small without asking at 0.002 EUR per minute.",
+    "Machine boat-small was released. Total cost: 0.04 EUR.",
+    "Agent worker's time limit ends in about 5 minutes.",
+    "Agent worker's time limit ended at 14:30. Stopped its running turn.",
+    "Sudo window expires in 5 minutes.",
+    "Sudo window ended.",
+    "Sudo window extended by 15 minutes.",
+    "Kernel restart ended a sudo window (fail closed); it may already have ended before restart. Any open work continues as a regular agent. Enter /sudo again with a fresh passkey to re-elevate.",
+    "Claude sign-in on worker-1 succeeded.",
     "Claude sign-in on worker-1 failed.",
+    "Claude sign-in on worker-1 was cancelled.",
+    'Claude account "Work" is signed in only on your computer.',
     "The enrolled Claude token was refused.",
-    "The previous provider session is no longer available. The next turn will start fresh.",
-    "Claude compaction failed. The next turn will start a new session with the protected conversation handoff.",
-    "Provider switch failed; resumed the previous run automatically.",
-    "Usage limit reached on Work. Resumes at 12:51 UTC.",
-    "Still limited on Work. Tries again at 13:21 UTC.",
-    "Could not resume yet: provider busy. Trying again.",
-    "This machine was removed from the account.",
+    "Provider session `sess-1` is no longer available. Chariox cleared it and is recovering this turn from history in a new provider session.",
+    "Claude compaction failed. The next turn will start a new native session with the protected conversation handoff.",
+    "Claude's current context size is unknown. The smaller model will start a fresh native session with the protected conversation handoff.",
+    "The next turn starts the smaller context window from the kernel's saved history instead of resuming the larger Claude session.",
+    "Provider switch failed for session `r1`. Chariox resumed the previous provider run `run-1` automatically.",
+    "Skipping substitute codex/gpt-5 for agent `worker`: usage limit reached.",
+    "Continued on claude/sonnet.",
+    "Usage is back on codex.",
+    "The kernel could not resume this agent yet: provider busy. It tries again.",
+    "Model changes to gpt-5 by you when its background command ends.",
+    "Instructions changed by you.",
+    "This kernel was removed from the account.",
     "Skills were not delivered to this turn.",
-    "Storage on this machine is full. New messages are not saved until you free space.",
+    "Chariox updated to v0.1.2.",
+    "Wake alert: durable wake state is unavailable; supervision is degraded and retrying",
+    "Workflow run `wf-1` started on agent `worker`.",
+    "Workflow run `wf-1` blocked node `n1` on a workspace claim: busy",
+    "Workflow run `wf-1` could not schedule downstream node `n2`: busy",
+    "Waiting: no account can run agent `worker`; the run starts by itself when one can.",
+    "Stopped from Machines.",
   ]
-  for (const text of shown) {
-    assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane(text, "error"), true, `should render: ${text}`)
+  for (const text of notices) {
+    assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane(text), true, `should render: ${text}`)
     const projected = projectTerminalHistoryEntry(
-      { entry_index: 1, entry: { kind: "notice", notice_kind: "error", session_id: "r1", provider_run_id: "run-1", agent_id: "a1", text } },
+      { entry_index: 1, entry: { kind: "notice", notice_kind: "status", session_id: "r1", provider_run_id: "run-1", agent_id: "a1", text } },
       { fallbackAgentId: "a1", mergeScope: "turn" },
     )
     assert.equal(projected.state, "projected", `should project: ${text}`)
-    assert.equal(projected.entry.role, "error")
+    assert.equal(projected.entry.role, "status", `should be task status: ${text}`)
     assert.equal(terminalOutputEntryShouldRenderInTurn(projected.entry), true, `should draw in turn: ${text}`)
-  }
-
-  const hiddenStatuses = [
-    "Chariox acquired boat-small without asking at 0.002 EUR per minute.",
-    "Agent worker's time limit ends in about 5 minutes.",
-    "Sudo window expires in 5 minutes.",
-    "Claude sign-in on worker-1 succeeded.",
-    "Model changes to gpt-5 by you when its background command ends.",
-    "Instructions changed by you.",
-    "Wake alert: durable wake state is unavailable; supervision is degraded and retrying",
-    "Stopped from Machines.",
-  ]
-  for (const text of hiddenStatuses) {
-    assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane(text, "status"), false, `status hidden: ${text}`)
-    assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane(text), false, `missing kind hidden: ${text}`)
   }
 })
 
@@ -178,19 +165,4 @@ test("row 2175: internal attachment, inbox plumbing and bare task-state lines st
     )
     assert.equal(projected.state, "ignored", `should not be task status: ${text}`)
   }
-})
-
-test("row 2882: background-command settings-change notice names the command and omits redundant 'by you'", () => {
-  const single = "Account changes to Work by you when its background command ends (cargo test)."
-  const multi = "Provider changes to codex, model changes to gpt-5 by you when its background command ends (sleep 60 and 1 more)."
-  assert.equal(
-    terminalRuntimeNoticeText(single),
-    "Account changes to Work when its background command ends (cargo test).",
-  )
-  assert.equal(
-    terminalRuntimeNoticeText(multi),
-    "Provider changes to codex, model changes to GPT-5 when its background command ends (sleep 60 and 1 more).",
-  )
-  assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane(single, "status"), false)
-  assert.equal(terminalRuntimeNoticeShouldRenderInAgentPane(multi, "status"), false)
 })

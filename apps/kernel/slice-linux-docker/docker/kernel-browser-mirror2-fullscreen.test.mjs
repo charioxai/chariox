@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 // Row 2423: Mirror2 :fullscreen / ::backdrop CSS sanitization and observer UA state propagation.
 import test from 'node:test';
 import assert from 'node:assert/strict';

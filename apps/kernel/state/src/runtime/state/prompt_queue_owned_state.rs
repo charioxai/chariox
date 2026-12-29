@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Prompt queue mirror and advancement mutations.
 //!
 //! This module owns synchronizing prompt-owner state back into sessions and advancing queued
@@ -1935,7 +1932,6 @@ impl KernelRuntimeOwnedState {
                 Some(agent_id),
                 note,
             )
-            .with_notice_kind(crate::history::RuntimeNoticeKind::Error)
             .with_notice_reason(crate::history::SessionHistoryNoticeReason::SteerUnconfirmed),
             self.attachment_store
                 .list_session_attachment_ids(session_id),
@@ -2599,12 +2595,13 @@ impl KernelRuntimeOwnedState {
         if !self.room_has_any_queued_prompt(&session) {
             self.withdraw_room_vault_unlock_if_unwaited(session_id);
         }
-        self.record_error_notice(
+        self.record_notice(
             session_id,
             None,
             self.attachment_store.list_session_attachment_ids(session_id),
             format!(
-                "Your waiting message did not run: {refusal} Send it again once the Vault is unlocked."
+                "Queued prompt `{}` for agent `{agent_id}` ended without running: {refusal} Send it again once the Vault is unlocked.",
+                prompt.id()
             ),
         );
         Ok(Some(prompt))

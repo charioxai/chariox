@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! AV3: an App whose backend serves its own actions and state. There is no page,
 //! Tab or browser: the kernel reads the registration and the state from the
 //! App's reserved tools and runs a declared action as the backend tool of the

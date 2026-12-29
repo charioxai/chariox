@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import { readRoomSnapshot } from "./room-state.js"
 import { isStoppedWork, requestAge } from "./request-words.js"
 
@@ -65,20 +64,4 @@ test("needsui the kernel's list of what a waiting agent would wake on reaches it
     { id: "wake-1", label: "timer check", taskId: "t1", waitStartedAtMs: 5, kind: "timer", sinceMs: 6, cancelWakeId: "wake-1" },
   ])
   assert.equal(shown[1]!.waitEvents, undefined, "an agent that waits on nothing has no list")
-})
-
-test("row 2725 a timer sharing the person's question can be stopped only by its own id", () => {
-  const timer = { kind: "timer", label: "timer", since_ms: 10, work_id: "work", wait_started_at_ms: 5 }
-  const events = [
-    { ...timer, id: "shared", cancel_wake_id: "shared" },
-    { ...timer, id: "separate", cancel_wake_id: "separate", wait_started_at_ms: 9 },
-    { ...timer, id: "card", kind: "card", label: "your answer" },
-  ]
-  const [agent] = readRoomSnapshot(recordedSessionStateReply({
-    session: { id: "room", agents: [{ id: "a" }] },
-    agent_activity: { a: { liveness: { waiting_events: events } } },
-  }), "room").agents
-  assert.deepEqual(agent!.waitEvents?.map(event => [event.id, event.sharesWaitWithCard]), [
-    ["shared", true], ["separate", undefined],
-  ])
 })

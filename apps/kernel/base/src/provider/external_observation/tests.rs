@@ -578,24 +578,6 @@ fn normalized_observed_prompt_text_strips_antigravity_system_context_prefix() {
 }
 
 #[test]
-fn row2855_antigravity_system_context_before_account_handoff_decodes_request() {
-    let request = "From agent-main: continue standing glitch count.";
-    let context = "<chariox_context_handoff>\n<system_context>\nold turn origin\n</system_context>\nPrior turn summary.\n</chariox_context_handoff>";
-    let handoff = crate::provider::account_handoff::encode_account_handoff(context, request);
-    let wrapped = format!(
-        "<system_context>\n<chariox-work-context>work_id `agent-event-agent-page-825445`</chariox-work-context>\n</system_context>\n\n{handoff}"
-    );
-    assert_eq!(
-        clean_provider_prompt(wrapped.clone()).as_deref(),
-        Some(request)
-    );
-    assert_eq!(
-        normalized_observed_prompt_text(&wrapped),
-        normalized_observed_prompt_text(request)
-    );
-}
-
-#[test]
 fn only_an_answer_the_provider_ended_itself_is_final() {
     use ObservedExternalProviderTurnRole::{Assistant, Status, Tool, User};
     let turns = |rows: &[(ObservedExternalProviderTurnRole, &str)]| {
@@ -703,19 +685,4 @@ fn only_an_answer_the_provider_ended_itself_is_final() {
         // The answer of an earlier request is not this one's.
         assert_eq!(policy.final_answer_since(&rows, 1_000), None, "{provider}");
     }
-}
-
-#[test]
-fn clean_provider_prompt_decodes_account_handoff_after_leading_system_context() {
-    let context = "<chariox_context_handoff>\nPrior quoted <system_context>keep</system_context> line.\n</chariox_context_handoff>";
-    let request = "Continue Row 2832 check.";
-    let frame = crate::provider::encode_account_handoff(context, request);
-    let wrapped = format!(
-        "<system_context>\n<chariox-work-context>work_id `p1`</chariox-work-context>\n</system_context>\n\n{frame}"
-    );
-    assert_eq!(
-        clean_provider_prompt(wrapped).as_deref(),
-        Some(request),
-        "leading <system_context> must be stripped without breaking account-handoff byte offsets"
-    );
 }

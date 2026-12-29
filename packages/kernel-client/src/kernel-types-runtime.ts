@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: MIT OR Apache-2.0
 import type { AppActionLabel } from "./kernel-types-apps.js"
 import type { ExtensionGrant } from "./kernel-types-extensions.js"
 import type { ExternalProviderImportMetadata, RuntimeSession } from "./kernel-types-session.js"
@@ -62,7 +60,7 @@ export type AgentStopTarget = {
   label: string
 }
 
-export type AgentWaitKind = "provider" | "background_command" | "timer" | "declared" | "source" | "sub_agent" | "command_paused" | "command_held" | "card" | "tool"
+export type AgentWaitKind = "provider" | "background_command" | "timer" | "declared" | "source" | "command_paused" | "command_held" | "card" | "tool"
 
 export type AgentWaitingOn = {
   kind: AgentWaitKind

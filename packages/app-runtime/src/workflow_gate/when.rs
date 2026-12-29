@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! A fixed entry filter. Only the comparison data comes from workflow source.
 use super::*;
 use serde::de::IntoDeserializer;

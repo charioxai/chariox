@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::runtime::bounded_process::{with_test_command_limit, with_test_mutation_limit};
 use std::path::{Path, PathBuf};

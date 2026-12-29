@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! SDK `host.pick_file`, `host.pick_file_status`, `files.import` and
 //! `files.export` (`externalFiles: ["user_selected"]`), plus `host.pick_folder`,
 //! `host.pick_folder_status` and `host.pick_folder_cancel`

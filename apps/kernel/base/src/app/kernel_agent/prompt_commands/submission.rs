@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use super::super::KernelAgentService;
 use crate::app::prompt_lifecycle::{KernelPromptAdmission, KernelPromptOwnerSubmission};
 use crate::app::{
@@ -247,13 +245,6 @@ impl<'a> KernelAgentService<'a> {
                 &dispatch.attachments,
             )
         {
-            let adapter = self
-                .app
-                .providers
-                .get_run(&dispatch.provider_run_id)
-                .map(|run| run.adapter_key().to_string())
-                .unwrap_or_default();
-            let failure = crate::terminal::provider_dispatch_failure(&adapter, &error);
             crate::app::KernelAgentService::new(self.app).cancel_active_after_prompt_start_failure(
                 &dispatch.session_id,
                 &dispatch.agent_id,
@@ -261,23 +252,13 @@ impl<'a> KernelAgentService<'a> {
             );
             let _ = crate::app::KernelSessionReadService::new(self.app)
                 .session_snapshot(&dispatch.session_id);
-            crate::logging::warn_with_fields(
-                "daemon.prompt_delivery",
-                "compat prompt dispatch failed",
-                serde_json::json!({
-                    "session_id": dispatch.session_id,
-                    "agent_id": dispatch.agent_id,
-                    "prompt_id": dispatch.prompt_id,
-                    "provider_run_id": dispatch.provider_run_id,
-                }),
-            );
             self.app.record_error_notice(
                 &dispatch.session_id,
                 Some(&dispatch.provider_run_id),
                 self.app
                     .attachments
                     .list_session_attachment_ids(&dispatch.session_id),
-                crate::terminal::dispatch_failure_owner_notice(failure.as_ref(), &error),
+                format!("Prompt dispatch failed after acknowledgement: {error}"),
             );
             return Err(error);
         }

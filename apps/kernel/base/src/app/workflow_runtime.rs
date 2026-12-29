@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use crate::app::{DaemonApp, PromptProviderRun};
 use crate::error::DaemonError;
 use crate::session::{
@@ -321,11 +319,15 @@ impl DaemonApp {
                 error.to_string(),
             );
         }
-        self.record_error_notice(
+        self.record_notice(
             session_id,
             None,
             self.attachments().list_session_attachment_ids(session_id),
-            format!("A waiting workflow message failed: {error}"),
+            format!(
+                "Queued workflow prompt `{}` failed: {}",
+                queued_prompt.id(),
+                error
+            ),
         );
     }
 
@@ -610,7 +612,7 @@ pub fn bind_workflow_prompt_provider_run(
             workflow_run_id,
             workflow_node_run_id,
         )?;
-        app.record_internal_notice(
+        app.record_notice(
             session_id,
             Some(&provider_run_id),
             app.attachments().list_session_attachment_ids(session_id),

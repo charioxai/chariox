@@ -1,17 +1,28 @@
-// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shell-level toast and delete-Undo subscriptions isolated from the root shell component.
 import { memo, useLayoutEffect, useRef } from "react"
 import { agentsOfRoom, createStore, type Navigator } from "@chariox/terminal-domain"
+import type { ReloadNoticeProps } from "./data/ui-surface.js"
 import type { DownloadAnnouncement } from "./download-announcement.js"
 import type { ShellNotice } from "./shell-notice.js"
 import { ActionControl } from "./action-control.js"
-import { LazyFloatingUndoToast } from "./lazy-surfaces.js"
+import { FloatingUndoToast } from "./floating-undo-toast.js"
 import { useMessagePlace } from "./message-place.js"
 import { Toast } from "./toast.js"
 import { useStore } from "./use-store.js"
 
 const emptyAgentDeletes = createStore<ReturnType<Navigator["prompts"]["pendingDeletes"]["get"]>>([])
+
+export function ReloadNotice({ names, onReload, onDismiss }: ReloadNoticeProps) {
+  return (
+    <Toast
+      message={`This page and ${names} are on different versions. Reload the page so agents can open Apps here.`}
+      persistent
+      action={{ label: "Reload", onClick: onReload, actionId: "shell.reload" }}
+      onDismiss={onDismiss}
+    />
+  )
+}
 
 export interface ShellToastsProps {
   readonly host: HTMLElement
@@ -85,7 +96,7 @@ export const ShellToasts = memo(function ShellToasts({
         <RoomDeleted key={`${latestRoomDelete.kernelId}\n${latestRoomDelete.roomId}`} roomId={latestRoomDelete.roomId} title={latestRoomDelete.title} undo={() => navigator.undoRoomDelete(latestRoomDelete.kernelId, latestRoomDelete.roomId)} />
       ) : null}
       {latestAgentDelete ? (
-        <LazyFloatingUndoToast
+        <FloatingUndoToast
           host={host}
           toastKey={`${latestAgentDelete.agent.kernelId}/${latestAgentDelete.agent.sessionId}/${latestAgentDelete.agent.agentId}`}
           undoId={latestAgentDelete.agent.agentId}

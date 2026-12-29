@@ -131,7 +131,7 @@ test("row 1783: an unconfirmed steered message omits the Steered heading and sty
     entries: [
       ...(answer ? [{ entry_index: 2, entry: { kind: "provider_output", text: "The answer", merge_key: "answer" } }] : []),
       { entry_index: 3, entry: { kind: "user_prompt", text: promptText, merge_key: "steering-prompt:steer-1" } },
-      { entry_index: 4, entry: { kind: "notice", notice_kind: "error", notice_reason: "steer_unconfirmed", text: note } },
+      { entry_index: 4, entry: { kind: "notice", notice_kind: "status", notice_reason: "steer_unconfirmed", text: note } },
     ],
   }) as unknown as SessionHistoryOutlineTurn
   for (const [answer, promptText] of [[true, "Also the second file"], [false, "Also check `foo.ts`"]] as const) {
@@ -161,7 +161,7 @@ test("row 1783: an unconfirmed steered message omits the Steered heading and sty
       { entry_index: 2, entry: { kind: "user_prompt", text: "Confirmed steer", merge_key: "steering-prompt:ok" } },
       { entry_index: 3, entry: { kind: "provider_output", text: "Done.", merge_key: "answer" } },
       { entry_index: 4, entry: { kind: "user_prompt", text: "Unconfirmed steer", merge_key: "steering-prompt:lost" } },
-      { entry_index: 5, entry: { kind: "notice", notice_kind: "error", notice_reason: "steer_unconfirmed", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
+      { entry_index: 5, entry: { kind: "notice", notice_kind: "status", notice_reason: "steer_unconfirmed", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
     ],
   } as unknown as SessionHistoryOutlineTurn
   const mixedHtml = renderToStaticMarkup(
@@ -184,7 +184,7 @@ test("row 1783: an unconfirmed steered message omits the Steered heading and sty
     user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Initial task" } },
     blobs: [{ blob_id: "b-steer", kind: "user_prompt", sequence_start: 2, sequence_end: 2, entry_count: 1 }],
     entries: [
-      { entry_index: 3, entry: { kind: "notice", notice_kind: "error", notice_reason: "steer_unconfirmed", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
+      { entry_index: 3, entry: { kind: "notice", notice_kind: "status", notice_reason: "steer_unconfirmed", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
     ],
   } as unknown as SessionHistoryOutlineTurn
   const blobbedHtml = renderToStaticMarkup(
@@ -220,7 +220,7 @@ test("row 1783: an unconfirmed steered message omits the Steered heading and sty
     completed_at_ms: 1000,
     user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Recovered unconfirmed steer", merge_key: "steering-prompt:root-lost" } },
     entries: [
-      { entry_index: 2, entry: { kind: "notice", notice_kind: "error", notice_reason: "steer_unconfirmed", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
+      { entry_index: 2, entry: { kind: "notice", notice_kind: "status", notice_reason: "steer_unconfirmed", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
     ],
   } as unknown as SessionHistoryOutlineTurn
   const rootUnconfirmedHtml = renderToStaticMarkup(
@@ -261,7 +261,7 @@ test("row 1783: an unconfirmed steered message omits the Steered heading and sty
   assert.doesNotMatch(noticeRule, /white-space:\s*nowrap/, "wraps in full without nowrap truncation")
 })
 
-test("row 1727 / row 2950: usage resume stays hidden (never rendered as a person message or 'Usage is back, work goes on') while keeping the resumed reply", () => {
+test("row 1727: usage resume renders as a small system line 'Usage is back, work goes on' and never as a person message", () => {
   const now = Date.now()
   const makeUsageResumeTurn = (text: string, systemPrompt: boolean) => ({
     turn_id: "usage-resume-a1-1",
@@ -286,8 +286,8 @@ test("row 1727 / row 2950: usage resume stays hidden (never rendered as a person
         session={{ kernelId: "k1" as never, roomId: "r1" } as never}
       />,
     )
-    assert.doesNotMatch(html, /data-usage-resume-line/, `${label}: does not render usage-resume line`)
-    assert.doesNotMatch(html, /Usage is back, work goes on/, `${label}: stays hidden so work simply goes on`)
+    assert.match(html, /data-usage-resume-line/, `${label}: renders dedicated small system line`)
+    assert.match(html, /Usage is back, work goes on/, `${label}: shows exact wording`)
     assert.doesNotMatch(html, /freeform-user-prompt/, `${label}: must never render a user prompt bubble`)
     assert.doesNotMatch(html, /Chariox usage resume/, `${label}: must never leak internal resume text`)
     assert.doesNotMatch(html, /System<\/strong> prompt:/, `${label}: must not render a heavy System prompt box`)
@@ -333,7 +333,7 @@ test("an open turn says under the prompt that another machine has not confirmed 
         user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Check the build" } },
         entries: [
           { entry_index: 2, entry: { kind: "notice", notice_kind: "status", text: "Helper: Worker connection uncertain. The kernel is checking for reconnection." } },
-          { entry_index: 3, entry: { kind: "notice", notice_kind: "error", notice_reason: "prompt_unconfirmed", text: note } },
+          { entry_index: 3, entry: { kind: "notice", notice_kind: "status", notice_reason: "prompt_unconfirmed", text: note } },
           ...(answer ? [{ entry_index: 6, entry: { kind: "provider_output", text: "The answer", merge_key: "answer" } }] : []),
         ],
         // The kernel reports the same sentence as an error each time it asks again; the page folds those away.
@@ -351,8 +351,8 @@ test("an open turn says under the prompt that another machine has not confirmed 
   }
 })
 
-test("Row 1643 / Row 2950: settings-change notices stay hidden in conversation while user prompt words stay as written", () => {
-  const change = (entry_index: number, value: string) => ({ entry_index, entry: { kind: "notice", notice_kind: "internal", text: `Permission changed to ${value} by you.` } })
+test("Row 1643: the conversation says a permission change in the words of the menu, above the turns and inside one", () => {
+  const change = (entry_index: number, value: string) => ({ entry_index, entry: { kind: "notice", text: `Permission changed to ${value} by you.` } })
   const turn = {
     turn_id: "turn-1", started_at_ms: Date.now() - 60_000, lifecycle: "completed",
     user_prompt: { entry_index: 2, entry: { kind: "user_prompt", text: "Leave my word yolo alone" } },
@@ -365,19 +365,20 @@ test("Row 1643 / Row 2950: settings-change notices stay hidden in conversation w
       session={{ kernelId: "k1" as never, roomId: "r1" } as never}
     />,
   )
-  assert.doesNotMatch(html, /Permission changed/)
+  assert.match(html, /data-room-notices[^]*Permission changed to Full access\./, "older history, above the turns")
+  assert.match(html, /Permission changed to Ask first\./, "inside a turn")
   assert.doesNotMatch(html, /changed to (yolo|required)/)
   assert.match(html, /Leave my word yolo alone/, "what a person wrote stays as written")
 })
 
-test("Row 2175 / Row 2950: lost-context error notices render in the conversation while status/internal notices stay hidden", () => {
-  const notice = (entry_index: number, text: string, notice_kind: "status" | "error" | "internal" = "status") => ({ entry_index, entry: { kind: "notice", text, notice_kind } })
+test("Row 2175: kernel notices about cost, time limits, sudo, sign-in and lost context render in the conversation while internal plumbing stays hidden", () => {
+  const notice = (entry_index: number, text: string, notice_kind: "status" | "internal" = "status") => ({ entry_index, entry: { kind: "notice", text, notice_kind } })
   const turn = {
     turn_id: "turn-2175", started_at_ms: Date.now() - 60_000, lifecycle: "completed",
     user_prompt: { entry_index: 3, entry: { kind: "user_prompt", text: "Continue the work" } },
     entries: [
-      notice(4, "Agent worker's time limit ends in about 5 minutes.", "status"),
-      notice(5, "Claude compaction failed. The next turn will start a new session with the protected conversation handoff.", "error"),
+      notice(4, "Agent worker's time limit ends in about 5 minutes."),
+      notice(5, "Claude compaction failed. The next turn will start a new native session with the protected conversation handoff."),
       notice(6, "Attachment `att-1` queued prompt `p1` for agent `a1`.", "internal"),
       notice(7, "Agent inbox: event 9 from parent (message)", "internal"),
     ],
@@ -388,18 +389,18 @@ test("Row 2175 / Row 2950: lost-context error notices render in the conversation
       transcript={{
         turns: [turn],
         notices: [
-          notice(1, "Instructions changed by you.", "status"),
-          notice(2, "Storage on this machine is full. New messages are not saved until you free space.", "error"),
+          notice(1, "Instructions changed by you."),
+          notice(2, "Kernel restart ended a sudo window (fail closed); it may already have ended before restart. Any open work continues as a regular agent. Enter /sudo again with a fresh passkey to re-elevate."),
         ],
         blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null,
       } as never}
       session={{ kernelId: "k1" as never, roomId: "r1" } as never}
     />,
   )
-  assert.match(html, /data-room-notices[^]*Storage on this machine is full\./)
+  assert.match(html, /data-room-notices[^]*Instructions changed by you\./)
+  assert.match(html, /Kernel restart ended a sudo window/)
+  assert.match(html, /time limit ends in about 5 minutes\./)
   assert.match(html, /Claude compaction failed\./)
-  assert.doesNotMatch(html, /Instructions changed by you\./)
-  assert.doesNotMatch(html, /time limit ends in about 5 minutes\./)
   assert.doesNotMatch(html, /Attachment `att-1` queued prompt/)
   assert.doesNotMatch(html, /Agent inbox: event 9/)
 })
@@ -568,7 +569,7 @@ test("row 2468: agent pane keeps a live working clock in the transcript while co
 })
 
 test("v0.1.3 failed turn: error stands once in the red box without a duplicate status stopped row", () => {
-  const renderFailed = (outcome: Record<string, unknown>, notices: readonly { text: string; kind?: "status" | "error" | "internal" }[]) => {
+  const renderFailed = (outcome: Record<string, unknown>, notices: readonly string[]) => {
     const turn = {
       turn_id: "turn-failed-1",
       started_at_ms: 1_000,
@@ -576,9 +577,9 @@ test("v0.1.3 failed turn: error stands once in the red box without a duplicate s
       lifecycle: "failed",
       outcome,
       user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Inspect the layout." } },
-      entries: notices.map((notice, index) => ({
+      entries: notices.map((text, index) => ({
         entry_index: index + 2,
-        entry: { kind: "notice", agent_id: "a1", text: notice.text, ...(notice.kind ? { notice_kind: notice.kind } : {}) },
+        entry: { kind: "notice", agent_id: "a1", text },
       })),
     } as unknown as SessionHistoryOutlineTurn
     return renderToStaticMarkup(
@@ -593,31 +594,31 @@ test("v0.1.3 failed turn: error stands once in the red box without a duplicate s
   const streamEndedHtml = renderFailed(
     { kind: "stream_ended", reason: "The provider stopped responding, so Chariox stopped this reply.", retryable: true },
     [
-      { text: "tour-agent stopped: The provider stopped responding, so Chariox stopped this reply. Send the request again.", kind: "status" },
-      { text: "Permission changed to Full access.", kind: "status" },
-      { text: "Live voice stopped: The phone's voice took over.", kind: "error" },
+      "tour-agent stopped: The provider stopped responding, so Chariox stopped this reply. Send the request again.",
+      "Permission changed to Full access.",
+      "Live voice stopped: The phone's voice took over.",
     ],
   )
-  assert.equal((streamEndedHtml.match(/class="ap-error-final"/g) ?? []).length, 2, "failed turn card and unrelated error notice share the same card shape")
+  assert.equal((streamEndedHtml.match(/class="ap-error-final"/g) ?? []).length, 1, "red error box renders once")
   assert.equal(
     (streamEndedHtml.match(/The provider stopped responding, so Chariox stopped this reply\./g) ?? []).length,
     1,
     "error reason appears once (in the red box only), not repeated in a status row above it",
   )
   assert.doesNotMatch(streamEndedHtml, /tour-agent stopped:/, "duplicate stopped status row is suppressed")
-  assert.doesNotMatch(streamEndedHtml, /Permission changed to Full access\./, "status-only settings notices stay hidden")
-  assert.match(streamEndedHtml, /Live voice stopped: The phone&#x27;s voice took over\.|Live voice stopped: The phone&#39;s voice took over\.|Live voice stopped: The phone's voice took over\./, "unrelated error notices stay visible")
+  assert.match(streamEndedHtml, /Permission changed to Full access\./, "unrelated status notices stay visible")
+  assert.match(streamEndedHtml, /Live voice stopped: The phone&#39;s voice took over\.|Live voice stopped: The phone's voice took over\./, "unrelated stopped notices stay visible")
 
   const usageLimitHtml = renderFailed(
     { kind: "usage_limit", reason: "Claude reached its usage limit. Try again after 12:00.", retryable: false },
-    [{ text: "tour-agent stopped: Claude reached its usage limit.", kind: "status" }],
+    ["tour-agent stopped: Claude reached its usage limit."],
   )
   assert.equal((usageLimitHtml.match(/class="ap-error-final"/g) ?? []).length, 1, "usage-limit red box renders once")
   assert.doesNotMatch(usageLimitHtml, /tour-agent stopped:/, "duplicate usage-limit stopped status row is suppressed")
 })
 
-test("Row 2589 / Row 2950: mid-turn model switch status notices stay hidden in conversation", () => {
-  const notice = { entry_index: 3, entry: { kind: "notice", notice_kind: "internal", text: "Model changes to opencode/mimo-v2.6-flash-free by you when this turn ends." } }
+test("Row 2589: mid-turn model switch status shows display name without raw slug or 'by you'", () => {
+  const notice = { entry_index: 3, entry: { kind: "notice", text: "Model changes to opencode/mimo-v2.6-flash-free by you when this turn ends." } }
   const turn = {
     turn_id: "turn-1", started_at_ms: Date.now() - 60_000, lifecycle: "open",
     user_prompt: { entry_index: 2, entry: { kind: "user_prompt", text: "OPEN_TODO: Open an app for me." } },
@@ -630,7 +631,7 @@ test("Row 2589 / Row 2950: mid-turn model switch status notices stay hidden in c
       session={{ kernelId: "k1" as never, roomId: "r1" } as never}
     />,
   )
-  assert.doesNotMatch(html, /Model changes to/)
+  assert.match(html, /Model changes to MiMo V2\.6 Flash Free when this turn ends\./)
   assert.doesNotMatch(html, /opencode\/mimo-v2\.6-flash-free/)
   assert.doesNotMatch(html, /by you/)
 
@@ -641,13 +642,13 @@ test("Row 2589 / Row 2950: mid-turn model switch status notices stay hidden in c
       transcript={{
         turns: [{
           ...turn,
-          entries: [{ entry_index: 3, entry: { kind: "notice", notice_kind: "status", text: "Model changes to opencode/customx-v1 by you when this turn ends." } }],
+          entries: [{ entry_index: 3, entry: { kind: "notice", text: "Model changes to opencode/customx-v1 by you when this turn ends." } }],
         }],
         notices: [], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null,
       } as never}
       session={{ kernelId: "k1" as never, roomId: "r1" } as never}
     />,
   )
-  assert.doesNotMatch(catalogHtml, /Model changes to/)
+  assert.match(catalogHtml, /Model changes to CustomX V1 when this turn ends\./)
   assert.doesNotMatch(catalogHtml, /opencode\/customx-v1/)
 })

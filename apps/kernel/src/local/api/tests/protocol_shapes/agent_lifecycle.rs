@@ -305,7 +305,7 @@ fn owner_agent_cancellation_987_snapshot_and_hash() {
     let bytes = include_bytes!("owner-agent-cancellation-987.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "76474ed96a84e4129df7f4d995c0e4a431b78f148fa0f3b891e9a8ca8305a07d"
+        "c8a5755f10f889cc0b4db204b4fe6d23ff8b48048863b0ab2473370fa24fb737"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -324,7 +324,7 @@ fn stop_scope_1024_snapshot_and_hash() {
     let bytes = include_bytes!("stop-scope-1024.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "58ec630f8322c7c066631dbc5754f9e01a3b85b236b83b91ef4c8b3c80e1a212"
+        "04f37f5dd8d82d570629c94f49b08436d76fb71232151a0169d74c0c72c17e88"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);

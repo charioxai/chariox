@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Wire shape tests for Voice (P1 Speak + P3 capabilities), Dictation streaming (P2).
 use super::*;
 

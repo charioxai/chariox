@@ -1,16 +1,8 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use super::json_size::{
     is_coalescible_output_kind, remove_pending_recipient_id, scoped_completion_record,
     scoped_notice_record, scoped_output_record, terminal_output_record_scoped_json_bytes,
 };
 use super::*;
-
-#[derive(Debug, Clone)]
-struct StoredRuntimeNoticeRecord {
-    history_sequence: Option<u64>,
-    record: RuntimeNoticeRecord,
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct TerminalStreamService {
@@ -19,7 +11,7 @@ pub struct TerminalStreamService {
     pending_output_by_attachment: BTreeMap<(String, String), VecDeque<u64>>,
     next_output_record_id: u64,
     last_output_record_id: Option<u64>,
-    notice_records: BTreeMap<u64, StoredRuntimeNoticeRecord>,
+    notice_records: BTreeMap<u64, RuntimeNoticeRecord>,
     pub pending_notice_by_attachment: BTreeMap<(String, String), VecDeque<u64>>,
     pub pending_broadcast_notice_by_session: BTreeMap<String, VecDeque<u64>>,
     next_notice_record_id: u64,
@@ -642,31 +634,6 @@ impl TerminalStreamService {
         notice_kind: crate::history::RuntimeNoticeKind,
         message: impl Into<String>,
     ) -> RuntimeNoticeRecord {
-        self.record_notice_with_kind_and_sequence(
-            session_id,
-            provider_run_id,
-            agent_id,
-            recipient_attachment_ids,
-            notice_kind,
-            None,
-            message,
-        )
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Preserves record_notice_with_kind arguments plus optional operational-history sequence"
-    )]
-    pub fn record_notice_with_kind_and_sequence(
-        &mut self,
-        session_id: &str,
-        provider_run_id: Option<&str>,
-        agent_id: Option<&str>,
-        recipient_attachment_ids: Vec<String>,
-        notice_kind: crate::history::RuntimeNoticeKind,
-        history_sequence: Option<u64>,
-        message: impl Into<String>,
-    ) -> RuntimeNoticeRecord {
         let record = RuntimeNoticeRecord {
             session_id: session_id.to_string(),
             provider_run_id: provider_run_id.map(str::to_string),
@@ -677,16 +644,12 @@ impl TerminalStreamService {
             message: message.into(),
         };
 
-        self.push_notice_record(record.clone(), history_sequence);
+        self.push_notice_record(record.clone());
         self.refresh_health();
         record
     }
 
-    fn push_notice_record(
-        &mut self,
-        record: RuntimeNoticeRecord,
-        history_sequence: Option<u64>,
-    ) -> u64 {
+    fn push_notice_record(&mut self, record: RuntimeNoticeRecord) -> u64 {
         let record_id = self.next_notice_record_id;
         self.next_notice_record_id = self.next_notice_record_id.saturating_add(1);
         if record.recipient_attachment_ids.is_empty()
@@ -704,13 +667,7 @@ impl TerminalStreamService {
                     .push_back(record_id);
             }
         }
-        self.notice_records.insert(
-            record_id,
-            StoredRuntimeNoticeRecord {
-                history_sequence,
-                record,
-            },
-        );
+        self.notice_records.insert(record_id, record);
         record_id
     }
 
@@ -901,47 +858,7 @@ impl TerminalStreamService {
     }
 
     pub fn notice_records(&self) -> Vec<RuntimeNoticeRecord> {
-        self.notice_records
-            .values()
-            .map(|stored| stored.record.clone())
-            .collect()
-    }
-
-    pub fn pending_notice_records(
-        &self,
-        session_id: &str,
-        attachment_id: &str,
-    ) -> Vec<(Option<u64>, RuntimeNoticeRecord)> {
-        let key = (session_id.to_string(), attachment_id.to_string());
-        let mut notice_ids = self
-            .pending_notice_by_attachment
-            .get(&key)
-            .map(|queue| queue.iter().copied().collect::<Vec<_>>())
-            .unwrap_or_default();
-        if let Some(broadcast) = self.pending_broadcast_notice_by_session.get(session_id) {
-            notice_ids.extend(broadcast.iter().copied());
-        }
-        notice_ids.sort_unstable();
-        notice_ids.dedup();
-        notice_ids
-            .into_iter()
-            .filter_map(|record_id| {
-                let stored = self.notice_records.get(&record_id)?;
-                let record = &stored.record;
-                let pending = record.session_id == session_id
-                    && (record.pending_recipient_attachment_ids.is_empty()
-                        || record
-                            .pending_recipient_attachment_ids
-                            .iter()
-                            .any(|id| id == attachment_id));
-                pending.then(|| {
-                    (
-                        stored.history_sequence,
-                        scoped_notice_record(record, attachment_id),
-                    )
-                })
-            })
-            .collect()
+        self.notice_records.values().cloned().collect()
     }
 
     pub fn record_assistant_message_completion(
@@ -1039,17 +956,6 @@ impl TerminalStreamService {
         session_id: &str,
         attachment_id: &str,
     ) -> Vec<RuntimeNoticeRecord> {
-        self.drain_notice_records_with_sequences(session_id, attachment_id)
-            .into_iter()
-            .map(|(_, record)| record)
-            .collect()
-    }
-
-    pub fn drain_notice_records_with_sequences(
-        &mut self,
-        session_id: &str,
-        attachment_id: &str,
-    ) -> Vec<(Option<u64>, RuntimeNoticeRecord)> {
         let mut drained = Vec::new();
         let key = (session_id.to_string(), attachment_id.to_string());
         let mut notice_ids = self
@@ -1066,11 +972,10 @@ impl TerminalStreamService {
         notice_ids.dedup();
 
         for record_id in notice_ids {
-            let should_drain = self.notice_records.get(&record_id).is_some_and(|stored| {
-                stored.record.session_id == session_id
-                    && (stored.record.pending_recipient_attachment_ids.is_empty()
-                        || stored
-                            .record
+            let should_drain = self.notice_records.get(&record_id).is_some_and(|record| {
+                record.session_id == session_id
+                    && (record.pending_recipient_attachment_ids.is_empty()
+                        || record
                             .pending_recipient_attachment_ids
                             .iter()
                             .any(|id| id == attachment_id))
@@ -1078,15 +983,12 @@ impl TerminalStreamService {
             if !should_drain {
                 continue;
             }
-            if let Some(stored) = self.notice_records.get(&record_id) {
-                drained.push((
-                    stored.history_sequence,
-                    scoped_notice_record(&stored.record, attachment_id),
-                ));
+            if let Some(record) = self.notice_records.get(&record_id) {
+                drained.push(scoped_notice_record(record, attachment_id));
             }
-            if let Some(stored) = self.notice_records.get_mut(&record_id) {
+            if let Some(record) = self.notice_records.get_mut(&record_id) {
                 remove_pending_recipient_id(
-                    &mut stored.record.pending_recipient_attachment_ids,
+                    &mut record.pending_recipient_attachment_ids,
                     attachment_id,
                 );
             }
@@ -1097,9 +999,9 @@ impl TerminalStreamService {
     }
 
     fn remove_notice_record_if_drained(&mut self, record_id: u64) {
-        let should_remove = self.notice_records.get(&record_id).is_some_and(|stored| {
-            stored.record.recipient_attachment_ids.is_empty()
-                || stored.record.pending_recipient_attachment_ids.is_empty()
+        let should_remove = self.notice_records.get(&record_id).is_some_and(|record| {
+            record.recipient_attachment_ids.is_empty()
+                || record.pending_recipient_attachment_ids.is_empty()
         });
         if should_remove {
             self.notice_records.remove(&record_id);
@@ -1221,7 +1123,7 @@ impl TerminalStreamService {
             .retain(|(pending_session_id, _), _| pending_session_id != session_id);
         self.last_output_record_id = self.output_records.keys().next_back().copied();
         self.notice_records
-            .retain(|_, stored| stored.record.session_id != session_id);
+            .retain(|_, record| record.session_id != session_id);
         self.pending_notice_by_attachment
             .retain(|(pending_session_id, _), _| pending_session_id != session_id);
         self.pending_broadcast_notice_by_session.remove(session_id);
@@ -1249,9 +1151,9 @@ impl TerminalStreamService {
         if let Some(record_ids) = self.pending_notice_by_attachment.remove(&key) {
             changed = true;
             for record_id in record_ids {
-                if let Some(stored) = self.notice_records.get_mut(&record_id) {
+                if let Some(record) = self.notice_records.get_mut(&record_id) {
                     remove_pending_recipient_id(
-                        &mut stored.record.pending_recipient_attachment_ids,
+                        &mut record.pending_recipient_attachment_ids,
                         attachment_id,
                     );
                 }
@@ -1296,10 +1198,10 @@ impl TerminalStreamService {
                 }
             }
         }
-        for stored in self.notice_records.values_mut() {
-            if stored.record.session_id == session_id {
+        for record in self.notice_records.values_mut() {
+            if record.session_id == session_id {
                 changed |= remove_pending_recipient_id(
-                    &mut stored.record.pending_recipient_attachment_ids,
+                    &mut record.pending_recipient_attachment_ids,
                     attachment_id,
                 );
             }
@@ -1312,9 +1214,9 @@ impl TerminalStreamService {
                 );
             }
         }
-        self.notice_records.retain(|_, stored| {
-            !stored.record.recipient_attachment_ids.is_empty()
-                && !stored.record.pending_recipient_attachment_ids.is_empty()
+        self.notice_records.retain(|_, record| {
+            !record.recipient_attachment_ids.is_empty()
+                && !record.pending_recipient_attachment_ids.is_empty()
         });
         self.completion_records
             .retain(|_, record| !record.pending_recipient_attachment_ids.is_empty());

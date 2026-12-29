@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row 539: an agent asking a person for a secret raises ONE card, gets its ids at once, and never
 //! reads the secret.
 use super::*;

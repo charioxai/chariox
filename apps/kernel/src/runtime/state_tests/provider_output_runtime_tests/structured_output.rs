@@ -292,9 +292,7 @@ async fn panes_stream_history_handoff_keeps_the_published_turn_identity() {
         ));
     let history_owned = runtime.owned.clone();
     tokio::task::spawn_blocking(move || {
-        history_owned
-            .append_prepared_history_entries(prepared)
-            .expect("published history should be saved");
+        history_owned.append_prepared_history_entries(prepared);
     })
     .await
     .unwrap();

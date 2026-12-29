@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Provider launch failure recovery.
 //!
 //! Owns notices, failed run cleanup, and remote leased workflow failure forwarding after a
@@ -482,7 +479,7 @@ fn clear_failed_provider_resume_state_for_runtime(
         crate::agent::ProviderResumeClearOutcome::Superseded { .. }
         | crate::agent::ProviderResumeClearOutcome::Required => return Ok(false),
     }
-    owned.record_error_notice(
+    owned.record_notice(
         started.run.session_id(),
         Some(started.run.id()),
         owned
@@ -490,8 +487,9 @@ fn clear_failed_provider_resume_state_for_runtime(
             .list_session_attachment_ids(started.run.session_id()),
         crate::provider::provider_resume_failure_notice(provider, &stale_provider_session_id)
             .unwrap_or_else(|| {
-                "The previous provider session is no longer available. The next turn will start fresh."
-                    .to_string()
+                format!(
+                    "Provider session `{stale_provider_session_id}` is no longer available. Chariox cleared it from the agent profile so the next prompt can start a new durable provider session."
+                )
             }),
     );
     Ok(true)

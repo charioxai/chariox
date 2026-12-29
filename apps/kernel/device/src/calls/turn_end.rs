@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row 1334: when the call is certain that the caller has finished. The live voice's service ends the caller's turn
 //! after a short silence and starts its reply; nobody hears that reply, and nobody acts on the caller's words, until
 //! this says so.

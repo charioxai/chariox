@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Terminals of a Room or of the kernel on the kernel's `PtyManager`.
 //!
 //! The service is authority-free: callers have already decided who may

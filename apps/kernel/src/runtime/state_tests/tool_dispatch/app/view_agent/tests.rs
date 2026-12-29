@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! The agent's side of a backend-served App view: every gate that comes before
 //! the backend, through the real kernel state, grants, the person's switches,
 //! confirmation cards, and secret scrubbing.

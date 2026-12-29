@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use serde::{Deserialize, Serialize};
 
 use super::unix_epoch_ms;

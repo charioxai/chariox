@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row 1053: an agent call on a live voice model through the real call path (Agent answers on the test modem, the
 //! call's scripted streams) against a loopback service that speaks the OpenAI Realtime protocol. The call agent
 //! supervises: it hears both sides, steers the voice and answers its questions; a failing voice hands the call to

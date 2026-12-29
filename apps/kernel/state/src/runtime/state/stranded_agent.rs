@@ -203,7 +203,7 @@ impl KernelRuntimeOwnedState {
         // It says which wakes carry the stated wait, so the agent is never left guessing.
         if let Some(wait) = task.wait.as_ref() {
             if let Some(phrase) = phrase.as_deref() {
-                self.record_internal_notice_for_agent(
+                self.record_notice_for_agent(
                     room,
                     None,
                     Some(agent),
@@ -223,14 +223,11 @@ impl KernelRuntimeOwnedState {
         let covered: std::collections::BTreeSet<u32> = wakes
             .iter()
             .filter(|wake| matches!(wake.state.as_str(), "scheduled" | "starting" | "running"))
-            .filter_map(|wake| {
-                if wake.kind != adopted::KIND {
-                    return wake.pid;
-                }
-                adopted::AdoptedProcessDriver::detail(wake)
+            .flat_map(|wake| {
+                let adopted = serde_json::from_value::<AdoptedDetail>(wake.detail.clone())
                     .ok()
-                    .filter(AdoptedDetail::same_process)
-                    .map(|detail| detail.pid)
+                    .map(|detail| detail.pid);
+                wake.pid.into_iter().chain(adopted)
             })
             .collect();
         let provider = self
@@ -313,7 +310,7 @@ impl KernelRuntimeOwnedState {
         }
 
         for line in told {
-            self.record_internal_notice_for_agent(
+            self.record_notice_for_agent(
                 room,
                 None,
                 Some(agent),

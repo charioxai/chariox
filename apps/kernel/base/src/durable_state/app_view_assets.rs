@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Signed UI files for an App view, taken from the active release after it is
 //! re-verified against the owner's current publisher trust.
 use super::{app_active_release::ActiveReleaseError, DurableKernelStateStore};

@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 use crate::session::{unix_epoch_ms, RuntimeSession};
 use serde::{Deserialize, Serialize};
@@ -73,10 +72,8 @@ pub fn publish_session_runtime_projection(
     agent_runtime_projection: &AgentRuntimeProjectionStore,
     session: &RuntimeSession,
 ) -> bool {
-    // The agent projection takes what the Room projection agreed to, not a late copy's turns.
-    session_projection.update_then(session.clone(), |agreed| {
-        agent_runtime_projection.update_session(agreed)
-    })
+    agent_runtime_projection.update_session(session);
+    session_projection.update(session.clone())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 fn state(db: &Connection, a: &Admission) -> Result<(u64, gate::State)> {

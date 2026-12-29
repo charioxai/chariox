@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row 773: opens the owner question of a task that keeps working.
 //!
 //! The ledger keeps such a question (`agent_lifecycle::working_questions`) when

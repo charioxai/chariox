@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Session, attachment, and agent lifecycle mutations for owned runtime state.
 //!
 //! This module owns local state transitions that do not need provider I/O: session creation,
@@ -88,13 +85,12 @@ impl KernelRuntimeOwnedState {
         let mut agents = self.agent_store.get_session_agents(session_id);
         self.clear_focus_on_stopped_deadline_agents(session_id, &mut agents);
         session.set_agents(agents);
-        let tasks = self.durable_state_store.visible_agent_tasks(
-            session_id,
-            super::agent_task_projection::VISIBLE_FINISHED_TASKS,
-        )?;
-        let tasks_read = self.durable_state_store.last_read_order();
         session.set_agent_tasks(
-            tasks
+            self.durable_state_store
+                .visible_agent_tasks(
+                    session_id,
+                    super::agent_task_projection::VISIBLE_FINISHED_TASKS,
+                )?
                 .into_iter()
                 .map(|mut task| {
                     if let Some(wait) = self.task_usage_wait(&task) {
@@ -117,23 +113,17 @@ impl KernelRuntimeOwnedState {
                 .collect(),
         );
         session.set_queued_agent_messages(self.queued_agent_messages_of(session_id)?);
-        let messages_read = self.durable_state_store.last_read_order();
         // Person-card wakes (`owner_wait` / `interaction`) whose card is active in this Room are
         // already rendered by `active_interactions`; omit them from client-facing `agent_wakes` so
         // clients (such as Cloud's `agentBanners`) do not duplicate them as a "Waiting" row below
         // the card while keeping the durable wake row intact for lifecycle/cancellation.
-        let wakes = self.durable_state_store.agent_visible_wakes(
-            session_id,
-            None,
-            crate::session::unix_epoch_ms(),
-        )?;
-        let wakes_read = self.durable_state_store.last_read_order();
-        let visible_wakes = wakes
+        let visible_wakes = self
+            .durable_state_store
+            .agent_visible_wakes(session_id, None, crate::session::unix_epoch_ms())?
             .into_iter()
             .filter(|wake| !crate::runtime::pane_feed_stripes::wake_has_active_card(&session, wake))
             .collect();
         session.set_agent_wakes(visible_wakes);
-        session.set_agent_work_read_orders(tasks_read, messages_read, wakes_read);
         self.project_session_runtime_view(&mut session);
         Ok(session)
     }

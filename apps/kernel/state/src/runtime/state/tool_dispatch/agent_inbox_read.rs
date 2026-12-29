@@ -13,15 +13,6 @@ pub const PAYLOAD_LIMIT: usize = 16 * 1024;
 const SUMMARY_LIMIT: usize = 160;
 const READING_NOTICE: &str = "Each event says who sent it (source.relation) and what that means for you (guidance). Follow the guidance of each event.";
 
-/// Outcome of checking whether a `child_decision` inbox row is still open for its card and tenure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DecisionOpen {
-    Open,
-    Closed,
-    /// Durable holder lookup failed during the pre-recovery window: never expire, defer delivery.
-    Unknown,
-}
-
 /// One window of an event's payload: the whole payload when it fits, otherwise the next
 /// `PAYLOAD_LIMIT` bytes of its JSON text from `offset`.
 pub struct PayloadWindow {
@@ -166,7 +157,6 @@ impl KernelRuntimeState {
                 sequences: shown,
                 reader: turn,
             })?;
-            self.publish_messages_read(room, actor);
             if let Some(reader_task) = reader_task.as_deref() {
                 if !payment_approvals.is_empty() {
                     self.owned
@@ -186,24 +176,6 @@ impl KernelRuntimeState {
             "more": more,
             "events": events,
         }))
-    }
-
-    /// A message released, read, acknowledged or steered in leaves the Room's queue, which only a
-    /// snapshot shows: built when the published Room still lists one for this agent.
-    pub(crate) fn publish_messages_read(&self, room: &str, agent: &str) {
-        let listed = self
-            .owned
-            .session_projection
-            .get_shared(room)
-            .is_some_and(|published| {
-                published
-                    .queued_agent_messages()
-                    .iter()
-                    .any(|message| message.agent_id == agent)
-            });
-        if listed {
-            self.publish_task_change(room);
-        }
     }
 
     /// One event read by its sequence, whatever its state: the way to read a payload that did
@@ -233,7 +205,6 @@ impl KernelRuntimeState {
                 sequences: vec![sequence],
                 reader: turn,
             })?;
-            self.publish_messages_read(room, actor);
             if let Some(reader_task) = reader_task.as_deref() {
                 if event.payload["after_turn"] == true
                     && super::super::vault_use::is_vault_payment_decision(&event.source_id)
@@ -262,84 +233,37 @@ impl KernelRuntimeState {
     /// an answer (its asker stopped, withdrew it, or the kernel stopped), leaves this agent
     /// nothing to answer, so its event can be acknowledged or retired without waking the agent.
     pub fn decision_open(&self, room: &str, event: &InboxEvent) -> bool {
-        !matches!(
-            self.owned.decision_open_state(room, event),
-            DecisionOpen::Closed
-        )
-    }
-}
-
-impl crate::runtime::state::KernelRuntimeOwnedState {
-    pub(crate) fn decision_open_state(&self, room: &str, event: &InboxEvent) -> DecisionOpen {
         if !ledger::needs_answer(event) {
-            return DecisionOpen::Closed;
+            return false;
         }
         let Some(card) = event.payload["interaction_id"].as_str() else {
-            return DecisionOpen::Open;
+            return true;
         };
         let now_ms = crate::session::unix_epoch_ms();
-        if let Ok(Some(wake)) = self.durable_state_store.agent_wake(card) {
+        if let Ok(Some(wake)) = self.owned.durable_state_store.agent_wake(card) {
             if !matches!(wake.state.as_str(), "starting" | "running")
                 || wake.next_due_ms.is_some_and(|deadline| deadline <= now_ms)
             {
-                return DecisionOpen::Closed;
+                return false;
             }
         }
-        if let Some(pending) = self.pending_interactions.write().get(card) {
-            return if pending.holder == DecisionHolder::Agent(event.agent_id.clone())
-                && event.occurrence_id
-                    == crate::runtime::state::decision_holder::child_decision_occurrence(
-                        card,
-                        &event.agent_id,
-                        pending.holder_tenure,
-                    )
+        if let Some(pending) = self.owned.pending_interactions.write().get(card) {
+            return pending.holder == DecisionHolder::Agent(event.agent_id.clone())
                 && pending
                     .kernel_operation_deadline
-                    .is_none_or(|deadline| std::time::Instant::now() < deadline)
-            {
-                DecisionOpen::Open
-            } else {
-                DecisionOpen::Closed
-            };
+                    .is_none_or(|deadline| std::time::Instant::now() < deadline);
         }
-        let card_room = event.payload["room_id"].as_str().unwrap_or(room);
-        let active_in_session = self
+        self.owned
             .session_store
-            .get_session(card_room)
+            .get_session(room)
             .is_ok_and(|session| {
                 session
                     .active_interactions()
                     .iter()
                     .any(|open| open.id() == card)
-            });
-        if !active_in_session {
-            return DecisionOpen::Closed;
-        }
-        // Before `driver.recover` repopulates `pending_interactions` after a restart, still gate
-        // stale tenures and former holders against the durable holder record while preserving the
-        // current occurrence. A read error defers delivery instead of guessing open or closed.
-        match self.durable_state_store.decision_holder(card) {
-            Ok(Some(stored)) if stored.room_id == card_room && stored.tenure > 0 => {
-                if stored.holder_agent_id.as_deref() == Some(event.agent_id.as_str())
-                    && event.occurrence_id
-                        == crate::runtime::state::decision_holder::child_decision_occurrence(
-                            card,
-                            &event.agent_id,
-                            stored.tenure,
-                        )
-                {
-                    DecisionOpen::Open
-                } else {
-                    DecisionOpen::Closed
-                }
-            }
-            Ok(_) => DecisionOpen::Open,
-            Err(_) => DecisionOpen::Unknown,
-        }
+            })
     }
-}
 
-impl KernelRuntimeState {
     /// Who sent `event`, as far as the agent tree and the peer stamps tell.
     pub fn event_sender(
         &self,
@@ -604,9 +528,6 @@ impl KernelRuntimeState {
                     return Err(ledger::error("inbox acknowledgement returned no result"));
                 };
                 acknowledged = acked;
-                if !acknowledged.is_empty() {
-                    self.publish_messages_read(room, actor);
-                }
                 skipped.extend(unsettled.into_iter().map(|sequence| {
                     serde_json::json!({"sequence": sequence, "reason": "delivery_unsettled"})
                 }));
@@ -675,7 +596,6 @@ impl KernelRuntimeState {
         else {
             return Err(ledger::error("inbox acknowledgement returned no result"));
         };
-        self.publish_messages_read(room, actor);
         let mut result = serde_json::json!({"acknowledged": seq});
         if !handled && is_timer && acked.state == "acknowledged" {
             result["reason"] = plain_acked_timer_reason(&[seq]).into();

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! App view invocation and error helpers.
 //! Kernel-Chromium Room App Tabs have been removed; views run natively via
 //! `UserAppView` / `ClientAppView` and backend-served view actions.

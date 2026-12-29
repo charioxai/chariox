@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 #[path = "leased_project.rs"]
 mod leased_project;
@@ -330,8 +328,6 @@ impl SessionService {
             session.preserve_newer_attachment_membership(held);
         }
         session.purge_unsupported_workflow_publications();
-        // Whatever cards this copy holds are the stored ones from now on.
-        session.note_cards_changed();
         if !session.is_hidden() && !self.projects.contains_key(session.project_id()) {
             let name = self.unique_project_name(
                 session.owner_user_id(),

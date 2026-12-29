@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: MIT OR Apache-2.0
 import assert from "node:assert/strict"
 import test from "node:test"
 
@@ -1185,7 +1183,6 @@ test("row325 turn-less agent and room notices hydrate before turns in sequence o
       agent_id,
       source_attachment_id: null,
       kind: "notice" as const,
-      notice_kind: "error" as const,
       text,
       timestamp_ms,
     },
@@ -1286,7 +1283,7 @@ test("row325 turn-less agent and room notices hydrate before turns in sequence o
   assert.deepEqual(deferred.map((entry) => entry.entry_index), [3])
 })
 
-test("row 2174 / row 2950: session history transcript hydration keeps only error notices and hides internal/status notices", () => {
+test("row 2174: session history transcript hydration skips internal notices and preserves status/error notices", () => {
   const entries = hydrateSessionHistoryTranscriptEntries([
     pageEntry(1, "notice", "Attachment att-1 requested cancellation of active prompt p-1.", {
       notice_kind: "internal",
@@ -1302,6 +1299,7 @@ test("row 2174 / row 2950: session history transcript hydration keeps only error
   assert.deepEqual(
     entries.map((entry) => ({ role: entry.role, text: entry.text })),
     [
+      { role: "notice", text: "A message from agent-1 is waiting for worker, which you stopped." },
       { role: "notice", text: "Prompt dispatch failed after acknowledgement: timeout" },
     ],
   )

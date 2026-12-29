@@ -61,13 +61,6 @@ pub struct AdoptedDetail {
     pub provider_wakes: bool,
 }
 
-impl AdoptedDetail {
-    // An exited command is still the same command until its parent reaps it.
-    pub(super) fn same_process(&self) -> bool {
-        identity::stat(self.pid).is_some_and(|stat| stat.start_ticks == self.start_ticks)
-    }
-}
-
 /// A command the agent's tools started that the kernel can track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Background {
@@ -456,20 +449,14 @@ async fn ended(detail: &AdoptedDetail, stop: &AtomicBool) -> Option<Option<i32>>
         if stop.load(Ordering::Acquire) {
             return None;
         }
-        let current =
-            identity::stat(detail.pid).filter(|stat| stat.start_ticks == detail.start_ticks);
-        if current.is_none_or(|stat| stat.ended) {
+        if !identity::running(detail.pid, detail.start_ticks) {
             #[cfg(target_os = "macos")]
             if let Some(MacosExitEvent::Exited(Some(code))) =
                 notice.as_ref().map(read_macos_exit_event)
             {
                 return Some(Some(code));
             }
-            return Some(
-                current
-                    .and_then(|stat| stat.status)
-                    .map(identity::decode_status),
-            );
+            return Some(identity::exit_code(detail.pid, detail.start_ticks));
         }
         #[cfg(target_os = "linux")]
         if let Some(notice) = notice.as_ref() {
@@ -648,15 +635,10 @@ impl AdoptedProcessDriver {
     }
 
     /// Counts the wake among the ones being looked at; the flag ends the look.
-    fn list(&self, wake: &AgentWake) -> Option<Arc<AtomicBool>> {
-        let mut watching = self.lock();
-        let std::collections::hash_map::Entry::Vacant(slot) = watching.entry(wake.id.clone())
-        else {
-            return None;
-        };
+    fn list(&self, wake: &AgentWake) -> Arc<AtomicBool> {
         let stop = Arc::new(AtomicBool::new(false));
-        slot.insert(stop.clone());
-        Some(stop)
+        self.lock().insert(wake.id.clone(), stop.clone());
+        stop
     }
 
     /// Looks at the command of a listed wake until it ends.
@@ -666,17 +648,12 @@ impl AdoptedProcessDriver {
         wake: &AgentWake,
         detail: AdoptedDetail,
         stop: Arc<AtomicBool>,
-        observed_exit: Option<i32>,
     ) {
         let sink = self.sink.clone();
         let id = wake.id.clone();
         runtime.spawn(async move {
-            let exit_code = match observed_exit {
-                Some(code) => Some(code),
-                None => match ended(&detail, &stop).await {
-                    Some(code) => code,
-                    None => return,
-                },
+            let Some(exit_code) = ended(&detail, &stop).await else {
+                return;
             };
             if detail.provider_wakes {
                 // The provider reports its own task's end: its turn settles this wake unseen.
@@ -769,15 +746,12 @@ impl WakeDriver for AdoptedProcessDriver {
         })?;
         // Row 2019: the dead-man check may come right after the wake is confirmed, and takes a
         // running wake that is not listed for a lost one.
-        let Some(stop) = self.list(wake) else {
-            // Recovery may have claimed this command before arming finished.
-            return self.sink.verified(&wake.id);
-        };
+        let stop = self.list(wake);
         if let Err(error) = self.sink.verified(&wake.id) {
             self.lock().remove(&wake.id);
             return Err(error);
         }
-        self.watch(&runtime, wake, detail, stop, None);
+        self.watch(&runtime, wake, detail, stop);
         Ok(())
     }
 
@@ -792,41 +766,22 @@ impl WakeDriver for AdoptedProcessDriver {
     /// process is watched again; one that is gone ended while nobody looked, maybe after finishing
     /// its work (a deploy or a migration), so it is not reported as work to start again.
     fn recover(&self, wake: &AgentWake) -> Recovery {
-        let detail = match Self::detail(wake) {
-            Ok(detail) => detail,
-            Err(error) => return Recovery::Lost(format!("its identity is gone: {error}")),
-        };
-        if self.lock().contains_key(&wake.id) {
-            return Recovery::Reattached;
-        }
-        let current =
-            identity::stat(detail.pid).filter(|stat| stat.start_ticks == detail.start_ticks);
-        // Read a retained status in the same lookup that proved identity.
-        // Once the parent reaps the command a later read cannot recover it.
-        let observed_exit = match current {
-            Some(stat) if !stat.ended => None,
-            Some(stat) if stat.status.is_some() && wake.state != "cancelling" =>
-                stat.status.map(identity::decode_status),
-            // Give the provider its normal grace even if it already reaped
-            // its command. ended() also checks start time before reading status.
-            _ if detail.provider_wakes && wake.state == "running" => None,
-            _ => return Recovery::EndedUnwatched(format!(
-                "the command '{}' (PID {}) ended while the kernel was not watching and its exit is unknown",
-                wake.label, detail.pid)),
-        };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return Recovery::Unsupervised("no runtime was there to look at the command".into());
-        };
-        if let Some(stop) = self.list(wake) {
-            // A cancellation can settle this wake between the sweep's read
-            // and the claim. It must not leave a new look behind.
-            if !self.sink.awaits_occurrence(&wake.id) {
-                let _ = self.cancel(wake);
-                return Recovery::Reattached;
+        match Self::detail(wake) {
+            Ok(detail) if identity::running(detail.pid, detail.start_ticks) => {
+                let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                    return Recovery::Unsupervised(
+                        "no runtime was there to look at the command".into(),
+                    );
+                };
+                self.watch(&runtime, wake, detail, self.list(wake));
+                Recovery::Reattached
             }
-            self.watch(&runtime, wake, detail, stop, observed_exit);
+            Ok(_) => Recovery::EndedUnwatched(
+                "the command ended while the kernel was not watching and its exit is unknown"
+                    .into(),
+            ),
+            Err(error) => Recovery::Lost(format!("its identity is gone: {error}")),
         }
-        Recovery::Reattached
     }
 
     fn liveness(&self, wake: &AgentWake) -> Liveness {
@@ -869,12 +824,7 @@ impl KernelRuntimeState {
         let store = &self.owned.durable_state_store;
         let live = |wake: &&AgentWake| matches!(wake.state.as_str(), "starting" | "running");
         let wakes = store.agent_wakes(Some(&task.room_id), Some(&task.agent_id))?;
-        if let Some(wake) = wakes.iter().filter(live).find(|wake| {
-            wake.pid == Some(pid)
-                && (wake.kind != KIND
-                    || AdoptedProcessDriver::detail(wake)
-                        .is_ok_and(|detail| detail.pid == pid && detail.same_process()))
-        }) {
+        if let Some(wake) = wakes.iter().filter(live).find(|wake| wake.pid == Some(pid)) {
             return Ok(
                 serde_json::json!({"wake_id":wake.id,"registration_id":wake.registration_id,"pid":pid,"already_watching":true}),
             );

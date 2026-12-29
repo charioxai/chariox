@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Queue row 274: a Claude login reaches another machine only as the Vault setup token (carried by the
 //! launch). A native-only login cannot cross, so a spawn on another machine with one is refused before
 //! anything exists there, and the owner gets ONE card on this computer to create the setup token.
@@ -101,26 +98,14 @@ pub fn setup_token_refusal(label: &str, profile_id: &str, card_raised: bool) -> 
 
 impl KernelRuntimeState {
     /// The outcome of the sign-in a card started, as a notice to the requesting agent and its Room.
-    fn notify_claude_login_outcome(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        is_error: bool,
-        message: String,
-    ) {
-        let notice_kind = if is_error {
-            crate::history::RuntimeNoticeKind::Error
-        } else {
-            crate::history::RuntimeNoticeKind::Internal
-        };
-        self.owned.record_notice_for_agent_with_kind(
+    fn notify_claude_login_outcome(&self, session_id: &str, agent_id: &str, message: String) {
+        self.owned.record_notice_for_agent(
             session_id,
             None,
             Some(agent_id),
             self.owned
                 .attachment_store
                 .list_session_attachment_ids(session_id),
-            notice_kind,
             message,
         );
     }
@@ -256,7 +241,6 @@ impl KernelRuntimeState {
                     state.notify_claude_login_outcome(
                         &session_id,
                         &agent_id,
-                        true,
                         format!("Claude sign-in could not start for {profile_id}. Check that Claude is installed on this computer, then spawn the agent again to get the card back."),
                     );
                     return;
@@ -272,14 +256,14 @@ impl KernelRuntimeState {
                     None,
                 )
                 .await;
-            let succeeded = outcome
-                .is_ok_and(|state| state == crate::local::ProviderLoginProcessState::Succeeded);
-            let message = if succeeded {
+            let message = if outcome
+                .is_ok_and(|state| state == crate::local::ProviderLoginProcessState::Succeeded)
+            {
                 format!("Claude login created for {profile_id}; other machines can use it now. Spawn the agent again.")
             } else {
                 format!("Claude login for {profile_id} was not created; spawn the agent again to get the card back.")
             };
-            state.notify_claude_login_outcome(&session_id, &agent_id, !succeeded, message);
+            state.notify_claude_login_outcome(&session_id, &agent_id, message);
         });
         true
     }

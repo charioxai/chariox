@@ -477,7 +477,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
                 </header>
                 {collapsed ? null : visibleRows.map(({ row, hit }) => (
                   <Fragment key={personAgentKey(row)}>
-                    <AgentRow row={row} where={rowPlace(view.show, row)} chip={chip} active={personAgentKey(row) === selected} menuOpen={rowMenu !== null && personAgentKey(rowMenu.row) === personAgentKey(row)} now={waitClock} matchBelow={Boolean(hit)}
+                    <AgentRow row={row} where={rowPlace(view.show, row)} chip={chip} active={personAgentKey(row) === selected} menuOpen={rowMenu !== null && personAgentKey(rowMenu.row) === personAgentKey(row)} now={waitClock}
                       onMenu={anchorElement => { ensureAgentsPanelMoreStyles(); setRowMenu(current => current && personAgentKey(current.row) === personAgentKey(row) ? null : { row, anchor: anchorElement }) }}
                       onOpen={() => open(row, null)} />
                     {hit ? <ActionControl action="room.open"><NavRowButton className="agents-row-match" data-agent-match={personAgentKey(row)} onClick={() => open(row, hit)}>

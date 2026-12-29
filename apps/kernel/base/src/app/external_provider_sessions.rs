@@ -53,7 +53,6 @@ impl AttachedProviderTranscriptCursorKey {
 pub struct AttachedProviderTranscriptCursorStore {
     inner:
         Arc<RwLock<BTreeMap<AttachedProviderTranscriptCursorKey, ExternalProviderObservedCursor>>>,
-    observed_prompt_sequences: Arc<RwLock<BTreeMap<(String, String), u64>>>,
 }
 
 impl AttachedProviderTranscriptCursorStore {
@@ -77,25 +76,6 @@ impl AttachedProviderTranscriptCursorStore {
             .insert(key, cursor);
     }
 
-    pub fn observed_prompt_sequence(&self, session_id: &str, agent_id: &str) -> Option<u64> {
-        self.observed_prompt_sequences
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&(session_id.to_string(), agent_id.to_string()))
-            .copied()
-    }
-
-    pub fn record_observed_prompt_sequence(&self, session_id: &str, agent_id: &str, sequence: u64) {
-        let mut sequences = self
-            .observed_prompt_sequences
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = sequences
-            .entry((session_id.to_string(), agent_id.to_string()))
-            .or_insert(sequence);
-        *entry = (*entry).max(sequence);
-    }
-
     pub fn detach_session(&self, session_id: &str) -> usize {
         let mut cursors = self
             .inner
@@ -103,10 +83,6 @@ impl AttachedProviderTranscriptCursorStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let previous_len = cursors.len();
         cursors.retain(|key, _| key.session_id != session_id);
-        self.observed_prompt_sequences
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|(sid, _), _| sid != session_id);
         previous_len.saturating_sub(cursors.len())
     }
 
@@ -117,10 +93,6 @@ impl AttachedProviderTranscriptCursorStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let previous_len = cursors.len();
         cursors.retain(|key, _| key.session_id != session_id || key.agent_id != agent_id);
-        self.observed_prompt_sequences
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|(sid, aid), _| sid != session_id || aid != agent_id);
         previous_len.saturating_sub(cursors.len())
     }
 }

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! The owner binds one of their Vault entries to a credentialed destination or
 //! TCP/TLS endpoints an installation's signed manifest declares. Only the owner
 //! can: there is no agent tool for it, and the App sees an account's label,

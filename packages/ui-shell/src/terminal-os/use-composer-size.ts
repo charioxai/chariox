@@ -28,10 +28,10 @@ function fallbackBoxChrome(box: HTMLElement, attachments: boolean): number {
 function setOverlayExtra(box: HTMLElement, next: string): void {
   const shell = box.closest<HTMLElement>(".shell")
   if (!shell) return
-  const current = shell.style.getPropertyValue("--prompt-grown")
-  // --prompt-grown reaches only what inherits it (prototype-styles.ts). The token defaults to 0px in CSS; skip mutating .shell inline style until extra height is actually needed or cleared back to 0px.
+  const current = shell.style.getPropertyValue("--prompt-overlay-extra")
+  // The token defaults to 0px in CSS; skip mutating .shell inline style until extra height is actually needed or cleared back to 0px.
   if (current === next || (current === "" && next === "0px")) return
-  shell.style.setProperty("--prompt-grown", next)
+  shell.style.setProperty("--prompt-overlay-extra", next)
 }
 
 function syncResizeHandleAria(box: HTMLElement, visibleRows: number, maxRows: number): void {
@@ -88,9 +88,6 @@ export function useComposerSize(
   hasSkillChips = false,
   hasStorageNote = false,
   manualHeight: number | null = null,
-  // The Prompt bar's redraw count. The text is read from a ref, so a redraw React drops can show newer text than the count:
-  // React notes that redraw's dependencies without running the effect, and the redraw that stays must still measure.
-  drawn = 0,
 ): void {
   const measureRef = useRef<{
     element: HTMLTextAreaElement | null
@@ -328,5 +325,5 @@ export function useComposerSize(
         view.removeEventListener("resize", scheduleResize)
       },
     }
-  }, [composer, text, attachments, phone, expanded, hasSkillChips, hasStorageNote, manualHeight, drawn])
+  }, [composer, text, attachments, phone, expanded, hasSkillChips, hasStorageNote, manualHeight])
 }

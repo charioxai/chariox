@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Who waits for whose Cloud question: the kernel list and the metadata grants. A Cloud that needs
 //! 8 s answers the list (20 s) and never a grant (two tries of 6 s).
 

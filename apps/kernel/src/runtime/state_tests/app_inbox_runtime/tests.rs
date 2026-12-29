@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Regression for accepted work held through a native crash-loop quarantine.
 use super::*;
 #[allow(unused_imports)]

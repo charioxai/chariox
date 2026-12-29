@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! The contacts as they are read: kept in memory and made anew after a change, so a caller's name, a list or a search
 //! waits neither for the store nor for the phone's address book.
 use super::details::Item;

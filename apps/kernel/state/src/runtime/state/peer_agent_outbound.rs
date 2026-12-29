@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Peers across kernels, sending side: a room agent here messages, steers, cancels or spawns an
 //! ordinary agent of a room on another kernel of its owner. The receiving kernel decides with its
 //! own records (`peer_agent_inbound.rs`); this side names and stamps the caller and turns every

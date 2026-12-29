@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-09/MP-10/MP-11. Verify viewer placeholder intrinsic sizing while decoded image bytes are in transit.
 import assert from 'node:assert/strict'

@@ -1,11 +1,5 @@
 mod assessment_evidence;
 pub use assessment_evidence::AssessmentEvidence;
-mod task_recovery;
-pub use task_recovery::{
-    fit_task_recovery_context_to_budget, read_full_original_turn_guidance,
-    render_task_recovery_context, TaskRecoveryInput, CLAUDE_TASK_RECOVERY_RESERVE_BYTES,
-    TASK_RECOVERY_CLOSE, TASK_RECOVERY_OPEN,
-};
 // MP-08 / MP-10 / MP-11: identify only optional recreated-lease replay.
 pub const RECREATED_LEASE_CONTEXT_OPEN: &str = "<chariox_context_handoff>\nChariox reconstructed this bounded background from home history after worker lease recreation. The active user request is supplied separately.\n\n";
 pub const RECREATED_LEASE_CONTEXT_CLOSE: &str = "\n</chariox_context_handoff>";

@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 pub const AGENT_SPAWN_USAGE: &str = "agent spawn [alias] [model] [--provider <provider>] [--model <model>] [--effort <effort>|--variant <variant>] [--dir <directory>] [--worktree <directory> --branch <branch> [--base <ref>]] [--machine <machine-ref>|--kernel <kernel-ref>] [--slice off|new|new:headless|new:headed|<slice-ref>] [--account-profile <profile>] [--permission required|yolo] [--deadline <90s|30m|2h|1d>] [--room <room> [--kernel <kernel-ref>] [--no-follow]] [--command-id <id>] [--instructions <lasting-text>] [--task <first-prompt>]";
 
 use super::super::{MetaCommandDoc, MetaCommandPolicy};

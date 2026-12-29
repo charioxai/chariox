@@ -182,8 +182,6 @@ test("row 2512: entry without a sign-in (unknown auth_state) shows inline Sign i
   const removeOption = document.querySelector<HTMLButtonElement>('[data-account-action="remove"]')!
   await act(async () => { removeOption.click() })
   await settle()
-  assert.equal(document.querySelector("[data-remove-account] .settings-account-hint")?.textContent,
-    "Chariox deletes the sign-in and account folder it manages here. Linked folders and copies on other machines stay.")
   await act(async () => { document.querySelector<HTMLButtonElement>('[data-remove-account] .settings-account-remove')!.click() })
   await settle()
   assert.equal(

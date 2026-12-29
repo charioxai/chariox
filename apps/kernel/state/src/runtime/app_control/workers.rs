@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Bounded discovery of actual activated process owners. These weak projections
 //! never keep a process alive or grant an agent permission to invoke its tools.
 use super::AppControlService;

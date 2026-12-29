@@ -137,12 +137,16 @@ impl KernelRuntimeOwnedState {
             ) {
                 Ok(prepared) => dispatches.extend(prepared),
                 Err(error) => {
-                    self.record_error_notice(
+                    self.record_notice(
                         session_id,
                         None,
                         self.attachment_store
                             .list_session_attachment_ids(session_id),
-                        format!("Workflow could not resume a step: {error}"),
+                        format!(
+                            "Workflow run `{}` could not resume node prompt: {}",
+                            workflow_run.id(),
+                            error
+                        ),
                     );
                 }
             }

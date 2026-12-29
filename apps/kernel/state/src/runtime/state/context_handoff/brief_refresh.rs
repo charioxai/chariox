@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Brings an agent's handoff brief up to date before a dispatch carries the
 //! derived handoff. The update runs through the target run's official harness
 //! in a fresh, tool-free session that sees only the supplied text, and folds

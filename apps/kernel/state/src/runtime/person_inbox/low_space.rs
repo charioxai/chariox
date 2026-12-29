@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Disk pressure can prevent the very write that would warn the owner.
 //! Keep one notice in memory until a scan confirms recovery.
 use super::*;

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row 1216: a card the person has not answered outlives the call and the turn that raised it.
 //! It closes when the person answers, when it expires, or when its asker withdraws it or is
 //! removed, and its answer wakes the agent once.

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row762: unchanged reviewed bytes publish through authenticated MCP and ordinary owner approval.
 use super::permission_prompt::{insert_run_for_request, rpc};
 use super::skill_contract::skill_success_payload;

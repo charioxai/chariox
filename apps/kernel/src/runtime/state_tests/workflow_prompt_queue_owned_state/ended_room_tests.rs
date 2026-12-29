@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! A Room that ended must leave nothing behind that stops the kernel's saving.
 use super::dispatch_recovery_tests::blocked_entry;
 use super::*;

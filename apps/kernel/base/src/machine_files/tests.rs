@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08 / MP-09 / MP-10 / MP-11 (files r1): what Files does on a machine and between machines,
 //! from the transfer job a client or an agent starts to the bytes on the destination's disk. The
 //! source is either this machine or another one behind a link that drops requests and loses

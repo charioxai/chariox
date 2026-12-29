@@ -1265,11 +1265,11 @@ fn a_leased_unheld_credential_at_turn_end_change_while_held_reuses_the_interim_r
                 prompt_id: prompt.id().to_string(),
                 fallback_run_id: interim_run.id().to_string(),
                 keeps_native_session: false,
-                changes: vec![super::agent_settings_change::SettingChange::new(
-                    "model",
-                    "primary-model",
-                    "interim-model",
-                )],
+                changes: vec![super::agent_settings_change::SettingChange {
+                    field: "model",
+                    old: "primary-model".into(),
+                    new: "interim-model".into(),
+                }],
                 by: super::SettingsOrigin::Person,
             },
         );

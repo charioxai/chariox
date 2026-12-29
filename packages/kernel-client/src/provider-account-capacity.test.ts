@@ -2,7 +2,6 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import test from "node:test"
 
-import { compactLocalDateTime } from "./local-clock.js"
 import { providerAccountAdmissionBlocked, providerAccountCapacity, providerAccountCapacityResetLabel, providerAccountName, providerAccountStatusLabel } from "./provider-account-capacity.js"
 import type { ProviderAccountProfile, ProviderAccountUsageMeter } from "./kernel-types-provider.js"
 
@@ -173,7 +172,7 @@ test("inline status names only what stops an account, and healthy accounts have 
   const spend = { ...credits, meter_id: "spend", kind: "spend_limit" as const, observed_at_ms: at }
   const creditsBack = { ...spend, resets_at_ms: day - 86_400_000 }
   assert.equal(providerAccountStatusLabel(profile("codex", [weekly, creditsBack]), at), "usage limit until 21 Oct")
-  assert.equal(providerAccountCapacityResetLabel(profile("codex", [weekly, creditsBack]), at), `resets ${compactLocalDateTime(Date.parse("2026-10-21T06:13:00Z"))}`)
+  assert.equal(providerAccountCapacityResetLabel(profile("codex", [weekly, creditsBack]), at), "resets 2026-10-21 06:13 UTC")
   const creditsLater = { ...spend, resets_at_ms: day + 86_400_000 }
   assert.equal(providerAccountStatusLabel(profile("codex", [weekly, creditsLater]), at), "usage limit until 22 Oct")
   assert.equal(providerAccountStatusLabel(profile("codex", [weekly, spend]), at), "usage limit until 22 Oct")
@@ -216,7 +215,7 @@ test("first-party credit fallback and recovery reset apply to any fifth provider
   assert.equal(providerAccountAdmissionBlocked(fifthExhausted, nowMs), true)
   assert.equal(
     providerAccountCapacityResetLabel(fifthExhausted, nowMs),
-    `resets ${compactLocalDateTime(nowMs + 600_000)}`,
+    `resets ${new Date(nowMs + 600_000).toISOString().slice(0, 16).replace("T", " ")} UTC`,
   )
 })
 

@@ -159,7 +159,7 @@ impl DaemonApp {
             {
                 let recipients = self.attachments().list_session_attachment_ids(session_id);
                 for notice in notices {
-                    self.record_internal_notice(session_id, None, recipients.clone(), notice);
+                    self.record_notice(session_id, None, recipients.clone(), notice);
                 }
             }
         }
@@ -234,7 +234,7 @@ impl DaemonApp {
         let Some(index) = index else {
             let recipients = self.attachments().list_session_attachment_ids(session_id);
             for notice in notices {
-                self.record_internal_notice(session_id, None, recipients.clone(), notice);
+                self.record_notice(session_id, None, recipients.clone(), notice);
             }
             return Ok(None);
         };

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! A card change wakes the App event pump, whose pass carries the change to another
 //! machine. An idle kernel must run that pass at once, not at its next idle tick.
 use super::*;

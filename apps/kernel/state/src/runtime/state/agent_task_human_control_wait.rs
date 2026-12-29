@@ -104,7 +104,7 @@ impl KernelRuntimeState {
                     .insert(task.task_id.clone(), task.blocked_revision)
                     .is_none();
             if fresh {
-                self.owned.record_internal_notice_for_agent(
+                self.owned.record_notice_for_agent(
                     &task.room_id,
                     None,
                     Some(&task.agent_id),

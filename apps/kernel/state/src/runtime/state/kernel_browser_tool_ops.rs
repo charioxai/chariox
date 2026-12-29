@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08/MP-09/MP-10/MP-11: agent-only browser operations. They reach the host as parameters of the tool call;
 //! the terminal protocol keeps its commands.
 use super::kernel_browser_runtime::host_error;

@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use crate::app::provider_output_fanout::ProviderOutputFanout;
 use crate::app::{DaemonApp, HistoryEventContextResolver};
 use crate::history::{SessionHistoryEntry, SessionHistoryEntryKind};

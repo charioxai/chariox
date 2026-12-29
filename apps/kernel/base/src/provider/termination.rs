@@ -315,10 +315,9 @@ pub fn provider_exit_before_delivery_message(
 ) -> String {
     // An exit can be observed by the native writer and the output pump. Keep
     // the first definitive explanation rather than wrapping it again.
-    if let Some(diagnostic) = diagnostic.filter(|value| {
-        value.starts_with("Your message did not reach the agent:")
-            || value.starts_with("Provider exited before the prompt was delivered:")
-    }) {
+    if let Some(diagnostic) = diagnostic
+        .filter(|value| value.starts_with("Provider exited before the prompt was delivered:"))
+    {
         return diagnostic.to_string();
     }
     let detail = diagnostic
@@ -327,8 +326,8 @@ pub fn provider_exit_before_delivery_message(
         .map(|value| format!(" {value}"))
         .unwrap_or_default();
     format!(
-        "Your message did not reach the agent: {}. Send it again.{detail}",
-        termination.reason.trim_end_matches('.')
+        "Provider exited before the prompt was delivered: {}. Retry the prompt to start a new provider run.{detail}",
+        termination.reason
     )
 }
 
@@ -660,20 +659,6 @@ fn push_diagnostic_token(output: &mut String, token: &str, keep: fn(char) -> boo
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn row2950_pending_delivery_diagnostic_is_wrapped_only_once() {
-        let exit = super::ProviderRunTermination::process_exit(1, 42);
-        let text = super::provider_exit_before_delivery_message(&exit, Some("workspace trust"));
-        assert_eq!(text, "Your message did not reach the agent: provider process exited with status 1. Send it again. workspace trust");
-        let previous = "Provider exited before the prompt was delivered: status 1. Retry the prompt to start a new provider run.";
-        for diagnostic in [text.as_str(), previous] {
-            assert_eq!(
-                super::provider_exit_before_delivery_message(&exit, Some(diagnostic)),
-                diagnostic
-            );
-        }
-    }
-
     #[test]
     fn diagnostics_strip_terminal_sequences_before_redaction() {
         let input = "\u{1b}[2mstartup\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m \u{1b}]8;;https://example.com\u{1b}\\detail\u{1b}]8;;\u{7} api_\u{1b}[32mkey=secret";

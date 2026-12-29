@@ -49,9 +49,7 @@ export const agentsPanelMoreStyles = `
 .terminal-os .agents-cell-where > span { color: var(--ink); }
 .terminal-os .agents-where-machine { display: inline-flex !important; align-items: center; gap: var(--density-pad-block); }
 .terminal-os .agents-where-machine > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-/* A search line sits 2px into its row's bottom padding: the row gives that up, so their boxes never overlap, at rest or in a move. */
-.terminal-os .agents-item[data-match-below="true"] .agents-row.room-agent-row { padding-bottom: calc(var(--size-6) / 2 - var(--size-2)); }
-.terminal-os .agents-row-match { display: block; width: 100%; height: var(--size-20); margin: 0 0 var(--size-3); padding: 0 var(--size-8) 0 calc(var(--size-8) + var(--nav-compact-icon-size, var(--size-12)) + var(--size-4)); border: 0; background: transparent; color: var(--muted); font: inherit; text-align: left; cursor: var(--cursor-pointer); }
+.terminal-os .agents-row-match { display: block; width: 100%; height: var(--size-20); margin: -2px 0 var(--size-3); padding: 0 var(--size-8) 0 calc(var(--size-8) + var(--nav-compact-icon-size, var(--size-12)) + var(--size-4)); border: 0; background: transparent; color: var(--muted); font: inherit; text-align: left; cursor: var(--cursor-pointer); }
 .terminal-os .agents-panel[data-width="expanded"] .agents-row-match { display: none; }
 .terminal-os .agents-said-match mark { border-radius: calc(var(--density-pad-block) / 2); background: var(--accent-soft); color: var(--ink); }
 .terminal-os .agents-row-match:hover { color: var(--ink); }

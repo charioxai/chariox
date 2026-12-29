@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row 1915: pausing a goal and ending a meta agent's task stop the turns of agents on another
 //! machine although the window that sent those turns is gone. No worker answers here.
 use super::*;

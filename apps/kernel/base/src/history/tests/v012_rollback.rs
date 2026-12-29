@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! After going back to v0.1.2 a person's Rooms must still open: every line this kernel writes to
 //! a Room's history file is read here by a copy of the v0.1.2 structs.
 use super::super::{

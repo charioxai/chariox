@@ -1,6 +1,3 @@
-<!-- SPDX-FileCopyrightText: Chariox contributors -->
-<!-- SPDX-License-Identifier: AGPL-3.0-only -->
-
 # Prompt settings and injection
 
 Chariox-owned agent-directed instructions have stable Markdown template IDs and are materialized under

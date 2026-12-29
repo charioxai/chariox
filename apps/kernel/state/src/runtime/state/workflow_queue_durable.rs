@@ -101,7 +101,7 @@ impl KernelRuntimeOwnedState {
                 }
             }
             self.release_workflow_node_workspace_claim(session, run, &node_id);
-            self.record_internal_notice(
+            self.record_notice(
                 session,
                 None,
                 self.attachment_store.list_session_attachment_ids(session),

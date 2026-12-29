@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Local protocol-478 drill through the real router and kernel-private state.
 use super::*;

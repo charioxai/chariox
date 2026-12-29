@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row 1371: who the phone belongs to, their own numbers, who is on the other side of a call,
 //! and a bounded contacts summary for the supervising call agent.
 //!

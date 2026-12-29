@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: MIT OR Apache-2.0
-
 //! Descriptor-relative developer file I/O. Resolves ancestor symlinks of
 //! caller-named roots once, then never follows the named target or any
 //! descendant, and rejects special/hard-linked files. No package entry is

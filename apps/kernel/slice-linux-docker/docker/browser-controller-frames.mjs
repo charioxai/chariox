@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 import {BrowserActionError, assertNotCancelled, raceNotCancelled} from './browser-controller-actions.mjs';
 import { BrowserSnapshotError, captureBrowserSnapshot } from "./browser-controller-snapshot.mjs";
 import { expectDetach } from "./kernel-browser-state-signal.mjs";

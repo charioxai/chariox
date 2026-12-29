@@ -184,13 +184,7 @@ fn node_liveness(
     }) {
         liveness.waiting_on = None;
     }
-    let quiet_long_tool = liveness.waiting_on.as_ref().is_some_and(|on| {
-        on.kind == AgentWaitKind::Tool
-            && liveness
-                .last_activity_at_ms
-                .is_some_and(|at| now_ms.saturating_sub(at) >= TREE_TOOL_AFTER_MS)
-    });
-    if !liveness.stalled && !quiet_long_tool {
+    if !liveness.stalled {
         liveness.last_activity_at_ms = None;
     }
     (!liveness.is_quiet()).then_some(liveness)
@@ -654,19 +648,6 @@ mod tests {
             (AgentWaitKind::Tool, "Bash", now - 20 * 60_000)
         );
         assert_eq!(node_liveness(tool(now - 5_000)), None);
-
-        // Row 2820: a quiet long-running command keeps `last_activity_at_ms` so the agent list and
-        // Room still show how long it has been quiet (including after "Keep waiting" silences the
-        // repeated notice), while an actively streaming command strips it to avoid tree churn.
-        let mut quiet = tool(now - 20 * 60_000);
-        quiet.last_activity_at_ms = Some(now - 16 * 60_000);
-        assert_eq!(
-            node_liveness(quiet).unwrap().last_activity_at_ms,
-            Some(now - 16 * 60_000)
-        );
-        let mut streaming = tool(now - 20 * 60_000);
-        streaming.last_activity_at_ms = Some(now - 5_000);
-        assert_eq!(node_liveness(streaming).unwrap().last_activity_at_ms, None);
     }
 
     // W4: a card names its title, never its fields; one an agent holds is named as that agent's.
@@ -773,7 +754,7 @@ mod tests {
         let mut liveness = activity["root"].liveness.clone();
         assert_eq!(
             liveness.waiting_on.as_ref().unwrap().kind,
-            AgentWaitKind::SubAgent
+            AgentWaitKind::Source
         );
 
         liveness.hide_children(|child| child.room_id != "private");

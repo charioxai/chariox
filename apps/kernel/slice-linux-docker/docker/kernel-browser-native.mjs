@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 import {captureDocumentOwner} from './browser-controller-frames.mjs';
 import {resumeAfterCapturePresentation} from './browser-capture-presentation.mjs';
 import {displayGeometry as geometry} from './kernel-browser-geometry.mjs';

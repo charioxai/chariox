@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Protocol 1025 through the relay entry points: `handle_relay_subscribe` for the `ui_surface` scope, the four
 //! requests through `handle_daemon_request`, unsubscribe and a lost connection ending the surface, and the
 //! direct socket refusing all of it.
@@ -465,6 +462,16 @@ async fn rejected_register_decode_reports_outdated_open_screen() {
         .await
         .unwrap();
 
+    // An older page sends a field removed from UiActionDeclaration (`effect`), so JSON decode fails.
+    let mut outdated_register = register("sub-old-decode");
+    outdated_register["RegisterUiSurface"]["registrations"][0]["effect"] = json!("navigate");
+    let code = rig
+        .request(caller, &keys, outdated_register)
+        .await
+        .expect_err("outdated RegisterUiSurface must fail");
+    assert_eq!(code, "invalid_request");
+
+    // Agents targeting that open client see UI_CLIENT_OUTDATED instead of UI_CLIENT_NOT_OPEN.
     let audience = crate::runtime::ui_surface::UiAudience {
         origin: Some(&crate::runtime::ui_surface::UiClient {
             id: "client-alice".into(),
@@ -472,44 +479,16 @@ async fn rejected_register_decode_reports_outdated_open_screen() {
         }),
         person: &|person: &str| person == "alice",
     };
-    // A rejected field tells us why decoding failed, but not which side is older.
-    let mut request = register("sub-old-decode");
-    request["RegisterUiSurface"]["registrations"][0]["effect"] = json!("navigate");
-    for page in [None, Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION - 1)] {
-        if let Some(number) = page {
-            request["RegisterUiSurface"]["state"]["page_protocol"] = json!(number);
-        }
-        let code = rig
-            .request(caller.clone(), &keys, request.clone())
-            .await
-            .expect_err("outdated RegisterUiSurface must fail");
-        assert_eq!(code, "invalid_request");
-
-        let refusal = rig
-            .surfaces()
-            .resolve(&crate::runtime::ui_surface::UiTarget::default(), &audience)
-            .unwrap_err();
-        assert_eq!(refusal.code, "UI_CLIENT_OUTDATED", "{}", refusal.message);
-        let listed = rig.surfaces().clients(&audience);
-        assert!(
-            listed[0]["mismatch"]
-                .as_str()
-                .is_some_and(|s| s.contains("effect")),
-            "{listed}"
-        );
-        let message = refusal.message.to_ascii_lowercase();
-        if page.is_some() {
-            assert!(message.contains("older web version"), "{message}");
-            assert!(message.contains("reload the page"), "{message}");
-            assert_eq!(listed[0]["action_required"], json!("reload_page"));
-        } else {
-            assert!(message.contains("different versions"), "{message}");
-            assert!(!message.contains("older"), "{message}");
-            assert!(!message.contains("reload"), "{message}");
-            assert!(!message.contains("update this machine"), "{message}");
-            assert_eq!(listed[0].get("action_required"), Some(&Value::Null));
-        }
-    }
+    let refusal = rig
+        .surfaces()
+        .resolve(&crate::runtime::ui_surface::UiTarget::default(), &audience)
+        .unwrap_err();
+    assert_eq!(refusal.code, "UI_CLIENT_OUTDATED", "{}", refusal.message);
+    assert!(
+        refusal.message.contains("older web version") && refusal.message.contains("effect"),
+        "{}",
+        refusal.message
+    );
 
     rig.router.runtime_state().shutdown_cleanup().await.unwrap();
 }

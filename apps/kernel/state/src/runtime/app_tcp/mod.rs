@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Generic permissioned outbound TCP/TLS connections, DNS lookups (MX/SRV/TXT),
 //! and Vault-backed App account secret injection for v2 Node Apps
 //! (`brokerContract: "1.2.0"`, `capabilities.tcp`).

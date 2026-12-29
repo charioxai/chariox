@@ -297,7 +297,6 @@ impl WakeSink {
         };
         // A replay or an occurrence after the end changes nothing.
         if let Some(changed) = changed.first() {
-            self.state.record_owner_cancelled_wait_if_closed(changed);
             self.state.wake_notice(
                 changed,
                 format!("Wake '{}': {}", changed.label, changed.summary),

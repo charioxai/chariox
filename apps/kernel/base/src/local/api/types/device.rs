@@ -549,7 +549,7 @@ pub enum DeviceResult {
     },
     /// The device screen-lock state after the command.
     Lock {
-        lock: Box<LockState>,
+        lock: LockState,
     },
     Airplane {
         airplane: AirplaneState,
@@ -939,13 +939,6 @@ pub struct LockState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockTalkAgent {
-    /// A remote default follows a changed mark. It is not a selection by the person.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub follows_default: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kernel_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
     pub session_id: String,
     pub agent_id: String,
 }
@@ -1001,9 +994,6 @@ pub enum LockTalkState {
     NoSpeechModel,
     /// There is no agent to talk to.
     NoAgent,
-    RemoteUnreachable,
-    RemoteOlder,
-    DeliveryUncertain,
     /// The person has not turned talking while locked on.
     TurnedOff,
     /// The person has not recorded their voice, so nobody can be told from them.

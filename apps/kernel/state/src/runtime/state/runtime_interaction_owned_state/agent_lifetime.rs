@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Agent decisions belong to their emitting turn or live provider run.
 use super::*;
 
@@ -660,7 +657,7 @@ impl KernelRuntimeOwnedState {
         self.person_inbox_changes.record_change();
         if self.session_store.get_session(&pending.session_id).is_ok() {
             if !handing_over {
-                self.record_internal_notice_for_agent(
+                self.record_notice_for_agent(
                     &pending.session_id,
                     None,
                     pending.agent_lifetime.as_ref().map(|l| l.agent_id.as_str()),

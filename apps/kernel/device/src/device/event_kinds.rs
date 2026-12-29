@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! What a machine's device services tell the kernel by themselves: events an agent or a workflow
 //! can follow, and the conditions the person is told about. Plain values, on every system.
 

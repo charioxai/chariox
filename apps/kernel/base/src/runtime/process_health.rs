@@ -77,25 +77,6 @@ pub fn process_running(pid: u32) -> bool {
     resident_set_bytes_for_pid(pid).is_some()
 }
 
-/// True only when the OS confirms `pid` no longer exists (`ESRCH`). `EPERM` means the process is
-/// still running under another credential, and invalid PIDs or other errors stay unconfirmed.
-#[cfg(unix)]
-pub fn process_confirmed_exited(pid: u32) -> bool {
-    let Some(pid) = signal_pid(pid) else {
-        return false;
-    };
-    let result = unsafe { libc::kill(pid, 0) };
-    if result == 0 {
-        return false;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-}
-
-#[cfg(not(unix))]
-pub fn process_confirmed_exited(_pid: u32) -> bool {
-    false
-}
-
 /// Ends `pid`, a child of this kernel its caller has not reaped, with all it
 /// started: its run on Linux, its run's process group on macOS (where `pid`
 /// leads it). Whether its run was ended.
@@ -163,17 +144,4 @@ fn rusage_maxrss_to_bytes(max_rss: u64) -> u64 {
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
 fn rusage_maxrss_to_bytes(max_rss: u64) -> u64 {
     max_rss.saturating_mul(1024)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::process_confirmed_exited;
-
-    #[test]
-    fn row2882_process_confirmed_exited_rejects_live_and_invalid_pids() {
-        assert!(!process_confirmed_exited(std::process::id()));
-        assert!(!process_confirmed_exited(0));
-        assert!(!process_confirmed_exited(1));
-        assert!(!process_confirmed_exited(u32::MAX));
-    }
 }

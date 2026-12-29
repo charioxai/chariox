@@ -55,46 +55,6 @@ impl CommandRouter {
         let config = self.config_projection.snapshot();
         crate::runtime::cloud_relay_authorization::relay_caller_acts_for_owner(&config, caller)
     }
-
-    /// Record the newest valid IANA time zone when sent by the owner's own terminal
-    /// (never a guest/collaborator, never an agent or external grant).
-    pub(crate) fn maybe_record_owner_time_zone(
-        &self,
-        command: &KernelCommand,
-        raw_time_zone: Option<&str>,
-    ) {
-        let Some(raw) = raw_time_zone else {
-            return;
-        };
-        if command.external_grant_id().is_some()
-            || command.is_from_an_agent()
-            || !command.is_terminal_caller()
-        {
-            return;
-        }
-        let is_owner_terminal = match command.caller.caller_kind {
-            KernelCallerKind::LocalClient => {
-                matches!(
-                    command.source,
-                    KernelCommandSource::LocalCli | KernelCommandSource::LocalIpc
-                ) && command
-                    .caller
-                    .user_id
-                    .as_deref()
-                    .is_none_or(|user| self.runtime_state.acts_for_kernel_owner(user))
-            }
-            KernelCallerKind::RemoteClient => {
-                command.source == KernelCommandSource::RelayClient
-                    && self.relay_caller_acts_for_owner(&command.caller)
-            }
-            KernelCallerKind::Metaagent
-            | KernelCallerKind::RemoteKernel
-            | KernelCallerKind::HostedService => false,
-        };
-        if is_owner_terminal {
-            self.runtime_state.owned.record_owner_time_zone(raw);
-        }
-    }
 }
 
 /// What a collaborator's Room client sends without a session scope; each carries its own

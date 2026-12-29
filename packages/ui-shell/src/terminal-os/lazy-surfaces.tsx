@@ -16,7 +16,6 @@ import { loadFilesBrowser } from "./programs/files/files-browser-view.js"
 import { loadNewRoomDialog } from "./new-room-dialog.js"
 import { Overlay } from "./overlay.js"
 import { loadPhoneModelSheet } from "./phone-model-sheet-lazy.js"
-import { loadScreenshotCapture } from "../platform/prompt-capture.js"
 
 /**
  * A surface the person opens (an overview, a popover) whose code loads on its first open: nothing while it loads; when the download
@@ -203,32 +202,10 @@ export const OptionChooser = optionChooser.Surface
 export const LazyOwnerViewIndicator = ownerViewIndicator.Surface
 export const loadOwnerViewIndicator = ownerViewIndicator.load
 
-type PromptAttachmentTilesProps = ComponentProps<typeof import("./prompt-attachment-tiles-view.js")["PromptAttachmentTilesView"]>
-type PromptWorkspaceEditorProps = ComponentProps<typeof import("./prompt-workspace-editor.js")["PromptWorkspaceEditor"]>
-type ProviderUsageMenuProps = ComponentProps<typeof import("./provider-usage-menu.js")["ProviderUsageMenu"]>
-type StopConfirmationDialogProps = ComponentProps<typeof import("./stop-confirmation-dialog.js")["StopConfirmationDialog"]>
-type WindowCloseConfirmationProps = ComponentProps<typeof import("./window-close-confirmation.js")["WindowCloseConfirmation"]>
-type FloatingUndoToastProps = ComponentProps<typeof import("./floating-undo-toast.js")["FloatingUndoToast"]>
-type PromptPlusMenuProps = ComponentProps<typeof import("./prompt-plus-menu.js")["PromptPlusMenu"]>
-const promptAttachmentTiles = openedSurface("prompt-attachment-tiles.load", () => import("./prompt-attachment-tiles-view.js"), (module, props: PromptAttachmentTilesProps) => <module.PromptAttachmentTilesView {...props} />, () => null)
-const promptWorkspaceEditor = openedSurface("prompt-workspace-editor.load", () => import("./prompt-workspace-editor.js"), (module, props: PromptWorkspaceEditorProps) => <module.PromptWorkspaceEditor {...props} />, props => failedOverlay("Workspace", props.cancel))
-const providerUsageMenu = openedSurface("provider-usage-menu.load", () => import("./provider-usage-menu.js"), (module, props: ProviderUsageMenuProps) => <module.ProviderUsageMenu {...props} />, props => failedOverlay(`${props.group.label} usage`, props.onClose), props => <DismissWhileLoading anchor={props.anchor} onClose={props.onClose} />)
-const stopConfirmationDialog = openedSurface("stop-confirmation.load", () => import("./stop-confirmation-dialog.js"), (module, props: StopConfirmationDialogProps) => <module.StopConfirmationDialog {...props} />, props => failedOverlay("Stop agent", props.onCancel))
-const windowCloseConfirmation = openedSurface("window-close-confirmation.load", () => import("./window-close-confirmation.js"), (module, props: WindowCloseConfirmationProps) => <module.WindowCloseConfirmation {...props} />, props => failedOverlay("Close window", props.onCancel))
-const floatingUndoToast = openedSurface("floating-undo-toast.load", () => import("./floating-undo-toast.js"), (module, props: FloatingUndoToastProps) => <module.FloatingUndoToast {...props} />, () => null)
-const promptPlusMenu = openedSurface("prompt-plus-menu.load", () => import("./prompt-plus-menu.js"), (module, props: PromptPlusMenuProps) => <module.PromptPlusMenu {...props} />, props => failedOverlay("Add to the prompt", props.onClose), props => <DismissWhileLoading anchor={props.anchor} onClose={props.onClose} />)
-export const PromptAttachmentTiles = promptAttachmentTiles.Surface
-export const PromptWorkspaceEditor = promptWorkspaceEditor.Surface
-export const ProviderUsageMenu = providerUsageMenu.Surface
-export const StopConfirmationDialog = stopConfirmationDialog.Surface
-export const WindowCloseConfirmation = windowCloseConfirmation.Surface
-export const LazyFloatingUndoToast = floatingUndoToast.Surface
-export const PromptPlusMenu = promptPlusMenu.Surface
-
-const roomSurfaceLoaders: readonly (() => Promise<unknown>)[] = [roomWindow.load, roomWork.load, interactionCards.load, offerNotices.load, usageLimitStripe.load, noticeRow.load, loadMarkdownLibrary, promptAttachmentTiles.load, promptWorkspaceEditor.load, stopConfirmationDialog.load, promptPlusMenu.load]
+const roomSurfaceLoaders: readonly (() => Promise<unknown>)[] = [roomWindow.load, roomWork.load, interactionCards.load, offerNotices.load, usageLimitStripe.load, noticeRow.load, loadMarkdownLibrary]
 // Loaded in the very first background wave after first paint so call screen + hang-up, lock screen, Talk, and press-to-talk notices are ready before they are needed.
 const priorityPrefetchLoaders: readonly (() => Promise<unknown>)[] = [incomingCallSurface.load, deviceLockScreen.load, promptVoiceConversation.load, promptSound.load, deviceTalkNotice.load]
-const prefetchLoaders: readonly (() => Promise<unknown>)[] = [interactionCards.load, offerNotices.load, usageLimitStripe.load, noticeRow.load, loadNotificationCenter, loadNotificationBanners, agentTriggerMenu.load, roomContentsFlyout.load, modelChooser.load, variantChooser.load, kernelChooser.load, optionChooser.load, ownerViewIndicator.load, deskOverview.load, paneFind.load, dictationMenu.load, tabArrangement.load, roomWindows.load, roomWindow.load, workflowWindows.load, shortcutHelp.load, loadCarriedPane, appsLauncher.load, roomWork.load, roomExtensions.load, filesRoomView.load, loadFilesBrowser, loadNewRoomDialog, roomAgentMenu.load, promptNotificationSourceMenu.load, loadPhoneModelSheet, skillPickerMenu.load, settingRefusalNotice.load, promptOptionsMenu.load, loadMarkdownLibrary, promptAttachmentTiles.load, promptWorkspaceEditor.load, providerUsageMenu.load, stopConfirmationDialog.load, windowCloseConfirmation.load, floatingUndoToast.load, promptPlusMenu.load, loadScreenshotCapture]
+const prefetchLoaders: readonly (() => Promise<unknown>)[] = [interactionCards.load, offerNotices.load, usageLimitStripe.load, noticeRow.load, loadNotificationCenter, loadNotificationBanners, agentTriggerMenu.load, roomContentsFlyout.load, modelChooser.load, variantChooser.load, kernelChooser.load, optionChooser.load, ownerViewIndicator.load, deskOverview.load, paneFind.load, dictationMenu.load, tabArrangement.load, roomWindows.load, roomWindow.load, workflowWindows.load, shortcutHelp.load, loadCarriedPane, appsLauncher.load, roomWork.load, roomExtensions.load, filesRoomView.load, loadFilesBrowser, loadNewRoomDialog, roomAgentMenu.load, promptNotificationSourceMenu.load, loadPhoneModelSheet, skillPickerMenu.load, settingRefusalNotice.load, promptOptionsMenu.load, loadMarkdownLibrary]
 let roomSurfacesPrefetched = false
 
 /** Starts the Room stripe and markdown chunks immediately when a Room opens or warms, so stripes never pop in behind history waiting for browser idle. */

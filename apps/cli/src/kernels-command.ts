@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 import { LocalIpcError, type LocalIpcClient as KernelClient } from "@chariox/kernel-client/ipc"
 import type { KernelTarget } from "@chariox/kernel-client/kernel-transport-requests"
 import { CommandFailure, ONE_OFF_COMMAND_HINT, exitCodeFor, familyUsageOf, guideText, helpOf, parseArguments, usageOf, wantsHelp } from "./agent-command-table.js"

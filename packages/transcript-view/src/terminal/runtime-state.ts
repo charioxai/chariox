@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: MIT OR Apache-2.0
 import type { ProviderTranscriptRole } from "@chariox/kernel-client/transcript-kind-role"
 import type { TerminalPromptAttachmentView } from "./prompt-attachment-state.js"
 

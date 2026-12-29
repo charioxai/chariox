@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { LOCAL_DAEMON_PROTOCOL_VERSION } from "@chariox/kernel-client/kernel-types"
 import { uiSurfaceSentinel, type KernelEventRecord, type KernelId, type KernelLink } from "../platform/kernel-link.js"
 import { shareKernelLinks } from "../platform/shared-kernel-links.js"
 import { createUiSurfaceHub, UiActionFailure, type UiCall, type UiSurfaceHost } from "./ui-surface-hub.js"
@@ -44,24 +43,7 @@ test("registers on the UI surface subscription with the client's identity, decla
   hub.retain(kernelId)
   await settle()
   const [registration] = ofKind(sent, "RegisterUiSurface")
-  assert.deepEqual(registration, { subscription_request_id: "sub-1", name: "Mac · Chrome", kind: "desktop", registrations: [{ name: "app.open" }], state: { focused_at_ms: 5, page_protocol: LOCAL_DAEMON_PROTOCOL_VERSION } })
-  hub.close()
-})
-
-test("row 2572: an older kernel can ignore page_protocol and still use the same action list", async () => {
-  const { link, sent, push } = fakeLink()
-  const hub = createUiSurfaceHub({
-    openLink: () => link, identity,
-    host: { declarations: async () => [{ name: "app.open" }], run: async () => ({ opened: true }) },
-  })
-  hub.retain(kernelId, LOCAL_DAEMON_PROTOCOL_VERSION - 1)
-  await settle()
-  const [registration] = ofKind(sent, "RegisterUiSurface")
-  assert.deepEqual(registration?.state, { page_protocol: LOCAL_DAEMON_PROTOCOL_VERSION })
-  assert.deepEqual(registration?.registrations, [{ name: "app.open" }])
-  push(requested("uis-1", "uic-1"))
-  await settle()
-  assert.equal(ofKind(sent, "AnswerUiAction")[0]?.ok, true)
+  assert.deepEqual(registration, { subscription_request_id: "sub-1", name: "Mac · Chrome", kind: "desktop", registrations: [{ name: "app.open" }], state: { focused_at_ms: 5 } })
   hub.close()
 })
 

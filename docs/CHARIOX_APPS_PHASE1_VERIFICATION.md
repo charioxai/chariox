@@ -1,6 +1,3 @@
-<!-- SPDX-FileCopyrightText: Chariox contributors -->
-<!-- SPDX-License-Identifier: AGPL-3.0-only -->
-
 # Chariox Apps Phase 1 verification ledger — X6 (2026-10-03)
 
 This consolidation replaces closed interim [#710](https://github.com/charioxai/chariox/pull/710), which stopped at candidate g. It reconciles the lead ledger through **2026-10-03 23:10 CEST**, X5 at 17:00, the candidate n restart runbook, and 84 supplied task REPORT.md files, then refreshes landed PR metadata against main through #709 at 2026-10-03 21:25:29Z. Source receipts and the per-row reconciliation are indexed in `/w/evidence/ledger-x6/`. Mac results below are lead-relayed receipts; this documentation task did not rerun them or inspect the live Mac.

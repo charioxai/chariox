@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use crate::app::{DaemonApp, PromptActivityStore};
 use crate::error::DaemonError;
 use crate::provider::{
@@ -967,7 +965,11 @@ impl<'a> ProviderOutputPumpContext<'a> {
         self.app
             .update_provider_run_projection(provider_run.clone());
         let terminal_sink = ProviderOutputFanout::new(self.app);
-        let notice_kind = crate::history::RuntimeNoticeKind::Error;
+        let notice_kind = if poll_result.terminal_failure.is_some() {
+            crate::history::RuntimeNoticeKind::Error
+        } else {
+            crate::history::RuntimeNoticeKind::Status
+        };
         for notice in &poll_result.notices {
             terminal_sink.record_notice_with_kind(
                 session_id,

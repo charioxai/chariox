@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: explicit owner disposition and visible failure.
 use super::*;
 use crate::durable_state::agent_lifecycle::{
@@ -255,7 +252,10 @@ impl KernelRuntimeState {
             self.owned
                 .attachment_store
                 .list_session_attachment_ids(&task.room_id),
-            format!("Could not apply your choice: {error}. Check the latest card and try again."),
+            format!(
+                "Owner action failed for agent {}: {error}. Check its latest card and try again.",
+                task.agent_id
+            ),
         );
         self.owned
             .terminal_stream

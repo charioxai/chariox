@@ -85,7 +85,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .app
             .attachments
             .list_session_attachment_ids(&dispatch.session_id);
-        self.app.record_internal_notice(
+        self.app.record_notice(
             &dispatch.session_id,
             Some(&dispatch.provider_run_id),
             recipients,

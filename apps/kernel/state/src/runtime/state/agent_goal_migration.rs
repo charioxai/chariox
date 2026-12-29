@@ -60,7 +60,7 @@ impl KernelRuntimeState {
                 }
                 self.owned.durable_state_store.append_event("goal.legacy_adoption_offered", Some(run.id().into()),
                     serde_json::json!({"room_id":session.id(),"owner_user_id":session.owner_user_id(),"legacy_run_id":run.id(),"requires_owner_objective":true}))?;
-                self.owned.record_internal_notice_for_agent(session.id(), None, None,
+                self.owned.record_notice_for_agent(session.id(), None, None,
                     self.owned.attachment_store.list_session_attachment_ids(session.id()),
                     format!("Legacy planner/worker/reviewer invocation {} keeps draining. To adopt it as a goal, focus its entry agent and enter /goal adopt {} <owner-confirmed objective>. No node is relaunched; completed/cancelled runs remain terminal.",run.id(),run.id()));
             }

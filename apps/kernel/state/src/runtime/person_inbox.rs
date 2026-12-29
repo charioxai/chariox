@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! The person's Inbox on this kernel (docs/NOTIFICATION_CENTER_PLAN.md sections 4 and 17):
 //! every card for the owner, from every Room, assistant, App, or kernel service on this kernel.
 //! A needs-you card is the pending interaction itself, so it closes everywhere when answered

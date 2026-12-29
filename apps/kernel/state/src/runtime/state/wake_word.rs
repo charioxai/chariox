@@ -239,12 +239,7 @@ impl KernelRuntimeState {
                 continue;
             };
 
-            if self.talk_sessions.is_none()
-                && matches!(
-                    self.talk_focus(&owner),
-                    super::press_to_talk::TalkFocus::None
-                )
-            {
+            let Some(agent) = self.talk_agent(&owner) else {
                 device.set_hey_phone_status(Some(WakePauseReason::NoAgent.message().to_owned()));
                 tokio::select! {
                     changed = hey_phone.changed() => if changed.is_err() { return; },
@@ -252,7 +247,7 @@ impl KernelRuntimeState {
                     () = tokio::time::sleep(PAUSE_RECHECK) => {}
                 }
                 continue;
-            }
+            };
 
             let monitor = DeviceWakeSourceMonitor {
                 device: Arc::clone(&device),
@@ -406,16 +401,14 @@ impl KernelRuntimeState {
                 }
             }
 
-            // The page can change focus while the wake listener waits.
-            let agent = self.talk_focus(&owner);
-            let name = self.prepare_talk(&agent);
             // Light the physical panel the same way double press does and show the listening page
             // immediately while staying locked.
             device.wake_talk_screen();
             device.show_talk(Some(LockTalk {
-                agent: name.to_owned(),
+                agent: agent.name.clone(),
                 ..LockTalk::new(LockTalkState::Listening)
             }));
+            self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
             let _read_aloud_pause = self.voice_conversations().suspend_read_aloud(&owner);
             let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
             let mut finish_tx = Some(finish_tx);
@@ -436,7 +429,7 @@ impl KernelRuntimeState {
                 Some(Arc::new(PrefixedVoiceCheck::new(trigger_pcm, inner))
                     as Arc<dyn CallerVoiceCheck>);
             let listen = self.listen_on_lock_screen_from(
-                name,
+                &agent.name,
                 stream,
                 sentence_voice,
                 room_noise_floor_dbfs,
@@ -513,7 +506,7 @@ impl KernelRuntimeState {
                     let reading_started = Instant::now();
                     let mut clear_on_unlock = device.subscribe_lock_changes();
                     match run_post_wake(
-                        self.answer_spoken(&owner, &agent, heard.words, true),
+                        self.answer_aloud(&owner, &agent, heard.words),
                         self.call_opens(),
                         &mut presses,
                         &mut talk_stops,
@@ -560,7 +553,7 @@ impl KernelRuntimeState {
                     match run_post_wake(
                         self.speak_locked_status_aloud(
                             &owner,
-                            name,
+                            &agent,
                             &heard.words,
                             LockTalkState::AnotherVoice,
                             notice,
@@ -589,7 +582,7 @@ impl KernelRuntimeState {
                     match run_post_wake(
                         self.speak_locked_status_aloud(
                             &owner,
-                            name,
+                            &agent,
                             &heard.words,
                             LockTalkState::Failed,
                             notice,

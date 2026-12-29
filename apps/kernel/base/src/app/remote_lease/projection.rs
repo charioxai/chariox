@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::app::provider_output;
@@ -486,88 +485,36 @@ impl<'a> RemoteLeaseRuntime<'a> {
             history_cursor.output_prompt_key =
                 Some(leased_home_prompt_projection_key(&leased_agent));
         }
-        let mut notices = Vec::new();
-        let mut projected_notice_sequences = Vec::new();
-        let mut batch_notice_sequences = std::collections::BTreeSet::new();
-        let notice_floor = self
-            .projection_delivery(leased_agent_id)
-            .notice_floor_committed_sequence();
-        let history_notices = history_store.load_leased_projection_notices(
-            &leased_agent.backing_session_id,
-            &leased_agent.backing_agent_id,
-            notice_floor,
-        )?;
-        for (_committed_sequence, event) in history_notices {
-            let Some(entry) = event.to_session_history_entry() else {
-                continue;
-            };
-            let notice_kind = entry.notice_kind.unwrap_or_default();
-            if entry.is_external_provider_observed()
-                || entry.kind != SessionHistoryEntryKind::Notice
-                || notice_kind == crate::history::RuntimeNoticeKind::Internal
-                || !entry
-                    .agent_id
-                    .as_deref()
-                    .is_none_or(|agent_id| agent_id == leased_agent.backing_agent_id)
-                || !entry
-                    .provider_run_id
-                    .as_deref()
-                    .is_none_or(|record_provider_run_id| record_provider_run_id == provider_run_id)
-            {
-                continue;
-            }
-            if self
-                .projection_delivery(leased_agent_id)
-                .is_notice_projected(event.sequence)
-                || !batch_notice_sequences.insert(event.sequence)
-            {
-                continue;
-            }
-            projected_notice_sequences.push(event.sequence);
-            notices.push(crate::transport::relay_peer::RelayProjectedNotice::new(
-                entry.text,
-                notice_kind,
-            ));
-        }
-        for (history_sequence, record) in self
+        let mut notices = self
             .app
             .terminal
-            .drain_notice_records_with_sequences(
+            .drain_notice_records(
                 &leased_agent.backing_session_id,
                 &leased_agent.backing_attachment_id,
             )
             .into_iter()
             // The leased agents of one Room share a backing session, so each one's attachment
             // gets the notices of all of them.
-            .filter(|(_, record)| record.notice_kind != crate::history::RuntimeNoticeKind::Internal)
-            .filter(|(_, record)| {
+            .filter(|record| record.notice_kind != crate::history::RuntimeNoticeKind::Internal)
+            .filter(|record| {
                 record
                     .agent_id
                     .as_deref()
                     .is_none_or(|agent_id| agent_id == leased_agent.backing_agent_id)
             })
-            .filter(|(_, record)| {
+            .filter(|record| {
                 record
                     .provider_run_id
                     .as_deref()
                     .is_none_or(|record_provider_run_id| record_provider_run_id == provider_run_id)
             })
-        {
-            if let Some(sequence) = history_sequence {
-                if self
-                    .projection_delivery(leased_agent_id)
-                    .is_notice_projected(sequence)
-                    || !batch_notice_sequences.insert(sequence)
-                {
-                    continue;
-                }
-                projected_notice_sequences.push(sequence);
-            }
-            notices.push(crate::transport::relay_peer::RelayProjectedNotice::new(
-                record.message,
-                record.notice_kind,
-            ));
-        }
+            .map(|record| {
+                crate::transport::relay_peer::RelayProjectedNotice::new(
+                    record.message,
+                    record.notice_kind,
+                )
+            })
+            .collect::<Vec<_>>();
         let mut prompts = Vec::new();
         let mut latest_home_origin_prompt_key = history_cursor.latest_home_prompt_key.clone();
         {
@@ -1173,12 +1120,6 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 notices.push(crate::transport::relay_peer::RelayProjectedNotice::status(
                     format!("Leased turn accounting is unavailable: {error}"),
                 ));
-            }
-        }
-        if !projected_notice_sequences.is_empty() {
-            let delivery = self.projection_delivery(leased_agent_id);
-            for sequence in projected_notice_sequences {
-                delivery.note_projected_notice(sequence);
             }
         }
         Ok(Some((
@@ -1921,20 +1862,25 @@ impl<'a> RemoteLeaseRuntime<'a> {
                         return Ok(outcome);
                     }
 
-                    let (failure_kind, failure_message, notice_message) =
-                        if let Some(diagnostic) = provider_diagnostic {
-                            (
-                                crate::session::WorkflowFailureKind::ProviderFailure,
-                                diagnostic.clone(),
-                                format!("Workflow failed after a turn error: {diagnostic}"),
-                            )
-                        } else {
-                            (
-                                crate::session::WorkflowFailureKind::MissingStructuredOutput,
-                                message.to_string(),
-                                "The workflow stopped: a step gave no usable result.".to_string(),
-                            )
-                        };
+                    let (failure_kind, failure_message, notice_message) = if let Some(diagnostic) =
+                        provider_diagnostic
+                    {
+                        (
+                            crate::session::WorkflowFailureKind::ProviderFailure,
+                            diagnostic.clone(),
+                            format!(
+                                "Workflow run `{workflow_run_id}` failed after provider turn failure: {diagnostic}"
+                            ),
+                        )
+                    } else {
+                        (
+                            crate::session::WorkflowFailureKind::MissingStructuredOutput,
+                            message.to_string(),
+                            format!(
+                                "Workflow run `{workflow_run_id}` failed after provider turn completion without workflow output."
+                            ),
+                        )
+                    };
                     let failure = crate::session::WorkflowFailureEvent::new(
                         failure_kind,
                         workflow_node_run_id,
@@ -1952,7 +1898,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                         workflow_node_run_id,
                         failed_provider.as_ref().map(Into::into),
                     )?;
-                    self.app.record_error_notice(
+                    self.app.record_notice(
                         session_id,
                         Some(projected_provider_run_id.as_str()),
                         recipient_attachment_ids.clone(),

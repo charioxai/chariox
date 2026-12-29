@@ -30,10 +30,9 @@ use crate::transport::passkey_prompt_feed::PasskeyPromptFeed;
 
 use super::outgoing::{try_send_outgoing_frame, KernelOutgoingSender};
 use super::{
-    interval_due, ConnectionCloseCommand, KernelSubscription, KernelTransportRuntime, RoomListDue,
-    RoomListSequences, HEARTBEAT_INTERVAL_TICKS, RELAY_DISCOVERY_INTERVAL_TICKS,
-    ROOM_LIST_INTERVAL_TICKS, ROOM_LIST_ROW_COALESCE_MS,
-    SESSION_SNAPSHOT_RECONCILIATION_INTERVAL_TICKS, WATCH_INTERVAL_MS,
+    interval_due, ConnectionCloseCommand, KernelSubscription, KernelTransportRuntime,
+    HEARTBEAT_INTERVAL_TICKS, RELAY_DISCOVERY_INTERVAL_TICKS, ROOM_LIST_INTERVAL_TICKS,
+    ROOM_LIST_ROW_COALESCE_MS, SESSION_SNAPSHOT_RECONCILIATION_INTERVAL_TICKS, WATCH_INTERVAL_MS,
 };
 
 pub(super) async fn run_subscription_loop(
@@ -1005,7 +1004,7 @@ async fn run_room_list_subscription_loop(
     let _remote_machines_watch = router.watch_remote_machines();
     let mut previous_provider_catalog = None;
     let mut previous_slices = None;
-    let mut list_due = RoomListDue::fresh();
+    let mut inventory_dirty = true;
     let mut tick: u64 = 0;
     let mut last_room_list_refresh: Option<u64> = None;
     let mut last_remote_machine_discovery: Option<u64> = None;
@@ -1054,12 +1053,13 @@ async fn run_room_list_subscription_loop(
                 break;
             }
         }
-        let list_sequences = RoomListSequences::read(&router);
+        let room_list_change_sequence = router.room_list_change_sequence();
+        let session_projection_change_sequence = router.session_projection_change_sequence();
         let config_change_sequence = router.config_change_sequence();
         let remote_machines_change_sequence = router.remote_machines_change_sequence();
         let room_list_refresh_due =
             interval_due(tick, &mut last_room_list_refresh, ROOM_LIST_INTERVAL_TICKS);
-        if list_due.read_due(list_sequences) || room_list_refresh_due {
+        if inventory_dirty || room_list_refresh_due {
             let Some(snapshot_result) = await_subscription_work_with_heartbeats(
                 router.room_list_snapshot(crate::session::DEFAULT_LOCAL_USER_ID, None),
                 &mut next_heartbeat_at,
@@ -1085,7 +1085,7 @@ async fn run_room_list_subscription_loop(
             };
             match snapshot_result {
                 Ok(snapshot) => {
-                    list_due.sent(list_sequences);
+                    inventory_dirty = false;
                     for event in room_list_event_projection.project(snapshot) {
                         if !emit_kernel_event(
                             &runtime,
@@ -1242,9 +1242,9 @@ async fn run_room_list_subscription_loop(
             async {
                 tokio::select! {
                     _ = wait_for_room_list_change(
-                        router.wait_for_room_list_change_after(list_sequences.room_list),
+                        router.wait_for_room_list_change_after(room_list_change_sequence),
                         router.wait_for_session_projection_change_after(
-                            list_sequences.session_projection,
+                            session_projection_change_sequence,
                         ),
                     ) => true,
                     // Popups and machine-name / inventory updates are pushed at once.
@@ -1257,9 +1257,9 @@ async fn run_room_list_subscription_loop(
             },
         )
         .await;
-        let list_change_won = matches!(wait_result, Ok(true));
-        if list_due.wait_ended(list_change_won, RoomListSequences::read(&router)) {
+        if matches!(wait_result, Ok(true)) {
             sleep(Duration::from_millis(ROOM_LIST_ROW_COALESCE_MS)).await;
+            inventory_dirty = true;
         }
         let elapsed_ticks =
             ((wait_started.elapsed().as_millis() as u64) / WATCH_INTERVAL_MS).max(1);

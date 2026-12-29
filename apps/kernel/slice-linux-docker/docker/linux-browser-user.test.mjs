@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-09/MP-10/MP-11: account provisioning and the privilege boundary.
 import test from 'node:test';
 import assert from 'node:assert/strict';

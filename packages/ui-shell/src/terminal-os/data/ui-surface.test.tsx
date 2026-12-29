@@ -8,9 +8,7 @@ import { JSDOM } from "jsdom"
 import { createStore, type KernelId, type KernelLink, type OutlineKernel } from "@chariox/terminal-domain"
 import { uiSurfaceMinimumProtocolVersion } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-minimum.js"
 
-import { LOCAL_DAEMON_PROTOCOL_VERSION } from "@chariox/kernel-client/kernel-types"
-import { OpenSoftwareUpdateContext } from "../open-surface-contexts.js"
-import { ReloadNotice } from "../reload-notice.js"
+import { ReloadNotice } from "../shell-toasts.js"
 import { UiSurface, uiSurfaceKernels } from "./ui-surface.js"
 import { noPresence, type UiPresence } from "../ui-actions/ui-presence.js"
 
@@ -179,13 +177,11 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
     Object.assign(globalThis, prev)
   })
 
-  const newerMachine = LOCAL_DAEMON_PROTOCOL_VERSION + 1
-  const updates: KernelId[] = []
   let rejectMismatch = true
   let reloads = 0
   const eventListeners = new Set<(event: import("@chariox/terminal-domain").KernelEventRecord) => void>()
   const statusListeners = new Set<(status: import("@chariox/terminal-domain").KernelLinkStatus) => void>()
-  let linkStatus: import("@chariox/terminal-domain").KernelLinkStatus = { state: "ready", protocol: newerMachine }
+  let linkStatus: import("@chariox/terminal-domain").KernelLinkStatus = { state: "ready", protocol: uiSurfaceMinimumProtocolVersion }
   const navigator = {
     roomNotice: createStore<string | null>(null),
     openViewLink(): KernelLink {
@@ -203,7 +199,7 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
         send: async (req: Record<string, unknown>) => {
           if ("RegisterUiSurface" in req) {
             if (rejectMismatch) {
-              throw Object.assign(new Error("settings.open: input schema differs; reload the page"), { code: "ui_action_mismatch" })
+              throw Object.assign(new Error("app.open: input schema differs; reload the page"), { code: "ui_action_mismatch" })
             }
             return { UiSurfaceRegistered: { surface_id: "uis-studio" } }
           }
@@ -215,66 +211,36 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
   }
   const host = dom.window.document.getElementById("host")!
   const promptInput = dom.window.document.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
-  const guardKey = `chariox:ui-surface-mismatch-reload:studio:${newerMachine}`
-  const renderOnce = async (protocol = newerMachine) => {
+  const guardKey = `chariox:ui-surface-mismatch-reload:studio:${uiSurfaceMinimumProtocolVersion}`
+  const renderOnce = async (protocol = uiSurfaceMinimumProtocolVersion) => {
     await act(async () => {
       root.render(
-        <OpenSoftwareUpdateContext.Provider value={id => updates.push(id)}>
-          <UiSurface
-            ReloadNotice={ReloadNotice}
-            panelShows={createStore(null)}
-            host={host}
-            navigator={navigator}
-            outline={[makeOutlineKernel("studio", "connected", protocol)]}
-            enabled={true}
-            context={null}
-            snapshot={null}
-            presence={createStore<UiPresence>(noPresence)}
-            onReloadPage={() => { reloads += 1 }}
-          />
-        </OpenSoftwareUpdateContext.Provider>,
+        <UiSurface
+          ReloadNotice={ReloadNotice}
+          panelShows={createStore(null)}
+          host={host}
+          navigator={navigator}
+          outline={[makeOutlineKernel("studio", "connected", protocol)]}
+          enabled={true}
+          context={null}
+          snapshot={null}
+          presence={createStore<UiPresence>(noPresence)}
+          onReloadPage={() => { reloads += 1 }}
+        />,
       )
     })
     await settle()
   }
 
-  // The page just loaded. A preceding release of the kernel rejects settings.open.
-  linkStatus = { state: "ready", protocol: LOCAL_DAEMON_PROTOCOL_VERSION - 1 }
-  await renderOnce(linkStatus.protocol!)
-  const machineNotice = dom.window.document.querySelector("[data-reload-notice]")!
-  assert.ok(machineNotice, "mismatch notice must render in dedicated notice row")
-  assert.equal(dom.window.document.querySelector(".toast"), null, "mismatch notice must not render as an overlaying .toast")
-  assert.equal(reloads, 0, "an older machine cannot be fixed by reloading this page")
-  assert.doesNotMatch(machineNotice.textContent ?? "", /reload/i)
-  assert.match(machineNotice.textContent ?? "", /update.*studio/i)
-  assert.equal(machineNotice.querySelector("[data-action='shell.reload']"), null)
-  const update = machineNotice.querySelector<HTMLButtonElement>("[data-action='settings.open']")!
-  await act(async () => update.click())
-  assert.deepEqual(updates, ["studio"])
-
-  // Equal protocol numbers cannot explain a catalogue disagreement.
-  await act(async () => root.render(null))
-  linkStatus = { state: "ready", protocol: LOCAL_DAEMON_PROTOCOL_VERSION }
-  await renderOnce(LOCAL_DAEMON_PROTOCOL_VERSION)
-  const unknown = dom.window.document.querySelector("[data-reload-notice]")!
-  assert.ok(unknown, "catalogue disagreement notice must render in dedicated notice row")
-  assert.equal(dom.window.document.querySelector(".toast"), null, "mismatch notice must not render as an overlaying .toast")
-  assert.match(unknown.textContent ?? "", /studio.*different versions/i)
-  assert.doesNotMatch(unknown.textContent ?? "", /reload|update|older|newer/i)
-  assert.equal(reloads, 0)
-
-  await act(async () => root.render(null))
-  linkStatus = { state: "ready", protocol: newerMachine }
   // 1) Active draft in prompt bar: never yank the page with auto-reload, show the Reload notice right away.
   promptInput.value = "open sheets"
   await renderOnce()
   assert.equal(reloads, 0, "must not auto-reload while the person has an unsent prompt draft")
   assert.equal(dom.window.sessionStorage.getItem(guardKey), null)
-  const draftNotice = dom.window.document.querySelector("[data-reload-notice]")
-  assert.ok(draftNotice, "mismatch notice must show while draft suppresses auto-reload")
-  assert.equal(dom.window.document.querySelector(".toast"), null, "Reload notice must not render as an overlaying .toast")
-  assert.match(draftNotice.textContent ?? "", /page is older than studio.*Reload/i)
-  const reloadBtn = draftNotice.querySelector<HTMLButtonElement>("button[data-action='shell.reload']")
+  const draftToast = dom.window.document.querySelector(".toast")
+  assert.ok(draftToast, "mismatch notice must show while draft suppresses auto-reload")
+  assert.match(draftToast.textContent ?? "", /studio.*different versions.*Reload/i)
+  const reloadBtn = draftToast.querySelector<HTMLButtonElement>("button[data-action='shell.reload']")
   assert.ok(reloadBtn, "notice must include a Reload button")
   await act(async () => { reloadBtn.click() })
   assert.equal(reloads, 1, "clicking Reload triggers onReloadPage")
@@ -294,7 +260,7 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
     await renderOnce()
     assert.equal(reloads, 0, `${label} must suppress automatic reload`)
     assert.equal(dom.window.sessionStorage.getItem(guardKey), null, `${label} must not consume the idle reload guard`)
-    assert.ok(dom.window.document.querySelector("[data-reload-notice] button[data-action='shell.reload']"), `${label} must still show the Reload notice`)
+    assert.ok(dom.window.document.querySelector(".toast button[data-action='shell.reload']"), `${label} must still show the Reload notice`)
     callFixture.remove()
   }
 
@@ -314,16 +280,16 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
   await settle()
   await renderOnce()
   assert.equal(reloads, 1, "second mount with guard set must not reload-loop")
-  const fallbackNotice = dom.window.document.querySelector("[data-reload-notice]")
-  assert.ok(fallbackNotice, "persistent Reload notice must show when mismatch remains after auto-reload")
-  assert.match(fallbackNotice.textContent ?? "", /reload/i)
-  assert.ok(fallbackNotice.querySelector("button[data-action='shell.reload']"))
+  const fallbackToast = dom.window.document.querySelector(".toast")
+  assert.ok(fallbackToast, "persistent Reload notice must show when mismatch remains after auto-reload")
+  assert.match(fallbackToast.textContent ?? "", /reload/i)
+  assert.ok(fallbackToast.querySelector("button[data-action='shell.reload']"))
 
   // 5) Relay disconnect/reconnect while the same mismatch persists must keep the reload guard and never reload again.
   await act(async () => {
     linkStatus = { state: "reconnecting", reason: "relay blip" }
     for (const listener of [...statusListeners]) listener(linkStatus)
-    linkStatus = { state: "ready", protocol: newerMachine }
+    linkStatus = { state: "ready", protocol: uiSurfaceMinimumProtocolVersion }
     for (const listener of [...statusListeners]) listener(linkStatus)
     for (const listener of [...eventListeners]) listener({ event: "transport_reconnect_completed" } as never)
   })
@@ -333,7 +299,7 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
 
   // 6) After page/kernel match (protocol upgrade + successful RegisterUiSurface), notice and guard clear.
   rejectMismatch = false
-  await renderOnce(LOCAL_DAEMON_PROTOCOL_VERSION)
-  assert.equal(dom.window.document.querySelector("[data-reload-notice]"), null, "notice clears once surface registers")
+  await renderOnce(uiSurfaceMinimumProtocolVersion + 1)
+  assert.equal(dom.window.document.querySelector(".toast"), null, "notice clears once surface registers")
   assert.equal(dom.window.sessionStorage.getItem(guardKey), null, "reload guard clears once surface registers")
 })

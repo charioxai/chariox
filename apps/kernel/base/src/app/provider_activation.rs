@@ -169,7 +169,7 @@ impl ProviderRunActivationState {
             ),
         )? {
             let recipients = app.attachments.list_session_attachment_ids(&session_id);
-            app.record_internal_notice_for_agent(
+            app.record_notice_for_agent(
                 &session_id,
                 None,
                 request.agent_id.as_deref(),

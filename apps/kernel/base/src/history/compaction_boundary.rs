@@ -61,7 +61,7 @@ impl OperationalHistoryStore {
             .lock()
             .map_err(|e| compaction_error(session_id, "lock observed compaction", e))?;
         let transaction = connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .transaction()
             .map_err(|e| compaction_error(session_id, "begin observed compaction", e))?;
         let inserted = transaction.execute(
             "INSERT OR IGNORE INTO history_agent_compaction_observations

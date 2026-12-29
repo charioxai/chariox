@@ -219,9 +219,8 @@ pub async fn apply_session_projection_refresh(
         );
     }
     for session_id in response_removed_session_ids(response) {
-        context.session_projection.remove_then(session_id, || {
-            context.agent_runtime_projection.remove_session(session_id)
-        });
+        context.agent_runtime_projection.remove_session(session_id);
+        context.session_projection.remove(session_id);
         refreshed_session_ids.push(session_id.to_string());
     }
 
@@ -232,13 +231,9 @@ pub async fn apply_session_projection_refresh(
         SessionProjectionRefresh::None => {}
         SessionProjectionRefresh::SnapshotAgentResponse => {
             for session_id in snapshot_session_ids {
-                if context
-                    .session_projection
-                    .with_published(&session_id, |session| {
-                        context.agent_runtime_projection.update_session(session)
-                    })
-                {
-                    refreshed_session_ids.push(session_id);
+                if let Some(session) = context.session_projection.get(&session_id) {
+                    refreshed_session_ids.push(session.id().to_string());
+                    context.agent_runtime_projection.update_session(&session);
                 }
             }
         }

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Who launched a terminal's command: the actor whose Enter submitted the line
 //! that started it. That decides whether the command may wait for room (a
 //! person's own never does).

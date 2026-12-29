@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use sha2::{Digest, Sha256};
 
 use crate::config::DaemonConfig;

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { clockTimeWithSeconds } from "./local-clock.js"
 import { machineApprovalLinesForAgent, machineApprovalReceipts, withRuntimeInteractions, type MachineApprovalReceipt } from "./machine-approval-receipts.js"
 
 const receipt = (state: MachineApprovalReceipt["state"], extra: Partial<MachineApprovalReceipt> = {}): MachineApprovalReceipt => ({
@@ -28,7 +27,7 @@ test("an approved request stays visible while the service response is held, and 
 test("an expired approval shows its expiry time for ten minutes, to the agent that asked only", () => {
   const expired = receipt("expired", { expires_at_ms: Date.parse("2026-11-24T10:00:00Z") })
   const at = (offsetMs: number, agent = "agent-1") => machineApprovalLinesForAgent([expired], agent, Date.parse("2026-11-24T10:00:00Z") + offsetMs)
-  assert.deepEqual(at(60_000), [`builder in Build Room · Run the build — Acquire small at 0.000284 EUR per minute — Expired at ${clockTimeWithSeconds(expired.expires_at_ms!)}`])
+  assert.deepEqual(at(60_000), ["builder in Build Room · Run the build — Acquire small at 0.000284 EUR per minute — Expired at 2026-11-24T10:00:00Z"])
   assert.deepEqual(at(11 * 60_000), [])
   assert.deepEqual(at(60_000, "agent-2"), [])
   assert.deepEqual(machineApprovalLinesForAgent([expired], null), [])

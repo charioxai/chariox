@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! An agent that follows a peer (neither above nor below it) hears of the peer's turns as
 //! `peer_event`, through the same subscribe tool, inbox and wake as every other source.
 use super::child_finished::{family, family_with_history_root, Family};

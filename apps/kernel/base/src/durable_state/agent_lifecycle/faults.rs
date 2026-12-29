@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-09 G05 / G18 drill hooks. `CHARIOX_AGENT_FAULT_DIR` names a lane-owned
 //! directory, read when the kernel opens its durable state (the pattern of
 //! `CHARIOX_WAKE_SCHEDULER_STALL_FILE`). While `writer-fail` exists in it, every

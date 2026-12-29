@@ -95,19 +95,9 @@ impl KernelRuntimeState {
         claimed: Option<&Arc<TaskWorkClaim>>,
     ) -> Result<Option<(String, String)>, DaemonError> {
         let told_claim = claimed.is_some();
-        if task.state == ExecutionState::Done {
-            self.settle_done_turn_decisions(
-                &task.room_id,
-                &task.agent_id,
-                &task.task_id,
-                &task.prompt_id,
-            )
+        // The agent no longer holds decisions: they move up before anyone is told it finished.
+        self.move_decisions_up(&task.room_id, &task.agent_id, Some(&task.task_id))
             .await?;
-        } else {
-            // A stopped or blocked agent no longer holds decisions: they move up before anyone is told it finished.
-            self.move_decisions_up(&task.room_id, &task.agent_id, Some(&task.task_id))
-                .await?;
-        }
         let child = match self.owned.agent_store.get_agent(&task.agent_id) {
             Ok(child) => child,
             // A deleted child has nobody left to tell.
@@ -156,7 +146,7 @@ impl KernelRuntimeState {
         {
             return Ok(None);
         }
-        let settled_at_ms = self
+        let finished_at_ms = self
             .owned
             .operational_history_store
             .load_prompt_settlement_event(&task.room_id, &task.agent_id, &task.prompt_id)?
@@ -165,9 +155,8 @@ impl KernelRuntimeState {
                     .metadata
                     .get(crate::history::PROMPT_SETTLED_AT_MS_METADATA_KEY)?
                     .as_u64()
-            });
-        // The wire clock starts at prompt settlement, including any subsequent wait.
-        let finished_at_ms = settled_at_ms.unwrap_or_else(crate::session::unix_epoch_ms);
+            })
+            .unwrap_or_else(crate::session::unix_epoch_ms);
         let delivered_at_ms = crate::session::unix_epoch_ms();
         let finish_to_inbox_ms = delivered_at_ms.saturating_sub(finished_at_ms);
         let event_answer = child_finished_answer(task, &outcome, deadline_reached, public_answer);
@@ -204,17 +193,6 @@ impl KernelRuntimeState {
             }),
         );
         self.owned.tell_work_going_on(task, &mut event.payload)?;
-        if event.payload.get("note").is_none()
-            && super::agent_task_completion::resolved_by_receipts(task)
-            && public_answer.is_some_and(|answer| {
-                answer["prompt_id"] == task.prompt_id.as_str()
-                    && answer["excerpt"]
-                        .as_str()
-                        .is_some_and(|s| !s.trim().is_empty())
-            })
-        {
-            event.payload["note"] = self.earlier_answer_note(task, settled_at_ms).into();
-        }
         event.urgent = true;
         self.child_end_told(task, told_claim, Some(event))?;
         crate::logging::info_with_fields(
@@ -240,46 +218,6 @@ impl KernelRuntimeState {
             parent.session_id().to_owned(),
             parent.id().to_owned(),
         )))
-    }
-
-    fn earlier_answer_note(&self, task: &AgentTaskExecution, settled_at_ms: Option<u64>) -> String {
-        let Some(at) = settled_at_ms else {
-            return "The task waited after this answer. The same agent may have a newer answer."
-                .into();
-        };
-        let when = i64::try_from(at)
-            .ok()
-            .and_then(chrono::DateTime::from_timestamp_millis)
-            .map_or_else(
-                || format!("{at} ms since the Unix epoch"),
-                |t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
-            );
-        let note = format!(
-            "This answer was written at {when}. The task then waited. The same agent may have a newer answer."
-        );
-        // A later turn is a reading reference only. It may have handled unrelated work.
-        // Failure to find it must not prevent delivery of the original answer.
-        let later = self
-            .owned
-            .operational_history_store
-            .load_latest_agent_settlement_event(&task.room_id, &task.agent_id)
-            .ok()
-            .flatten()
-            .filter(|event| {
-                event
-                    .metadata
-                    .get(crate::history::PROMPT_SETTLED_AT_MS_METADATA_KEY)
-                    .and_then(serde_json::Value::as_u64)
-                    .is_some_and(|time| time > at)
-            })
-            .and_then(|event| event.prompt_id);
-        match later {
-            Some(id) if id != task.prompt_id => format!(
-                "{note} Read a later turn with chariox.history.turn (agent_ref: {}, turn_ref: {id}).",
-                task.agent_id
-            ),
-            _ => note,
-        }
     }
 }
 

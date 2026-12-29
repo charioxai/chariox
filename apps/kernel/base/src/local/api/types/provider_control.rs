@@ -502,9 +502,6 @@ pub struct GetClientCatalogSnapshotRequest {
     #[serde(default)]
     pub scope: GetProviderCatalogRequest,
     pub known: Option<ClientCatalogRevisions>,
-    /// Optional IANA time zone of the owner's screen (e.g. "Europe/Madrid").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_time_zone: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

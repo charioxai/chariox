@@ -71,7 +71,7 @@ impl KernelRuntimeState {
                     &config.host_machine_id,
                 )
             {
-                self.owned.record_internal_notice_for_agent(
+                self.owned.record_notice_for_agent(
                     session_id,
                     None,
                     Some(agent.id()),
@@ -845,19 +845,13 @@ impl KernelRuntimeState {
             &login,
             state,
         ) {
-            let notice_kind = if state == ProviderLoginProcessState::Failed {
-                crate::history::RuntimeNoticeKind::Error
-            } else {
-                crate::history::RuntimeNoticeKind::Internal
-            };
-            self.owned.record_notice_for_agent_with_kind(
+            self.owned.record_notice_for_agent(
                 run.session_id(),
                 Some(run.id()),
                 Some(agent_id_for(run)),
                 self.owned
                     .attachment_store
                     .list_session_attachment_ids(run.session_id()),
-                notice_kind,
                 message,
             );
         }

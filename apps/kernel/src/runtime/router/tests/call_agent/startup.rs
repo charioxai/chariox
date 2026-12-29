@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! A refused provider launch must be distinguishable from ordinary startup on the phone.
 use super::*;
 use crate::account_profile::ProviderAccountAuthState;

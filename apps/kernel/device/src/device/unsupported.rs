@@ -379,9 +379,7 @@ impl DeviceServices {
                     .lock
                     .run_command(command, None, std::future::ready(false))
                     .await?;
-                Ok(DeviceResult::Lock {
-                    lock: Box::new(lock),
-                })
+                Ok(DeviceResult::Lock { lock })
             }
         }
     }

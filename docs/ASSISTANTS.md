@@ -1,6 +1,3 @@
-<!-- SPDX-FileCopyrightText: Chariox contributors -->
-<!-- SPDX-License-Identifier: AGPL-3.0-only -->
-
 # Assistants
 
 Rows 1134 (machine software), 1135 (desktop web), 1136 (phone). Landing 21. Design: Miguel, 2026-12-14.
@@ -27,9 +24,9 @@ The person's default assistant is the one with the newest `default_since_ms` amo
 assistant the default stamps it on its own machine and clears the flag of the person's other assistants there; nothing is
 written to other machines, so no machine depends on another (AGENTS.md rule 8). When a machine's account changes, each
 person keeps a default of their own: one whose thread they can prompt. The list names every assistant of the machine and
-marks only the caller's default. Creating an assistant alone never moves that mark. When the marked assistant is deleted,
-the first remaining visible assistant fills in with time zero so an explicit choice on another machine wins.
-Hiding the default preserves its mark so that showing it again restores that choice.
+marks only the caller's default (falling back to the caller's first visible assistant only when their stored default is
+hidden, without clobbering a hidden default's stored flag; creating a new assistant without `make_default` never sets a
+default on its own).
 
 ## Hosting: one machine, one hidden thread
 
@@ -86,24 +83,11 @@ CLI in its shell, `--kernel` through the gateway):
 
 ## Default selection
 
-A prompt goes to the agent or assistant the person focused. Closing the window keeps that focus. Sending the
-next prompt opens the same conversation again. Focus also survives switching to another App or the Browser,
-minimizing, going Home, locking, reloading the page and restarting the kernel. The prompt bar, Power and “Hey phone”
-use that focus, even when the agent runs on another machine. A person can switch by focusing another agent
-or assistant. If its machine is offline or too old to accept spoken prompts, the phone keeps the name and
-explains why it cannot send. It never redirects the prompt to a local assistant.
-
-With no focus, including after the agent is deleted or its Room archived, the prompt goes to the default assistant.
-When none is marked, the first available assistant of that person becomes the default. If there are no assistants,
-`EnsureDefaultAssistant` creates one and makes it the default before sending the prompt. Concurrent first
-prompts share that choice. A person can create more assistants and change the default. A remote default
-follows the same mark as the bar. Restoring it on a phone does not make it an explicit selection.
-
-For remote speech (local 1124, peer 486), the phone records, checks the speaker and reads the reply.
-The agent's machine asks the phone about each protected action. While the phone is open it answers
-automatically. When locked with a PIN, the phone asks for the PIN locally. Only the decision for that
-action crosses the link. Stop ends playback and cancels outstanding questions. A message already
-accepted stays in the conversation. If delivery is uncertain, check the conversation before sending again.
+A prompt sent with nothing focused goes to the default assistant. If the person has none, the client asks the machine
+chosen in the composer to make one: `EnsureDefaultAssistant` returns the person's default there, else makes their first
+assistant there the default, else creates one (with the
+composer's machine, provider, model and account) and makes it the default, atomically, so two clients never make two.
+The client then submits the prompt to its thread. The person can create more assistants and change the default.
 
 ## Protocol (local protocol bump; relay peer unchanged)
 

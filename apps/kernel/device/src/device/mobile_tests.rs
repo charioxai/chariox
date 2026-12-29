@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Mobile data and the SIM against ModemManager and NetworkManager stand-ins served on a private
 //! D-Bus with their own object paths, interfaces, property names and errors, so every call goes
 //! over a real bus.

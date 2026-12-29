@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08 / MP-09 / MP-10 / MP-11: bounded cancellation and physical provider settlement.
 use super::owned::OwnedPromptCancellation;
 use super::*;
@@ -445,7 +442,7 @@ impl KernelRuntimeState {
         dispatch: &crate::app::KernelPromptAbortDispatch,
         error: &DaemonError,
     ) {
-        self.owned.record_internal_notice(
+        self.owned.record_notice(
             &dispatch.session_id,
             Some(&dispatch.provider_run_id),
             self.owned
@@ -471,7 +468,7 @@ impl KernelRuntimeState {
             self.owned
                 .attachment_store
                 .list_session_attachment_ids(&dispatch.session_id),
-            format!("Could not finish stopping the provider: {error}"),
+            format!("Provider cancellation cleanup failed: {error}"),
         );
         crate::logging::warn_with_fields(
             "daemon.prompt_cancellation",

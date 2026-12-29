@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use crate::error::DaemonError;
 use crate::session::{PromptCancellation, PromptStatus};
 use crate::transport::flow_control;

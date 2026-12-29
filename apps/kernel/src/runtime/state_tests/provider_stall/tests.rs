@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! A stalled workflow step is recovered inside its run.
 use super::actions::RecoveryAction;
 use super::*;

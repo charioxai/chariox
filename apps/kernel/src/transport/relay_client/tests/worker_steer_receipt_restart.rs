@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use super::support::*;
 #[allow(unused_imports)]
 use crate::app::DaemonAppUpperExt as _;

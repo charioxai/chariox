@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Issue 467: an App prompts one of the person's agents on another of their machines. The person's
 //! answer is kept on the App's machine and is read there before anything is sent; they give it when
 //! they choose the agent for the App, so nothing is asked here. The other machine takes the prompt

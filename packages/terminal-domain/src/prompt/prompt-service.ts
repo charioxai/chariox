@@ -1059,9 +1059,6 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
         if (!scope.turn || !sameStopEnds(ends, scope.ends)) throw new StopScopeChanged({ turn: true, ends })
         return stopStart(link, agent, start.id, scope, cancel)
       }
-      const dropCancelled = (promptId: string | null) => {
-        if (promptId) pending.update(rows => rows.some(row => row.promptId === promptId) ? rows.filter(row => row.promptId !== promptId) : rows)
-      }
       if (!active) {
         // The turn is over and nothing waits: there is nothing left to stop.
         if (ends.length === 0) return { startedNext: false, cancelledPromptId: null }
@@ -1073,7 +1070,6 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
         // Below 1024, a turn that started after the read: the kernel cancelled it instead, and the receipt says so.
         const turn = cancelledTurn(reply, agent)
         if (!turn) throw stopNotConfirmed()
-        dropCancelled(turn.cancelledPromptId)
         return turn
       }
       if (!scope.turn) throw new StopScopeChanged({ turn: true, ends })
@@ -1082,7 +1078,6 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
       changed(reply)
       const turn = cancelledTurn(reply, agent)
       if (!turn) throw stopNotConfirmed()
-      dropCancelled(turn.cancelledPromptId)
       return turn
     })),
     stopSubAgent: (agent, expectedPromptId) => use(agent.kernelId, link => attached(link, agent.sessionId, async attachmentId =>

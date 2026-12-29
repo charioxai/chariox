@@ -311,12 +311,10 @@ impl KernelRuntimeOwnedState {
             .iter()
             .map(|item| item.position)
             .collect::<Vec<_>>();
-        // A refused append is marked on its turn. Still deliver tool cancellation
-        // live, without inventing a stored sequence for it.
-        let mut sequences = std::collections::BTreeMap::new();
-        if let Ok(saved) = self.append_prepared_history_entries(prepared) {
-            sequences.extend(positions.into_iter().zip(saved));
-        }
+        let sequences = positions
+            .into_iter()
+            .zip(self.append_prepared_history_entries(prepared))
+            .collect::<std::collections::BTreeMap<_, _>>();
         let recipients = self.agent_trace_recipient_attachment_ids(
             session_id,
             Some(agent_id),
@@ -1027,12 +1025,11 @@ impl KernelRuntimeOwnedState {
             .iter()
             .map(|item| item.position)
             .collect::<Vec<_>>();
-        // On refusal, keep the already replaced rows and leave the unsaved
-        // entries unnumbered. The writer recorded the loss for settlement.
-        if let Ok(saved) = self.append_prepared_history_entries(to_append) {
-            for (position, sequence) in positions.into_iter().zip(saved) {
-                appended[position] = Some((Some(sequence), None));
-            }
+        for (position, sequence) in positions
+            .into_iter()
+            .zip(self.append_prepared_history_entries(to_append))
+        {
+            appended[position] = Some((Some(sequence), None));
         }
         appended
     }
@@ -1067,28 +1064,6 @@ impl KernelRuntimeOwnedState {
                         "error": error.to_string(),
                     }),
                 );
-                None
-            }
-        }
-    }
-
-    pub fn append_operational_history_entry_sequence(
-        &self,
-        entry: &crate::history::SessionHistoryEntry,
-        prompt_id_override: Option<&str>,
-        workflow_run_id_override: Option<&str>,
-        workflow_node_run_id_override: Option<&str>,
-    ) -> Option<u64> {
-        let context = self.operational_history_context(
-            entry,
-            prompt_id_override,
-            workflow_run_id_override,
-            workflow_node_run_id_override,
-        );
-        match self.write_operational_history_entry_with_context_sequence(entry, context) {
-            Ok(sequence) => Some(sequence),
-            Err(error) => {
-                warn_operational_history_append_failed(entry, &error);
                 None
             }
         }
@@ -1188,21 +1163,12 @@ impl KernelRuntimeOwnedState {
         entry: &crate::history::SessionHistoryEntry,
         context: crate::history::HistoryEventTurnContext,
     ) -> Result<(), DaemonError> {
-        self.write_operational_history_entry_with_context_sequence(entry, context)
-            .map(|_| ())
-    }
-
-    fn write_operational_history_entry_with_context_sequence(
-        &self,
-        entry: &crate::history::SessionHistoryEntry,
-        context: crate::history::HistoryEventTurnContext,
-    ) -> Result<u64, DaemonError> {
-        let (sequence, update) = {
+        let update = {
             let _append_guard = self.transcript_history_append_guard();
-            self.append_operational_history_entry_unlocked_with_sequence(entry, context)?
+            self.append_operational_history_entry_unlocked(entry, context)?
         };
         self.apply_agent_output_sequence_update(update);
-        Ok(sequence)
+        Ok(())
     }
 
     pub fn append_operational_history_entry_unlocked(
@@ -1210,15 +1176,6 @@ impl KernelRuntimeOwnedState {
         entry: &crate::history::SessionHistoryEntry,
         context: crate::history::HistoryEventTurnContext,
     ) -> Result<Option<AgentOutputSequenceUpdate>, DaemonError> {
-        self.append_operational_history_entry_unlocked_with_sequence(entry, context)
-            .map(|(_, update)| update)
-    }
-
-    fn append_operational_history_entry_unlocked_with_sequence(
-        &self,
-        entry: &crate::history::SessionHistoryEntry,
-        context: crate::history::HistoryEventTurnContext,
-    ) -> Result<(u64, Option<AgentOutputSequenceUpdate>), DaemonError> {
         let entry = self
             .room_secret_observations
             .protect_transcript_entry(entry.clone());
@@ -1240,7 +1197,7 @@ impl KernelRuntimeOwnedState {
         if self.history_archive_enabled() {
             self.enqueue_history_archive_event(&event);
         }
-        Ok((event.sequence, update))
+        Ok(update)
     }
 
     pub fn apply_agent_output_sequence_update(&self, update: Option<AgentOutputSequenceUpdate>) {
@@ -1326,12 +1283,9 @@ impl KernelRuntimeOwnedState {
         }
     }
 
-    pub fn append_prepared_history_entries(
-        &self,
-        prepared: Vec<PreparedHistoryEntry>,
-    ) -> Result<Vec<u64>, DaemonError> {
+    pub fn append_prepared_history_entries(&self, prepared: Vec<PreparedHistoryEntry>) -> Vec<u64> {
         if prepared.is_empty() {
-            return Ok(Vec::new());
+            return Vec::new();
         }
         let (entries, events): (Vec<_>, Vec<_>) = prepared
             .into_iter()
@@ -1379,16 +1333,6 @@ impl KernelRuntimeOwnedState {
                     (updates, events.iter().map(|event| event.sequence).collect())
                 }
                 Err(error) => {
-                    // A read or tool cleanup can drain the write job before the
-                    // final poll. Only the captured turn owns this failure.
-                    for event in &events {
-                        if let (Some(run), Some(prompt)) =
-                            (&event.provider_run_id, &event.prompt_id)
-                        {
-                            self.structured_output_records
-                                .note_lost_history_write(run, Some(prompt.clone()));
-                        }
-                    }
                     crate::logging::warn_with_fields(
                         "daemon.history",
                         "failed to append operational history batch",
@@ -1398,14 +1342,14 @@ impl KernelRuntimeOwnedState {
                             "error": error.to_string(),
                         }),
                     );
-                    return Err(error);
+                    (Vec::new(), Vec::new())
                 }
             }
         };
         for update in updates {
             self.apply_agent_output_sequence_update(Some(update));
         }
-        Ok(sequences)
+        sequences
     }
 
     #[allow(

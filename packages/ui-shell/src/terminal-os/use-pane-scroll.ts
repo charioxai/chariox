@@ -279,17 +279,12 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     const walkTurns = (node: Node, visit: (turn: Element) => unknown): boolean => {
       if (node.nodeType !== 1) return false
       const element = node as Element
-      if (element.classList.contains("ap-turn") || element.hasAttribute("data-wait-row")) return Boolean(visit(element))
+      if (element.classList.contains("ap-turn")) return Boolean(visit(element))
       let matched = false
-      if (element.childElementCount > 0) {
-        for (const turn of element.getElementsByClassName("ap-turn")) if (visit(turn)) matched = true
-        for (const wait of element.querySelectorAll("[data-wait-row]")) if (visit(wait)) matched = true
-      }
+      if (element.childElementCount > 0) for (const turn of element.getElementsByClassName("ap-turn")) if (visit(turn)) matched = true
       return matched
     }
     if (liveTurns) for (const element of liveTurns) observeTurn(element)
-    const initialWaitRow = observer ? pane.querySelector("[data-wait-row]") : null
-    if (initialWaitRow) observeTurn(initialWaitRow)
     // Without a ResizeObserver (a test DOM) the commit reads the layout itself, as before.
     inFrame.current = observer ? () => {
       let added = false

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row 1029 B5 on the call service: an agent answers or places a call, talks through row 1037's voice loop on the
 //! call's streams (scripted caller frames, recorded agent voice), and the person steers it or takes the call.
 use std::sync::Arc;

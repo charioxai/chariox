@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 524: what a waiting agent waits on, in plain words and its age, read from the kernel's `liveness`. The wording
 // is the OSS client's (kernel-client wait-reason.ts), cell for cell: the tree node, the pane and the CLI say the same.
-import { clockTime } from "../clock-time.js"
 
-export type RoomWaitKind = "provider" | "background_command" | "timer" | "declared" | "source" | "sub_agent" | "command_paused" | "command_held" | "card" | "tool"
+export type RoomWaitKind = "provider" | "background_command" | "timer" | "declared" | "source" | "command_paused" | "command_held" | "card" | "tool"
 
 /** What the kernel says the agent waits on, the oldest of its events. */
 export interface RoomWaitingOn {
@@ -40,7 +39,7 @@ export interface RoomLiveness {
 }
 
 const record = (value: unknown): Record<string, unknown> | null => typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null
-export const roomWaitKinds: readonly RoomWaitKind[] = ["provider", "background_command", "timer", "declared", "source", "sub_agent", "command_paused", "command_held", "card", "tool"]
+export const roomWaitKinds: readonly RoomWaitKind[] = ["provider", "background_command", "timer", "declared", "source", "command_paused", "command_held", "card", "tool"]
 const roomWaitKindSet = new Set<string>(roomWaitKinds)
 const kindOf = (value: unknown): RoomWaitKind | null => typeof value === "string" && roomWaitKindSet.has(value) ? value as RoomWaitKind : null
 const instant = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) ? value : undefined
@@ -103,7 +102,19 @@ const short = (command: string): string => {
   return one.length > COMMAND_WIDTH ? `${one.slice(0, COMMAND_WIDTH - 1)}…` : one
 }
 
-const clock = (at: number, options: WaitReasonOptions): string => clockTime(at, options.timeZone)
+const clockFormatters = new Map<string, Intl.DateTimeFormat>()
+const MAX_CLOCK_FORMATTERS = 16
+
+const clock = (at: number, options: WaitReasonOptions): string => {
+  const key = options.timeZone ?? ""
+  let formatter = clockFormatters.get(key)
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", ...(options.timeZone ? { timeZone: options.timeZone } : {}) })
+    if (clockFormatters.size >= MAX_CLOCK_FORMATTERS) clockFormatters.delete(clockFormatters.keys().next().value!)
+    clockFormatters.set(key, formatter)
+  }
+  return formatter.format(at)
+}
 
 interface Wait { readonly kind: RoomWaitKind; readonly sinceMs: number; readonly text: string; readonly dueAtMs?: number | undefined; readonly resource?: "memory" | "disk" | undefined }
 
@@ -146,7 +157,6 @@ function sentence(wait: Wait, now: number, options: WaitReasonOptions): string {
     case "card": return `${wait.text} (${age})`
     case "tool": return `${short(wait.text) || "step"} since ${clock(wait.sinceMs, options)} (${age})`
     case "source": return wait.text.startsWith("agent ") ? `reply from ${wait.text.slice("agent ".length)} (${age})` : `${wait.text} (${age})`
-    case "sub_agent": return `${wait.text} (${age})`
     case "provider": return age
   }
 }
@@ -202,79 +212,6 @@ export function runningStepWaitNote(liveness: RoomLiveness | undefined, now: num
   return undefined
 }
 
-const INTERNAL_WAIT_ID = /^(?:(?:task|source|reg|wake)\s+)?(?:spawn-prompt|prompt|work|task|reg|wake|agent-event|sub-reg|registration)[-_][A-Za-z0-9_-]{4,}$/i
-
-/** True when a wait label is an internal kernel identifier (e.g. `spawn-prompt-agent-...`, `reg-...`) rather than a person-facing name. */
-export function isInternalWaitId(text: string): boolean {
-  return INTERNAL_WAIT_ID.test(text.trim())
-}
-
-const fallbackWaitNoun = (kind: RoomWaitKind): string => {
-  switch (kind) {
-    case "timer": return "a timer"
-    case "background_command":
-    case "command_held":
-    case "command_paused": return "a command"
-    case "card": return "your answer"
-    case "tool": return "a tool"
-    case "sub_agent": return "a sub-agent"
-    case "declared":
-    case "source":
-    case "provider": return "an event"
-  }
-}
-
-/** Single person-facing task/event name shared across the pane Waiting row, its open list, and the Room list.
- *  Strips redundant kind prefixes ("timer ", "command ", "watcher ", "job ") and never leaks internal kernel IDs. */
-export function waitTaskDisplayName(event: Pick<RoomWaitEventReason, "kind" | "label">): string {
-  const raw = event.label.replace(/\s+/g, " ").trim()
-  if (!raw || INTERNAL_WAIT_ID.test(raw)) return fallbackWaitNoun(event.kind)
-  if (event.kind === "source" && raw.startsWith("agent ")) {
-    const who = raw.slice("agent ".length).trim()
-    return who && !INTERNAL_WAIT_ID.test(who) ? `reply from ${who}` : "a reply"
-  }
-  const prefixes: readonly string[] = event.kind === "timer" ? ["timer"]
-    : event.kind === "background_command" ? ["command", "terminal"]
-    : event.kind === "declared" ? ["wait"]
-    : event.kind === "source" ? ["watcher", "watch", "job", "task"]
-    : []
-  let stripped = raw
-  for (const prefix of prefixes) {
-    const lower = stripped.toLowerCase()
-    if (lower === prefix) return prefix === "watch" || prefix === "watcher" ? "a watch" : prefix === "job" ? "a job" : fallbackWaitNoun(event.kind)
-    if (lower.startsWith(`${prefix} `)) {
-      stripped = stripped.slice(prefix.length + 1).trim()
-      break
-    }
-  }
-  if ((stripped.startsWith("'") && stripped.endsWith("'")) || (stripped.startsWith('"') && stripped.endsWith('"'))) {
-    stripped = stripped.slice(1, -1).trim()
-  }
-  if (!stripped || INTERNAL_WAIT_ID.test(stripped)) return fallbackWaitNoun(event.kind)
-  return stripped
-}
-
-/** Row 2725: whether a wait event represents a sub-agent wait (filtered strictly by kind, never by label prefix). */
-export function isSubAgentWait(event: { readonly kind?: RoomWaitKind | undefined }): boolean {
-  return event.kind === "sub_agent"
-}
-
-/** Row 2725: liveness with sub-agent waits omitted, so the agent pane's Waiting row holds only tasks and disappears when an agent waits only on sub-agents. */
-export function livenessWithoutSubAgents(liveness: RoomLiveness | undefined): RoomLiveness | undefined {
-  if (!liveness) return undefined
-  const events = liveness.events.filter(event => !isSubAgentWait(event))
-  const waitingOn = liveness.waitingOn && isSubAgentWait(liveness.waitingOn) ? undefined : liveness.waitingOn
-  if (events.length === liveness.events.length && waitingOn === liveness.waitingOn) return liveness
-  if (!liveness.stalled && events.length === 0 && !waitingOn && !liveness.stopEnds?.length && liveness.lastActivityAtMs === undefined) return undefined
-  return {
-    stalled: liveness.stalled,
-    events,
-    ...(waitingOn ? { waitingOn } : {}),
-    ...(liveness.lastActivityAtMs !== undefined ? { lastActivityAtMs: liveness.lastActivityAtMs } : {}),
-    ...(liveness.stopEnds?.length ? { stopEnds: liveness.stopEnds } : {}),
-  }
-}
-
 /** Liveness with cards already displayed in the same pane omitted, so a pending card does not repeat as a Waiting row below itself. */
 export function livenessWithoutShownCards(liveness: RoomLiveness | undefined, shownInteractionIds: ReadonlySet<string>): RoomLiveness | undefined {
   if (!liveness || shownInteractionIds.size === 0) return liveness
@@ -290,12 +227,11 @@ export function livenessWithoutShownCards(liveness: RoomLiveness | undefined, sh
   }
 }
 
-/** Concise current activity for the running turn's clock: names a running tool, wait, or stall in plain words instead of bare "Working". Sub-agent waits belong in the Agents stripe, never the turn clock. */
+/** Concise current activity for the running turn's clock: names a running tool, wait, or stall in plain words instead of bare "Working". */
 export function liveActivityStep(liveness: RoomLiveness | undefined): string | undefined {
-  const tasksOnly = livenessWithoutSubAgents(liveness)
-  if (!tasksOnly) return undefined
-  if (tasksOnly.stalled) return "Stalled"
-  const wait = waitOf(tasksOnly)?.first
+  if (!liveness) return undefined
+  if (liveness.stalled) return "Stalled"
+  const wait = waitOf(liveness)?.first
   if (!wait) return undefined
   switch (wait.kind) {
     case "tool": {
@@ -330,8 +266,6 @@ export function liveActivityStep(liveness: RoomLiveness | undefined): string | u
       const label = short(wait.text)
       return label ? `Waiting on ${label}` : "Waiting"
     }
-    case "sub_agent":
-      return undefined
     case "card": {
       const label = short(wait.text)
       return label || "Waiting for your answer"

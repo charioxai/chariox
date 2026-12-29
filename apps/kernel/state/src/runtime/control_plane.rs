@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Optional connected service operations; no catalog, policy or compute vendor lives here.
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! End-to-end kernel lifecycle test for a real signed `chariox.app.v2`
 //! `runtime.engine: "node"` package running inside the OS-contained
 //! `chariox-app-node-worker` + Node.js LTS process.

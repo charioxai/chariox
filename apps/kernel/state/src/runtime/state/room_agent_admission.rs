@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Shared mutation fence below clients/provider bridges. MP-08 / MP-11, A01.
 use super::*;
 use crate::runtime::room_tool_admission::{denied, in_subtree};

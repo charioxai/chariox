@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: one CDP download spool, with completed files owned by a Room.
 import { constants } from 'node:fs';
 import { mkdir, open, rename, rm, unlink, chmod } from 'node:fs/promises';

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! A tool that needs a person's answer on a card never holds the provider's tool call past the
 //! provider's own timeout. The call waits at most `IN_CALL` (60 s); then it returns `waiting_for_owner`
 //! with the card still open, and the answer reaches the asking agent as an event of an

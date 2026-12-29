@@ -1,5 +1,4 @@
 import type { ProviderAccountProfile, ProviderAccountUsageMeter } from "./kernel-types-provider.js"
-import { compactLocalDateTime, dayMonth } from "./local-clock.js"
 
 export type ProviderAccountCapacityState = "ready" | "warning" | "exhausted" | "unknown"
 
@@ -120,7 +119,14 @@ export function providerAccountStatusLabel(profile: ProviderAccountProfile, nowM
   if (profile.auth_state !== "authenticated") return "sign in again"
   if (providerAccountCapacity(profile, nowMs, model).state !== "exhausted") return null
   const until = providerAccountRecoveryMs(profile, nowMs, model)
-  return until === null ? "usage limit reached" : `usage limit until ${dayMonth(until)}`
+  return until === null ? "usage limit reached" : `usage limit until ${utcDayMonth(until)}`
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+function utcDayMonth(ms: number): string {
+  const date = new Date(ms)
+  return `${date.getUTCDate()} ${MONTHS[date.getUTCMonth()]}`
 }
 
 function openCodeServiceFromModel(model?: string | null): string | null {
@@ -144,9 +150,9 @@ function openCodeServiceLabel(profile: ProviderAccountProfile, serviceId: string
   return serviceId
 }
 
-export function providerAccountCapacityResetLabel(profile: ProviderAccountProfile, nowMs = Date.now(), model?: string | null, timeZone?: string): string | null {
+export function providerAccountCapacityResetLabel(profile: ProviderAccountProfile, nowMs = Date.now(), model?: string | null): string | null {
   const reset = providerAccountRecoveryMs(profile, nowMs, model)
-  return reset === null ? null : `resets ${compactLocalDateTime(reset, timeZone)}`
+  return reset === null ? null : `resets ${new Date(reset).toISOString().slice(0, 16).replace("T", " ")} UTC`
 }
 
 /**

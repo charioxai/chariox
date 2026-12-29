@@ -33,5 +33,5 @@ export const phoneAssistantStyles = `
 .terminal-os .assistant-name > strong { grid-column: 2; }
 .terminal-os .phone-assistant-menu .assistant-name { grid-template-columns: calc(var(--density-pad-block) * 5) minmax(0, 1fr); row-gap: 0; }
 .terminal-os .phone-assistant-menu .room-agent-state { display: flex; width: auto; justify-content: center; }
-.terminal-os [data-pane-size="mini"] :is(.ap-jump-up, .ap-clock, .ap-wait-reason, .ap-wait-row) { display: none; }
+.terminal-os [data-pane-size="mini"] :is(.ap-jump-up, .ap-clock, .ap-wait-reason) { display: none; }
 `

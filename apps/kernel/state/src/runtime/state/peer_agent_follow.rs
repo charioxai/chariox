@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Peers across kernels: an agent here follows an ordinary agent of a room on another kernel of
 //! its owner. The followed kernel keeps the follower and owes it one outcome per follow (turn
 //! ended, turn failed or source lost) in a durable outbox; the following kernel turns a

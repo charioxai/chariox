@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 #![allow(unused_imports)]
 use super::support::*;
 #[allow(unused_imports)]

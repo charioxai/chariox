@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Setup steps of a new Room: what the person asked for, and the progress every client sees.
 
 use serde::{Deserialize, Serialize};

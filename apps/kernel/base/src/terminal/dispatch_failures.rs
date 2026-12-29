@@ -34,11 +34,7 @@ pub fn provider_dispatch_failure(
 ) -> Option<crate::provider::TurnOutcome> {
     match error {
         DaemonError::ProviderRefusal { message } => {
-            let redacted = crate::secret_redaction::redact_secrets(message);
-            Some(crate::provider::TurnOutcome::classify(
-                adapter_key,
-                &redacted,
-            ))
+            Some(crate::provider::TurnOutcome::classify(adapter_key, message))
         }
         DaemonError::ProviderProtocol { .. }
             if crate::provider::is_unresponsive_provider_error(error) =>
@@ -48,32 +44,6 @@ pub fn provider_dispatch_failure(
             ))
         }
         _ => None,
-    }
-}
-
-/// Plain-word notice shown to a Room's owner when prompt dispatch fails.
-/// Uses the classified provider outcome's own notice when present, or plain
-/// words for a kernel/protocol failure — never raw inner error text.
-pub fn dispatch_failure_owner_notice(
-    failure: Option<&crate::provider::TurnOutcome>,
-    error: &DaemonError,
-) -> String {
-    if let Some(outcome) = failure {
-        let notice = outcome.notice();
-        if !notice.trim().is_empty() {
-            return notice;
-        }
-    }
-    match error {
-        DaemonError::ProviderProtocol { operation, .. } => format!(
-            "The message did not reach the agent. {}",
-            operation_failure_summary(operation)
-        ),
-        DaemonError::ProviderRefusal { message } => {
-            let redacted = crate::secret_redaction::redact_secrets(message);
-            crate::provider::TurnOutcome::classify("", &redacted).notice()
-        }
-        _ => "The message did not reach the agent. Send it again to retry.".to_string(),
     }
 }
 
@@ -188,40 +158,5 @@ mod tests {
             "Provider prompt dispatch failed: detail"
         ));
         assert!(!is_internal_dispatch_diagnostic("The agent's own answer"));
-    }
-
-    #[test]
-    fn dispatch_failure_owner_notice_hides_raw_kernel_and_provider_prefixes() {
-        let refusal = DaemonError::ProviderRefusal {
-            message:
-                "Codex error [server_overloaded]: Selected model is at capacity. Please try a different model."
-                    .into(),
-        };
-        let outcome = provider_dispatch_failure("codex", &refusal);
-        let refusal_notice = dispatch_failure_owner_notice(outcome.as_ref(), &refusal);
-        assert_eq!(refusal_notice, outcome.unwrap().notice());
-        assert!(!refusal_notice.contains("Codex error [server_overloaded]"));
-
-        let transport = DaemonError::LocalTransport {
-            operation: "submit Claude headless prompt",
-            message: "provider run actor queue rejected command for `run-1`: queue is full".into(),
-        };
-        let transport_notice = dispatch_failure_owner_notice(None, &transport);
-        assert_eq!(
-            transport_notice,
-            "The message did not reach the agent. Send it again to retry."
-        );
-        assert!(!transport_notice.contains("run-1"));
-        assert!(!transport_notice.contains("queue is full"));
-
-        let protocol = DaemonError::ProviderProtocol {
-            provider_run_id: "private-run-id".into(),
-            operation: "session_permissions",
-            message: "Resource temporarily unavailable (os error 11)".into(),
-        };
-        let protocol_notice = dispatch_failure_owner_notice(None, &protocol);
-        assert!(protocol_notice.contains("session permissions"));
-        assert!(!protocol_notice.contains("private-run-id"));
-        assert!(!protocol_notice.contains("os error 11"));
     }
 }

@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 import { installScriptFontRecorder } from './browser-page-font-recorder.mjs';
 
 // browserfidelity r19 F5: the faces a page made by script, per page target, as @font-face rules the mirror adds to its

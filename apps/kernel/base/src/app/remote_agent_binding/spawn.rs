@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Places a new or a moved agent on a worker: planned under the app lock, set up on the

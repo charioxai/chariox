@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Bounded provider-switch context reconstruction from operational history.
 
 use crate::error::DaemonError;
@@ -378,21 +375,9 @@ pub fn build_recreated_lease_context(
 #[derive(Debug, Clone, Default)]
 struct HandoffTurn {
     prompt_id: Option<String>,
-    is_external: bool,
-    external_turn_id: Option<String>,
-    timestamp_ms: u64,
     user_prompt: String,
     /// One entry per answer item: a streamed item's deltas, or a whole block.
     assistant_outputs: Vec<String>,
-    /// Non-external (Chariox-owned) answer items in this turn, used to suppress
-    /// external echoes without dropping distinct-ID external messages.
-    chariox_owned_outputs: Vec<String>,
-    /// Index in `assistant_outputs` for each externally-observed output merge
-    /// key so complete-snapshot replays update in place instead of concatenating.
-    external_output_indices: std::collections::HashMap<String, usize>,
-    /// Whether the most recently appended output item came from external
-    /// observation (complete snapshots must not be concatenated with deltas).
-    last_output_is_external: bool,
     /// The merge key of the item the last output row extended.
     output_item: Option<Option<String>>,
     /// Each detail line with the tool call id it reports, if any.
@@ -405,55 +390,12 @@ impl HandoffTurn {
     /// Deltas of one streamed item join as written; separate items, or text
     /// on either side of a tool call, start a new line.
     fn push_output(&mut self, event: &HistoryEvent, content: &str) {
-        let is_external = event.is_external_provider_observed();
         let item = answer_item(event).map(str::to_string);
-        if is_external {
-            let trimmed = content.trim();
-            if !trimmed.is_empty()
-                && (self
-                    .chariox_owned_outputs
-                    .iter()
-                    .any(|existing| existing.trim() == trimmed)
-                    || self.chariox_owned_outputs.join("\n").trim() == trimmed)
-            {
-                return;
-            }
-            // Externally-observed provider outputs are complete snapshots, not
-            // streamed deltas: an immediate or later replay with the same merge
-            // key replaces in place rather than concatenating.
-            if let Some(key) = item.as_deref() {
-                if let Some(&existing_index) = self.external_output_indices.get(key) {
-                    self.assistant_outputs[existing_index] = content.to_string();
-                    self.output_item = Some(item);
-                    self.last_output_is_external = true;
-                    return;
-                }
-                let index = self.assistant_outputs.len();
-                self.assistant_outputs.push(content.to_string());
-                self.external_output_indices.insert(key.to_string(), index);
-            } else {
-                self.assistant_outputs.push(content.to_string());
-            }
-            self.output_item = Some(item);
-            self.last_output_is_external = true;
-            return;
-        }
-        let extends_last = !self.last_output_is_external
-            && self.assistant_outputs.last().is_some()
-            && self.output_item.as_ref() == Some(&item);
-        if extends_last {
-            if let Some(output) = self.assistant_outputs.last_mut() {
-                output.push_str(content);
-            }
-            if let Some(output) = self.chariox_owned_outputs.last_mut() {
-                output.push_str(content);
-            }
-        } else {
-            self.assistant_outputs.push(content.to_string());
-            self.chariox_owned_outputs.push(content.to_string());
+        match self.assistant_outputs.last_mut() {
+            Some(output) if self.output_item.as_ref() == Some(&item) => output.push_str(content),
+            _ => self.assistant_outputs.push(content.to_string()),
         }
         self.output_item = Some(item);
-        self.last_output_is_external = false;
     }
 
     fn answer(&self) -> String {
@@ -483,49 +425,6 @@ impl HandoffTurn {
     }
 }
 
-fn event_external_turn_id(event: &HistoryEvent) -> Option<&str> {
-    event
-        .metadata
-        .get("external_provider_turn_id")
-        .and_then(serde_json::Value::as_str)
-        .or(event.turn_id.as_deref())
-}
-
-fn target_turn_mut<'a>(
-    turns: &'a mut [HandoffTurn],
-    event: &HistoryEvent,
-) -> Option<&'a mut HandoffTurn> {
-    if event.is_external_provider_observed() {
-        if let Some(ext_turn_id) = event_external_turn_id(event) {
-            if let Some(index) = turns.iter().rposition(|turn| {
-                turn.is_external && turn.external_turn_id.as_deref() == Some(ext_turn_id)
-            }) {
-                return turns.get_mut(index);
-            }
-            if let Some(index) = turns.iter().rposition(|turn| !turn.is_external) {
-                return turns.get_mut(index);
-            }
-        }
-        return turns.last_mut();
-    }
-    if let Some(prompt_id) = event.prompt_id.as_deref() {
-        if let Some(index) = turns
-            .iter()
-            .rposition(|turn| !turn.is_external && turn.prompt_id.as_deref() == Some(prompt_id))
-        {
-            return turns.get_mut(index);
-        }
-    }
-    if let Some(index) = turns.iter().rposition(|turn| !turn.is_external) {
-        return turns.get_mut(index);
-    }
-    turns.last_mut()
-}
-
-fn compact_prompt_key(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// The turns of `sorted`. With `leading_partial` (the read left older history
 /// out), provider work that comes before any prompt belongs to a turn whose
 /// opening prompt was left out: it is kept as a turn with no prompt text, by its
@@ -543,50 +442,31 @@ fn collect_turns(sorted: &[HistoryEvent], leading_partial: bool) -> Vec<HandoffT
                     | HistoryEventKind::ProviderStatus
             )
         {
-            let is_external = event.is_external_provider_observed();
             turns.push(HandoffTurn {
                 prompt_id: event.prompt_id.clone(),
-                is_external,
-                external_turn_id: is_external
-                    .then(|| event_external_turn_id(event).map(str::to_string))
-                    .flatten(),
-                timestamp_ms: event.timestamp_ms,
-                ..HandoffTurn::default()
+                user_prompt: String::new(),
+                assistant_outputs: Vec::new(),
+                output_item: None,
+                latest_details: Vec::new(),
+                has_provider_attempt: false,
             });
         }
         match event.kind {
             HistoryEventKind::UserPrompt => {
                 if let Some(content) = non_empty_content(event) {
-                    let is_external = event.is_external_provider_observed();
-                    let external_turn_id = is_external
-                        .then(|| event_external_turn_id(event).map(str::to_string))
-                        .flatten();
-                    if is_external {
-                        if let Some(ref ext_id) = external_turn_id {
-                            if let Some(existing) = turns.iter_mut().rev().find(|turn| {
-                                turn.is_external
-                                    && turn.external_turn_id.as_deref() == Some(ext_id.as_str())
-                            }) {
-                                existing.user_prompt = content;
-                                continue;
-                            }
-                        }
-                    }
                     turns.push(HandoffTurn {
                         prompt_id: event.prompt_id.clone(),
-                        is_external,
-                        external_turn_id,
-                        timestamp_ms: event.timestamp_ms,
                         user_prompt: content,
-                        ..HandoffTurn::default()
+                        assistant_outputs: Vec::new(),
+                        output_item: None,
+                        latest_details: Vec::new(),
+                        has_provider_attempt: false,
                     });
                 }
             }
             HistoryEventKind::ProviderOutput => {
                 // Answers stream as deltas whose spacing is part of the text.
-                if let (Some(turn), Some(content)) =
-                    (target_turn_mut(&mut turns, event), event.content.as_ref())
-                {
+                if let (Some(turn), Some(content)) = (turns.last_mut(), event.content.as_ref()) {
                     turn.has_provider_attempt |= !content.trim().is_empty();
                     turn.push_output(event, content);
                 }
@@ -595,9 +475,7 @@ fn collect_turns(sorted: &[HistoryEvent], leading_partial: bool) -> Vec<HandoffT
             | HistoryEventKind::ProviderError
             | HistoryEventKind::ProviderStatus
             | HistoryEventKind::Notice => {
-                if let (Some(turn), Some(content)) =
-                    (target_turn_mut(&mut turns, event), non_empty_content(event))
-                {
+                if let (Some(turn), Some(content)) = (turns.last_mut(), non_empty_content(event)) {
                     if event.kind == HistoryEventKind::ProviderTool {
                         turn.output_item = None;
                     }
@@ -608,7 +486,7 @@ fn collect_turns(sorted: &[HistoryEvent], leading_partial: bool) -> Vec<HandoffT
             HistoryEventKind::ProviderReasoning => {
                 // Claude -p shares the text merge key across blocks. Thinking
                 // between them is a block boundary, not an answer delta.
-                if let Some(turn) = target_turn_mut(&mut turns, event) {
+                if let Some(turn) = turns.last_mut() {
                     turn.output_item = None;
                 }
             }
@@ -631,62 +509,6 @@ fn collect_turns(sorted: &[HistoryEvent], leading_partial: bool) -> Vec<HandoffT
             | HistoryEventKind::GitWorktreeClean
             | HistoryEventKind::GitPushDetected
             | HistoryEventKind::WorkspaceLiveSyncModeChanged => {}
-        }
-    }
-    // Leave out an externally-observed duplicate turn only when its Chariox-owned
-    // original is already present in this history window (1:1 and within 60 s so
-    // a genuinely repeated later outside turn is never dropped).
-    let mut owned_originals: Vec<(String, String, u64, bool)> = turns
-        .iter()
-        .filter(|turn| !turn.is_external)
-        .map(|turn| {
-            (
-                compact_prompt_key(&turn.user_prompt),
-                turn.answer().trim().to_string(),
-                turn.timestamp_ms,
-                false,
-            )
-        })
-        .collect();
-    turns.retain(|turn| {
-        if !turn.is_external {
-            return true;
-        }
-        let ext_prompt = compact_prompt_key(&turn.user_prompt);
-        if ext_prompt.is_empty() {
-            return true;
-        }
-        let ext_answer = turn.answer().trim().to_string();
-        let matched =
-            owned_originals
-                .iter_mut()
-                .find(|(orig_prompt, orig_answer, orig_ts, used)| {
-                    !*used
-                        && *orig_prompt == ext_prompt
-                        && turn.timestamp_ms > 0
-                        && *orig_ts > 0
-                        && turn.timestamp_ms.abs_diff(*orig_ts) <= 60_000
-                        && (ext_answer.is_empty()
-                            || orig_answer.is_empty()
-                            || *orig_answer == ext_answer)
-                });
-        if let Some((_, _, _, used)) = matched {
-            *used = true;
-            false
-        } else {
-            true
-        }
-    });
-    // Place late-observed external turns in chronological order without moving
-    // non-external turns relative to one another.
-    for index in 1..turns.len() {
-        if !turns[index].is_external || turns[index].timestamp_ms == 0 {
-            continue;
-        }
-        let mut position = index;
-        while position > 0 && turns[position - 1].timestamp_ms > turns[position].timestamp_ms {
-            turns.swap(position - 1, position);
-            position -= 1;
         }
     }
     turns
@@ -1814,590 +1636,5 @@ mod tests {
         }
         assert!(packet.starts_with(crate::prompt_assembly::RECREATED_LEASE_CONTEXT_OPEN));
         assert!(packet.ends_with(crate::prompt_assembly::RECREATED_LEASE_CONTEXT_CLOSE));
-    }
-
-    #[test]
-    fn handoff_skips_backfilled_stale_external_copies_and_deduplicates_external_echo() {
-        let mut imported_user = HistoryEvent::transcript(
-            1,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                None,
-                "agent",
-                crate::history::SessionHistoryEntryKind::UserPrompt,
-                "Legitimate pre-import external request.",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:1".into()),
-                Some("antigravity:conv-1:step:1".into()),
-                Some(1_798_300_000_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        imported_user.timestamp_ms = 1_798_300_000_000;
-        let mut imported_answer = HistoryEvent::transcript(
-            2,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                None,
-                "agent",
-                crate::history::SessionHistoryEntryKind::ProviderOutput,
-                "Legitimate pre-import external answer.",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:2".into()),
-                Some("antigravity:conv-1:step:1".into()),
-                Some(1_798_300_005_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        imported_answer.timestamp_ms = 1_798_300_005_000;
-
-        let mut orig_27_user = user_event(3, "session", "agent", "Stale 27 Dec backfilled prompt.");
-        orig_27_user.timestamp_ms = 1_798_395_655_000;
-        let mut orig_27_answer = output_event(
-            4,
-            "session",
-            "agent",
-            "run-90",
-            "Stale 27 Dec backfilled answer.",
-        );
-        orig_27_answer.timestamp_ms = 1_798_395_744_000;
-
-        let mut real_user = user_event(5, "session", "agent", "Real 28 Dec request.");
-        real_user.timestamp_ms = 1_798_425_060_000;
-        let mut real_answer = output_event(6, "session", "agent", "run-96", "Real 28 Dec answer.");
-        real_answer.timestamp_ms = 1_798_425_070_000;
-
-        let mut active_user = user_event(7, "session", "agent", "Current 28 Dec request.");
-        active_user.timestamp_ms = 1_798_425_309_000;
-
-        // Already-written stale 27 Dec duplicate copy appended at higher sequence numbers while
-        // the 27 Dec Chariox original is also present in history.
-        let mut stale_user = HistoryEvent::transcript(
-            8,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-108"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::UserPrompt,
-                "Stale 27 Dec backfilled prompt.",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:1551".into()),
-                Some("antigravity:conv-1:step:1551".into()),
-                Some(1_798_395_655_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        stale_user.timestamp_ms = 1_798_395_655_000;
-        let mut stale_answer = HistoryEvent::transcript(
-            9,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-108"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::ProviderOutput,
-                "Stale 27 Dec backfilled answer.",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:1567".into()),
-                Some("antigravity:conv-1:step:1551".into()),
-                Some(1_798_395_744_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        stale_answer.timestamp_ms = 1_798_395_744_000;
-
-        let mut live_answer = item_event(10, "antigravity-output:run-108:3", "Fresh answer once.");
-        live_answer.timestamp_ms = 1_798_425_547_000;
-        let mut external_echo = HistoryEvent::transcript(
-            11,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-108"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::ProviderOutput,
-                "Fresh answer once.",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:2079".into()),
-                Some("antigravity:conv-1:step:2040".into()),
-                Some(1_798_425_543_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        external_echo.timestamp_ms = 1_798_425_543_000;
-
-        let mut later_outside_user = HistoryEvent::transcript(
-            12,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-108"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::UserPrompt,
-                "Real outside-Chariox follow-up.",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:2100".into()),
-                Some("antigravity:conv-1:step:2100".into()),
-                Some(1_798_425_600_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        later_outside_user.timestamp_ms = 1_798_425_600_000;
-        let mut later_outside_answer = HistoryEvent::transcript(
-            13,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-108"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::ProviderOutput,
-                "Real outside-Chariox answer.",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:2101".into()),
-                Some("antigravity:conv-1:step:2100".into()),
-                Some(1_798_425_605_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        later_outside_answer.timestamp_ms = 1_798_425_605_000;
-
-        let events = vec![
-            imported_user,
-            imported_answer,
-            orig_27_user,
-            orig_27_answer,
-            real_user,
-            real_answer,
-            active_user,
-            stale_user,
-            stale_answer,
-            live_answer,
-            external_echo,
-            later_outside_user,
-            later_outside_answer,
-        ];
-        let packet = AgentConversation::from_events(&events)
-            .render(24_000)
-            .unwrap();
-        assert!(packet.contains("Legitimate pre-import external request."));
-        assert!(packet.contains("Legitimate pre-import external answer."));
-        assert!(packet.contains("Real 28 Dec answer."));
-        assert!(packet.contains("Real outside-Chariox follow-up."));
-        assert!(packet.contains("Real outside-Chariox answer."));
-        assert_eq!(
-            packet.matches("Stale 27 Dec backfilled prompt.").count(),
-            1,
-            "duplicate external copy whose Chariox original is present must appear only once: {packet}"
-        );
-        assert_eq!(
-            packet.matches("Stale 27 Dec backfilled answer.").count(),
-            1,
-            "duplicate external answer whose Chariox original is present must appear only once: {packet}"
-        );
-        assert_eq!(
-            packet.matches("Fresh answer once.").count(),
-            1,
-            "external echo of the live answer must not be duplicated in handoff context: {packet}"
-        );
-    }
-
-    #[test]
-    fn handoff_preserves_distinct_id_identical_external_outputs_and_orders_late_outside_turn() {
-        // 1. Two distinct-ID external "OK" messages separated by a tool call must both survive,
-        // while a replay duplicate (same merge_key) and an echo of a Chariox-owned answer drop.
-        let mut ext_user = HistoryEvent::transcript(
-            1,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-1"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::UserPrompt,
-                "Check two steps.",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:9".into()),
-                Some("antigravity:conv-1:step:9".into()),
-                Some(1_798_400_000_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        ext_user.timestamp_ms = 1_798_400_000_000;
-        let mut ext_ok_1 = HistoryEvent::transcript(
-            2,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-1"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::ProviderOutput,
-                "OK",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:10".into()),
-                Some("antigravity:conv-1:step:9".into()),
-                Some(1_798_400_001_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        ext_ok_1.timestamp_ms = 1_798_400_001_000;
-        // Immediate consecutive replay with the SAME merge_key must NOT concatenate into "OKOK".
-        let mut ext_ok_immediate_replay = HistoryEvent::transcript(
-            3,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-1"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::ProviderOutput,
-                "OK",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:10".into()),
-                Some("antigravity:conv-1:step:9".into()),
-                Some(1_798_400_001_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        ext_ok_immediate_replay.timestamp_ms = 1_798_400_001_000;
-        let mut ext_tool = HistoryEvent::transcript(
-            4,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-1"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::ProviderTool,
-                "{\"id\":\"t1\",\"tool\":\"check\",\"status\":\"done\"}",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:11".into()),
-                Some("antigravity:conv-1:step:9".into()),
-                Some(1_798_400_002_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        ext_tool.timestamp_ms = 1_798_400_002_000;
-        let mut ext_ok_2 = HistoryEvent::transcript(
-            5,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-1"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::ProviderOutput,
-                "OK",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:12".into()),
-                Some("antigravity:conv-1:step:9".into()),
-                Some(1_798_400_003_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        ext_ok_2.timestamp_ms = 1_798_400_003_000;
-        let mut ext_ok_replay = HistoryEvent::transcript(
-            6,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-1"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::ProviderOutput,
-                "OK",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:10".into()),
-                Some("antigravity:conv-1:step:9".into()),
-                Some(1_798_400_001_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        ext_ok_replay.timestamp_ms = 1_798_400_001_000;
-
-        let mut owned_user = user_event(7, "session", "agent", "Owned turn at 10:00.");
-        owned_user.timestamp_ms = 1_798_400_100_000;
-        // Legitimate streamed multi-piece Chariox output sharing a merge key must still join.
-        let mut owned_done_part1 = item_event(8, "antigravity-output:run-1:2", "Part A ");
-        owned_done_part1.timestamp_ms = 1_798_400_104_000;
-        let mut owned_done_part2 = item_event(9, "antigravity-output:run-1:2", "Done.");
-        owned_done_part2.timestamp_ms = 1_798_400_105_000;
-        let mut owned_done_echo = HistoryEvent::transcript(
-            10,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-1"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::ProviderOutput,
-                "Part A Done.",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:20".into()),
-                Some("antigravity:conv-1:step:19".into()),
-                Some(1_798_400_104_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        owned_done_echo.timestamp_ms = 1_798_400_104_000;
-
-        // 2. Real outside turns made at 10:02 (>60s earlier) and 10:04:30 (<=60s earlier) that the
-        // observer appends after the 10:05 Chariox prompt must both survive and appear in
-        // chronological order without stealing the 10:05 Chariox live answer.
-        let mut owned_1005_user = HistoryEvent::transcript(
-            11,
-            &SessionHistoryEntry::user_prompt(
-                "session",
-                "attachment",
-                "agent",
-                "Owned turn at 10:05.",
-            ),
-            HistoryEventTurnContext {
-                prompt_id: Some("prompt-1005".into()),
-                ..HistoryEventTurnContext::default()
-            },
-        );
-        owned_1005_user.timestamp_ms = 1_798_400_400_000; // 10:05:00
-        let mut outside_1002_user = HistoryEvent::transcript(
-            12,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-1"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::UserPrompt,
-                "Outside turn at 10:02.",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:30".into()),
-                Some("antigravity:conv-1:step:30".into()),
-                Some(1_798_400_220_000), // 10:02:00 (180s before 10:05)
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        outside_1002_user.timestamp_ms = 1_798_400_220_000;
-        let mut outside_1002_answer = HistoryEvent::transcript(
-            13,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-1"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::ProviderOutput,
-                "Outside answer at 10:02.",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:31".into()),
-                Some("antigravity:conv-1:step:30".into()),
-                Some(1_798_400_225_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        outside_1002_answer.timestamp_ms = 1_798_400_225_000;
-        let mut owned_1005_answer = HistoryEvent::transcript(
-            14,
-            &SessionHistoryEntry::provider_output(
-                "session",
-                "run-1",
-                Some("agent"),
-                TerminalOutputKind::ProviderOutput,
-                Some("antigravity-output:run-1:3".into()),
-                "Owned answer at 10:05.",
-            ),
-            HistoryEventTurnContext {
-                prompt_id: Some("prompt-1005".into()),
-                ..HistoryEventTurnContext::default()
-            },
-        );
-        owned_1005_answer.timestamp_ms = 1_798_400_410_000;
-        let mut outside_1004_user = HistoryEvent::transcript(
-            15,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-1"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::UserPrompt,
-                "Outside turn at 10:04:30.",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:32".into()),
-                Some("antigravity:conv-1:step:32".into()),
-                Some(1_798_400_370_000), // 10:04:30 (30s before 10:05)
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        outside_1004_user.timestamp_ms = 1_798_400_370_000;
-        let mut outside_1004_answer = HistoryEvent::transcript(
-            16,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-1"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::ProviderOutput,
-                "Outside answer at 10:04:30.",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:33".into()),
-                Some("antigravity:conv-1:step:32".into()),
-                Some(1_798_400_375_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        outside_1004_answer.timestamp_ms = 1_798_400_375_000;
-
-        let events = vec![
-            ext_user,
-            ext_ok_1,
-            ext_ok_immediate_replay,
-            ext_tool,
-            ext_ok_2,
-            ext_ok_replay,
-            owned_user,
-            owned_done_part1,
-            owned_done_part2,
-            owned_done_echo,
-            owned_1005_user,
-            outside_1002_user,
-            outside_1002_answer,
-            owned_1005_answer,
-            outside_1004_user,
-            outside_1004_answer,
-        ];
-        let packet = AgentConversation::from_events(&events)
-            .render(24_000)
-            .unwrap();
-        assert!(
-            !packet.contains("OKOK"),
-            "immediate consecutive same-merge_key external replay must not concatenate into OKOK: {packet}"
-        );
-        assert_eq!(
-            packet.matches("OK").count(),
-            2,
-            "two distinct-ID external OK outputs must both survive while replays drop: {packet}"
-        );
-        assert_eq!(
-            packet.matches("Part A Done.").count(),
-            1,
-            "streamed Chariox output must join and suppress its external echo: {packet}"
-        );
-        let pos_1000 = packet
-            .find("Owned turn at 10:00.")
-            .expect("10:00 turn present");
-        let pos_1002 = packet
-            .find("Outside turn at 10:02.")
-            .expect("10:02 (>60s) outside turn must not be dropped");
-        let pos_1004 = packet
-            .find("Outside turn at 10:04:30.")
-            .expect("10:04:30 (<=60s) outside turn present");
-        let pos_1005 = packet
-            .find("Owned turn at 10:05.")
-            .expect("10:05 turn present");
-        let pos_1005_ans = packet
-            .find("Owned answer at 10:05.")
-            .expect("10:05 live answer must stay attached to 10:05 turn");
-        assert!(
-            pos_1000 < pos_1002
-                && pos_1002 < pos_1004
-                && pos_1004 < pos_1005
-                && pos_1005 < pos_1005_ans,
-            "late-observed outside turns must be ordered chronologically before 10:05: {packet}"
-        );
-    }
-
-    #[test]
-    fn handoff_keeps_later_genuine_outside_turn_repeating_chariox_prompt_and_answer() {
-        let mut owned_user = user_event(1, "session", "agent", "Continue");
-        owned_user.timestamp_ms = 1_798_400_000_000; // 10:00:00
-        let mut owned_answer = output_event(2, "session", "agent", "run-1", "Done.");
-        owned_answer.timestamp_ms = 1_798_400_002_000;
-
-        // Same-window backfill duplicate (2s apart) must be absorbed 1:1 by the 10:00 original.
-        let mut backfill_user = HistoryEvent::transcript(
-            3,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-1"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::UserPrompt,
-                "Continue",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:1".into()),
-                Some("antigravity:conv-1:step:1".into()),
-                Some(1_798_400_001_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        backfill_user.timestamp_ms = 1_798_400_001_000;
-        let mut backfill_answer = HistoryEvent::transcript(
-            4,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-1"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::ProviderOutput,
-                "Done.",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:2".into()),
-                Some("antigravity:conv-1:step:1".into()),
-                Some(1_798_400_003_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        backfill_answer.timestamp_ms = 1_798_400_003_000;
-
-        // Genuine later outside-Chariox turn (5 min later, distinct external_turn_id) repeating
-        // "Continue" -> "Done." MUST survive.
-        let mut later_user = HistoryEvent::transcript(
-            5,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-1"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::UserPrompt,
-                "Continue",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:50".into()),
-                Some("antigravity:conv-1:step:50".into()),
-                Some(1_798_400_300_000), // 10:05:00
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        later_user.timestamp_ms = 1_798_400_300_000;
-        let mut later_answer = HistoryEvent::transcript(
-            6,
-            &SessionHistoryEntry::external_provider_observed_with_merge_key(
-                "session",
-                Some("run-1"),
-                "agent",
-                crate::history::SessionHistoryEntryKind::ProviderOutput,
-                "Done.",
-                "antigravity",
-                "conv-1",
-                Some("external:antigravity:conv-1:step:51".into()),
-                Some("antigravity:conv-1:step:50".into()),
-                Some(1_798_400_302_000),
-            ),
-            HistoryEventTurnContext::default(),
-        );
-        later_answer.timestamp_ms = 1_798_400_302_000;
-
-        let events = vec![
-            owned_user,
-            owned_answer,
-            backfill_user,
-            backfill_answer,
-            later_user,
-            later_answer,
-        ];
-        let packet = AgentConversation::from_events(&events)
-            .render(24_000)
-            .unwrap();
-        assert_eq!(
-            packet.matches("Continue").count(),
-            2,
-            "later genuine outside turn repeating Continue must survive while same-window backfill drops: {packet}"
-        );
-        assert_eq!(
-            packet.matches("Done.").count(),
-            2,
-            "later genuine outside turn repeating Done. must survive while same-window backfill drops: {packet}"
-        );
     }
 }

@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: a loading background page cannot park native New Tab admission.
 import test from 'node:test';
 import assert from 'node:assert/strict';

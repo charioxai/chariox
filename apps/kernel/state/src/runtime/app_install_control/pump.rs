@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! One bounded pass per existing kernel tick; human waits hold no App permits.
 use super::*;
 use crate::local::{AppInstallPresentation, AppInstallPromptOperation};

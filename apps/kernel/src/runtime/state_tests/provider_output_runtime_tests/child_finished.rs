@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! The parent always follows its children: the end of a child's work is one urgent
 //! `child_finished` event that steers a running parent and wakes a parked one.
 use super::*;

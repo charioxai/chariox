@@ -51,9 +51,6 @@ export function unlockedTalkProblemText(state: LockTalk["state"]): string | null
   if (state === "nothing_heard") return "Nothing heard."
   if (state === "no_microphone") return "The microphone gives no sound. Check that it is not muted."
   if (state === "no_speech_model") return "Set up speech recognition in Settings → Voice."
-  if (state === "remote_unreachable") return "I can’t reach this agent’s machine."
-  if (state === "remote_older") return "Update this agent’s machine to talk to it from the phone."
-  if (state === "delivery_uncertain") return "I can’t tell whether the message arrived."
   if (state === "no_agent") return "There is nobody to talk to yet. Create an Assistant."
   if (state === "failed") return "That did not work."
   return null

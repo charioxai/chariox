@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Commit and push of a Room's worktree. Both stay inside the worktree's own
 //! repository: a commit holds exactly the files named, and a push goes to the
 //! `origin` GitHub repository on a branch that is not the default one, with the

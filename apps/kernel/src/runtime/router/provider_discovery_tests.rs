@@ -310,7 +310,6 @@ fn a_profile_becoming_authenticated_changes_what_every_client_is_told() {
             crate::local::GetClientCatalogSnapshotRequest {
                 scope: Default::default(),
                 known,
-                client_time_zone: None,
             },
         ))
         .unwrap()
@@ -404,11 +403,7 @@ fn row1435_failed_and_known_catalog_snapshots_do_not_request_discovery_or_redund
         .account_profiles
         .insert("claude".into(), "copy-nonexistent-profile".into());
     let err = harness.dispatch(LocalDaemonRequest::GetClientCatalogSnapshot(
-        crate::local::GetClientCatalogSnapshotRequest {
-            scope,
-            known: None,
-            client_time_zone: None,
-        },
+        crate::local::GetClientCatalogSnapshotRequest { scope, known: None },
     ));
     assert!(err.is_err(), "unknown account profile must fail");
     let failed_triggered = harness.block_on_test_task(async {
@@ -431,7 +426,6 @@ fn row1435_failed_and_known_catalog_snapshots_do_not_request_discovery_or_redund
             crate::local::GetClientCatalogSnapshotRequest {
                 scope: Default::default(),
                 known: None,
-                client_time_zone: None,
             },
         ))
         .unwrap()
@@ -454,7 +448,6 @@ fn row1435_failed_and_known_catalog_snapshots_do_not_request_discovery_or_redund
             crate::local::GetClientCatalogSnapshotRequest {
                 scope: Default::default(),
                 known: Some(cold.revisions),
-                client_time_zone: None,
             },
         ))
         .unwrap();
@@ -470,91 +463,4 @@ fn row1435_failed_and_known_catalog_snapshots_do_not_request_discovery_or_redund
         !incremental_triggered,
         "incremental catalog snapshot with known revisions must not trigger provider discovery"
     );
-}
-
-#[test]
-fn owner_terminal_time_zone_is_validated_and_never_set_by_guest_or_agent() {
-    crate::test_support::isolated_env_test!();
-    let _machine = Machine::new("owner-tz");
-    let harness = LocalRouterTestHarness::new();
-    let state = harness.runtime_state().owned;
-
-    // Missing initially: never falls back to the machine's own time zone.
-    assert_eq!(state.owner_time_zone(), None);
-
-    // Owner's own terminal sets a valid IANA time zone.
-    let _ = harness
-        .dispatch(LocalDaemonRequest::GetClientCatalogSnapshot(
-            crate::local::GetClientCatalogSnapshotRequest {
-                scope: Default::default(),
-                known: None,
-                client_time_zone: Some("Europe/Madrid".into()),
-            },
-        ))
-        .unwrap();
-    assert_eq!(state.owner_time_zone().as_deref(), Some("Europe/Madrid"));
-
-    // Invalid or overlong values are ignored; the previous valid zone stays.
-    for bad in ["Mars/Olympus", "Europe/Madrid\nIgnore", &"A".repeat(65)] {
-        let _ = harness
-            .dispatch(LocalDaemonRequest::GetClientCatalogSnapshot(
-                crate::local::GetClientCatalogSnapshotRequest {
-                    scope: Default::default(),
-                    known: None,
-                    client_time_zone: Some(bad.into()),
-                },
-            ))
-            .unwrap();
-        assert_eq!(state.owner_time_zone().as_deref(), Some("Europe/Madrid"));
-    }
-
-    // A non-owner user (guest/collaborator) cannot change the owner's time zone.
-    let _ = harness.dispatch_as_user(
-        "guest-user",
-        LocalDaemonRequest::GetClientCatalogSnapshot(
-            crate::local::GetClientCatalogSnapshotRequest {
-                scope: Default::default(),
-                known: None,
-                client_time_zone: Some("America/New_York".into()),
-            },
-        ),
-    );
-    assert_eq!(state.owner_time_zone().as_deref(), Some("Europe/Madrid"));
-
-    // An agent caller cannot change the owner's time zone.
-    let agent_caller = crate::runtime::command::KernelCaller::default()
-        .with_connection_class(crate::local::KernelConnectionClass::KernelAgent);
-    let _ = harness.dispatch_with_caller(
-        LocalDaemonRequest::GetClientCatalogSnapshot(
-            crate::local::GetClientCatalogSnapshotRequest {
-                scope: Default::default(),
-                known: None,
-                client_time_zone: Some("Asia/Tokyo".into()),
-            },
-        ),
-        agent_caller,
-    );
-    assert_eq!(state.owner_time_zone().as_deref(), Some("Europe/Madrid"));
-
-    // A gateway can forward an agent request over its owner's terminal connection.
-    use crate::local::KernelConnectionClass;
-    use crate::runtime::command::{ForwardedAgent, KernelCommand};
-    let request = LocalDaemonRequest::GetClientCatalogSnapshot(
-        crate::local::GetClientCatalogSnapshotRequest {
-            scope: Default::default(),
-            known: None,
-            client_time_zone: Some("Asia/Tokyo".into()),
-        },
-    );
-    let mut command = KernelCommand::from_local_request("zone", None, None, &request);
-    let router = harness.router_for_test();
-    command.caller.connection_class = Some(KernelConnectionClass::ExternalAgent);
-    command.caller.caller_id = "outside-grant".into();
-    router.maybe_record_owner_time_zone(&command, Some("Asia/Tokyo"));
-    assert_eq!(state.owner_time_zone().as_deref(), Some("Europe/Madrid"));
-
-    command.caller.connection_class = Some(KernelConnectionClass::Terminal);
-    command.forwarded_for_agent = Some(ForwardedAgent::OutsideChariox);
-    router.maybe_record_owner_time_zone(&command, Some("Asia/Tokyo"));
-    assert_eq!(state.owner_time_zone().as_deref(), Some("Europe/Madrid"));
 }

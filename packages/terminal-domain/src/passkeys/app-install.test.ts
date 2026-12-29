@@ -224,28 +224,6 @@ test("unknown and missing install failures stay generic without recommending a b
   }
 })
 
-test("row 2412: directional contract failures tell who needs the update, and old and new pages stay readable", () => {
-  const older = appInstallFailureReason("app_install_package_incompatible_contract_app_older")
-  assert.equal(older, "This App needs an update before it works with this version of Chariox.")
-  assert.doesNotMatch(older, /update chariox|publisher|try again|app_install/i)
-
-  const newer = appInstallFailureReason("app_install_package_incompatible_contract_app_newer")
-  assert.equal(newer, "This App needs a newer version of Chariox. Update Chariox before installing it.")
-  assert.match(newer, /update chariox/i)
-  assert.doesNotMatch(newer, /publisher|try again|app_install/i)
-
-  // Cross-version: newer page meeting an older kernel's non-directional failure code.
-  assert.equal(
-    appInstallFailureReason("app_install_package_incompatible_contract"),
-    "This App isn't compatible with this version of Chariox. Update Chariox or choose a compatible App version.",
-  )
-  // Cross-version: an older page (or unknown future sub-code) never leaks raw codes.
-  assert.equal(
-    appInstallFailureReason("app_install_package_incompatible_contract_future"),
-    "The App could not be installed.",
-  )
-})
-
 test("a destination that names a credential asks for an account, allowed what its routes need at most", () => {
   const install = (routes: unknown) => appInstallFromWire({ request_id: "i", operation: "install", review: { appId: "com.chariox.github", capabilities: { network: [
     { origin: "https://api.github.com", methods: ["GET"], credential: "github", routes },

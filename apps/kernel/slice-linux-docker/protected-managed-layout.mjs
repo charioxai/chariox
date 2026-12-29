@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 import { mkdirSync, chmodSync, existsSync, readdirSync, lstatSync } from "node:fs"
 import { join } from "node:path"
 import { preparePrivateHostRoot, verifyPrivateHostDirectory } from "./protected-host-root.mjs"

@@ -11,8 +11,6 @@ enum TurnEnd {
     ErrorWithoutTermination,
     /// The turn stays open while the person signs in again.
     SignInRecovery,
-    SignInExit,
-    NetworkExit,
 }
 
 // MP-08 / MP-09 / MP-10 / MP-11: exercise the common failure entry after the
@@ -50,8 +48,7 @@ async fn process_end_settles_tools(provider: &str, end: TurnEnd, large_output: b
         Vec::new(),
     )
     .unwrap();
-    let signing_in = matches!(end, TurnEnd::SignInRecovery | TurnEnd::SignInExit);
-    if signing_in {
+    if end == TurnEnd::SignInRecovery {
         run_on_expired_claude_account(&mut app, session.id(), &agent, run.id());
     }
     let app = Arc::new(Mutex::new(app));
@@ -109,18 +106,11 @@ async fn process_end_settles_tools(provider: &str, end: TurnEnd, large_output: b
         TurnEnd::MemoryLimit => Some(ProviderRunTermination::memory_limit(33554432, now)),
         TurnEnd::OutsideEnd => Some(ProviderRunTermination::outside_end(now)),
         TurnEnd::ErrorWithoutTermination => None,
-        TurnEnd::NetworkExit => Some(
-            ProviderRunTermination::process_exit(1, now).with_process_failure(Some(
-                &crate::provider::TurnOutcome::classify("dev-stub", "Network is unreachable"),
-            )),
-        ),
-        TurnEnd::SignInRecovery | TurnEnd::SignInExit => {
-            Some(ProviderRunTermination::explicit_provider_error(
-                "claude",
-                "API Error: 401 refresh_token_expired",
-                now,
-            ))
-        }
+        TurnEnd::SignInRecovery => Some(ProviderRunTermination::explicit_provider_error(
+            "claude",
+            "API Error: 401 refresh_token_expired",
+            now,
+        )),
     };
     let message = termination
         .as_ref()
@@ -131,41 +121,16 @@ async fn process_end_settles_tools(provider: &str, end: TurnEnd, large_output: b
         || crate::provider::TurnOutcome::classify("dev-stub", message).reason,
         |termination| termination.reason.clone(),
     );
-    if matches!(end, TurnEnd::SignInExit | TurnEnd::NetworkExit) {
-        runtime
-            .settle_unexpected_provider_run_exit_with_diagnostic(
-                session.id(),
-                run.id(),
-                agent.id(),
-                termination.clone().unwrap(),
-                Some(message),
-            )
-            .await
-            .unwrap();
-        let expected: &[&str] = if signing_in {
-            &[]
-        } else {
-            &["Provider CLI exited with status 1. Network is unreachable. Check the connection to the provider, then send the request again."]
-        };
-        crate::runtime::state::assert_exit_lines(
-            &runtime,
+    runtime
+        .fail_owned_provider_prompt_with_termination(
             session.id(),
-            agent.id(),
             run.id(),
-            expected,
-        );
-    } else {
-        runtime
-            .fail_owned_provider_prompt_with_termination(
-                session.id(),
-                run.id(),
-                message,
-                true,
-                termination.clone(),
-            )
-            .await
-            .unwrap();
-    }
+            message,
+            true,
+            termination.clone(),
+        )
+        .await
+        .unwrap();
     let records = runtime
         .owned
         .terminal_stream
@@ -221,6 +186,7 @@ async fn process_end_settles_tools(provider: &str, end: TurnEnd, large_output: b
         .session_store
         .get_session(session.id())
         .unwrap();
+    let signing_in = end == TurnEnd::SignInRecovery;
     assert_eq!(
         session.active_prompt_for_agent(agent.id()).is_some(),
         signing_in,
@@ -277,17 +243,7 @@ fn run_on_expired_claude_account(
 }
 
 #[tokio::test]
-async fn row2950_sign_in_recovery_owns_the_card_and_network_gets_one_line() {
-    // Each kernel leaves its first run's sign-in card open in a process-wide store.
-    crate::test_support::isolated_env_test!();
-    process_end_settles_tools("claude", TurnEnd::SignInExit, false).await;
-    process_end_settles_tools("codex", TurnEnd::NetworkExit, false).await;
-}
-
-#[tokio::test]
 async fn process_end_settles_tools_cases() {
-    // Each kernel leaves its first run's sign-in card open in a process-wide store.
-    crate::test_support::isolated_env_test!();
     {
         eprintln!("case: claude_memory_limit_settles_pending_tool");
         process_end_settles_tools("claude", TurnEnd::MemoryLimit, false).await;

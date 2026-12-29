@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 mod account_usage;
 mod background_commands;
 mod context_failure;
@@ -2512,13 +2510,13 @@ fn claude_headless_early_exit_before_ack_has_bounded_diagnostic() {
         .expect_err("an exited provider must fail before native dispatch");
     assert!(error
         .to_string()
-        .contains("Your message did not reach the agent:"));
+        .contains("Provider exited before the prompt was delivered:"));
     assert!(
         error.to_string().contains("status 1"),
         "MP-08 / MP-10: an early exit must preserve the real child status: {error}"
     );
     assert!(
-        error.to_string().contains("Send it again."),
+        error.to_string().contains("Retry"),
         "a failed first turn needs recovery"
     );
     assert!(fs::read_to_string(&context_file)

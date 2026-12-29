@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: a mutation of the owned Tab, not a new observation attachment.
 import {assertNotCancelled} from './browser-controller-actions.mjs';
 import {withWindowGeometry} from './kernel-browser-window-geometry.mjs';

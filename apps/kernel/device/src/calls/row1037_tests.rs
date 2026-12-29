@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row 1037 unit and live tests: ALSA DSP call audio bridge, warm persistent Piper worker,
 //! live streaming Whisper partial transcription, sentence-chunked streaming TTS with barge-in,
 //! offline 2G fallback, and real OnePlus 6 12-11 cellular call audio replay.

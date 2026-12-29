@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Local release replacement on the real writer/lifecycle with the libc worker
 //! fixture: the old generation's worker is drained, the new one must pass
 //! health before commit, and a failed start keeps the old generation.

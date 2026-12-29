@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 #[allow(unused_imports)]
 use crate::runtime::state::KernelRuntimeOwnedStateUpperTestExt as _;
 #[path = "cancelled_child_notice_tests.rs"]

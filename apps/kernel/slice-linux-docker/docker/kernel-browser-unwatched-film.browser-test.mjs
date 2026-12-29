@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 // Row 2280: a film nobody watches is paused by this host after a few seconds. Whoever looks at the Tab again finds it going on
 // where it was, in real Chrome. What the person paused stays paused, and an agent's look at the page starts nothing.
 import test from 'node:test';

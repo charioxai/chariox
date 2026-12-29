@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! vCard 3.0 (RFC 2426), the form evolution-data-server keeps a contact in: the fields Chariox
 //! reads and writes, and every other line of a card carried through exactly as it came, so a
 //! change from here never costs the person a photo, an address or what another app added.

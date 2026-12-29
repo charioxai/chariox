@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use base64::Engine as _;
 use chariox_kernel_state::runtime::state::DaemonAppStateExt as _;
 

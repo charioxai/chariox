@@ -135,7 +135,7 @@ impl KernelRuntimeState {
             }
         }
         for (session_id, count) in resumed {
-            self.owned.record_internal_notice(
+            self.owned.record_notice(
                 &session_id,
                 None,
                 self.owned

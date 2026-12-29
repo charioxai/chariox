@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! App delivery uses the same workflow queue, durable writer and provider dispatch
 //! as every terminal. No foreground view or second workflow scheduler is needed.
 use super::{KernelRuntimeOwnedState, KernelRuntimeState, WorkflowPromptDispatches};

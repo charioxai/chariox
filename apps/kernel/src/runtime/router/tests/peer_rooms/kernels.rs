@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Peers across kernels, receiving side: a request from a same-owner kernel reaches an
 //! ordinary agent of a room here exactly as a peer in another room does.
 use super::*;

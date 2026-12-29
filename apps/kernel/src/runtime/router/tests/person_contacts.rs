@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! `PersonContacts` through the router, as clients send it. Made-up contacts only.
 use std::sync::Arc;
 

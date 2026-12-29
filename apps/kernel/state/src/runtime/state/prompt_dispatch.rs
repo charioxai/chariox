@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Async direct-prompt dispatch entry points.
 //!
 //! This layer validates runtime state, starts or queues prompts, and hands provider-specific
@@ -1199,7 +1196,7 @@ impl KernelRuntimeState {
         self.finish_owned_prompt_submission(&mut submission, false)
             .await?;
         let session_id = prepared.session_id.as_str();
-        self.owned.record_internal_notice(
+        self.owned.record_notice(
             session_id,
             None,
             self.owned

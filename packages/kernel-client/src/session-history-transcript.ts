@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: MIT OR Apache-2.0
 import {
   formatToolTranscriptUpdate,
   mergeToolTranscriptUpdate,
@@ -56,7 +54,6 @@ import {
   sessionHistoryOutlineTurnPromptMetadata,
   type SessionHistoryOutlineTurnPromptMetadata,
 } from "./session-history-outline.js"
-import { formatRuntimeNoticeMessage, runtimeNoticeShouldRenderInAgentPane } from "./runtime-notice.js"
 import { mergeAdjacentSessionHistoryPageEntries } from "./session-history-page-entries.js"
 import { expandSessionHistoryPageSequences } from "./session-history-page-sequences.js"
 import type {
@@ -269,8 +266,8 @@ export function hydrateSessionHistoryTranscriptEntries(
         })
         break
       case "notice":
-        if (!runtimeNoticeShouldRenderInAgentPane(pageEntry.entry.text, pageEntry.entry.notice_kind)) break
-        appendTranscriptEntry("notice", formatRuntimeNoticeMessage(pageEntry.entry.text, { timestampMs: pageEntry.entry.timestamp_ms }), {
+        if (pageEntry.entry.notice_kind === "internal") break
+        appendTranscriptEntry("notice", pageEntry.entry.text, {
           ...entryOptions,
           ...identityOptions,
           ...observedOptions,

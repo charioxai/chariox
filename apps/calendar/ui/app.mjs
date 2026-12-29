@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 import { timeline } from './timeline.mjs';
 import { settled } from './drag.mjs';
 import { clock } from './time.mjs';

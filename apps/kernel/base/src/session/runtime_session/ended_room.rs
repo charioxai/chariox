@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! What an ended Room does with its workflow work. Nobody takes its runs or waiting
 //! queue prompts up again, so they stop there, and each says why; a reopened Room starts
 //! only what somebody starts there.

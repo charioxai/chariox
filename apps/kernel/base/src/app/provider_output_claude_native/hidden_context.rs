@@ -237,11 +237,11 @@ impl ProviderOutputClaudeNativeBridge<'_> {
         provider_run: &RuntimeProviderRun,
         error: &DaemonError,
     ) {
-        self.app.record_error_notice(
+        self.app.record_notice(
             session_id,
             Some(provider_run.id()),
             self.app.attachments.list_session_attachment_ids(session_id),
-            format!("This turn started without its skills: {error}"),
+            format!("Skills were not delivered to this turn: {error}"),
         );
     }
 
@@ -275,7 +275,7 @@ impl ProviderOutputClaudeNativeBridge<'_> {
             .providers
             .acknowledge_typed_leased_skills(run_id, &context, prompt_id, skills)
         {
-            self.app.record_internal_notice(
+            self.app.record_notice(
                 session_id,
                 Some(run_id),
                 self.app.attachments.list_session_attachment_ids(session_id),

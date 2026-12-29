@@ -158,7 +158,7 @@ impl KernelRuntimeOwnedState {
                 self.agent_store.get_agent(&agent_id)?.worktree_id(),
             ),
         )? {
-            self.record_internal_notice_for_agent(
+            self.record_notice_for_agent(
                 &session_id,
                 None,
                 Some(&agent_id),

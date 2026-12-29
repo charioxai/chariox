@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Local 1015: the pane feed through the router, as a provider terminal and the web pane read it.
 use super::*;
 use crate::local::{GetPaneFeedRequest, PaneFeed, PaneState, ReportPaneSettingsRequest};

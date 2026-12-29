@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use crate::error::DaemonError;
 use crate::local::RoomEnvironmentResourceInventory;
 use crate::runtime::browser_controller_event::{RoomBrowserEvent, RoomBrowserEventBatch};

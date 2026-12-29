@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 export const browserUserMessages = Object.freeze({
  account: 'MP-08: cannot use the unprivileged browser account. Check that useradd and getent are installed and that chariox-browser is a locked system account, then retry',
  nested: 'MP-08: browser confinement could not start because the kernel is already inside Bubblewrap (nested confinement). For a drill, ask the host operator to start a dedicated drill kernel as a host service with its own Chariox home, or use a dedicated lab machine',

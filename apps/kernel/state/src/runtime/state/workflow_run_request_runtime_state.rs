@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Runtime request handlers for workflow run invoke, cancel, and resume operations.
 
 use super::workflow_request_runtime_state::workflow_response_session;

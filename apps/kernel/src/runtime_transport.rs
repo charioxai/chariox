@@ -45,11 +45,9 @@ pub(crate) mod unix_access;
 pub(crate) use chariox_kernel_state::runtime_transport::command_cache;
 mod outbound;
 mod outgoing;
-mod room_list_due;
 mod socket_options;
 mod subscription_projection;
 mod subscriptions;
-pub(crate) use room_list_due::{RoomListDue, RoomListSequences};
 pub(crate) use subscriptions::await_subscription_work_with_heartbeats;
 
 pub(crate) use subscription_projection::{
@@ -959,7 +957,7 @@ where
     let machine_notice_task =
         tokio::spawn(async move { machine_notice_state.run_cloud_machine_notices().await });
     #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
-    let device_events_state = router.device_events_state();
+    let device_events_state = router.runtime_state();
     #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
     let device_events_task =
         tokio::spawn(async move { device_events_state.run_device_events().await });
@@ -2245,18 +2243,25 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
             let outgoing_tx = outgoing_tx.clone();
             let close_tx = close_tx.clone();
             let close_requested = Arc::clone(close_requested);
-            let reach_unlock_wait = reach.as_ref().map(|reach| reach.id.clone());
+            let reach_unlock_wait = reach
+                .as_ref()
+                .map(|reach| (reach.id.clone(), reach.agent_id.clone()));
             let turn = crate::transport::relay_client::send_now_key(&request)
                 .map(|key| runtime.send_order.reserve_payload(key));
             tokio::spawn(async move {
                 let _permit = permit;
                 let session_id = command.session_id.clone();
                 let attachment_id = command.attachment_id.clone();
-                let reach_ready = if let Some(reach_id) = reach_unlock_wait {
+                let reach_ready = if let Some((reach_id, reach_agent_id)) = reach_unlock_wait {
                     router
                         .runtime_state()
-                        .wait_and_authorize_reach(&reach_id, &request, false)
+                        .hold_reach_request_until_unlocked(&reach_agent_id, &request)
                         .await
+                        .and_then(|()| {
+                            router
+                                .runtime_state()
+                                .authorize_reach_request(&reach_id, &request)
+                        })
                 } else {
                     Ok(())
                 };

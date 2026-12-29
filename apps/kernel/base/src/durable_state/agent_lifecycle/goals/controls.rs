@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08 / MP-09 / MP-10 / MP-11 A12: shared goal controls policy.
 use super::*;
 pub fn control(

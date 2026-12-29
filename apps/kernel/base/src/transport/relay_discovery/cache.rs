@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! One Cloud flight per enrollment for the kernel list and one for the grants. Only the short map
 //! lookup is global.
 use super::authorization::{cloud_directory_key, DirectoryMembership, VisibleDirectory};

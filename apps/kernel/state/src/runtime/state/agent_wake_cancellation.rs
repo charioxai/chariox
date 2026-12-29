@@ -80,7 +80,7 @@ impl KernelRuntimeOwnedState {
             Ok(_) => unreachable!(),
             Err(error) => {
                 tracing::warn!(%error, "MP-09 A03: wake retirement failed during teardown");
-                self.record_internal_notice_for_agent(
+                self.record_notice_for_agent(
                     room,
                     None,
                     agent,
@@ -109,8 +109,6 @@ impl KernelRuntimeOwnedState {
                 tracing::warn!(%error, "MP-09 A03: watched processes unavailable during teardown")
             }
         }
-        // The retired waits leave the published Room only with a snapshot.
-        let _ = self.session_snapshot(room);
         retire_error.map_or(Ok(()), Err)
     }
 }

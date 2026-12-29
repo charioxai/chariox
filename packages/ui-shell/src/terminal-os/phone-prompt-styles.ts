@@ -32,7 +32,7 @@ export const phonePromptStyles = `
     transform: translate3d(0, calc(-1 * (var(--px) * 284 + env(safe-area-inset-bottom) + var(--density-radius))), 0);
     transition: transform var(--move-duration) cubic-bezier(.22, 1, .36, 1);
   }
-  /* Row 1070: typing above the keyboard, the access summary is hidden and gives its width to the model name; it keeps its height, so the chip does not move. The variant stays (row 2992). */
+  /* Row 1070: typing above the keyboard, the access and effort summary is hidden and gives its width to the model name; it keeps its height, so the chip does not move. */
   .terminal-os .shell .prompt-bar[data-phone-typing="true"] .phone-model-summary { visibility: hidden; pointer-events: none; flex: none; width: 0; }
   .terminal-os .shell .prompt-bar[data-phone-folded="true"] { left: auto; flex-direction: row; align-items: center; gap: var(--density-gap); }
   .terminal-os .shell .prompt-bar[data-phone-folded="true"] > :not(.phone-show-prompt, .phone-folded-voice, style) { display: none; }

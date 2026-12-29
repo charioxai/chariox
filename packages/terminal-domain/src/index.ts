@@ -11,7 +11,7 @@ export { browserH264MinimumProtocolVersion, browserH264Resource, kernelSupportsB
 export { kernelSupportsUsageLimitResume, startKernelUsageLimitResume, usageLimitResumeMinimumProtocolVersion, usageLimitResumePath, usageLimitResumeResource, type KernelUsageLimitResume, type UsageLimitResume } from "./usage-limit/kernel-usage-limit-resume.js"
 export { assistantToolLoadingPath, assistantToolLoadingResource, defaultToolLoadingSettings, kernelCanReadToolLoading, roomAgentToolLoadingPath, roomAgentToolLoadingResource, startKernelToolLoading, type KernelToolLoading, type ToolLoadingMode, type ToolLoadingSettings, type ToolLoadingTarget } from "./tool-loading/kernel-tool-loading.js"
 export { kernelRestartMinimumProtocolVersion, kernelSupportsKernelRestart, restartKernelRequest, updateThenRestartHint } from "./kernel-restart/kernel-restart.js"
-export { isStripeUsageLimitCard, readUsageLimit, usageLimitAccountLabel, usageLimitAlternatives, usageLimitDecisionPrefix, usageLimitWording, type RoomUsageLimit, type UsageLimitAction } from "./room/usage-limit-stop.js"
+export { isStripeUsageLimitCard, readUsageLimit, usageLimitAlternatives, usageLimitDecisionPrefix, usageLimitWording, type RoomUsageLimit, type UsageLimitAction } from "./room/usage-limit-stop.js"
 export { dictationSetupKey } from "./dictation/setup-choice.js"
 export * from "./phone/call-agent-prompt.js"
 export * from "./phone/kernel-phone.js"
@@ -123,7 +123,7 @@ export * from "./room/room-session.js"
 export { RoomFileTooLarge } from "./room/room-file.js"
 export { agentDisplayName } from "./room/room-state.js"
 export { withRunningTurn } from "./room/goal-follow-up.js"
-export { agentStatusLine, formatWaitAge, isInternalWaitId, isSubAgentWait, lastActivityText, liveActivityStep, livenessWithoutShownCards, livenessWithoutSubAgents, readLiveness, roomWaitKinds, runningStepWaitNote, TOOL_SILENT_AFTER_MS, waitReasonText, waitTaskDisplayName, type RoomLiveness, type RoomStopTarget, type RoomWaitEventReason, type RoomWaitKind, type RoomWaitingOn, type WaitReasonOptions } from "./room/wait-reason.js"
+export { agentStatusLine, formatWaitAge, lastActivityText, liveActivityStep, livenessWithoutShownCards, readLiveness, runningStepWaitNote, TOOL_SILENT_AFTER_MS, waitReasonText, type RoomLiveness, type RoomStopTarget, type RoomWaitKind, type RoomWaitingOn, type WaitReasonOptions } from "./room/wait-reason.js"
 export type { RoomAgent, RoomWaitEvent, RoomAnswer, RoomDecision, RoomBanner, RoomGoalControl, RoomInteraction, RoomInteractionChoice, RoomInteractionReply, RoomBrowserRegion, RoomBrowserBinding, RoomSudoWindow, RoomSetupStep } from "./room/room-state.js"
 export * from "./prompt/agent-move-choices.js"
 export * from "./requests/agent-move.js"
@@ -325,7 +325,6 @@ export {
   kernelRefusesDeviceLock,
   kernelSupportsDeviceLock,
   kernelSupportsHeyPhoneWhileLocked,
-  kernelTalksRemotelyWhileLocked,
   kernelTalksWhileLocked,
   parseDeviceLockState,
   startKernelDeviceLock,

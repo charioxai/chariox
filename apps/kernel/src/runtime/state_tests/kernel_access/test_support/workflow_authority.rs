@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use super::session_authority::external_command;
 use super::*;
 use crate::runtime::workflow_actor::WorkflowRuntime;

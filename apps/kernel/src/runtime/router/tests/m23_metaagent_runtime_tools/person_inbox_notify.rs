@@ -420,7 +420,7 @@ async fn lock(room: &Room, command: crate::local::LockCommand) -> crate::local::
     match room.router.dispatch(command, request).await.unwrap() {
         LocalDaemonResponse::Device {
             result: crate::local::DeviceResult::Lock { lock },
-        } => *lock,
+        } => lock,
         other => panic!("expected the lock state, got {other:?}"),
     }
 }

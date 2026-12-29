@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 fn persist_workflow_session_state(
@@ -162,7 +160,9 @@ pub fn on_workflow_prompt_completed(
                 session_id,
                 provider_run_id,
                 app.attachments().list_session_attachment_ids(session_id),
-                format!("Workflow failed after a turn error: {provider_diagnostic}"),
+                format!(
+                    "Workflow run `{workflow_run_id}` failed after provider turn failure: {provider_diagnostic}"
+                ),
             );
             if release_settled_workflow_claims(app, session_id, prompt, provider_run_id) {
                 let _ = retry_blocked_workflow_claims(app);
@@ -205,7 +205,7 @@ pub fn on_workflow_prompt_completed(
                 warning.message.clone(),
             );
             record_and_route_workflow_failure(app, session_id, workflow_run_id, &failure);
-            app.record_internal_notice(
+            app.record_notice(
                 session_id,
                 None,
                 app.attachments().list_session_attachment_ids(session_id),
@@ -252,8 +252,8 @@ pub fn on_workflow_prompt_completed(
             provider_run_id,
             app.attachments().list_session_attachment_ids(session_id),
             format!(
-                "The workflow stopped: a step's result could not be passed on: {}",
-                failure.message
+                "Workflow run `{workflow_run_id}` failed handoff validation on edge `{}`: {}",
+                failure.edge_id, failure.message
             ),
         );
     }
@@ -274,7 +274,7 @@ pub fn on_workflow_prompt_completed(
             provider_run_id,
             app.attachments().list_session_attachment_ids(session_id),
             format!(
-                "The workflow stopped: the final result was not usable: {}",
+                "Workflow run `{workflow_run_id}` failed final output validation: {}",
                 failure.message
             ),
         );
@@ -295,7 +295,9 @@ pub fn on_workflow_prompt_completed(
             session_id,
             provider_run_id,
             app.attachments().list_session_attachment_ids(session_id),
-            "The workflow stopped: a step gave no usable result.",
+            format!(
+                "Workflow run `{workflow_run_id}` failed because the provider produced no structured output."
+            ),
         );
     }
     if validation_warnings.is_empty()
@@ -399,7 +401,7 @@ pub fn on_workflow_provider_failure(
         session_id,
         provider_run_id,
         app.attachments().list_session_attachment_ids(session_id),
-        format!("Workflow failed after a turn error: {message}"),
+        format!("Workflow run `{workflow_run_id}` failed after provider turn failure: {message}"),
     );
     maybe_start_next_queued_workflow_prompt(app, session_id);
     persist_workflow_session_state(app, session_id, "workflow_provider_failed")?;
@@ -548,7 +550,7 @@ fn maybe_start_next_queued_workflow_prompt(app: &mut DaemonApp, session_id: &str
                 session_id,
                 None,
                 app.attachments().list_session_attachment_ids(session_id),
-                format!("Could not start a waiting workflow message: {error}"),
+                format!("Failed to start queued workflow prompt: {error}"),
             );
         }
     }

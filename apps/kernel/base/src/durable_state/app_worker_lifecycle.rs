@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Runtime health and restart intent on the sole kernel writer. These rows do
 //! not approve installations or replace package, publisher or process proofs.
 mod store;

@@ -483,15 +483,10 @@ pub(super) fn read_documents(
 
 fn check_compatibility(manifest: &ManifestV2, policy: &PolicyV2) -> Result<()> {
     if manifest.app_contract_version != APP_CONTRACT_VERSION_V2 {
-        let reason = if manifest.app_contract_version < APP_CONTRACT_VERSION_V2 {
-            "this App needs an update"
-        } else {
-            "this App needs a newer version of Chariox"
-        };
         return Err(PackageError::new(
             ErrorCode::IncompatibleContract,
             format!(
-                "{reason}: it has App contract {}, Chariox runs contract {APP_CONTRACT_VERSION_V2}",
+                "this App needs an update: it has App contract {}, Chariox runs contract {APP_CONTRACT_VERSION_V2}",
                 manifest.app_contract_version
             ),
         ));

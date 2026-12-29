@@ -1,5 +1,3 @@
-# SPDX-FileCopyrightText: Chariox contributors
-# SPDX-License-Identifier: AGPL-3.0-only
 """MP-08 / MP-11: owned desktop supervisor signal boundaries."""
 import importlib.util
 import os

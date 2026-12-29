@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-10 / MP-11: a `$name` typed in Claude's own composer on a leased worker
 // resolves against the home's name view and the lease's verified cache.
 use super::skill_hook_fakes::{DeliverSkill, PassthroughPolicy, TypedReceipt, TYPED_RECEIPTS};

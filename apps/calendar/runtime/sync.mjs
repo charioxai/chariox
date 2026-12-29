@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 import { apiProvider } from './providers.mjs';
 import { davProvider } from './dav.mjs';
 import { key } from './store.mjs';

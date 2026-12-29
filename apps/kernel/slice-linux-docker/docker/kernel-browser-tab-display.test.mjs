@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11 (P1): a parked Tab display holds the push pump's credit without frames; a commit unparks it.
 import test from 'node:test';
 import assert from 'node:assert/strict';

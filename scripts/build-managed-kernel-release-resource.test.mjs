@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import { createHash, generateKeyPairSync, verify } from "node:crypto"
 import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises"
@@ -227,17 +225,13 @@ if [ "$1" = buildx ] && [ "$2" = build ]; then
   esac
   destination=
   source_commit_arg=
-  release_version_arg=
   previous=
   for argument do
     if [ "$previous" = --output ]; then
       case "$argument" in type=local,dest=*) destination=\${argument#type=local,dest=} ;; *) exit 96 ;; esac
     fi
     if [ "$previous" = --build-arg ]; then
-      case "$argument" in
-        CHARIOX_SOURCE_COMMIT=*) source_commit_arg=\${argument#CHARIOX_SOURCE_COMMIT=} ;;
-        CHARIOX_RELEASE_VERSION=*) release_version_arg=\${argument#CHARIOX_RELEASE_VERSION=} ;;
-      esac
+      case "$argument" in CHARIOX_SOURCE_COMMIT=*) source_commit_arg=\${argument#CHARIOX_SOURCE_COMMIT=} ;; esac
     fi
     previous=$argument
   done
@@ -269,27 +263,6 @@ if [ "$1" = buildx ] && [ "$2" = build ]; then
     source-commit-missing) ;;
     source-commit-mismatch) printf '0000000000000000000000000000000000000000\\n' > "$destination/chariox-kernel.source-commit" ;;
     *) [ -z "$source_commit_arg" ] || printf '%s\\n' "$source_commit_arg" > "$destination/chariox-kernel.source-commit" ;;
-  esac
-  effective_version="\${release_version_arg:-0.1.0}"
-  case "$scenario" in
-    kernel-version-missing)
-      printf '%s\\n' "$effective_version" > "$destination/chariox.release-version"
-      ;;
-    cli-version-missing)
-      printf '%s\\n' "$effective_version" > "$destination/chariox-kernel.release-version"
-      ;;
-    kernel-version-mismatch)
-      printf '0.1.0\\n' > "$destination/chariox-kernel.release-version"
-      printf '%s\\n' "$effective_version" > "$destination/chariox.release-version"
-      ;;
-    cli-version-mismatch)
-      printf '%s\\n' "$effective_version" > "$destination/chariox-kernel.release-version"
-      printf '0.1.0\\n' > "$destination/chariox.release-version"
-      ;;
-    *)
-      printf '%s\\n' "$effective_version" > "$destination/chariox-kernel.release-version"
-      printf '%s\\n' "$effective_version" > "$destination/chariox.release-version"
-      ;;
   esac
   printf 'GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\\n' > "$destination/COPYING.LGPLv2.1"
   printf 'MIT License\\n' > "$destination/COPYING.VAAPI-MIT"
@@ -1122,77 +1095,4 @@ test("managed release Dockerfile cli-builder derives compile target and ELF arch
   // Verify the stage maps amd64 -> linux-x64 (EM_X86_64=62) and arm64 -> linux-arm64 (EM_AARCH64=183)
   assert.match(stage, /amd64.*cli_target="linux-x64".*expected_e_machine=62/s)
   assert.match(stage, /arm64.*cli_target="linux-arm64".*expected_e_machine=183/s)
-})
-
-test("Rows 2314 + 2973: managed release build embeds CHARIOX_RELEASE_VERSION in kernel and CLI and rejects 0.1.0 mismatches", async (context) => {
-  const dockerfile = await readFile(join(repositoryRoot, "apps/kernel/slice-linux-docker/docker/Dockerfile"), "utf8")
-  const rustStageStart = dockerfile.indexOf(" AS rust-builder")
-  const cliStageStart = dockerfile.indexOf(" AS cli-builder")
-  const artifactStageStart = dockerfile.indexOf("FROM scratch AS managed-release-artifacts")
-  assert.ok(rustStageStart > 0 && cliStageStart > rustStageStart && artifactStageStart > cliStageStart)
-  const rustStage = dockerfile.slice(rustStageStart, cliStageStart)
-  const cliStage = dockerfile.slice(cliStageStart, artifactStageStart)
-
-  assert.match(rustStage, /^ARG CHARIOX_RELEASE_VERSION=""$/m)
-  assert.match(cliStage, /^ARG CHARIOX_RELEASE_VERSION=""$/m)
-  const versionGuard = rustStage.match(/if \[ -n "\$CHARIOX_RELEASE_VERSION" \]; then[\s\S]*?unset CHARIOX_RELEASE_VERSION;\s*\\?\n\s*fi/)?.[0]?.replace(/\\\n/g, "\n")
-  assert.ok(versionGuard, "rust-builder must validate CHARIOX_RELEASE_VERSION and unset when empty")
-  for (const [value, expectedStatus, expectedExported] of [
-    ["", 0, "unset"],
-    ["0.1.3", 0, "0.1.3"],
-    ["0.2.0-rc.1", 0, "0.2.0-rc.1"],
-    ["v0.1.3", 2, null],
-    ["0.1.3;id", 2, null],
-    ["0.1.3\n0.1.4", 2, null],
-  ]) {
-    const check = spawnSync(
-      "sh",
-      ["-c", `${versionGuard}; if [ "\${CHARIOX_RELEASE_VERSION+set}" = set ]; then printf '%s' "$CHARIOX_RELEASE_VERSION"; else printf 'unset'; fi`],
-      { encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin", CHARIOX_RELEASE_VERSION: value } },
-    )
-    assert.equal(check.status, expectedStatus, `version guard status for ${JSON.stringify(value)}: ${check.stderr}`)
-    if (expectedStatus === 0) assert.equal(check.stdout, expectedExported)
-  }
-  assert.match(rustStage, /"target\/\$profile_dir\/chariox-kernel" --version/)
-  assert.match(rustStage, /\/opt\/chariox-prebuilt\/chariox-kernel --version/)
-  assert.match(rustStage, /\/opt\/chariox-prebuilt\/chariox --version/)
-  assert.match(rustStage, /chariox-kernel\.release-version/)
-  assert.match(cliStage, /version="\$\{CHARIOX_RELEASE_VERSION:-\$\(awk -F '"' '\/\^version = \/ \{print \$2; exit\}' apps\/kernel\/Cargo\.toml\)\}"/)
-  assert.match(cliStage, /test "\$\(\/out\/chariox --version\)" = "chariox \$version"/)
-  assert.match(cliStage, /\/out\/chariox\.release-version/)
-  assert.match(dockerfile, /^COPY --from=cli-builder \/out\/chariox\.release-version \/chariox\.release-version$/m)
-  assert.match(dockerfile, /^COPY --from=rust-builder \/opt\/chariox-source\/target\/release\/chariox-kernel\.release-version \/chariox-kernel\.release-version$/m)
-
-  const okRoot = await mkdtemp(join(tmpdir(), "chariox-managed-build-version-ok-"))
-  context.after(() => rm(okRoot, { recursive: true, force: true }))
-  const okFixture = await makeFixture(okRoot)
-  await okFixture.configure({ scenario: "bounded" })
-  const badVersion = okFixture.run(["--version", "v0.1.3"])
-  assert.equal(badVersion.status, 1)
-  assert.match(badVersion.stderr, /semantic version without a leading v/)
-
-  const okResult = okFixture.run(["--version", "0.1.3"])
-  assert.equal(okResult.status, 0, okResult.stderr)
-  const trace = (await readFile(okFixture.trace, "utf8")).trim().split("\n")
-  const buildLine = trace.find((line) => line.startsWith(`buildx build --builder ${builderName}`))
-  assert.ok(buildLine, trace.join("\n"))
-  assert.match(buildLine, /--build-arg CHARIOX_RELEASE_VERSION=0\.1\.3\b/)
-  const attestation = JSON.parse(await readFile(join(okFixture.output, "build-attestation.json"), "utf8"))
-  assert.equal(attestation.releaseVersion, "0.1.3")
-
-  for (const [scenario, pattern] of [
-    ["kernel-version-missing", /unexpected file set/],
-    ["cli-version-missing", /unexpected file set/],
-    ["kernel-version-mismatch", /chariox-kernel\.release-version \(0\.1\.0\) does not match expected release version \(0\.1\.3\)/],
-    ["cli-version-mismatch", /chariox\.release-version \(0\.1\.0\) does not match expected release version \(0\.1\.3\)/],
-  ]) {
-    const root = await mkdtemp(join(tmpdir(), `chariox-managed-build-${scenario}-`))
-    context.after(() => rm(root, { recursive: true, force: true }))
-    const fixture = await makeFixture(root)
-    await fixture.configure({ scenario })
-    const result = fixture.run(["--version", "0.1.3"])
-    assert.equal(result.status, 1, `${scenario} must fail`)
-    assert.match(result.stderr, pattern)
-    assert.equal(await readdir(root).then((entries) => entries.includes("output")), false)
-  }
 })

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! One tick of a running terminal: PTY output into the screen, shell exit,
 //! foreground changes and the watches they fire.
 

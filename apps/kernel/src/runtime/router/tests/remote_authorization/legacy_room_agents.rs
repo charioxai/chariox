@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08 / MP-10 / MP-11 F4: the enrolled owner administers every agent of its pre-enrollment
 //! room, whether it was created under the `local` identity or under its Cloud identity.
 use super::historical_workflows::terminal_command;

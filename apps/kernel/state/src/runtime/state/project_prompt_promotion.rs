@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08/MP-10/MP-11: Project-aware queue promotion through normal provider activation.
 use super::owned::OwnedPromptCompletion;
 use super::*;
@@ -333,7 +330,7 @@ impl KernelRuntimeState {
                     Ok(true) => continue,
                     Ok(false) => return None,
                     Err(error) => {
-                        self.owned.record_internal_notice(
+                        self.owned.record_notice(
                             session_id,
                             None,
                             self.owned
@@ -393,7 +390,7 @@ impl KernelRuntimeState {
                             &refusal.to_string(),
                         ) {
                             Ok(dispatches) => self.spawn_workflow_prompt_dispatches(dispatches),
-                            Err(error) => self.owned.record_internal_notice(
+                            Err(error) => self.owned.record_notice(
                                 session_id,
                                 None,
                                 self.owned
@@ -405,13 +402,13 @@ impl KernelRuntimeState {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        self.owned.record_error_notice(
+                        self.owned.record_notice(
                             session_id,
                             None,
                             self.owned
                                 .attachment_store
                                 .list_session_attachment_ids(session_id),
-                            format!("Your message is still waiting after Vault unlock was refused: {error}"),
+                            format!("Queued prompt remained pending after its Vault unlock was refused: {error}"),
                         );
                         return None;
                     }
@@ -421,15 +418,15 @@ impl KernelRuntimeState {
             return match result {
                 Ok(started) => started,
                 Err(error) => {
-                    self.owned.record_error_notice(
+                    self.owned.record_notice(
                         session_id,
                         None,
                         self.owned
                             .attachment_store
                             .list_session_attachment_ids(session_id),
                         format!(
-                            "Your message is still waiting while preparing Project files: {error}"
-                        ),
+                        "Queued prompt remained pending while preparing Project inputs: {error}"
+                    ),
                     );
                     None
                 }
@@ -461,7 +458,7 @@ impl KernelRuntimeState {
                         Ok(Some(failed)) => Some((failed, false)),
                         Ok(None) => None,
                         Err(error) => {
-                            self.owned.record_internal_notice(
+                            self.owned.record_notice(
                                 session_id,
                                 None,
                                 self.owned
@@ -477,7 +474,7 @@ impl KernelRuntimeState {
                 }
                 Ok(None) => None,
                 Err(error) => {
-                    self.owned.record_internal_notice(
+                    self.owned.record_notice(
                         session_id,
                         None,
                         self.owned
@@ -501,7 +498,7 @@ impl KernelRuntimeState {
                 ))
                 .await
                 {
-                    self.owned.record_internal_notice(
+                    self.owned.record_notice(
                         session_id,
                         None,
                         self.owned

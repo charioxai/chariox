@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Peers across kernels, receiving side: a same-owner kernel's agent messages, steers or cancels
 //! an ordinary agent of a room here. Admission (owner, stamp) happened at the relay seam; this
 //! module resolves the target with the one peer resolver and applies the same inbox and cancel

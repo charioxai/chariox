@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! OpenCode session endpoint operations and snapshots.
 
 use std::time::{Duration, Instant};

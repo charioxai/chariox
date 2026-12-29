@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use std::sync::mpsc::TryRecvError;
 
 use crate::error::DaemonError;
@@ -44,7 +42,6 @@ pub fn drain_opencode_events(
     let mut terminal_failure = None;
     let mut explicit_provider_error = false;
     let mut notices = Vec::new();
-    let mut internal_notices = Vec::new();
     let mut resolved_model = None;
     let mut resolved_model_source = None;
     let mut resolved_variant = None;
@@ -537,7 +534,7 @@ pub fn drain_opencode_events(
             Ok(status) => status,
             Err(error) if chunks.is_empty() && completions.is_empty() => return Err(error),
             Err(_) => {
-                internal_notices.push("Could not check OpenCode status; retrying.".to_string());
+                notices.push("Could not check OpenCode status; retrying.".to_string());
                 return Ok(OpenCodeEventDrainResult {
                     chunks,
                     completions,
@@ -545,7 +542,6 @@ pub fn drain_opencode_events(
                     terminal_failure,
                     explicit_provider_error,
                     notices,
-                    internal_notices,
                     resolved_model,
                     resolved_model_source,
                     resolved_variant,
@@ -706,7 +702,6 @@ pub fn drain_opencode_events(
         terminal_failure,
         explicit_provider_error,
         notices,
-        internal_notices,
         resolved_model,
         resolved_model_source,
         resolved_variant,

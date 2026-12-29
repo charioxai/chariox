@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -65,11 +63,6 @@ const OPERATIONAL_HISTORY_WAL_CHECK_INTERVAL_BYTES: u64 = 1024 * 1024;
 const OPERATIONAL_HISTORY_READ_CONNECTIONS: usize = 4;
 const OPERATIONAL_HISTORY_WRITE_QUEUE_LIMIT: usize = 4096;
 const OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT: usize = 256;
-/// How long a write that finds the file busy is started again. One attempt waits up to the
-/// connection's 5 s, so its caller waits at most about 15 s.
-const OPERATIONAL_HISTORY_BUSY_RETRY: Duration = Duration::from_secs(10);
-/// Keeps an attempt that fails without waiting from turning into a busy loop.
-const OPERATIONAL_HISTORY_BUSY_PAUSE: Duration = Duration::from_millis(20);
 
 /// The prefix of the row a prompt's own start writes.
 pub const STARTED_PROMPT_MERGE_KEY_PREFIX: &str = "prompt:";
@@ -715,8 +708,6 @@ struct OperationalHistoryWriterHealth {
     committed_batches: AtomicU64,
     committed_records: AtomicU64,
     max_batch_records: AtomicU64,
-    /// The store closes: a busy file is not tried again.
-    closing: AtomicBool,
 }
 
 #[cfg(test)]
@@ -729,7 +720,6 @@ struct OperationalHistoryWriterHealthSnapshot {
 
 impl Drop for OperationalHistoryWriter {
     fn drop(&mut self) {
-        self.health.closing.store(true, Ordering::Release);
         self.sender
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1172,7 +1162,7 @@ impl OperationalHistoryStore {
         })?;
         let metadata_text = searchable_metadata(&replacement);
         let transaction = connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .transaction()
             .map_err(|error| operational_history_error("replace public history", error))?;
         transaction
             .execute(
@@ -1532,16 +1522,23 @@ fn commit_operational_history_batch(
     projector: &public_history::ProjectorSlot,
     committed_revision: &AtomicU64,
 ) {
-    let result = retry_while_busy(OPERATIONAL_HISTORY_BUSY_RETRY, &health.closing, || {
-        // A flush only waits for the writes before it; it needs no lock of its own.
-        if batch.iter().all(|request| request.records.is_empty()) {
-            return Ok(());
+    // Preparing the insert on a new connection opens the text index its triggers write to, and
+    // that reads the file. Without the write lock taken first, the write after such a read fails
+    // at once while another connection writes, whatever the busy timeout. A flush alone writes
+    // nothing and must not wait for other writers.
+    let behavior = if batch.iter().all(|request| request.records.is_empty()) {
+        rusqlite::TransactionBehavior::Deferred
+    } else {
+        rusqlite::TransactionBehavior::Immediate
+    };
+    let transaction = match connection.transaction_with_behavior(behavior) {
+        Ok(transaction) => transaction,
+        Err(error) => {
+            send_operational_history_batch_error(batch, error.to_string());
+            return;
         }
-        // Preparing the insert on a new connection opens the text index its triggers write to, and
-        // that reads the file. Without the write lock taken first, the write after such a read fails
-        // at once while another connection writes, whatever the busy timeout.
-        let transaction =
-            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    };
+    let result = (|| -> Result<(), rusqlite::Error> {
         let mut statement = transaction.prepare(OPERATIONAL_HISTORY_INSERT_SQL)?;
         let mut public_events = Vec::new();
         let mut answered = transaction.prepare(OPERATIONAL_HISTORY_ANSWERED_SESSION_SQL)?;
@@ -1592,7 +1589,7 @@ fn commit_operational_history_batch(
         public_history::write_public_batch(&transaction, &public_events, projector)?;
         drop(answered);
         transaction.commit()
-    });
+    })();
     match result {
         Ok(()) => {
             let batch_records = batch
@@ -1615,40 +1612,6 @@ fn commit_operational_history_batch(
             }
         }
         Err(error) => send_operational_history_batch_error(batch, error.to_string()),
-    }
-}
-
-/// Runs `attempt` again while the file is busy, until `limit` is over or the store closes. A
-/// failed attempt left nothing behind (its transaction was rolled back), so nothing is doubled,
-/// and the single writer thread keeps the order.
-fn retry_while_busy(
-    limit: Duration,
-    closing: &AtomicBool,
-    mut attempt: impl FnMut() -> Result<(), rusqlite::Error>,
-) -> Result<(), rusqlite::Error> {
-    let started = Instant::now();
-    let mut told = false;
-    loop {
-        match attempt() {
-            Err(error)
-                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
-                    && started.elapsed() < limit
-                    && !closing.load(Ordering::Acquire) =>
-            {
-                if !std::mem::replace(&mut told, true) {
-                    crate::logging::warn_with_fields(
-                        "daemon.history_writer",
-                        "the history file is busy; the write is kept and tried again",
-                        serde_json::json!({
-                            "error": error.to_string(),
-                            "waited_ms": started.elapsed().as_millis() as u64,
-                        }),
-                    );
-                }
-                thread::sleep(OPERATIONAL_HISTORY_BUSY_PAUSE);
-            }
-            result => return result,
-        }
     }
 }
 
@@ -1900,7 +1863,7 @@ fn backfill_operational_history_merge_keys(connection: &mut Connection) -> Resul
         indexed_events
     };
     let transaction = connection
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .transaction()
         .map_err(|error| operational_history_error("begin history merge-key migration", error))?;
     {
         let mut statement = transaction

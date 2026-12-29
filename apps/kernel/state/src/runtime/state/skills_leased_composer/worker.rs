@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08 / MP-10 / MP-11: verify and adapt the home-pinned context on its execution worker.
 use super::super::*;
 use crate::provider::skill_delivery::TypedSkillLoad;

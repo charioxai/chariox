@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: exact task cancellation via normal runtime paths.
 use super::*;
 use crate::durable_state::agent_lifecycle::{
@@ -32,15 +29,10 @@ impl KernelRuntimeOwnedState {
         cancellation: Operation,
     ) -> Result<Outcome, DaemonError> {
         let session = self.session_store.get_session(room)?;
-        let outcome = self
-            .prompt_state_owner
+        self.prompt_state_owner
             .with_active_prompt(&session, agent, |_| {
                 self.durable_state_store.agent_lifecycle(cancellation)
-            })?;
-        // The cancelled task's wait is over: only a snapshot takes it out of the published Room.
-        // The cancellation is committed whether or not this can be published.
-        let _ = self.session_snapshot(room);
-        Ok(outcome)
+            })
     }
 
     /// A01-S01: removed queued prompts never reached a provider. A wake or

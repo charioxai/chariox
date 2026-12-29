@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use crate::error::DaemonError;
 use crate::local::{KernelConnectionClass, LocalDaemonRequest, LocalDaemonResponse};
 use crate::runtime::projection::{
@@ -181,9 +179,8 @@ impl SessionRuntimeCommandExecutor {
                 Some(session)
             }
             Some(SessionProjectionAction::Remove { session_id }) => {
-                self.session_projection.remove_then(&session_id, || {
-                    self.agent_runtime_projection.remove_session(&session_id)
-                });
+                self.agent_runtime_projection.remove_session(&session_id);
+                self.session_projection.remove(&session_id);
                 None
             }
             None => None,

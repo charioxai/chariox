@@ -7,12 +7,19 @@ import { ActionControl } from "./action-control.js"
 import type { ShellUiActionName } from "./ui-actions/shell-ui-catalogue.js"
 import { Icon } from "./icon.js"
 import { useMessagePlace } from "./message-place.js"
-import { NOTICE_TICK_MS, noticeInSight, noticeReadingTime } from "./notice-timing.js"
 
-export { NOTICE_TICK_MS, noticeInSight, noticeReadingTime }
-const readingTime = noticeReadingTime
-const COUNT_MS = NOTICE_TICK_MS
-const inSight = noticeInSight
+/** Time to read a message before it closes by itself. A pointer or the keyboard on it holds it open; time in which nobody can see it does not count. */
+const readingTime = (message: string): number => 6000 + message.length * 50
+const COUNT_MS = 500
+
+/** Whether the message is in sight: the page is shown, and no panel, call or lock screen lies over the message. */
+function inSight(message: HTMLElement | null): boolean {
+  const doc = message?.ownerDocument
+  if (!message || !doc || doc.visibilityState === "hidden") return false
+  if (!doc.elementFromPoint) return true
+  const { left, top, width, height } = message.getBoundingClientRect(), on = doc.elementFromPoint(left + width / 2, top + height / 2)
+  return on !== null && message.contains(on)
+}
 
 export interface ToastAction {
   readonly label: string

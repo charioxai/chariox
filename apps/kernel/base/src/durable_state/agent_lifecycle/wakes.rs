@@ -551,31 +551,7 @@ fn settle_source(
 /// its exit is no news to the agent (row 1738).
 const CANCEL_ASKED_BY_AGENT: &str = "cancel_asked_by_agent";
 
-/// On a watched process or placed job's `detail`: the person asked to stop it while its task was
-/// Waiting, so when the supervisor confirms physical exit and nothing else remains in the wait,
-/// the wait closes quietly without waking the agent. Cleared by `tell_cancelled_exits` if a turn
-/// explicitly yields on the already-cancelling source.
-const CANCEL_ASKED_BY_OWNER: &str = "cancel_asked_by_owner";
-
-/// Transient in-memory flag stamped ONLY on the `AgentWake` returned by the exact transaction
-/// where `close_if_last_owner_cancel` closed the task's wait (never persisted to SQLite).
-const OWNER_WAIT_CLOSED: &str = "owner_wait_closed";
-
-/// Whether the exact transaction that returned `wake` closed its waiting task quietly.
-pub fn owner_wait_closed(wake: &AgentWake) -> bool {
-    wake.detail[OWNER_WAIT_CLOSED] == true
-}
-
-fn mark_owner_wait_closed(wake: &mut AgentWake) {
-    if wake.detail.is_null() {
-        wake.detail = serde_json::json!({});
-    }
-    if wake.detail.is_object() {
-        wake.detail[OWNER_WAIT_CLOSED] = true.into();
-    }
-}
-
-/// A turn that waits on a watched process after it was cancelled wants to hear that the
+/// A turn that waits on a watched process after the agent cancelled it wants to hear that the
 /// process is gone: its exit is told again.
 pub fn tell_cancelled_exits(
     tx: &Transaction<'_>,
@@ -594,43 +570,14 @@ pub fn tell_cancelled_exits(
             continue;
         };
         let mut wake: AgentWake = decode(&payload)?;
-        let changed = wake.detail.as_object_mut().is_some_and(|detail| {
-            let removed_agent = detail.remove(CANCEL_ASKED_BY_AGENT).is_some();
-            let removed_owner = detail.remove(CANCEL_ASKED_BY_OWNER).is_some();
-            removed_agent || removed_owner
-        });
-        if changed {
+        if wake
+            .detail
+            .as_object_mut()
+            .is_some_and(|detail| detail.remove(CANCEL_ASKED_BY_AGENT).is_some())
+        {
             save_wake(tx, &wake)?;
         }
     }
-    Ok(())
-}
-
-/// Passive next-turn notice recorded in the same transaction when supervisor confirmation of an
-/// owner-cancelled physical wake closes the wait quietly.
-fn record_owner_cancel_work_notice(
-    tx: &Transaction<'_>,
-    wake: &AgentWake,
-) -> Result<(), DaemonError> {
-    let notice = format!(
-        "The person cancelled your wait on `{}` and the kernel stopped the command; do not start it again unless asked",
-        wake.label
-    );
-    event(
-        tx,
-        occurrence(
-            &wake.room_id,
-            &wake.agent_id,
-            &wake.id,
-            "owner-cancelled",
-            "work_cancelled",
-            serde_json::json!({
-                "wait_work_id": wake.task_id,
-                "wait": wake.label,
-                "message": notice,
-            }),
-        ),
-    )?;
     Ok(())
 }
 
@@ -1213,24 +1160,10 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 let mut t = load(tx, &wake.task_id)?;
                 if let Some(o) = t.obligations.iter_mut().find(|o| o.id == id) {
                     o.status = "cancelled".into();
-                    o.dispatch_state = "cancelled".into();
                 }
                 t.revision += 1;
                 save(tx, &t)?;
                 cancel_settle(tx, &mut wake, now)?;
-                let mut t = load(tx, &wake.task_id)?;
-                if wake.detail[CANCEL_ASKED_BY_OWNER] == true
-                    && super::settled_waits::close_if_last_owner_cancel(tx, &mut t)?
-                {
-                    t.revision += 1;
-                    save(tx, &t)?;
-                    record_owner_cancel_work_notice(tx, &wake)?;
-                    mark_owner_wait_closed(&mut wake);
-                } else if t.state != ExecutionState::Waiting
-                    || wake.detail[CANCEL_ASKED_BY_AGENT] == true
-                {
-                    handle_cancel_receipt(tx, &wake)?;
-                }
                 return Ok(Outcome::Wakes(vec![wake]));
             }
             wake.next_due_ms = None;
@@ -1277,9 +1210,8 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             }
             // Row 868: the person ended the wait of a turn that already ended; the agent reads it as
             // a notice at its next turn, and the cancellation starts none. A yield on it still gets
-            // the receipt while other sources remain; when this is the last source of a non-goal
-            // wait, the wait ends quietly right here with notice=true.
-            let mut notice = task.state != ExecutionState::Waiting;
+            // the receipt: that task must learn its source is gone.
+            let notice = task.state != ExecutionState::Waiting;
             if !terminal(&wake) && wake.state != "cancelling" {
                 // A watched process or placed job settles once its supervisor confirms exit.
                 let physical = wake.state != "scheduled"
@@ -1288,21 +1220,13 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                             && super::leased_processes::read_wake_binding(tx, &id)?.is_some()));
                 if physical {
                     wake.state = "cancelling".into();
-                    if task.state == ExecutionState::Waiting
-                        && (wake.detail.is_null() || wake.detail.is_object())
-                    {
-                        wake.detail[CANCEL_ASKED_BY_OWNER] = true.into();
-                    }
                     save_wake(tx, &wake)?;
                     retire_process_matches(tx, &mut wake)?;
-                    if let Some(obligation) = task.obligations.iter_mut().find(|o| o.id == id) {
-                        obligation.dispatch_state = "cancel_requested".into();
-                    }
                 } else {
-                    // Work a non-waiting turn left running is the person's to stop without waking
+                    // Work the ended turn left running is the person's to stop without waking
                     // the agent: the cancel is on the retained obligation before the source
                     // settles, so the settlement tells no one.
-                    if task.state != ExecutionState::Waiting {
+                    if task.state == ExecutionState::Done {
                         if let Some(o) = task
                             .obligations
                             .iter_mut()
@@ -1314,16 +1238,17 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                         }
                     }
                     cancel_settle(tx, &mut wake, crate::session::unix_epoch_ms())?;
-                    task = load(tx, &wake.task_id)?;
-                    if let Some(obligation) = task.obligations.iter_mut().find(|o| o.id == id) {
-                        obligation.status = "cancelled".into();
-                        obligation.dispatch_state = "cancelled".into();
-                    }
                     if notice {
                         handle_cancel_receipt(tx, &wake)?;
-                    } else if super::settled_waits::close_if_last_owner_cancel(tx, &mut task)? {
-                        notice = true;
-                        mark_owner_wait_closed(&mut wake);
+                    }
+                    task = load(tx, &wake.task_id)?;
+                }
+                if let Some(obligation) = task.obligations.iter_mut().find(|o| o.id == id) {
+                    if physical {
+                        obligation.dispatch_state = "cancel_requested".into();
+                    } else {
+                        obligation.status = "cancelled".into();
+                        obligation.dispatch_state = "cancelled".into();
                     }
                 }
                 task.revision += 1;
@@ -1465,12 +1390,10 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     wait.clone()
                 }
                 _ => {
-                    // Row 1256 / 2725: detached wakes (live timers/processes on any non-Waiting
-                    // task, matching `detached_wakes` in agent_liveness.rs) project
-                    // `wait_started_at_ms = wake.created_at_ms`; allow CancelOwnerWait to cancel
-                    // matching live detached wakes cleanly without rejecting with stale wait or
-                    // disturbing sub-agent/delegate obligations.
-                    if t.state != ExecutionState::Waiting && t.goal.is_none() {
+                    // Row 1256: detached wakes (declared waits / recurring timers on a Done task)
+                    // project `wait_started_at_ms = wake.created_at_ms`; allow CancelOwnerWait to
+                    // cancel matching live detached wakes cleanly without rejecting with stale wait.
+                    if t.state == ExecutionState::Done && t.goal.is_none() {
                         let mut q = tx
                             .prepare(
                                 "SELECT payload FROM agent_wakes WHERE task_id=?1 ORDER BY rowid",
@@ -1489,21 +1412,13 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                             .filter(|w| {
                                 !terminal(w)
                                     && w.state != "cancelling"
-                                    && !matches!(w.kind.as_str(), "owner_wait" | "interaction")
                                     && w.created_at_ms == started_at_ms
                             })
                             .collect();
                         if !matching.is_empty() {
                             let now = crate::session::unix_epoch_ms();
                             for wake in &mut matching {
-                                let physical = wake.state != "scheduled"
-                                    && (wake.kind == "process"
-                                        || (wake.kind == "job"
-                                            && super::leased_processes::read_wake_binding(
-                                                tx, &wake.id,
-                                            )?
-                                            .is_some()));
-                                if physical {
+                                if wake.kind == "process" {
                                     wake.state = "cancelling".into();
                                     save_wake(tx, wake)?;
                                     retire_process_matches(tx, wake)?;
@@ -1521,7 +1436,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                                 if let Some(obligation) =
                                     t.obligations.iter_mut().find(|o| o.id == wake.id)
                                 {
-                                    if physical {
+                                    if wake.kind == "process" {
                                         obligation.dispatch_state = "cancel_requested".into();
                                     } else {
                                         obligation.status = "cancelled".into();
@@ -1761,24 +1676,15 @@ fn settle_process_exit(
         let mut t = load(tx, &wake.task_id)?;
         if let Some(o) = t.obligations.iter_mut().find(|o| o.id == id) {
             o.status = "cancelled".into();
-            o.dispatch_state = "cancelled".into();
         }
         t.revision += 1;
         save(tx, &t)?;
         wake.exit_code = exit_code;
         cancel_settle(tx, &mut wake, now)?;
-        let mut t = load(tx, &wake.task_id)?;
-        // Row 868: a stop someone asked for ends the wait; its exit starts no turn when the
-        // owner stopped the last source of a non-goal wait, or when no yield waits on it, or when
-        // the agent asked for the stop itself (row 1738).
-        if wake.detail[CANCEL_ASKED_BY_OWNER] == true
-            && super::settled_waits::close_if_last_owner_cancel(tx, &mut t)?
-        {
-            t.revision += 1;
-            save(tx, &t)?;
-            record_owner_cancel_work_notice(tx, &wake)?;
-            mark_owner_wait_closed(&mut wake);
-        } else if t.state != ExecutionState::Waiting || wake.detail[CANCEL_ASKED_BY_AGENT] == true {
+        // Row 868: a stop someone asked for ends the wait; its exit starts no turn unless a
+        // yield still waits on it (that task must learn its source is gone). The agent's own stop
+        // is no news to any of its tasks, as with a timer it cancels (row 1738).
+        if t.state != ExecutionState::Waiting || wake.detail[CANCEL_ASKED_BY_AGENT] == true {
             handle_cancel_receipt(tx, &wake)?;
         }
         return Ok(Outcome::Wakes(vec![wake]));

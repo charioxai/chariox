@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Shared validated invocation transport. Runtime MCP and future App view action
 //! dispatch use this after their existing authenticated operation-policy check.
 

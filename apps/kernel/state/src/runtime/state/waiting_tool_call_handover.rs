@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row 692 (MP-08 / MP-09 / MP-10 / MP-11): hot reload handover for waiting blocking card tool
 //! calls (`request_popup`, blocking secret cards, action cards). Keeps the card on screen and the
 //! provider's open MCP HTTP/1.1 connection alive across `exec`, so the person's answer reaches the

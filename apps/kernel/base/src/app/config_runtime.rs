@@ -46,7 +46,7 @@ impl DaemonApp {
                 if session.host_daemon_id() == self.config.daemon_id
                     && session.owner_user_id() == expected.user_id
                 {
-                    self.record_error_notice(
+                    self.record_notice(
                         session.id(),
                         None,
                         self.attachments.list_session_attachment_ids(session.id()),

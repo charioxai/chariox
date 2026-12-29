@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07/MP-08/MP-10: regressions must run through the CI pnpm test path.
 import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! A delivery refused before any provider I/O ended nowhere: the sweep settles it as failed.
 //! Leaving it blocked as "unconfirmed" would fence every later wake and message of the recipient.
 use super::*;

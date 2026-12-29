@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises"

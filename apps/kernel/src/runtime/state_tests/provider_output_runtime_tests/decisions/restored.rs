@@ -40,7 +40,7 @@ impl Tree {
     }
 
     /// `agent` asks without waiting in its running turn and parks on the question.
-    pub(super) fn ask_without_waiting(&self, agent: &str, id: &str) -> AgentWake {
+    fn ask_without_waiting(&self, agent: &str, id: &str) -> AgentWake {
         let task = self.begin_task(agent);
         let store = &self.runtime.owned.durable_state_store;
         let now = crate::session::unix_epoch_ms();
@@ -74,7 +74,7 @@ impl Tree {
 
     /// The kernel restarts: process-local responders are gone, the durable question is recovered
     /// by its wake driver, as the scheduler does at start.
-    pub(super) fn restart_with(&self, wake: &AgentWake) {
+    fn restart_with(&self, wake: &AgentWake) {
         self.runtime
             .owned
             .pending_interactions
@@ -102,10 +102,11 @@ impl Tree {
     }
 }
 
-/// Row 2760: across a restart a parked ancestor keeps the question and its durable urgent
-/// `child_decision` event so startup delivery wakes it instead of jumping to the user.
+/// Live (pcdrive r3): across a restart the question came back held by the parked room agent,
+/// with no card anywhere, and the parent never woke for it. A restored holder that is parked
+/// cannot take it: with no eligible ancestor, the user's card is listed in the top panel.
 #[tokio::test]
-async fn a_question_restored_with_a_parked_holder_keeps_the_holder_and_its_wake_event() {
+async fn a_question_restored_with_a_parked_holder_reaches_the_user() {
     let t = tree(
         "decision-restored-parked",
         AgentPermissionLevel::Yolo,
@@ -123,59 +124,18 @@ async fn a_question_restored_with_a_parked_holder_keeps_the_holder_and_its_wake_
 
     assert_eq!(
         t.holder("ask-restored"),
-        DecisionHolder::Agent(t.p.clone()),
-        "a parked ancestor keeps the question across restart"
-    );
-    assert_eq!(t.needs().1, 0, "the person is not asked");
-    let events = t.decision_events(&t.p);
-    assert_eq!(
-        events.len(),
-        1,
-        "the parked holder has its wake event: {events:?}"
-    );
-    assert_eq!(events[0].state, "pending");
-    t.restart_with(&wake);
-    assert_eq!(
-        t.holder("ask-restored"),
-        DecisionHolder::Agent(t.p.clone()),
-        "a second recovery changes nothing"
-    );
-    assert_eq!(t.decision_events(&t.p).len(), 1);
-}
-
-/// A restored holder that was stopped/cancelled cannot take the question: with no eligible
-/// ancestor, the user's card is listed in the top panel.
-#[tokio::test]
-async fn a_question_restored_with_a_stopped_holder_reaches_the_user() {
-    let t = tree(
-        "decision-restored-stopped",
-        AgentPermissionLevel::Yolo,
-        AgentPermissionLevel::Yolo,
-    )
-    .await;
-    t.end_turn(&t.p).await;
-    t.end_turn(&t.g).await;
-    for stopped in [&t.p, &t.g] {
-        assert_eq!(t.last_task_state(stopped), ExecutionState::Cancelled);
-    }
-    let wake = t.ask_without_waiting(&t.c, "ask-restored-stopped");
-
-    t.restart_with(&wake);
-
-    assert_eq!(
-        t.holder("ask-restored-stopped"),
         DecisionHolder::User,
-        "restored with a stopped holder"
+        "restored with a parked holder"
     );
     assert_eq!(
         t.panels(),
-        [(t.g.clone(), cards(&["ask-restored-stopped"]))],
+        [(t.g.clone(), cards(&["ask-restored"]))],
         "the user's card is listed in the top panel"
     );
     assert_eq!(t.needs().1, 1, "the user's decision is counted");
     t.restart_with(&wake);
     assert_eq!(
-        t.holder("ask-restored-stopped"),
+        t.holder("ask-restored"),
         DecisionHolder::User,
         "a second recovery changes nothing"
     );

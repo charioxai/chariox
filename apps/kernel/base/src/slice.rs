@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 mod room_display;
 pub use room_display::{RoomDisplayBinding, RoomDisplayOffer, RoomDisplaySource};
 mod disk_quota_policy;

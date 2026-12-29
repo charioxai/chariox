@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Prompt activity, transcript, terminal fan-out, history, and workspace-claim side effects.
@@ -376,7 +375,7 @@ impl KernelRuntimeOwnedState {
                     &finished.session_id,
                     Some(&finished.provider_run_id),
                     recipients,
-                    format!("Could not stop the reply: {error}"),
+                    format!("Prompt cancellation dispatch failed after acknowledgement: {error}"),
                 );
                 // Keep the cancelling owner until the bounded abort supervisor
                 // has terminated the process; an RPC error is not physical settlement.
@@ -536,7 +535,6 @@ impl KernelRuntimeOwnedState {
                 &error,
             )
         };
-        let already_shown_outcome = failure.is_some();
         let provider_name = provider_run
             .as_ref()
             .map(|run| run.provider())
@@ -665,29 +663,15 @@ impl KernelRuntimeOwnedState {
                 let _ = self.session_snapshot(&finished.session_id);
             }
         }
-        crate::logging::warn_with_fields(
-            "daemon.prompt_delivery",
-            "structured prompt dispatch failed",
-            serde_json::json!({
-                "session_id": finished.session_id,
-                "agent_id": finished.agent_id,
-                "prompt_id": finished.prompt_id,
-                "provider_run_id": finished.provider_run_id,
-            }),
+        let recipients = self
+            .attachment_store
+            .list_session_attachment_ids(&finished.session_id);
+        self.record_error_notice(
+            &finished.session_id,
+            Some(&finished.provider_run_id),
+            recipients,
+            format!("Prompt dispatch failed after acknowledgement: {error}"),
         );
-        // When `record_dispatch_failure_output` already wrote the classified provider outcome,
-        // do not emit a second notice line for the same failure.
-        if !already_shown_outcome {
-            let recipients = self
-                .attachment_store
-                .list_session_attachment_ids(&finished.session_id);
-            self.record_error_notice(
-                &finished.session_id,
-                Some(&finished.provider_run_id),
-                recipients,
-                crate::terminal::dispatch_failure_owner_notice(None, &error),
-            );
-        }
         follow_ups
     }
 
@@ -1036,12 +1020,14 @@ impl KernelRuntimeOwnedState {
                 return Ok(MissingResumeRedispatch::Superseded);
             }
         }
-        self.record_internal_notice(
+        self.record_notice(
             provider_run.session_id(),
             Some(provider_run.id()),
             self.attachment_store
                 .list_session_attachment_ids(provider_run.session_id()),
-            "The previous provider session is no longer available. Recovering this turn from saved history.",
+            format!(
+                "Provider session `{stale_provider_session_id}` is no longer available. Chariox cleared it and is recovering this turn from history in a new provider session."
+            ),
         );
         let ended = self.provider_store.retire_run_before_prompt_write(
             &finished.session_id,
@@ -1176,15 +1162,16 @@ impl KernelRuntimeOwnedState {
                 return Ok(FailedPromptResumePreparation::Superseded);
             }
         }
-        self.record_error_notice(
+        self.record_notice(
             provider_run.session_id(),
             Some(provider_run.id()),
             self.attachment_store
                 .list_session_attachment_ids(provider_run.session_id()),
             crate::provider::provider_resume_failure_notice(provider, &stale_provider_session_id)
                 .unwrap_or_else(|| {
-                    "The previous provider session is no longer available. The next turn will start fresh."
-                        .to_string()
+                    format!(
+                        "Provider session `{stale_provider_session_id}` is no longer available. Chariox cleared it from the agent profile so the next prompt can start a new durable provider session."
+                    )
                 }),
         );
         Ok(FailedPromptResumePreparation::Cleared {
@@ -1295,8 +1282,6 @@ impl KernelRuntimeOwnedState {
         activity_mutation: super::managed_activity_runtime_state::ManagedActivityMutation<'_>,
     ) -> bool {
         self.provider_output_deadlines.clear(provider_run_id);
-        self.structured_output_records
-            .clear_lost_history_writes(provider_run_id);
         let prompt_activity = self.prompt_activity.write().remove(provider_run_id);
         let active_turn = self.active_turns.get(provider_run_id);
         if prompt_activity.is_some() || active_turn.is_some() {

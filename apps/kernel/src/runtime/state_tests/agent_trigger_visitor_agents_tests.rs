@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use super::super::agent_trigger_visitors::tests::{answered, texts, Desk};
 use super::*;
 use crate::local::{AgentTriggerInvocation, InvokeAgentTriggerRequest, LocalDaemonResponse};

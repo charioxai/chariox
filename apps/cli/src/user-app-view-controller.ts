@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 import { openUserAppViewRequest, listUserAppViewsRequest, closeUserAppViewRequest,
   callUserAppViewRequest, subscribeUserAppViewsRequest, answerUserDomainInteractionRequest } from "@chariox/kernel-client/ipc-requests"
 import type { UserAppView } from "@chariox/kernel-client/kernel-types"

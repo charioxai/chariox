@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 mod relay_metadata;
 pub use relay_metadata::{
     relay_metadata_discovery_config, relay_metadata_discovery_config_for,

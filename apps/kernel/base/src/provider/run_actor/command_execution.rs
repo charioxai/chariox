@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use std::thread;
 use std::time::Duration;
 
@@ -853,7 +851,7 @@ pub fn execute_output_poll_command(
         provider_own_turn: ProviderOwnTurnSignal::None,
         provider_activity: false,
         provider_api_retry: None,
-        internal_notices: drain.internal_notices,
+        internal_notices: Vec::new(),
         background_notifications: Vec::new(),
         process_memory_limit_bytes: None,
         process_outside_ended: false,

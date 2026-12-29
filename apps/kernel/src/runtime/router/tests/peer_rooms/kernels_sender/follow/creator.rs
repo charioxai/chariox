@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! A peer created on another kernel, as its creator hears it: the creator's follows of that peer
 //! share one receipt with the answer, whatever else the creator holds and however the spawn's
 //! answer comes back.

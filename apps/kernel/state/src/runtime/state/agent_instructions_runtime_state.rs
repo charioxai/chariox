@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row 1710: who changes an agent's lasting instructions, and how each of its turns gets them.
 
 use super::agent_settings_change::SettingChange;
@@ -36,7 +33,11 @@ impl KernelRuntimeState {
         if text == before {
             return Ok(agent);
         }
-        let change = SettingChange::new("instructions", described(&before), described(&text));
+        let change = SettingChange {
+            field: "instructions",
+            old: described(&before),
+            new: described(&text),
+        };
         let removed = text.is_empty();
         owned.store_agent_instructions(&agent, text, &context.origin)?;
         owned.record_settings_change(

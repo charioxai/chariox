@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Who asks and where, in the words of the person: every card an App raises names the App and this machine.
 use super::KernelRuntimeState;
 

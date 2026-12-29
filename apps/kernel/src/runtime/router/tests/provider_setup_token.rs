@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08/MP-10/MP-11 focused fake official-CLI drill. No provider credentials.
 use super::*;
 use base64::Engine as _;

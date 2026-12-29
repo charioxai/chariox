@@ -14153,6 +14153,7 @@ test("1394 Wave 149: phone-only Overlay screens defer focus off Frame 1 in Servi
 test("1394 Wave 150: PaneImage/WorkspaceImage/SvgFigure memoize, and NoticeRow/PaneImage/RoomWork/DeleteAgentConfirm/UninstallAppConfirm/SubAgentsStripe defer compact phone Overlay focus", async () => {
   const { PaneImage, WorkspaceImage, SvgFigure } = await import("./pane-images.js")
   const { DeleteAgentConfirm } = await import("./delete-agent-confirm.js")
+  const { CancelAllConfirmation } = await import("./pane-activity.js")
   assert.equal((PaneImage as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "PaneImage must be memoized")
   assert.equal((WorkspaceImage as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "WorkspaceImage must be memoized")
   assert.equal((SvgFigure as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "SvgFigure must be memoized")
@@ -14212,6 +14213,24 @@ test("1394 Wave 150: PaneImage/WorkspaceImage/SvgFigure memoize, and NoticeRow/P
     const deleteDialog = shellEl.querySelector<HTMLElement>('[role="dialog"][aria-label="Delete Worker"]')!
     assert.ok(deleteDialog, "DeleteAgentConfirm Overlay must render")
     assert.equal(deleteDialog.contains(document.activeElement), false, "DeleteAgentConfirm must defer compact phone Overlay focus off Frame 1")
+
+    // 3) CancelAllConfirmation defers focus off Frame 1 on compact phone.
+    outside.focus()
+    await act(async () => {
+      root.render(
+        <CancelAllConfirmation
+          label="Cancel sub-agents"
+          action="sub-agents"
+          question="Cancel all?"
+          keep="Keep running"
+          onClose={() => {}}
+          onConfirm={() => {}}
+        />,
+      )
+    })
+    const cancelDialog = shellEl.querySelector<HTMLElement>('[role="dialog"][aria-label="Cancel sub-agents"]')!
+    assert.ok(cancelDialog, "CancelAllConfirmation Overlay must render")
+    assert.equal(cancelDialog.contains(document.activeElement), false, "CancelAllConfirmation must defer compact phone Overlay focus off Frame 1")
   } finally {
     await act(async () => { root.unmount() })
     host.remove()
@@ -14281,17 +14300,14 @@ test("1394 Wave 151: KernelRestartButton memoizes and KernelRestartButton/KeepMa
     assert.ok(keepDialog, "KeepMachineQuestion Overlay must render")
     assert.equal(keepDialog.contains(document.activeElement), false, "KeepMachineQuestion must defer compact phone Overlay focus off Frame 1")
 
-    // 3) WaitLine phone detail Overlay defers focus off Frame 1 (Row 2725: 1-task waits stay non-expandable; 2+ tasks open the Wait sheet).
+    // 3) WaitLine phone detail Overlay defers focus off Frame 1.
     outside.focus()
     await act(async () => {
       root.render(
         <WaitLine
           title="Waiting on build"
           status="running"
-          events={[
-            { id: "e1", label: "build", sinceMs: Date.now() - 2000 } as unknown as Parameters<typeof WaitLine>[0]["events"][number],
-            { id: "e2", label: "deploy", sinceMs: Date.now() - 1000 } as unknown as Parameters<typeof WaitLine>[0]["events"][number],
-          ]}
+          events={[{ id: "e1", label: "build", sinceMs: Date.now() - 2000 } as unknown as Parameters<typeof WaitLine>[0]["events"][number]]}
           goalOwned={false}
         />,
       )
@@ -14867,7 +14883,7 @@ test("1394 Wave 163: Dock tiles/badges, AgentDot, PaneTurnInfo/TurnClock, PaneAc
   const { AppTile, InstalledAppIcon, TileBadge } = await import("./dock.js")
   const { AgentDot } = await import("./agent-dot.js")
   const { TurnMeta, PaneTurnInfo, TurnClock } = await import("./pane-turn-info.js")
-  const { ActivityRow, TranscriptWaitRow, WaitLine, CallRow, CallRun } = await import("./pane-activity.js")
+  const { ActivityRow, PinnedWaitRow, WaitLine, CallRow, CallRun } = await import("./pane-activity.js")
   const { PaneMinimap, PaneModeButtons } = await import("./pane-footer.js")
 
   for (const [name, comp] of [
@@ -14879,7 +14895,7 @@ test("1394 Wave 163: Dock tiles/badges, AgentDot, PaneTurnInfo/TurnClock, PaneAc
     ["PaneTurnInfo", PaneTurnInfo],
     ["TurnClock", TurnClock],
     ["ActivityRow", ActivityRow],
-    ["TranscriptWaitRow", TranscriptWaitRow],
+    ["PinnedWaitRow", PinnedWaitRow],
     ["WaitLine", WaitLine],
     ["CallRow", CallRow],
     ["CallRun", CallRun],
@@ -15326,13 +15342,14 @@ test("1394 Wave 179: Icon, ProviderIcon, Toast, BrowserAudioPill, CalendarPopove
   }
 })
 
-test("1394 Wave 180: InteractionCards, PlanCard, FileReference/ReferenceText, ImageUnavailable, PromptFailures, and AppDeepLinkChip memoize", async () => {
+test("1394 Wave 180: InteractionCards, PlanCard, FileReference/ReferenceText, ImageUnavailable, PromptFailures, AppDeepLinkChip, and CancelAllConfirmation memoize", async () => {
   const { ChooseFilesButton, InlineReply, InteractionCards } = await import("./interaction-cards.js")
   const { PlanCard } = await import("./pane-plan.js")
   const { FileReference, ReferenceText } = await import("./pane-references.js")
   const { ImageUnavailable } = await import("./pane-images.js")
   const { PromptFailures, SendFailure, LoggedPromptFailures } = await import("./prompt-failures.js")
   const { AppDeepLinkChip } = await import("./app-deep-links-ui.js")
+  const { CancelAllConfirmation } = await import("./pane-activity.js")
 
   for (const [name, comp] of [
     ["ChooseFilesButton", ChooseFilesButton],
@@ -15346,6 +15363,7 @@ test("1394 Wave 180: InteractionCards, PlanCard, FileReference/ReferenceText, Im
     ["SendFailure", SendFailure],
     ["LoggedPromptFailures", LoggedPromptFailures],
     ["AppDeepLinkChip", AppDeepLinkChip],
+    ["CancelAllConfirmation", CancelAllConfirmation],
   ] as const) {
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }

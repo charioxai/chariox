@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Protocol 1025 (C0): the runtime tools through which an agent reads and drives the person's open shell. A call
 //! goes to the screen the agent names, else the screen the turn's prompt came from, else the only open one. The
 //! gates are those of App views without the card: declared in the compiled catalogue, input schema, registered by
@@ -609,9 +606,6 @@ impl KernelRuntimeState {
                         object.insert("shown_on_screen".into(), Value::Bool(true));
                     }
                     return Ok(json!({"ok": true, "value": payload}));
-                }
-                if self.remote_phone_guarded(&turn.session_id, &turn.agent.id) {
-                    return Err(refusal("phone_locked", "Open the page on the phone."));
                 }
                 if self.device_services().is_locked() {
                     self.schedule_person_page_on_unlock(

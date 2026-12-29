@@ -18,7 +18,7 @@ fn client_catalog_revisions_534_142_are_versioned_and_hashed() {
                     .as_bytes()
             )
         ),
-        "0cd6edad2df98529108c7c2091368bd8ebc2b0755d63d3d8676c91019c86a8ff"
+        "7d3b011a0fbf7ad80d86c159915f42b2de9bb74712dc7fc36aca52c9aa15d32e"
     );
     let request =
         LocalDaemonRequest::GetClientCatalogRevisions(crate::local::GetProviderCatalogRequest {
@@ -77,15 +77,4 @@ fn client_catalog_snapshot_and_change_event_534_142_are_versioned_and_hashed() {
         format!("{:x}", Sha256::digest(serde_json::to_vec(&value).unwrap())),
         "5428acbd98f1edab6cb0b2a4fc56d871adba63f1917477c0ee2599e90e792eab"
     );
-}
-
-#[test]
-fn catalog_snapshot_preserves_the_optional_owner_screen_time_zone() {
-    let wire = serde_json::json!({"GetClientCatalogSnapshot": {
-        "scope": {"execution_location": {"kind": "local"}},
-        "known": null,
-        "client_time_zone": "Asia/Kathmandu"
-    }});
-    let request: LocalDaemonRequest = serde_json::from_value(wire.clone()).unwrap();
-    assert_eq!(serde_json::to_value(request).unwrap(), wire);
 }

@@ -250,17 +250,9 @@ test("pending review names the existing attachment path without declaring provid
   assert.equal(roomListSessionActivityNextAction(session), "Attach to this session to review the pending request");
 });
 
-test("Room list timestamp uses the screen clock on invalid timeZone and ignores non-finite activity counts", () => {
+test("Room list timestamp falls back to UTC on invalid timeZone and ignores non-finite activity counts", () => {
   const timestamp = Date.UTC(2026, 0, 2, 10, 30)
-  const previous = process.env.TZ
-  try {
-    process.env.TZ = "Europe/Helsinki"
-    assert.equal(roomListTimestampLabel(timestamp, { timeZone: "Not/A_Zone" }), "2026-01-02 12:30")
-    assert.equal(roomListTimestampLabel(timestamp, { timeZone: "UTC" }), "2026-01-02 10:30 UTC")
-  } finally {
-    if (previous === undefined) delete process.env.TZ
-    else process.env.TZ = previous
-  }
+  assert.equal(roomListTimestampLabel(timestamp, { timeZone: "Not/A_Zone" }), "2026-01-02 10:30 UTC")
   const nonFinite = {
     working_agent_count: Number.POSITIVE_INFINITY,
     active_prompt_count: Number.POSITIVE_INFINITY,

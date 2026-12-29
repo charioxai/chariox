@@ -1207,9 +1207,7 @@ impl DeviceServices {
                         lock::linux::lock_desktop_shell(system.as_ref(), session.as_ref()),
                     )
                     .await?;
-                Ok(DeviceResult::Lock {
-                    lock: Box::new(lock),
-                })
+                Ok(DeviceResult::Lock { lock })
             }
             DeviceCommand::Location(command) => self.location_for(command, None).await,
             DeviceCommand::SignIns(_) => Err(sign_ins_elsewhere()),

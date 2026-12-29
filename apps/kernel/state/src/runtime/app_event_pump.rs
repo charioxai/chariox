@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! One bounded background pass shared by every clone of AppControl. The existing
 //! transport pump supplies ticks; this component owns no scheduler or thread.
 //! A wake rouses the transport pump at once, and while a wake or backlog is

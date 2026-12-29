@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use std::time::{Duration, Instant};
 
 use crate::app::{ActivePromptState, ActiveTurnStore, DaemonApp, PromptActivityStore};
@@ -237,7 +235,7 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
                 workflow_run_id,
                 failure,
             );
-            self.app.sessions_mut().fail_workflow_node_run(
+            let workflow_run = self.app.sessions_mut().fail_workflow_node_run(
                 session_id,
                 workflow_run_id,
                 workflow_node_run_id,
@@ -247,7 +245,11 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
                 session_id,
                 Some(provider_run_id),
                 self.app.attachments.list_session_attachment_ids(session_id),
-                format!("Workflow failed after a turn error: {message}"),
+                format!(
+                    "Workflow run `{}` failed after provider turn failure: {}",
+                    workflow_run.id(),
+                    message
+                ),
             );
             let _ =
                 crate::app::KernelSessionReadService::new(self.app).session_snapshot(session_id);
@@ -298,7 +300,7 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
                 failure,
             );
             let ran_on = self.provider_store.get_run(provider_run_id)?;
-            self.app.sessions_mut().fail_workflow_node_run(
+            let workflow_run = self.app.sessions_mut().fail_workflow_node_run(
                 session_id,
                 workflow_run_id,
                 workflow_node_run_id,
@@ -313,7 +315,7 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
                 session_id,
                 Some(provider_run_id),
                 self.app.attachments.list_session_attachment_ids(session_id),
-                format!("Workflow failed: {message}."),
+                format!("Workflow run `{}` failed: {message}.", workflow_run.id()),
             );
             let _ =
                 crate::app::KernelSessionReadService::new(self.app).session_snapshot(session_id);

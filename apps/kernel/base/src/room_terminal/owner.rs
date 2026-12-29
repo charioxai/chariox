@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! A terminal's PTY, parser and readers share only this terminal's lock.
 
 use std::collections::BTreeMap;

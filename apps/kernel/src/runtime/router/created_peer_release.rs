@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Peers a room agent created in other rooms are deleted when that agent ends: the agent is
 //! deleted, or its room ends or is deleted. A peer goes through the same delete as `agent delete`
 //! (on another kernel, a delete request over the peer link), and its link stays until the delete

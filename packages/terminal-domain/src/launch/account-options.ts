@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Which provider accounts a launch offers, how each reads (signed out, usage limit) and when a choice must wait.
 
-import { compactLocalDateTime, dayMonth } from "../clock-time.js"
 import { providerFamilyId, providerHostsThirdPartyModels } from "./provider-catalog.js"
 import type { ProviderAccountProfile } from "../provider-accounts/types.js"
 export type { ProviderAccountProfile } from "../provider-accounts/types.js"
@@ -145,10 +144,17 @@ export function providerAccountStatusLabel(profile: ProviderAccountProfile, nowM
   }
   if (providerAccountCapacity(profile, nowMs, model).state !== "exhausted") return null
   const until = providerAccountRecoveryMs(profile, nowMs, model)
-  return until === null ? "usage limit reached" : `usage limit until ${dayMonth(until)}`
+  return until === null ? "usage limit reached" : `usage limit until ${utcDayMonth(until)}`
 }
 
 type UsageMeter = NonNullable<NonNullable<ProviderAccountProfile["usage"]>["meters"]>[number]
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+function utcDayMonth(ms: number): string {
+  const date = new Date(ms)
+  return `${date.getUTCDate()} ${MONTHS[date.getUTCMonth()]}`
+}
 
 
 export function providerAccountWarning(
@@ -269,9 +275,9 @@ export function providerAccountDisplayValue(
 
 
 
-export function providerAccountCapacityResetLabel(profile: ProviderAccountProfile, nowMs = Date.now(), model?: string | null, timeZone?: string): string | null {
+export function providerAccountCapacityResetLabel(profile: ProviderAccountProfile, nowMs = Date.now(), model?: string | null): string | null {
   const reset = providerAccountRecoveryMs(profile, nowMs, model)
-  return reset === null ? null : `resets ${compactLocalDateTime(reset, timeZone)}`
+  return reset === null ? null : `resets ${new Date(reset).toISOString().slice(0, 16).replace("T", " ")} UTC`
 }
 
 /**

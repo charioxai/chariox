@@ -18,9 +18,6 @@ export type DeviceLockCommand =
   | { readonly action: "resume_sound" }
 
 export interface LockTalkAgent {
-  readonly follows_default?: boolean
-  readonly kernel_id?: string
-  readonly name?: string
   readonly session_id: string
   readonly agent_id: string
 }
@@ -98,9 +95,6 @@ export type LockTalkState =
   | "no_microphone"
   | "no_speech_model"
   | "no_agent"
-  | "remote_unreachable"
-  | "remote_older"
-  | "delivery_uncertain"
   | "turned_off"
   | "voice_not_recorded"
   | "another_voice"

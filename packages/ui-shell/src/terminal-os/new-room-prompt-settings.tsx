@@ -3,10 +3,8 @@
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, backendExecutionModeLabel, catalogModelDisplayName, defaultKernel, formatServiceTierLabel, launchCatalogScopeKey, launchOf, listedKernelIds, modelIdForBackend, normalizeBackendProviderId, selectConfiguredModel, kernelEntrySupportsServiceTier, type AccessMode, type BackendProviderId, type KernelId, type LaunchState, type Navigator, type NewRoomPicks, type NewRoomRowKey } from "@chariox/terminal-domain"
 import { accessModeIcon, renderAccessChoice } from "./agent-settings.js"
-import { FitName } from "./fit-name.js"
 import { Icon } from "./icon.js"
 import { ModelChooser, OptionChooser, VariantChooser } from "./lazy-surfaces.js"
-import { PhoneModelDetails } from "./phone-model-details.js"
 import { PhoneModelSheet } from "./phone-model-sheet-lazy.js"
 import { pickNewRoomOption, resolveFooterNewRoom } from "./new-room-selection.js"
 import { ProviderIcon } from "./provider-icon.js"
@@ -126,10 +124,9 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
 
   if (phone) {
     const modelLabel = modelRow.display === null ? (loading ? "Loading…" : modelRow.label) : (modelRow.value ? catalogModelDisplayName(launch.catalog?.catalog, modelRow.value, provider) : modelRow.display)
-    const effortSummary = variantRow.value || (variantOptions.length ? variantRow.display : null) || (activeServiceTier && activeServiceTier !== "standard" ? formatServiceTierLabel([], activeServiceTier) : null)
+    const effortSummary = variantRow.value || (activeServiceTier && activeServiceTier !== "standard" ? formatServiceTierLabel([], activeServiceTier) : null)
     const summary = assistantMode ? "" : [accessModeLabel(access), effortSummary].filter(Boolean).join(" / ")
-    const fast = !assistantMode && supportsServiceTier && ["fast", "priority", "ultrafast"].includes(activeServiceTier)
-    const ariaDetails = [modeLabel, summary, fast ? "fast mode" : null].filter(Boolean).join(" · ")
+    const ariaDetails = [modeLabel, summary].filter(Boolean).join(" · ")
 
     return <span className="prompt-settings prompt-settings-new-room prompt-settings-phone" aria-label="New Room prompt configuration">
       <button
@@ -144,7 +141,8 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
       >
         {provider ? <ProviderIcon provider={provider} /> : null}
         <span className="phone-model-trigger-name">{modelLabel}</span>
-        <PhoneModelDetails modeLabel={modeLabel} access={assistantMode ? null : accessModeLabel(access)} variant={assistantMode ? null : effortSummary} fast={fast} />
+        {modeLabel ? <small className="prompt-model-mode" data-execution-mode-badge>{modeLabel}</small> : null}
+        {summary ? <small className="phone-model-summary">{summary}</small> : null}
       </button>
       {phoneSheetOpen ? (
         <PhoneModelSheet
@@ -169,7 +167,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
         const display = accessModeLabel(access)
         return <button key={key} type="button" className="prompt-setting prompt-setting-access" data-new-room-config-field="access" aria-label={`Mode: ${display}`} aria-haspopup="menu" aria-expanded={open?.key === "access"} data-tooltip={`Mode: ${display}`} onClick={event => setOpen(open?.key === "access" ? null : { key: "access", anchor: event.currentTarget })}>
           <Icon name={accessModeIcon(access)} />
-          <FitName>{display}</FitName>
+          <span>{display}</span>
         </button>
       }
       const row = form.rows.find(item => item.key === key)!
@@ -193,11 +191,11 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
           <>
             {row.value ? <span>{row.value}</span> : null}
             <Icon name="bolt" className="prompt-speed-bolt" />
-            <FitName className="prompt-speed-word">{speedLabel}</FitName>
+            <span>{speedLabel}</span>
           </>
         ) : (
           <>
-            <FitName>{display}</FitName>
+            <span>{display}</span>
             {key === "model" && modeLabel ? <small className="prompt-model-mode" data-execution-mode-badge>{modeLabel}</small> : null}
           </>
         )}

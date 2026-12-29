@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! The home kernel owns the decision for a stalled turn, including turns that run on a lease.
 //! A turn stalls in two ways: its provider went quiet, or a command it runs stands still
 //! (row 1964). Each is one decision in the agent's pane, told to the agent above it.
@@ -31,16 +28,6 @@ pub fn listed_with_cards(interaction: &RuntimeInteraction) -> bool {
     interaction.is_card() || is_provider_stall_decision(interaction)
 }
 
-/// A still-command notice the parent agent or person explicitly dismissed with "Keep waiting"
-/// for the remainder of that command in the current turn (row 2820).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SilencedStillCommand {
-    pub room: String,
-    pub agent: String,
-    pub prompt: String,
-    pub process_id: String,
-}
-
 #[derive(Clone)]
 pub struct PublishedStall {
     pub notice: StallNotice,
@@ -61,40 +48,19 @@ pub struct StallNotice {
 impl StallNotice {
     pub fn id(&self) -> String {
         use sha2::{Digest, Sha256};
+        let identity = (
+            &self.room,
+            &self.agent,
+            &self.prompt,
+            &self.run,
+            self.quiet_since_ms,
+        );
         let identity = match &self.still {
-            None => serde_json::to_vec(&(
-                &self.room,
-                &self.agent,
-                &self.prompt,
-                &self.run,
-                self.quiet_since_ms,
-            )),
-            Some(still) => serde_json::to_vec(&(
-                &self.room,
-                &self.agent,
-                &self.prompt,
-                &self.run,
-                &still.process_id,
-            )),
+            None => serde_json::to_vec(&identity),
+            Some(still) => serde_json::to_vec(&(identity, &still.process_id)),
         };
         let key = Sha256::digest(identity.expect("stall identity serializes"));
         format!("{PREFIX}{key:x}")
-    }
-
-    /// Whether `self` and `other` represent the same underlying stall. For a still command,
-    /// identity is the process inside the turn — switching between quiet-without-output and
-    /// dead-still, or a wrapper shell's child command text shifting, must keep the single notice
-    /// intact instead of re-notifying the parent or person (row 2820).
-    pub fn same_stall(&self, other: &Self) -> bool {
-        self.room == other.room
-            && self.agent == other.agent
-            && self.prompt == other.prompt
-            && self.run == other.run
-            && match (&self.still, &other.still) {
-                (None, None) => self.quiet_since_ms == other.quiet_since_ms,
-                (Some(a), Some(b)) => a.process_id == b.process_id,
-                _ => false,
-            }
     }
 }
 
@@ -104,37 +70,6 @@ impl KernelRuntimeState {
             return Ok(());
         };
         let previous = self.owned.provider_stalls.lock().unwrap().clone();
-        let silenced = {
-            let mut snapshot = self.owned.silenced_still_commands.lock().unwrap().clone();
-            if !snapshot.is_empty() {
-                let stale: Vec<_> = snapshot
-                    .iter()
-                    .filter(|entry| {
-                        !self
-                            .owned
-                            .session_store
-                            .get_session(&entry.room)
-                            .ok()
-                            .filter(|room| room.status() != crate::session::SessionStatus::Ended)
-                            .and_then(|room| {
-                                self.owned
-                                    .prompt_state_owner
-                                    .active_prompt_for_agent(&room, &entry.agent)
-                            })
-                            .is_some_and(|prompt| prompt.id() == entry.prompt)
-                    })
-                    .cloned()
-                    .collect();
-                if !stale.is_empty() {
-                    let mut guard = self.owned.silenced_still_commands.lock().unwrap();
-                    for entry in &stale {
-                        guard.remove(entry);
-                        snapshot.remove(entry);
-                    }
-                }
-            }
-            snapshot
-        };
         let rooms = self
             .owned
             .prompt_state_owner
@@ -172,17 +107,7 @@ impl KernelRuntimeState {
                     last_output_line,
                     now,
                 )
-                .filter(|notice| notice.still.is_some() || current.liveness.stalled)
-                .filter(|notice| {
-                    !notice.still.as_ref().is_some_and(|still| {
-                        silenced.contains(&SilencedStillCommand {
-                            room: notice.room.clone(),
-                            agent: notice.agent.clone(),
-                            prompt: notice.prompt.clone(),
-                            process_id: still.process_id.clone(),
-                        })
-                    })
-                });
+                .filter(|notice| notice.still.is_some() || current.liveness.stalled);
                 if let Some(notice) = notice {
                     stalled.insert(agent.id().to_owned(), notice);
                 }
@@ -191,10 +116,7 @@ impl KernelRuntimeState {
 
         for (agent, published) in &previous {
             let notice = &published.notice;
-            if stalled
-                .get(agent)
-                .is_none_or(|current| !current.same_stall(notice))
-            {
+            if stalled.get(agent) != Some(notice) {
                 if self.owned.session_store.get_session(&notice.room).is_ok() {
                     self.owned
                         .timeout_runtime_interaction(&notice.room, &notice.id())?;
@@ -207,9 +129,7 @@ impl KernelRuntimeState {
             match self
                 .publish_provider_stall(
                     &notice,
-                    previous
-                        .get(&agent)
-                        .filter(|entry| entry.notice.same_stall(&notice)),
+                    previous.get(&agent).filter(|entry| entry.notice == notice),
                     now,
                 )
                 .await
@@ -272,7 +192,9 @@ impl KernelRuntimeState {
 
     pub fn stall_room(&self, id: &str) -> Result<RuntimeSession, DaemonError> {
         let mut room = self.owned.session_store.get_session(id)?;
-        if tracks_stalls(&room) {
+        // A worker's backing Room is hidden. The parent's Room on the home kernel has the
+        // authoritative prompt and the leased provider's projected activity.
+        if !room.is_hidden() && room.status() != crate::session::SessionStatus::Ended {
             room.set_agents(self.owned.agent_store.get_session_agents(id));
             self.owned
                 .prompt_state_owner
@@ -393,7 +315,7 @@ impl KernelRuntimeState {
                 .apply_provider_stall_action(&action_notice, action)
                 .await
             {
-                state.owned.record_error_notice_for_agent(
+                state.owned.record_notice_for_agent(
                     &action_notice.room,
                     None,
                     Some(&action_notice.agent),
@@ -436,13 +358,6 @@ fn format_duration_minutes(minutes: u64) -> String {
     }
 }
 
-fn tracks_stalls(room: &RuntimeSession) -> bool {
-    // Assistants own their prompts in hidden Rooms. A leased worker's backing
-    // Room is also hidden, but its home kernel already tracks the same turn.
-    room.status() != crate::session::SessionStatus::Ended
-        && (!room.is_hidden() || room.assistant().is_some())
-}
-
 pub fn stall_notice(
     room: &RuntimeSession,
     agent: &str,
@@ -463,7 +378,8 @@ pub fn stall_notice_with_tool_output(
     let turn = activity.active_turn.as_ref()?;
     let wait = activity.liveness.waiting_on.as_ref()?;
     let prompt = room.active_prompt_for_agent(agent)?;
-    if !tracks_stalls(room)
+    if room.is_hidden()
+        || room.status() == crate::session::SessionStatus::Ended
         || !matches!(
             turn.status,
             AgentPromptRuntimeStatus::Running | AgentPromptRuntimeStatus::Settling

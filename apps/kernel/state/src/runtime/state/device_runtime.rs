@@ -171,41 +171,8 @@ impl KernelRuntimeState {
         services_arc: Option<Arc<crate::device::DeviceServices>>,
         caller: &KernelCommand,
         from_device_screen: bool,
-        mut command: DeviceCommand,
+        command: DeviceCommand,
     ) -> Result<DeviceResult, DaemonError> {
-        if let DeviceCommand::Lock(crate::local::LockCommand::TalkTo { agent }) = &mut command {
-            if !from_device_screen
-                || !caller.is_terminal_caller()
-                || caller.forwarded_for_agent.is_some()
-                || services.is_locked()
-            {
-                return Err(refusal(
-                    "device_screen_only",
-                    "Choose an agent on this phone's unlocked screen.",
-                ));
-            }
-            if let Some(target) = agent {
-                if target.kernel_id.as_deref()
-                    == Some(self.owned.config_projection.snapshot().daemon_id.as_str())
-                {
-                    target.kernel_id = None;
-                }
-                if target.kernel_id.is_none() {
-                    target.name = None;
-                    target.follows_default = None;
-                }
-                if target.kernel_id.as_ref().is_some_and(|id| {
-                    id.trim().is_empty() || id.starts_with("slice:") || id.contains(":peer-tmp:")
-                }) || target.agent_id.trim().is_empty()
-                    || target.session_id.trim().is_empty()
-                {
-                    return Err(refusal(
-                        "invalid_talk_target",
-                        "Choose an agent on a home machine.",
-                    ));
-                }
-            }
-        }
         if let DeviceCommand::Location(location) = command {
             return self.location_request(services, caller, location).await;
         }
@@ -1129,8 +1096,7 @@ impl KernelRuntimeState {
             None,
             Some(&consent.agent_id),
             message,
-        )
-        .with_notice_kind(crate::history::RuntimeNoticeKind::Internal);
+        );
         self.owned.record_notice_entry_in_turn(
             entry,
             recipients,

@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 //! A blocked task is status, not a card: the agent's row names what it owes and the command that
 //! settles it, the parent that spawned the agent is told with one `child_blocked` event, and
 //! `agent resume` / `agent resume cancel` (the person or an agent above) resume or cancel it.
@@ -333,90 +331,6 @@ async fn the_owners_card_stop_of_a_blocked_child_holds_its_messages() {
 
     assert_eq!(ended.state, ExecutionState::Cancelled);
     assert!(ended.stopped_by_owner(), "{}", ended.reason);
-}
-
-#[tokio::test]
-async fn row2981_an_assistants_own_question_does_not_send_its_lanes_question_to_the_person() {
-    use crate::runtime::state::decision_holder::DecisionHolder;
-
-    let t = tree(
-        "assistant-two-questions",
-        AgentPermissionLevel::Yolo,
-        AgentPermissionLevel::Yolo,
-    )
-    .await;
-    let mut room = t.session();
-    room.set_hidden(true);
-    room.set_assistant(Some(crate::session::SessionAssistant::new(
-        "Assistant".into(),
-    )));
-    t.runtime.owned.session_store.restore_session(room);
-    let mut questions = Vec::new();
-    for agent in [&t.g, &t.p] {
-        let task = t.working_task_of(agent);
-        let Outcome::Task(blocked) = t
-            .runtime
-            .owned
-            .durable_state_store
-            .agent_lifecycle(Operation::BlockForQuestion {
-                task: task.task_id,
-                prompt: task.prompt_id,
-                reason: format!("Which branch for {agent}?"),
-                reply: None,
-            })
-            .unwrap()
-        else {
-            panic!("expected a blocked question");
-        };
-        questions.push(Tree::blocked_card_id(&blocked));
-        t.runtime
-            .ensure_task_owner_interaction(blocked)
-            .await
-            .unwrap();
-    }
-    let own = &questions[0];
-    let child = &questions[1];
-    assert_eq!(t.holder(own), DecisionHolder::User);
-    assert_eq!(t.holder(child), DecisionHolder::Agent(t.g.clone()));
-    let events = t.decision_events(&t.g);
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].payload["interaction_id"], child.as_str());
-    assert_eq!(
-        t.runtime
-            .answer_child_decision(&t.room, &t.g, child, "Use main")
-            .await
-            .unwrap(),
-        ChildDecisionStatus::Answered
-    );
-    assert_eq!(t.holder(own), DecisionHolder::User);
-    assert!(t
-        .session()
-        .active_interactions()
-        .iter()
-        .any(|card| card.id() == own));
-}
-
-#[tokio::test]
-async fn row2981_an_open_assistant_popup_does_not_displace_a_childs_popup() {
-    use crate::runtime::state::decision_holder::DecisionHolder;
-
-    let t = tree(
-        "assistant-two-popups",
-        AgentPermissionLevel::Yolo,
-        AgentPermissionLevel::Yolo,
-    )
-    .await;
-    let mut room = t.session();
-    room.set_hidden(true);
-    room.set_assistant(Some(crate::session::SessionAssistant::new(
-        "Assistant".into(),
-    )));
-    t.runtime.owned.session_store.restore_session(room);
-    let own = t.ask_through_popup(&t.g).await;
-    let child = t.ask_through_popup(&t.p).await;
-    assert_eq!(t.holder(&own), DecisionHolder::User);
-    assert_eq!(t.holder(&child), DecisionHolder::Agent(t.g.clone()));
-    assert_eq!(t.decision_events(&t.g).len(), 1);
 }
 
 #[tokio::test]
@@ -1395,10 +1309,7 @@ async fn settle(
                 .runtime
                 .agent_notices_for_test(&t.room, &task.agent_id)
                 .iter()
-                .any(|n| {
-                    n.starts_with("Could not apply your choice: ")
-                        && n.ends_with(". Check the latest card and try again.")
-                });
+                .any(|n| n.contains("Owner action failed"));
             if now.state != ExecutionState::Blocked || failed {
                 return now;
             }
@@ -1437,9 +1348,7 @@ async fn resume_is_not_refused_by_another_turns_unconfirmed_delivery() {
     assert_ne!(resumed.state, ExecutionState::Blocked, "{}", resumed.reason);
     let notices = t.runtime.agent_notices_for_test(&t.room, &t.g);
     assert!(
-        notices
-            .iter()
-            .all(|n| !n.starts_with("Could not apply your choice: ")),
+        notices.iter().all(|n| !n.contains("Owner action failed")),
         "{notices:?}"
     );
 }
@@ -1471,11 +1380,9 @@ async fn a_refused_resume_says_why_on_the_agent() {
 
     let notices = t.runtime.agent_notices_for_test(&t.room, &t.g);
     assert!(
-        notices.iter().any(|n| {
-            n.starts_with("Could not apply your choice: ")
-                && n.contains("unconfirmed delivery")
-                && n.ends_with(". Check the latest card and try again.")
-        }),
+        notices
+            .iter()
+            .any(|n| n.contains("Owner action failed") && n.contains("unconfirmed delivery")),
         "the notice must name why the Resume did not take: {notices:?}"
     );
 }

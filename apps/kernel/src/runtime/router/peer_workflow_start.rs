@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Peers across kernels: a room agent on a kernel of the same owner starts a workflow run in
 //! a room here, through the same InvokeWorkflowEndpoint command a caller on this kernel uses.
 use super::CommandRouter;

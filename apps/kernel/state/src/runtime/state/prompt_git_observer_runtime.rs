@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Git turn observation around prompt dispatch and completion.
 
 use super::*;
@@ -754,7 +751,7 @@ impl KernelRuntimeState {
             })
         });
         let kind = if has_issue {
-            crate::history::RuntimeNoticeKind::Error
+            crate::history::RuntimeNoticeKind::Status
         } else {
             crate::history::RuntimeNoticeKind::Internal
         };

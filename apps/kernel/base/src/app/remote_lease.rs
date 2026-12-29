@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -1054,15 +1052,6 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 provider: agent.provider.clone(),
             },
         )?;
-        let notice_floor = self
-            .app
-            .operational_history_store()
-            .latest_session_committed_sequence(&agent.backing_session_id)?;
-        if notice_floor > 0 {
-            self.projection_delivery(&agent.id)
-                .set_notice_floor_committed_sequence(notice_floor);
-            self.persist_projection_delivery(&agent.id);
-        }
         if let Some(caller) = caller {
             self.retain_leased_agent_caller(
                 &agent.id,

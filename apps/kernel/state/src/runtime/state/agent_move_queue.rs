@@ -29,16 +29,14 @@ impl KernelRuntimeState {
                 .spawn_next_queued_remote_prompt(&session_id, &agent_id)
                 .await
             {
-                state.owned.record_error_notice(
+                state.owned.record_notice(
                     &session_id,
                     None,
                     state
                         .owned
                         .attachment_store
                         .list_session_attachment_ids(&session_id),
-                    format!(
-                        "Your waiting message could not start after moving this agent: {error}"
-                    ),
+                    format!("Queued prompt could not advance after Move: {error}"),
                 );
             }
         });

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08 / MP-09 / MP-10 / MP-11: the cards Claude headless asks through its hook: an `AskUserQuestion` call
 //! becomes the kernel-owned question card, its answer reaches the waiting
 //! hook whatever the agent's permission level, and a stopped turn interrupts it.

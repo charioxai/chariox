@@ -39,6 +39,6 @@ test("an approved machine request stays in the strip while the service response 
     assert.equal(box.visible, false)
     // An unanswered approval that expired is not silent.
     session = withRuntimeInteractions(session, [], [receipt("expired", Date.parse("1970-01-01T00:00:00Z"))])
-    assert.match(await render(), /Expired at \d{2}:\d{2}:\d{2}/)
+    assert.match(await render(), /Expired at 1970-01-01T00:00:00Z/)
   } finally { harness.renderer.destroy() }
 })

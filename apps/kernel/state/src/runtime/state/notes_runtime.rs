@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08 / MP-11: selection capture for prompt notes; owner admission and surface wiring only.
 use super::kernel_browser_runtime::host_error;
 use super::*;

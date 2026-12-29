@@ -47,7 +47,7 @@ impl KernelRuntimeState {
             };
             let _ = self.record_sudo_end(&turn, "restart_dropped");
             self.queue_sudo_end_wake(&turn, "restart_dropped");
-            self.owned.record_internal_notice(&turn.session_id, None, self.owned.attachment_store.list_session_attachment_ids(&turn.session_id),
+            self.owned.record_notice(&turn.session_id, None, self.owned.attachment_store.list_session_attachment_ids(&turn.session_id),
                 "Kernel restart ended a sudo window (fail closed); it may already have ended before restart. Any open work continues as a regular agent. Enter /sudo again with a fresh passkey to re-elevate.");
         }
     }

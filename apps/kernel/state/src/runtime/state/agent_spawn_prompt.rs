@@ -36,17 +36,11 @@ impl KernelRuntimeState {
             return Ok(());
         }
         // What a spoken turn gives a new agent to do was spoken as well.
-        if let Some(parent) = agent
+        if agent
             .parent_agent_id()
-            .and_then(|id| self.active_spoken_prompt(room, id))
+            .is_some_and(|parent| self.turn_waits_for_unlock(room, parent))
         {
-            self.phone_hand_on(&[&parent], &[&prompt_id])?;
-            if self.device_services().is_locked() {
-                self.owned
-                    .device
-                    .spoken_turns()
-                    .hand_on(&parent, &prompt_id);
-            }
+            self.owned.device.spoken_turns().add(&prompt_id);
         }
         let attachment = self.ensure_agent_message_attachment(room, agent)?;
         let mut prompt = PromptQueueItem::new(

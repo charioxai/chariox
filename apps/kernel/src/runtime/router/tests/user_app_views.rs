@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! No-session public-protocol drill with a real fixed App ABI worker.
 //! Validation enters at the durable broker boundary; the normal pump and
 //! RuntimeInteraction/passkey verifier handle the decision.

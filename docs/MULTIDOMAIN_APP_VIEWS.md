@@ -1,6 +1,3 @@
-<!-- SPDX-FileCopyrightText: Chariox contributors -->
-<!-- SPDX-License-Identifier: AGPL-3.0-only -->
-
 # App views without a session
 
 User-domain App views are independent of Room attachment. The home kernel

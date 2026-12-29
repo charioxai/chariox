@@ -37,9 +37,6 @@ for name in filter(None, files):
         ".toml", ".yaml", ".yml", ".md", ".sql", ".proto",
     } and path.name != "Dockerfile":
         continue
-    # Sent to a model word for word, so a comment there would be sent as well.
-    if name == "apps/kernel/base/src/provider/assistant_runtime_instructions.md":
-        continue
     if path.name == "pnpm-lock.yaml" or name.startswith(("patches/", "apps/kernel/vendor/")):
         continue
     with path.open(encoding="utf-8") as source:

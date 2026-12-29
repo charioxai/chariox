@@ -421,53 +421,6 @@ impl Team {
 }
 
 #[tokio::test]
-async fn row2950_usage_limit_card_is_the_only_exit_notice_whether_armed_or_asking() {
-    for (resume, automatic) in [
-        (UsageLimitResume::Automatic, true),
-        (UsageLimitResume::Ask, false),
-    ] {
-        let team = team(config(resume), 1).await;
-        let lane = &team.lanes[0];
-        let limit = crate::provider::TurnOutcome::classify("claude", WEEKLY);
-        assert_eq!(limit.kind, crate::provider::TurnOutcomeKind::UsageLimit);
-        let exit = crate::provider::ProviderRunTermination::process_exit(
-            1,
-            crate::session::unix_epoch_ms(),
-        )
-        .with_process_failure(Some(&limit));
-        let result = team
-            .rt()
-            .settle_unexpected_provider_run_exit_with_diagnostic(
-                &team.session_id,
-                &lane.run_id,
-                &lane.agent_id,
-                exit.clone(),
-                Some(WEEKLY),
-            )
-            .await
-            .unwrap();
-        let stop = team.stop(0).expect("a usage stop must be recorded");
-        assert_eq!(stop.prompt_id, lane.prompt_id);
-        if automatic {
-            assert!(matches!(stop.state, UsageLimitStopState::Armed { .. }));
-        } else {
-            assert_eq!(stop.state, UsageLimitStopState::Asking);
-        }
-        crate::runtime::state::assert_exit_lines(
-            team.rt(),
-            &team.session_id,
-            &lane.agent_id,
-            &lane.run_id,
-            &[],
-        );
-        assert!(result.had_active_prompt);
-        for pending in [false, true] {
-            assert_eq!(result.exit_notice(pending, &exit, Some(WEEKLY)), None);
-        }
-    }
-}
-
-#[tokio::test]
 async fn a_turn_that_ends_on_the_limit_asks_by_default_and_names_when_usage_is_back() {
     let team = team(config(UsageLimitResume::Ask), 1).await;
 
@@ -2431,7 +2384,7 @@ async fn an_unanswered_card_closes_at_the_named_reset_without_resuming_work() {
     assert!(team.stop(0).is_none());
     assert!(team.cards(0).is_empty());
     assert!(!team.has_turn(0));
-    assert!(!team
+    assert!(team
         .rt()
         .owned
         .terminal_stream
@@ -2465,14 +2418,13 @@ async fn a_turn_on_another_account_ends_the_stop_and_closes_its_card_with_the_re
         "the card is closed on every client"
     );
     assert!(
-        !team
-            .rt()
+        team.rt()
             .owned
             .terminal_stream
             .notice_records()
             .into_iter()
             .any(|notice| notice.message.starts_with("Continued on ")),
-        "continued notice stays hidden so work simply goes on"
+        "the history says why"
     );
 }
 

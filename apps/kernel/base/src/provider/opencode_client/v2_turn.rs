@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! A conversation with OpenCode 2: its messages and events, translated into
 //! the kernel's own OpenCode types, and the requests of a turn.
 

@@ -11,7 +11,6 @@ import {
   deviceLockResource,
   deviceLockStateOf,
   kernelSupportsDeviceLock,
-  kernelTalksRemotelyWhileLocked,
   startKernelDeviceLock,
   type DeviceLockRequest,
 } from "./kernel-lock.js"
@@ -26,14 +25,6 @@ test("kernelSupportsDeviceLock requires a connected protocol >= 1040 kernel", ()
   assert.equal(kernelSupportsDeviceLock(kernel({ state: "connected", protocol: 1041 })), true)
   assert.equal(kernelSupportsDeviceLock(kernel({ state: "reconnecting", protocol: 1040 })), false)
   assert.equal(kernelSupportsDeviceLock(kernel({ state: "offline", protocol: 1040 })), false)
-})
-
-test("remote lock-screen focus requires a connected kernel at protocol 1124 or later", () => {
-  assert.equal(kernelTalksRemotelyWhileLocked(kernel({ state: "connected", protocol: 1123 })), false)
-  assert.equal(kernelTalksRemotelyWhileLocked(kernel({ state: "connected", protocol: 1124 })), true)
-  assert.equal(kernelTalksRemotelyWhileLocked(kernel({ state: "connected", protocol: 1125 })), true)
-  assert.equal(kernelTalksRemotelyWhileLocked(kernel({ state: "connected" })), false)
-  assert.equal(kernelTalksRemotelyWhileLocked(kernel({ state: "reconnecting", protocol: 1124 })), false)
 })
 
 test("deviceLockRequest and parsers match the OSS device-lock-1040.json wire contract", async () => {

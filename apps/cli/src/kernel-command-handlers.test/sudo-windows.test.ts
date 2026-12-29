@@ -19,16 +19,9 @@ test("MP-08/MP-10/MP-11 A04 /sudo window controls parse; any other /sudo text st
 })
 
 test("MP-08/MP-10/MP-11 A04 the status line reads the kernel deadline, not a client countdown", () => {
-  const previous = process.env.TZ
-  try {
-    process.env.TZ = "Asia/Tokyo"
-    const now = Date.parse("2026-10-07T12:30:00Z")
-    assert.equal(sudoWindowLine(window("sudo:01"), now, "builder"), "sudo · builder · 1h 35m left (until 23:05) · sudo:01")
-    assert.match(sudoWindowLine({ ...window("sudo:01"), warning_sent: true }, Date.parse("2026-10-07T13:58:00Z")), /7m left .* expiring soon/)
-  } finally {
-    if (previous === undefined) delete process.env.TZ
-    else process.env.TZ = previous
-  }
+  const now = Date.parse("2026-10-07T12:30:00Z")
+  assert.equal(sudoWindowLine(window("sudo:01"), now, "builder"), "sudo · builder · 1h 35m left (until 14:05 UTC) · sudo:01")
+  assert.match(sudoWindowLine({ ...window("sudo:01"), warning_sent: true }, Date.parse("2026-10-07T13:58:00Z")), /7m left .* expiring soon/)
 })
 
 test("MP-08/MP-10/MP-11 A04 /sudo extend and revoke target the named or only live window", async () => {

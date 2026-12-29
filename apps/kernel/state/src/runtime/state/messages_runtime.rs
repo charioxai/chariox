@@ -395,9 +395,7 @@ impl KernelRuntimeState {
                     person_asked: self.person_asked_in_turn(session, agent.id()),
                 };
                 let unlocked_by_voice = self.turn_has_owner_voice_rights(session, agent.id());
-                let locked = self.remote_phone_guarded(session.id(), agent.id())
-                    || self.device_services().is_locked() && !unlocked_by_voice;
-                if self.agent_text_with_lock(&target, said, locked)? == Text::Ask {
+                if self.agent_text_for_turn(&target, said, unlocked_by_voice)? == Text::Ask {
                     return self
                         .request_sms_send_preview(owner, target, body, agent_id, session_id)
                         .await;

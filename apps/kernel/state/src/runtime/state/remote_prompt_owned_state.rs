@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Remote-agent prompt ownership transitions.
 //!
 //! This module owns prompt queue state for agents leased to remote kernels. Local provider prompt

@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: MIT OR Apache-2.0
 import type { SessionHistoryEntry, SessionHistoryPageEntry } from "./kernel-types.js"
 import {
   cloneSessionHistoryPromptAttachments,

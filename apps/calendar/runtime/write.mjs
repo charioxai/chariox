@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 import { key } from './store.mjs';
 
 // Match retries only while a write is unresolved. A successfully acknowledged

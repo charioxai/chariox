@@ -1289,7 +1289,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     startingAgents = next
     publishAgents()
   })
-  const stops = startStopTurns({ request: (agent, scope) => navigator.prompts.stop(agent, scope), prompts, agents, assistants, kernels, schedule, ends: stopEnds })
+  const stops = startStopTurns({ request: (agent, scope) => navigator.prompts.stop(agent, scope), prompts, agents, kernels, schedule, ends: stopEnds })
 
   const requestKernel: Navigator["requestKernel"] = async (kernelId, request, options) => {
     const connection = connections.get(kernelId)

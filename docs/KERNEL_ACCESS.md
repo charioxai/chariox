@@ -1,6 +1,3 @@
-<!-- SPDX-FileCopyrightText: Chariox contributors -->
-<!-- SPDX-License-Identifier: AGPL-3.0-only -->
-
 # Kernel and terminal access
 
 One Cloud account is one user. My kernels lists that account's independently enrolled kernels grouped by machine. Invited collaborators enter shared sessions; their kernels never appear in your directory.

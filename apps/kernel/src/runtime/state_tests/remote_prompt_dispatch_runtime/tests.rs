@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use super::super::remote_prompt_claim_runtime::{
     RemotePromptAgentClaim, RemotePromptProjectionDrainClaim,
 };

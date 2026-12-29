@@ -30,11 +30,6 @@ export function kernelTalksWhileLocked(kernel: OutlineKernel): boolean {
   return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= 1065
 }
 
-/** Local 1124: the phone can keep talking to a focused agent on another machine while locked. */
-export function kernelTalksRemotelyWhileLocked(kernel: OutlineKernel): boolean {
-  return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= 1124
-}
-
 /** Local 1103: opt-in "Hey phone" wake word while locked. */
 export function kernelSupportsHeyPhoneWhileLocked(kernel: OutlineKernel): boolean {
   return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= 1103
@@ -103,13 +98,7 @@ function parseTalkAgent(value: unknown): LockTalkAgent | undefined {
   if (typeof value.session_id !== "string" || typeof value.agent_id !== "string") return undefined
   const sessionId = value.session_id.trim(), agentId = value.agent_id.trim()
   if (!sessionId || !agentId) return undefined
-  if (value.kernel_id !== undefined && (typeof value.kernel_id !== "string" || !value.kernel_id.trim())) return undefined
-  return {
-    session_id: sessionId, agent_id: agentId,
-    ...(typeof value.kernel_id === "string" ? { kernel_id: value.kernel_id } : {}),
-    ...(typeof value.kernel_id === "string" && value.follows_default === true ? { follows_default: true } : {}),
-    ...(typeof value.name === "string" ? { name: value.name } : {}),
-  }
+  return { session_id: sessionId, agent_id: agentId }
 }
 
 export function parseDeviceLockState(value: unknown): DeviceLockState | null {

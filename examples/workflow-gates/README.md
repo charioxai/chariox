@@ -1,6 +1,3 @@
-<!-- SPDX-FileCopyrightText: Chariox contributors -->
-<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
-
 # Pure workflow entry gates (MP-08 / MP-09 / MP-10 / MP-11)
 
 ## Filter workflow entries in source

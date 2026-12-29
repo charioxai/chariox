@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! An installed kernel of v0.1.1 or v0.1.2 sends and takes exactly 481 in every message between agents of
 //! two kernels. The number is written out here: these tests must not follow a constant.
 use super::offline::every_peer_request;

@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-09 / MP-10 / MP-11 AV3-AV6 slice 1 — the page SDK shim, run exactly as the App document serializes it.
 import test from 'node:test';
 import assert from 'node:assert/strict';

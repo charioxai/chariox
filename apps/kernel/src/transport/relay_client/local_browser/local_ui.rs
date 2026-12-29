@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Unified same-machine local UI HTTP & bootstrap layer (Mode A of `local_browser`).
 //!
 //! Serves locally installed static web UI assets from `CHARIOX_KERNEL_UI_DIR` on the same

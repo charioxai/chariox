@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Pure workflow-entry evaluation contract. Authority, persistence and routing
 //! belong to the kernel; the worker can only return a bounded proposed decision.
 mod json;

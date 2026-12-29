@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // This tab as a UI surface of each kernel it is linked to (UI plan part C, C0): it registers the actions it can run and its state,
 // runs the calls an agent sends it, and answers each one. The kernel decides which surface a call goes to; this side never guesses.
-import { LOCAL_DAEMON_PROTOCOL_VERSION } from "@chariox/kernel-client/kernel-types"
 import { announcesUnlock, uiSurfaceSentinel, type KernelEventRecord, type KernelId, type KernelLink, type KernelLinkStatus } from "../platform/kernel-link.js"
 
 export type UiClientKind = "desktop" | "phone" | "tablet"
@@ -259,8 +258,7 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
           name: deps.identity.name,
           kind: deps.identity.kind,
           registrations,
-          // Diagnostic only. Existing kernels accept arbitrary screen state.
-          state: { ...state, page_protocol: LOCAL_DAEMON_PROTOCOL_VERSION },
+          state,
           ...(canResume ? { resume_surface_id: resumeSurfaceId } : {}),
         },
       })

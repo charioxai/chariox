@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! A coordinator follows one task of an agent in another room of the owner: the follow ends with
 //! that task, so the coordinator's wait on it finishes once the outcome is handled.
 use super::*;

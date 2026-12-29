@@ -102,14 +102,11 @@ impl RemoteLeaseRuntime<'_> {
         run: &crate::provider::RuntimeProviderRun,
         completed_at_ms: u64,
     ) -> Result<bool, DaemonError> {
-        let background_command_runs = !crate::app::live_running_background_calls(
+        let background_command_runs = crate::app::background_calls(
             self.app
                 .operational_history_store()
                 .load_provider_tool_entries_for_run(&leased_agent.backing_session_id, run.id())?,
-            &self.app.providers,
-            run.id(),
-        )
-        .is_empty();
+        ) == crate::app::BackgroundCalls::Running;
         Ok(background_command_runs || run.last_output_at_ms() > completed_at_ms)
     }
 

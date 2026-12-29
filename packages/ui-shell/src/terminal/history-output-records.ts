@@ -139,8 +139,9 @@ export function projectTerminalHistoryEntry(
   const header = terminalOutputRecordHeader(record)
   const outputKind = header.outputKind
   const source = readStringField(record, "source")
-  const noticeKind = outputKind === "notice" ? parseRuntimeNoticeKind(record.notice_kind) : undefined
+  const noticeKind = outputKind === "notice" ? (parseRuntimeNoticeKind(record.notice_kind) ?? "status") : undefined
   const noticeReason = outputKind === "notice" ? parseRuntimeNoticeReason(record.notice_reason) : undefined
+  const deadlineRefusal = noticeReason === "agent_deadline_reached"
   const transcriptProjection = outputKind === "notice"
     ? null
     : terminalRecordTranscriptProjection(record, text)
@@ -150,11 +151,11 @@ export function projectTerminalHistoryEntry(
         passiveTelemetry: externalProviderObservedEntryIsPassiveTelemetry(record),
         noticeKind,
       })
-  if (!shouldRender) {
+  if (!shouldRender && !deadlineRefusal) {
     return { state: "ignored", reason: "filtered" }
   }
 
-  const role = transcriptProjection?.role ?? historyOutputRole(outputKind, text, noticeKind)
+  const role = deadlineRefusal ? "status" : transcriptProjection?.role ?? historyOutputRole(outputKind, text, noticeKind)
   const entryText = terminalOutputEntryText(role, transcriptProjection?.text ?? text)
   const agentId = header.agentId ?? options.fallbackAgentId
   if (!agentId) {
@@ -193,7 +194,7 @@ export function projectTerminalHistoryEntry(
     append,
     replace,
   })
-  const shownText = outputKind === "notice" ? terminalRuntimeNoticeText(entryText, options.catalog, { timestampMs: createdAtMs }) : entryText
+  const shownText = outputKind === "notice" ? terminalRuntimeNoticeText(entryText, options.catalog) : entryText
   return {
     state: "projected",
     key,

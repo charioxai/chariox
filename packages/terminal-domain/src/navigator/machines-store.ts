@@ -115,7 +115,7 @@ export const machineReconnectingWindowMs = 10 * 60_000
  * never makes a machine vanish (the new source may not have seen it yet). `sourceMachineId` is the answering kernel's own machine.
  */
 export function applyMachines(from: KernelId, payload: MachinesPayload, previous: MachinesState = noMachines, now = Date.now(), sourceMachineId: string | null = null): MachinesState {
-  // The answering kernel itself confirms its machine is up, even if it has no siblings.
+  // The source's own machine is never in its list; it is up, its kernel answers.
   const settled = new Set([...payload.machines.map(machine => machine.machine_id), ...payload.offline_machines.map(machine => machine.machine_id), ...sourceMachineId ? [sourceMachineId] : []])
   const earlier: Record<string, CarriedMachine> = previous.phase !== "known" ? {}
     : { ...previous.from === from ? {} : Object.fromEntries(Object.keys(previous.listed).map(id => [id, { since: now, directory: previous.directories[id] ?? null }])), ...previous.carried }
@@ -132,9 +132,7 @@ export function applyMachines(from: KernelId, payload: MachinesPayload, previous
       || ""
     if (!label) continue
     const machineKernels = machine.kernels ?? []
-    // The source omits itself from its list. A lone sibling on its own computer
-    // cannot inherit the computer label, which may belong to the source.
-    if (machineKernels.length === 1 && machine.machine_id !== sourceMachineId) {
+    if (machineKernels.length === 1) {
       // Keep a live kernel's name keyed only to its own kernel ID so a stopped sibling on the same computer never inherits it.
       kernelNames.set(machineKernels[0]!.kernel_id as KernelId, label)
     } else if (machineKernels.length === 0) {

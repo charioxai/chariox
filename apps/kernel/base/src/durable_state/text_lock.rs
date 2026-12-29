@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row 1802: what was said on a call lies in this file only locked, once the person's Vault was open (see
 //! `secret::private_text`). Names, numbers and times stay readable: they are the call list.
 use std::collections::{BTreeMap, HashMap};

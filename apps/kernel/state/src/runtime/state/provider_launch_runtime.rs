@@ -547,7 +547,7 @@ impl KernelRuntimeState {
                     started.previous_active_run_id.as_deref(),
                 ) {
                     Ok(Some(resumed_run)) => {
-                        owned.record_internal_notice(
+                        owned.record_notice(
                             run.session_id(),
                             Some(resumed_run.id()),
                             recipients,
@@ -560,12 +560,14 @@ impl KernelRuntimeState {
                     }
                     Ok(None) => {}
                     Err(resume_error) => {
-                        owned.record_error_notice(
+                        owned.record_notice(
                             run.session_id(),
                             None,
                             recipients,
                             format!(
-                                "Provider switch failed and the previous provider could not be resumed: {resume_error}"
+                                "Provider switch failed for session `{}` and Chariox could not resume the previous provider run: {}",
+                                run.session_id(),
+                                resume_error
                             ),
                         );
                     }

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! OpenCode native permission request bridging into runtime interactions.
 
 use std::path::{Component, Path, PathBuf};

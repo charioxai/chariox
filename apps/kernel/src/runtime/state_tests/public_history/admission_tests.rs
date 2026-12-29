@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 #[test]
 fn public_history_turn_selects_older_turn_before_event_limit() {

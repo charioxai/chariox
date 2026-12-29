@@ -226,7 +226,7 @@ impl ProviderHistoryAppends {
                     .await
                     .map_err(|e| history_task_error(e.to_string()));
             drop(permit);
-            current??;
+            current?;
             previous_error.map_or(Ok(()), Err)
         });
         #[cfg(any(test, feature = "test-support"))]

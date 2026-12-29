@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! A4: a sub-agent ends with its parent, and nothing is left hidden for ever.
 use super::*;
 

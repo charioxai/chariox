@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! A delivery whose provider receipt never came (a restart or a lost turn) settles in the
 //! kernel: delivered when the turn took the event, otherwise sent again as the same event.
 //! No person is asked about something only the kernel knows.

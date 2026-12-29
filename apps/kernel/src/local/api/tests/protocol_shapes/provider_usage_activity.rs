@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::local::{
     CancelProviderLoginRequest, GetProviderLoginStatusRequest, ProviderLoginProcessState,

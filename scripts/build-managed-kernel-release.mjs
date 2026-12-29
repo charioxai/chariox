@@ -1,6 +1,4 @@
 #!/usr/bin/env node
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 import { spawnOwned, signalOwnedProcessGroup } from "../apps/kernel/slice-linux-docker/owned-process-signals.mjs"
 
 import { createHash, createPrivateKey, createPublicKey, randomUUID, sign } from "node:crypto"
@@ -73,45 +71,10 @@ const MAX_BUILDKIT_MEMORY_WITH_SWAP_BYTES = 32 * 1024 ** 3
 const MIN_BUILDKIT_MEMORY_BYTES = 4 * 1024 ** 3
 const BUILD_CANCELLATION_GRACE_MS = 15_000
 const BUILD_HISTORY_READ_TIMEOUT_MS = 15_000
-// The Linux build records `chariox-kernel --source-commit` and `--version` beside the binaries;
-// the caller (possibly macOS or ARM) compares those records and never executes the Linux binaries.
+// The Linux build records `chariox-kernel --source-commit` beside the kernel; the caller
+// (possibly macOS or ARM) compares that record and never executes the Linux binary.
 const KERNEL_SOURCE_COMMIT_RECORD = "chariox-kernel.source-commit"
-const KERNEL_RELEASE_VERSION_RECORD = "chariox-kernel.release-version"
-const CLI_RELEASE_VERSION_RECORD = "chariox.release-version"
-const RELEASE_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
-const EXPORTED_FILES = [
-  ...ARTIFACTS,
-  KERNEL_SOURCE_COMMIT_RECORD,
-  KERNEL_RELEASE_VERSION_RECORD,
-  CLI_RELEASE_VERSION_RECORD,
-].sort()
-
-async function readCrateFallbackVersion(sourceDir) {
-  try {
-    const cargoToml = await readFile(join(sourceDir, "apps/kernel/Cargo.toml"), "utf8")
-    const match = /^version = "([^"]+)"$/m.exec(cargoToml)
-    return match && RELEASE_VERSION_PATTERN.test(match[1]) ? match[1] : null
-  } catch {
-    return null
-  }
-}
-
-async function verifyExportedReleaseVersion(recordPath, recordName, expectedVersion) {
-  const metadata = await lstat(recordPath)
-  if (metadata.isSymbolicLink() || !metadata.isFile() || metadata.size > 64) {
-    throw new Error(`build did not export a regular ${recordName}`)
-  }
-  const recordedVersion = (await readFile(recordPath, "utf8")).trim()
-  if (!RELEASE_VERSION_PATTERN.test(recordedVersion)) {
-    throw new Error(`exported ${recordName} (${recordedVersion || "empty"}) is not a semantic version`)
-  }
-  if (expectedVersion && recordedVersion !== expectedVersion) {
-    throw new Error(
-      `exported ${recordName} (${recordedVersion}) does not match expected release version (${expectedVersion})`,
-    )
-  }
-  return recordedVersion
-}
+const EXPORTED_FILES = [...ARTIFACTS, KERNEL_SOURCE_COMMIT_RECORD].sort()
 
 async function verifyExportedKernelSourceCommit(recordPath, expectedCommit) {
   const metadata = await lstat(recordPath)
@@ -127,7 +90,7 @@ async function verifyExportedKernelSourceCommit(recordPath, expectedCommit) {
 }
 
 function usage() {
-  return "usage: build-managed-kernel-release --source-repository <git-worktree> --source-commit <40-hex-commit> --builder-signing-key <ed25519-key> --builtin-apps-dir <directory> --builder <name> --output <new-directory> [--version <semver>] [--target <x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu>] [--preflight-timeout-seconds <1-60>] [--build-timeout-seconds <1-14400>] [--cargo-jobs <1|2>]"
+  return "usage: build-managed-kernel-release --source-repository <git-worktree> --source-commit <40-hex-commit> --builder-signing-key <ed25519-key> --builtin-apps-dir <directory> --builder <name> --output <new-directory> [--target <x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu>] [--preflight-timeout-seconds <1-60>] [--build-timeout-seconds <1-14400>] [--cargo-jobs <1|2>]"
 }
 
 function parseBoundedSeconds(value, name, maximum) {
@@ -146,18 +109,13 @@ function parseOptions(argv) {
     const value = argv[index + 1]
     if (!option?.startsWith("--") || !value || value.startsWith("--")) throw new Error(usage())
     const name = option.slice(2)
-    if (![...REQUIRED_OPTIONS, "version", "target", "preflight-timeout-seconds", "build-timeout-seconds", "cargo-jobs"].includes(name) || options.has(name)) {
+    if (![...REQUIRED_OPTIONS, "target", "preflight-timeout-seconds", "build-timeout-seconds", "cargo-jobs"].includes(name) || options.has(name)) {
       throw new Error(usage())
     }
     if (name === "builder" && !BUILDER_NAME_PATTERN.test(value)) {
       throw new Error("builder name must be 1 to 63 ASCII letters, digits, dots, underscores, or hyphens")
     }
-    if (name === "version") {
-      if (!RELEASE_VERSION_PATTERN.test(value)) {
-        throw new Error("version must be a semantic version without a leading v")
-      }
-      options.set(name, value)
-    } else if (name === "target") {
+    if (name === "target") {
       if (!TARGET_PLATFORMS.has(value)) {
         throw new Error("target must be x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu")
       }
@@ -872,7 +830,6 @@ export async function runManagedKernelReleaseBuild(options, {
     invocationBarrier = { ...invocationBarrier, buildStarted: true }
     await lease.writeBarrier(invocationBarrier, { replace: true })
 
-    const expectedReleaseVersion = options.version ?? (await readCrateFallbackVersion(source))
     const dockerBuild = await runCommand(
       "docker",
       [
@@ -882,7 +839,6 @@ export async function runManagedKernelReleaseBuild(options, {
         "--build-context", `cli-source=${source}`,
         "--build-arg", `CHARIOX_CARGO_BUILD_JOBS=${cargoJobs}`,
         "--build-arg", `CHARIOX_SOURCE_COMMIT=${commit}`,
-        "--build-arg", `CHARIOX_RELEASE_VERSION=${options.version ?? ""}`,
         "--file", join(source, BUILDER_DOCKERFILE),
         "--output", `type=local,dest=${exported}`,
         source,
@@ -947,21 +903,6 @@ export async function runManagedKernelReleaseBuild(options, {
       throw new Error("managed release artifact export contains an unexpected file set")
     }
     await verifyExportedKernelSourceCommit(join(exported, KERNEL_SOURCE_COMMIT_RECORD), commit)
-    const kernelReleaseVersion = await verifyExportedReleaseVersion(
-      join(exported, KERNEL_RELEASE_VERSION_RECORD),
-      KERNEL_RELEASE_VERSION_RECORD,
-      expectedReleaseVersion,
-    )
-    const cliReleaseVersion = await verifyExportedReleaseVersion(
-      join(exported, CLI_RELEASE_VERSION_RECORD),
-      CLI_RELEASE_VERSION_RECORD,
-      expectedReleaseVersion,
-    )
-    if (kernelReleaseVersion !== cliReleaseVersion) {
-      throw new Error(
-        `exported ${KERNEL_RELEASE_VERSION_RECORD} (${kernelReleaseVersion}) does not match ${CLI_RELEASE_VERSION_RECORD} (${cliReleaseVersion})`,
-      )
-    }
     for (const name of ARTIFACTS) {
       const exportedBinary = join(exported, name)
       const metadata = await lstat(exportedBinary)
@@ -992,7 +933,6 @@ export async function runManagedKernelReleaseBuild(options, {
       sourceCommit: commit,
       sourceTree: tree,
       target: options.target,
-      releaseVersion: kernelReleaseVersion,
       artifacts: [
         { name: "chariox-kernel", sha256: await sha256File(join(pending, "chariox-kernel")) },
         { name: "chariox-managed-bootstrap", sha256: await sha256File(join(pending, "chariox-managed-bootstrap")) },

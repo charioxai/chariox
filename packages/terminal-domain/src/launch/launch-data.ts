@@ -3,7 +3,6 @@
 // What a New Room reads from a kernel besides its Room list: the provider catalog with the
 // accounts it offers, and the worktrees of the workspace that Rooms are created in.
 // A reply is checked once here; code after this trusts the shape.
-import { browserTimeZone } from "@chariox/kernel-client/local-clock"
 import { providerAccountFamily, type ProviderAccountProfile } from "./account-options.js"
 import { readProviderRegistry, refineDerivedProviderRegistry, registeredProviders, setProviderRegistry, type ProviderCatalog, type ProviderRegistryEntry } from "./provider-catalog.js"
 
@@ -50,10 +49,9 @@ export const launchCatalogScopeKey = (scope: LaunchCatalogScope): string =>
 export function catalogRequest(protocol: number | null, known: CatalogRevisions | null, scope?: LaunchCatalogScope) {
   // Never claim to already hold `provider_commands` when the in-memory registry is empty; an empty string keeps the struct valid and forces the kernel to send it.
   const knownRevisions = known && registeredProviders().length === 0 ? { ...known, provider_commands: "" } : known
-  const timeZone = browserTimeZone()
   return protocol !== null && protocol < clientCatalogSnapshotMinimumProtocol
     ? { GetProviderCatalog: scope ? { provider: scope.provider || null, account_profiles: scope.provider ? { [providerAccountFamily(scope.provider)]: scope.account } : {}, execution_location: scope?.workerKernelId ? { kind: "worker", kernel_ref: scope.workerKernelId } : { kind: "local" } } : {} }
-    : { GetClientCatalogSnapshot: { scope: { provider: scope?.provider || null, account_profiles: scope?.provider ? { [providerAccountFamily(scope.provider)]: scope.account } : {}, execution_location: scope?.workerKernelId ? { kind: "worker", kernel_ref: scope.workerKernelId } : { kind: "local" } }, known: knownRevisions, ...(timeZone ? { client_time_zone: timeZone } : {}) } }
+    : { GetClientCatalogSnapshot: { scope: { provider: scope?.provider || null, account_profiles: scope?.provider ? { [providerAccountFamily(scope.provider)]: scope.account } : {}, execution_location: scope?.workerKernelId ? { kind: "worker", kernel_ref: scope.workerKernelId } : { kind: "local" } }, known: knownRevisions } }
 }
 
 const record = (value: unknown): Record<string, unknown> | null => typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null

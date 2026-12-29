@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08 / MP-09 / MP-10 / MP-11: local 1000 / relay peer 439 carry a Vault provider login to
 //! a new managed machine. The wire holds ciphertext and ids; a login that cannot move says so.
 use super::*;
@@ -108,7 +105,7 @@ fn native_account_identity_peer_shape_is_versioned_and_hashed() {
     let bytes = include_bytes!("provider-account-identity-452.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "b6ac97a0bad065b8a604ce0b698a5ea0852bf92b6881f04c160c336bbef6b3ba"
+        "d4c2e3a9ddc10bcf7f9b9de22e59462792ffe42ee7647234cdebac337e29c474"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(

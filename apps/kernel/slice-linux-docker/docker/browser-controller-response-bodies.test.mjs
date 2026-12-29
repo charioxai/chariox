@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: completed-response identity and memory bounds.
 import test from 'node:test';import assert from 'node:assert/strict';
 import {BrowserResponseBodies}from'./browser-controller-response-bodies.mjs';

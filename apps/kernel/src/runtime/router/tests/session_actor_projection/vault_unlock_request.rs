@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! `UnlockCredentialVault`: the owner's client unlocks the kernel's Vault with
 //! no session or agent, inside the budget every passphrase check shares.
 use super::*;

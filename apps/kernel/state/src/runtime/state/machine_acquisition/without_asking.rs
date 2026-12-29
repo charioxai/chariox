@@ -511,7 +511,7 @@ impl KernelRuntimeState {
     }
 
     fn tell_room(&self, machine: &AcquiredMachine, message: String) {
-        self.owned.record_internal_notice_for_agent(
+        self.owned.record_notice_for_agent(
             &machine.room_id,
             None,
             Some(&machine.agent_id),

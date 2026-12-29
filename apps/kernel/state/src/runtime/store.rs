@@ -2012,12 +2012,6 @@ fn app_install_failure_code(code: &str) -> &'static str {
         "app_install_package_incompatible_protocol" => "app_install_package_incompatible_protocol",
         "app_install_package_incompatible_sdk" => "app_install_package_incompatible_sdk",
         "app_install_package_incompatible_contract" => "app_install_package_incompatible_contract",
-        "app_install_package_incompatible_contract_app_older" => {
-            "app_install_package_incompatible_contract_app_older"
-        }
-        "app_install_package_incompatible_contract_app_newer" => {
-            "app_install_package_incompatible_contract_app_newer"
-        }
         "app_install_package_unsupported_feature" => "app_install_package_unsupported_feature",
         "app_aot_incompatible" => "app_aot_incompatible",
         "app_install_package_import_not_allowed" => "app_install_package_import_not_allowed",
@@ -2046,7 +2040,7 @@ fn app_install_failure_code(code: &str) -> &'static str {
 }
 
 /// Plain-language failure reason with the next step, matching the Store and approval UI.
-pub(super) fn app_install_failure_reason(code: &str) -> &'static str {
+fn app_install_failure_reason(code: &str) -> &'static str {
     if code.starts_with("app_lifecycle_deadline_") {
         return "The App took too long to start. Try again when the machine is less busy.";
     }
@@ -2068,12 +2062,6 @@ pub(super) fn app_install_failure_reason(code: &str) -> &'static str {
         }
         "app_install_node_package_requires_rebuild" => {
             "This App was built for an older runtime. Ask the publisher for a newer version."
-        }
-        "app_install_package_incompatible_contract_app_older" => {
-            "This App needs an update before it works with this version of Chariox."
-        }
-        "app_install_package_incompatible_contract_app_newer" => {
-            "This App needs a newer version of Chariox. Update Chariox before installing it."
         }
         "app_install_package_incompatible_protocol"
         | "app_install_package_incompatible_sdk"
@@ -5023,181 +5011,5 @@ pub mod tests {
         assert!(op["package_digest"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(op["interaction_id"].is_null());
         let _ = handle.join();
-    }
-
-    #[tokio::test]
-    async fn row_2412_store_install_tool_reports_older_and_newer_app_contract_in_plain_words() {
-        use chariox_app_package::v2::{
-            ActionDoes, AgentActionGroup, Build, ManifestV2, RequiredFeature, RuntimeV2,
-        };
-        use chariox_app_package::{Capabilities, Limits, Publisher, Ui};
-        use std::collections::BTreeMap;
-
-        let cases = [
-            (
-                "older",
-                2u32,
-                "app_install_package_incompatible_contract_app_older",
-                "This App needs an update before it works with this version of Chariox.",
-            ),
-            (
-                "newer",
-                4u32,
-                "app_install_package_incompatible_contract_app_newer",
-                "This App needs a newer version of Chariox. Update Chariox before installing it.",
-            ),
-        ];
-
-        for (label, contract_version, expected_code, expected_msg) in cases {
-            let tmp =
-                crate::test_support::TestTempDir::new(&format!("chariox-r2412-store-{label}"));
-            let signing = SigningKey::from_bytes(&[73; 32]);
-            let manifest = ManifestV2 {
-                schema: "chariox.app.v2".into(),
-                app_id: "com.example.state".into(),
-                version: "1.0.0".into(),
-                display_name: Some("Contract Test App".into()),
-                icon: None,
-                publisher: Publisher {
-                    id: "com.example".into(),
-                    key_id: "state-key".into(),
-                    name: "Developer".into(),
-                },
-                app_contract_version: contract_version,
-                resource_policy: "chariox.app.resources.v1".into(),
-                world: None,
-                broker_contract: Some("1.1.0".into()),
-                required_features: vec![RequiredFeature::NodeV8],
-                runtime: RuntimeV2::Node {
-                    entry: "runtime/index.mjs".into(),
-                },
-                build: Build {
-                    language: "javascript".into(),
-                    toolchain: "node-lts@24".into(),
-                    sdk_version: "0.1.0".into(),
-                },
-                ui: Some(Ui {
-                    entry: "ui/index.html".into(),
-                    agent_panel: None,
-                    links: Default::default(),
-                    window_mode: Default::default(),
-                }),
-                tools: Some("schemas/tools.json".into()),
-                events: None,
-                actions: None,
-                ui_actions: None,
-                agent_actions: vec![AgentActionGroup {
-                    id: "all".into(),
-                    name: "Use App".into(),
-                    does: ActionDoes::Read,
-                    labels: Default::default(),
-                    per: Vec::new(),
-                    actions: vec!["ping".into()],
-                }],
-                capabilities: Capabilities::default(),
-                migrations: None,
-                idempotent_tools: vec!["ping".into()],
-            };
-            let tools = serde_json::json!({
-                "tools": [{
-                    "name": "ping",
-                    "description": "Ping",
-                    "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} },
-                    "outputSchema": { "type": "object", "additionalProperties": false, "properties": { "ok": { "type": "boolean" } }, "required": ["ok"] }
-                }]
-            });
-            let files = BTreeMap::from([
-                (
-                    "runtime/index.mjs".into(),
-                    b"export default { register(r) { r.tool('ping'); }, async callTool() { return '{\"ok\":true}'; }, async deliverEvent() { return 'null'; }, async lifecycle() { return null; }, async deliverWake() {} };".to_vec(),
-                ),
-                (
-                    "ui/index.html".into(),
-                    b"<!doctype html><main>Contract Test App</main>".to_vec(),
-                ),
-                (
-                    "schemas/tools.json".into(),
-                    serde_json::to_vec(&tools).unwrap(),
-                ),
-            ]);
-            let pkg =
-                chariox_app_package::v2::pack(&manifest, &files, &signing, &[], &Limits::default())
-                    .expect("pack directional contract fixture");
-
-            let (url, handle) =
-                spawn_signed_store_server_with_package("com.example.state", &signing, pkg);
-            let pub_b64 = base64::engine::general_purpose::STANDARD
-                .encode(signing.verifying_key().to_bytes());
-
-            let mut config =
-                DaemonConfig::for_tests().with_session_history_root(tmp.path().join("h"));
-            config.user_config.state.path =
-                Some(tmp.path().join("kernel.sqlite").display().to_string());
-            config.user_config.history.operational.path =
-                Some(tmp.path().join("operational.sqlite").display().to_string());
-            config.user_config.artifacts.operational.root =
-                Some(tmp.path().join("artifacts").display().to_string());
-            config.user_config.artifacts.operational.index_path = Some(
-                tmp.path()
-                    .join("artifact-index.sqlite")
-                    .display()
-                    .to_string(),
-            );
-            config.user_config.store.url = Some(url);
-            config.user_config.store.publisher_id = Some("com.example".into());
-            config.user_config.store.key_id = Some("state-key".into());
-            config.user_config.store.public_key_base64 = Some(pub_b64);
-
-            let mut session = crate::session::RuntimeSession::new(
-                format!("r2412-session-{label}"),
-                crate::session::ProjectId::test(),
-                None,
-                "workspace",
-                "worktree",
-                "machine",
-                "kernel",
-            );
-            session.add_member("alice", None, crate::session::CollaborationLevel::Full);
-            let session_id = session.id().to_owned();
-            let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
-                format!("run-r2412-{label}"),
-                session_id,
-                Some(format!("agent-r2412-{label}")),
-                "opencode".to_string(),
-            );
-            let token = format!("tok-r2412-{label}");
-            run.set_runtime_mcp_auth_token(Some(token.clone()));
-            let runtime = build_store_tool_test_runtime(&config, session, run);
-
-            let request_id = format!("store-r2412-{label}");
-            let err = dispatch_store_tool(
-                &runtime,
-                &token,
-                "chariox.store.install",
-                serde_json::json!({
-                    "app_id": "com.example.state",
-                    "request_id": request_id
-                }),
-            )
-            .await
-            .expect_err("directional contract mismatch must fail chariox.store.install");
-            let msg = crate::error::runtime_tool::message(&err);
-            assert_eq!(msg, expected_msg, "{label}");
-
-            let (_, owner) = runtime
-                .store_tool_caller(&token)
-                .expect("store tool caller resolves owner");
-            let progress = runtime
-                .app_control()
-                .store_installs()
-                .read(runtime.durable_state_store(), &owner);
-            let failed = progress
-                .iter()
-                .find(|p| p.request_id == request_id)
-                .expect("failed install remains readable in Store progress");
-            assert_eq!(failed.step, crate::local::StoreInstallStep::Failed);
-            assert_eq!(failed.failure.as_deref(), Some(expected_code), "{label}");
-            let _ = handle.join();
-        }
     }
 }

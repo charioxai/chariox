@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10: an OOM-killed renderer leaves the browser/CDP pipe alive.
 // Reload only that page, and quarantine repeated rapid crashes instead of looping forever.
 const RAPID_WINDOW_MS = 60_000;

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08 / MP-10 / MP-11: accepted worker counters persist under the home prompt before settlement.
 use super::RemoteLeaseRuntime;
 use crate::{

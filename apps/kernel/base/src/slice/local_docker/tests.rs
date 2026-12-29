@@ -1698,10 +1698,8 @@ fn linux_docker_slice_auto_build_refreshes_protocol_or_runtime_incompatible_work
         artifact_stage_instructions,
         vec![
             "COPY --from=cli-builder /out/chariox /chariox",
-            "COPY --from=cli-builder /out/chariox.release-version /chariox.release-version",
             "COPY --from=rust-builder /opt/chariox-source/target/release/chariox-kernel /chariox-kernel",
             "COPY --from=rust-builder /opt/chariox-source/target/release/chariox-kernel.source-commit /chariox-kernel.source-commit",
-            "COPY --from=rust-builder /opt/chariox-source/target/release/chariox-kernel.release-version /chariox-kernel.release-version",
             "COPY --from=rust-builder /opt/chariox-source/target/release/chariox-managed-bootstrap /chariox-managed-bootstrap",
             "COPY --from=rust-builder /opt/chariox-source/target/release/chariox-relay /chariox-relay",
             "COPY --from=rust-builder /opt/chariox-source/target/release/chariox-app-package /chariox-app-package",

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Kernel integration bridge for durable scheduled & filtered App events.
 //!
 //! Connects `chariox_app_runtime::scheduled_events::ScheduledEventStore` to the kernel's

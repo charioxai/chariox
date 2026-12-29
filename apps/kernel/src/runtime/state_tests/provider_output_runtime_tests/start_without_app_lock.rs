@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row 1514: starting the provider for a prompt waits for that provider's server. The wait holds
 //! back only that prompt: the app stays free for every other request, the prompt starts exactly
 //! once, and a stop during the start stands.

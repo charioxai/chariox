@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1905: page copies whose page hangs, and more page copies than the browser serves at once.
 import test from 'node:test';
 import assert from 'node:assert/strict';

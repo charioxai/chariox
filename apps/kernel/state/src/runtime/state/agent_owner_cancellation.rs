@@ -130,16 +130,11 @@ impl KernelRuntimeState {
                 unreachable!()
             };
             if was_live {
-                self.record_owner_cancelled_wait_if_closed(&wakes[0]);
                 self.stop_cancelled_wait_source(&wakes[0], notice).await;
             }
             return self.agent_cancellation_response(&request.session_id, &wakes[0].task_id);
         }
-        let before_reg = store.agent_registration(&request.wake_id)?;
-        let Outcome::OwnerFollowEnded {
-            task: holder,
-            closed,
-        } = store.agent_lifecycle(Operation::EndOwnerFollow {
+        let Outcome::Task(holder) = store.agent_lifecycle(Operation::EndOwnerFollow {
             registration: request.wake_id.clone(),
             room: request.session_id.clone(),
             owner,
@@ -147,48 +142,9 @@ impl KernelRuntimeState {
         else {
             unreachable!()
         };
-        if closed {
-            self.owned.record_wait_cancelled(&holder);
-            self.owned
-                .session_store
-                .clear_agent_unread_output(&holder.room_id, &holder.agent_id)?;
-            let label = before_reg
-                .as_ref()
-                .map(|reg| reg.source_id.as_str())
-                .unwrap_or(request.wake_id.as_str());
-            let notice = format!("The person cancelled your wait on `{label}`");
-            self.owned.record_internal_notice_for_agent(
-                &holder.room_id,
-                None,
-                Some(&holder.agent_id),
-                self.owned
-                    .attachment_store
-                    .list_session_attachment_ids(&holder.room_id),
-                notice,
-            );
-        }
         self.end_peer_follow_on_other_kernel(&holder.agent_id, &request.wake_id)
             .await;
         self.agent_cancellation_response(&request.session_id, &holder.task_id)
-    }
-
-    /// When the exact transaction that returned `wake` closed its task's wait quietly, close the
-    /// conversation wait row as cancelled and clear the unread dot. Never clears a newer turn's
-    /// unread dot on a late exit for a wait that was already closed earlier.
-    pub fn record_owner_cancelled_wait_if_closed(
-        &self,
-        wake: &crate::durable_state::agent_lifecycle::AgentWake,
-    ) {
-        if !crate::durable_state::agent_lifecycle::owner_wait_closed(wake) {
-            return;
-        }
-        if let Ok(Some(task)) = self.owned.durable_state_store.agent_task(&wake.task_id) {
-            self.owned.record_wait_cancelled(&task);
-            let _ = self
-                .owned
-                .session_store
-                .clear_agent_unread_output(&task.room_id, &task.agent_id);
-        }
     }
 
     /// The owner ends the wait of a task from the agent's pane: its sources stop, the wait row
@@ -379,7 +335,7 @@ impl KernelRuntimeState {
                 tracing::warn!(%error, wake = %wake.id, "the wait's cancel notice was not kept for the agent's next turn");
             }
         }
-        self.owned.record_internal_notice_for_agent(
+        self.owned.record_notice_for_agent(
             &wake.room_id,
             None,
             Some(&wake.agent_id),

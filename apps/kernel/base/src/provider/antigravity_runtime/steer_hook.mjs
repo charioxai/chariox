@@ -95,9 +95,7 @@ function formatStopReason(steers) {
       typeof steer.systemMessage === "string" &&
       steer.systemMessage.trim().length > 0
     ) {
-      segments.push(
-        `<system_context>\n${steer.systemMessage.trim()}\n</system_context>`,
-      );
+      segments.push(steer.systemMessage.trim());
     }
     if (typeof steer.userMessage === "string" && steer.userMessage.length > 0) {
       segments.push(steer.userMessage);

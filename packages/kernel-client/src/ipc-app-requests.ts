@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: MIT OR Apache-2.0
 import type { AppAgentPermissionSummary } from "./kernel-types-apps.js"
 import type { AppAgentSwitch } from "./kernel-types-apps.js"
 export function beginAppDevPushRequest(options: { sessionId: string; requestId: string; directory: string }) {

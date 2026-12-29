@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
 
@@ -301,8 +299,8 @@ test("runtime notices and transport lifecycle update the kernel connection state
   const controller = createKernelEventController(deps as never)
 
   controller.applyRuntimeNotices([
-    { notice_kind: "error", message: "provider resumed" },
-    { notice_kind: "error", message: "worker switched" },
+    { message: "provider resumed" },
+    { message: "worker switched" },
   ] satisfies RuntimeNoticeRecord[])
   controller.applyTransportClosed("connection lost")
   controller.applyTransportResumed()
@@ -608,8 +606,8 @@ test("row325 broadcast runtime notice already hydrated from session outline is s
   })
   const controller = createKernelEventController(deps as never)
   controller.applyRuntimeNotices([
-    { notice_kind: "error", message: "Chariox trusted /work/proj for Claude Code." },
-    { notice_kind: "error", message: "Chariox trusted /work/proj for Claude Code." },
+    { message: "Chariox trusted /work/proj for Claude Code." },
+    { message: "Chariox trusted /work/proj for Claude Code." },
   ] satisfies RuntimeNoticeRecord[])
   assert.deepEqual(
     notices.map((n) => n.message),
@@ -622,7 +620,7 @@ test("row325 broadcast runtime notice already hydrated from session outline is s
   ])
   dedup.finishInitialCatchup()
   controller.applyRuntimeNotices([
-    { notice_kind: "error", message: "Permission changed to yolo by you." },
+    { message: "Permission changed to yolo by you." },
   ] satisfies RuntimeNoticeRecord[])
   assert.deepEqual(
     notices.map((n) => n.message),
@@ -650,11 +648,11 @@ test("row325 broadcast runtime notice already hydrated from session outline is s
   })
   const streamController = createKernelEventController(streamDeps as never)
   streamController.applyRuntimeNotices([
-    { notice_kind: "error", message: "Permission changed to yolo by you." },
+    { message: "Permission changed to yolo by you." },
   ] satisfies RuntimeNoticeRecord[])
   assert.equal(streamNotices.length, 0, "initial catch-up batch deduplicates hydrated notice")
   streamController.applyRuntimeNotices([
-    { notice_kind: "error", message: "Permission changed to yolo by you." },
+    { message: "Permission changed to yolo by you." },
   ] satisfies RuntimeNoticeRecord[])
   assert.deepEqual(
     streamNotices.map((n) => n.message),

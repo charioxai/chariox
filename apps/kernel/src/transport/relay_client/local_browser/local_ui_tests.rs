@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::local::{ListSessionsRequest, LocalDaemonRequest, LocalDaemonResponse};
 use crate::transport::relay_client::local_browser::tests::{large_stack, Browser, Kernel};

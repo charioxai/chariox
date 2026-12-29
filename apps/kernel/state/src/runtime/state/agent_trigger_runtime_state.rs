@@ -580,7 +580,7 @@ impl KernelRuntimeState {
                 .defer_agent_trigger(&dispatch.session_id, &dispatch.trigger_id, now_ms),
             Ok(AgentTriggerFiring::Skipped | AgentTriggerFiring::Settled { .. }) => return,
             Ok(AgentTriggerFiring::AgentGone) => {
-                self.record_agent_trigger_internal_notice(
+                self.record_agent_trigger_notice(
                     dispatch,
                     format!(
                         "Trigger `{}` was removed: its agent `{}` no longer exists",
@@ -596,7 +596,10 @@ impl KernelRuntimeState {
             Err(error) => {
                 self.record_agent_trigger_notice(
                     dispatch,
-                    format!("A scheduled trigger could not send its prompt: {error}"),
+                    format!(
+                        "Trigger `{}` could not deliver its prompt: {error}",
+                        dispatch.trigger_id
+                    ),
                 );
                 self.owned.session_store.write().mark_agent_trigger_failed(
                     &dispatch.session_id,
@@ -940,7 +943,10 @@ impl KernelRuntimeState {
             Ok(TriggerSteerDelivery::Unconfirmed) => {
                 self.record_agent_trigger_notice(
                     dispatch,
-                    "A scheduled trigger's steer was not confirmed. It will not be sent again automatically; send it yourself if it did not arrive.".to_string(),
+                    format!(
+                        "Trigger `{}`: the provider did not confirm the steer. It is not sent again by itself; resend it from the prompt if it did not arrive.",
+                        dispatch.trigger_id
+                    ),
                 );
                 Ok(AgentTriggerFiring::Settled {
                     prompt_id: queued_prompt_id.clone(),
@@ -951,7 +957,7 @@ impl KernelRuntimeState {
             }
             Err(error) => {
                 let refusal = format!("steer refused, the firing stays queued: {error}");
-                self.record_agent_trigger_internal_notice(
+                self.record_agent_trigger_notice(
                     dispatch,
                     format!("Trigger `{}`: {refusal}", dispatch.trigger_id),
                 );
@@ -1030,23 +1036,7 @@ impl KernelRuntimeState {
     }
 
     pub fn record_agent_trigger_notice(&self, dispatch: &AgentTriggerDispatch, message: String) {
-        self.owned.record_error_notice_for_agent(
-            &dispatch.session_id,
-            None,
-            Some(&dispatch.agent_id),
-            self.owned
-                .attachment_store
-                .list_session_attachment_ids(&dispatch.session_id),
-            message,
-        );
-    }
-
-    pub fn record_agent_trigger_internal_notice(
-        &self,
-        dispatch: &AgentTriggerDispatch,
-        message: String,
-    ) {
-        self.owned.record_internal_notice_for_agent(
+        self.owned.record_notice_for_agent(
             &dispatch.session_id,
             None,
             Some(&dispatch.agent_id),

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Peers across kernels of one owner: the wire shapes an agent on one kernel uses to message,
 //! steer, cancel, follow or spawn an ordinary agent in a room of another kernel of its owner.
 use crate::provider::{AgentExecutionMode, AgentPermissionLevel};

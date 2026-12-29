@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08/MP-10/MP-11: mirror wiring keeps terminal, Vault and input authority below clients.
 use super::kernel_browser_runtime::host_error;
 use super::KernelRuntimeState;

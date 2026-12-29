@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! `room list` and `slice list`: what `--room` and `--slice` accept for the calling agent;
 //! `trigger list`: the calling agent's own triggers.
 use super::*;

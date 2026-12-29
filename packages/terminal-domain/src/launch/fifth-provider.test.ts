@@ -3,7 +3,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { compactLocalDateTime } from "../clock-time.js"
 import { providerAccountCapacity, providerAccountCapacityResetLabel } from "./account-options.js"
 import { readCatalogReply } from "./launch-data.js"
 import {
@@ -273,6 +272,6 @@ test("a fifth provider sent in a kernel catalog snapshot reaches every web consu
   })
   assert.equal(
     providerAccountCapacityResetLabel(fifthAllExhausted, nowMs),
-    `resets ${compactLocalDateTime(nowMs + 600_000)}`,
+    `resets ${new Date(nowMs + 600_000).toISOString().slice(0, 16).replace("T", " ")} UTC`,
   )
 })

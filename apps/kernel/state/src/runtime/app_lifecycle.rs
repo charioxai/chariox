@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Retained owners for approved first installs and active-generation restarts.
 //! Data migrations and terminal approval projection remain separate duties.
 pub mod authority_check;

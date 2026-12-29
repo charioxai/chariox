@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 /// Row 951: the binding wait ends when the owner cancels from the App, so the binding card

@@ -1,6 +1,3 @@
-<!-- SPDX-FileCopyrightText: Chariox contributors -->
-<!-- SPDX-License-Identifier: AGPL-3.0-only -->
-
 # M8 History And Persistence Plan
 
 This historical plan describes proposed archive policies. Its automatic deletion

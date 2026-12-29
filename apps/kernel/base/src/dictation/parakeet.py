@@ -1,5 +1,3 @@
-# SPDX-FileCopyrightText: Chariox contributors
-# SPDX-License-Identifier: AGPL-3.0-only
 """Private pipe for one warm CPU recognizer. The kernel checks every file pin before install."""
 import json
 from pathlib import Path

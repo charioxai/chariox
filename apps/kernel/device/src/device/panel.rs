@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! What a client's device panels follow: each area of the machine, and the list of areas
 //! itself. A follower runs for an area only while a client watches it, and says no more than
 //! "this changed": whoever watches reads the area again and sees what did. Plain machinery, on

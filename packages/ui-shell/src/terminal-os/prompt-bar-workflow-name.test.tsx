@@ -110,7 +110,6 @@ async function renderWorkflowPromptBar(
       <DataProvider store={store}>
         <SelectedMachineContext.Provider value={{ kernel: null, select: () => {} }}>
           <PromptBar
-            exposed={false}
             navigator={navigator}
             state={workflowState(nodeId)}
             storage={storage}

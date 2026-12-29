@@ -35,7 +35,6 @@ use chariox_relay::protocol::ClientTarget;
 pub mod agent_auth;
 pub mod agent_result;
 pub mod locked_turn;
-pub mod remote_spoken;
 pub mod service_parity_tools;
 pub mod workspace_live_sync;
 use workspace_live_sync::*;
@@ -350,9 +349,6 @@ pub struct KernelRuntimeState {
     pub forwarded_peer_binding: Option<forwarded_peer_authority::ForwardedPeerBinding>,
     pub gateway_requester: Option<gateway_requester::GatewayRequester>,
     pub job_router: Option<Arc<dyn JobRouterPort>>,
-    pub remote_spoken: Arc<remote_spoken::Service>,
-    /// The device event loop can create the first assistant through the existing session lanes.
-    pub talk_sessions: Option<Arc<crate::runtime::session_actor::SessionRuntime>>,
     #[cfg(any(test, feature = "test-support"))]
     pub app_lock_wait_probe: Option<Arc<tokio::sync::Notify>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -488,8 +484,6 @@ pub struct KernelRuntimeOwnedState {
     /// so once a wait or sub-agent appears for a running provider, the tool stays listed until the run
     /// ends (arming at most one reload for Codex and avoiding repeated list_changed churn when waits end).
     pub sticky_conditional_tools: Arc<std::sync::Mutex<BTreeMap<String, (bool, bool)>>>,
-    /// Newest valid IANA time zone reported by the owner's own terminal (never the host's).
-    pub owner_time_zone: Arc<std::sync::RwLock<Option<String>>>,
     /// Row 582: machines this kernel acquired that it already asked about while they await their context.
     pub agent_install_attempts: Arc<crate::runtime::agent_machine_install::InstallAttempts>,
     /// Row 582: active per-allocation watchers waiting for newly acquired managed machines to finish installing logins.
@@ -640,8 +634,6 @@ pub struct KernelRuntimeOwnedState {
     pub prompt_activity: PromptActivityStore,
     pub provider_output_deadlines: ProviderOutputDeadlineStore,
     pub provider_stalls: Arc<std::sync::Mutex<BTreeMap<String, provider_stall::PublishedStall>>>,
-    pub silenced_still_commands:
-        Arc<std::sync::Mutex<BTreeSet<provider_stall::SilencedStillCommand>>>,
     pub prompt_workspace_claims: PromptWorkspaceClaimStore,
     pub structured_output_records: crate::app::provider_output::StructuredOutputRecordStore,
     pub pty_output_signal: crate::pty::PtyOutputSignal,
@@ -1081,6 +1073,10 @@ pub mod dictation_runtime;
 pub mod kernel_computer_runtime;
 pub mod leased_computer_runtime;
 pub mod notes_runtime;
+#[cfg(any(
+    any(test, feature = "test-support"),
+    all(target_os = "linux", not(chariox_device_unsupported))
+))]
 pub mod press_to_talk;
 pub mod provider_turn_adoption;
 pub mod skills_catalog_runtime;
@@ -1540,8 +1536,6 @@ impl KernelRuntimeState {
             forwarded_peer_binding: None,
             gateway_requester: None,
             job_router: None,
-            remote_spoken: Default::default(),
-            talk_sessions: None,
             #[cfg(any(test, feature = "test-support"))]
             app_lock_wait_probe: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -1638,7 +1632,6 @@ impl KernelRuntimeState {
                 sudo_timers: Default::default(),
                 pending_machine_acquires: Default::default(),
                 sticky_conditional_tools: Default::default(),
-                owner_time_zone: Default::default(),
                 agent_install_attempts: Default::default(),
                 agent_install_watchers: Default::default(),
                 agent_install_contexts: Default::default(),
@@ -1781,7 +1774,6 @@ impl KernelRuntimeState {
                 prompt_activity,
                 provider_output_deadlines: ProviderOutputDeadlineStore::default(),
                 provider_stalls: Arc::default(),
-                silenced_still_commands: Arc::default(),
                 prompt_workspace_claims,
                 structured_output_records,
                 pty_output_signal,

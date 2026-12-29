@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Kernel-enforced phone call policy owned by the person.
 //!
 //! Defaults: an inbound call rings for the person (only blocked numbers are declined) and nothing

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08 / MP-09 / MP-10 / MP-11 A03: kernel-owned wake scheduler.
 //! The 1 s scheduler fires durable wakes; the 30 s lifecycle sweep is its
 //! dead-man switch and each watches the other's heartbeat. Neither can stall
@@ -932,15 +929,6 @@ impl KernelRuntimeState {
                 continue;
             }
             let liveness = match monitor.drivers.get(&wake.kind) {
-                Ok(driver) if wake.kind == super::adopted_process_wake::KIND => {
-                    // A running wake can miss the boot pass (including equal
-                    // timestamps). A missing watch alone says nothing about
-                    // the command. Only its driver can check the saved identity.
-                    if !matches!(driver.liveness(&wake), Liveness::Live) {
-                        self.report_ended_wake(&wake, now, driver.recover(&wake))?;
-                    }
-                    continue;
-                }
                 Ok(driver) => driver.liveness(&wake),
                 Err(error) => Liveness::Lost(error.to_string()),
             };
@@ -981,18 +969,8 @@ impl KernelRuntimeState {
         now: u64,
         ended: Recovery,
     ) -> Result<(), DaemonError> {
-        let (headline, reason, next) = match ended {
-            Recovery::EndedUnwatched(reason) => (
-                "ended while it was not watched",
-                reason,
-                ENDED_UNWATCHED_NEXT_STEP,
-            ),
-            other => {
-                let Some(report) = ended_report(other) else {
-                    return Ok(());
-                };
-                report
-            }
+        let Some((headline, reason, next)) = ended_report(ended) else {
+            return Ok(());
         };
         self.report_wake_end(wake, now, &reason, headline, next)
     }
@@ -1016,8 +994,7 @@ impl KernelRuntimeState {
         next: &str,
     ) -> Result<(), DaemonError> {
         let reason = crate::secret_redaction::redact_secrets(reason).into_owned();
-        let Outcome::Wakes(changed) = self
-            .owned
+        self.owned
             .durable_state_store
             .agent_lifecycle(Operation::WakeOccurred {
                 id: wake.id.clone(),
@@ -1028,18 +1005,7 @@ impl KernelRuntimeState {
                 summary: Some(format!("{headline}: {reason}")),
                 end: Some(WakeEnd::Lost),
                 now,
-            })
-            .inspect_err(|_| self.deliver_committed_wake(wake))?
-        else {
-            return Err(crate::durable_state::agent_lifecycle::error(
-                "wake occurrence outcome mismatch",
-            ));
-        };
-        // A cancelled or superseded wake can still occur in the sweep's
-        // earlier snapshot. The ledger decides whether anything ended.
-        let Some(wake) = changed.first() else {
-            return Ok(());
-        };
+            })?;
         self.wake_notice(
             wake,
             format!(
@@ -1076,7 +1042,7 @@ impl KernelRuntimeState {
     }
 
     pub fn wake_notice(&self, wake: &AgentWake, text: String) {
-        self.owned.record_internal_notice_for_agent(
+        self.owned.record_notice_for_agent(
             &wake.room_id,
             None,
             Some(&wake.agent_id),
@@ -1105,7 +1071,7 @@ impl KernelRuntimeState {
                             .session_store
                             .list_non_ended_sessions_including_hidden()
                         {
-                            self.owned.record_internal_notice_for_agent(session.id(),None,None,
+                            self.owned.record_notice_for_agent(session.id(),None,None,
                                 self.owned.attachment_store.list_session_attachment_ids(session.id()),
                                 "Wake alert: durable wake state is unavailable; supervision is degraded and retrying");
                         }

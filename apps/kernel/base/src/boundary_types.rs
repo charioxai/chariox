@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Handover and value types shared across the `chariox-kernel-base` / `chariox-kernel` boundary.
 
 #[cfg(unix)]
@@ -226,50 +223,6 @@ pub struct SettingChange {
     pub field: &'static str,
     pub old: String,
     pub new: String,
-    /// Raw `(old_id, new_id)` pair for fields whose displayed labels (`old`/`new`) are not unique
-    /// (for example, provider account profiles). Stored as one optional pair so a half-identified
-    /// change cannot exist; change detection and merging compare these IDs while user-facing
-    /// notices display `old`/`new` labels only.
-    pub ids: Option<(String, String)>,
-}
-
-impl SettingChange {
-    pub fn new(field: &'static str, old: impl Into<String>, new: impl Into<String>) -> Self {
-        Self {
-            field,
-            old: old.into(),
-            new: new.into(),
-            ids: None,
-        }
-    }
-
-    pub fn with_ids(
-        field: &'static str,
-        old: impl Into<String>,
-        new: impl Into<String>,
-        old_id: impl Into<String>,
-        new_id: impl Into<String>,
-    ) -> Self {
-        Self {
-            field,
-            old: old.into(),
-            new: new.into(),
-            ids: Some((old_id.into(), new_id.into())),
-        }
-    }
-
-    /// Whether this change actually moves from one identity/value to a different one.
-    pub fn is_effective(&self) -> bool {
-        match &self.ids {
-            Some((old_id, new_id)) => old_id != new_id,
-            None => self.old != self.new,
-        }
-    }
-
-    /// Whether the displayed names before and after are the same.
-    pub fn has_same_label(&self) -> bool {
-        self.old == self.new
-    }
 }
 
 /// A mid-turn settings swap whose continuation a planned hot reload refused: when admission

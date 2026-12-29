@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Owner-approved permanent folder grants (`FILES-FOLDER-01`).
 //!
 //! Host paths are private kernel state and are never exposed to App workers or

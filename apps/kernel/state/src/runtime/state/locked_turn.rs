@@ -34,13 +34,18 @@ fn pin_cancelled() -> DaemonError {
 }
 
 impl super::KernelRuntimeState {
-    /// A remote phone's authority is independent of this machine's lock.
+    /// The running turn of `agent_id`, when it was spoken on this phone while locked and the
+    /// phone still is.
     fn locked_turn(&self, session_id: &str, agent_id: &str) -> Option<String> {
-        let id = self.active_spoken_prompt(session_id, agent_id)?;
-        (!matches!(self.phone_guard(&id), Ok(None))
-            || (self.device_services().is_locked()
-                && self.device_services().spoken_turns().has(&id)))
-        .then_some(id)
+        if !self.device_services().is_locked() {
+            return None;
+        }
+        let session = self.owned.session_store.get_session(session_id).ok()?;
+        self.owned
+            .prompt_state_owner
+            .active_prompt_for_agent_snapshot(&session, agent_id)
+            .filter(|prompt| self.device_services().spoken_turns().has(prompt.id()))
+            .map(|prompt| prompt.id().to_owned())
     }
 
     pub fn turn_waits_for_unlock(&self, session_id: &str, agent_id: &str) -> bool {
@@ -54,57 +59,9 @@ impl super::KernelRuntimeState {
         session_id: &str,
         agent_id: &str,
     ) -> Result<(), DaemonError> {
-        let Some(turn) = self.active_spoken_prompt(session_id, agent_id) else {
+        let Some(turn) = self.locked_turn(session_id, agent_id) else {
             return Ok(());
         };
-        self.hold_spoken_action(session_id, agent_id, &turn)
-            .await
-            .map(|_| ())
-    }
-
-    pub(super) fn check_spoken_action(
-        &self,
-        turn: &str,
-        origin: Option<&str>,
-    ) -> Result<(), DaemonError> {
-        if self.phone_guard(turn)?.as_deref() != origin
-            || origin.is_some_and(|root| !self.live_phone_origin(root))
-            || (self.device_services().is_locked()
-                && self.device_services().spoken_turns().has(turn))
-        {
-            return Err(still_locked());
-        }
-        Ok(())
-    }
-
-    pub(super) async fn hold_spoken_action(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        turn: &str,
-    ) -> Result<Option<String>, DaemonError> {
-        let origin = self.phone_guard(turn)?;
-        if self.device_services().is_locked() && self.device_services().spoken_turns().has(turn) {
-            self.wait_on_local_lock(session_id, agent_id, turn).await?;
-        }
-        if let Some(root) = &origin {
-            tokio::time::timeout(HOLD, self.ask_phone(root, session_id, agent_id, turn))
-                .await
-                .map_err(|_| still_locked())??;
-        }
-        if self.active_spoken_prompt(session_id, agent_id).as_deref() != Some(turn) {
-            return Err(still_locked());
-        }
-        self.check_spoken_action(turn, origin.as_deref())?;
-        Ok(origin)
-    }
-
-    async fn wait_on_local_lock(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        turn: &str,
-    ) -> Result<(), DaemonError> {
         let device = self.device_services();
         let shown = device.talk();
         let waits = crate::local::LockTalkState::WaitsForUnlock;
@@ -118,7 +75,7 @@ impl super::KernelRuntimeState {
         let mut cancelled = device.subscribe_pin_wait_cancelled();
         let _ = *cancelled.borrow_and_update();
         let turn_ended = async {
-            while self.locked_turn(session_id, agent_id).as_deref() == Some(turn) {
+            while self.locked_turn(session_id, agent_id).as_deref() == Some(turn.as_str()) {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
             // An unlock ends this loop too; the select below sees it first.
@@ -169,7 +126,7 @@ impl super::KernelRuntimeState {
         auth_token: &str,
         tool: &str,
     ) -> Result<(), DaemonError> {
-        if !tool_waits(tool) {
+        if !self.device_services().is_locked() || !tool_waits(tool) {
             return Ok(());
         }
         let mut surface_rx = self.ui_surfaces.subscribe_registered();
@@ -217,10 +174,28 @@ impl super::KernelRuntimeState {
         agent_id: &str,
         request: &LocalDaemonRequest,
     ) -> Result<(), DaemonError> {
-        if !request_waits(request) {
+        if !self.device_services().is_locked() || !request_waits(request) {
             return Ok(());
         }
         self.hold_until_unlocked(session_id, agent_id).await
+    }
+
+    /// Same as [`Self::hold_request_until_unlocked`] when only the agent id is known (CLI/reach).
+    pub async fn hold_reach_request_until_unlocked(
+        &self,
+        agent_id: &str,
+        request: &LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
+        if !self.device_services().is_locked() || !request_waits(request) {
+            return Ok(());
+        }
+        let session = self
+            .owned
+            .agent_store
+            .get_agent(agent_id)?
+            .session_id()
+            .to_owned();
+        self.hold_until_unlocked(&session, agent_id).await
     }
 
     /// The same door where nothing can wait (the `chariox` command line): it refuses.
@@ -229,7 +204,7 @@ impl super::KernelRuntimeState {
         agent_id: &str,
         request: &LocalDaemonRequest,
     ) -> Result<(), DaemonError> {
-        if !request_waits(request) {
+        if !self.device_services().is_locked() || !request_waits(request) {
             return Ok(());
         }
         let session = self

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Before a model change within Claude moves a session to a smaller context
 //! window, the source model compacts the session through Claude's own
 //! `/compact`. Claude compacts only near the window of the model it runs, so
@@ -63,7 +60,7 @@ impl KernelRuntimeState {
             return Ok(());
         }
         self.owned.prepare_compacted_session_context_handoff(&run)?;
-        self.owned.record_internal_notice(
+        self.owned.record_notice(
             session_id,
             Some(run.id()),
             self.owned
@@ -141,11 +138,11 @@ impl KernelRuntimeState {
                         });
                     }
                 }
-                self.owned.record_internal_notice(
+                self.owned.record_notice(
                     session_id,
                     Some(run.id()),
                     self.owned.attachment_store.list_session_attachment_ids(session_id),
-                    "Claude compaction failed. The next turn will start a new session with the protected conversation handoff.",
+                    "Claude compaction failed. The next turn will start a new native session with the protected conversation handoff.",
                 );
             }
         }

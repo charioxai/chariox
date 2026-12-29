@@ -316,171 +316,21 @@ pub fn descendants(root: &ProcessIdentity) -> Vec<ProcessIdentity> {
     found
 }
 
-/// One entry from scanning the OS process table for `descendants_checked`.
-enum ScannedProcess {
-    /// Fully identified process attached under `parent`.
-    Known {
-        identity: ProcessIdentity,
-        parent: u32,
-    },
-    /// Process whose executable or identity was denied, but whose `parent` PID is known so it
-    /// keeps its place in the tree.
-    Opaque { pid: u32, parent: u32 },
-    /// Process exited during the scan (`NotFound` / zombie).
-    Gone,
-    /// Process could not be placed in the tree (unreadable parent or transient OS error).
-    Unplaced,
-}
-
-fn collect_checked_descendants(
-    root: &ProcessIdentity,
-    entries: impl IntoIterator<Item = ScannedProcess>,
-) -> Option<Vec<ProcessIdentity>> {
-    enum TreeChild {
-        Known(ProcessIdentity),
-        Opaque,
-    }
-    let mut children: std::collections::HashMap<u32, Vec<TreeChild>> = Default::default();
-    let mut root_seen = false;
-    for entry in entries {
-        match entry {
-            ScannedProcess::Known { identity, parent } => {
-                if identity.same_process(root) {
-                    root_seen = true;
-                }
-                children
-                    .entry(parent)
-                    .or_default()
-                    .push(TreeChild::Known(identity));
-            }
-            ScannedProcess::Opaque { pid, parent } => {
-                if pid == root.pid {
-                    return None;
-                }
-                children.entry(parent).or_default().push(TreeChild::Opaque);
-            }
-            ScannedProcess::Gone => {}
-            ScannedProcess::Unplaced => return None,
-        }
-    }
-    if !root_seen {
-        return None;
-    }
-    let mut found = Vec::new();
-    let mut queue = std::collections::VecDeque::from([root.pid]);
-    while let Some(parent) = queue.pop_front() {
-        for child in children.remove(&parent).unwrap_or_default() {
-            match child {
-                TreeChild::Opaque => return None,
-                TreeChild::Known(identity) => {
-                    if identity.pid != root.pid && !found.contains(&identity) {
-                        queue.push_back(identity.pid);
-                        found.push(identity);
-                    }
-                }
-            }
-        }
-    }
-    Some(found)
-}
-
 #[cfg(target_os = "linux")]
-fn scan_pid_for_tree(pid: u32) -> ScannedProcess {
-    let stat = match crate::runtime::proc_file::text(format!("/proc/{pid}/stat")).map_err(classify)
-    {
-        Ok(stat) => stat,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return ScannedProcess::Gone,
-        Err(_) => return ScannedProcess::Unplaced,
-    };
-    let parent = match parse_stat(&stat) {
-        Ok((parent, _)) => parent,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return ScannedProcess::Gone,
-        Err(_) => return ScannedProcess::Unplaced,
-    };
-    match inspect_linux(pid) {
-        Ok(Inspected::Full(identity, parent)) => ScannedProcess::Known { identity, parent },
-        Ok(Inspected::UnreadableExe { parent, .. }) => ScannedProcess::Opaque { pid, parent },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => ScannedProcess::Gone,
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            ScannedProcess::Opaque { pid, parent }
-        }
-        Err(_) => ScannedProcess::Unplaced,
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn scan_pid_for_tree(pid: u32) -> ScannedProcess {
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let ok = unsafe {
-        libc::proc_pidinfo(
-            pid as i32,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            &mut info as *mut _ as *mut _,
-            std::mem::size_of_val(&info) as i32,
-        ) == std::mem::size_of_val(&info) as i32
-    };
-    if !ok {
-        let error = classify(io::Error::last_os_error());
-        return if error.kind() == io::ErrorKind::NotFound {
-            ScannedProcess::Gone
-        } else {
-            ScannedProcess::Unplaced
-        };
-    }
-    if info.pbi_status == 5 {
-        return ScannedProcess::Gone;
-    }
-    match inspect(pid) {
-        Ok((identity, parent)) => ScannedProcess::Known { identity, parent },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => ScannedProcess::Gone,
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => ScannedProcess::Opaque {
-            pid,
-            parent: info.pbi_ppid,
-        },
-        Err(_) => ScannedProcess::Unplaced,
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn scan_pid_for_tree(_pid: u32) -> ScannedProcess {
-    ScannedProcess::Unplaced
-}
-
-/// Like `descendants`, but returns `None` when the OS process listing is incomplete, a process
-/// cannot be placed in the tree, or a denied/unreadable process sits in `root`'s subtree.
-/// An unrelated denied process placed outside `root`'s subtree does not fail the scan.
-pub fn descendants_checked(root: &ProcessIdentity) -> Option<Vec<ProcessIdentity>> {
-    let pids = all_pids_checked()?;
-    collect_checked_descendants(root, pids.into_iter().map(scan_pid_for_tree))
-}
-
 fn all_pids() -> Vec<u32> {
-    all_pids_checked().unwrap_or_default()
-}
-
-#[cfg(target_os = "linux")]
-fn all_pids_checked() -> Option<Vec<u32>> {
-    let entries = std::fs::read_dir("/proc").ok()?;
-    let mut pids = Vec::new();
-    for entry in entries {
-        let entry = entry.ok()?;
-        if let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse().ok())
-        {
-            pids.push(pid);
-        }
-    }
-    (!pids.is_empty()).then_some(pids)
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
-fn all_pids_checked() -> Option<Vec<u32>> {
+fn all_pids() -> Vec<u32> {
     let wanted = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     if wanted <= 0 {
-        return None;
+        return Vec::new();
     }
     // Room for processes that start between the two calls.
     let mut pids = vec![0i32; wanted as usize + 64];
@@ -491,21 +341,16 @@ fn all_pids_checked() -> Option<Vec<u32>> {
             (pids.len() * std::mem::size_of::<i32>()) as i32,
         )
     };
-    if count <= 0 || count as usize >= pids.len() {
-        return None;
-    }
-    pids.truncate(count as usize);
-    Some(
-        pids.into_iter()
-            .filter(|pid| *pid > 0)
-            .map(|pid| pid as u32)
-            .collect(),
-    )
+    pids.truncate(usize::try_from(count).unwrap_or(0));
+    pids.into_iter()
+        .filter(|pid| *pid > 0)
+        .map(|pid| pid as u32)
+        .collect()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn all_pids_checked() -> Option<Vec<u32>> {
-    None
+fn all_pids() -> Vec<u32> {
+    Vec::new()
 }
 
 /// Why resolving a requested `--holder-pid` against the requester's ancestry failed.
@@ -1381,105 +1226,5 @@ mod tests {
             classify_linux_peer_credentials(same_uid_valid_pid, 1000),
             Ok(4242)
         );
-    }
-
-    #[test]
-    fn row2882_denied_child_or_unplaced_process_returns_unknown_none() {
-        let root = ProcessIdentity {
-            pid: 2000,
-            uid: 1000,
-            start: 10,
-            version: 0,
-            executable: "/usr/bin/claude".to_string(),
-        };
-        let bash_child = ProcessIdentity {
-            pid: 2001,
-            uid: 1000,
-            start: 11,
-            version: 0,
-            executable: "/usr/bin/bash".to_string(),
-        };
-
-        // Direct denied child under root must return None (unknown) so its subtree is not dropped.
-        assert_eq!(
-            collect_checked_descendants(
-                &root,
-                [
-                    ScannedProcess::Known {
-                        identity: root.clone(),
-                        parent: 100,
-                    },
-                    ScannedProcess::Opaque {
-                        pid: 2001,
-                        parent: 2000,
-                    },
-                ],
-            ),
-            None
-        );
-
-        // Denied grandchild under a known child must also return None (unknown).
-        assert_eq!(
-            collect_checked_descendants(
-                &root,
-                [
-                    ScannedProcess::Known {
-                        identity: root.clone(),
-                        parent: 100,
-                    },
-                    ScannedProcess::Known {
-                        identity: bash_child,
-                        parent: 2000,
-                    },
-                    ScannedProcess::Opaque {
-                        pid: 2002,
-                        parent: 2001,
-                    },
-                ],
-            ),
-            None
-        );
-
-        // A denied process that cannot even be placed in the tree must return None (unknown).
-        assert_eq!(
-            collect_checked_descendants(
-                &root,
-                [
-                    ScannedProcess::Known {
-                        identity: root.clone(),
-                        parent: 100,
-                    },
-                    ScannedProcess::Unplaced,
-                ],
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn row2882_unrelated_denied_process_does_not_block_checked_descendants() {
-        let root = ProcessIdentity {
-            pid: 2000,
-            uid: 1000,
-            start: 10,
-            version: 0,
-            executable: "/usr/bin/claude".to_string(),
-        };
-        let result = collect_checked_descendants(
-            &root,
-            [
-                ScannedProcess::Known {
-                    identity: root.clone(),
-                    parent: 100,
-                },
-                // Another user's daemon placed under PID 1 has nothing to do with `root`.
-                ScannedProcess::Opaque {
-                    pid: 500,
-                    parent: 1,
-                },
-                ScannedProcess::Gone,
-            ],
-        );
-        assert_eq!(result, Some(Vec::new()));
     }
 }

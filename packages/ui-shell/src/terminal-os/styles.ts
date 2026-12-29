@@ -3,6 +3,7 @@
 import { batteryModeStyles } from "./battery-mode.js"
 import { materialStyles } from "./material-styles.js"
 import { notificationStyles } from "./notification-styles.js"
+import { responsibleStyles } from "./responsible-styles.js"
 import { dockStyles } from "./dock-styles.js"
 import { paneStyles } from "./pane-styles.js"
 import { paneStripStyles } from "./pane-strip-styles.js"
@@ -411,7 +412,7 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .prompt-workspace-slot > .prompt-setting-workspace[aria-hidden] { visibility: hidden; }
 .terminal-os .prompt-setting-workspace.editing { position: absolute; z-index: 5; top: 0; left: 0; min-width: 100%; height: 100%; background: var(--surface-hover); color: var(--ink); }
 .terminal-os .prompt-setting-workspace.editing input { min-width: 0; max-width: calc(var(--px) * 320); height: 100%; padding: 0; border: 0; outline: 0; background: transparent; color: inherit; font: inherit; }
-.terminal-os .prompt-settings-collapsed .prompt-workspace-slot { flex: 0 1e12 auto; }
+.terminal-os .prompt-settings-collapsed .prompt-workspace-slot { flex: 0 1 auto; max-width: calc(var(--px) * 190); }
 .terminal-os .prompt-options-menu { position: fixed; z-index: 170; top: auto; right: auto; bottom: auto; left: 0; width: max-content; min-width: calc(var(--px) * 224); max-width: calc(100vw - (var(--density-gap) * 2)); }
 .terminal-os .prompt-options-editor { padding: 0 var(--density-pad-inline) var(--density-pad-inline); }
 .terminal-os .prompt-setting-form { display: flex; gap: var(--size-4); }
@@ -432,20 +433,6 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .signed-out-status .placeholder-view p:empty { display: none; }
 .terminal-os .local-restarted-notice { grid-area: notice; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0 var(--density-pad-block); padding: var(--density-pad-block) var(--density-pad-inline); border-bottom: var(--rule); background: var(--panel); color: var(--ink); line-height: 1.4; text-align: center; }
 .terminal-os .local-restarted-notice > span { color: var(--muted); }
-.terminal-os .system-bar-notice-slot { flex: 1 1 0; min-width: min(calc(var(--px) * 240), 32%); height: 100%; display: flex; align-items: center; justify-content: center; overflow: hidden; }
-.terminal-os .system-bar-notice-slot:empty { display: none; }
-.terminal-os .system-bar[data-reload-notice="true"] > .system-window-area:not(.collapsed) { flex: 0 1 auto; }
-.terminal-os .system-bar[data-reload-notice="true"] > .system-window-area:not(.collapsed) > .system-window-strip { width: auto; }
-.terminal-os .system-bar[data-reload-notice="true"] > .system-window-area.collapsed { flex: 0 0 auto; }
-.terminal-os .topbar-auto-hide .system-bar[data-reload-notice="true"] { border-bottom-color: var(--line); background: var(--chrome); transform: translateY(0); transition-delay: var(--motion-0); }
-.terminal-os .reload-notice { display: flex; flex-wrap: nowrap; align-items: center; justify-content: center; gap: var(--density-pad-block) var(--density-gap); max-width: 100%; min-width: 0; padding: 0 var(--density-pad-inline); color: var(--ink); line-height: 1.3; text-align: center; }
-.terminal-os .reload-notice > .reload-notice-message { display: block; min-width: 0; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.terminal-os .reload-notice > .reload-notice-message.reload-notice-split { display: inline-flex; align-items: baseline; text-overflow: clip; }
-.terminal-os .reload-notice-prefix { flex: 0 0 auto; white-space: pre; }
-.terminal-os .reload-notice-name { min-width: 2ch; flex: 0 100 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-os .reload-notice-tail { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
-.terminal-os .reload-notice-actions { display: inline-flex; align-items: center; gap: var(--density-pad-block); flex: 0 0 auto; }
-.terminal-os .reload-notice .window-tab-action { width: auto; min-width: var(--size-24); height: var(--size-24); padding: 0 var(--size-6); flex: 0 0 auto; color: inherit; }
 .terminal-os .kernel-status-dot.connecting, .terminal-os .kernel-status-dot.reconnecting { position: relative; background: transparent; color: var(--muted); }
 .terminal-os .kernel-status-dot:is(.connecting, .reconnecting):empty { width: calc(var(--px) * 11); height: calc(var(--px) * 11); flex: 0 0 calc(var(--px) * 11); border: calc(var(--px) * 1.5) solid color-mix(in srgb, currentColor 24%, transparent); border-top-color: currentColor; will-change: transform; animation: kernel-dot-spin calc(var(--ms) * 800) linear infinite; }
 @keyframes kernel-dot-spin { to { transform: rotate(360deg); } }
@@ -499,5 +486,5 @@ ${hiddenAnimationStyles.trim()}
 
 // The Workflows window's own rules sit between these two parts once its code loads (shell-sheets.ts).
 export const terminalOsStylesBeforeWorkflows = shellFontFaces + "\n" + prototypeStyles + dockStyles + roomViewStyles + workflowStyles
-export const terminalOsStylesAfterWorkflows = shellStyles + paneStyles + buttonStyles + notificationStyles + paneStripStyles + agentsPanelStyles + materialStyles + batteryModeStyles
+export const terminalOsStylesAfterWorkflows = shellStyles + paneStyles + buttonStyles + notificationStyles + responsibleStyles + paneStripStyles + agentsPanelStyles + materialStyles + batteryModeStyles
 export const terminalOsStyles = terminalOsStylesBeforeWorkflows + terminalOsStylesAfterWorkflows

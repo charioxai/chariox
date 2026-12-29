@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Cloud grants belong to this account; session collaborators cannot spend
 //! that authority to list or pivot into the account's other kernels.
 //! The existing relay user_id pin identifies the account's login principal.

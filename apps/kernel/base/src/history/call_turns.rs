@@ -34,9 +34,7 @@ impl OperationalHistoryStore {
                     operation: OPERATION,
                     message: error.to_string(),
                 })?;
-        let transaction = connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(failed)?;
+        let transaction = connection.transaction().map_err(failed)?;
         let prompts = {
             let mut statement = transaction
                 .prepare(

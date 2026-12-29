@@ -2281,7 +2281,7 @@ async fn owner_prompt_behind_leased_sudo_wait_raises_no_launch_retry_notice() {
     assert!(
         !notices
             .iter()
-            .any(|text| text.contains("Your message is still waiting")),
+            .any(|text| text.contains("Queued prompt remained pending")),
         "a leased agent's queued prompt is not retried locally: {notices:?}"
     );
 }

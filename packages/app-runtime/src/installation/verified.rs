@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Verified package provenance and trust are fenced with the stage transaction.
 //! Staging still does not approve capabilities, extract files, launch code or
 //! activate an installation. Plain metadata APIs remain kernel/test foundations.

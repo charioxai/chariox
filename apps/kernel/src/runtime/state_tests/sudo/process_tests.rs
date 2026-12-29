@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Real PTY launches and a throwaway kernel; no provider accounts or credentials.
 use super::tests::{fixture_with_provider, popup, running, PASSKEY};
 use super::*;

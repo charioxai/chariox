@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: MIT OR Apache-2.0
 import type { ExternalProviderImportMetadata } from "./kernel-types-session.js"
 import type { SessionHistoryExternalObservation } from "./kernel-types-history.js"
 

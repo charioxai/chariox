@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! An external agent's access grant answers the person's cards for them, through a real kernel
 //! and a real grant holder process, while secret entry, passkeys and payments stay the person's.
 use super::waiter::file_text;

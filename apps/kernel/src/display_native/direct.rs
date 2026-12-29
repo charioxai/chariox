@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! L3 stage 2b (AUDIT2 §4): the worker side of a kernel display lease. Node
 //! grants a lease with one of its published frames; the codec thread then sends
 //! the following whole frames on the kernel's frame channel and those readbacks

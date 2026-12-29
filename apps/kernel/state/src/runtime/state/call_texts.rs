@@ -543,9 +543,8 @@ impl KernelRuntimeState {
         session: &crate::session::RuntimeSession,
         agent_id: &str,
     ) -> CallTexts {
-        if self.remote_phone_guarded(session.id(), agent_id)
-            || self.device_services().is_locked()
-                && !self.turn_has_owner_voice_rights(session, agent_id)
+        if self.device_services().is_locked()
+            && !self.turn_has_owner_voice_rights(session, agent_id)
         {
             CallTexts::Locked
         } else if self.person_asked_at(session, agent_id).is_some() {
@@ -616,19 +615,8 @@ impl KernelRuntimeState {
             }
             None => Some(self.reach_person_asked(&command.caller.caller_id)),
         };
-        let remote = self
-            .reach_for_id(&command.caller.caller_id)
-            .is_some_and(|reach| {
-                self.owned
-                    .agent_store
-                    .get_agent(&reach.agent_id)
-                    .map_or(true, |agent| {
-                        self.remote_phone_guarded(agent.session_id(), &reach.agent_id)
-                    })
-            });
-        let locked = remote
-            || self.device_services().is_locked()
-                && !self.reach_has_owner_voice_rights(&command.caller.caller_id);
+        let locked = self.device_services().is_locked()
+            && !self.reach_has_owner_voice_rights(&command.caller.caller_id);
         match person_asked {
             None => CallTexts::OutsideChariox { locked },
             Some(_) if locked => CallTexts::Locked,

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row 2525. Exercise the assistant's own tools and both ways answers return.
 use super::*;
 

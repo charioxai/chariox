@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Throwaway kernel drill through public requests verifying removed Room App Tab
 //! requests fail closed while installation listing remains intact.
 use super::*;

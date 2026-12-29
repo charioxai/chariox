@@ -1,6 +1,3 @@
-<!-- SPDX-FileCopyrightText: Chariox contributors -->
-<!-- SPDX-License-Identifier: AGPL-3.0-only -->
-
 # Apps v2: one plan, two testable stages
 
 For Miguel · updated 2026-11-05 · Apps product cutover stays **PAUSED**;

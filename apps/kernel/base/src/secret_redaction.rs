@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Secret-shaped substrings in text the kernel keeps but did not write: App
 //! log entries, and tokens in provider diagnostics. A match becomes
 //! `[redacted:<kind>]`.

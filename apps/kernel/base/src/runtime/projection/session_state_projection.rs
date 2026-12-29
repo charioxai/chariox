@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -134,19 +132,9 @@ impl SessionStateProjectionStore {
             .is_some()
     }
 
-    pub fn update(&self, session: RuntimeSession) -> bool {
-        self.update_then(session, |_| {})
-    }
-
-    /// Publishes a copy and hands `agreed` what stands published for it, before another publisher
-    /// can change that: a second projection written there agrees with this one.
-    pub(crate) fn update_then(
-        &self,
-        mut session: RuntimeSession,
-        agreed: impl FnOnce(&RuntimeSession),
-    ) -> bool {
+    pub fn update(&self, mut session: RuntimeSession) -> bool {
         if session.status() == SessionStatus::Ended {
-            return self.remove_then(session.id(), || agreed(&session));
+            return self.remove(session.id());
         }
         let session_id = session.id().to_string();
         let changed = {
@@ -156,9 +144,7 @@ impl SessionStateProjectionStore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(current) = state.session_states.get(&session_id) {
                 session.preserve_newer_attachment_membership(current);
-                session.keep_newer_state_of(current);
             }
-            agreed(&session);
             let session = Arc::new(session);
             let external_activity_changed =
                 prune_external_observed_activity(&mut state, session.as_ref());
@@ -167,8 +153,9 @@ impl SessionStateProjectionStore {
                 .session_states
                 .get(&session_id)
                 .is_none_or(|existing| existing.as_ref() != session.as_ref());
-            // An equal copy still says when it was read, which later ones are compared with.
-            state.session_states.insert(session_id.clone(), session);
+            if session_changed {
+                state.session_states.insert(session_id.clone(), session);
+            }
             let changed = list_changed || session_changed || external_activity_changed;
             if changed {
                 state.projection_revision = state.projection_revision.saturating_add(1);
@@ -185,19 +172,6 @@ impl SessionStateProjectionStore {
         self.changes.record_change();
         self.session_change_signal(&session_id).record_change();
         true
-    }
-
-    /// Hands `read` the published copy while no publisher can change it. False: there is none.
-    pub fn with_published(&self, session_id: &str, read: impl FnOnce(&RuntimeSession)) -> bool {
-        let state = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let published = state.session_states.get(session_id);
-        if let Some(session) = published {
-            read(session);
-        }
-        published.is_some()
     }
 
     /// Patch metadata without re-entering prompt or managed-activity ownership.
@@ -281,17 +255,22 @@ impl SessionStateProjectionStore {
             for session in &mut sessions {
                 if let Some(current) = state.session_states.get(session.id()) {
                     session.preserve_newer_attachment_membership(current);
-                    session.keep_newer_state_of(current);
                 }
             }
             let sessions = sessions.into_iter().map(Arc::new).collect::<Vec<_>>();
             for session in &sessions {
                 external_activity_changed |=
                     prune_external_observed_activity(&mut state, session.as_ref());
-                changed |= state
+                if state
                     .session_states
-                    .insert(session.id().to_string(), session.clone())
-                    .is_none_or(|existing| existing != *session);
+                    .get(session.id())
+                    .is_none_or(|existing| existing.as_ref() != session.as_ref())
+                {
+                    state
+                        .session_states
+                        .insert(session.id().to_string(), session.clone());
+                    changed = true;
+                }
             }
             let session_list = Arc::<[Arc<RuntimeSession>]>::from(
                 sessions
@@ -322,18 +301,11 @@ impl SessionStateProjectionStore {
     }
 
     pub fn remove(&self, session_id: &str) -> bool {
-        self.remove_then(session_id, || {})
-    }
-
-    /// Removes the Room, running `agreed` while no reader can copy the published Room back into a
-    /// second projection.
-    pub fn remove_then(&self, session_id: &str, agreed: impl FnOnce()) -> bool {
         {
             let mut state = self
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            agreed();
             let existed = state.session_states.remove(session_id).is_some();
             if !existed {
                 return false;

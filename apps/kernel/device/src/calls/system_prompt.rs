@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row 1281: versioned read-only Chariox default system prompt for the call agent,
 //! plus person-editable per-agent additions composed at call start.
 

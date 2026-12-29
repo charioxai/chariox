@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 pub const MESSAGES_LIST_THREADS: &str = "chariox.messages.list_threads";

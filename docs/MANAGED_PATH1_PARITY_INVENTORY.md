@@ -1,6 +1,3 @@
-<!-- SPDX-FileCopyrightText: Chariox contributors -->
-<!-- SPDX-License-Identifier: AGPL-3.0-only -->
-
 # Managed Path-1 parity inventory (MP-11)
 
 ## MP-08 / MP-09 / MP-10 / MP-11 notification source Room removal (2026-11-12)

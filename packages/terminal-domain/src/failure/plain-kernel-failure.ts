@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { formatRuntimeNoticeMessage } from "@chariox/kernel-client/runtime-notice"
 import { isKernelTargetAwayMessage } from "@chariox/kernel-transport/kernel-target-away"
 export { isKernelTargetAwayMessage } from "@chariox/kernel-transport/kernel-target-away"
 // A kernel service's own refusal is relayed as "relay transport `<service>` failed with code `<code>` (retryable=…): <sentence>".
@@ -17,10 +16,6 @@ function protectedPlace(message: string): string | null {
   return "Files does not show this folder: Chariox keeps its own data and the Vault here."
 }
 
-// Only kernel refusal codes known to format a kernel-authored UTC timestamp are converted to local screen time;
-// arbitrary program/command/file text stays letter-for-letter unchanged.
-const kernelClockRefusalCode = /\b(?:code=|with code `)(?:agent_deadline_reached|provider_profile_usage_exhausted)\b/i
-
 /**
  * The sentence a person reads for a kernel refusal: the relay's or client's
  * "local/kernel transport `op` failed: … (code=… retryable=…)" or "relay transport `op` failed with code `…` (retryable=…): …"
@@ -33,11 +28,10 @@ export function plainKernelFailure(message: string): string {
   const place = protectedPlace(message)
   if (place) return place
   if (!wrapped.test(message)) return message
-  const rawText = message
+  const text = message
     .replace(transportWrapper, "")
     .replace(/\s*\(code=[^)]*\)\s*$/i, "")
     .trim()
-  const text = kernelClockRefusalCode.test(message) ? formatRuntimeNoticeMessage(rawText) : rawText
   if (!text) return "The machine could not complete that."
   const sentence = text[0]!.toUpperCase() + text.slice(1)
   return /[.!?]$/.test(sentence) ? sentence : `${sentence}.`
@@ -56,7 +50,7 @@ const machineText = [
   /\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/,
   /\bERR_[A-Z_]+\b/,
   /\.(?:mjs|cjs|js|ts|tsx|rs):\d+/,
-  /\bat (?![0-2]?\d:\d{2}(?::\d{2})?\b)\S+:\d+/,
+  /\bat \S+:\d+/,
   /\b(?:kernel_browser|transport|controller|host\.[a-z]+|stderr|exit status|exited|os error|diagnostic|errno)\b/i,
   /\(code=|\bcode=[a-z_]+/i,
   /[{}[\]<>]|\bundefined\b|\bnull\b|\[object/,

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Row 2594 (tracker 1540): deleting a conversation or an assistant purges every row, index
 //! entry, artifact, legacy transcript, and write-ahead frame holding its words in the same
 //! operation, without touching other conversations, money/rental records, or follower end

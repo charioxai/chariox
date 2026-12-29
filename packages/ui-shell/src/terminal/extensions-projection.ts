@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { compactLocalDateTime } from "@chariox/terminal-domain"
 import type {
   ExtensionsSidebarPanelDetailRowView,
   ExtensionsSidebarPanelDetailView,
@@ -624,8 +623,8 @@ function remoteExtensionSyncRows(
     { key: "sync state", value: status ? status.state : "pending" },
   ]
   if (status?.manifest_hash) rows.push({ key: "manifest hash", value: status.manifest_hash, title: status.manifest_hash })
-  if (status?.last_synced_at_ms) rows.push({ key: "last synced", value: compactLocalDateTime(status.last_synced_at_ms) })
-  if (status?.last_attempted_at_ms) rows.push({ key: "last attempted", value: compactLocalDateTime(status.last_attempted_at_ms) })
+  if (status?.last_synced_at_ms) rows.push({ key: "last synced", value: new Date(status.last_synced_at_ms).toISOString() })
+  if (status?.last_attempted_at_ms) rows.push({ key: "last attempted", value: new Date(status.last_attempted_at_ms).toISOString() })
   if (status?.last_error) rows.push({ key: "last error", value: status.last_error, title: status.last_error })
   if (status?.pending_revoke) rows.push({ key: "revoke", value: "pending worker acknowledgement" })
   const workerMachine = remoteExecution ? stringField(remoteExecution, "worker_machine_id") : ""
@@ -652,7 +651,7 @@ function remoteExtensionAuditRows(
   return state.auditEvents.slice(0, 5).flatMap((event, index) => {
     const kind = typeof event.kind === "string" ? event.kind : "event"
     const timestamp = typeof event.timestamp_ms === "number"
-      ? compactLocalDateTime(event.timestamp_ms)
+      ? new Date(event.timestamp_ms).toISOString()
       : ""
     const payload = event.payload && typeof event.payload === "object" && !Array.isArray(event.payload)
       ? event.payload as Record<string, unknown>

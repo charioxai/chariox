@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Local fast barge-in detection and RTT-aware mid-sentence backchannel guarding for live voice calls.
 //!
 //! Pauses playback locally within ~120 ms when the caller clearly speaks over the agent instead of

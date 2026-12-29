@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Minimal HTTP response parsing for the OpenCode local app-server client.
 
 use std::io::{ErrorKind, Read, Write};

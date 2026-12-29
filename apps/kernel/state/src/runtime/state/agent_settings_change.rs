@@ -6,13 +6,11 @@ use crate::local::SettingsApplies;
 
 pub use chariox_kernel_base::boundary_types::{SettingChange, SettingsOrigin};
 
-/// An agent's settings as people read them, plus raw account identity so two distinct accounts
-/// that display the same label (unnamed defaults or matching names) are never treated as unchanged.
+/// An agent's settings as people read them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentSettingsView {
     provider: String,
     account: String,
-    account_id: String,
     model: String,
     effort: String,
     service_tier: String,
@@ -23,36 +21,24 @@ pub struct AgentSettingsView {
 
 impl AgentSettingsView {
     pub fn changes_to(&self, after: &Self) -> Vec<SettingChange> {
-        let mut changes = Vec::new();
-        if self.provider != after.provider {
-            changes.push(SettingChange::new(
-                "provider",
-                &self.provider,
-                &after.provider,
-            ));
-        }
-        if self.account_id != after.account_id {
-            changes.push(SettingChange::with_ids(
-                "account",
-                &self.account,
-                &after.account,
-                &self.account_id,
-                &after.account_id,
-            ));
-        }
-        for (field, old, new) in [
+        [
+            ("provider", &self.provider, &after.provider),
+            ("account", &self.account, &after.account),
             ("model", &self.model, &after.model),
             ("effort", &self.effort, &after.effort),
             ("service_tier", &self.service_tier, &after.service_tier),
             ("mode", &self.mode, &after.mode),
             ("permission", &self.permission, &after.permission),
             ("directory", &self.directory, &after.directory),
-        ] {
-            if old != new {
-                changes.push(SettingChange::new(field, old, new));
-            }
-        }
-        changes
+        ]
+        .into_iter()
+        .filter(|(_, old, new)| old != new)
+        .map(|(field, old, new)| SettingChange {
+            field,
+            old: old.clone(),
+            new: new.clone(),
+        })
+        .collect()
     }
 }
 
@@ -70,26 +56,13 @@ pub struct PendingSettingsNotices {
 }
 
 pub fn merge_setting_changes(base: &mut Vec<SettingChange>, incoming: Vec<SettingChange>) {
-    let mut kind_mismatched = Vec::new();
     for change in incoming {
         match base.iter_mut().find(|held| held.field == change.field) {
-            Some(held) => {
-                held.new = change.new;
-                match (&mut held.ids, change.ids) {
-                    (Some((_, held_new_id)), Some((_, incoming_new_id))) => {
-                        *held_new_id = incoming_new_id;
-                    }
-                    (None, None) => {}
-                    (held_ids, incoming_ids) => {
-                        *held_ids = incoming_ids;
-                        kind_mismatched.push(change.field);
-                    }
-                }
-            }
+            Some(held) => held.new = change.new,
             None => base.push(change),
         }
     }
-    base.retain(|change| kind_mismatched.contains(&change.field) || change.is_effective());
+    base.retain(|change| change.old != change.new);
 }
 
 impl PendingSettingsNotices {
@@ -129,11 +102,9 @@ impl KernelRuntimeOwnedState {
             self.agent_store
                 .effective_execution_config(&session, agent, &self.session_store);
         let account = self.account_label(agent, agent.provider_account_profile());
-        let account_id = format!("{}\0{}", agent.provider(), agent.provider_account_profile());
         Ok(AgentSettingsView {
             provider: agent.provider().to_string(),
             account,
-            account_id,
             model: agent.model().unwrap_or("default").to_string(),
             effort: agent.effort().unwrap_or("default").to_string(),
             service_tier: agent.service_tier().unwrap_or("standard").to_string(),
@@ -146,8 +117,7 @@ impl KernelRuntimeOwnedState {
         })
     }
 
-    /// The account's name as people know it (the profile's label as Settings -> Accounts shows it,
-    /// or the provider's display name when unnamed or `"default"`).
+    /// The account's name as people know it.
     pub fn account_label(&self, agent: &crate::agent::AgentInstance, profile_id: &str) -> String {
         let owner = crate::account_profile::provider_account_authority_owner_user_id(
             &self.config_projection.snapshot(),
@@ -155,12 +125,8 @@ impl KernelRuntimeOwnedState {
         );
         self.provider_account_profiles
             .get(&owner, agent.provider(), profile_id)
-            .ok()
-            .map(|profile| profile.label.trim().to_owned())
-            .filter(|label| !label.is_empty() && !label.eq_ignore_ascii_case("default"))
-            .unwrap_or_else(|| {
-                crate::provider_account_copy::provider_display_name(agent.provider()).into_owned()
-            })
+            .map(|profile| profile.label)
+            .unwrap_or_else(|_| profile_id.to_string())
     }
 
     /// What the agent above allows this agent's mode and permission level, apart from any value
@@ -238,7 +204,7 @@ impl KernelRuntimeOwnedState {
             "{}; the person can raise it",
             refused.join("; ").to_lowercase()
         );
-        self.record_internal_notice_for_agent(
+        self.record_notice_for_agent(
             agent.session_id(),
             None,
             Some(agent.id()),
@@ -353,8 +319,6 @@ impl KernelRuntimeOwnedState {
 
     /// The pane line of a change: "Model changed to X by you, continuing." once the process took it,
     /// "Model changes to X by you when this turn ends." while it waits for the turn to end.
-    /// When the displayed names before and after are identical (for example, two unnamed accounts
-    /// or two accounts sharing a name), the line says only that the setting changed.
     pub fn announce_settings_change(
         &self,
         session_id: &str,
@@ -364,35 +328,52 @@ impl KernelRuntimeOwnedState {
         waiting_for_turn_end: bool,
         continuing: bool,
     ) {
-        let Some(line) = format_settings_change_notice(
-            changes,
-            &self.settings_origin_name(by),
-            waiting_for_turn_end,
-            continuing,
-        ) else {
+        if changes.is_empty() {
             return;
-        };
+        }
+        let parts = changes
+            .iter()
+            .map(|change| {
+                let noun = change.field;
+                if waiting_for_turn_end {
+                    format!("{noun} changes to {}", change.new)
+                } else {
+                    format!("{noun} changed to {}", change.new)
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut line = parts.join(", ");
+        line.push_str(&format!(" by {}", self.settings_origin_name(by)));
+        if waiting_for_turn_end {
+            line.push_str(" when this turn ends");
+        } else if continuing {
+            line.push_str(", continuing");
+        }
+        line.push('.');
         self.post_settings_line(session_id, agent_id, line);
     }
 
     /// The pane line of a change that waits for the agent's background command to end: the
-    /// provider process that runs it keeps the old settings until then, and names the command
-    /// holding it (row 2882).
+    /// provider process that runs it keeps the old settings until then.
     pub fn announce_settings_change_after_command(
         &self,
         session_id: &str,
         agent_id: &str,
         changes: &[SettingChange],
         by: &SettingsOrigin,
-        commands: &[crate::app::RunningBackgroundCall],
     ) {
-        let Some(line) = format_settings_change_after_command_notice(
-            changes,
-            &self.settings_origin_name(by),
-            commands,
-        ) else {
+        if changes.is_empty() {
             return;
-        };
+        }
+        let parts = changes
+            .iter()
+            .map(|change| format!("{} changes to {}", change.field, change.new))
+            .collect::<Vec<_>>();
+        let mut line = parts.join(", ");
+        line.push_str(&format!(
+            " by {} when its background command ends.",
+            self.settings_origin_name(by)
+        ));
         self.post_settings_line(session_id, agent_id, line);
     }
 
@@ -411,30 +392,32 @@ impl KernelRuntimeOwnedState {
     }
 
     fn post_settings_line(&self, session_id: &str, agent_id: &str, line: String) {
-        self.record_internal_notice_for_agent(
+        let mut chars = line.chars();
+        let line = chars
+            .next()
+            .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+            .unwrap_or_default();
+        self.record_notice_for_agent(
             session_id,
             None,
             Some(agent_id),
             self.attachment_store
                 .list_session_attachment_ids(session_id),
-            capitalize_first(line),
+            line,
         );
     }
 
-    /// Live background commands holding the agent's stale provider process: a change that
-    /// needs a new process waits for them and names them in the pane notice (row 2882).
-    fn running_background_commands_for_stale_run(
-        &self,
-        agent: &crate::agent::AgentInstance,
-    ) -> Vec<crate::app::RunningBackgroundCall> {
+    /// Whether the agent's stale provider process still runs a background command: a change
+    /// that needs a new process waits for it.
+    fn change_waits_for_background_command(&self, agent: &crate::agent::AgentInstance) -> bool {
         self.provider_store
             .get_run_for_agent(agent.session_id(), agent.id())
-            .filter(|run| run_profile_is_stale_for_agent(run, agent))
-            .and_then(|run| {
-                self.running_background_calls_for_run(agent.session_id(), run.id())
-                    .ok()
+            .is_some_and(|run| {
+                run_profile_is_stale_for_agent(&run, agent)
+                    && self
+                        .run_has_running_background_calls(agent.session_id(), run.id())
+                        .unwrap_or(false)
             })
-            .unwrap_or_default()
     }
 
     /// Whether the process can be relaunched on the agent's profile now. The worker relaunches a
@@ -475,74 +458,6 @@ pub use chariox_kernel_base::boundary_helpers::{
     can_relaunch_run_with_held_credential, run_eligible_for_mid_turn_settings_swap,
     run_profile_is_stale_for_agent,
 };
-
-fn capitalize_first(line: String) -> String {
-    let mut chars = line.chars();
-    chars
-        .next()
-        .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
-        .unwrap_or_default()
-}
-
-fn format_setting_change_part(change: &SettingChange, future: bool) -> String {
-    let verb = if future { "changes" } else { "changed" };
-    if change.has_same_label() {
-        format!("{} {verb}", change.field)
-    } else {
-        format!("{} {verb} to {}", change.field, change.new)
-    }
-}
-
-fn format_settings_change_notice(
-    changes: &[SettingChange],
-    who: &str,
-    waiting_for_turn_end: bool,
-    continuing: bool,
-) -> Option<String> {
-    if changes.is_empty() {
-        return None;
-    }
-    let parts = changes
-        .iter()
-        .map(|change| format_setting_change_part(change, waiting_for_turn_end))
-        .collect::<Vec<_>>();
-    let mut line = parts.join(", ");
-    line.push_str(&format!(" by {who}"));
-    if waiting_for_turn_end {
-        line.push_str(" when this turn ends");
-    } else if continuing {
-        line.push_str(", continuing");
-    }
-    line.push('.');
-    Some(capitalize_first(line))
-}
-
-fn format_settings_change_after_command_notice(
-    changes: &[SettingChange],
-    who: &str,
-    commands: &[crate::app::RunningBackgroundCall],
-) -> Option<String> {
-    if changes.is_empty() {
-        return None;
-    }
-    let parts = changes
-        .iter()
-        .map(|change| format_setting_change_part(change, true))
-        .collect::<Vec<_>>();
-    let mut line = parts.join(", ");
-    let command_suffix = match commands {
-        [] => String::new(),
-        [only] if !only.name.trim().is_empty() => format!(" ({})", only.name.trim()),
-        [first, rest @ ..] if !first.name.trim().is_empty() => {
-            format!(" ({} and {} more)", first.name.trim(), rest.len())
-        }
-        _ => String::new(),
-    };
-    line.push_str(&format!(
-        " by {who} when its background command ends{command_suffix}."
-    ));
-    Some(capitalize_first(line))
-}
 
 /// Who asked for a change and why.
 #[derive(Debug, Clone)]
@@ -614,13 +529,10 @@ impl KernelRuntimeState {
         // A leased agent's process runs on the worker, which settles the same change against its
         // own backing agent and tells the agent at its step boundary; the home only records it.
         let worker_applies = active_turn && agent.remote_execution().is_some();
-        let waiting_commands =
-            if !active_turn && !worker_applies && agent.remote_execution().is_none() {
-                owned.running_background_commands_for_stale_run(agent)
-            } else {
-                Vec::new()
-            };
-        let waits_for_command = !waiting_commands.is_empty();
+        let waits_for_command = !active_turn
+            && !worker_applies
+            && agent.remote_execution().is_none()
+            && owned.change_waits_for_background_command(agent);
         let applies = if worker_applies {
             SettingsApplies::AtStepBoundary
         } else if active_turn {
@@ -663,7 +575,6 @@ impl KernelRuntimeState {
                     agent.id(),
                     &changes,
                     &context.origin,
-                    &waiting_commands,
                 );
                 // The new process announces that it took the change, when the command ended.
                 owned.pending_settings_notices.add(
@@ -738,20 +649,10 @@ mod tests {
     use super::*;
 
     fn change(field: &'static str, old: &str, new: &str) -> SettingChange {
-        SettingChange::new(field, old, new)
-    }
-
-    fn view(provider: &str, account: &str, account_id: &str) -> AgentSettingsView {
-        AgentSettingsView {
-            provider: provider.into(),
-            account: account.into(),
-            account_id: format!("{provider}\0{account_id}"),
-            model: "sonnet".into(),
-            effort: "default".into(),
-            service_tier: "standard".into(),
-            mode: "build".into(),
-            permission: "default".into(),
-            directory: "/repo".into(),
+        SettingChange {
+            field,
+            old: old.into(),
+            new: new.into(),
         }
     }
 
@@ -805,102 +706,5 @@ mod tests {
         );
         let (changes, _) = pending.take("s", "a").unwrap_or_default();
         assert!(changes.is_empty());
-    }
-
-    #[test]
-    fn account_change_compares_raw_id_and_merges_a_b_a_by_id() {
-        let a = view("claude", "Work", "acct-a");
-        let b = view("claude", "Work", "acct-b");
-        let c = view("claude", "Work", "acct-c");
-        let personal = view("claude", "Personal", "acct-p");
-
-        // A -> B with the same person-given label is a real change and survives merge.
-        let ab = a.changes_to(&b);
-        assert_eq!(ab.len(), 1);
-        assert_eq!(ab[0].field, "account");
-        assert!(ab[0].has_same_label());
-        assert!(ab[0].is_effective());
-
-        let pending = PendingSettingsNotices::default();
-        pending.add("s", "a", ab.clone(), &SettingsOrigin::Person);
-        let (held, _) = pending.take("s", "a").expect("A -> B stays pending");
-        assert_eq!(held, ab);
-
-        // A -> B -> A with the same label cancels out by raw id.
-        pending.add("s", "a", a.changes_to(&b), &SettingsOrigin::Person);
-        pending.add("s", "a", b.changes_to(&a), &SettingsOrigin::Person);
-        let (reverted, _) = pending.take("s", "a").unwrap_or_default();
-        assert!(reverted.is_empty(), "A -> B -> A must vanish");
-
-        // A ("Work") -> Personal -> C ("Work") keeps the change because acct-a != acct-c.
-        pending.add("s", "a", a.changes_to(&personal), &SettingsOrigin::Person);
-        pending.add("s", "a", personal.changes_to(&c), &SettingsOrigin::Person);
-        let (ac, _) = pending.take("s", "a").expect("A -> Personal -> C stays");
-        assert_eq!(ac.len(), 1);
-        assert_eq!(
-            ac[0].ids,
-            Some(("claude\0acct-a".to_string(), "claude\0acct-c".to_string()))
-        );
-
-        // Merging a held change and an incoming change whose id kinds differ counts as a change
-        // even when their displayed labels are identical.
-        let mut id_then_plain = a.changes_to(&b);
-        merge_setting_changes(&mut id_then_plain, vec![change("account", "Work", "Work")]);
-        assert_eq!(id_then_plain.len(), 1);
-        assert_eq!(id_then_plain[0].field, "account");
-
-        let mut plain_then_id = vec![change("account", "Work", "Work")];
-        merge_setting_changes(
-            &mut plain_then_id,
-            vec![SettingChange::with_ids(
-                "account",
-                "Work",
-                "Work",
-                "claude\0acct-a",
-                "claude\0acct-a",
-            )],
-        );
-        assert_eq!(plain_then_id.len(), 1);
-        assert_eq!(plain_then_id[0].field, "account");
-    }
-
-    #[test]
-    fn same_label_account_notice_never_repeats_label_or_leaks_internal_id() {
-        let a = view("claude", "Claude", "profile-111");
-        let b = view("claude", "Claude", "profile-222");
-        let changes = a.changes_to(&b);
-
-        let now = format_settings_change_notice(&changes, "you", false, false).unwrap();
-        assert_eq!(now, "Account changed by you.");
-        let continuing = format_settings_change_notice(&changes, "you", false, true).unwrap();
-        assert_eq!(continuing, "Account changed by you, continuing.");
-        let turn_end = format_settings_change_notice(&changes, "you", true, false).unwrap();
-        assert_eq!(turn_end, "Account changes by you when this turn ends.");
-        let after_cmd = format_settings_change_after_command_notice(
-            &changes,
-            "you",
-            &[crate::app::RunningBackgroundCall {
-                id: "call-1".into(),
-                name: "cargo test".into(),
-                pid: None,
-                is_process_backed: true,
-            }],
-        )
-        .unwrap();
-        assert_eq!(
-            after_cmd,
-            "Account changes by you when its background command ends (cargo test)."
-        );
-        for line in [&now, &continuing, &turn_end, &after_cmd] {
-            assert!(!line.contains("profile-111") && !line.contains("profile-222"));
-            assert!(!line.contains("Claude"));
-        }
-
-        // Distinct labels still name the target account.
-        let named = a.changes_to(&view("claude", "Work", "profile-work"));
-        assert_eq!(
-            format_settings_change_notice(&named, "you", false, false).unwrap(),
-            "Account changed to Work by you."
-        );
     }
 }

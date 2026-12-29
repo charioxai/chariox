@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 import { CommandFailure, parseArguments, usageOf } from "./agent-command-table.js"
 import { envDaemonSocket, reportFailure } from "./kernels-command.js"
 import { LocalIpcClient } from "@chariox/kernel-client/ipc"

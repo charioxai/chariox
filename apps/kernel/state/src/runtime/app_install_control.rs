@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Retained installation work, advanced by the existing kernel pump. The task
 //! set owns every slow operation; no task retains KernelRuntimeState/AppControl,
 //! except the one idle-worker eviction, which holds it only while it runs.

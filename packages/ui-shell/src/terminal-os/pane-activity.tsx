@@ -9,7 +9,7 @@ import { ActionControl } from "./action-control.js"
 import { useAgentPaneCommands } from "./agent-pane-commands.js"
 import { Icon } from "./icon.js"
 import { Overlay } from "./overlay.js"
-import { formatWaitAge, formatWaitClock, isSubAgentWait, livenessWithoutSubAgents, runningStepWaitNote, waitReasonText, waitTaskDisplayName, type AgentRef, type Navigator, type RoomAgent, type RoomLiveness, type RoomSession, type RoomWaitEvent } from "@chariox/terminal-domain"
+import { formatWaitAge, runningStepWaitNote, waitReasonText, type AgentRef, type Navigator, type RoomAgent, type RoomLiveness, type RoomSession, type RoomWaitEvent } from "@chariox/terminal-domain"
 import type { ActivityStatus } from "./activity-run.js"
 import { disclose } from "./use-pane-scroll.js"
 import { formatElapsed, usePaneNow, type RunTime } from "./pane-tick.js"
@@ -98,11 +98,19 @@ function useLineTime(status: ActivityStatus, time: RunTime | undefined, open: bo
 /** The events and liveness the waiting agent of this pane is reporting, as the kernel lists them. */
 export const PaneWaitContext = createContext<Pick<RoomAgent, "waitEvents" | "goalTaskIds" | "liveness">>({})
 
+const waitClock = (atMs: number, now: number): string => {
+  const awayMs = atMs - now
+  if (awayMs >= 24 * 60 * 60 * 1000) {
+    return new Intl.DateTimeFormat("en-GB", { weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(atMs))
+  }
+  return new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(atMs))
+}
+
 /** Row 1256: clear, unambiguous time text for one wait item: due/expected clock when a deadline is known
  *  (drops misleading "(1 d 15 h)" ages), or explicitly "waiting <age>" when elapsed-only. */
-export function formatWaitItemTime(event: Pick<RoomWaitEvent, "kind" | "sinceMs" | "dueAtMs">, now: number, timeZone?: string): string | null {
+export function formatWaitItemTime(event: Pick<RoomWaitEvent, "kind" | "sinceMs" | "dueAtMs">, now: number): string | null {
   if (event.dueAtMs !== undefined) {
-    return `${event.kind === "declared" ? "expected" : "due"} ${formatWaitClock(event.dueAtMs, now, timeZone)}`
+    return `${event.kind === "declared" ? "expected" : "due"} ${waitClock(event.dueAtMs, now)}`
   }
   if (event.sinceMs !== undefined) {
     return `waiting ${formatWaitAge(now - event.sinceMs)}`
@@ -110,20 +118,21 @@ export function formatWaitItemTime(event: Pick<RoomWaitEvent, "kind" | "sinceMs"
   return null
 }
 
-/** What the agent waits for, in plain words: "Waiting for check CI build (12 min) and 10 other events". */
+/** What the agent waits on, in the kernel's words: "Waiting on sub-agent sub-agent-1 (12 min) and 10 other events". */
 export function waitSentence(events: readonly RoomWaitEvent[], now?: number): string {
   if (events.length === 0) return "Waiting"
   const first = events[0]!
   const age = now !== undefined && first.sinceMs !== undefined ? ` (${formatWaitAge(now - first.sinceMs)})` : ""
   const label = backgroundLabel(first)
-  if (events.length === 1) return `Waiting for ${label}${age}`
-  return `Waiting for ${label}${age} and ${events.length - 1} other ${events.length === 2 ? "event" : "events"}`
+  if (events.length === 1) return `Waiting on ${label}${age}`
+  return `Waiting on ${label}${age} and ${events.length - 1} other ${events.length === 2 ? "event" : "events"}`
 }
 
-/** Clean task name for the Waiting row; a background command notes ", in background" so it never reads as a stuck foreground command (row 1282). */
+/** A command or process the agent yielded on runs beside it: the line says so, so it never reads as the agent's own foreground command stuck for that long (row 1282). */
 function backgroundLabel(event: RoomWaitEvent): string {
-  const name = waitTaskDisplayName({ kind: event.kind ?? "source", label: event.label })
-  return event.kind === "background_command" ? `${name}, in background` : name
+  if (event.kind !== "background_command") return event.label
+  const command = event.label.replace(/^(?:command|terminal) /, "")
+  return `${command}, in background`
 }
 
 /** Whether `liveness` shows a live elapsed age that needs the shared 1-second clock. */
@@ -136,50 +145,21 @@ export function livenessNeedsClock(liveness: RoomLiveness | undefined): boolean 
   return (on.kind !== "timer" && on.kind !== "declared") || on.dueAtMs === undefined
 }
 
-/** Collapsed Waiting row already begins with "Waiting for …", so elapsed-only time omits the repeated "waiting" word. */
-function formatWaitSummaryTime(event: Pick<RoomWaitEvent, "kind" | "sinceMs" | "dueAtMs">, now: number, timeZone?: string): string | null {
-  if (event.dueAtMs !== undefined) {
-    return `${event.kind === "declared" ? "expected" : "due"} ${formatWaitClock(event.dueAtMs, now, timeZone)}`
-  }
-  if (event.sinceMs !== undefined) {
-    return formatWaitAge(now - event.sinceMs)
-  }
-  return null
-}
-
-/** Whether TranscriptWaitRow renders a live Waiting row for this agent (shared with AgentPane so the TurnClock pill never doubles above it). */
-export function transcriptWaitActive(
-  events: readonly RoomWaitEvent[],
-  liveness: RoomLiveness | undefined,
-  stops: { readonly waits: readonly string[]; readonly wakes: readonly string[] },
-  now: number,
-): boolean {
-  const taskEvents = events.filter(event => !isSubAgentWait(event))
-  const taskLiveness = livenessWithoutSubAgents(liveness)
-  const shown = taskEvents.filter(event =>
-    !stops.waits.includes(`${event.taskId}@${event.waitStartedAtMs}`)
-    && !(event.cancelWakeId !== undefined && stops.wakes.includes(event.cancelWakeId)),
-  )
-  if (taskEvents.length > 0 && shown.length === 0) return false
-  const hasListed = shown.length > 0 || (taskEvents.length === 0 && (taskLiveness?.events.length ?? 0) > 0)
-  return hasListed || taskLiveness?.stalled === true || waitReasonText(taskLiveness, now) !== undefined
-}
-
-/** Row 1256 / Row 2725: unified "Waiting for <name> (<time>) and N more" summary for the transcript Waiting row. */
-function waitSummarySentence(events: readonly RoomWaitEvent[], now: number): string {
+/** Row 1256: summary for the pinned transcript Waiting row, using due clock when known and "waiting <age>" when elapsed-only. */
+function pinnedWaitSentence(events: readonly RoomWaitEvent[], now: number): string {
   if (events.length === 0) return "Waiting"
   const first = events[0]!
-  const when = formatWaitSummaryTime(first, now)
+  const when = formatWaitItemTime(first, now)
   const suffix = when ? ` (${when})` : ""
   const label = backgroundLabel(first)
-  if (events.length === 1) return `Waiting for ${label}${suffix}`
-  return `Waiting for ${label}${suffix} and ${events.length - 1} more`
+  if (events.length === 1) return `Waiting on ${label}${suffix}`
+  return `Waiting on ${label}${suffix} and ${events.length - 1} more`
 }
 
-/** Row 1256 / Row 2725: the one Waiting row as the last line of the scrolling conversation inside `.agent-terminal`,
- *  styled like a running tool-call line. Holds only tasks (never `sub_agent` waits), always starts collapsed, grows
- *  naturally in the conversation when opened, and closes when leaving the pane. */
-export const TranscriptWaitRow = memo(function TranscriptWaitRow({
+/** Row 1256: the one Waiting row IN the agent pane transcript, pinned to the bottom of `.agent-terminal`
+ *  above all stripes and styled like a tool-call row. Clicking expands to list each independent wait with
+ *  its own × to stop just that wait; the outer × confirms and stops ALL waits. */
+export const PinnedWaitRow = memo(function PinnedWaitRow({
   navigator,
   agent,
   events,
@@ -187,9 +167,6 @@ export const TranscriptWaitRow = memo(function TranscriptWaitRow({
   goalTaskIds,
   session,
   readOnly = false,
-  active = true,
-  deskActive = true,
-  ready = true,
 }: {
   readonly navigator: Navigator
   readonly agent: AgentRef
@@ -198,113 +175,62 @@ export const TranscriptWaitRow = memo(function TranscriptWaitRow({
   readonly goalTaskIds?: readonly string[] | undefined
   readonly session: RoomSession
   readonly readOnly?: boolean
-  readonly active?: boolean
-  readonly deskActive?: boolean
-  readonly ready?: boolean
 }) {
   const [open, setOpen] = useState(false)
-  const sectionRef = useRef<HTMLElement | null>(null)
+  const [confirming, setConfirming] = useState<{ readonly session: RoomSession; readonly waits: readonly RoomWaitEvent[] } | null>(null)
   const stops = useStore(session.stops)
   const unreachable = useKernelUnreachable(navigator, agent.kernelId)
   const notifyFailure = useActionFailureNotice()
-  const stopOne = useAction("waits.cancel-one", async (event: RoomWaitEvent) => {
-    const result = event.cancelWakeId
-      ? await session.cancelWake(event.cancelWakeId)
-      : await session.cancelWait(event.taskId, event.waitStartedAtMs)
+  const cancelAll = useAction("waits.cancel", async (counted: { readonly session: RoomSession; readonly waits: readonly RoomWaitEvent[] }) => {
+    const waitsOf = new Map(counted.waits.map(event => [`${event.taskId}@${event.waitStartedAtMs}`, event]))
+    const results = await Promise.all([...waitsOf.values()].map(event => counted.session.cancelWait(event.taskId, event.waitStartedAtMs)))
+    for (const result of results) if (!result.done) {
+      reportUiError("waits.cancel", new Error(result.reason))
+      notifyFailure?.(formatRollbackReason("Couldn’t stop wait", result.reason))
+    }
+  })
+  const cancelOne = useAction("waits.cancel-one", async (wakeId: string) => {
+    const result = await session.cancelWake(wakeId)
     if (!result.done) {
       reportUiError("waits.cancel-one", new Error(result.reason))
       notifyFailure?.(formatRollbackReason("Couldn’t stop wait", result.reason))
     }
   })
-  // Count how many total waits (including sub-agents and cards) share each taskId@waitStartedAtMs,
-  // so a wait without its own cancelWakeId never gets an X that would quietly stop another wait.
-  const waitKeyCounts = new Map<string, number>()
-  for (const event of events) {
-    if (!event.taskId) continue
-    const key = `${event.taskId}@${event.waitStartedAtMs}`
-    waitKeyCounts.set(key, (waitKeyCounts.get(key) ?? 0) + 1)
-  }
-  // Row 2725: filter out sub-agent waits strictly by kind (`"sub_agent"`), never by label prefix.
-  const taskEvents = events.filter(event => !isSubAgentWait(event))
-  const taskLiveness = livenessWithoutSubAgents(liveness)
-  const shown = taskEvents.filter(event =>
+  const shown = events.filter(event =>
     !stops.waits.includes(`${event.taskId}@${event.waitStartedAtMs}`)
     && !(event.cancelWakeId !== undefined && stops.wakes.includes(event.cancelWakeId)),
   )
-  // Optimistic removal (UI-OPTIMISTIC-01): when the person stopped every task event in `taskEvents`, do not fall back to stale `liveness.events`.
-  const allStoppedOptimistically = taskEvents.length > 0 && shown.length === 0
-  const fallbackEvents: readonly RoomWaitEvent[] = taskEvents.length === 0 && taskLiveness?.events.length
-    ? taskLiveness.events.map((event, index) => ({ id: event.id ?? `liveness-${index}:${event.kind}:${event.label}:${event.sinceMs}`, label: event.label, kind: event.kind, sinceMs: event.sinceMs, ...(event.dueAtMs !== undefined ? { dueAtMs: event.dueAtMs } : {}), taskId: "", waitStartedAtMs: 0 }))
+  // Optimistic removal (UI-OPTIMISTIC-01): when the person stopped every event in `events`, do not fall back to stale `liveness.events`.
+  const allStoppedOptimistically = events.length > 0 && shown.length === 0
+  const fallbackEvents: readonly RoomWaitEvent[] = events.length === 0 && liveness?.events.length
+    ? liveness.events.map((event, index) => ({ id: `liveness-${index}`, label: event.label, kind: event.kind, sinceMs: event.sinceMs, ...(event.dueAtMs !== undefined ? { dueAtMs: event.dueAtMs } : {}), taskId: "", waitStartedAtMs: 0 }))
     : []
   const listed = shown.length > 0 ? shown : fallbackEvents
-  const needsClock = !allStoppedOptimistically && (shown.some(event => event.dueAtMs === undefined && event.sinceMs !== undefined) || livenessNeedsClock(taskLiveness))
+  const needsClock = !allStoppedOptimistically && (shown.some(event => event.dueAtMs === undefined && event.sinceMs !== undefined) || livenessNeedsClock(liveness))
   const now = usePaneNow(needsClock)
   // A silent tool call has a reason only once it is quiet for long enough, so this asks with the present time.
-  const activeWait = !allStoppedOptimistically && (listed.length > 0 || taskLiveness?.stalled === true || waitReasonText(taskLiveness, now) !== undefined)
-  const paneVisible = active && deskActive
-  const seenWaitKeysRef = useRef<Set<string>>(new Set())
-  const currentWaitKeys = listed.map(event => event.id || `${event.taskId}@${event.waitStartedAtMs}:${event.label}`)
-  const waitKeysSig = currentWaitKeys.join("\0")
-  // Always collapse when waits end, when a new wait arrives, when leaving the pane, switching agents/Rooms, or reconnecting.
-  useEffect(() => {
-    const prev = seenWaitKeysRef.current
-    const hasNewWait = currentWaitKeys.some(key => !prev.has(key))
-    seenWaitKeysRef.current = new Set(currentWaitKeys)
-    if (hasNewWait) {
-      setOpen(false)
-    }
-  }, [waitKeysSig])
-  const canExpand = listed.length > 1
-  useEffect(() => {
-    if (!activeWait || !paneVisible || !ready || unreachable || !canExpand) {
-      setOpen(false)
-    }
-  }, [activeWait, paneVisible, ready, unreachable, canExpand])
-  useEffect(() => {
-    seenWaitKeysRef.current = new Set()
-    setOpen(false)
-  }, [agent.kernelId, agent.sessionId, agent.agentId])
-  useEffect(() => {
-    if (!open) return
-    const doc = sectionRef.current?.ownerDocument ?? (typeof document !== "undefined" ? document : null)
-    if (!doc) return
-    const onVisibility = () => {
-      if (doc.hidden) {
-        setOpen(false)
-      }
-    }
-    doc.addEventListener("visibilitychange", onVisibility)
-    return () => doc.removeEventListener("visibilitychange", onVisibility)
-  }, [open])
-  if (!activeWait) return null
-  const stalledOnly = listed.length === 0 && taskLiveness?.stalled === true
+  const active = !allStoppedOptimistically && (listed.length > 0 || liveness?.stalled === true || waitReasonText(liveness, now) !== undefined)
+  if (!active) return null
+  const stalledOnly = listed.length === 0 && liveness?.stalled === true
   const summary = stalledOnly
-    ? (waitReasonText(taskLiveness, now) ?? "stalled: no provider activity")
+    ? (waitReasonText(liveness, now) ?? "stalled: no provider activity")
     : listed.length > 0
-      ? waitSummarySentence(listed, now)
-      : (waitReasonText(taskLiveness, now) ?? "Waiting")
-  // Only show an X when that wait can be stopped by itself (never a card, goal, liveness-only fallback, or shared wait without cancelWakeId).
-  const canStopAlone = (event: RoomWaitEvent): boolean => {
-    if (readOnly || unreachable) return false
-    if (event.kind === "card") return false
-    if (event.taskId && goalTaskIds?.includes(event.taskId)) return false
-    if (event.cancelWakeId) return true
-    if (!event.taskId || event.sharesWaitWithCard) return false
-    return (waitKeyCounts.get(`${event.taskId}@${event.waitStartedAtMs}`) ?? 0) === 1
-  }
+      ? pinnedWaitSentence(listed, now)
+      : (waitReasonText(liveness, now) ?? "Waiting")
+  const stoppable = shown.filter(event => event.taskId && !(goalTaskIds?.includes(event.taskId) === true))
+  const canStopAll = !readOnly && !unreachable && stoppable.length > 0
+  const canExpand = listed.length > 0
   const firstWait = !stalledOnly && listed.length > 0 ? listed[0]! : null
-  const firstWaitTime = firstWait ? formatWaitSummaryTime(firstWait, now) : null
+  const firstWaitTime = firstWait ? formatWaitItemTime(firstWait, now) : null
   const moreCount = firstWait && listed.length > 1 ? listed.length - 1 : 0
-  const singleStoppable = !canExpand && firstWait !== null && canStopAlone(firstWait) ? firstWait : null
-  const singleStopName = singleStoppable ? waitTaskDisplayName({ kind: singleStoppable.kind ?? "source", label: singleStoppable.label }) : ""
   return (
-    <section ref={sectionRef} className={`ap-step ap-wait ap-wait-row${stalledOnly ? " ap-wait-stalled" : " live"}`} data-wait-row data-wait-reason={stalledOnly ? "stalled" : "waiting"}>
-      <div className="ap-step-row" role={canExpand ? undefined : "status"}>
+    <section className={`ap-step ap-wait ap-wait-pinned${stalledOnly ? " ap-wait-stalled" : ""}`} data-wait-row data-wait-reason={stalledOnly ? "stalled" : "waiting"}>
+      <div className="ap-wait-pinned-bar">
         {canExpand ? (
-          <OpenArea className="ap-wait-toggle" aria-expanded={open} onClick={() => setOpen(value => !value)}>
+          <OpenArea className="ap-step-row" aria-expanded={open} onClick={() => setOpen(value => !value)}>
             {firstWait ? (
               <span className="ap-what ap-wait-summary" title={summary}>
-                <span className="ap-wait-primary">{`Waiting for ${backgroundLabel(firstWait)}`}</span>
+                <span className="ap-wait-primary">{`Waiting on ${backgroundLabel(firstWait)}`}</span>
                 {firstWaitTime ? <span className={`ap-wait-due${moreCount > 0 ? " ap-wait-due-optional" : ""}`}>{` (${firstWaitTime})`}</span> : null}
                 {moreCount > 0 ? <span className="ap-wait-more">{` and ${moreCount} more`}</span> : null}
               </span>
@@ -313,45 +239,40 @@ export const TranscriptWaitRow = memo(function TranscriptWaitRow({
             )}
             <Icon name="chevron" />
           </OpenArea>
-        ) : firstWait ? (
-          <span className="ap-what ap-wait-summary" title={summary}>
-            <span className="ap-wait-primary">{`Waiting for ${backgroundLabel(firstWait)}`}</span>
-            {firstWaitTime ? <span className="ap-wait-due">{` (${firstWaitTime})`}</span> : null}
-          </span>
         ) : (
-          <span className="ap-what" title={summary}>{summary}</span>
+          <div className="ap-step-row" role="status">
+            <span className="ap-what" title={summary}>{summary}</span>
+          </div>
         )}
-        {singleStoppable ? (
-          <ActionControl action="agent.wait_cancel">
-            <ToolbarButton className="work-icon-action work-delete ap-wait-stop" data-action="cancel-wait-event" label={`Stop ${singleStopName}`} data-tooltip="Stop this wait" disabled={stopOne.busy} onClick={event => { event.stopPropagation(); void stopOne.run(singleStoppable) }}>
-              <Icon name="close" />
-            </ToolbarButton>
-          </ActionControl>
+        {canStopAll ? (
+          <ToolbarButton className="work-icon-action work-delete ap-wait-stop" data-action="cancel-waits" label="Stop all waits" data-tooltip="Stop all waits" aria-haspopup="dialog" disabled={cancelAll.busy} onClick={event => { event.stopPropagation(); setConfirming({ session, waits: stoppable }) }}>
+            <Icon name="close" />
+          </ToolbarButton>
         ) : null}
       </div>
       {canExpand && open ? (
         <div className="ap-steps ap-wait-events">
           {listed.map(event => {
-            const displayName = waitTaskDisplayName({ kind: event.kind ?? "source", label: event.label })
             const timeText = formatWaitItemTime(event, now)
             const goalOwned = Boolean(event.taskId && goalTaskIds?.includes(event.taskId))
-            const stoppable = canStopAlone(event)
-            const why = !stoppable
-              ? (goalOwned ? "stop the goal to end" : "ends when it finishes")
+            const isSubAgentWait = event.label.startsWith("sub-agent ")
+            const canStopOne = !readOnly && !unreachable && Boolean(event.cancelWakeId)
+            const why = !canStopOne
+              ? (goalOwned ? "stop the goal to end" : isSubAgentWait ? "ends with sub-agent" : "ends when it finishes")
               : null
             const meta = [timeText, why].filter(Boolean).join(" · ")
+            const stopLabel = isSubAgentWait ? `Stop waiting on ${event.label}` : `Stop ${event.label}`
+            const stopTooltip = isSubAgentWait ? "Stop waiting on this sub-agent" : "Stop this wait"
             return (
               <div key={event.id} className="ap-wait-item" data-wait-event={event.id}>
                 <span className="ap-wait-item-main">
-                  <span className="ap-wait-item-label" title={displayName}>{displayName}</span>
+                  <span className="ap-wait-item-label" title={event.label}>{event.label}</span>
                   {meta ? <span className="ap-wait-item-time">{meta}</span> : null}
                 </span>
-                {stoppable ? (
-                  <ActionControl action="agent.wait_cancel">
-                    <ToolbarButton className="work-icon-action work-delete ap-wait-stop" data-action="cancel-wait-event" label={`Stop ${displayName}`} data-tooltip="Stop this wait" disabled={stopOne.busy} onClick={() => { void stopOne.run(event) }}>
-                      <Icon name="close" />
-                    </ToolbarButton>
-                  </ActionControl>
+                {canStopOne ? (
+                  <ToolbarButton className="work-icon-action work-delete ap-wait-stop" data-action="cancel-wait-event" label={stopLabel} data-tooltip={stopTooltip} disabled={cancelOne.busy} onClick={() => { void cancelOne.run(event.cancelWakeId!) }}>
+                    <Icon name="close" />
+                  </ToolbarButton>
                 ) : (
                   <span className="ap-wait-stop-spacer" aria-hidden="true" />
                 )}
@@ -360,7 +281,35 @@ export const TranscriptWaitRow = memo(function TranscriptWaitRow({
           })}
         </div>
       ) : null}
+      {confirming ? (
+        <CancelAllConfirmation
+          label="Stop all waits"
+          action="waits"
+          question="Stop everything this agent is waiting on?"
+          keep="Keep waiting"
+          confirmLabel="Stop all"
+          onClose={() => setConfirming(null)}
+          onConfirm={() => { setConfirming(null); void cancelAll.run(confirming) }}
+        />
+      ) : null}
     </section>
+  )
+})
+
+/** A row's × asks first, in the shell's headerless popup (the one a window close with several tabs asks in): nothing is
+ * cancelled until the person confirms; Esc, a click outside or the first button leaves everything running. */
+export const CancelAllConfirmation = memo(function CancelAllConfirmation({ label, action, question, keep, confirmLabel = "Stop all", onClose, onConfirm }: { readonly label: string; readonly action: string; readonly question: ReactNode; readonly keep: string; readonly confirmLabel?: string; readonly onClose: () => void; readonly onConfirm: () => void }) {
+  const compact = useCompact()
+  return (
+    <Overlay label={label} className="app-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={onClose}>
+      <div className="app-popup-body">
+        <p>{question}</p>
+        <div className="dialog-actions">
+          <ActionButton kind="secondary" data-autofocus data-action={`keep-${action}`} onClick={onClose}>{keep}</ActionButton>
+          <ActionButton kind="danger" data-solid="true" data-action={`confirm-cancel-${action}`} onClick={onConfirm}>{confirmLabel}</ActionButton>
+        </div>
+      </div>
+    </Overlay>
   )
 })
 
@@ -387,22 +336,15 @@ const RemoveX = memo(function RemoveX({ question, reason, action, onConfirm }: {
  * chevron that removes the whole wait. A goal wait keeps its details available down to its last event. The kernel names which events can be removed independently.
  * It is no tool call: nothing in it is a tool's output.
  */
-export const WaitLine = memo(function WaitLine({ title, hint, status: reported, events: rawEvents, goalOwned, onRemoveAll, onRemoveEvent }: { readonly title: string; readonly hint?: string | undefined; readonly status: ActivityStatus; readonly events: readonly RoomWaitEvent[]; readonly goalOwned: boolean; readonly onRemoveAll?: () => void; readonly onRemoveEvent?: (event: RoomWaitEvent) => void }) {
-  const events = rawEvents.filter(event => !isSubAgentWait(event))
-  const subAgentOnly = rawEvents.length > 0 && events.length === 0
+export const WaitLine = memo(function WaitLine({ title, hint, status: reported, events, goalOwned, onRemoveAll, onRemoveEvent }: { readonly title: string; readonly hint?: string | undefined; readonly status: ActivityStatus; readonly events: readonly RoomWaitEvent[]; readonly goalOwned: boolean; readonly onRemoveAll?: () => void; readonly onRemoveEvent?: (event: RoomWaitEvent) => void }) {
   const status = useSteadyStatus(reported)
   const root = useContext(PaneWorkspaceContext)
   const [open, setOpen] = useState(false)
-  const running = status === "running" && !subAgentOnly
+  const running = status === "running"
   const now = usePaneNow(running && events.length > 0)
   const words = running && events.length > 0 ? waitSentence(events, now) : workspaceRelative(title, root)
   const phone = useCompact()
-  // Row 2725: never expand a 1-task wait (including on phone width) and never render a row for sub-agent-only waits.
-  const listed = running && (goalOwned || events.length > 1)
-  const waitKeysSig = events.map(event => event.id).join("\0")
-  useEffect(() => {
-    setOpen(false)
-  }, [listed, waitKeysSig])
+  const listed = running && (phone || goalOwned || events.length > 1)
   const stop = !goalOwned && onRemoveAll && running ? <RemoveX question="Remove this wait?" reason={words} action="cancel-wait" onConfirm={onRemoveAll} /> : null
   const list = events.length > 0 && <ul className="ap-wait-events">{events.map(event => <li key={event.id} className="ap-step-row" data-wait-event={event.id}>
     <span className="ap-what">{event.label}</span>
@@ -413,19 +355,17 @@ export const WaitLine = memo(function WaitLine({ title, hint, status: reported, 
   useAgentPaneCommands(section, envelope => {
     if (!listed || envelope.command.kind !== "disclosure" || envelope.handled) return
     if (envelope.command.target && !words.toLowerCase().includes(envelope.command.target.toLowerCase())) return
-    // Row 2725: nothing but the person's own click opens a Waiting list; commands may only collapse it.
-    if (envelope.command.action !== "collapse") return
-    setOpen(false)
+    const next = envelope.command.action === "expand" ? true : envelope.command.action === "collapse" ? false : !open
+    setOpen(next)
     envelope.handled = true
-    envelope.detail = { expanded: false, target: words }
+    envelope.detail = { expanded: next, target: words }
   })
-  if (subAgentOnly) return null
   return <section ref={section} className="ap-step ap-wait">
     <div className="ap-step-row">
       {listed
         ? <ActionControl action="pane.disclosure"><button type="button" className="ap-what ap-wait-what" aria-expanded={open} title={hintTitle(hint, words, root)} onClick={() => setOpen(!open)}>{words}</button></ActionControl>
         : <span className="ap-what" title={hintTitle(hint, words, root)}>{words}</span>}
-      {(!phone || !listed) && stop}
+      {!phone && stop}
     </div>
     {listed && open && (phone
       ? <Overlay label="Wait" className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus="after-transition" onClose={() => setOpen(false)}>

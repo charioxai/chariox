@@ -101,26 +101,6 @@ pub(super) fn validate_optional_daemon_sender(
     Ok(())
 }
 
-/// Unlike leased projections, speech never trusts cached direct links or a Machine assertion.
-pub(super) fn spoken_sender<'a>(
-    relay: bool,
-    sender: &str,
-    identity: Option<&'a RelayCallerIdentity>,
-    wire: &EncryptedRelayPayload,
-) -> Option<&'a RelayCallerIdentity> {
-    let id = require_bound_kernel_sender(identity, wire).ok()?;
-    (relay
-        && !sender.trim().is_empty()
-        && id.subject == sender
-        && !sender.starts_with("slice:")
-        && !sender.contains(":peer-tmp:")
-        && id
-            .token_id
-            .as_deref()
-            .is_some_and(|token| !token.is_empty()))
-    .then_some(id)
-}
-
 /// Requires the sender-bound Kernel identity used by managed context transfer.
 pub(super) fn require_bound_kernel_sender<'a>(
     caller_identity: Option<&'a RelayCallerIdentity>,
@@ -424,30 +404,6 @@ mod tests {
             .expect_err("a scoped kernel token must stay bound to its sender key");
         assert_eq!(error.code, "unauthorized");
         assert!(!error.retryable);
-    }
-
-    #[test]
-    fn spoken_start_read_finish_and_replies_only_accept_the_exact_live_relay_kernel() {
-        let wire = encrypted_request("phone-key");
-        let check = |kind, subject: &str, relay: bool, token: bool| {
-            let mut identity =
-                caller_identity(kind, Some(public_key_thumbprint(&wire.sender_public_key)));
-            identity.subject = subject.into();
-            if !token {
-                identity.token_id = None;
-            }
-            spoken_sender(relay, "phone", Some(&identity), &wire).is_some()
-        };
-        use RelaySubjectKind::*;
-        assert!(check(Kernel, "phone", true, true));
-        for kind in [Client, Machine, Service] {
-            assert!(!check(kind, "phone", true, true));
-        }
-        for subject in ["other", "slice:phone", "phone:peer-tmp:1"] {
-            assert!(!check(Kernel, subject, true, true));
-        }
-        assert!(!check(Kernel, "phone", false, true));
-        assert!(!check(Kernel, "phone", true, false));
     }
 
     #[test]

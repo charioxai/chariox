@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08 / MP-09 / MP-10 / MP-11 A02 supplementary single-writer fault tests.
 use super::*;
 
@@ -1704,7 +1701,7 @@ fn row2174_finish_provider_event_submit_classifies_receipt_notice_kind() {
     .unwrap();
     assert_eq!(
         conflict.notice_kind,
-        Some(crate::history::RuntimeNoticeKind::Internal)
+        Some(crate::history::RuntimeNoticeKind::Error)
     );
 }
 
@@ -4686,128 +4683,4 @@ fn a_cancellation_notice_stored_before_the_rename_stays_passive_after_a_reload()
     assert_eq!(notices[0].kind, "work_cancelled");
     assert_eq!(notices[0].payload["cancelled_work_id"], "old");
     assert!(notices[0].payload.get("cancelled_task_id").is_none());
-}
-
-#[test]
-fn row2950_inbox_receipt_notices_are_internal_while_inbox_event_stays_durable() {
-    let f = Fixture::new();
-    let Outcome::Event(ev_uncertain) = f.apply(Operation::Occur(occurrence(
-        "room",
-        "parent",
-        "sender",
-        "uncertain-turn",
-        "message",
-        serde_json::json!({ "text": "agent still gets this sentence" }),
-    ))) else {
-        panic!()
-    };
-    f.apply(Operation::Attempt {
-        room: "room".into(),
-        agent: "parent".into(),
-        sequence: ev_uncertain.sequence,
-        prompt: "p-uncertain".into(),
-        target: None,
-        run: Some("run-1".into()),
-        now: 1,
-        work: None,
-        through: 0,
-    });
-    f.apply(Operation::BindSubmission {
-        room: "room".into(),
-        agent: "parent".into(),
-        sequence: ev_uncertain.sequence,
-        prompt: "p-uncertain".into(),
-        target: None,
-        run: "run-1".into(),
-        submit_epoch: 1,
-        before_send: true,
-        now: 2,
-    });
-    let uncertain = finish_provider_event_submit(
-        &f.store,
-        1,
-        &crate::provider::FinishedProviderPromptSubmitJob {
-            session_id: "room".into(),
-            agent_id: "parent".into(),
-            provider_run_id: "run-1".into(),
-            prompt_id: "p-uncertain".into(),
-            result: Err(DaemonError::LocalTransport {
-                operation: "submit",
-                message: "timeout".into(),
-            }),
-            settlement_retry_attempt: 0,
-            failure: crate::provider::DeliveryFailureReport::Unreported,
-        },
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-        uncertain.notice_kind,
-        Some(crate::history::RuntimeNoticeKind::Internal),
-        "uncertain inbox receipt must stay internal so it never clutters the person's conversation"
-    );
-
-    // An uncertain submission blocks further delivery to its recipient.
-    // Exercise the independent steering conflict without bypassing that guard.
-    let Outcome::Event(ev_conflict) = f.apply(Operation::Occur(occurrence(
-        "room",
-        "other-recipient",
-        "sender",
-        "conflict-2950",
-        "message",
-        serde_json::json!({ "text": "steer sentence for agent" }),
-    ))) else {
-        panic!()
-    };
-    f.apply(Operation::Attempt {
-        room: "room".into(),
-        agent: "other-recipient".into(),
-        sequence: ev_conflict.sequence,
-        prompt: "p-conflict-2950".into(),
-        target: Some("running".into()),
-        run: Some("run-conflict".into()),
-        now: 3,
-        work: None,
-        through: 0,
-    });
-    f.apply(Operation::BindSubmission {
-        room: "room".into(),
-        agent: "other-recipient".into(),
-        sequence: ev_conflict.sequence,
-        prompt: "p-conflict-2950".into(),
-        target: Some("running".into()),
-        run: "run-conflict".into(),
-        submit_epoch: 1,
-        before_send: true,
-        now: 4,
-    });
-    let conflict = finish_provider_event_submit(
-        &f.store,
-        1,
-        &crate::provider::FinishedProviderPromptSubmitJob {
-            session_id: "room".into(),
-            agent_id: "other-recipient".into(),
-            provider_run_id: "run-conflict".into(),
-            prompt_id: "p-conflict-2950".into(),
-            result: Err(DaemonError::OpenCodeSteerConflict),
-            settlement_retry_attempt: 0,
-            failure: crate::provider::DeliveryFailureReport::Unreported,
-        },
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-        conflict.notice_kind,
-        Some(crate::history::RuntimeNoticeKind::Internal),
-        "agent inbox steer conflict receipt must stay internal"
-    );
-
-    // Both events remain in their recipients’ durable inboxes.
-    let inbox = f.store.agent_work_inbox("room", "parent", 0, None).unwrap();
-    assert!(inbox.iter().any(|ev| ev.sequence == ev_uncertain.sequence));
-    let inbox = f
-        .store
-        .agent_work_inbox("room", "other-recipient", 0, None)
-        .unwrap();
-    assert!(inbox.iter().any(|ev| ev.sequence == ev_conflict.sequence));
 }

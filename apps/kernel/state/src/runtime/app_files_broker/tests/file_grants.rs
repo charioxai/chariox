@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! `files.import` of a user-selected grant through the actual worker peer,
 //! durable writer and private data root.
 use super::*;

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Transitional room names reuse the existing typed handlers and schemas.
 use super::*;
 

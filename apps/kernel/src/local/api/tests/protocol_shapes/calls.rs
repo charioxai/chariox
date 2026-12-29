@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Protocol 1040 (row 1029): phone call requests and replies.
 use super::*;
 
@@ -113,7 +110,7 @@ fn calls_wire_types_1042_contract_hash() {
                 "../../../../../base/src/local/api/types/calls.rs"
             ))
         ),
-        "bce602a82f865e07145507d59940cf6ab07938dcba3976e891c386333da98b71"
+        "dbb7791ac327e2381a5de45d30ed0b2adb50f89a6252e35a598007cdf2166a57"
     );
 }
 

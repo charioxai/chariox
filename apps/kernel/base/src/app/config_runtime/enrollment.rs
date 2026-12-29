@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! MP-08/MP-10/MP-11: Cloud enrollment keeps the OS owner's existing work.
 use crate::app::DaemonApp;
 use crate::durable_state::owner_enrollment::{EnrolledRoom, OwnerEnrollment};

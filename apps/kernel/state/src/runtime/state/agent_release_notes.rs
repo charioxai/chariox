@@ -54,12 +54,9 @@ impl KernelRuntimeOwnedState {
             session.created_at_ms(),
             attachment.client_id(),
         ) {
-            Ok(true) => self.record_internal_notice(
-                session_id,
-                None,
-                vec![attachment.id().into()],
-                NOTE.trim(),
-            ),
+            Ok(true) => {
+                self.record_notice(session_id, None, vec![attachment.id().into()], NOTE.trim())
+            }
             Ok(false) => {}
             Err(error) => log_receipt_error(&error),
         }

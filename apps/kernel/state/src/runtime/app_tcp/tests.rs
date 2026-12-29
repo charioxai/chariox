@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use super::fence::AppConfirmationInputStore;
 use super::policy::AppTcpPolicy;
 use super::stream::{ManagedStream, ReadOutcome, StreamTransport, TlsTransport};

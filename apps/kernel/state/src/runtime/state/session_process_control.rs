@@ -140,7 +140,7 @@ impl KernelRuntimeState {
                 message,
             })?;
             if let SessionProcessOwner::Agent(agent_id) = owner {
-                self.owned.record_internal_notice_for_agent(
+                self.owned.record_notice_for_agent(
                     session_id,
                     None,
                     Some(&agent_id),

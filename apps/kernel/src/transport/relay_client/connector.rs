@@ -1,4 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Relay socket connection lifecycle and heartbeat loop.
@@ -1553,11 +1552,6 @@ async fn run_daemon_relay_connector_inner(
                             continue;
                         }
                     };
-                if static_relay.is_none() {
-                    let speech =
-                        super::peer_events::speech_link(&router, &state, outgoing_tx.clone());
-                    state.write().await.speech = Some(speech);
-                }
                 router
                     .transport_health_store()
                     .record_relay_connected(&relay_url);

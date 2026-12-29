@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 import {claimBrowserImportSourceRequest, authorizeBrowserImportSourceRequest}
   from '../../packages/kernel-client/dist/browser-import-requests.js';
 import {readApprovedChromeCookies} from './chrome-cookie-reader.mjs';

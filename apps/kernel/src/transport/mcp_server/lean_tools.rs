@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Progressive tool discovery for every provider: a run lists only its upfront tools
 //! (`agent_upfront_tools.json`), `chariox.tools.find` and the Browser and Computer tools its agent
 //! loaded with their own loader. Finding a tool adds it to that run's

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Reserve an idle agent while its execution profile is being reconciled.
 //! Admission and reservation use the same prompt-owner lock; no lock is held across I/O.
 

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! A workflow run never raises a card. When a step's agent cannot go on without someone (its
 //! task blocked, or it asked for a permission, an answer or the browser) the step ends: the run
 //! fails with `StepNeedsHelp` and the agent's own reason, and the run's responsible reads it.

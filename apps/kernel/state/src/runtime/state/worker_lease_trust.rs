@@ -8,8 +8,8 @@ use super::*;
 /// the agent that tried to use it.
 pub fn forgotten_machine_reason(machine_id: &str) -> String {
     format!(
-        "machine `{machine_id}` was forgotten by the owner, so the agent can no longer run on it; \
-         approve the machine again and move the agent to use it"
+        "machine `{machine_id}` was forgotten by the owner, so the worker lease on it has ended; \
+         approve the machine again and rebind the agent to use it"
     )
 }
 
@@ -63,7 +63,7 @@ impl KernelRuntimeState {
             // refused; a step that fails here is told to the owner, and the
             // other leases still end.
             if let Err(error) = self.end_worker_lease(agent, &reason).await {
-                self.owned.record_error_notice_for_agent(
+                self.owned.record_notice_for_agent(
                     agent.session_id(),
                     None,
                     Some(agent.id()),
@@ -71,7 +71,8 @@ impl KernelRuntimeState {
                         .attachment_store
                         .list_session_attachment_ids(agent.session_id()),
                     format!(
-                        "This agent's machine was forgotten, and its connection could not be ended cleanly: {error}. Later requests to that machine are refused."
+                        "Agent `{}` is on forgotten machine `{machine_id}` but its lease could not be ended cleanly: {error}. Later calls through it are refused.",
+                        agent.alias().unwrap_or_else(|| agent.id()),
                     ),
                 );
             }
@@ -109,7 +110,7 @@ impl KernelRuntimeState {
             )
             .await?;
         }
-        self.owned.record_error_notice_for_agent(
+        self.owned.record_notice_for_agent(
             agent.session_id(),
             None,
             Some(agent.id()),
@@ -117,7 +118,8 @@ impl KernelRuntimeState {
                 .attachment_store
                 .list_session_attachment_ids(agent.session_id()),
             format!(
-                "This agent was disconnected from its machine: {reason}. Its running turn stopped."
+                "Agent `{}` lost its worker lease: {reason}. Its sudo window ended and its running turn stopped.",
+                agent.alias().unwrap_or_else(|| agent.id()),
             ),
         );
         self.release_worker_leases_in_background(vec![agent.clone()]);

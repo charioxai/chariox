@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Development enters the same durable reservation and pump as file installs.
 use super::*;
 use crate::{

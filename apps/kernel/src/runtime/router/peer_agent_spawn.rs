@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Peers across kernels: a room agent on a kernel of the same owner creates an ordinary agent in
 //! a room here, through the same spawn command a room agent of this kernel uses.
 use super::CommandRouter;

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Person cards: a card that carries one pre-bound action. The kernel describes the action,
 //! asks the owner for the passkey and hands the decision back; the router runs the action.
 use super::*;

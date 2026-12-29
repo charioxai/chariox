@@ -1,8 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-#[path = "spoken_peer.rs"]
-pub mod spoken;
-
 #[path = "room_browser_snapshot_wire.rs"]
 mod snapshot_wire;
 
@@ -298,8 +293,7 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// `ContactsChanged`, `ReadContactPhoto`), each of which keeps a full copy.
 /// Peer 482 (local 1106, row 2174): `RelayPeerEvent::LeasedRuntimeProjection` adds `notice_kinds` beside the
 /// unchanged texts in `notices`, so leased worker `Error`/`Status` kinds survive projection.
-/// Peer 486 (local 1124, row 2942): spoken::SpokenEvent over authenticated relay events.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 486;
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 483;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -2687,7 +2681,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "bb9537e41e6ac27052ff31e84453714db82d37c2c40da5cb640f1cebedc8d047",
+            "280787e019eb4d889c232d6554ea354339b3c83b50cf1ef5284cce712ee7c2aa",
         );
     }
 

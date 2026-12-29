@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared iOS-style relative timestamp formatter (Today / Yesterday / weekday / date + HH:MM)
 // used by Recents and Notification Center (Rows 1240 & 1408).
-import { clockTime } from "@chariox/terminal-domain"
 const MS_PER_DAY = 86_400_000
 let weekdayFormat: Intl.DateTimeFormat | undefined
 let sameYearFormat: Intl.DateTimeFormat | undefined
 let otherYearFormat: Intl.DateTimeFormat | undefined
+
+function clockTime(date: Date): string {
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`
+}
 
 function localCalendarDayNumber(date: Date): number {
   return Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / MS_PER_DAY)

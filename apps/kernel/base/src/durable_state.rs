@@ -1864,21 +1864,12 @@ impl DurableKernelStateStore {
         &self,
         operation: &'static str,
     ) -> Result<std::sync::MutexGuard<'_, Connection>, DaemonError> {
-        let connection = self
-            .connection
+        self.connection
             .lock()
             .map_err(|error| DaemonError::LocalTransport {
                 operation,
                 message: error.to_string(),
-            })?;
-        LAST_LOCK_ORDER.set(crate::session::next_read_order());
-        Ok(connection)
-    }
-
-    /// Where this thread's last locked read stands among all reads of live state: ask right after
-    /// the read. Numbered under the lock the reads take turns on, so the numbers follow them.
-    pub fn last_read_order(&self) -> u64 {
-        LAST_LOCK_ORDER.get()
+            })
     }
 
     pub fn enqueue_custom_write(
@@ -1893,10 +1884,6 @@ impl DurableKernelStateStore {
     pub fn app_wake_changed_signal(&self) -> Arc<tokio::sync::Notify> {
         self.app_wake_changed.clone()
     }
-}
-
-std::thread_local! {
-    static LAST_LOCK_ORDER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
-
 //! Runtime notice fan-out to terminal streams and history projections.
 
 use super::*;
@@ -19,12 +16,11 @@ impl KernelRuntimeState {
             });
             if !recipients.is_empty() {
                 // Keep a kernel-private notice out of the Room's shared history.
-                self.owned.terminal_stream.record_notice_with_kind(
+                self.owned.terminal_stream.record_notice(
                     &session_id,
                     None,
                     None,
                     recipients,
-                    crate::history::RuntimeNoticeKind::Error,
                     message,
                 );
                 notified = true;
@@ -51,18 +47,8 @@ impl KernelRuntimeState {
         for session_id in sessions {
             let recipients = attachments.list_session_attachment_ids(&session_id);
             if condition != DurableWriterCondition::Stopped {
-                let notice_kind = if condition == DurableWriterCondition::StorageFull {
-                    crate::history::RuntimeNoticeKind::Error
-                } else {
-                    crate::history::RuntimeNoticeKind::Internal
-                };
-                self.owned.record_notice_with_kind(
-                    &session_id,
-                    None,
-                    recipients,
-                    notice_kind,
-                    condition.notice(),
-                );
+                self.owned
+                    .record_notice(&session_id, None, recipients, condition.notice());
                 continue;
             }
             // Only the owner has the notice this points to. The two sentences go to their readers
@@ -79,12 +65,11 @@ impl KernelRuntimeState {
             for (recipients, words) in [(owners, Some(condition.notice())), (guests, guest_words)] {
                 // A record without recipients would go to everyone.
                 if let (false, Some(words)) = (recipients.is_empty(), words) {
-                    self.owned.terminal_stream.record_notice_with_kind(
+                    self.owned.terminal_stream.record_notice(
                         &session_id,
                         None,
                         None,
                         recipients,
-                        crate::history::RuntimeNoticeKind::Error,
                         words,
                     );
                 }
@@ -93,7 +78,7 @@ impl KernelRuntimeState {
     }
 
     pub fn record_meta_migration_notice(&self, session_id: &str, agent_id: &str) {
-        self.owned.record_internal_notice_for_agent(session_id, None, Some(agent_id),
+        self.owned.record_notice_for_agent(session_id, None, Some(agent_id),
             self.owned.attachment_store.list_session_attachment_ids(session_id),
             "/sudo <prompt> replaces /meta. /meta remains delegation-only for one release and needs no passkey. /sudo requires a fresh passkey in the kernel popup and grants a finite window for the same owner-authorized work (one hour by default). Agents cannot answer owner approvals.");
     }
@@ -279,7 +264,7 @@ impl KernelRuntimeOwnedState {
         );
         let recipient_attachment_ids =
             self.with_metaagent_trace_recipient_ids(session_id, agent_id, recipient_attachment_ids);
-        let history_sequence = if let Err(error) = self.session_store.get_session(session_id) {
+        if let Err(error) = self.session_store.get_session(session_id) {
             crate::logging::warn_with_fields(
                 "daemon.history",
                 "skipping notice history append because session lookup failed",
@@ -288,11 +273,10 @@ impl KernelRuntimeOwnedState {
                     "error": error.to_string(),
                 }),
             );
-            None
         } else {
-            self.append_operational_history_entry_sequence(&entry, turn_prompt_id, None, None)
-        };
-        self.terminal_stream.record_notice_with_kind_and_sequence(
+            self.append_operational_history_entry(&entry, turn_prompt_id, None, None);
+        }
+        self.terminal_stream.record_notice_with_kind(
             session_id,
             provider_run_id,
             agent_id,
@@ -300,7 +284,6 @@ impl KernelRuntimeOwnedState {
             entry
                 .notice_kind
                 .unwrap_or(crate::history::RuntimeNoticeKind::Status),
-            history_sequence,
             message.clone(),
         );
         self.notify_metaagent_trace_activity(session_id, agent_id);

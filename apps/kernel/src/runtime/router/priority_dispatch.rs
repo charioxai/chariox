@@ -574,13 +574,6 @@ impl CommandRouter {
             | LocalDaemonRequest::GetClientCatalogSnapshot(_)
             | LocalDaemonRequest::GetClientCatalogRevisions(_)
             | LocalDaemonRequest::GetProviderCommandCatalogs(_)) => boxed_handler(|| async move {
-                if let LocalDaemonRequest::GetClientCatalogSnapshot(ref snapshot_request) = request
-                {
-                    self.maybe_record_owner_time_zone(
-                        &command,
-                        snapshot_request.client_time_zone.as_deref(),
-                    );
-                }
                 execute_provider_catalog_request(
                     &self.provider_catalog_projection,
                     &self.config_projection,

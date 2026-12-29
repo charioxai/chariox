@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef } from "react"
-import { deviceLockResource, kernelTalksRemotelyWhileLocked, kernelTalksWhileLocked, type AgentRef, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+// Row 1409 & Row 2507: what the page of a phone's own screen does for talking to the phone while unlocked
+// and keeping the chosen assistant persisted in the kernel across kernel and page restarts.
+import { useEffect, useState } from "react"
+import { deviceLockResource, kernelTalksWhileLocked, type KernelId, type LockTalkAgent, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 
 import { sendDeviceLockAction } from "./data/use-lock-enforcement.js"
 import { useOptionalResource } from "./data/use-resource.js"
@@ -16,30 +18,45 @@ export const talkWhileLockedReadyUse = "Press the power button twice and speak. 
 /** How "Hey phone" works in Settings. */
 export const heyPhoneWhileLockedUse = "Say \"Hey phone\", then what you want. It listens only on this phone and answers only your voice. Pauses during calls."
 
-export function usePhoneFocus(kernel: OutlineKernel | undefined) {
-  const phone = kernel && kernelTalksWhileLocked(kernel) ? kernel.id : null
-  const lock = useOptionalResource(deviceLockResource, phone, undefined)
-  const unlocked = lock?.state === "data" && !lock.data.locked && lock.data.enforced_for_client
-  const reported = lock?.state === "data" ? lock.data.talk_to : undefined
-  const remote = Boolean(kernel && kernelTalksRemotelyWhileLocked(kernel))
-  return { phone, unlocked, reported, remote }
+function sameTalkAgent(a: LockTalkAgent | null | undefined, b: LockTalkAgent | null | undefined): boolean {
+  if (!a && !b) return true
+  if (!a || !b) return false
+  return a.session_id === b.session_id && a.agent_id === b.agent_id
 }
 
-/** Only the local, unlocked screen owns focus. No focus lets the kernel use its default. */
-export function useTalkWhileLocked(navigator: Navigator, { phone, unlocked, reported, remote }: ReturnType<typeof usePhoneFocus>, agent: AgentRef | null | undefined, name: string, followsDefault: boolean) {
-  const pending = useRef(Promise.resolve())
+/**
+ * Syncs which agent this phone talks to with its kernel (surviving kernel and page restarts)
+ * and returns the persisted kernel target (`undefined` until the unlocked lock state loads).
+ * Pass `agent === undefined` while the page is still restoring from the kernel so a reload never clobbers `talk_to`.
+ */
+export function useTalkWhileLocked(
+  navigator: Navigator,
+  outline: readonly OutlineKernel[],
+  phone: KernelId | null,
+  agent: { readonly kernelId: KernelId; readonly sessionId: string; readonly agentId: string } | null | undefined,
+): LockTalkAgent | null | undefined {
+  const kernel = phone ? outline.find(entry => entry.id === phone) : undefined
+  const able = kernel !== undefined && kernelTalksWhileLocked(kernel)
+  const lock = useOptionalResource(deviceLockResource, able ? phone : null, undefined)
+  const state = lock?.state === "data" ? lock.data : null
+  const unlocked = state !== null && !state.locked && state.enforced_for_client
+  const savedTalkTo: LockTalkAgent | null | undefined = unlocked ? (state.talk_to ?? null) : undefined
+  // Without a local target, keep the last focused agent stored by this phone.
+  const desired = agent && agent.kernelId === phone
+    ? { session_id: agent.sessionId, agent_id: agent.agentId }
+    : undefined
+  const [told, setTold] = useState<string | null>(null)
+  const now = desired === undefined ? null : JSON.stringify([phone, desired?.session_id ?? null, desired?.agent_id ?? null])
   useEffect(() => {
-    if (!phone || !unlocked || agent === undefined) return
-    const away = agent && agent.kernelId !== phone
-    if (away && (!remote || !name)) return
-    if (agent && agent.kernelId === (reported?.kernel_id ?? phone) && agent.sessionId === reported?.session_id &&
-      agent.agentId === reported.agent_id && (!away || reported.name === name && !!reported.follows_default === followsDefault)) return
-    const action = agent
-      ? { action: "talk_to" as const, agent: { session_id: agent.sessionId, agent_id: agent.agentId, ...(away ? { kernel_id: agent.kernelId, name, ...(followsDefault ? { follows_default: true } : {}) } : {}) } }
-      : { action: "talk_to" as const }
-    // Keep selections in order over a slow connection, including clearing a deleted agent.
-    pending.current = pending.current.then(async () => {
-      await sendDeviceLockAction(navigator, phone, action)
-    }).catch(error => reportUiError("device.lock.talk_to", error))
-  }, [navigator, phone, unlocked, remote, name, followsDefault, reported?.follows_default, reported?.kernel_id, reported?.name, reported?.session_id, reported?.agent_id, agent === undefined, agent?.kernelId, agent?.sessionId, agent?.agentId])
+    if (!phone || !unlocked || desired === undefined || now === null || told === now) return
+    if (told === null && sameTalkAgent(desired, savedTalkTo)) {
+      setTold(now)
+      return
+    }
+    sendDeviceLockAction(navigator, phone, { action: "talk_to", agent: desired })
+      .then(() => setTold(now), error => reportUiError("device.lock.talk_to", error))
+  }, [navigator, phone, unlocked, told, now, desired?.session_id, desired?.agent_id, savedTalkTo?.session_id, savedTalkTo?.agent_id])
+  // A machine that started again no longer knows it.
+  useEffect(() => { if (!able) setTold(null) }, [able])
+  return savedTalkTo
 }
