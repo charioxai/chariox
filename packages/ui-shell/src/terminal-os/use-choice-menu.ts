@@ -67,15 +67,17 @@ export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLE
         return
       }
       const floatingBox = anchor.closest<HTMLElement>('.prompt-bar[data-desktop-hidden="true"][data-desktop-floating="true"] > .prompt-box')
-      const upwardEdge = floatingBox ? Math.min(rect.top, floatingBox.getBoundingClientRect().top) : rect.top
-      const below = vh - rect.bottom - gap - edge, above = upwardEdge - gap - edge - inset
+      const floatingRect = floatingBox?.getBoundingClientRect() ?? null
+      const upwardEdge = floatingRect ? Math.min(rect.top, floatingRect.top) : rect.top
+      const downwardEdge = floatingRect ? Math.max(rect.bottom, floatingRect.bottom) : rect.bottom
+      const below = vh - downwardEdge - gap - edge, above = upwardEdge - gap - edge - inset
       const anchorWidth = Math.ceil(rect.width)
       if (anchorWidth > 0 && menu.offsetWidth < anchorWidth) menu.style.minWidth = `${anchorWidth}px`
       const down = placement === "auto" && (menu.scrollHeight <= below || below >= above)
       menu.style.maxHeight = `${Math.max(0, down ? below : above)}px`
       const mw = menu.offsetWidth, mh = down ? 0 : menu.offsetHeight
       menu.style.left = `${Math.max(edge, Math.min(alignEnd ? rect.right - mw : rect.left, vw - mw - edge)) - (origin?.left ?? 0)}px`
-      menu.style.top = `${(down ? rect.bottom + gap : Math.max(inset + edge, upwardEdge - gap - mh)) - (origin?.top ?? 0)}px`
+      menu.style.top = `${(down ? downwardEdge + gap : Math.max(inset + edge, upwardEdge - gap - mh)) - (origin?.top ?? 0)}px`
     }
     let observer: ResizeObserver | null = null
     let scrollAttached = false

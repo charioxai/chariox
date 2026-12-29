@@ -21,7 +21,7 @@ export const floatingPromptStyles = `
   padding-right: calc(var(--density-pad-inline) + calc(52 * var(--px)));
 }
 .terminal-os .shell.prompt-hidden[data-hidden-has-stop="true"] .app-kernel-footer {
-  padding-right: calc(var(--density-pad-inline) + calc(122 * var(--px)));
+  padding-right: calc(var(--density-pad-inline) + calc(92 * var(--px)));
 }
 /* Narrow the top-edge resize handle's right inset so it never collides with the top-right hide chevron. */
 .terminal-os .prompt-bar .prompt-resize-handle {
@@ -95,30 +95,26 @@ export const floatingPromptStyles = `
   background: var(--paper);
   border-color: color-mix(in srgb, var(--line) 58%, var(--ink));
 }
-.terminal-os .prompt-hidden-stop {
+/* Reuse the ordinary .send-button[data-action="stop-turn"] look in the hidden corner so Stop looks identical everywhere. */
+.terminal-os .send-button.prompt-hidden-stop {
   pointer-events: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: var(--size-5);
-  height: calc(24 * var(--px));
-  padding: 0 var(--size-9);
-  border: var(--rule);
-  border-bottom: 0;
-  border-color: color-mix(in srgb, var(--ink) 28%, var(--line));
-  border-radius: var(--radius-8) var(--radius-8) 0 0;
-  background: var(--ink);
-  color: var(--paper);
-  font-weight: 500;
-  cursor: var(--cursor-pointer);
-  box-shadow: 0 -2px 8px color-mix(in srgb, var(--ink) 14%, transparent) !important;
+  width: calc(26 * var(--px));
+  height: calc(26 * var(--px));
+  margin-bottom: calc(3 * var(--px));
+  border-radius: calc(var(--px) * 7);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--ink) 16%, transparent) !important;
 }
-.terminal-os .prompt-hidden-stop .icon {
+.terminal-os .send-button.prompt-hidden-stop .icon {
   width: calc(12 * var(--px));
   height: calc(12 * var(--px));
 }
-.terminal-os .prompt-hidden-stop:hover,
-.terminal-os .prompt-hidden-stop:focus-visible {
+.terminal-os .send-button.prompt-hidden-stop:hover,
+.terminal-os .send-button.prompt-hidden-stop:focus-visible {
   opacity: 0.92;
+}
+/* Floating + menu anchors cleanly outside .prompt-box with zero border overlap. */
+.terminal-os .prompt-plus-menu[data-desktop-floating-menu="true"] {
+  margin-top: 0;
 }
 /* While hidden on desktop, detach the single PromptBar from the grid so it occupies zero layout height without display:none/inert (keeping NewRoomDialog/MachinePrompt/stop confirmation live). */
 .terminal-os .prompt-bar[data-desktop-hidden="true"] {

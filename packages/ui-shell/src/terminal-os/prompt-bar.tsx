@@ -2036,6 +2036,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const captureRegion = async (event: Event) => {
     if (!capture) return
     setPanel(null)
+    // Get the floating composer cleanly out of the way before region selection starts; addFiles re-opens it with the captured tile.
+    if (desktopHiddenRef.current && floatingOpenRef.current) flushSync(() => closeDesktopFloating(false))
     try {
       const prepared = await navigator.prompts.prepare(target)
       captureTarget.current.client = prepared ? kernelLinkClient(prepared.link) : null; captureTarget.current.attachmentId = prepared?.attachmentId ?? null
@@ -2513,9 +2515,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     {desktopHidden ? (
       <div className="prompt-hidden-corner">
         {showHiddenStop ? (
-          <button type="button" className="prompt-hidden-stop" data-action="stop-turn" data-tooltip={stopLabel} aria-label={stopLabel} aria-busy={stopTurn.stopping || undefined} disabled={targetRestarted} onClick={() => { if (!targetRestarted) stopAsked.press() }}>
+          <button type="button" className="send-button prompt-hidden-stop" data-action="stop-turn" data-tooltip={stopLabel} aria-label={stopLabel} aria-busy={stopTurn.stopping || undefined} disabled={targetRestarted} onClick={() => { if (!targetRestarted) stopAsked.press() }}>
             <Icon name="stop" />
-            <span>{stopTurn.stopping ? "Stopping…" : "Stop"}</span>
           </button>
         ) : null}
         <ActionControl action="prompt.hide"><button type="button" className="prompt-restore-toggle" data-action="show-prompt-bar" data-tooltip="Show prompt area" aria-label="Show prompt area" onClick={() => { closeDesktopFloating(); onDesktopPromptHiddenChange?.(false) }}>
@@ -2688,7 +2689,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         return <button key={draft.draftId} type="button" className="link-button" data-action="reopen-returned-draft" data-draft-id={draft.draftId} onClick={() => { sendFirstPrompt.current = false; setSheet(null); setActiveReturnedDraftId(draft.draftId); setPanel("newRoom") }}>{label}</button>
       })}</p>
     })()}
-    {panel === "plus" ? createPortal(<div ref={plusMenu} className="provider-menu prompt-plus-menu" data-prompt-owned="true" role="menu" aria-label="Add to the prompt">
+    {panel === "plus" ? createPortal(<div ref={plusMenu} className="provider-menu prompt-plus-menu" data-prompt-owned="true" data-desktop-floating-menu={desktopFloating ? "true" : undefined} role="menu" aria-label="Add to the prompt">
       <PhoneSheet opener={plus.current} back={() => setPanel(null)} deferFocus={phone.active} />
       {phone.active ? <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="hide-prompt" onClick={() => { setPanel(null); input.current?.blur(); phone.fold(true); phone.bar.current?.ownerDocument.defaultView?.requestAnimationFrame(() => phone.bar.current?.querySelector<HTMLButtonElement>(".phone-show-prompt")?.focus()) }}>Hide prompt</button> : null}
       {desktopFloating ? <>

@@ -124,6 +124,8 @@ test("row 2924 single overlay rule: every prompt-owned menu, skill picker, dicta
   assert.match(skillMenuSrc, /data-prompt-owned="true"/, "SkillPickerMenu must mark itself prompt-owned")
   assert.match(stopSrc, /data-prompt-owned="true"/, "StopConfirmationDialog must mark itself prompt-owned")
   assert.match(promptBarSrc, /className="provider-menu prompt-plus-menu" data-prompt-owned="true"/, "plusMenu must mark itself prompt-owned")
+  assert.match(promptBarSrc, /className="send-button prompt-hidden-stop" data-action="stop-turn"/, "hidden Stop button must reuse the ordinary send-button stop-turn look")
+  assert.match(floatingPromptStyles, /\.prompt-plus-menu\[data-desktop-floating-menu="true"\]/, "floating plus menu must zero its top margin for 0px border overlap")
 
   // 3. DOM check: every registered overlay stays inside while unrelated external dialogs remain outside.
   const dom = new JSDOM(`<!doctype html><html><body>
