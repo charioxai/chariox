@@ -517,3 +517,124 @@ test('row 1447: repeating events support changing or deleting this event only vs
     ['Special Sync', 'Renamed Sync'],
   );
 });
+
+test('row 1447: rebuilding a surviving original series preserves detached occurrences, deletions, and future split truncation', async (t) => {
+  const { tools } = open(t);
+  await tools.calendar_create({
+    calendarId: 'local',
+    startMs,
+    endMs,
+    title: 'Weekly Sync',
+    repeat: 'WEEKLY',
+    until: '2030-05-03',
+    timeZone: 'UTC',
+  });
+  const span = { startMs: startMs - 86400000, endMs: startMs + 40 * 86400000 };
+  const initial = tools.calendar_events(span).events;
+  assert.equal(initial.length, 5, '5 weekly occurrences created (Apr 5, 12, 19, 26, May 3)');
+
+  // 1. Detach 2nd (Apr 12) with scope: this — must receive a new non-colliding ID.
+  const originalSecondId = initial[1].id;
+  const detached = await tools.calendar_edit({
+    id: initial[1].id,
+    revision: initial[1].revision,
+    title: 'One-Off Sync',
+    scope: 'this',
+  });
+  assert.notEqual(detached.id, originalSecondId, 'detached later occurrence must get a fresh non-deterministic ID');
+
+  // 2. Delete 3rd (Apr 19) with scope: this.
+  const afterDetach = tools.calendar_events(span).events;
+  await tools.calendar_delete({ id: afterDetach[2].id, revision: afterDetach[2].revision, scope: 'this' });
+
+  // 3. Split 4th (Apr 26 + May 3) with scope: future — must truncate the earlier series before Apr 26.
+  const afterDelete = tools.calendar_events(span).events;
+  assert.deepEqual(
+    afterDelete.map((e) => e.title),
+    ['Weekly Sync', 'One-Off Sync', 'Weekly Sync', 'Weekly Sync'],
+  );
+  await tools.calendar_edit({
+    id: afterDelete[2].id,
+    revision: afterDelete[2].revision,
+    title: 'Split Tail',
+    repeat: 'WEEKLY',
+    until: '2030-05-03',
+    scope: 'future',
+  });
+
+  // 4. Rename the surviving original root (Apr 5) with scope: future without changing its dates/until.
+  const beforeRootEdit = tools.calendar_events(span).events;
+  await tools.calendar_edit({
+    id: beforeRootEdit[0].id,
+    revision: beforeRootEdit[0].revision,
+    title: 'Renamed Root',
+    scope: 'future',
+  });
+  const afterRootFutureEdit = tools.calendar_events(span).events;
+  assert.deepEqual(
+    afterRootFutureEdit.map((e) => e.title),
+    ['Renamed Root', 'One-Off Sync', 'Split Tail', 'Split Tail'],
+    'rebuilding surviving root must preserve detached One-Off Sync, keep deleted Apr 19 absent, and not overlap Split Tail',
+  );
+
+  // 5. Also verify a second series where 1st + 2nd survive before a 3rd-occurrence split, then 1st is edited with scope: all.
+  const start2 = Date.UTC(2030, 5, 3, 10);
+  await tools.calendar_create({
+    calendarId: 'local',
+    startMs: start2,
+    endMs: start2 + 3600000,
+    title: 'Standup',
+    repeat: 'WEEKLY',
+    until: '2030-06-24',
+    timeZone: 'UTC',
+  });
+  const span2 = { startMs: start2 - 86400000, endMs: start2 + 30 * 86400000 };
+  const s2 = tools.calendar_events(span2).events;
+  assert.equal(s2.length, 4);
+  await tools.calendar_edit({
+    id: s2[2].id,
+    revision: s2[2].revision,
+    title: 'Standup V2',
+    repeat: 'WEEKLY',
+    until: '2030-06-24',
+    scope: 'future',
+  });
+  const s2BeforeRoot = tools.calendar_events(span2).events;
+  await tools.calendar_edit({
+    id: s2BeforeRoot[0].id,
+    revision: s2BeforeRoot[0].revision,
+    title: 'Standup V1',
+    scope: 'all',
+  });
+  assert.deepEqual(
+    tools.calendar_events(span2).events.map((e) => e.title),
+    ['Standup V1', 'Standup V1', 'Standup V2', 'Standup V2'],
+    'editing original root after a future split updates only the truncated pre-split occurrences without overlapping the split series',
+  );
+
+  // 6. Exact non-split case: 4 weekly events -> detach 2nd (this) -> delete 3rd (this) -> rename 1st (future):
+  // 1st and 4th rename, detached 2nd keeps its one-off title, deleted 3rd stays absent.
+  const start3 = Date.UTC(2030, 7, 5, 10);
+  await tools.calendar_create({
+    calendarId: 'local',
+    startMs: start3,
+    endMs: start3 + 3600000,
+    title: 'Design Crit',
+    repeat: 'WEEKLY',
+    until: '2030-08-26',
+    timeZone: 'UTC',
+  });
+  const span3 = { startMs: start3 - 86400000, endMs: start3 + 30 * 86400000 };
+  const s3 = tools.calendar_events(span3).events;
+  assert.equal(s3.length, 4);
+  await tools.calendar_edit({ id: s3[1].id, revision: s3[1].revision, title: 'Guest Crit', scope: 'this' });
+  const s3AfterDetach = tools.calendar_events(span3).events;
+  await tools.calendar_delete({ id: s3AfterDetach[2].id, revision: s3AfterDetach[2].revision, scope: 'this' });
+  const s3BeforeRoot = tools.calendar_events(span3).events;
+  await tools.calendar_edit({ id: s3BeforeRoot[0].id, revision: s3BeforeRoot[0].revision, title: 'Updated Crit', scope: 'future' });
+  assert.deepEqual(
+    tools.calendar_events(span3).events.map((e) => e.title),
+    ['Updated Crit', 'Guest Crit', 'Updated Crit'],
+    'rebuilding surviving root without split preserves detached occurrence and keeps deleted occurrence absent',
+  );
+});

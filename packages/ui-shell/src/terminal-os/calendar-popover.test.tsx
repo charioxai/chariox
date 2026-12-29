@@ -235,3 +235,31 @@ test("row 1447: clicking an event in the popover agenda opens Calendar on that c
   assert.equal(opened[0].getMonth(), 1)
   assert.equal(opened[0].getDate(), 28)
 })
+
+test("row 1447: clicking an Upcoming agenda row opens Calendar on that event's civil day while Open Calendar stays on the selected date", async () => {
+  const opened: Date[] = []
+  render(<div className="terminal-os"><div className="shell">
+    <button>Clock</button>
+    <CalendarPopover
+      now={now}
+      loadEvents={async () => [
+        entry("Today sync", 29, 14),
+        entry("Tomorrow dentist", 30, 10),
+        { id: "offsite", title: "Offsite", startMs: Date.UTC(2028, 2, 3), endMs: Date.UTC(2028, 2, 4), allDay: true },
+      ]}
+      onDismiss={() => {}}
+      openCalendar={picked => { opened.push(picked) }}
+    />
+  </div></div>)
+  await screen.findByText("Upcoming")
+
+  fireEvent.click(await screen.findByRole("button", { name: /Tomorrow dentist/ }))
+  fireEvent.click(await screen.findByRole("button", { name: /Offsite/ }))
+  fireEvent.click(screen.getByRole("button", { name: "Open Calendar" }))
+
+  assert.equal(opened.length, 3)
+  assert.deepEqual(
+    opened.map(d => [d.getFullYear(), d.getMonth(), d.getDate()]),
+    [[2028, 2, 1], [2028, 2, 3], [2028, 1, 29]],
+  )
+})

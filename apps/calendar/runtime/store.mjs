@@ -134,6 +134,12 @@ export class Store {
     }
     return matches;
   }
+  series(seriesId) {
+    return this.db
+      .prepare('SELECT data FROM events WHERE id=? OR series=? ORDER BY start,end,id')
+      .all(seriesId, seriesId)
+      .map((row) => JSON.parse(row.data));
+  }
   removeSeries(id) {
     this.db
       .prepare('DELETE FROM pending_writes WHERE matched=? OR matched IN (SELECT id FROM events WHERE series=?)')

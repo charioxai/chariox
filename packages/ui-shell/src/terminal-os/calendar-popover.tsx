@@ -53,7 +53,7 @@ function isoWeek(date: Date) {
   return Math.ceil((((utc.getTime() - yearStart.getTime()) / 86400000) + 1) / 7)
 }
 
-const Agenda = memo(function Agenda({ events, date, onOpen }: { events: readonly CalendarEvent[]; date: Date; onOpen: () => void }) {
+const Agenda = memo(function Agenda({ events, date, onOpen }: { events: readonly CalendarEvent[]; date: Date; onOpen: (targetDate: Date) => void }) {
   const { selected, upcoming, dayStart, tomorrow } = useMemo(() => {
     const dayStart = date.getTime()
     const tomorrow = midnight(date, 1).getTime()
@@ -72,7 +72,8 @@ const Agenda = memo(function Agenda({ events, date, onOpen }: { events: readonly
   function row(event: typeof selected[number]) {
     const start = new Date(event.start)
     const time = event.allDay ? "All day" : clockTime(start)
-    return <button key={event.id} type="button" className="nav-row nav-row-primary" style={{ justifyContent: "space-between", gap: "calc(var(--px) * 8)" }} onClick={onOpen}>
+    const targetDay = event.start >= tomorrow ? midnight(start) : date
+    return <button key={event.id} type="button" className="nav-row nav-row-primary" style={{ justifyContent: "space-between", gap: "calc(var(--px) * 8)" }} onClick={() => onOpen(targetDay)}>
       <span>{event.start < dayStart ? "Ongoing" : event.start >= tomorrow ? shortDate(start) + " · " + time : time}</span>
       <span className="room-footer-value">{event.title}</span>
     </button>
@@ -221,7 +222,7 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
             </div>}
           </div>
           {result?.start !== startMs ? <div className="agent-option-row">Loading events…</div>
-            : result.events ? <Agenda events={result.events} date={date} onOpen={() => { onDismiss(); openCalendar(date) }} />
+            : result.events ? <Agenda events={result.events} date={date} onOpen={targetDay => { onDismiss(); openCalendar(targetDay) }} />
             : <div className="nav-row-primary">Events unavailable
               <NavRowButton className="nav-row-compact" onClick={() => setRetry(value => value + 1)}>Try again</NavRowButton>
             </div>}

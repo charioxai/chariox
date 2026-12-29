@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { occurrences } from './series.mjs';
+import { occurrenceDay, occurrences } from './series.mjs';
 import { Store } from './store.mjs';
 import { writeRemote } from './write.mjs';
 
@@ -14,7 +14,7 @@ function range({ startMs, endMs }) {
     throw Error('End must be after start.');
   }
 }
-function visible({ remoteId, source, operationId, ...event }) {
+function visible({ remoteId, source, operationId, exdates, ...event }) {
   return event;
 }
 
@@ -176,11 +176,22 @@ export function createCalendar({
       throw Error('Edit the first event to change the series.');
     if (action === 'edit' && scope === 'this') {
       delete event.seriesId;
+      delete event.exdates;
       event.repeat = '';
       event.until = '';
-    } else if (action === 'edit' && scope === 'future' && !event.repeat) {
-      delete event.seriesId;
-      event.until = '';
+    } else if (action === 'edit' && scope === 'future') {
+      if (!event.repeat) {
+        delete event.seriesId;
+        delete event.exdates;
+        event.until = '';
+      } else if (old?.seriesId && old.id !== old.seriesId && event.exdates?.length) {
+        const splitDay = occurrenceDay(old);
+        const kept = event.exdates.filter((d) => d > splitDay);
+        if (kept.length) event.exdates = kept;
+        else delete event.exdates;
+      }
+    } else if (action === 'edit' && !event.repeat) {
+      delete event.exdates;
     }
     if (action === 'respond' && !old.invited) throw Error('This event has no invitation.');
     if (old?.invited && action !== 'respond') throw Error('Reply to this invitation instead.');
@@ -272,10 +283,17 @@ export function createCalendar({
   }
   async function apply(action, input, confirmed, undoing = false) {
     const { calendar, event, old, scope } = prepare(action, input, confirmed);
-    const detachedRoot = action === 'edit' && scope === 'this' && old?.seriesId && old.id === old.seriesId;
+    const detachedThis = action === 'edit' && scope === 'this' && Boolean(old?.seriesId);
+    const splitFuture = action === 'edit' && scope === 'future' && Boolean(old?.seriesId) && old.id !== old.seriesId;
     const { updated, signature, recovered } = calendar.account
       ? await writeRemote(store, remote, calendar, action, event, undoing)
-      : { updated: { ...event, id: detachedRoot ? randomUUID() : (event.id ?? randomUUID()), revision: randomUUID() } };
+      : {
+          updated: {
+            ...event,
+            id: detachedThis || splitFuture ? randomUUID() : (event.id ?? randomUUID()),
+            revision: randomUUID(),
+          },
+        };
     if (recovered) {
       store.commit(() => {
         store.finishWrite(signature);
@@ -290,9 +308,35 @@ export function createCalendar({
     store.commit(() => {
       if (signature) store.finishWrite(signature);
       if (action !== 'create') {
-        if (scope === 'this') store.remove(old.id);
-        else if (scope === 'future') store.removeSeriesFrom(old.seriesId ?? old.id, old.startMs);
-        else store.removeSeries(old?.seriesId ?? event.id);
+        if (scope === 'this') {
+          const remaining = old?.seriesId ? store.series(old.seriesId).filter((e) => e.id !== old.id) : [];
+          store.remove(old.id);
+          if (remaining.length) {
+            const oldDay = occurrenceDay(old);
+            const promotedRoot = old.id === old.seriesId ? remaining[0].id : old.seriesId;
+            for (const entry of remaining) {
+              const exdates = [...new Set([...(entry.exdates ?? []), oldDay])].sort();
+              store.put({ ...entry, seriesId: promotedRoot, exdates });
+            }
+          }
+        } else if (scope === 'future') {
+          const surviving = old?.seriesId
+            ? store.series(old.seriesId).filter((e) => e.startMs < old.startMs)
+            : [];
+          store.removeSeriesFrom(old.seriesId ?? old.id, old.startMs);
+          if (surviving.length) {
+            const lastDay = occurrenceDay(surviving.at(-1));
+            for (const entry of surviving) {
+              const keptExdates = (entry.exdates ?? []).filter((d) => d <= lastDay);
+              const truncated = { ...entry, until: lastDay };
+              if (keptExdates.length) truncated.exdates = keptExdates;
+              else delete truncated.exdates;
+              store.put(truncated);
+            }
+          }
+        } else {
+          store.removeSeries(old?.seriesId ?? event.id);
+        }
       }
       for (const entry of series) store.put(entry);
       store.undo =
