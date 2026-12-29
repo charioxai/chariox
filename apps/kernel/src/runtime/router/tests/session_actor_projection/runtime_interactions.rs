@@ -59,6 +59,9 @@ async fn get_session_state_reconciles_a_stale_projection_without_app_lock_access
         )
         .await
         .expect("interaction should register");
+    // Row 2993 refuses rolling back newer `active_interactions` on an in-place update; clear the
+    // cached projection first so this regression setup still exercises stale-projection healing.
+    router.session_projection.remove(&session_id);
     router.session_projection.update(session.clone());
     assert!(
         router
@@ -298,6 +301,9 @@ async fn subscription_snapshot_includes_runtime_interaction_projection() {
         )
         .await
         .expect("interaction should register");
+    // Row 2993 refuses rolling back newer `active_interactions` on an in-place update; clear the
+    // cached projection first so this regression setup still exercises stale-projection healing.
+    router.session_projection.remove(&session_id);
     router
         .session_projection
         .update(initial_snapshot.session.clone());
