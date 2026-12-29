@@ -10595,3 +10595,71 @@ test('smooth-wheel step 1: page_wheel scroll and coasting ship small scroll pack
   assert.equal(ctrl.mirror.packetBytes(ctrl.stream), 256 * 1024, 'ordinary scroll_to keeps full 256 KiB budget');
   assert.equal(ctrl.mirror.sheetsDue(ctrl.stream), true, 'ordinary scroll_to does not defer sheetsDue');
 });
+
+test('smooth-wheel step 2: scroll custom-property style ops skip font refresh while font/content custom properties still trigger it', async () => {
+  const { opsMayNeedFontGlyphs, extractFontStyleVars } = await import('./kernel-browser-mirror2.mjs');
+
+  // Direct helper checks: stylesheet uses --element-scroll-progress only for transform,
+  // --icon-glyph for content:, --brand-font for font-family:, and --raw-glyph transitively via --alias-glyph.
+  const css = `
+    .parallax { transform: translateY(calc(280px - 560px * var(--element-scroll-progress, 0.5))); }
+    .icon::before { content: var(--icon-glyph); }
+    .heading { font-family: var(--brand-font), sans-serif; }
+    .chained { --alias-glyph: var(--raw-glyph); }
+    .chained::after { content: var(--alias-glyph); }
+  `;
+  const fontVars = extractFontStyleVars([css]);
+
+  // 1. Scroll variable NOT used by any font/content rule must NOT trigger font re-check.
+  assert.equal(
+    opsMayNeedFontGlyphs([{ op: 'attr', id: 'n10', name: 'style', value: '--element-scroll-progress: 0.4321' }], fontVars),
+    false,
+    'scroll-progress custom property must not mark fontsDirty',
+  );
+  assert.equal(
+    opsMayNeedFontGlyphs([{ op: 'attr', id: 'n10', name: 'style', value: '--element-scroll-progress: 0.5; opacity: 0.9' }], fontVars),
+    false,
+    'scroll-progress custom property alongside non-font style must not mark fontsDirty',
+  );
+
+  // 2. Custom properties used for content:, font-family:, or transitively chained MUST trigger font re-check.
+  assert.equal(
+    opsMayNeedFontGlyphs([{ op: 'attr', id: 'n11', name: 'style', value: '--icon-glyph: "★"' }], fontVars),
+    true,
+    'custom property referenced by content: var(...) must mark fontsDirty',
+  );
+  assert.equal(
+    opsMayNeedFontGlyphs([{ op: 'attr', id: 'n12', name: 'style', value: "--brand-font: 'BrandSerif'" }], fontVars),
+    true,
+    'custom property referenced by font-family: var(...) must mark fontsDirty',
+  );
+  assert.equal(
+    opsMayNeedFontGlyphs([{ op: 'attr', id: 'n13', name: 'style', value: '--raw-glyph: "★"' }], fontVars),
+    true,
+    'transitively chained custom property feeding content: var(...) must mark fontsDirty',
+  );
+  assert.equal(
+    opsMayNeedFontGlyphs([{ op: 'attr', id: 'n14', name: 'style', value: "font-family: 'SpecialFont'" }], fontVars),
+    true,
+    'direct inline font-family must mark fontsDirty',
+  );
+  assert.equal(
+    opsMayNeedFontGlyphs([{ op: 'attr', id: 'n15', name: 'style', value: 'content: "★"' }], fontVars),
+    true,
+    'direct inline content must mark fontsDirty',
+  );
+
+  // 3. End-to-end through Mirror2.register + refreshFonts on a stream that received the stylesheet.
+  const stream = {
+    id: 'sub-font', resources: new Map(), fontsDirty: false, fontsCheckedAt: 0,
+  };
+  const mirror = new Mirror2({ host: { protection: 'none', generation: 1, tabs: new Map(), scales: new Map() }, require: () => stream, streams: new Map([['sub-font', stream]]) });
+  mirror.register(stream, { ops: [{ op: 'css', id: 's1', css }], resources: [] });
+  stream.fontsDirty = false;
+
+  mirror.register(stream, { ops: [{ op: 'attr', id: 'n10', name: 'style', value: '--element-scroll-progress: 0.7777' }], resources: [] });
+  assert.equal(stream.fontsDirty, false, 'register() must keep fontsDirty false on scroll custom-property style op');
+
+  mirror.register(stream, { ops: [{ op: 'attr', id: 'n12', name: 'style', value: "--brand-font: 'Display'" }], resources: [] });
+  assert.equal(stream.fontsDirty, true, 'register() must set fontsDirty true when a font custom property changes');
+});

@@ -47,8 +47,119 @@ const NON_GLYPH_ATTRS = new Set([
   'aria-valuenow', 'aria-valuetext', 'aria-valuemin', 'aria-valuemax',
   'chariox-density', 'chariox-intrinsic', 'chariox-wheel', 'chariox-password',
 ]);
-const STYLE_GLYPH_PATTERN = /(?:^|[;\s])(?:content\s*:|--)/i;
-export function opsMayNeedFontGlyphs(ops) {
+const FONT_STYLE_PROPS = new Set(['content', 'font', 'font-family', 'font-weight', 'font-style', 'font-stretch']);
+const stripCssComments = css => css.replace(/\/\*[\s\S]*?\*\//g, ' ');
+function collectVarRefs(value, out) {
+  let quote = '', escaped = false;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    if (escaped) { escaped = false; continue; }
+    if (quote) {
+      if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if ((ch === 'v' || ch === 'V') && /^var\s*\(\s*(--[A-Za-z0-9_-]+)/i.test(value.slice(i))) {
+      const m = /^var\s*\(\s*(--[A-Za-z0-9_-]+)/i.exec(value.slice(i));
+      if (m) { out.add(m[1]); i += m[0].length - 1; }
+    }
+  }
+}
+function scanCssFontVars(css, directVars, varDeps) {
+  if (typeof css !== 'string' || (!css.includes('--') && !/content|font/i.test(css))) return false;
+  const text = stripCssComments(css);
+  let changed = false, quote = '', escaped = false, paren = 0, start = 0;
+  const flushDecl = raw => {
+    const colon = raw.indexOf(':');
+    if (colon <= 0) return;
+    const rawProp = raw.slice(0, colon).trim();
+    const prop = rawProp.toLowerCase();
+    const val = raw.slice(colon + 1);
+    if (!val.includes('--')) return;
+    if (FONT_STYLE_PROPS.has(prop)) {
+      const before = directVars.size;
+      collectVarRefs(val, directVars);
+      if (directVars.size !== before) changed = true;
+    } else if (rawProp.startsWith('--')) {
+      const refs = new Set();
+      collectVarRefs(val, refs);
+      if (refs.size) {
+        let deps = varDeps.get(rawProp);
+        if (!deps) { deps = new Set(); varDeps.set(rawProp, deps); }
+        for (const ref of refs) if (!deps.has(ref)) { deps.add(ref); changed = true; }
+      }
+    }
+  };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (escaped) { escaped = false; continue; }
+    if (quote) {
+      if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '(') { paren++; continue; }
+    if (ch === ')' && paren > 0) { paren--; continue; }
+    if (paren === 0 && (ch === ';' || ch === '{' || ch === '}')) {
+      if (ch !== '{') flushDecl(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (start < text.length) flushDecl(text.slice(start));
+  return changed;
+}
+function resolveFontStyleVars(directVars, varDeps) {
+  const resolved = new Set(directVars);
+  const stack = [...directVars];
+  while (stack.length) {
+    const name = stack.pop();
+    const deps = varDeps.get(name);
+    if (!deps) continue;
+    for (const dep of deps) {
+      if (!resolved.has(dep)) { resolved.add(dep); stack.push(dep); }
+    }
+  }
+  return resolved;
+}
+export function extractFontStyleVars(sheets) {
+  const directVars = new Set(), varDeps = new Map();
+  for (const css of sheets ?? []) scanCssFontVars(css, directVars, varDeps);
+  return resolveFontStyleVars(directVars, varDeps);
+}
+function styleMayNeedFontGlyphs(styleText, fontStyleVars = null) {
+  if (typeof styleText !== 'string' || !styleText) return false;
+  const text = stripCssComments(styleText);
+  let quote = '', escaped = false, paren = 0, start = 0;
+  const checkDecl = raw => {
+    const colon = raw.indexOf(':');
+    if (colon <= 0) return false;
+    const rawProp = raw.slice(0, colon).trim();
+    const prop = rawProp.toLowerCase();
+    if (FONT_STYLE_PROPS.has(prop)) return true;
+    if (rawProp.startsWith('--')) return Boolean(fontStyleVars?.has(rawProp));
+    return false;
+  };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (escaped) { escaped = false; continue; }
+    if (quote) {
+      if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '(') { paren++; continue; }
+    if (ch === ')' && paren > 0) { paren--; continue; }
+    if (paren === 0 && ch === ';') {
+      if (checkDecl(text.slice(start, i))) return true;
+      start = i + 1;
+    }
+  }
+  return start < text.length && checkDecl(text.slice(start));
+}
+export function opsMayNeedFontGlyphs(ops, fontStyleVars = null) {
   if (!Array.isArray(ops) || !ops.length) return false;
   for (const op of ops) {
     if (!op) continue;
@@ -65,7 +176,7 @@ export function opsMayNeedFontGlyphs(ops) {
     if (op.op === 'attr') {
       if (NON_GLYPH_ATTRS.has(op.name)) continue;
       if (op.name === 'style') {
-        if (typeof op.value === 'string' && STYLE_GLYPH_PATTERN.test(op.value)) return true;
+        if (styleMayNeedFontGlyphs(op.value, fontStyleVars)) return true;
         continue;
       }
       if (op.name === 'placeholder' || op.name === 'value') {
@@ -1191,7 +1302,7 @@ export class Mirror2 {
   }
   stream(stream) {
     this.host.timing?.(`mirror2_subscribe ${this.service.streams.size}`, timestamp());
-    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, fallback: null, frames: new Map(), frameSlots: new Map(), deferredFrames: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, pageWheelScrollAt: 0, pageWheelDeferSince: 0, scrollDirY: 0, scrollDirX: 0, lastScrollPos: null, lastElementScrollPos: new Map(), scrollRebalancePending: false, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
+    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, fallback: null, frames: new Map(), frameSlots: new Map(), deferredFrames: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, pageWheelScrollAt: 0, pageWheelDeferSince: 0, scrollDirY: 0, scrollDirX: 0, lastScrollPos: null, lastElementScrollPos: new Map(), scrollRebalancePending: false, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set(), fontStyleDirectVars: new Set(), fontStyleVarDeps: new Map(), fontStyleVars: new Set() });
     return stream;
   }
   // Closed shadow roots (owner decision: opaque regions): inspect only hosts
@@ -1648,6 +1759,7 @@ export class Mirror2 {
       stream.snapshotCopy = undefined;
       stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0; stream.pageWheelScrollAt = 0; stream.pageWheelDeferSince = 0;
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
+      stream.fontStyleDirectVars = new Set(); stream.fontStyleVarDeps = new Map(); stream.fontStyleVars = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
       stream.deferredFrames?.clear(); stream.scrollDirY = 0; stream.scrollDirX = 0; stream.lastScrollPos = null; stream.lastElementScrollPos?.clear(); stream.scrollRebalancePending = false;
@@ -1770,7 +1882,13 @@ export class Mirror2 {
         // A pruned sheet's full text follows on a quiet packet; a viewer that retains it gets it by reference now.
         const known = new Set(stream.knownSheets ?? []);
         stream.deferredSheets = [];
-        for (const op of sheetOps) if (op.full) { if (known.has(sheetDigest(op.full))) op.css = op.full; else stream.deferredSheets.push({ op: 'css', id: op.id, css: op.full, prunedFull: true }); delete op.full; }
+        const fullCssTexts = [];
+        for (const op of sheetOps) {
+          fullCssTexts.push(op.full ?? op.css);
+          if (op.full) { if (known.has(sheetDigest(op.full))) op.css = op.full; else stream.deferredSheets.push({ op: 'css', id: op.id, css: op.full, prunedFull: true }); delete op.full; }
+        }
+        this.noteFontStyleVars(stream, { cssTexts: fullCssTexts }, true);
+        this.noteFontStyleVars(stream, { nodes: [...snap.nodes, ...frames.records], ops: [...(snap.ops ?? []), ...frames.ops, ...(frames.sheetOps ?? [])] });
         // Deliver smaller pruned component stylesheets ahead of huge bundles so hydrated subtrees are styled first.
         stream.deferredSheets.sort((a, b) => a.css.length - b.css.length);
         stream.deferredAt = Date.now(); stream.fullPending = snap.full_pending ?? 0;
@@ -2033,9 +2151,11 @@ export class Mirror2 {
       else if (!reset && stream.deliveredSheets) for (const op of source?.ops ?? []) if (op.op === 'css') stream.deliveredSheets.delete(op.id);
       const deltaSheets = await this.sheetOps(world, source?.sheets, !reset, reset, reset ? null : (stream.deliveredSheets ??= new Map()));
       const newDeferred = [];
+      const deltaCssTexts = [];
       if (!reset && deltaSheets.length) {
         const known = new Set(stream.knownSheets ?? []);
         for (const op of deltaSheets) {
+          deltaCssTexts.push(op.full ?? op.css);
           if (op.full) {
             if (known.has(sheetDigest(op.full))) op.css = op.full;
             else newDeferred.push({ op: 'css', id: op.id, css: op.full, prunedFull: true });
@@ -2044,6 +2164,11 @@ export class Mirror2 {
         }
       }
       sheets = [...deltaSheets, ...(source?.childSheets ?? [])];
+      if (!reset && (deltaCssTexts.length || source?.childSheets?.length)) {
+        if (this.noteFontStyleVars(stream, { cssTexts: deltaCssTexts, ops: source?.childSheets }) && opsMayNeedFontGlyphs(source?.ops, stream.fontStyleVars)) {
+          stream.fontsDirty = true;
+        }
+      }
       // A pruned first-paint sheet's full text (and any bulk-held child stylesheets) follows without viewer input, once the page is quiet (or after 1 s).
       if (!reset && !fallback) {
         const replaced = new Set([...source.ops ?? [], ...sheets].filter(op => op.op === 'css').map(op => op.id));
@@ -2467,11 +2592,41 @@ export class Mirror2 {
   opaque(records, ids) {
     for (const record of records) if (record.foreign) { delete record.foreign; if (ids.includes(record.id)) { record.kind = 'tile'; record.reason = 'cross_origin_frame'; } }
   }
+  noteFontStyleVars(stream, source, reset = false) {
+    if (reset || !stream.fontStyleDirectVars) {
+      stream.fontStyleDirectVars = new Set();
+      stream.fontStyleVarDeps = new Map();
+      stream.fontStyleVars = new Set();
+    }
+    const directVars = stream.fontStyleDirectVars;
+    const varDeps = stream.fontStyleVarDeps ??= new Map();
+    let changed = false;
+    const scanText = css => { if (typeof css === 'string' && scanCssFontVars(css, directVars, varDeps)) changed = true; };
+    const scanRecord = r => {
+      if (!r) return;
+      if (typeof r.css === 'string') scanText(r.css);
+      if (Array.isArray(r.adopted)) for (const s of r.adopted) scanText(typeof s === 'string' ? s : s?.css);
+      if (typeof r.attrs?.style === 'string') scanText(r.attrs.style);
+    };
+    for (const css of source?.cssTexts ?? []) scanText(css);
+    for (const r of source?.nodes ?? []) scanRecord(r);
+    for (const op of source?.ops ?? []) {
+      if (!op) continue;
+      if (op.op === 'css') scanText(op.css);
+      else if (op.op === 'adopted') for (const s of op.sheets ?? []) scanText(typeof s === 'string' ? s : s?.css);
+      else if (op.op === 'children') for (const r of op.nodes ?? []) scanRecord(r);
+      else if (op.op === 'attr' && op.name === 'style') scanText(op.value);
+    }
+    for (const op of source?.childSheets ?? []) if (op?.op === 'css') scanText(op.css);
+    if (changed) stream.fontStyleVars = resolveFontStyleVars(directVars, varDeps);
+    return changed;
+  }
   // Resource bytes are kept by the renderer for the document's lifetime: a
   // same-document reset (lost base) does not send them again.
   register(stream, source) {
     for (const descriptor of source?.resources ?? []) if (!stream.resources.has(descriptor.key)) stream.resources.set(descriptor.key, { ...descriptor, state: 'new', tries: 0, sent: false });
-    if (opsMayNeedFontGlyphs(source?.ops)) stream.fontsDirty = true;
+    this.noteFontStyleVars(stream, source);
+    if (opsMayNeedFontGlyphs(source?.ops, stream.fontStyleVars)) stream.fontsDirty = true;
   }
   // A font sent as a subset follows the document: once the page shows a character the subset lacks, the face is cut again
   // and sent again under its key (the viewer styles the new bytes in place). Checked after DOM changes, at most once per
