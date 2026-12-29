@@ -121,6 +121,7 @@ export class MirrorFrames {
     await this.mirror.protectTargets(child, tab, policy, `frame:${child.frame.id}:${loaderId}:`);
     const density = this.mirror.viewerDensity(stream);
     const snap = await this.mirror.evaluate(child, `${child.ref}.snapshot(${density ? `[],${JSON.stringify({ density })}` : ''})`, false, undefined, true);
+    if (typeof snap?.document_mode === 'string') child.quirks = snap.document_mode === 'quirks';
     delete snap.full_pending; // a child frame sends its sheets whole
     await this.mirror.markClosedHosts(child, snap);
     if (holdBulk) return { ...snap, sheetOps: [], deferredRawSheets: [...(snap.sheets ?? [])] };

@@ -667,7 +667,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
             const delta = drain(true);
             if (delta.resync) { notifyResync(); return; }
             const payload = JSON.stringify({ id: String(streamId), copy: copyNumber, delta });
-            if (payload.length <= 262_144) globalThis.__charioxMirror2Push(payload);
+            if (payload.length <= 4 * 1024 * 1024) globalThis.__charioxMirror2Push(payload);
             else notifyResync();
           } catch {
             notifyResync();
@@ -1187,8 +1187,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           clearTimeout(clickFocusTimer);
           clickFocusTimer = setTimeout(moved, hold);
         };
-        listen('focusin', () => { lastInteractiveAt = performance.now(); soon(); });
-        listen('focusout', () => { lastInteractiveAt = performance.now(); soon(); });
+        listen('focusin', () => { soon(); });
+        listen('focusout', () => { soon(); });
         // A key (or a press) can turn the focused element's ring on (off) without moving the focus.
         listen('keydown', () => { lastInteractiveAt = lastInputAt = performance.now(); clickedAt = -Infinity; later(); });
         listen('pointerup', () => { lastInteractiveAt = lastInputAt = performance.now(); pressedAt = -Infinity; later(); });
@@ -4233,9 +4233,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return active === node || delegated ? active : null;
     };
-    const focus = request => { lastInputAt = performance.now(); const node = live(request.node_id); if (node.nodeType !== 1) throw new Error('mirror2 element required'); node.focus({ preventScroll: true }); if (!focusedTarget(node)) throw new Error('mirror2 focus redirected'); return true; };
+    const focus = request => { lastInteractiveAt = lastInputAt = performance.now(); const node = live(request.node_id); if (node.nodeType !== 1) throw new Error('mirror2 element required'); node.focus({ preventScroll: true }); if (!focusedTarget(node)) throw new Error('mirror2 focus redirected'); return true; };
     // Protocol 492: the viewer's focus left this control; only while it is still the live focus.
-    const blur = request => { lastInputAt = performance.now(); const node = live(request.node_id); const active = focusedTarget(node); if (!active) return false; active.blur(); return true; };
+    const blur = request => { lastInteractiveAt = lastInputAt = performance.now(); const node = live(request.node_id); const active = focusedTarget(node); if (!active) return false; active.blur(); return true; };
     // Protocol 492: control state committed by the viewer's own UI (select pick, date/color/range
     // picker, a multiple select's option). Written here; the page sees input + change.
     const PICKED = new Set('date time datetime-local month week color range'.split(' '));

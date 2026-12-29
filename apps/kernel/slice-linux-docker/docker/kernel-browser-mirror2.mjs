@@ -700,9 +700,11 @@ export class Mirror2 {
     if (!delta || delta.resync) { markResync(); return; }
     this.recordLeavingGeometry(stream, false, delta);
     const list = stream.pushedDeltas ??= [];
-    if (list.length >= 64) { markResync(); return; }
+    const payloadBytes = message.params.payload.length;
+    const bufferedBytes = list.reduce((sum, entry) => sum + (entry.bytes ?? 0), 0);
+    if (list.length >= 64 || bufferedBytes + payloadBytes > 8 * 1024 * 1024) { markResync(); return; }
     if (stream.document_id && observed && stream.document_id !== observed) this.lateChange(stream, 'new_document');
-    list.push({ copy, delta, document: observed });
+    list.push({ copy, delta, document: observed, bytes: payloadBytes });
     const wake = stream.pushWake; stream.pushWake = null; wake?.();
   }
   isLeaving(tab, world) {
@@ -1081,7 +1083,12 @@ export class Mirror2 {
     const pending = this.startSnapshot(world, policy, known, options);
     let timer;
     const late = new Promise((_, reject) => { const ms = patience(); timer = setTimeout(() => reject(Object.assign(new Error(`browser CDP method Runtime.evaluate timed out after ${ms}ms`), { code: 'browser_cdp_timeout' })), ms); });
-    try { const snap = await Promise.race([pending.promise, late]); if (world.snapshotPending === pending) world.snapshotPending = null; return snap; }
+    try {
+      const snap = await Promise.race([pending.promise, late]);
+      if (world.snapshotPending === pending) world.snapshotPending = null;
+      if (typeof snap?.document_mode === 'string') world.quirks = snap.document_mode === 'quirks';
+      return snap;
+    }
     finally { clearTimeout(timer); }
   }
   // `json`: the page returns the value as one JSON string. A large snapshot or drain crosses CDP several times faster
@@ -2869,43 +2876,85 @@ export class Mirror2 {
   // `delivered`: per-stream map of sheet id -> raw source signature already delivered in this epoch; a repeat <link> load
   // event with identical raw response bytes skips re-sanitizing, re-pruning, and re-sending the sheet.
   async sheetOps(world, sheets = [], firstPaint = false, reuseSource = firstPaint, delivered = null) {
+    if (!sheets.length) return [];
     const ops = [], reads = new Map();
     // A page may link one sheet several times (github.com: a 330 KB sheet six times). A first paint prunes it against its
     // root, so only links of the top document share a read; a later change carries the full text, the same for every root.
     // Every link sharing a read records its own delivered signature once the read emits a result.
-    const read = sheet => {
+    if (this.crossOriginSheet !== Mirror2.prototype.crossOriginSheet) {
+      const read = sheet => {
+        const priorSig = delivered?.get(sheet.id) ?? '';
+        const key = firstPaint && !sheet.top ? sheet.id : `${sheet.url}\0${sheet.text ?? ''}\0${priorSig}`;
+        if (!reads.has(key)) {
+          const delivery = delivered ? { skipSig: priorSig || null, sig: null } : null;
+          reads.set(key, {
+            delivery,
+            promise: this.crossOriginSheet(world, sheet.url, firstPaint ? sheet.id : null, reuseSource, sheet.text, delivery),
+          });
+        }
+        return reads.get(key);
+      };
+      for (let at = 0; at < sheets.length; at += 4) {
+        const batch = await Promise.all(sheets.slice(at, at + 4).map(async sheet => {
+          // An unreadable sheet keeps its last copy; an incomplete one is never published (the stream selects video).
+          const slot = read(sheet);
+          const text = await slot.promise.catch(error => { if (error?.mirrorReason === 'css_incomplete') throw error; return null; });
+          if (text === null) return [];
+          if (delivered && slot.delivery?.sig) delivered.set(sheet.id, slot.delivery.sig);
+          const [css, used] = Array.isArray(text) ? text : [text, null];
+          return [typeof used === 'string' && used.length < css.length ? { op: 'css', id: sheet.id, css: used, full: css } : { op: 'css', id: sheet.id, css }];
+        }));
+        ops.push(...batch.flat());
+      }
+      return ops;
+    }
+    const unique = [];
+    const slots = sheets.map(sheet => {
       const priorSig = delivered?.get(sheet.id) ?? '';
       const key = firstPaint && !sheet.top ? sheet.id : `${sheet.url}\0${sheet.text ?? ''}\0${priorSig}`;
-      if (!reads.has(key)) {
+      let slot = reads.get(key);
+      if (!slot) {
         const delivery = delivered ? { skipSig: priorSig || null, sig: null } : null;
-        reads.set(key, {
-          delivery,
-          promise: this.crossOriginSheet(world, sheet.url, firstPaint ? sheet.id : null, reuseSource, sheet.text, delivery),
-        });
+        slot = { sheet, delivery, prepared: null, text: null };
+        reads.set(key, slot);
+        unique.push(slot);
       }
-      return reads.get(key);
-    };
-    for (let at = 0; at < sheets.length; at += 4) {
-      const batch = await Promise.all(sheets.slice(at, at + 4).map(async sheet => {
-        // An unreadable sheet keeps its last copy; an incomplete one is never published (the stream selects video).
-        const slot = read(sheet);
-        const text = await slot.promise.catch(error => { if (error?.mirrorReason === 'css_incomplete') throw error; return null; });
-        if (text === null) return [];
-        if (delivered && slot.delivery?.sig) delivered.set(sheet.id, slot.delivery.sig);
-        const [css, used] = Array.isArray(text) ? text : [text, null];
-        return [typeof used === 'string' && used.length < css.length ? { op: 'css', id: sheet.id, css: used, full: css } : { op: 'css', id: sheet.id, css }];
+      return { sheet, slot };
+    });
+    // Read, parse, and sanitize all unique sheets off-page first (bounded I/O concurrency), then ask the page ONCE
+    // for resource keys across all sheets that actually reference URLs, image-sets, density media, or href/src selectors.
+    for (let at = 0; at < unique.length; at += 4) {
+      await Promise.all(unique.slice(at, at + 4).map(async slot => {
+        slot.prepared = await this.prepareCrossOriginSheet(world, slot.sheet.url, firstPaint ? slot.sheet.id : null, reuseSource, slot.sheet.text, slot.delivery)
+          .catch(error => { if (error?.mirrorReason === 'css_incomplete') throw error; return null; });
       }));
-      ops.push(...batch.flat());
+    }
+    const ready = unique.filter(slot => slot.prepared !== null);
+    if (ready.length) {
+      const finished = await this.finishCrossOriginSheets(world, ready.map(slot => slot.prepared), true)
+        .catch(error => { if (error?.mirrorReason === 'css_incomplete') throw error; return null; });
+      if (finished) ready.forEach((slot, i) => { slot.text = finished[i]; });
+    }
+    for (const { sheet, slot } of slots) {
+      const text = slot.text;
+      if (text === null) continue;
+      if (delivered && slot.delivery?.sig) delivered.set(sheet.id, slot.delivery.sig);
+      const [css, used] = Array.isArray(text) ? text : [text, null];
+      ops.push(typeof used === 'string' && used.length < css.length ? { op: 'css', id: sheet.id, css: used, full: css } : { op: 'css', id: sheet.id, css });
     }
     return ops;
   }
-  // Cross-origin sheets: CDP reads the text regardless of CORS; the page's
-  // CSSOM in the isolated world normalizes it, then the same sanitizer runs.
-  // A constructed sheet drops @import: imports the page already loaded are read
-  // the same way (depth-first, bounded), each under its conditions and sanitized
-  // against its own URL, after the importing sheet's leading layer statements.
-  // `inline`: an inline sheet's own text, whose imports are read here; `url` is then what its addresses are relative to.
-  async crossOriginSheet(world, url, usedBy = null, reuseSource = usedBy !== null, inline = null, delivery = null) {
+  async worldQuirks(world) {
+    if (typeof world.quirks === 'boolean') return world.quirks;
+    if (!world.quirksPromise) {
+      world.quirksPromise = this.evaluate(world, "document.compatMode === 'BackCompat'").then(
+        quirks => { world.quirks = quirks; delete world.quirksPromise; return quirks; },
+        error => { delete world.quirksPromise; throw error; },
+      );
+    }
+    return world.quirksPromise;
+  }
+  async prepareCrossOriginSheet(world, url, usedBy = null, reuseSource = usedBy !== null, inline = null, delivery = null) {
     let frameOf;
     const frames = async () => {
       if (!frameOf) {
@@ -2957,16 +3006,16 @@ export class Mirror2 {
     // A same-site navigation reads the same sheets again. Their normalized text (a lossy sheet's chunk-by-chunk
     // re-parse is most of a large sheet's cost) comes from the last document that parsed the same source under the
     // same wrapper, origin and compatibility mode; only a part not seen before parses in the page.
-    world.quirks ??= await this.evaluate(world, "document.compatMode === 'BackCompat'");
+    const quirks = await this.worldQuirks(world);
     const origin = (() => { try { return new URL(world.frame?.url ?? '').origin; } catch { return ''; } })();
-    const keys = sheets.map(sheet => createHash('sha256').update(JSON.stringify([origin, world.quirks, sheet.open, sheet.close, sheet.text])).digest('base64'));
+    const keys = sheets.map(sheet => createHash('sha256').update(JSON.stringify([origin, quirks, sheet.open, sheet.close, sheet.text])).digest('base64'));
     const deliveredSig = delivery ? `${keys.join('|')}\0${sheets.map(s => s.url).join('|')}` : null;
     if (delivery?.skipSig && delivery.skipSig === deliveredSig) return null;
     const bodies = keys.map(key => this.parsedSheets.take(key));
     const misses = sheets.flatMap(({ text, open, close }, i) => bodies[i] === undefined ? [{ i, text, open, close }] : []);
     if (misses.length) {
       const sources = misses.map(({ text, open, close }) => ({ text, open, close }));
-      const parsed = (!world.quirks && await this.parseAside(sources)) || await this.evaluate(world, `(sheets=>{${SERIALIZER}return sheets.map(s=>{let body=parse(s.text);if(s.open)body=parse(s.open+body+s.close);return body})})(${JSON.stringify(sources)})`);
+      const parsed = (!quirks && await this.parseAside(sources)) || await this.evaluate(world, `(sheets=>{${SERIALIZER}return sheets.map(s=>{let body=parse(s.text);if(s.open)body=parse(s.open+body+s.close);return body})})(${JSON.stringify(sources)})`);
       misses.forEach(({ i }, n) => { bodies[i] = parsed[n]; this.parsedSheets.put(keys[i], parsed[n]); });
     }
     // Sanitizing runs here on that text (the page's own sanitizer, shared verbatim), not in the page: only each part's url()
@@ -2993,38 +3042,84 @@ export class Mirror2 {
       return entry;
     });
     const parts = drafts.map(({ part }) => part);
-    const applyKeys = (text, keysForPart) => keysForPart?.length ? text.replace(/url\("mr:r(\d+)"\)/g, (_, n) => keysForPart[n - 1] ? `url("mr:${keysForPart[n - 1]}")` : 'none') : text;
-    // The selectors are the same with and without the resource keys, so both questions go out together. A viewer may
-    // retain a sheet that was prepared before and need no pruning: only the finished text tells, so there the question waits.
     const draft = drafts.map(({ css }) => css).join('');
-    const draftSelectors = () => {
+    const mayBeRetained = world.retainedSheets?.size && (!misses.length || world.retainedSheets.has(sheetDigest(draft)));
+    const prunes = usedBy !== null && draft.length >= FIRST_PAINT_SHEET;
+    return { drafts, parts, usedBy, mayBeRetained, prunes, delivery, deliveredSig };
+  }
+  async finishCrossOriginSheets(world, preparedList, isolateErrors = false) {
+    const partNeedsKeys = part => Boolean(part.urls.length || part.imageSets || part.densityMedia || part.values.length);
+    const neededParts = [], partRefs = [];
+    const keysByPrepared = preparedList.map(item => item.parts.map(() => []));
+    for (let i = 0; i < preparedList.length; i++) {
+      const { parts } = preparedList[i];
+      for (let j = 0; j < parts.length; j++) {
+        if (partNeedsKeys(parts[j])) { neededParts.push(parts[j]); partRefs.push([i, j]); }
+      }
+    }
+    const draftSelectors = item => {
       const all = new Set();
-      for (const entry of drafts) {
+      for (const entry of item.drafts) {
         if (!entry.rules) entry.rules = cssRules(entry.css);
         if (!entry.selectors) entry.selectors = [...ruleSelectors(entry.rules)];
         for (const selector of entry.selectors) all.add(selector);
       }
       return [...all];
     };
-    const askUsed = async () => { const selectors = draftSelectors(); return selectors.length ? { selectors, flags: await this.evaluate(world, `${world.ref}.usedSelectors(${JSON.stringify(usedBy)},${JSON.stringify(selectors)})`) } : null; };
-    const mayBeRetained = world.retainedSheets?.size && (!misses.length || world.retainedSheets.has(sheetDigest(draft)));
-    const prunes = usedBy !== null && draft.length >= FIRST_PAINT_SHEET, early = prunes && !mayBeRetained ? askUsed() : null;
-    early?.catch(() => {}); // reported where it is used
-    const resourceKeys = await this.evaluate(world, `${world.ref}.sheetKeys(${JSON.stringify(parts)})`);
-    const css = drafts.map(({ css }, i) => applyKeys(css, resourceKeys[i])).join('');
+    const askUsed = async item => {
+      const selectors = draftSelectors(item);
+      return selectors.length ? { selectors, flags: await this.evaluate(world, `${world.ref}.usedSelectors(${JSON.stringify(item.usedBy)},${JSON.stringify(selectors)})`) } : null;
+    };
+    // The selectors are the same with and without the resource keys, so both questions go out together in one gap.
+    // A viewer may retain a sheet prepared before and need no pruning: only the finished text tells, so there the question waits.
+    const earlies = preparedList.map(item => {
+      if (!item.prunes || item.mayBeRetained) return null;
+      const promise = askUsed(item);
+      promise.catch(() => {}); // reported where it is used
+      return promise;
+    });
+    if (neededParts.length) {
+      const flatKeys = await this.evaluate(world, `${world.ref}.sheetKeys(${JSON.stringify(neededParts)})`);
+      for (let n = 0; n < partRefs.length; n++) {
+        const [i, j] = partRefs[n];
+        keysByPrepared[i][j] = flatKeys?.[n] ?? [];
+      }
+    }
+    const applyKeys = (text, keysForPart) => keysForPart?.length ? text.replace(/url\("mr:r(\d+)"\)/g, (_, n) => keysForPart[n - 1] ? `url("mr:${keysForPart[n - 1]}")` : 'none') : text;
     // A first paint prunes the rules no element uses. The page answers only which selectors are in use (usedSelectors, the
     // same matcher as usedCss); the kernel keeps the rules, so the page never re-parses the sheet behind its own work.
     // Reuse each part's parsed draft rules and substitute resource keys into the smaller pruned output instead of running cssRules a second time.
-    let used = null;
-    if (prunes && !world.retainedSheets?.has(sheetDigest(css))) {
-      const { selectors, flags } = await (early ?? askUsed()) ?? {};
-      if (typeof flags === 'string' && flags.length === selectors.length) {
-        const keep = new Map(selectors.map((selector, n) => [selector, flags[n] === '1']));
-        used = drafts.map((entry, i) => applyKeys(prunedCss(entry.rules ??= cssRules(entry.css), selector => keep.get(selector)), resourceKeys[i])).join('');
+    return Promise.all(preparedList.map(async (item, i) => {
+      try {
+        const resourceKeys = keysByPrepared[i];
+        const css = item.drafts.map(({ css }, j) => applyKeys(css, resourceKeys[j])).join('');
+        let used = null;
+        if (item.prunes && !world.retainedSheets?.has(sheetDigest(css))) {
+          const { selectors, flags } = await (earlies[i] ?? askUsed(item)) ?? {};
+          if (typeof flags === 'string' && flags.length === selectors.length) {
+            const keep = new Map(selectors.map((selector, n) => [selector, flags[n] === '1']));
+            used = item.drafts.map((entry, j) => applyKeys(prunedCss(entry.rules ??= cssRules(entry.css), selector => keep.get(selector)), resourceKeys[j])).join('');
+          }
+        }
+        if (item.delivery) item.delivery.sig = item.deliveredSig;
+        return used === null ? css : [css, used];
+      } catch (error) {
+        if (!isolateErrors || error?.mirrorReason === 'css_incomplete') throw error;
+        return null;
       }
-    }
-    if (delivery) delivery.sig = deliveredSig;
-    return used === null ? css : [css, used];
+    }));
+  }
+  // Cross-origin sheets: CDP reads the text regardless of CORS; the page's
+  // CSSOM in the isolated world normalizes it, then the same sanitizer runs.
+  // A constructed sheet drops @import: imports the page already loaded are read
+  // the same way (depth-first, bounded), each under its conditions and sanitized
+  // against its own URL, after the importing sheet's leading layer statements.
+  // `inline`: an inline sheet's own text, whose imports are read here; `url` is then what its addresses are relative to.
+  async crossOriginSheet(world, url, usedBy = null, reuseSource = usedBy !== null, inline = null, delivery = null) {
+    const prepared = await this.prepareCrossOriginSheet(world, url, usedBy, reuseSource, inline, delivery);
+    if (prepared === null) return null;
+    const [result] = await this.finishCrossOriginSheets(world, [prepared]);
+    return result;
   }
   // Opaque regions as lossless stills, refreshed at most once a second until phase 3
   // binds them to video rows: a canvas or video as its own pixels; plugins, closed
