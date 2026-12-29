@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 pub type ProviderProcessRemovalResult = (
@@ -1446,6 +1448,51 @@ impl KernelRuntimeState {
         Ok(tombstone)
     }
 
+    /// Removes consumed upload-cache staging files (`~/.cache/chariox-prompt-attachments/...`)
+    /// after a prompt commits, skipping any path still referenced by a stored message.
+    pub async fn cleanup_staged_upload_cache_sources(&self, sources: Vec<std::path::PathBuf>) {
+        if sources.is_empty() {
+            return;
+        }
+        let durable = self.owned.durable_state_store.clone();
+        let history = self.owned.operational_history_store.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let roots = crate::prompt_attachment_storage::ManagedAttachmentRoots::current();
+            let mut candidates = std::collections::BTreeSet::new();
+            for source in sources {
+                if let Some(raw) = source.to_str() {
+                    if let Some(normalized) =
+                        crate::prompt_attachment_storage::normalize_managed_attachment_path(
+                            raw, &roots,
+                        )
+                    {
+                        candidates.insert(normalized);
+                    }
+                }
+            }
+            if candidates.is_empty() {
+                return;
+            }
+            let mut still_referenced = std::collections::BTreeSet::new();
+            if let Ok(paths) = durable.collect_remaining_managed_attachment_paths(&roots) {
+                still_referenced.extend(paths);
+            } else {
+                return;
+            }
+            if let Ok(paths) = history.collect_remaining_managed_attachment_paths(&roots) {
+                still_referenced.extend(paths);
+            } else {
+                return;
+            }
+            let _ = crate::prompt_attachment_storage::remove_unreferenced_managed_attachment_files(
+                &candidates,
+                &still_referenced,
+                &roots,
+            );
+        })
+        .await;
+    }
+
     async fn purge_deleted_session_storage(
         &self,
         session_id: &str,
@@ -1459,6 +1506,48 @@ impl KernelRuntimeState {
         tokio::task::spawn_blocking(move || {
             let mut remaining = Vec::new();
             let mut total_removed = 0usize;
+            let attachment_roots =
+                crate::prompt_attachment_storage::ManagedAttachmentRoots::current();
+            let mut candidate_attachments = std::collections::BTreeSet::new();
+            match durable.collect_session_managed_attachment_paths(
+                &session_id_owned,
+                &agent_ids_owned,
+                &attachment_roots,
+            ) {
+                Ok(paths) => candidate_attachments.extend(paths),
+                Err(error) => remaining.push(format!(
+                    "durable state attachment lookup ({}): {error}",
+                    durable.path().display()
+                )),
+            }
+            match history.collect_session_managed_attachment_paths(
+                &session_id_owned,
+                &agent_ids_owned,
+                &attachment_roots,
+            ) {
+                Ok(paths) => candidate_attachments.extend(paths),
+                Err(error) => remaining.push(format!(
+                    "operational history attachment lookup ({}): {error}",
+                    history.path().display()
+                )),
+            }
+            let legacy_root = config.session_history_root();
+            if legacy_root.exists() {
+                match crate::history::SessionHistoryStore::new(legacy_root.clone()).and_then(
+                    |store| {
+                        store.collect_session_managed_attachment_paths(
+                            &session_id_owned,
+                            &attachment_roots,
+                        )
+                    },
+                ) {
+                    Ok(paths) => candidate_attachments.extend(paths),
+                    Err(error) => remaining.push(format!(
+                        "legacy session transcript attachment lookup ({}): {error}",
+                        legacy_root.display()
+                    )),
+                }
+            }
             match durable.purge_deleted_session_rows(
                 &config.daemon_id,
                 &session_id_owned,
@@ -1492,7 +1581,6 @@ impl KernelRuntimeState {
                     )),
                 }
             }
-            let legacy_root = config.session_history_root();
             if legacy_root.exists() {
                 match crate::history::SessionHistoryStore::new(legacy_root.clone())
                     .and_then(|store| store.delete_session_files(&session_id_owned))
@@ -1502,6 +1590,49 @@ impl KernelRuntimeState {
                         "legacy session transcript files ({}): {error}",
                         legacy_root.display()
                     )),
+                }
+            }
+            if !candidate_attachments.is_empty() && remaining.is_empty() {
+                let mut still_referenced = std::collections::BTreeSet::new();
+                match durable.collect_remaining_managed_attachment_paths(&attachment_roots) {
+                    Ok(paths) => still_referenced.extend(paths),
+                    Err(error) => remaining.push(format!(
+                        "remaining durable state attachment check ({}): {error}",
+                        durable.path().display()
+                    )),
+                }
+                match history.collect_remaining_managed_attachment_paths(&attachment_roots) {
+                    Ok(paths) => still_referenced.extend(paths),
+                    Err(error) => remaining.push(format!(
+                        "remaining operational history attachment check ({}): {error}",
+                        history.path().display()
+                    )),
+                }
+                if legacy_root.exists() {
+                    match crate::history::SessionHistoryStore::new(legacy_root.clone()).and_then(
+                        |store| {
+                            store.collect_remaining_managed_attachment_paths(&attachment_roots)
+                        },
+                    ) {
+                        Ok(paths) => still_referenced.extend(paths),
+                        Err(error) => remaining.push(format!(
+                            "remaining legacy transcript attachment check ({}): {error}",
+                            legacy_root.display()
+                        )),
+                    }
+                }
+                if remaining.is_empty() {
+                    match crate::prompt_attachment_storage::remove_unreferenced_managed_attachment_files(
+                        &candidate_attachments,
+                        &still_referenced,
+                        &attachment_roots,
+                    ) {
+                        Ok(files) => total_removed += files,
+                        Err(failures) => remaining.push(format!(
+                            "prompt attachment files: {}",
+                            failures.join(", ")
+                        )),
+                    }
                 }
             }
             if remaining.is_empty() {

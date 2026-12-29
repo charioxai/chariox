@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! What Files on a machine never touches: the kernel's own state. Its home, config, state and logs
 //! hold keys, tokens and history, and the Vault holds the secrets; no client and no agent lists,
 //! reads or writes there through Files, however the path is spelled (links and `..` included).
@@ -8,6 +10,10 @@ use std::path::{Component, Path, PathBuf};
 pub struct StateGuard {
     protected: Vec<PathBuf>,
     vault_file: Option<PathBuf>,
+    /// Kernel-owned prompt attachment folder (`<state_dir>/chariox-terminal-prompt-attachments`).
+    /// Exact files below `<session>/<agent>/` may be read/stat'd through Files so agents can
+    /// open files attached to a message, while directory listing and writes stay refused.
+    readable_prompt_attachments: Option<PathBuf>,
 }
 
 impl StateGuard {
@@ -20,9 +26,13 @@ impl StateGuard {
         }
         protected.sort();
         protected.dedup();
+        let readable_prompt_attachments = Some(settle(
+            &crate::prompt_attachment_storage::inline_prompt_attachment_base_dir(),
+        ));
         Self {
             protected: protected.iter().map(|path| settle(path)).collect(),
             vault_file,
+            readable_prompt_attachments,
         }
     }
 
@@ -42,11 +52,45 @@ impl StateGuard {
         crate::secret::is_vault_companion(vault_name, name)
     }
 
-    /// Why `path` may not be used, or `Ok` when it lies outside the kernel's state.
+    fn is_readable_prompt_attachment_file(&self, settled: &Path) -> bool {
+        if self.vault_file.as_deref() == Some(settled) || self.is_vault_companion_path(settled) {
+            return false;
+        }
+        let Some(base) = &self.readable_prompt_attachments else {
+            return false;
+        };
+        let Ok(relative) = settled.strip_prefix(base) else {
+            return false;
+        };
+        // Require `<session>/<agent>/<file>` (or `<session>/<agent>/card-file-.../<file>`),
+        // never allowing the store root, a Room folder, an agent folder, or nested
+        // `card-file-*` directories to be listed or stat'd as directories.
+        if relative.components().count() < 3 {
+            return false;
+        }
+        !std::fs::symlink_metadata(settled).is_ok_and(|meta| meta.is_dir())
+    }
+
+    /// Why `path` may not be read/stat'd, or `Ok` when it lies outside the kernel's state
+    /// (or names an exact prompt-attachment file under `<state_dir>/chariox-terminal-prompt-attachments/<session>/<agent>/`).
     pub fn check(&self, path: &Path) -> Result<(), String> {
         let settled = settle(path);
+        if self.is_readable_prompt_attachment_file(&settled) {
+            return Ok(());
+        }
+        self.check_settled_protected(path, &settled)
+    }
+
+    /// Why `path` may not be written or deleted: every path inside the kernel's own state
+    /// or Vault is refused, including kernel-managed prompt attachments.
+    pub fn check_write(&self, path: &Path) -> Result<(), String> {
+        let settled = settle(path);
+        self.check_settled_protected(path, &settled)
+    }
+
+    fn check_settled_protected(&self, path: &Path, settled: &Path) -> Result<(), String> {
         if self.protected.iter().any(|root| settled.starts_with(root))
-            || self.is_vault_companion_path(&settled)
+            || self.is_vault_companion_path(settled)
         {
             return Err(format!(
                 "`{}` is part of this kernel's own state or Vault, which Files never lists, reads or writes",
@@ -56,10 +100,10 @@ impl StateGuard {
         Ok(())
     }
 
-    /// Why `path` may not be replaced: besides what `check` refuses, a folder that holds the
+    /// Why `path` may not be replaced: besides what `check_write` refuses, a folder that holds the
     /// kernel's state or Vault would take them along when it is set aside and removed.
     pub fn check_replace(&self, path: &Path) -> Result<(), String> {
-        self.check(path)?;
+        self.check_write(path)?;
         let settled = settle(path);
         if self.protected.iter().any(|root| root.starts_with(&settled)) {
             return Err(format!(

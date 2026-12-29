@@ -7,12 +7,19 @@
 //! Only tables that hold conversation words (or derived FTS/projection state for those
 //! deleted rows) are touched. Accounting tables such as `pending_leased_accounting`
 //! and lease/compaction IDs are never deleted here.
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use super::OperationalHistoryStore;
 use crate::error::DaemonError;
+use crate::prompt_attachment_storage::{
+    collect_managed_attachment_paths_from_json, collect_managed_attachment_paths_from_text,
+    ManagedAttachmentRoots, INLINE_PROMPT_ATTACHMENT_DIR,
+};
+use crate::provider::prompt_attachments::PROMPT_UPLOAD_CACHE_RELATIVE_DIR;
 
 const WAL_TRUNCATE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 const OPERATIONAL_SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -338,5 +345,185 @@ impl OperationalHistoryStore {
             deleted_events,
             deleted_auxiliary_rows,
         })
+    }
+
+    /// Collects exact managed prompt-attachment paths referenced by rows belonging to
+    /// `session_id` (or `agent_ids`) in `operational.db`, prior to deleting those rows.
+    pub fn collect_session_managed_attachment_paths(
+        &self,
+        session_id: &str,
+        agent_ids: &[String],
+        roots: &ManagedAttachmentRoots,
+    ) -> Result<BTreeSet<PathBuf>, DaemonError> {
+        let _public_guard = self.lock_public_history()?;
+        self.flush_public_history_appends_locked()?;
+        let connection = self.connection.lock().map_err(|error| {
+            purge_error(
+                Some(session_id),
+                "lock operational history store for attachment lookup",
+                error.to_string(),
+            )
+        })?;
+        let mut out = BTreeSet::new();
+        let read_err = |op: &'static str, error: rusqlite::Error| {
+            purge_error(Some(session_id), op, error.to_string())
+        };
+        let collect_json =
+            |sql: &str, param: &str, out: &mut BTreeSet<PathBuf>| -> Result<(), DaemonError> {
+                let mut stmt = connection
+                    .prepare(sql)
+                    .map_err(|error| read_err("prepare history attachment query", error))?;
+                let rows = stmt
+                    .query_map(
+                        rusqlite::params![
+                            param,
+                            INLINE_PROMPT_ATTACHMENT_DIR,
+                            PROMPT_UPLOAD_CACHE_RELATIVE_DIR,
+                        ],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(|error| read_err("query history attachment rows", error))?;
+                for row in rows {
+                    let blob =
+                        row.map_err(|error| read_err("read history attachment row", error))?;
+                    collect_managed_attachment_paths_from_json(&blob, roots, out);
+                }
+                Ok(())
+            };
+
+        collect_json(
+            "SELECT event_json FROM history_events
+             WHERE session_id = ?1
+               AND (instr(event_json, ?2) > 0 OR instr(event_json, ?3) > 0)",
+            session_id,
+            &mut out,
+        )?;
+        collect_json(
+            "SELECT event_json FROM history_archive_outbox
+             WHERE (event_id IN (SELECT event_id FROM history_events WHERE session_id = ?1)
+                    OR (json_valid(event_json) AND json_extract(event_json, '$.session_id') = ?1))
+               AND (instr(event_json, ?2) > 0 OR instr(event_json, ?3) > 0)",
+            session_id,
+            &mut out,
+        )?;
+        for agent_id in agent_ids {
+            collect_json(
+                "SELECT event_json FROM history_events
+                 WHERE agent_id = ?1
+                   AND (instr(event_json, ?2) > 0 OR instr(event_json, ?3) > 0)",
+                agent_id,
+                &mut out,
+            )?;
+            collect_json(
+                "SELECT event_json FROM history_archive_outbox
+                 WHERE (event_id IN (SELECT event_id FROM history_events WHERE agent_id = ?1)
+                        OR (json_valid(event_json) AND json_extract(event_json, '$.agent_id') = ?1))
+                   AND (instr(event_json, ?2) > 0 OR instr(event_json, ?3) > 0)",
+                agent_id,
+                &mut out,
+            )?;
+        }
+
+        let mut collect_briefs = |sql: &str, param: &str| -> Result<(), DaemonError> {
+            let mut stmt = connection
+                .prepare(sql)
+                .map_err(|error| read_err("prepare handoff brief attachment query", error))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![
+                        param,
+                        INLINE_PROMPT_ATTACHMENT_DIR,
+                        PROMPT_UPLOAD_CACHE_RELATIVE_DIR,
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|error| read_err("query handoff brief attachment rows", error))?;
+            for row in rows {
+                let text = row.map_err(|error| read_err("read handoff brief row", error))?;
+                collect_managed_attachment_paths_from_text(&text, roots, &mut out);
+            }
+            Ok(())
+        };
+        collect_briefs(
+            "SELECT brief FROM history_agent_handoff_briefs
+             WHERE session_id = ?1
+               AND (instr(brief, ?2) > 0 OR instr(brief, ?3) > 0)",
+            session_id,
+        )?;
+        for agent_id in agent_ids {
+            collect_briefs(
+                "SELECT brief FROM history_agent_handoff_briefs
+                 WHERE agent_id = ?1
+                   AND (instr(brief, ?2) > 0 OR instr(brief, ?3) > 0)",
+                agent_id,
+            )?;
+        }
+
+        Ok(out)
+    }
+
+    /// Collects exact managed prompt-attachment paths still referenced by ANY remaining row
+    /// in `operational.db` (other Rooms, forwarded messages, handoff briefs).
+    pub fn collect_remaining_managed_attachment_paths(
+        &self,
+        roots: &ManagedAttachmentRoots,
+    ) -> Result<BTreeSet<PathBuf>, DaemonError> {
+        let _public_guard = self.lock_public_history()?;
+        self.flush_public_history_appends_locked()?;
+        let connection = self.connection.lock().map_err(|error| {
+            purge_error(
+                None,
+                "lock operational history store for remaining attachments",
+                error.to_string(),
+            )
+        })?;
+        let mut out = BTreeSet::new();
+        let read_err =
+            |op: &'static str, error: rusqlite::Error| purge_error(None, op, error.to_string());
+        for sql in [
+            "SELECT event_json FROM history_events
+             WHERE instr(event_json, ?1) > 0 OR instr(event_json, ?2) > 0",
+            "SELECT event_json FROM history_archive_outbox
+             WHERE instr(event_json, ?1) > 0 OR instr(event_json, ?2) > 0",
+        ] {
+            let mut stmt = connection
+                .prepare(sql)
+                .map_err(|error| read_err("prepare remaining history attachment query", error))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![
+                        INLINE_PROMPT_ATTACHMENT_DIR,
+                        PROMPT_UPLOAD_CACHE_RELATIVE_DIR,
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|error| read_err("query remaining history attachments", error))?;
+            for row in rows {
+                let blob =
+                    row.map_err(|error| read_err("read remaining history attachment row", error))?;
+                collect_managed_attachment_paths_from_json(&blob, roots, &mut out);
+            }
+        }
+        let mut stmt = connection
+            .prepare(
+                "SELECT brief FROM history_agent_handoff_briefs
+                 WHERE instr(brief, ?1) > 0 OR instr(brief, ?2) > 0",
+            )
+            .map_err(|error| read_err("prepare remaining brief attachment query", error))?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![
+                    INLINE_PROMPT_ATTACHMENT_DIR,
+                    PROMPT_UPLOAD_CACHE_RELATIVE_DIR,
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|error| read_err("query remaining brief attachments", error))?;
+        for row in rows {
+            let text =
+                row.map_err(|error| read_err("read remaining brief attachment row", error))?;
+            collect_managed_attachment_paths_from_text(&text, roots, &mut out);
+        }
+        Ok(out)
     }
 }

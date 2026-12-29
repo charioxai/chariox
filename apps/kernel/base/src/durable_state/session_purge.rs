@@ -13,11 +13,17 @@
 //!   requires positive proof via a durable `session.deleted` mark (compaction in
 //!   `durable_state.rs::write_entity_checkpoint` never deletes `session.deleted`).
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use super::{DurableKernelStateStore, DurableWriteOperation};
 use crate::error::DaemonError;
+use crate::prompt_attachment_storage::{
+    collect_managed_attachment_paths_from_json, ManagedAttachmentRoots,
+    INLINE_PROMPT_ATTACHMENT_DIR,
+};
+use crate::provider::prompt_attachments::PROMPT_UPLOAD_CACHE_RELATIVE_DIR;
 use crate::session::RuntimeSession;
 
 fn table_exists(tx: &Transaction<'_>, name: &str) -> rusqlite::Result<bool> {
@@ -664,5 +670,208 @@ impl DurableKernelStateStore {
                 agent_ids: agent_ids.to_vec(),
             })?;
         Ok(count as usize)
+    }
+
+    /// Collects exact managed prompt-attachment paths referenced by rows belonging to
+    /// `session_id` (or `agent_ids`) in `state.db`, prior to deleting those rows.
+    pub fn collect_session_managed_attachment_paths(
+        &self,
+        session_id: &str,
+        agent_ids: &[String],
+        roots: &ManagedAttachmentRoots,
+    ) -> Result<BTreeSet<PathBuf>, DaemonError> {
+        let connection = self.lock_connection("durable_state.collect_session_attachments")?;
+        let read_err = |error: rusqlite::Error| DaemonError::LocalTransport {
+            operation: "durable_state.collect_session_attachments",
+            message: error.to_string(),
+        };
+        let mut all_agents: BTreeSet<String> = agent_ids.iter().cloned().collect();
+        for table in ["agent_tasks", "agent_inbox"] {
+            if connection_table_exists(&connection, table).map_err(read_err)? {
+                let mut stmt = connection
+                    .prepare(&format!(
+                        "SELECT DISTINCT agent_id FROM {table} WHERE room_id = ?1"
+                    ))
+                    .map_err(read_err)?;
+                let rows = stmt
+                    .query_map([session_id], |row| row.get::<_, String>(0))
+                    .map_err(read_err)?;
+                for row in rows {
+                    all_agents.insert(row.map_err(read_err)?);
+                }
+            }
+        }
+        let mut out = BTreeSet::new();
+        let collect_param =
+            |sql: &str, param: &str, out: &mut BTreeSet<PathBuf>| -> Result<(), DaemonError> {
+                let mut stmt = connection.prepare(sql).map_err(read_err)?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            param,
+                            INLINE_PROMPT_ATTACHMENT_DIR,
+                            PROMPT_UPLOAD_CACHE_RELATIVE_DIR,
+                        ],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(read_err)?;
+                for row in rows {
+                    let blob = row.map_err(read_err)?;
+                    collect_managed_attachment_paths_from_json(&blob, roots, out);
+                }
+                Ok(())
+            };
+
+        collect_param(
+            "SELECT payload_json FROM durable_state_events
+             WHERE subject_id = ?1
+               AND (instr(payload_json, ?2) > 0 OR instr(payload_json, ?3) > 0)",
+            session_id,
+            &mut out,
+        )?;
+        for agent_id in &all_agents {
+            collect_param(
+                "SELECT payload_json FROM durable_state_events
+                 WHERE subject_id = ?1 AND kind LIKE 'agent.%'
+                   AND (instr(payload_json, ?2) > 0 OR instr(payload_json, ?3) > 0)",
+                agent_id,
+                &mut out,
+            )?;
+        }
+        for table in [
+            "durable_state_owner_checkpoint_entities",
+            "durable_state_checkpoint_entities",
+        ] {
+            if connection_table_exists(&connection, table).map_err(read_err)? {
+                collect_param(
+                    &format!(
+                        "SELECT payload_json FROM {table}
+                         WHERE ((entity_kind = 'sessions' AND entity_id = ?1)
+                                OR (entity_kind IN ('agents', 'held_ended_turns')
+                                    AND json_valid(payload_json)
+                                    AND json_extract(payload_json, '$.session_id') = ?1))
+                           AND (instr(payload_json, ?2) > 0 OR instr(payload_json, ?3) > 0)"
+                    ),
+                    session_id,
+                    &mut out,
+                )?;
+                for agent_id in &all_agents {
+                    collect_param(
+                        &format!(
+                            "SELECT payload_json FROM {table}
+                             WHERE entity_kind = 'agents' AND entity_id = ?1
+                               AND (instr(payload_json, ?2) > 0 OR instr(payload_json, ?3) > 0)"
+                        ),
+                        agent_id,
+                        &mut out,
+                    )?;
+                }
+            }
+        }
+        for table in ["agent_tasks", "agent_inbox"] {
+            if connection_table_exists(&connection, table).map_err(read_err)? {
+                collect_param(
+                    &format!(
+                        "SELECT payload FROM {table}
+                         WHERE room_id = ?1
+                           AND (instr(payload, ?2) > 0 OR instr(payload, ?3) > 0)"
+                    ),
+                    session_id,
+                    &mut out,
+                )?;
+            }
+        }
+        if connection_table_exists(&connection, "durable_state_snapshots").map_err(read_err)? {
+            let mut stmt = connection
+                .prepare(
+                    "SELECT payload_json FROM durable_state_snapshots
+                     WHERE instr(payload_json, ?1) > 0
+                       AND (instr(payload_json, ?2) > 0 OR instr(payload_json, ?3) > 0)",
+                )
+                .map_err(read_err)?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        session_id,
+                        INLINE_PROMPT_ATTACHMENT_DIR,
+                        PROMPT_UPLOAD_CACHE_RELATIVE_DIR,
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(read_err)?;
+            for row in rows {
+                let blob = row.map_err(read_err)?;
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&blob) {
+                    if let Some(obj) = value.as_object() {
+                        for (key, id_field) in [
+                            ("sessions", "id"),
+                            ("agents", "session_id"),
+                            ("held_ended_turns", "session_id"),
+                        ] {
+                            if let Some(arr) = obj.get(key).and_then(serde_json::Value::as_array) {
+                                for item in arr {
+                                    if item.get(id_field).and_then(serde_json::Value::as_str)
+                                        == Some(session_id)
+                                    {
+                                        if let Ok(item_json) = serde_json::to_string(item) {
+                                            collect_managed_attachment_paths_from_json(
+                                                &item_json, roots, &mut out,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Collects exact managed prompt-attachment paths still referenced by ANY remaining row
+    /// in `state.db` (other Rooms, active/queued prompts, checkpoints, inbox messages).
+    pub fn collect_remaining_managed_attachment_paths(
+        &self,
+        roots: &ManagedAttachmentRoots,
+    ) -> Result<BTreeSet<PathBuf>, DaemonError> {
+        let connection = self.lock_connection("durable_state.collect_remaining_attachments")?;
+        let read_err = |error: rusqlite::Error| DaemonError::LocalTransport {
+            operation: "durable_state.collect_remaining_attachments",
+            message: error.to_string(),
+        };
+        let mut out = BTreeSet::new();
+        for (table, column) in [
+            ("durable_state_events", "payload_json"),
+            ("durable_state_owner_checkpoint_entities", "payload_json"),
+            ("durable_state_checkpoint_entities", "payload_json"),
+            ("durable_state_snapshots", "payload_json"),
+            ("agent_tasks", "payload"),
+            ("agent_inbox", "payload"),
+        ] {
+            if !connection_table_exists(&connection, table).map_err(read_err)? {
+                continue;
+            }
+            let mut stmt = connection
+                .prepare(&format!(
+                    "SELECT {column} FROM {table}
+                     WHERE instr({column}, ?1) > 0 OR instr({column}, ?2) > 0"
+                ))
+                .map_err(read_err)?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        INLINE_PROMPT_ATTACHMENT_DIR,
+                        PROMPT_UPLOAD_CACHE_RELATIVE_DIR,
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(read_err)?;
+            for row in rows {
+                let blob = row.map_err(read_err)?;
+                collect_managed_attachment_paths_from_json(&blob, roots, &mut out);
+            }
+        }
+        Ok(out)
     }
 }

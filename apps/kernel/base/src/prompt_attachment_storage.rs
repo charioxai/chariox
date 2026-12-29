@@ -1,0 +1,1192 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Kernel-owned prompt attachment storage and exact-path lifecycle cleanup (Rows 2475 & 3042).
+//!
+//! Every kernel stores prompt attachments under its own state directory
+//! (`<default_state_dir>/chariox-terminal-prompt-attachments/<session>/<agent>/`) with
+//! user-private permissions (`0700` directories, `0600` files on Unix), never in a
+//! shared `/tmp` directory. Pre-change files that already sit in the legacy shared
+//! folder stay where they are and remain readable; they are removed only when the
+//! conversation naming them is explicitly deleted and no other stored message still
+//! references them.
+//!
+//! Removal is always by exact stored file path — never a directory sweep and never by age.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use base64::Engine as _;
+
+use crate::error::DaemonError;
+use crate::provider::prompt_attachments::{
+    prompt_upload_cache_root, resolve_local_attachment_path, PROMPT_UPLOAD_CACHE_RELATIVE_DIR,
+};
+use crate::session::PromptAttachment;
+
+pub const INLINE_PROMPT_ATTACHMENT_DIR: &str = "chariox-terminal-prompt-attachments";
+
+static NEXT_STAGED_ATTACHMENT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Result of materializing/staging a prompt's attachments.
+#[derive(Debug, Clone)]
+pub struct MaterializedPromptAttachments {
+    pub attachments: Vec<PromptAttachment>,
+    /// Files newly created inside `<state_dir>/chariox-terminal-prompt-attachments/...`
+    /// during this batch; removed immediately if prompt admission fails before commit.
+    pub created_files: Vec<PathBuf>,
+    /// Original files inside `~/.cache/chariox-prompt-attachments/...` staged into the
+    /// kernel state folder during this batch; unlinked after commit when unreferenced.
+    pub staged_upload_cache_sources: Vec<PathBuf>,
+}
+
+/// Drops newly created attachment files if prompt admission fails or is cancelled
+/// before the prompt is stored.
+#[derive(Debug, Default)]
+pub struct StagedPromptAttachmentGuard {
+    created_files: Vec<PathBuf>,
+    committed: bool,
+}
+
+impl StagedPromptAttachmentGuard {
+    pub fn new(created_files: Vec<PathBuf>) -> Self {
+        Self {
+            created_files,
+            committed: false,
+        }
+    }
+
+    pub fn push(&mut self, path: PathBuf) {
+        self.created_files.push(path);
+    }
+
+    pub fn commit(&mut self) {
+        self.committed = true;
+    }
+
+    fn take_created(&mut self) -> Vec<PathBuf> {
+        self.committed = true;
+        std::mem::take(&mut self.created_files)
+    }
+}
+
+impl Drop for StagedPromptAttachmentGuard {
+    fn drop(&mut self) {
+        if self.committed || self.created_files.is_empty() {
+            return;
+        }
+        let base = inline_prompt_attachment_base_dir();
+        for path in &self.created_files {
+            if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()) {
+                let _ = fs::remove_file(path);
+                prune_empty_ancestors_below(path, &base, 3);
+            }
+        }
+    }
+}
+
+/// The three managed attachment roots checked for exact-path deletion on Room delete:
+/// 1. `<default_state_dir>/chariox-terminal-prompt-attachments` (current kernel-owned store)
+/// 2. `<temp_dir>/chariox-terminal-prompt-attachments` (prior shared temp store; read/delete-by-name only)
+/// 3. `<home>/.cache/chariox-prompt-attachments` (browser upload staging cache)
+#[derive(Debug, Clone)]
+pub struct ManagedAttachmentRoots {
+    pub state_inline_root: PathBuf,
+    pub shared_temp_inline_root: PathBuf,
+    pub upload_cache_root: Option<PathBuf>,
+}
+
+impl ManagedAttachmentRoots {
+    pub fn current() -> Self {
+        Self {
+            state_inline_root: inline_prompt_attachment_base_dir(),
+            shared_temp_inline_root: shared_temp_prompt_attachment_base_dir(),
+            upload_cache_root: prompt_upload_cache_root(),
+        }
+    }
+
+    pub fn new(
+        state_inline_root: PathBuf,
+        shared_temp_inline_root: PathBuf,
+        upload_cache_root: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            state_inline_root,
+            shared_temp_inline_root,
+            upload_cache_root,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManagedStoreKind {
+    StateInline,
+    SharedTempInline,
+    UploadCache,
+}
+
+impl ManagedStoreKind {
+    fn min_relative_components(self) -> usize {
+        match self {
+            // `<session>/<agent>/<file>` (or `<session>/<agent>/card-file-.../<file>`)
+            Self::StateInline | Self::SharedTempInline => 3,
+            // `<upload-uuid>/<file>` (or `<file>`)
+            Self::UploadCache => 1,
+        }
+    }
+
+    fn max_empty_ancestors_to_prune(self) -> usize {
+        match self {
+            // `<card-file-*>` / `<agent>` / `<session>`
+            Self::StateInline | Self::SharedTempInline => 3,
+            // `<upload-uuid>`
+            Self::UploadCache => 1,
+        }
+    }
+}
+
+/// Kernel-owned base directory for prompt attachments: `<default_state_dir>/chariox-terminal-prompt-attachments`.
+pub fn inline_prompt_attachment_base_dir() -> PathBuf {
+    crate::config::default_state_dir().join(INLINE_PROMPT_ATTACHMENT_DIR)
+}
+
+/// Prior shared temp directory (`<temp_dir>/chariox-terminal-prompt-attachments`).
+/// Never created or written to by new code; used only so pre-existing files remain
+/// openable and are removed by exact name when their conversation is deleted.
+pub fn shared_temp_prompt_attachment_base_dir() -> PathBuf {
+    std::env::temp_dir().join(INLINE_PROMPT_ATTACHMENT_DIR)
+}
+
+pub fn inline_prompt_attachment_root_in(base: &Path, session_id: &str, agent_id: &str) -> PathBuf {
+    base.join(sanitize_path_component(session_id))
+        .join(sanitize_path_component(agent_id))
+}
+
+pub fn inline_prompt_attachment_root(session_id: &str, agent_id: &str) -> PathBuf {
+    inline_prompt_attachment_root_in(&inline_prompt_attachment_base_dir(), session_id, agent_id)
+}
+
+/// Returns the pre-existing `<temp_dir>/chariox-terminal-prompt-attachments/<session>/<agent>`
+/// folder ONLY if it already exists on disk, traverses no symlinks, and is owned by the
+/// current kernel user. Never creates directories and never fails when another user owns
+/// the shared temp directory.
+pub fn existing_owned_shared_temp_prompt_attachment_root(
+    session_id: &str,
+    agent_id: &str,
+) -> Option<PathBuf> {
+    let base = shared_temp_prompt_attachment_base_dir();
+    let session = base.join(sanitize_path_component(session_id));
+    let agent = session.join(sanitize_path_component(agent_id));
+    for dir in [&base, &session, &agent] {
+        let meta = fs::symlink_metadata(dir).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let euid = unsafe { libc::geteuid() };
+            if meta.uid() != euid {
+                return None;
+            }
+        }
+    }
+    let expected = fs::canonicalize(&base)
+        .ok()?
+        .join(sanitize_path_component(session_id))
+        .join(sanitize_path_component(agent_id));
+    let canonical = fs::canonicalize(&agent).ok()?;
+    (canonical == expected).then_some(agent)
+}
+
+pub fn ensure_inline_prompt_attachment_root(
+    session_id: &str,
+    agent_id: &str,
+) -> std::io::Result<PathBuf> {
+    let state_dir = crate::config::default_state_dir();
+    ensure_state_dir_exists(&state_dir)?;
+    let base = state_dir.join(INLINE_PROMPT_ATTACHMENT_DIR);
+    let session = base.join(sanitize_path_component(session_id));
+    let agent = session.join(sanitize_path_component(agent_id));
+    for path in [&base, &session, &agent] {
+        crate::agent_temp::ensure_private_directory(path)?;
+    }
+    Ok(agent)
+}
+
+fn ensure_state_dir_exists(state_dir: &Path) -> std::io::Result<()> {
+    if state_dir.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = state_dir.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        match fs::DirBuilder::new().mode(0o700).create(state_dir) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(state_dir)
+    }
+}
+
+pub fn materialize_inline_prompt_attachments(
+    session_id: &str,
+    agent_id: &str,
+    attachments: Vec<PromptAttachment>,
+) -> Result<Vec<PromptAttachment>, DaemonError> {
+    Ok(
+        materialize_inline_prompt_attachments_tracked(session_id, agent_id, attachments)?
+            .attachments,
+    )
+}
+
+pub fn materialize_inline_prompt_attachments_tracked(
+    session_id: &str,
+    agent_id: &str,
+    attachments: Vec<PromptAttachment>,
+) -> Result<MaterializedPromptAttachments, DaemonError> {
+    let upload_cache_root = prompt_upload_cache_root();
+    materialize_prompt_attachments_tracked_with_upload_cache_root(
+        session_id,
+        agent_id,
+        attachments,
+        upload_cache_root.as_deref(),
+    )
+}
+
+pub fn materialize_prompt_attachments_with_upload_cache_root(
+    session_id: &str,
+    agent_id: &str,
+    attachments: Vec<PromptAttachment>,
+    upload_cache_root: Option<&Path>,
+) -> Result<Vec<PromptAttachment>, DaemonError> {
+    Ok(
+        materialize_prompt_attachments_tracked_with_upload_cache_root(
+            session_id,
+            agent_id,
+            attachments,
+            upload_cache_root,
+        )?
+        .attachments,
+    )
+}
+
+pub fn materialize_prompt_attachments_tracked_with_upload_cache_root(
+    session_id: &str,
+    agent_id: &str,
+    attachments: Vec<PromptAttachment>,
+    upload_cache_root: Option<&Path>,
+) -> Result<MaterializedPromptAttachments, DaemonError> {
+    let mut created_guard = StagedPromptAttachmentGuard::default();
+    let mut staged_upload_cache_sources = Vec::new();
+    let mut out = Vec::with_capacity(attachments.len());
+
+    for (index, attachment) in attachments.into_iter().enumerate() {
+        if crate::prompt_notes::is_note(&attachment) {
+            out.push(attachment);
+            continue;
+        }
+        let Some(contents_base64) = attachment.contents_base64() else {
+            if let Some(cache_root) = upload_cache_root {
+                if let Some((staged, dest, source)) = stage_uploaded_prompt_attachment_from_root(
+                    session_id,
+                    agent_id,
+                    index,
+                    &attachment,
+                    cache_root,
+                )? {
+                    created_guard.push(dest);
+                    staged_upload_cache_sources.push(source);
+                    out.push(staged);
+                    continue;
+                }
+            }
+            out.push(attachment);
+            continue;
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(contents_base64)
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "decode inline prompt attachment",
+                message: error.to_string(),
+            })?;
+        let filename = attachment
+            .filename()
+            .map(sanitize_attachment_filename)
+            .unwrap_or_else(|| format!("attachment-{index}"));
+        let root = ensure_inline_prompt_attachment_root(session_id, agent_id).map_err(|error| {
+            DaemonError::LocalTransport {
+                operation: "create inline prompt attachment directory",
+                message: error.to_string(),
+            }
+        })?;
+        let now_ms = crate::session::unix_epoch_ms();
+        let path = write_private_inline_file(&root, now_ms, index, &filename, &bytes).map_err(
+            |error| DaemonError::LocalTransport {
+                operation: "write inline prompt attachment",
+                message: error.to_string(),
+            },
+        )?;
+        created_guard.push(path.clone());
+        out.push(PromptAttachment::new(
+            format!("file://{}", path.display()),
+            attachment.mime().to_string(),
+            Some(filename),
+        ));
+    }
+
+    Ok(MaterializedPromptAttachments {
+        attachments: out,
+        created_files: created_guard.take_created(),
+        staged_upload_cache_sources,
+    })
+}
+
+fn write_private_inline_file(
+    root: &Path,
+    now_ms: u64,
+    index: usize,
+    filename: &str,
+    bytes: &[u8],
+) -> std::io::Result<PathBuf> {
+    let primary = root.join(format!("{now_ms}-{index}-{filename}"));
+    match write_new_private_file(&primary, bytes) {
+        Ok(()) => Ok(primary),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let seq = NEXT_STAGED_ATTACHMENT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let unique = root.join(format!("{now_ms}-{index}-{seq}-{filename}"));
+            write_new_private_file(&unique, bytes)?;
+            Ok(unique)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_new_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut open = fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open.mode(0o600);
+    }
+    let mut file = open.open(path)?;
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn stage_uploaded_prompt_attachment_from_root(
+    session_id: &str,
+    agent_id: &str,
+    index: usize,
+    attachment: &PromptAttachment,
+    upload_cache_root: &Path,
+) -> Result<Option<(PromptAttachment, PathBuf, PathBuf)>, DaemonError> {
+    let Some(local_path) = resolve_local_attachment_path(attachment.url()) else {
+        return Ok(None);
+    };
+    let Ok(canonical_cache_root) = fs::canonicalize(upload_cache_root) else {
+        return Ok(None);
+    };
+    if !canonical_cache_root.is_dir() {
+        return Ok(None);
+    }
+    let source = Path::new(&local_path);
+    let Ok(source_meta) = fs::symlink_metadata(source) else {
+        return Ok(None);
+    };
+    if source_meta.file_type().is_symlink() {
+        if source.starts_with(upload_cache_root) || source.starts_with(&canonical_cache_root) {
+            return Err(DaemonError::LocalTransport {
+                operation: "stage uploaded prompt attachment",
+                message: "symlinked uploaded prompt attachments are not permitted".to_string(),
+            });
+        }
+        return Ok(None);
+    }
+    if !source_meta.is_file() {
+        return Ok(None);
+    }
+    let Ok(canonical_source) = fs::canonicalize(source) else {
+        return Ok(None);
+    };
+    if !canonical_source.starts_with(&canonical_cache_root)
+        || canonical_source == canonical_cache_root
+        || !canonical_source.is_file()
+    {
+        return Ok(None);
+    }
+    let filename = attachment
+        .filename()
+        .or_else(|| canonical_source.file_name().and_then(|name| name.to_str()))
+        .map(sanitize_attachment_filename)
+        .unwrap_or_else(|| format!("attachment-{index}"));
+    let root = ensure_inline_prompt_attachment_root(session_id, agent_id).map_err(|error| {
+        DaemonError::LocalTransport {
+            operation: "create inline prompt attachment directory",
+            message: error.to_string(),
+        }
+    })?;
+    let seq = NEXT_STAGED_ATTACHMENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dest = root.join(format!(
+        "{}-{}-{}-{}",
+        crate::session::unix_epoch_ms(),
+        index,
+        seq,
+        filename
+    ));
+    stage_private_file(&canonical_source, &dest).map_err(|error| DaemonError::LocalTransport {
+        operation: "stage uploaded prompt attachment",
+        message: error.to_string(),
+    })?;
+    Ok(Some((
+        PromptAttachment::new(
+            format!("file://{}", dest.display()),
+            attachment.mime().to_string(),
+            Some(filename),
+        ),
+        dest,
+        canonical_source,
+    )))
+}
+
+fn stage_private_file(source: &Path, dest: &Path) -> std::io::Result<()> {
+    if fs::hard_link(source, dest).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o600));
+        }
+        return Ok(());
+    }
+    let mut reader = fs::File::open(source)?;
+    let mut open = fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open.mode(0o600);
+    }
+    let mut writer = open.open(dest)?;
+    if let Err(error) = std::io::copy(&mut reader, &mut writer) {
+        drop(writer);
+        let _ = fs::remove_file(dest);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Removes an abandoned empty upload UUID folder directly under `~/.cache/chariox-prompt-attachments`
+/// when a partial upload is discarded on cancel or failure. Never sweeps or descends.
+pub fn prune_empty_upload_cache_dir_if_inside(staging_path: &Path) {
+    let Some(upload_cache_root) = prompt_upload_cache_root() else {
+        return;
+    };
+    let Some(parent) = staging_path.parent() else {
+        return;
+    };
+    let roots = [
+        Some(upload_cache_root.clone()),
+        fs::canonicalize(&upload_cache_root).ok(),
+    ];
+    let normalized_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    for root in roots.into_iter().flatten() {
+        if let Ok(rel) = normalized_parent.strip_prefix(&root) {
+            if rel.components().count() == 1 {
+                let _ = fs::remove_dir(parent);
+                break;
+            }
+        }
+    }
+}
+
+/// Fast SQL/text substring predicate: true when `blob` might mention either managed attachment store.
+pub fn json_may_reference_managed_attachment(blob: &str) -> bool {
+    blob.contains(INLINE_PROMPT_ATTACHMENT_DIR) || blob.contains(PROMPT_UPLOAD_CACHE_RELATIVE_DIR)
+}
+
+/// Extracts exact normalized managed attachment paths from a serialized JSON payload
+/// (history entries, durable prompt state, checkpoints, agent inbox messages, and
+/// interaction delivered files).
+pub fn collect_managed_attachment_paths_from_json(
+    json: &str,
+    roots: &ManagedAttachmentRoots,
+    out: &mut BTreeSet<PathBuf>,
+) {
+    if !json_may_reference_managed_attachment(json) {
+        return;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return;
+    };
+    collect_paths_from_json_value(&value, roots, out, 0);
+}
+
+fn collect_paths_from_json_value(
+    value: &serde_json::Value,
+    roots: &ManagedAttachmentRoots,
+    out: &mut BTreeSet<PathBuf>,
+    depth: usize,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                if matches!(key.as_str(), "url" | "path") {
+                    if let Some(raw) = child.as_str() {
+                        if let Some(path) = normalize_managed_attachment_path(raw, roots) {
+                            out.insert(path);
+                        }
+                    }
+                } else {
+                    collect_paths_from_json_value(child, roots, out, depth);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_paths_from_json_value(item, roots, out, depth);
+            }
+        }
+        serde_json::Value::String(text) if depth < 4 => {
+            let trimmed = text.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && json_may_reference_managed_attachment(trimmed)
+            {
+                if let Ok(nested) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    collect_paths_from_json_value(&nested, roots, out, depth + 1);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extracts exact managed attachment paths from structured handoff brief lines
+/// (`Attachment: <name> (<mime>, <bytes> bytes) at <path>`).
+pub fn collect_managed_attachment_paths_from_text(
+    text: &str,
+    roots: &ManagedAttachmentRoots,
+    out: &mut BTreeSet<PathBuf>,
+) {
+    if !json_may_reference_managed_attachment(text) {
+        return;
+    }
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("Attachment:") {
+            continue;
+        }
+        if let Some((_, raw_location)) = trimmed.rsplit_once(" at ") {
+            if let Some(path) = normalize_managed_attachment_path(raw_location.trim(), roots) {
+                out.insert(path);
+            }
+        }
+    }
+}
+
+/// Normalizes a `file://` URL or absolute path into a canonical-parent path ONLY when it
+/// lies strictly inside one of the three managed attachment stores.
+pub fn normalize_managed_attachment_path(
+    raw: &str,
+    roots: &ManagedAttachmentRoots,
+) -> Option<PathBuf> {
+    let local = resolve_local_attachment_path(raw)?;
+    let path = PathBuf::from(local);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return None;
+    }
+    let normalized = normalize_existing_ancestors(&path);
+    classify_managed_attachment_path(&normalized, roots).map(|_| normalized)
+}
+
+fn normalize_existing_ancestors(path: &Path) -> PathBuf {
+    let Some(file_name) = path.file_name() else {
+        return clean_lexical(path);
+    };
+    let mut suffix = vec![file_name.to_os_string()];
+    let mut cursor = path.parent();
+    while let Some(dir) = cursor {
+        if let Ok(real) = fs::canonicalize(dir) {
+            let mut result = real;
+            for part in suffix.into_iter().rev() {
+                result.push(part);
+            }
+            return result;
+        }
+        if let Some(name) = dir.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        cursor = dir.parent();
+    }
+    clean_lexical(path)
+}
+
+fn clean_lexical(path: &Path) -> PathBuf {
+    let mut cleaned = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            other => cleaned.push(other),
+        }
+    }
+    cleaned
+}
+
+fn classify_managed_attachment_path(
+    normalized: &Path,
+    roots: &ManagedAttachmentRoots,
+) -> Option<(ManagedStoreKind, PathBuf)> {
+    let candidates: [(ManagedStoreKind, Option<&Path>); 3] = [
+        (
+            ManagedStoreKind::StateInline,
+            Some(roots.state_inline_root.as_path()),
+        ),
+        (
+            ManagedStoreKind::SharedTempInline,
+            Some(roots.shared_temp_inline_root.as_path()),
+        ),
+        (
+            ManagedStoreKind::UploadCache,
+            roots.upload_cache_root.as_deref(),
+        ),
+    ];
+    for (kind, maybe_root) in candidates {
+        let Some(root) = maybe_root else {
+            continue;
+        };
+        let canonical_root = normalize_root_for_match(root);
+        for candidate_root in [canonical_root, clean_lexical(root)] {
+            if let Ok(rel) = normalized.strip_prefix(&candidate_root) {
+                if rel.components().count() >= kind.min_relative_components() {
+                    return Some((kind, candidate_root));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn normalize_root_for_match(root: &Path) -> PathBuf {
+    if let Ok(real) = fs::canonicalize(root) {
+        return real;
+    }
+    normalize_existing_ancestors(root)
+}
+
+/// Deletes ONLY the exact files in `candidates` that are NOT in `still_referenced` and
+/// lie strictly inside one of the three managed attachment stores.
+///
+/// - Never scans directories or removes unknown files.
+/// - Never follows symlinks or deletes directories as files.
+/// - On Unix, never removes a file owned by another user.
+/// - Removes immediate parent folders below the store root only when now empty.
+pub fn remove_unreferenced_managed_attachment_files(
+    candidates: &BTreeSet<PathBuf>,
+    still_referenced: &BTreeSet<PathBuf>,
+    roots: &ManagedAttachmentRoots,
+) -> Result<usize, Vec<String>> {
+    let mut removed = 0usize;
+    let mut failures = Vec::new();
+
+    for candidate in candidates {
+        if still_referenced.contains(candidate) {
+            continue;
+        }
+        let Some((kind, matched_root)) = classify_managed_attachment_path(candidate, roots) else {
+            continue;
+        };
+        let metadata = match fs::symlink_metadata(candidate) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                failures.push(format!("{}: {error}", candidate.display()));
+                continue;
+            }
+        };
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let euid = unsafe { libc::geteuid() };
+            if metadata.uid() != euid {
+                continue;
+            }
+        }
+        match fs::remove_file(candidate) {
+            Ok(()) => {
+                removed += 1;
+                prune_empty_ancestors_below(
+                    candidate,
+                    &matched_root,
+                    kind.max_empty_ancestors_to_prune(),
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => failures.push(format!("{}: {error}", candidate.display())),
+        }
+    }
+
+    if failures.is_empty() {
+        Ok(removed)
+    } else {
+        Err(failures)
+    }
+}
+
+fn prune_empty_ancestors_below(file: &Path, stop_root: &Path, max_levels: usize) {
+    let mut cursor = file.parent();
+    for _ in 0..max_levels {
+        let Some(dir) = cursor else {
+            break;
+        };
+        if dir == stop_root || !dir.starts_with(stop_root) {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cursor = dir.parent();
+    }
+}
+
+fn sanitize_attachment_filename(value: &str) -> String {
+    let file_name = Path::new(value)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("attachment");
+    sanitize_path_component(file_name)
+}
+
+fn sanitize_path_component(value: &str) -> String {
+    let sanitized: String = value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches(['.', '-']);
+    if trimmed.is_empty() {
+        "attachment".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::durable_state::DurableKernelStateStore;
+    use crate::history::{
+        HistoryEvent, HistoryEventTurnContext, OperationalHistoryStore, SessionHistoryEntry,
+    };
+    use crate::machine_files::StateGuard;
+    use crate::test_support::TestTempDir;
+
+    struct ScopedEnv {
+        _lock: crate::env_lock::EnvGuard,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl ScopedEnv {
+        fn set(vars: &[(&'static str, Option<&Path>)]) -> Self {
+            let lock = crate::env_lock::lock();
+            let mut saved = Vec::with_capacity(vars.len());
+            for (key, value) in vars {
+                saved.push((*key, std::env::var_os(key)));
+                match value {
+                    Some(path) => std::env::set_var(key, path),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { _lock: lock, saved }
+        }
+    }
+
+    impl Drop for ScopedEnv {
+        fn drop(&mut self) {
+            for (key, prev) in self.saved.drain(..).rev() {
+                match prev {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stores_attachments_in_kernel_state_dir_with_private_modes_and_rolls_back_failed_writes() {
+        let dir = TestTempDir::new("row2475-state-dir-storage");
+        let chariox_home = dir.path().join("user-two-home");
+        fs::create_dir_all(&chariox_home).expect("create chariox home");
+        let _env = ScopedEnv::set(&[("CHARIOX_HOME", Some(&chariox_home))]);
+
+        let good = PromptAttachment::new(
+            "chariox-cloud://artifact/1",
+            "text/plain",
+            Some("hello.txt".to_string()),
+        )
+        .with_contents_base64(
+            base64::engine::general_purpose::STANDARD.encode("kernel state copy"),
+        );
+
+        let tracked =
+            materialize_inline_prompt_attachments_tracked("room-1", "agent-1", vec![good.clone()])
+                .expect("materialize into kernel state dir");
+        assert_eq!(tracked.attachments.len(), 1);
+        assert_eq!(tracked.created_files.len(), 1);
+        let written = &tracked.created_files[0];
+        let expected_base = chariox_home
+            .join("state")
+            .join(INLINE_PROMPT_ATTACHMENT_DIR);
+        assert!(
+            written.starts_with(&expected_base),
+            "expected file under kernel state dir ({expected_base:?}), got {written:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(written).expect("read written attachment"),
+            "kernel state copy"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::symlink_metadata(written).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let agent_dir = written.parent().unwrap();
+            let session_dir = agent_dir.parent().unwrap();
+            for folder in [&expected_base, session_dir, agent_dir] {
+                assert_eq!(
+                    fs::symlink_metadata(folder).unwrap().permissions().mode() & 0o777,
+                    0o700,
+                    "folder {} must be 0700",
+                    folder.display()
+                );
+            }
+        }
+
+        // StateGuard permits reading the exact attachment file, while refusing listing
+        // its directories, writing/deleting it, or escaping to sibling state files.
+        let guard = StateGuard::new(None);
+        assert!(guard.check(written).is_ok());
+        assert!(guard.check(written.parent().unwrap()).is_err());
+        assert!(guard.check(&expected_base).is_err());
+        assert!(guard.check_write(written).is_err());
+        assert!(guard.check_replace(&chariox_home.join("state")).is_err());
+        assert!(guard
+            .check(&written.parent().unwrap().join("../../../state.db"))
+            .is_err());
+
+        // Dropping an uncommitted StagedPromptAttachmentGuard removes its created files at once.
+        {
+            let _guard = StagedPromptAttachmentGuard::new(tracked.created_files.clone());
+        }
+        assert!(
+            !written.exists(),
+            "uncommitted staged attachment must be removed on drop"
+        );
+
+        // If a later attachment in the same batch fails decode, earlier files in that batch are removed immediately.
+        let bad = PromptAttachment::new(
+            "chariox-cloud://artifact/2",
+            "text/plain",
+            Some("broken.txt".to_string()),
+        )
+        .with_contents_base64("!!!not-valid-base64!!!");
+        let err =
+            materialize_inline_prompt_attachments_tracked("room-2", "agent-2", vec![good, bad]);
+        assert!(err.is_err());
+        let room2_dir = expected_base.join("room-2").join("agent-2");
+        if room2_dir.exists() {
+            assert_eq!(
+                fs::read_dir(&room2_dir).unwrap().count(),
+                0,
+                "failed batch must leave zero files behind"
+            );
+        }
+    }
+
+    #[test]
+    fn room_deletion_removes_exact_unreferenced_files_across_both_stores_and_preserves_shared() {
+        let dir = TestTempDir::new("row2475-3042-exact-delete");
+        let state_inline_root = dir.path().join("state").join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let legacy_inline_root = dir
+            .path()
+            .join("legacy-tmp")
+            .join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let upload_cache_root = dir.path().join("home/.cache/chariox-prompt-attachments");
+        let roots = ManagedAttachmentRoots::new(
+            state_inline_root.clone(),
+            legacy_inline_root.clone(),
+            Some(upload_cache_root.clone()),
+        );
+
+        let room_a_dir = state_inline_root.join("room-a").join("agent-a");
+        let legacy_a_dir = legacy_inline_root.join("room-a").join("agent-a");
+        let cache_only_dir = upload_cache_root.join("upload-only");
+        let cache_shared_dir = upload_cache_root.join("upload-shared");
+        for folder in [
+            &room_a_dir,
+            &legacy_a_dir,
+            &cache_only_dir,
+            &cache_shared_dir,
+        ] {
+            fs::create_dir_all(folder).expect("create test dirs");
+        }
+
+        let file_a_only = room_a_dir.join("1-0-only.txt");
+        let file_shared = room_a_dir.join("2-0-shared.txt");
+        let file_unrelated = room_a_dir.join("3-0-unrelated.txt");
+        let legacy_prechange = legacy_a_dir.join("4-0-prechange.txt");
+        let cache_a_only = cache_only_dir.join("large-only.bin");
+        let cache_shared = cache_shared_dir.join("large-shared.bin");
+        let cache_unrelated = upload_cache_root.join("upload-unrelated/keep.bin");
+        fs::create_dir_all(cache_unrelated.parent().unwrap()).expect("create unrelated cache dir");
+        for (path, body) in [
+            (&file_a_only, "a only"),
+            (&file_shared, "shared across rooms"),
+            (&file_unrelated, "never sweep me"),
+            (&legacy_prechange, "pre-change legacy file"),
+            (&cache_a_only, "cache a only"),
+            (&cache_shared, "cache shared"),
+            (&cache_unrelated, "cache never sweep me"),
+        ] {
+            fs::write(path, body).expect("write fixture file");
+        }
+
+        let history = OperationalHistoryStore::open(dir.path().join("operational.db"))
+            .expect("open operational history");
+        let durable =
+            DurableKernelStateStore::open(dir.path().join("state.db")).expect("open durable state");
+
+        // Room A references: file_a_only, file_shared, legacy_prechange, cache_a_only, cache_shared.
+        let room_a_entry = SessionHistoryEntry::user_prompt_with_attachments(
+            "room-a",
+            "att-a",
+            "agent-a",
+            "check all files",
+            &[
+                PromptAttachment::new(
+                    format!("file://{}", file_a_only.display()),
+                    "text/plain",
+                    Some("only.txt".into()),
+                ),
+                PromptAttachment::new(
+                    format!("file://{}", file_shared.display()),
+                    "text/plain",
+                    Some("shared.txt".into()),
+                ),
+                PromptAttachment::new(
+                    format!("file://{}", legacy_prechange.display()),
+                    "text/plain",
+                    Some("prechange.txt".into()),
+                ),
+                PromptAttachment::new(
+                    format!("file://{}", cache_a_only.display()),
+                    "application/octet-stream",
+                    Some("large-only.bin".into()),
+                ),
+                PromptAttachment::new(
+                    format!("file://{}", cache_shared.display()),
+                    "application/octet-stream",
+                    Some("large-shared.bin".into()),
+                ),
+            ],
+        );
+        history
+            .append(&HistoryEvent::transcript(
+                1,
+                &room_a_entry,
+                HistoryEventTurnContext::default(),
+            ))
+            .expect("append room-a entry");
+
+        // Room B also names file_shared and cache_shared.
+        let room_b_entry = SessionHistoryEntry::user_prompt_with_attachments(
+            "room-b",
+            "att-b",
+            "agent-b",
+            "forwarded files",
+            &[
+                PromptAttachment::new(
+                    format!("file://{}", file_shared.display()),
+                    "text/plain",
+                    Some("shared.txt".into()),
+                ),
+                PromptAttachment::new(
+                    format!("file://{}", cache_shared.display()),
+                    "application/octet-stream",
+                    Some("large-shared.bin".into()),
+                ),
+            ],
+        );
+        history
+            .append(&HistoryEvent::transcript(
+                2,
+                &room_b_entry,
+                HistoryEventTurnContext::default(),
+            ))
+            .expect("append room-b entry");
+
+        // Delete Room A: collect -> purge -> check remaining -> remove unreferenced.
+        let mut candidates_a = history
+            .collect_session_managed_attachment_paths("room-a", &["agent-a".into()], &roots)
+            .expect("collect room-a attachments");
+        candidates_a.extend(
+            durable
+                .collect_session_managed_attachment_paths("room-a", &["agent-a".into()], &roots)
+                .expect("collect room-a durable attachments"),
+        );
+        history
+            .purge_session_history("room-a", &["agent-a".into()])
+            .expect("purge room-a history");
+        let mut still_referenced = history
+            .collect_remaining_managed_attachment_paths(&roots)
+            .expect("collect remaining history attachments");
+        still_referenced.extend(
+            durable
+                .collect_remaining_managed_attachment_paths(&roots)
+                .expect("collect remaining durable attachments"),
+        );
+        let removed_a =
+            remove_unreferenced_managed_attachment_files(&candidates_a, &still_referenced, &roots)
+                .expect("remove room-a unreferenced files");
+        assert_eq!(
+            removed_a, 3,
+            "only room-a exclusive files should be deleted"
+        );
+        assert!(!file_a_only.exists());
+        assert!(!legacy_prechange.exists());
+        assert!(!cache_a_only.exists());
+        assert!(
+            !cache_only_dir.exists(),
+            "empty upload UUID dir should be pruned"
+        );
+        assert!(
+            file_shared.exists(),
+            "shared state file must survive while Room B holds it"
+        );
+        assert!(
+            cache_shared.exists(),
+            "shared cache file must survive while Room B holds it"
+        );
+        assert!(
+            file_unrelated.exists(),
+            "unrelated file must never be swept"
+        );
+        assert!(
+            cache_unrelated.exists(),
+            "unrelated cache file must never be swept"
+        );
+
+        // Now delete Room B: shared files are finally unreferenced and removed; unrelated files stay.
+        let candidates_b = history
+            .collect_session_managed_attachment_paths("room-b", &["agent-b".into()], &roots)
+            .expect("collect room-b attachments");
+        history
+            .purge_session_history("room-b", &["agent-b".into()])
+            .expect("purge room-b history");
+        let still_referenced_after_b = history
+            .collect_remaining_managed_attachment_paths(&roots)
+            .expect("collect remaining after room-b");
+        let removed_b = remove_unreferenced_managed_attachment_files(
+            &candidates_b,
+            &still_referenced_after_b,
+            &roots,
+        )
+        .expect("remove room-b unreferenced files");
+        assert_eq!(removed_b, 2);
+        assert!(!file_shared.exists());
+        assert!(!cache_shared.exists());
+        assert!(!cache_shared_dir.exists());
+        assert!(
+            file_unrelated.exists(),
+            "unrelated state file must still never be swept"
+        );
+        assert!(
+            cache_unrelated.exists(),
+            "unrelated cache file must still never be swept"
+        );
+    }
+
+    #[test]
+    fn files_list_refuses_card_file_dirs_while_allowing_exact_file_read() {
+        use crate::local::{ListKernelDirectoryRequest, ReadKernelFileRequest};
+        use crate::runtime::kernel_files;
+
+        let dir = TestTempDir::new("row2475-card-file-guard");
+        let chariox_home = dir.path().join("kernel-home");
+        fs::create_dir_all(&chariox_home).expect("create chariox home");
+        let _env = ScopedEnv::set(&[("CHARIOX_HOME", Some(&chariox_home))]);
+
+        let root = ensure_inline_prompt_attachment_root("room-card", "agent-card")
+            .expect("create attachment root");
+        let card_dir = root.join("card-file-1000-0");
+        fs::create_dir(&card_dir).expect("create card-file dir");
+        let card_file = card_dir.join("delivered.txt");
+        fs::write(&card_file, "delivered via card").expect("write delivered file");
+
+        let guard = StateGuard::new(None);
+        let read_resp = kernel_files::read(
+            &ReadKernelFileRequest {
+                path: card_file.display().to_string(),
+                offset: 0,
+                length: 1024,
+            },
+            &guard,
+        )
+        .expect("reading exact delivered file inside card-file-* must succeed");
+        assert!(matches!(
+            read_resp,
+            crate::local::LocalDaemonResponse::KernelFileChunk { .. }
+        ));
+
+        assert!(
+            guard.check(&card_dir).is_err(),
+            "StateGuard::check must refuse card-file-* directory itself"
+        );
+        let list_err = kernel_files::list(
+            &ListKernelDirectoryRequest {
+                path: card_dir.display().to_string(),
+                offset: 0,
+            },
+            &guard,
+        )
+        .expect_err("kernel_files::list must refuse card-file-* directory");
+        assert!(
+            list_err.to_string().contains("kernel's own state"),
+            "unexpected list error: {list_err}"
+        );
+        assert!(
+            guard.check_write(&card_file).is_err(),
+            "StateGuard::check_write must refuse files inside card-file-*"
+        );
+    }
+}

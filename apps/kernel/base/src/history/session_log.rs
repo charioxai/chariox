@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -1094,6 +1096,83 @@ impl SessionHistoryStore {
             });
         }
         Ok(removed)
+    }
+
+    /// Collects exact managed prompt-attachment paths referenced by legacy JSONL files
+    /// belonging strictly to `session_id`.
+    pub fn collect_session_managed_attachment_paths(
+        &self,
+        session_id: &str,
+        roots: &crate::prompt_attachment_storage::ManagedAttachmentRoots,
+    ) -> Result<std::collections::BTreeSet<PathBuf>, DaemonError> {
+        let mut out = std::collections::BTreeSet::new();
+        if !self.root.exists() {
+            return Ok(out);
+        }
+        let entries =
+            fs::read_dir(&self.root).map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "read legacy session history directory for attachment lookup",
+                message: error.to_string(),
+            })?;
+        let prefix = format!("{session_id}-");
+        let exact = format!("{session_id}.jsonl");
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str == exact || (name_str.starts_with(&prefix) && name_str.ends_with(".jsonl"))
+            {
+                collect_managed_attachments_from_jsonl_file(&entry.path(), roots, &mut out);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Collects exact managed prompt-attachment paths still referenced by any remaining
+    /// legacy JSONL transcript file on disk.
+    pub fn collect_remaining_managed_attachment_paths(
+        &self,
+        roots: &crate::prompt_attachment_storage::ManagedAttachmentRoots,
+    ) -> Result<std::collections::BTreeSet<PathBuf>, DaemonError> {
+        let mut out = std::collections::BTreeSet::new();
+        if !self.root.exists() {
+            return Ok(out);
+        }
+        let entries =
+            fs::read_dir(&self.root).map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: None,
+                operation: "read legacy session history directory for remaining attachments",
+                message: error.to_string(),
+            })?;
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.ends_with(".jsonl") {
+                collect_managed_attachments_from_jsonl_file(&entry.path(), roots, &mut out);
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn collect_managed_attachments_from_jsonl_file(
+    path: &Path,
+    roots: &crate::prompt_attachment_storage::ManagedAttachmentRoots,
+    out: &mut std::collections::BTreeSet<PathBuf>,
+) {
+    let Ok(contents) = fs::read_to_string(path) else {
+        return;
+    };
+    for line in contents.lines() {
+        crate::prompt_attachment_storage::collect_managed_attachment_paths_from_json(
+            line, roots, out,
+        );
     }
 }
 

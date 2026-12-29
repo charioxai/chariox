@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! File access on this machine for the kernel file requests (External Agents v2).
 //!
 //! The kernel runs as an OS user and can touch what that user can: these
@@ -137,7 +139,7 @@ pub fn prepare_write_target(path: &Path, guard: &StateGuard) -> Result<PathBuf, 
     }
     let folder = path.parent().expect("an absolute file path has a parent");
     guard
-        .check(folder)
+        .check_write(folder)
         .map_err(|message| fail("file_state_protected", message))?;
     std::fs::create_dir_all(folder).map_err(|error| folder_failure(folder, &error))?;
     let target = folder
@@ -145,7 +147,7 @@ pub fn prepare_write_target(path: &Path, guard: &StateGuard) -> Result<PathBuf, 
         .map_err(|error| folder_failure(folder, &error))?
         .join(name);
     guard
-        .check(&target)
+        .check_write(&target)
         .map_err(|message| fail("file_state_protected", message))?;
     Ok(target)
 }
@@ -357,11 +359,14 @@ pub fn list(
     guard: &StateGuard,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let path = resolve(&request.path, guard)?;
+    guard
+        .check_write(&path)
+        .map_err(|message| fail("file_state_protected", message))?;
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(&path).map_err(|e| io_failure(&path, &e))? {
         let entry = entry.map_err(|e| io_failure(&path, &e))?;
         // The kernel's own folders are not listed, not even by name.
-        if guard.check(&entry.path()).is_err() {
+        if guard.check_write(&entry.path()).is_err() {
             continue;
         }
         let Ok(metadata) = entry.metadata() else {
@@ -617,13 +622,16 @@ pub fn write(
         ));
     }
     let path = resolve(&request.path, guard)?;
+    guard
+        .check_write(&path)
+        .map_err(|message| fail("file_state_protected", message))?;
     let target = if request.offset == 0 {
         prepare_write_target(&path, guard)?
     } else {
         path.clone()
     };
     let staging = partial_of(&target);
-    guard.check(&staging).map_err(|_| fail(
+    guard.check_write(&staging).map_err(|_| fail(
         "file_state_protected",
         format!("The upload for {} overlaps the kernel's own state or Vault. Choose another file path.", path.display()),
     ))?;
@@ -787,6 +795,7 @@ pub fn discard_staging(staging: &Path) {
         .unwrap_or_else(|error| error.into_inner());
     upload_attempts::forget(staging, None);
     let _ = std::fs::remove_file(staging);
+    crate::prompt_attachment_storage::prune_empty_upload_cache_dir_if_inside(staging);
 }
 
 fn staging_replaced(path: &Path) -> DaemonError {
@@ -864,6 +873,7 @@ fn publish(
     if let Some(expected) = expected_sha256 {
         if !expected.eq_ignore_ascii_case(&sha256) {
             let _ = std::fs::remove_file(partial);
+            crate::prompt_attachment_storage::prune_empty_upload_cache_dir_if_inside(partial);
             return Err(fail(
                 "file_hash_mismatch",
                 format!("The received file hashes to {sha256}, not {expected}; nothing was kept. Upload it again."),

@@ -263,27 +263,37 @@ fn opencode_prompt_attachment_external_directory_rules(
     let Some(agent_id) = run.agent_instance_id() else {
         return Vec::new();
     };
-    let Ok(root) =
+    let mut rules = Vec::new();
+    let mut push_root = |root: &std::path::Path| {
+        let dir = root.display().to_string();
+        rules.push(serde_json::json!({
+            "permission": "external_directory",
+            "pattern": dir,
+            "action": "allow"
+        }));
+        rules.push(serde_json::json!({
+            "permission": "external_directory",
+            "pattern": format!("{}/*", root.display()),
+            "action": "allow"
+        }));
+    };
+    if let Ok(root) =
         crate::boundary_helpers::prompt_attachment_materialization::ensure_inline_prompt_attachment_root(
             run.session_id(),
             agent_id,
         )
-    else {
-        return Vec::new();
-    };
-    let dir = root.display().to_string();
-    vec![
-        serde_json::json!({
-            "permission": "external_directory",
-            "pattern": dir,
-            "action": "allow"
-        }),
-        serde_json::json!({
-            "permission": "external_directory",
-            "pattern": format!("{}/*", root.display()),
-            "action": "allow"
-        }),
-    ]
+    {
+        push_root(&root);
+    }
+    if let Some(shared_temp) =
+        crate::prompt_attachment_storage::existing_owned_shared_temp_prompt_attachment_root(
+            run.session_id(),
+            agent_id,
+        )
+    {
+        push_root(&shared_temp);
+    }
+    rules
 }
 
 fn opencode_session_permission_rules(run: &RuntimeProviderRun) -> serde_json::Value {
