@@ -1591,6 +1591,7 @@ async fn execute_with_consent(
                         &replay_cmd,
                         &replay_req,
                         None,
+                        None,
                         STORE_BUSY_WAIT_LIMIT,
                         "App install replay rejected",
                     )
@@ -5937,11 +5938,12 @@ pub mod tests {
             public_key_base64: Some(pub_b64),
         };
         let runtime = build_store_test_runtime(&config);
+        let owner = runtime.kernel_owner_user_id();
         let store = runtime.durable_state_store();
 
         row2350_install_release(
             store,
-            "alice",
+            &owner,
             "reval-app",
             &v1_pkg,
             &publisher,
@@ -5950,14 +5952,16 @@ pub mod tests {
         );
 
         // Open view -> v1.2.0 candidate is deferred while remembering generation 1.
-        runtime
-            .app_control()
-            .register_client_app_view("client-1", "alice", "reval-app", "v1");
-        auto_update_store_apps(&config, &runtime, "alice", true).await;
+        let (view, _) = runtime
+            .open_user_app_view(&owner, "reval-app", None)
+            .await
+            .unwrap()
+            .unwrap();
+        auto_update_store_apps(&config, &runtime, &owner, true).await;
         assert!(runtime
             .app_control()
             .deferred_store_updates()
-            .has_pending("alice", "reval-app"));
+            .has_pending(&owner, "reval-app"));
 
         // While deferred, the owner replaces the same installation from a local file (generation 2,
         // same publisher, still lower version 1.1.0 < 1.2.0).
@@ -5982,7 +5986,7 @@ pub mod tests {
             )
             .unwrap();
         let trust = store
-            .trusted_app_publisher("alice", &publisher.publisher_id, &publisher.key_id)
+            .trusted_app_publisher(&owner, &publisher.publisher_id, &publisher.key_id)
             .unwrap();
         let candidate = chariox_app_runtime::installation::VerifiedInstallCandidate::from_verified(
             &verified_local,
@@ -5991,8 +5995,8 @@ pub mod tests {
         .unwrap();
         let AppRegistryOutcome::Update(staged) = store
             .mutate_verified_app_installation(
-                "alice",
-                AppVerifiedInstallationMutation::StageUpdate {
+                &owner,
+                AppVerifiedInstallationMutation::Stage {
                     installation_id: "reval-app".into(),
                     expected_generation: 1,
                     candidate,
@@ -6005,7 +6009,7 @@ pub mod tests {
         };
         store
             .mutate_app_installation(
-                "alice",
+                &owner,
                 AppRegistryMutation::Decide {
                     token: staged.token.clone(),
                     decision: chariox_app_runtime::installation::CapabilityDecision::Approved {
@@ -6020,7 +6024,7 @@ pub mod tests {
             .unwrap();
         store
             .mutate_app_installation(
-                "alice",
+                &owner,
                 AppRegistryMutation::Quiesce {
                     token: staged.token.clone(),
                     now_ms: 22,
@@ -6029,7 +6033,7 @@ pub mod tests {
             .unwrap();
         store
             .mutate_app_installation(
-                "alice",
+                &owner,
                 AppRegistryMutation::MarkPrepared {
                     token: staged.token.clone(),
                     now_ms: 23,
@@ -6038,7 +6042,7 @@ pub mod tests {
             .unwrap();
         store
             .mutate_verified_app_installation(
-                "alice",
+                &owner,
                 AppVerifiedInstallationMutation::Commit {
                     token: staged.token,
                     now_ms: 24,
@@ -6064,7 +6068,7 @@ pub mod tests {
                  (owner_id, request_id, installation_id, package_digest, phase, created_ms, updated_ms, base_generation, generation, input_json)
                  VALUES (?1, ?2, ?3, ?4, 'committed', 20, 24, 1, 2, ?5)",
                 rusqlite::params![
-                    "alice",
+                    &owner,
                     "local-file-v1-1",
                     "reval-app",
                     format!("sha256:{:x}", Sha256::digest(&local_v1_1_pkg)),
@@ -6076,22 +6080,17 @@ pub mod tests {
 
         // Closing the view runs apply_deferred_store_updates: stale generation + LocalFile source
         // must discard the deferred candidate without downloading or overwriting v1.1.0.
-        runtime
-            .app_control()
-            .unregister_client_app_view("client-1", "alice", "reval-app", "v1");
-        apply_deferred_store_updates(&runtime, "alice", Some("reval-app")).await;
+        runtime.close_user_app_view(&owner, &view.view_id);
+        apply_deferred_store_updates(&runtime, &owner, Some("reval-app")).await;
         assert!(
             !runtime
                 .app_control()
                 .deferred_store_updates()
-                .has_pending("alice", "reval-app"),
+                .has_pending(&owner, "reval-app"),
             "stale deferred candidate must be discarded"
         );
         assert_eq!(pkg_downloads.load(Ordering::SeqCst), 0);
-        let inst = store
-            .load_app_installation("alice", "reval-app")
-            .unwrap()
-            .unwrap();
+        let inst = store.get_app_installation(&owner, "reval-app").unwrap();
         assert_eq!(inst.generation, 2);
         assert_eq!(inst.active.unwrap().release.version, "1.1.0");
 
@@ -6211,11 +6210,12 @@ pub mod tests {
             public_key_base64: Some(pub_b64),
         };
         let runtime = build_store_test_runtime(&config);
+        let owner = runtime.kernel_owner_user_id();
         let store = runtime.durable_state_store();
 
         row2350_install_release(
             store,
-            "alice",
+            &owner,
             "held-app",
             &v1_pkg,
             &publisher,
@@ -6225,46 +6225,41 @@ pub mod tests {
 
         let task_cfg = config.clone();
         let task_rt = runtime.clone();
+        let task_owner = owner.clone();
         let handle = tokio::spawn(async move {
-            auto_update_store_apps(&task_cfg, &task_rt, "alice", true).await;
+            auto_update_store_apps(&task_cfg, &task_rt, &task_owner, true).await;
         });
 
         // Wait until download has begun (while App was idle), then open the App before BeginAppUpdate!
         dl_started_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("package download must start");
-        runtime
-            .app_control()
-            .register_client_app_view("client-1", "alice", "held-app", "v1");
+        let (view, _) = runtime
+            .open_user_app_view(&owner, "held-app", None)
+            .await
+            .unwrap()
+            .unwrap();
         let _ = dl_release_tx.send(());
         handle.await.unwrap();
 
         // Update must have deferred right before BeginAppUpdate without failing or touching v1.0.0.
-        let inst = store
-            .load_app_installation("alice", "held-app")
-            .unwrap()
-            .unwrap();
+        let inst = store.get_app_installation(&owner, "held-app").unwrap();
         assert_eq!(inst.generation, 1);
         assert_eq!(inst.active.unwrap().release.version, "1.0.0");
         assert!(runtime
             .app_control()
             .deferred_store_updates()
-            .has_pending("alice", "held-app"));
-        let installs = runtime.app_control().store_installs().read(store, "alice");
+            .has_pending(&owner, "held-app"));
+        let installs = runtime.app_control().store_installs().read(store, &owner);
         assert!(
             installs.is_empty(),
             "mid-flight deferral must discard transient progress without recording a failure: {installs:?}"
         );
 
         // Once the person closes the view, deferred update completes cleanly to v1.1.0.
-        runtime
-            .app_control()
-            .unregister_client_app_view("client-1", "alice", "held-app", "v1");
-        apply_deferred_store_updates(&runtime, "alice", Some("held-app")).await;
-        let inst_after = store
-            .load_app_installation("alice", "held-app")
-            .unwrap()
-            .unwrap();
+        runtime.close_user_app_view(&owner, &view.view_id);
+        apply_deferred_store_updates(&runtime, &owner, Some("held-app")).await;
+        let inst_after = store.get_app_installation(&owner, "held-app").unwrap();
         assert_eq!(inst_after.generation, 2);
         assert_eq!(inst_after.active.unwrap().release.version, "1.1.0");
 
@@ -6460,10 +6455,7 @@ pub mod tests {
             None,
             "terminal commit must release the in-flight gate"
         );
-        let inst_after = store
-            .load_app_installation("alice", "nonterm-app")
-            .unwrap()
-            .unwrap();
+        let inst_after = store.get_app_installation("alice", "nonterm-app").unwrap();
         assert_eq!(inst_after.generation, 2);
         assert_eq!(inst_after.active.unwrap().release.version, "1.1.0");
 
@@ -6728,6 +6720,7 @@ pub mod tests {
             &runtime,
             &replay_cmd,
             &replay_req,
+            None,
             None,
             Duration::from_millis(80),
             "App install rejected",
