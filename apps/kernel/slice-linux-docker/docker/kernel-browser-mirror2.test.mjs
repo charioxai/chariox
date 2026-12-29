@@ -8971,6 +8971,29 @@ test('Rows 1667/1768 review F2/F3: push resync/overflow triggers reset, stale pr
   assert.equal(adopted.ops.some(op => op.op === 'scroll'), false, 'ownScroll echo filtered while leaving');
   assert.equal(stream.resources.has('r1'), true, 'leaving pushed resources are registered instead of dropped');
   assert.equal(stream.leavingNeedsResync, true, 'leaving pushed stylesheets mark post-leaving resync');
+
+  // Row 3074: adoptLeavingPushed must convert foreign iframe records via opaque() so
+  // the internal `foreign: true` flag never leaks onto the wire and trips validateMirror2Record -> Video fallback.
+  stream.leavingNeedsResync = false;
+  const foreignRecord = { id: 'n9', parent: 'n1', kind: 'frame', tag: 'iframe', size: [300, 250], foreign: true };
+  const unsizedForeign = { id: 'n10', parent: 'n1', kind: 'frame', tag: 'iframe', foreign: true };
+  const adoptedForeign = mirror.adoptLeavingPushed(stream, {
+    ops: [{ op: 'children', id: 'n1', children: ['n9', 'n10'], nodes: [foreignRecord, unsizedForeign] }],
+    resources: [],
+    changed: [],
+  });
+  assert.equal(stream.leavingNeedsResync, true, 'leaving pushed foreign frames mark post-leaving resync');
+  const wireNodes = adoptedForeign.ops.find(op => op.op === 'children')?.nodes ?? [];
+  assert.equal(wireNodes.length, 2);
+  for (const node of wireNodes) {
+    assert.equal('foreign' in node, false, `wire node ${node.id} must not carry internal foreign flag`);
+    assert.equal(node.kind, 'tile', `unattached leaving foreign frame ${node.id} becomes opaque tile`);
+    assert.equal(node.reason, 'cross_origin_frame');
+    assert.equal(Array.isArray(node.size) && node.size.length === 2, true, `wire tile ${node.id} must include size`);
+  }
+  assert.deepEqual(wireNodes[0].size, [300, 250]);
+  assert.deepEqual(wireNodes[1].size, [0, 0]);
+  assert.equal(foreignRecord.foreign, true, 'caller record is not mutated in place');
 });
 
 test('Rows 1667/1768 review F5/F6: leaving cache misses never fall through to Runtime.evaluate or type into wrong element, and text_click queues press+release via click+after', async () => {

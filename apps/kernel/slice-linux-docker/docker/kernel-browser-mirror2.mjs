@@ -865,7 +865,7 @@ export class Mirror2 {
       }
     }
     const ops = [];
-    let needsResyncAfterLeave = Boolean(pushed.sheets?.length || pushed.childSheets?.length || pushed.closed_candidates);
+    let needsResyncAfterLeave = Boolean(pushed.sheets?.length || pushed.childSheets?.length || pushed.closed_candidates || pushed.lossy_roots?.length);
     for (const op of pushed.ops ?? []) {
       if (op.op === 'scroll') {
         stream.scrollEpoch = (stream.scrollEpoch ?? 0) + 1;
@@ -874,7 +874,15 @@ export class Mirror2 {
         stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
         if (stream.hasOpaque) { stream.movedAt = Date.now(); stream.scrollTilesPending = true; }
       }
-      if (op.op === 'children' && op.nodes?.some?.(r => r.foreign)) needsResyncAfterLeave = true;
+      if (op.op === 'children' && op.nodes?.some?.(r => r.foreign)) {
+        needsResyncAfterLeave = true;
+        // Convert unattached foreign frames into opaque tiles before the wire so internal `foreign: true`
+        // never trips viewer record validation and forces a transient Video fallback during navigation.
+        const nodes = op.nodes.map(r => (r.foreign ? { ...r, ...(Array.isArray(r.size) && r.size.length === 2 ? {} : { size: [0, 0] }) } : r));
+        this.opaque(nodes, nodes.filter(r => r.foreign).map(r => r.id));
+        ops.push({ ...op, nodes });
+        continue;
+      }
       ops.push(op);
     }
     const projected = this.frames.project(stream, {
