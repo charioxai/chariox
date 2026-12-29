@@ -289,6 +289,15 @@ impl InstalledNodeApp {
     }
 
     fn prepare(&self, memory_limit_bytes: u64) -> PreparedWorker {
+        let runtime = NodeRuntime::open(&self.worker_bin, &find_node()).unwrap();
+        self.prepare_with_runtime(runtime, memory_limit_bytes)
+    }
+
+    fn prepare_with_runtime(
+        &self,
+        runtime: NodeRuntime,
+        memory_limit_bytes: u64,
+    ) -> PreparedWorker {
         let store = ReleaseStore::open_or_create(&self.database).unwrap();
         let mut archive = store
             .open_stored_archive(self.binding.package_digest())
@@ -300,7 +309,6 @@ impl InstalledNodeApp {
         )
         .unwrap();
         let lease = store.lease_verified(&verified, &bytes).unwrap();
-        let runtime = NodeRuntime::open(&self.worker_bin, &find_node()).unwrap();
         PreparedWorker::prepare_node_update(
             runtime,
             lease,
@@ -2396,6 +2404,194 @@ export default {
             "sndSince": 3,
         })),
         "row 2083: waitChange must preserve 0, default missing/NaN to 25000, keep 1, and clamp over-max: {res:?}"
+    );
+
+    peer.close();
+    let _ = peer_task.join().await;
+    let _ = tokio::task::spawn_blocking(move || process.shutdown_blocking()).await;
+}
+
+/// Row 2954: a shell wrapper script named `node` (such as a shim or `/usr/local/bin/node`)
+/// answers `--version` outside containment but cannot execute inside the App worker's closed area.
+/// Discovery must pass over the wrapper and start Apps with the next real Node binary on PATH;
+/// wrapper-only fails with `NotFound`, an explicit `CHARIOX_NODE_BIN` wrapper fails closed with
+/// `Configured`, replacing the candidate re-probes it, and an already-running App is undisturbed.
+#[tokio::test]
+async fn row_2954_wrapper_script_is_passed_over_for_real_node_and_configured_wrapper_fails_closed()
+{
+    use chariox_app_runtime::release_store::aot_cache::AotError;
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let real_node = {
+        let candidates = match NodeRuntime::trusted_node_candidates_for_kernel()
+            .expect("trusted Node candidate discovery failed")
+        {
+            NodeCandidateSource::Explicit(path) => vec![path],
+            NodeCandidateSource::Discovered(paths) => paths,
+        };
+        candidates
+            .into_iter()
+            .find(|candidate| {
+                let mut head = [0u8; 2];
+                let is_script = fs::File::open(candidate)
+                    .and_then(|mut file| {
+                        use std::io::Read;
+                        file.read_exact(&mut head)
+                    })
+                    .is_ok()
+                    && &head == b"#!";
+                !is_script
+                    && std::process::Command::new(candidate)
+                        .arg("--version")
+                        .output()
+                        .is_ok_and(|out| {
+                            out.status.success()
+                                && NodeRuntime::is_supported_node_version(&String::from_utf8_lossy(
+                                    &out.stdout,
+                                ))
+                        })
+            })
+            .expect("a real non-script Node.js >= 22 binary must be installed for row 2954 test")
+    };
+    let real_node = fs::canonicalize(real_node).unwrap();
+    let real_node_dir = real_node.parent().unwrap().to_path_buf();
+
+    let root = temp_base().join(format!(
+        "chariox-r2954-wrapper-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    let _cleanup = Cleanup(root.clone());
+
+    let wrapper_dir = root.join("wrapper-bin");
+    fs::create_dir(&wrapper_dir).unwrap();
+    fs::set_permissions(&wrapper_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let wrapper_node = wrapper_dir.join("node");
+    let wrapper_script = format!("#!/bin/sh\nexec '{}' \"$@\"\n", real_node.display());
+    fs::write(&wrapper_node, &wrapper_script).unwrap();
+    fs::set_permissions(&wrapper_node, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let guest = r#"
+export const app = {
+  tools: {
+    ping: async () => ({ ok: true }),
+  },
+};
+"#;
+    let tools_json = json!({
+        "tools": [{
+            "name": "ping",
+            "description": "Returns ok",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        }]
+    });
+    let app = InstalledNodeApp::new(
+        "com.example.row2954",
+        BROKER_CONTRACT_1_0,
+        guest,
+        tools_json,
+        vec!["ping".into()],
+        false,
+    );
+
+    // 1. Wrapper first on PATH, real Node second: discovery silently skips the wrapper and picks
+    //    the real Node binary, and the contained App actually starts and answers tool calls.
+    let wrapper_then_real = std::env::join_paths([&wrapper_dir, &real_node_dir]).unwrap();
+    let discovered = NodeRuntime::open_beside_dir(
+        &app.worker_bin_dir,
+        None,
+        Some(wrapper_then_real.as_os_str()),
+    )
+    .expect("discovery must skip the wrapper script and accept the next real Node binary");
+    assert_eq!(
+        discovered.node_binary(),
+        real_node.as_path(),
+        "discovery must pass over the wrapper script for the real Node binary"
+    );
+
+    let prepared = app.prepare_with_runtime(discovered, 256 * 1024 * 1024);
+    let mut process = tokio::task::spawn_blocking(move || {
+        WorkerProcess::spawn_blocking(prepared, WorkerLimits::default())
+    })
+    .await
+    .unwrap()
+    .expect("App worker must start with the discovered real Node binary");
+    let channel = process.take_sdk_channel().unwrap();
+    let broker = MockBroker::new();
+    let (peer, _events, peer_task) =
+        WorkerPeer::start(channel, broker.clone(), PeerLimits::default()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), broker.wait_ready())
+        .await
+        .expect("contained Node App must reach ready state");
+    let res = invoke_tool(&peer, "ping", json!({}), Duration::from_secs(5)).await;
+    assert!(
+        matches!(res, Outcome::Success(ref s) if s.result == json!({ "ok": true })),
+        "App tool call must succeed: {res:?}"
+    );
+
+    // 2. Wrapper only on PATH: fails closed (and reports NotFound); running App stays healthy.
+    let wrapper_only = std::env::join_paths([&wrapper_dir]).unwrap();
+    assert!(
+        matches!(
+            NodeRuntime::open_beside_dir(&app.worker_bin_dir, None, Some(wrapper_only.as_os_str())),
+            Err(AotError::Incompatible)
+        ),
+        "wrapper-only PATH must be rejected by the contained probe"
+    );
+    assert_eq!(
+        NodeRuntime::unavailable(&app.worker_bin, false),
+        NodeUnavailable::NotFound
+    );
+    let still_ok = invoke_tool(&peer, "ping", json!({}), Duration::from_secs(5)).await;
+    assert!(
+        matches!(still_ok, Outcome::Success(ref s) if s.result == json!({ "ok": true })),
+        "already-running App must remain undisturbed after a failed probe: {still_ok:?}"
+    );
+
+    // 3. Explicit CHARIOX_NODE_BIN pointing at the wrapper fails closed even when real Node is
+    //    on PATH (must never silently fall back), reporting Configured.
+    assert!(
+        matches!(
+            NodeRuntime::open_beside_dir(
+                &app.worker_bin_dir,
+                Some(wrapper_node.as_os_str()),
+                Some(wrapper_then_real.as_os_str()),
+            ),
+            Err(AotError::Incompatible)
+        ),
+        "explicit CHARIOX_NODE_BIN wrapper must fail closed without falling back to PATH"
+    );
+    assert_eq!(
+        NodeRuntime::unavailable(&app.worker_bin, true),
+        NodeUnavailable::Configured
+    );
+
+    // 4. Replacing the wrapper at the same path with a real Node (and back) invalidates any
+    //    cached probe answer immediately.
+    fs::remove_file(&wrapper_node).unwrap();
+    std::os::unix::fs::symlink(&real_node, &wrapper_node).unwrap();
+    let replaced =
+        NodeRuntime::open_beside_dir(&app.worker_bin_dir, None, Some(wrapper_only.as_os_str()))
+            .expect("replacing the wrapper with a real Node at the same path must succeed");
+    assert_eq!(replaced.node_binary(), real_node.as_path());
+
+    fs::remove_file(&wrapper_node).unwrap();
+    fs::write(&wrapper_node, &wrapper_script).unwrap();
+    fs::set_permissions(&wrapper_node, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        matches!(
+            NodeRuntime::open_beside_dir(&app.worker_bin_dir, None, Some(wrapper_only.as_os_str())),
+            Err(AotError::Incompatible)
+        ),
+        "replacing the real Node back with a wrapper must invalidate cache and reject it"
     );
 
     peer.close();
