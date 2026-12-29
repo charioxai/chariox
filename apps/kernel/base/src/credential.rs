@@ -327,20 +327,19 @@ pub fn validate_credential_registration(
         .and_then(|m| m.use_binding.as_ref())
     {
         binding.validate()?;
-        if binding.value_kind == crate::config::VaultValueKind::SiteLogin {
-            if !matches!(binding.target, crate::config::VaultUseTarget::Site { .. })
+        if binding.value_kind == crate::config::VaultValueKind::SiteLogin
+            && (!matches!(binding.target, crate::config::VaultUseTarget::Site { .. })
                 || !binding.extra_targets.is_empty()
                 || credential.injection != crate::config::UserCredentialInjectionConfig::Browser
-                || credential.allowed_uses != [crate::config::UserCredentialUse::Browser]
-            {
-                return Err(DaemonError::LocalTransport {
-                    operation: "credential.register",
-                    message: format!(
-                        "credential `{}` is a site login and may only be used for browser sign-in on its site",
-                        credential.id
-                    ),
-                });
-            }
+                || credential.allowed_uses != [crate::config::UserCredentialUse::Browser])
+        {
+            return Err(DaemonError::LocalTransport {
+                operation: "credential.register",
+                message: format!(
+                    "credential `{}` is a site login and may only be used for browser sign-in on its site",
+                    credential.id
+                ),
+            });
         }
         if let crate::config::VaultUseTarget::Site { origin } = &binding.target {
             let primary_is_http = matches!(
