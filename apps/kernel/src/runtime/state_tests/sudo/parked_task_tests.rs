@@ -2846,6 +2846,13 @@ async fn a_turn_stop_with_the_approved_list_ends_the_earlier_parked_waits_too() 
         .cancel_active_prompt_only(&session, &agent);
 
     start_turn("turn-3");
+    // Row 3040: hold the provider run's lane permit so the background prompt abort cannot settle
+    // `turn-3` before we verify that ending the approved parked list left `turn-3` Working.
+    let abort_hold = f
+        .state
+        .provider_runtime_lanes_for_test()
+        .acquire(f.run.id())
+        .await;
     let response = stop("turn-3", Some(vec![build])).await.unwrap();
     assert!(
         matches!(response, LocalDaemonResponse::PromptCancelled { .. }),
@@ -2866,6 +2873,54 @@ async fn a_turn_stop_with_the_approved_list_ends_the_earlier_parked_waits_too() 
         ExecutionState::Working
     );
     assert!(stop_ends().is_empty(), "{:?}", stop_ends());
+
+    // Release the abort lane and wait for turn-3's own background stop to settle cleanly.
+    drop(abort_hold);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let prompt_cleared = f
+            .state
+            .owned
+            .session_store
+            .get_session(room)
+            .unwrap()
+            .active_prompt_for_agent(&agent)
+            .is_none();
+        let turn_settled = store
+            .agent_turn_task(room, &agent, "turn-3")
+            .unwrap()
+            .unwrap()
+            .state
+            == ExecutionState::Cancelled;
+        if prompt_cleared && turn_settled {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "turn-3 stop did not finish in time (prompt_cleared={prompt_cleared}, state={:?})",
+            store.agent_turn_task(room, &agent, "turn-3").unwrap()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        f.state
+            .owned
+            .session_store
+            .get_session(room)
+            .unwrap()
+            .active_prompt_for_agent(&agent)
+            .is_none(),
+        "turn-3 active prompt must be cleared once its stop finishes"
+    );
+    assert_eq!(
+        store
+            .agent_turn_task(room, &agent, "turn-3")
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Cancelled,
+        "turn-3 task must settle Cancelled when its abort completes"
+    );
 }
 
 /// Row 868 (LC6): the person stops a turn with the list "These will stop too", and one listed
