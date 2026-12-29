@@ -258,35 +258,37 @@ impl KernelRuntimeState {
             return Ok(result);
         }
         if peek_password_save {
-            // Keep only the pending password bytes exact on their way into the Vault.
-            // Every other field (origin, username, default_prompt, etc.) passes the same
-            // observation masking as every other browser reply; when masking alters username
-            // or default_prompt, clear them and flag the masking so the caller falls back
-            // to the site alone rather than storing a label containing the redaction marker.
+            // Preserve protocol keys (`found`, `dialog_id`, `target_id`), the trusted
+            // binding `origin`, and the exact `password` bytes on their way into the Vault.
+            // Scrub only the label-bearing fields (`username`, `default_prompt`); when
+            // masking alters either, clear it and flag the masking so the caller falls
+            // back to the site alone rather than storing a label containing the mask.
             let mut result = result;
-            let raw_password = result
-                .as_object_mut()
-                .and_then(|map| map.remove("password"));
-            let orig_username = result.get("username").cloned();
-            let orig_default_prompt = result.get("default_prompt").cloned();
-            let mut scrubbed = protection.scrub(&scope, result)?;
-            if let Some(map) = scrubbed.as_object_mut() {
-                let username_masked = orig_username.as_ref() != map.get("username");
-                let default_prompt_masked =
-                    orig_default_prompt.as_ref() != map.get("default_prompt");
-                if username_masked {
-                    map.insert("username".to_string(), Value::String(String::new()));
-                    map.insert("username_masked".to_string(), Value::Bool(true));
+            if let Some(map) = result.as_object_mut() {
+                if let Some(orig) = map
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                {
+                    let scrubbed = protection.scrub(&scope, orig.clone())?;
+                    if scrubbed != orig {
+                        map.insert("username".to_string(), Value::String(String::new()));
+                        map.insert("username_masked".to_string(), Value::Bool(true));
+                    }
                 }
-                if default_prompt_masked {
-                    map.remove("default_prompt");
-                    map.insert("default_prompt_masked".to_string(), Value::Bool(true));
-                }
-                if let Some(password) = raw_password {
-                    map.insert("password".to_string(), password);
+                if let Some(orig) = map
+                    .get("default_prompt")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                {
+                    let scrubbed = protection.scrub(&scope, orig.clone())?;
+                    if scrubbed != orig {
+                        map.remove("default_prompt");
+                        map.insert("default_prompt_masked".to_string(), Value::Bool(true));
+                    }
                 }
             }
-            return Ok(scrubbed);
+            return Ok(result);
         }
         // The agent explicitly chose to read its copied text. Field observations
         // remain masked; masks do not follow the value into the clipboard.

@@ -151,8 +151,7 @@ impl KernelRuntimeState {
             if label_inputs_masked { "" } else { username },
             &password,
         );
-        let credential_id =
-            browser_password_credential_id(&exact_origin, username, &request.dialog_id);
+        let credential_id = browser_password_credential_id(&exact_origin, &request.dialog_id);
         let now = crate::session::unix_epoch_ms();
         let credential =
             build_saved_password_credential(&credential_id, &label, &exact_origin, &user, now);
@@ -404,7 +403,7 @@ fn choose_label(
     fallback.chars().take(MAX_LABEL_CHARS).collect()
 }
 
-fn browser_password_credential_id(exact_origin: &str, username: &str, dialog_id: &str) -> String {
+fn browser_password_credential_id(exact_origin: &str, dialog_id: &str) -> String {
     let host = url::Url::parse(exact_origin)
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
@@ -427,7 +426,7 @@ fn browser_password_credential_id(exact_origin: &str, username: &str, dialog_id:
     let slug = slug.trim_matches('-');
     let slug = if slug.is_empty() { "site" } else { slug };
     let digest = Sha256::digest(
-        [PASSWORD_SAVE_KIND, exact_origin, username, dialog_id]
+        [PASSWORD_SAVE_KIND, exact_origin, dialog_id]
             .join("\n")
             .as_bytes(),
     );
@@ -493,8 +492,11 @@ mod tests {
             ),
             "example.com (alice)"
         );
-        let id =
-            browser_password_credential_id("http://127.0.0.1:41234", "alice@example.com", "dlg-1");
+        let id = browser_password_credential_id("http://127.0.0.1:41234", "dlg-1");
+        let id_repeat = browser_password_credential_id("http://127.0.0.1:41234", "dlg-1");
+        let id_other = browser_password_credential_id("http://127.0.0.1:41234", "dlg-2");
+        assert_eq!(id, id_repeat);
+        assert_ne!(id, id_other);
         assert!(id.starts_with("browser-login-127-0-0-1-"));
         assert!(id.len() <= MAX_CREDENTIAL_ID_LEN);
         assert!(id
@@ -525,7 +527,7 @@ mod tests {
             crate::config::vault_use::vault_origin("https://accounts.example.com:8443/login")
                 .unwrap();
         assert_eq!(origin, "https://accounts.example.com:8443");
-        let cred_id = browser_password_credential_id(&origin, "alice@example.com", "dlg-1414");
+        let cred_id = browser_password_credential_id(&origin, "dlg-1414");
         let credential = build_saved_password_credential(
             &cred_id,
             "accounts.example.com:8443 (alice@example.com)",

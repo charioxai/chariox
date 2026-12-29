@@ -807,3 +807,129 @@ fn browser_password_save_keeps_two_protected_username_accounts_on_one_site_disti
         })
     });
 }
+
+#[test]
+fn browser_password_save_preserves_protocol_keys_and_origin_when_protected_values_match() {
+    let _environment = crate::env_lock::lock();
+    run_test(|| {
+        Box::pin(async {
+            let temp = TestTempDir::new("row-3005-preserve-protocol-keys");
+            let root = temp.path().to_path_buf();
+            let config = unlocked_vault_config(&root);
+            let app = DaemonApp::bootstrap(config.clone()).unwrap();
+            let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+            let script = root.join("controller.sh");
+            std::fs::write(&script, CONTROLLER).unwrap();
+
+            // Register protected values matching the protocol key `found` and a prefix of the
+            // trusted binding `origin` (`https://accounts`). Neither may break pending-save
+            // detection or corrupt the saved origin binding.
+            let scope = crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            );
+            let obs = &router
+                .runtime_state()
+                .owned
+                .kernel_browser_secret_observations;
+            obs.register(&scope, "found").unwrap();
+            obs.register(&scope, "https://accounts").unwrap();
+
+            router.runtime_state().install_quiet_browser_fixture(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                &script,
+                &root,
+            );
+
+            let saved = accept_save_password(&router)
+                .await
+                .expect("protected values matching protocol keys or origin must not break save");
+            let cred_id = saved["saved_to_vault"]["credential_id"]
+                .as_str()
+                .expect("saved_to_vault.credential_id");
+            assert_eq!(saved["saved_to_vault"]["origin"], INVENTED_ORIGIN);
+
+            let creds = crate::credential::load_user_credentials().unwrap();
+            assert_eq!(creds.len(), 1);
+            assert_eq!(creds[0].allowed_hosts, vec![INVENTED_ORIGIN.to_string()]);
+            let service = crate::secret::RuntimeSecretService::with_vault_config(
+                creds,
+                &config.user_config.credential_vault,
+            )
+            .unwrap();
+            assert_eq!(
+                service
+                    .browser_secret_input_for_target_url(cred_id, &format!("{INVENTED_ORIGIN}/ok"))
+                    .unwrap(),
+                INVENTED_PASSWORD
+            );
+
+            router.runtime_state().shutdown_cleanup().await.unwrap();
+        })
+    });
+}
+
+#[test]
+fn browser_password_save_retry_keeps_same_credential_id_if_username_becomes_protected() {
+    let _environment = crate::env_lock::lock();
+    run_test(|| {
+        Box::pin(async {
+            let temp = TestTempDir::new("row-3005-stable-id-retry");
+            let root = temp.path().to_path_buf();
+            let config = unlocked_vault_config(&root);
+            let app = DaemonApp::bootstrap(config.clone()).unwrap();
+            let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+            let script = root.join("controller.sh");
+            std::fs::write(&script, CONTROLLER).unwrap();
+            std::fs::write(root.join("fail-discard"), b"1").unwrap();
+            router.runtime_state().install_quiet_browser_fixture(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                &script,
+                &root,
+            );
+
+            // Press 1: username is not yet protected; Vault save succeeds, discard fails.
+            let first = accept_save_password(&router)
+                .await
+                .expect("first press must succeed even when discard fails");
+            let cred_id_1 = first["saved_to_vault"]["credential_id"]
+                .as_str()
+                .expect("cred_id_1")
+                .to_owned();
+
+            // Before Press 2 on the same dialog, observation protection registers the username.
+            let scope = crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            );
+            router
+                .runtime_state()
+                .owned
+                .kernel_browser_secret_observations
+                .register(&scope, INVENTED_USER)
+                .unwrap();
+
+            // Press 2: credential ID must stay identical and not create a duplicate Vault entry.
+            let second = accept_save_password(&router)
+                .await
+                .expect("retry after username becomes protected must stay idempotent");
+            let cred_id_2 = second["saved_to_vault"]["credential_id"]
+                .as_str()
+                .expect("cred_id_2");
+            assert_eq!(
+                cred_id_2, cred_id_1,
+                "credential ID must remain stable when username masking changes between retries"
+            );
+            let creds = crate::credential::load_user_credentials().unwrap();
+            assert_eq!(
+                creds.len(),
+                1,
+                "retry on the same dialog must not create a second Vault entry"
+            );
+            assert!(
+                root.join("discarded").exists(),
+                "retry must discard the lingering prompt on the host"
+            );
+
+            router.runtime_state().shutdown_cleanup().await.unwrap();
+        })
+    });
+}
