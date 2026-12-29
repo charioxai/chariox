@@ -3,7 +3,7 @@
 name: CI
 
 # A newer head of the same pull request replaces the run still going for the older head; runs on
-# main and manual runs are never cancelled.
+# main, next/**, and manual runs are never cancelled.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -13,6 +13,7 @@ on:
   push:
     branches:
       - main
+      - 'next/**'
   pull_request:
     # A draft pull request is work in progress and runs no job (each job is skipped while it
     # is a draft). Opening a ready PR or marking a draft ready starts CI on that head, and every
