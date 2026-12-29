@@ -862,18 +862,18 @@ impl KernelRuntimeState {
             self.interrupted_request_again(&agent, completed, repeat_id.clone(), None)?;
         repeat.force_queue = true;
         owned.admit_agent_task(&repeat)?;
-        owned.durable_state_store.agent_bind_reply_repeat(
-            session_id,
-            agent_id,
-            completed.id(),
-            &repeat_id,
-        )?;
         let waits = owned.submit_remote_prepared_prompt(&repeat);
         if !matches!(waits, Ok(Some(_))) {
             owned.withdraw_agent_task(&repeat_id)?;
             // `None`: the agent works on this machine by now.
             return waits.map(|_| false);
         }
+        owned.durable_state_store.agent_bind_reply_repeat(
+            session_id,
+            agent_id,
+            completed.id(),
+            &repeat_id,
+        )?;
         crate::logging::info_with_fields(
             "daemon.remote_prompt_dispatch",
             "a leased turn's provider stopped answering; the home sends the request again",

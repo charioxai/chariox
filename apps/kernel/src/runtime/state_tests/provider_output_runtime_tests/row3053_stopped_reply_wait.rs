@@ -1167,3 +1167,180 @@ async fn row3053_old_stopped_agents_after_update_send_no_wave() {
     drop(router);
     drop(worktree);
 }
+
+#[tokio::test]
+async fn row3053_failed_remote_repeat_submit_does_not_rebind_or_orphan_reply_wait() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let f = PeerReplyFixture::start("row3053-failed-remote-repeat", &config).await;
+
+    let (seq, reply_prompt) = f.send_reply_request().await;
+    let reply_source = format!("agent-event-{}-{seq}", f.recipient);
+    let run = f
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&f.room, &f.recipient)
+        .unwrap();
+    let completed = {
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        f.runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &f.recipient)
+            .expect("recipient has active reply prompt")
+    };
+    assert_eq!(completed.id(), reply_prompt);
+
+    // Clear the active prompt slot so `repeats_unanswered_leased_turn` attempts to submit
+    // a remote repeat, which returns `Ok(None)` because the recipient is not leased.
+    f.runtime
+        .owned
+        .complete_local_prompt_without_advance(&f.room, &f.recipient, Some(run.id()))
+        .unwrap();
+    let retryable_stream_end = crate::provider::TurnOutcome::new(
+        crate::provider::TurnOutcomeKind::StreamEnded,
+        true,
+        "The provider stopped responding mid-turn.",
+    );
+    let repeated = f
+        .runtime
+        .repeats_unanswered_leased_turn(
+            &f.room,
+            &f.recipient,
+            &completed,
+            run.id(),
+            Some(&retryable_stream_end),
+        )
+        .unwrap();
+    assert!(
+        !repeated,
+        "non-leased recipient must not report remote repeat queued"
+    );
+
+    let repeat_id = format!("{}{reply_prompt}", crate::app::TURN_REPEAT_PREFIX);
+    assert!(
+        f.runtime
+            .owned
+            .durable_state_store
+            .agent_task(&repeat_id)
+            .unwrap()
+            .is_none(),
+        "withdrawn repeat task must not remain in ledger"
+    );
+    let orig_task = f
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_task(&reply_prompt)
+        .unwrap()
+        .expect("original reply task still exists");
+    assert!(
+        f.runtime
+            .owned
+            .durable_state_store
+            .agent_task_owes_reply(&orig_task)
+            .unwrap(),
+        "original reply task must still own its reply obligation after failed remote repeat submit (source={reply_source})"
+    );
+    // Settling the original task afterwards must still deliver the answer to the asker.
+    record_final_answer(
+        &f.runtime,
+        &f.room,
+        &f.recipient,
+        run.id(),
+        &reply_prompt,
+        "answer after failed remote repeat",
+    );
+    let settlement = f
+        .runtime
+        .owned
+        .settle_agent_task(&f.room, &f.recipient, &completed, run.id(), false)
+        .unwrap();
+    f.runtime
+        .finish_agent_task_settlement(settlement, &completed)
+        .await
+        .unwrap();
+    f.runtime.sweep_agent_lifecycle().await.unwrap();
+    let replies: Vec<_> = inbox_of(&f.runtime, &f.room, &f.asker)
+        .into_iter()
+        .filter(|event| event.source_id == reply_source && event.kind == "source_completed")
+        .collect();
+    assert_eq!(
+        replies.len(),
+        1,
+        "original reply wait must still deliver once after failed remote repeat submit: {replies:?}"
+    );
+
+    f.runtime.shutdown_cleanup().await.unwrap();
+    drop(f.router);
+}
+
+#[tokio::test]
+async fn row3053_error_recipient_without_blocked_reply_task_retires_reply_wait() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let f = PeerReplyFixture::start("row3053-error-no-blocked-task", &config).await;
+
+    // Put recipient in AgentState::Error with NO Blocked task owing a reply FIRST
+    // (simulating a permanent startup error or a reply_requested message queued for
+    // an already-errored agent), then queue a reply-requested message to it.
+    f.runtime
+        .owned
+        .agent_store
+        .set_agent_state(&f.recipient, crate::agent::AgentState::Error)
+        .unwrap();
+    let sent = f
+        .runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &f.asker_token,
+            "chariox.send_agent_message",
+            serde_json::json!({
+                "agent": f.recipient,
+                "origin_prompt_id": f.asker_prompt_id,
+                "message": "Queued question for already-errored agent without a blocked task.",
+                "urgent": false,
+                "reply_requested": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(sent.ok, "{:?}", sent.payload);
+    let msg = inbox_of(&f.runtime, &f.room, &f.recipient)
+        .into_iter()
+        .find(|event| {
+            event.kind == "message" && event.source_id == f.asker && event.reply_requested
+        })
+        .expect("reply-requested message queued for recipient");
+    let reply_source = format!("agent-event-{}-{}", f.recipient, msg.sequence);
+
+    f.runtime.sweep_agent_lifecycle().await.unwrap();
+
+    let asker_events = inbox_of(&f.runtime, &f.room, &f.asker);
+    let lost: Vec<_> = asker_events
+        .iter()
+        .filter(|event| event.source_id == reply_source && event.kind == "source_lost")
+        .collect();
+    assert_eq!(
+        lost.len(),
+        1,
+        "Error recipient with no Blocked reply task must retire unsettled reply wait: {asker_events:?}"
+    );
+    assert!(
+        f.runtime
+            .owned
+            .durable_state_store
+            .agent_registrations(&f.asker_prompt_id)
+            .unwrap()
+            .iter()
+            .all(|r| !r.live),
+        "asker reply registration must be closed when Error recipient has no resumable Blocked task"
+    );
+
+    f.runtime.shutdown_cleanup().await.unwrap();
+    drop(f.router);
+}

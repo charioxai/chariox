@@ -22,6 +22,24 @@ impl KernelRuntimeOwnedState {
         announced.insert(task.task_id.clone(), task.revision) != Some(task.revision)
     }
 
+    /// True when `agent_id` has an active or resumable (`Working`, `Waiting`, or `Blocked`)
+    /// task in `room_id` that still owes a reply.
+    pub(crate) fn agent_has_open_reply_task(&self, room_id: &str, agent_id: &str) -> bool {
+        self.durable_state_store
+            .agent_tasks(Some(room_id), Some(agent_id))
+            .unwrap_or_default()
+            .iter()
+            .any(|task| {
+                matches!(
+                    task.state,
+                    ExecutionState::Working | ExecutionState::Waiting | ExecutionState::Blocked
+                ) && self
+                    .durable_state_store
+                    .agent_task_owes_reply(task)
+                    .unwrap_or(false)
+            })
+    }
+
     /// Returns true when this admission created the task.
     pub fn admit_agent_task(
         &self,
@@ -2438,6 +2456,20 @@ impl KernelRuntimeState {
                             deadline: false,
                         })?;
                 }
+                Ok(recipient)
+                    if recipient.state() == crate::agent::AgentState::Error
+                        && !self.owned.agent_has_open_reply_task(&room, &agent) =>
+                {
+                    self.owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::DelegateUnavailable {
+                        room,
+                        agent,
+                        reason:
+                            crate::durable_state::agent_lifecycle::DelegateGoneReason::SourceLost,
+                        now,
+                    })?;
+                }
                 Err(error) => return Err(error),
                 _ => {}
             }
@@ -2842,25 +2874,14 @@ impl KernelRuntimeState {
                             Some(false)
                         }
                         (Some(_), None) => None,
-                        // Row 3053: a live child stopped on a provider error with a resumable
-                        // Blocked reply task is not gone; only an agent in Error with no such
+                        // Row 3053: a live child stopped on a provider error with an open or
+                        // resumable reply task is not gone; only an agent in Error with no such
                         // task reports source loss on an unbound delegate obligation.
                         _ if self.owned.agent_store.get_agent(source).is_ok_and(|agent| {
                             agent.state() == crate::agent::AgentState::Error
                                 && !self
                                     .owned
-                                    .durable_state_store
-                                    .agent_tasks(Some(agent.session_id()), Some(source))
-                                    .unwrap_or_default()
-                                    .iter()
-                                    .any(|child| {
-                                        child.state == ExecutionState::Blocked
-                                            && self
-                                                .owned
-                                                .durable_state_store
-                                                .agent_task_owes_reply(child)
-                                                .unwrap_or(false)
-                                    })
+                                    .agent_has_open_reply_task(agent.session_id(), source)
                         }) =>
                         {
                             Some(false)
