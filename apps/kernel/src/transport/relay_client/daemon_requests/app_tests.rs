@@ -22,7 +22,7 @@ async fn request_decode_refusal_uses_existing_relay_message_field() {
         ),
         (
             br#"{"AcceptAppHostAction":{"session_id":"s","operation_id":17}}"#.as_slice(),
-            "AcceptAppHostAction.operation_id: invalid type: integer `17`, expected a string",
+            "AcceptAppHostAction.operation_id: invalid type: an integer, expected a string",
             false,
         ),
         (

@@ -19,7 +19,7 @@ pub const MAX_DECODE_MESSAGE_CHARS: usize = 590;
 
 pub fn message(prefix: &str, error: &serde_json::Error, request: Option<&Value>) -> String {
     let Some(request) = request else {
-        return format!("{prefix}: {error}");
+        return format!("{prefix}: {}", compact_serde_detail(&error.to_string()));
     };
     let tracked = serde_path_to_error::deserialize::<_, crate::local::LocalDaemonRequest>(request);
     if let Err(tracked) = tracked {
@@ -42,7 +42,7 @@ pub fn message(prefix: &str, error: &serde_json::Error, request: Option<&Value>)
             .and_then(|value| serde_json::to_string(&value).ok());
         return format_bounded(prefix, &path, &detail, example.as_deref());
     }
-    format!("{prefix}: {error}")
+    format!("{prefix}: {}", compact_serde_detail(&error.to_string()))
 }
 
 /// Refusal wording for `chariox_kernel_request` MCP tool calls: names the exact
@@ -66,9 +66,10 @@ pub fn tool_message(error: &serde_json::Error, request: &Value) -> String {
         }
         return message("invalid kernel request", error, Some(request));
     }
+    let scrubbed = compact_serde_detail(&error.to_string());
     clamp_chars(
         format!(
-            "invalid kernel request ({error}): use externally tagged JSON in request, for example {{\"ListSessions\":null}}; do not use method/params or type fields"
+            "invalid kernel request ({scrubbed}): use externally tagged JSON in request, for example {{\"ListSessions\":null}}; do not use method/params or type fields"
         ),
         MAX_DECODE_MESSAGE_CHARS,
     )
@@ -111,6 +112,7 @@ fn path_depth(path: &str) -> usize {
 }
 
 fn compact_serde_detail(detail: &str) -> String {
+    let detail = scrub_serde_values(detail);
     // Keep serde's error crisp when an enum has dozens of variants.
     if let Some((head, list)) = detail.split_once(", expected one of ") {
         let items: Vec<&str> = list.split(", ").take(6).collect();
@@ -118,7 +120,75 @@ fn compact_serde_detail(detail: &str) -> String {
             return format!("{head}, expected one of {}, ...", items.join(", "));
         }
     }
-    detail.to_string()
+    detail
+}
+
+/// Remove caller-supplied literal values that serde echoes in decode errors
+/// (`string "..."`, `integer \`...\``, `floating point \`...\``, `boolean \`...\``,
+/// `character \`...\``, `unknown variant \`...\``) so private request values never leak.
+fn scrub_serde_values(detail: &str) -> String {
+    let mut out = String::with_capacity(detail.len());
+    let mut rest = detail;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("unknown variant `") {
+            out.push_str("unknown variant");
+            if let Some(idx) = after.find("`, expected ") {
+                rest = &after[idx + 1..];
+            } else if let Some(idx) = after.rfind('`') {
+                rest = &after[idx + 1..];
+            } else {
+                rest = "";
+            }
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("string \"") {
+            out.push_str("a string");
+            rest = skip_quoted_literal(after);
+            continue;
+        }
+        let mut matched_backtick = false;
+        for (prefix, replacement) in [
+            ("integer `", "an integer"),
+            ("floating point `", "a number"),
+            ("boolean `", "a boolean"),
+            ("character `", "a character"),
+        ] {
+            if let Some(after) = rest.strip_prefix(prefix) {
+                out.push_str(replacement);
+                if let Some(idx) = after.find("`, expected ") {
+                    rest = &after[idx + 1..];
+                } else if let Some(idx) = after.find('`') {
+                    rest = &after[idx + 1..];
+                } else {
+                    rest = "";
+                }
+                matched_backtick = true;
+                break;
+            }
+        }
+        if matched_backtick {
+            continue;
+        }
+        let ch = rest.chars().next().expect("non-empty rest");
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+fn skip_quoted_literal(after_open_quote: &str) -> &str {
+    let mut chars = after_open_quote.char_indices();
+    let mut escaped = false;
+    while let Some((idx, ch)) = chars.next() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return &after_open_quote[idx + 1..];
+        }
+    }
+    ""
 }
 
 fn format_bounded(prefix: &str, path: &str, detail: &str, example: Option<&str>) -> String {
@@ -219,7 +289,7 @@ mod tests {
             ),
             (
                 r#"{"AcceptAppHostAction":{"session_id":"s","operation_id":17}}"#,
-                "AcceptAppHostAction.operation_id: invalid type: integer `17`, expected a string",
+                "AcceptAppHostAction.operation_id: invalid type: an integer, expected a string",
                 false,
             ),
         ] {
@@ -483,6 +553,91 @@ mod tests {
             "{} of {count} request variants produced non-deserializable examples:\n{}",
             failures.len(),
             failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn row2955_decode_errors_never_echo_private_request_values_and_owner_vault_avoids_reveal() {
+        let probes: &[(&str, Value)] = &[
+            (
+                "PRIV_LIMIT_TOK_847291",
+                serde_json::json!({"Call": {"command": {"op": "history", "limit": "PRIV_LIMIT_TOK_847291"}}}),
+            ),
+            (
+                "PRIV_HANDLER_SEC_551902",
+                serde_json::json!({"Call": {"command": {"op": "answer", "call_id": "c", "handler": "PRIV_HANDLER_SEC_551902"}}}),
+            ),
+            (
+                "PRIV_BINDING_VAL_331827",
+                serde_json::json!({"OwnerVault": {"action": "create", "use_binding": "PRIV_BINDING_VAL_331827", "value": "PRIV_VAULT_PASS_992014"}}),
+            ),
+            (
+                "PRIV_VAULT_PASS_992014",
+                serde_json::json!({"OwnerVault": {"action": "create", "use_binding": "PRIV_BINDING_VAL_331827", "value": "PRIV_VAULT_PASS_992014"}}),
+            ),
+            (
+                "PRIV_BAD_TAG_664209",
+                serde_json::json!({"Assistants": {"action": "PRIV_BAD_TAG_664209"}}),
+            ),
+            (
+                "PRIV_VAULT_ORIGIN_887766",
+                serde_json::json!({"CreateCredentialVault": {"origin": "PRIV_VAULT_ORIGIN_887766"}}),
+            ),
+            (
+                "PRIV_HANDLER_KIND_443322",
+                serde_json::json!({"Call": {"command": {"op": "answer", "call_id": "c", "handler": {"kind": "PRIV_HANDLER_KIND_443322"}}}}),
+            ),
+            (
+                "PRIV_BACKTICK`SECRET\"QUOTE",
+                serde_json::json!({"Assistants": {"action": "PRIV_BACKTICK`SECRET\"QUOTE"}}),
+            ),
+            (
+                "9876543210",
+                serde_json::json!({"AcceptAppHostAction": {"session_id": "s", "operation_id": 9876543210_u64}}),
+            ),
+        ];
+
+        for (secret, bad) in probes {
+            let err = serde_json::from_value::<LocalDaemonRequest>(bad.clone()).unwrap_err();
+            let cli_reply = message(DECODE_PREFIX, &err, Some(bad));
+            let mcp_reply = tool_message(&err, bad);
+            assert!(
+                !cli_reply.contains(secret),
+                "CLI decode error echoed private value {secret:?}: {cli_reply}"
+            );
+            assert!(
+                !mcp_reply.contains(secret),
+                "MCP decode error echoed private value {secret:?}: {mcp_reply}"
+            );
+            assert!(cli_reply.chars().count() < 600, "{cli_reply}");
+            assert!(mcp_reply.chars().count() < 600, "{mcp_reply}");
+        }
+
+        // Also verify raw serde fallback scrubbing with embedded quotes and backticks.
+        let scrubbed = compact_serde_detail(
+            "invalid type: string \"PRIV\\\"SECRET\", expected a map; unknown variant `PRIV`TAG`, expected one of `a`, `b`",
+        );
+        assert!(!scrubbed.contains("PRIV"), "{scrubbed}");
+        assert!(
+            scrubbed.contains("invalid type: a string, expected a map"),
+            "{scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("unknown variant, expected one of `a`, `b`"),
+            "{scrubbed}"
+        );
+
+        // OwnerVault read-first example must never suggest `reveal`.
+        let vault_bad = serde_json::json!({"OwnerVault": {"action": "create", "use_binding": "x"}});
+        let err = serde_json::from_value::<LocalDaemonRequest>(vault_bad.clone()).unwrap_err();
+        let reply = message(DECODE_PREFIX, &err, Some(&vault_bad));
+        assert!(
+            !reply.contains("\"reveal\""),
+            "OwnerVault example must not suggest secret-revealing action: {reply}"
+        );
+        assert!(
+            reply.contains("\"activity\""),
+            "OwnerVault example should suggest non-secret activity read: {reply}"
         );
     }
 }

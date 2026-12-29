@@ -222,7 +222,7 @@ fn diagnose_type(
                         return Some((
                             join_path(path),
                             format!(
-                                "unknown variant `{name}`, expected {}",
+                                "unknown variant, expected {}",
                                 preview_variants(variants, 6)
                             ),
                         ));
@@ -243,7 +243,7 @@ fn diagnose_type(
                         return Some((
                             join_path(path),
                             format!(
-                                "unknown variant `{name}`, expected {}",
+                                "unknown variant, expected {}",
                                 preview_variants(variants, 6)
                             ),
                         ));
@@ -339,7 +339,7 @@ fn diagnose_type(
                 return Some((
                     p,
                     format!(
-                        "unknown variant `{tag_str}`, expected {}",
+                        "unknown variant, expected {}",
                         preview_variants(variants, 6)
                     ),
                 ));
@@ -422,7 +422,7 @@ fn diagnose_type(
                 return Some((
                     p,
                     format!(
-                        "unknown variant `{tag_str}`, expected {}",
+                        "unknown variant, expected {}",
                         preview_variants(variants, 6)
                     ),
                 ));
@@ -900,8 +900,8 @@ fn is_read_verb(lower: &str) -> bool {
         "describe", "fetch", "lookup", "find", "count", "ping",
     ];
     const READ_NOUNS: &[&str] = &[
-        "status", "history", "areas", "health", "state", "info", "catalog", "summary", "snapshot",
-        "settings", "policy", "person", "default",
+        "status", "history", "activity", "areas", "health", "state", "info", "catalog", "summary",
+        "snapshot", "settings", "policy", "person", "default",
     ];
     READ_NOUNS.contains(&lower)
         || READ_VERBS
@@ -939,6 +939,7 @@ fn has_sensitive_name(lower: &str) -> bool {
         "reboot",
         "shutdown",
         "unlock",
+        "reveal",
         "passphrase",
         "secret",
     ];
@@ -994,23 +995,20 @@ fn join_path(path: &[String]) -> String {
     path.join(".")
 }
 
-fn json_kind(value: &Value) -> String {
+fn json_kind(value: &Value) -> &'static str {
     match value {
-        Value::Null => "null".to_string(),
-        Value::Bool(b) => format!("boolean `{b}`"),
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
         Value::Number(n) => {
             if n.is_i64() || n.is_u64() {
-                format!("integer `{n}`")
+                "an integer"
             } else {
-                format!("floating point `{n}`")
+                "a number"
             }
         }
-        Value::String(s) => {
-            let short: String = s.chars().take(32).collect();
-            format!("string {short:?}")
-        }
-        Value::Array(_) => "sequence".to_string(),
-        Value::Object(_) => "map".to_string(),
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "a map",
     }
 }
 
