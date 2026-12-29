@@ -19,14 +19,31 @@ enum FieldTy {
 }
 
 #[derive(Clone, Copy)]
+struct StrRef(u32, u16);
+
+impl StrRef {
+    fn as_str(self) -> &'static str {
+        let start = self.0 as usize;
+        let end = start + usize::from(self.1);
+        &STRINGS[start..end]
+    }
+}
+
+#[derive(Clone, Copy)]
 struct FieldDef {
-    name: &'static str,
+    name: StrRef,
     aliases_start: u16,
     aliases_len: u8,
     ty: FieldTy,
     optional: bool,
     nullable: bool,
     flatten: bool,
+}
+
+impl FieldDef {
+    fn name(&self) -> &'static str {
+        self.name.as_str()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -42,11 +59,17 @@ enum VariantKind {
 
 #[derive(Clone, Copy)]
 struct VariantDef {
-    wire_name: &'static str,
+    wire_name: StrRef,
     aliases_start: u16,
     aliases_len: u8,
     kind: VariantKind,
     is_other: bool,
+}
+
+impl VariantDef {
+    fn wire_name(&self) -> &'static str {
+        self.wire_name.as_str()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -63,14 +86,14 @@ enum TypeDef {
         variants_len: u16,
     },
     InternEnum {
-        tag: &'static str,
+        tag: StrRef,
         variants_start: u16,
         variants_len: u16,
         deny_unknown: bool,
     },
     AdjacentEnum {
-        tag: &'static str,
-        content: &'static str,
+        tag: StrRef,
+        content: StrRef,
         variants_start: u16,
         variants_len: u16,
     },
@@ -90,10 +113,10 @@ fn variants_slice(start: u16, len: u16) -> &'static [VariantDef] {
     &VARIANTS[start..end]
 }
 
-fn aliases_slice(start: u16, len: u8) -> &'static [&'static str] {
+fn aliases_iter(start: u16, len: u8) -> impl Iterator<Item = &'static str> {
     let start = usize::from(start);
     let end = start + usize::from(len);
-    &ALIASES[start..end]
+    ALIASES[start..end].iter().map(|entry| entry.as_str())
 }
 
 fn root_variants() -> &'static [VariantDef] {
@@ -107,7 +130,7 @@ fn root_variants() -> &'static [VariantDef] {
 }
 
 pub(super) fn top_level_variant_names() -> impl Iterator<Item = &'static str> {
-    root_variants().iter().map(|v| v.wire_name)
+    root_variants().iter().map(VariantDef::wire_name)
 }
 
 pub(super) fn has_top_level_variant(name: &str) -> bool {
@@ -146,12 +169,12 @@ pub(super) fn example_for_variant(name: &str) -> Option<Value> {
 
 fn find_variant(variants: &'static [VariantDef], name: &str) -> Option<&'static VariantDef> {
     variants.iter().find(|v| {
-        v.wire_name == name || aliases_slice(v.aliases_start, v.aliases_len).contains(&name)
+        v.wire_name() == name || aliases_iter(v.aliases_start, v.aliases_len).any(|a| a == name)
     })
 }
 
 fn field_matches_key(field: &FieldDef, key: &str) -> bool {
-    field.name == key || aliases_slice(field.aliases_start, field.aliases_len).contains(&key)
+    field.name() == key || aliases_iter(field.aliases_start, field.aliases_len).any(|a| a == key)
 }
 
 fn diagnose_type(
@@ -272,6 +295,7 @@ fn diagnose_type(
             variants_len,
             deny_unknown,
         } => {
+            let tag = tag.as_str();
             let variants = variants_slice(variants_start, variants_len);
             let Some(obj) = value.as_object() else {
                 return Some((
@@ -358,6 +382,8 @@ fn diagnose_type(
             variants_start,
             variants_len,
         } => {
+            let tag = tag.as_str();
+            let content = content.as_str();
             let variants = variants_slice(variants_start, variants_len);
             let Some(obj) = value.as_object() else {
                 return Some((
@@ -497,7 +523,7 @@ fn diagnose_struct_fields(
             continue;
         }
         if !obj.keys().any(|k| field_matches_key(field, k.as_str())) {
-            return Some((join_path(path), format!("missing field `{}`", field.name)));
+            return Some((join_path(path), format!("missing field `{}`", field.name())));
         }
     }
 
@@ -546,8 +572,8 @@ fn collect_allowed_field_names(
                 _ => return true,
             }
         } else {
-            out.push(field.name);
-            out.extend_from_slice(aliases_slice(field.aliases_start, field.aliases_len));
+            out.push(field.name());
+            out.extend(aliases_iter(field.aliases_start, field.aliases_len));
         }
     }
     false
@@ -608,12 +634,13 @@ fn build_extern_variant_example(
     depth: u8,
 ) -> Value {
     match variant.kind {
-        VariantKind::Unit => Value::String(variant.wire_name.to_string()),
+        VariantKind::Unit => Value::String(variant.wire_name().to_string()),
         VariantKind::Newtype(ty) => {
             let mut map = Map::new();
+            let wire_name = variant.wire_name();
             map.insert(
-                variant.wire_name.to_string(),
-                build_field_ty_example(ty, variant.wire_name, payload_hint, depth + 1),
+                wire_name.to_string(),
+                build_field_ty_example(ty, wire_name, payload_hint, depth + 1),
             );
             Value::Object(map)
         }
@@ -624,7 +651,7 @@ fn build_extern_variant_example(
         } => {
             let mut map = Map::new();
             map.insert(
-                variant.wire_name.to_string(),
+                variant.wire_name().to_string(),
                 build_struct_example(
                     fields_slice(fields_start, fields_len),
                     payload_hint,
@@ -666,16 +693,18 @@ fn build_type_example(type_id: u16, field_name: &str, hint: Option<&Value>, dept
             variants_len,
             ..
         } => {
+            let tag = tag.as_str();
             let variants = variants_slice(variants_start, variants_len);
             let chosen = hinted_safe_tagged_variant(variants, tag, hint)
                 .or_else(|| pick_safe_variant(variants).map(|(v, _)| v));
             let Some(variant) = chosen else {
                 return Value::Object(Map::new());
             };
+            let wire_name = variant.wire_name();
             let mut obj = match variant.kind {
                 VariantKind::Unit => Map::new(),
                 VariantKind::Newtype(ty) => {
-                    match build_field_ty_example(ty, variant.wire_name, hint, depth + 1) {
+                    match build_field_ty_example(ty, wire_name, hint, depth + 1) {
                         Value::Object(map) => map,
                         _ => Map::new(),
                     }
@@ -693,10 +722,7 @@ fn build_type_example(type_id: u16, field_name: &str, hint: Option<&Value>, dept
                     _ => Map::new(),
                 },
             };
-            obj.insert(
-                tag.to_string(),
-                Value::String(variant.wire_name.to_string()),
-            );
+            obj.insert(tag.to_string(), Value::String(wire_name.to_string()));
             Value::Object(obj)
         }
         TypeDef::AdjacentEnum {
@@ -705,6 +731,8 @@ fn build_type_example(type_id: u16, field_name: &str, hint: Option<&Value>, dept
             variants_start,
             variants_len,
         } => {
+            let tag = tag.as_str();
+            let content = content.as_str();
             let variants = variants_slice(variants_start, variants_len);
             let chosen = hinted_safe_tagged_variant(variants, tag, hint)
                 .or_else(|| pick_safe_variant(variants).map(|(v, _)| v));
@@ -714,7 +742,7 @@ fn build_type_example(type_id: u16, field_name: &str, hint: Option<&Value>, dept
             let mut obj = Map::new();
             obj.insert(
                 tag.to_string(),
-                Value::String(variant.wire_name.to_string()),
+                Value::String(variant.wire_name().to_string()),
             );
             let sub_hint = hint.and_then(|v| v.get(content));
             match variant.kind {
@@ -751,18 +779,17 @@ fn build_struct_example(fields: &'static [FieldDef], hint: Option<&Value>, depth
         if field.optional {
             continue;
         }
+        let name = field.name();
         if field.flatten {
-            if let Value::Object(flat) =
-                build_field_ty_example(field.ty, field.name, hint, depth + 1)
-            {
+            if let Value::Object(flat) = build_field_ty_example(field.ty, name, hint, depth + 1) {
                 obj.extend(flat);
             }
             continue;
         }
-        let sub_hint = hint.and_then(|v| v.get(field.name));
+        let sub_hint = hint.and_then(|v| v.get(name));
         obj.insert(
-            field.name.to_string(),
-            build_field_ty_example(field.ty, field.name, sub_hint, depth + 1),
+            name.to_string(),
+            build_field_ty_example(field.ty, name, sub_hint, depth + 1),
         );
     }
     Value::Object(obj)
@@ -847,7 +874,7 @@ fn pick_safe_variant(
 }
 
 fn variant_safety_rank(v: &VariantDef) -> (u8, usize) {
-    let lower = v.wire_name.to_ascii_lowercase();
+    let lower = v.wire_name().to_ascii_lowercase();
     let req_fields = required_field_count(v);
     let sensitive = has_sensitive_name(&lower) || variant_has_sensitive_field(v);
     let read_verb = is_read_verb(&lower);
@@ -863,7 +890,7 @@ fn variant_safety_rank(v: &VariantDef) -> (u8, usize) {
 }
 
 fn is_safe_read_variant(v: &VariantDef) -> bool {
-    let lower = v.wire_name.to_ascii_lowercase();
+    let lower = v.wire_name().to_ascii_lowercase();
     is_read_verb(&lower) && !has_sensitive_name(&lower) && !variant_has_sensitive_field(v)
 }
 
@@ -932,7 +959,7 @@ fn variant_has_sensitive_field(v: &VariantDef) -> bool {
         } => fields_slice(fields_start, fields_len)
             .iter()
             .filter(|f| !f.optional)
-            .any(|f| has_sensitive_name(&f.name.to_ascii_lowercase())),
+            .any(|f| has_sensitive_name(&f.name().to_ascii_lowercase())),
         VariantKind::Newtype(FieldTy::Named(id)) => match TYPES[usize::from(id)] {
             TypeDef::Struct {
                 fields_start,
@@ -941,7 +968,7 @@ fn variant_has_sensitive_field(v: &VariantDef) -> bool {
             } => fields_slice(fields_start, fields_len)
                 .iter()
                 .filter(|f| !f.optional)
-                .any(|f| has_sensitive_name(&f.name.to_ascii_lowercase())),
+                .any(|f| has_sensitive_name(&f.name().to_ascii_lowercase())),
             _ => false,
         },
         _ => false,
@@ -991,7 +1018,7 @@ fn preview_variants(variants: &'static [VariantDef], max: usize) -> String {
     let names: Vec<&str> = variants
         .iter()
         .filter(|v| !v.is_other)
-        .map(|v| v.wire_name)
+        .map(VariantDef::wire_name)
         .collect();
     preview_list(&names, max)
 }
@@ -1000,7 +1027,7 @@ fn preview_field_names(fields: &'static [FieldDef], max: usize) -> String {
     let names: Vec<&str> = fields
         .iter()
         .filter(|f| !f.flatten)
-        .map(|f| f.name)
+        .map(FieldDef::name)
         .collect();
     preview_list(&names, max)
 }

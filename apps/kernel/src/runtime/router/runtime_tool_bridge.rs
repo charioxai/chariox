@@ -777,13 +777,11 @@ fn parse_kernel_request(
             *args = serde_json::Value::Null;
         }
     }
-    <crate::local::LocalDaemonRequest as serde::Deserialize>::deserialize(&request).map_err(
-        |error| {
-            crate::runtime::kernel_access::error(
-                crate::transport::request_decode_error::tool_message(&error, &request),
-            )
-        },
-    )
+    serde_json::from_value(request.clone()).map_err(|error| {
+        crate::runtime::kernel_access::error(crate::transport::request_decode_error::tool_message(
+            &error, &request,
+        ))
+    })
 }
 
 /// `kernel` of `chariox_kernel_request`: absent or blank is this kernel; else one name, a list
