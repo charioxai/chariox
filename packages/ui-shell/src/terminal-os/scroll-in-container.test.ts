@@ -133,6 +133,59 @@ test("Row 1600: scrollIntoContainer scrolls only the nearest container without t
   assert.equal(jsdomTarget.scrollIntoViewCalls, 0)
 })
 
+test("Row 1600: scrollIntoContainer block:'nearest' preserves size-aware alignment for targets taller than the viewport", () => {
+  const outerShell = makeBox({ scrollTop: 0, scrollHeight: 4000, clientHeight: 900, top: 0, height: 900, overflowY: "auto" })
+  const viewport = makeBox({
+    scrollTop: 0,
+    scrollHeight: 3000,
+    clientHeight: 600,
+    top: 50,
+    height: 600,
+    overflowY: "auto",
+    parentElement: outerShell,
+  })
+  // 1200px tall run card inside a 600px viewport.
+  const card = makeBox({ top: 0, height: 1200, offsetTop: 100, offsetHeight: 1200, parentElement: viewport })
+
+  // 1) Oversized card starting below viewport top (partially visible at bottom):
+  // content y = 100..1300, viewport = [0, 600] -> align top to 100 (not 700) so heading stays visible.
+  viewport.scrollTop = 0
+  card.top = viewport.top + 100 - viewport.scrollTop
+  assert.equal(scrollIntoContainer(card as unknown as HTMLElement, { container: viewport as unknown as HTMLElement, block: "nearest" }), true)
+  assert.equal(viewport.scrollTop, 100)
+  assert.equal(outerShell.scrollTop, 0)
+
+  // 2) Oversized card starting completely below the viewport:
+  // content y = 800..2000, viewport = [0, 600] -> align top to 800.
+  viewport.scrollTop = 0
+  card.top = viewport.top + 800 - viewport.scrollTop
+  assert.equal(scrollIntoContainer(card as unknown as HTMLElement, { container: viewport as unknown as HTMLElement, block: "nearest" }), true)
+  assert.equal(viewport.scrollTop, 800)
+
+  // 3) Oversized card spanning across both viewport edges:
+  // content y = 100..1300, viewport = [300, 900] -> leave in place without jumping to top.
+  viewport.scrollTop = 300
+  card.top = viewport.top + 100 - viewport.scrollTop
+  assert.equal(scrollIntoContainer(card as unknown as HTMLElement, { container: viewport as unknown as HTMLElement, block: "nearest" }), false)
+  assert.equal(viewport.scrollTop, 300)
+
+  // 4) Oversized card partially above the viewport (ending inside viewport):
+  // content y = 100..1300, viewport = [1000, 1600] -> align bottom edge to 1300 - 600 = 700.
+  viewport.scrollTop = 1000
+  card.top = viewport.top + 100 - viewport.scrollTop
+  assert.equal(scrollIntoContainer(card as unknown as HTMLElement, { container: viewport as unknown as HTMLElement, block: "nearest" }), true)
+  assert.equal(viewport.scrollTop, 700)
+
+  // 5) Oversized card completely above the viewport:
+  // content y = 100..1300, viewport = [1600, 2200] -> align bottom edge to 1300 - 600 = 700.
+  viewport.scrollTop = 1600
+  card.top = viewport.top + 100 - viewport.scrollTop
+  assert.equal(scrollIntoContainer(card as unknown as HTMLElement, { container: viewport as unknown as HTMLElement, block: "nearest" }), true)
+  assert.equal(viewport.scrollTop, 700)
+  assert.equal(outerShell.scrollTop, 0)
+  assert.equal(card.scrollIntoViewCalls, 0)
+})
+
 test("Row 1600: Contacts, Agents panel, Appearance customize, and MachineTree use scrollIntoContainer instead of ancestor-jumping scrollIntoView", () => {
   const contacts = readSource("programs/contacts/contacts-view.tsx")
   assert.doesNotMatch(contacts, /\.scrollIntoView\b/, "Contacts jumpToLetter must scroll only its own list container")

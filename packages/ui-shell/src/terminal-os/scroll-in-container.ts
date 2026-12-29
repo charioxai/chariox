@@ -39,10 +39,26 @@ export function scrollIntoContainer(
     nextTop = top
   } else if (block === "center") {
     nextTop = viewHeight > 0 ? top - (viewHeight - height) / 2 : top
+  } else if (viewHeight > 0) {
+    const viewTop = container.scrollTop
+    const viewBottom = viewTop + viewHeight
+    const bottom = top + height
+    const spansViewport = top <= viewTop && bottom >= viewBottom
+    const fitsViewport = top >= viewTop && bottom <= viewBottom
+    if (!spansViewport && !fitsViewport) {
+      if (height > viewHeight) {
+        // Match CSSOM View block:"nearest" for targets taller than the viewport:
+        // align the top when starting below viewTop (keeping headings visible),
+        // or align the bottom when ending above viewBottom.
+        nextTop = top > viewTop ? top : bottom - viewHeight
+      } else if (top < viewTop) {
+        nextTop = top
+      } else {
+        nextTop = bottom - viewHeight
+      }
+    }
   } else if (top < container.scrollTop) {
     nextTop = top
-  } else if (viewHeight > 0 && top + height > container.scrollTop + viewHeight) {
-    nextTop = top + height - viewHeight
   }
 
   const maxTop = container.scrollHeight > 0 && viewHeight > 0
