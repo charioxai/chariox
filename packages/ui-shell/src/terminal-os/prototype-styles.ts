@@ -581,7 +581,10 @@ dialog.call-layer :is(small, time, .phone-pill-tab-label),
   .files-sync-note,
   .files-sync-field,
   .slices-sub,
-  .center-card-command-approval .ap-code pre
+  .center-card-command-approval .ap-code pre,
+  .signin-card-subtitle,
+  .interaction-problem,
+  .interaction-field-error
 ) {
   font-size: var(--ui-text-small) !important;
   line-height: 1.33;

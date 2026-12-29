@@ -7,7 +7,9 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { respondToInteractionRequest, type RoomInteraction } from "@chariox/terminal-domain"
 import { InteractionCards } from "./interaction-cards.js"
+import { interactionCardStyles } from "./interaction-card-styles.js"
 import { renderCenterInteractionCard } from "./notification-center/center-interaction-card.js"
+import { prototypeStyles } from "./prototype-styles.js"
 import type { InteractionActions } from "./interaction-stripes.js"
 
 function signInInteraction(overrides: Partial<RoomInteraction> = {}): RoomInteraction {
@@ -193,4 +195,66 @@ test("row 2989: center card Sign in opens editable prefilled sign-in card and wi
   })
   const withoutUser = respondToInteractionRequest("room-1", "id-1", "cancel")
   assert.equal("username" in withoutUser.RespondToInteraction, false)
+})
+
+test("row 2989: non-sign-in textarea keeps Shift+Enter newline without submitting and styles follow two-type-size rule", async t => {
+  const answers: { choiceId: string; reply?: string }[] = []
+  const actions: InteractionActions = {
+    answer: async (_it, choiceId, reply) => {
+      answers.push({ choiceId, ...(reply !== undefined ? { reply } : {}) })
+    },
+    sudo: async () => {},
+    passkey: () => false,
+  }
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+
+  const plain = signInInteraction({
+    id: "plain-reply-1",
+    cardType: "Question",
+    title: "Add a note",
+    message: "Write your answer.",
+    customChoice: {
+      id: "reply",
+      label: "Send",
+      placeholder: "Type here",
+      description: undefined,
+      minLength: 1,
+      maxLength: null,
+      secret: false,
+      username: undefined,
+    },
+  })
+
+  await act(async () => {
+    root.render(<InteractionCards roomId="room-1" interactions={[plain]} actions={actions} agentName="Coder" />)
+  })
+  const readBtn = host.querySelector<HTMLButtonElement>('button[data-action="read-interaction"]')!
+  assert.ok(readBtn)
+  await act(async () => { readBtn.click() })
+  const textarea = document.querySelector<HTMLTextAreaElement>("textarea.ui-textarea")!
+  assert.ok(textarea)
+  await act(async () => {
+    const proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")
+    proto?.set?.call(textarea, "line one")
+    textarea.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+
+  await act(async () => {
+    textarea.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true }))
+  })
+  assert.equal(answers.length, 0, "Shift+Enter must not submit non-sign-in textarea")
+
+  await act(async () => {
+    textarea.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", shiftKey: false, bubbles: true, cancelable: true }))
+  })
+  assert.deepEqual(answers, [{ choiceId: "reply", reply: "line one" }])
+
+  assert.doesNotMatch(interactionCardStyles, /\bfont-size\s*:/, "interactionCardStyles must not define ad-hoc font-size rules")
+  assert.match(prototypeStyles, /\.signin-card-subtitle[\s\S]*\.interaction-problem[\s\S]*\.interaction-field-error/)
 })

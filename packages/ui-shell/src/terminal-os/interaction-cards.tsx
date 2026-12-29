@@ -400,7 +400,7 @@ const InteractionDetail = memo(function InteractionDetail({ browser, interaction
               {custom.secret
                 ? <input className="ui-input" data-autofocus type="password" onKeyDown={event => { cancelPhoneField(event, () => setReply("")) }} aria-label={custom.label} autoComplete="off" value={reply} placeholder={custom.placeholder} onInput={event => setReply(event.currentTarget.value)} />
                 // Enter sends the reply and Shift+Enter breaks the line; Esc stays with the popup.
-                : <textarea className="ui-textarea" rows={4} autoFocus value={reply} aria-label={custom.label || "Your answer"} placeholder={custom.placeholder || custom.label || undefined} onInput={event => setReply(event.currentTarget.value)} onKeyDown={event => { if (cancelPhoneField(event, () => setReply(""))) return; if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); if (!pending && !tooShort) onChoose({ id: custom.id }, reply) } }} />}
+                : <textarea className="ui-textarea" rows={4} autoFocus value={reply} aria-label={custom.label || "Your answer"} placeholder={custom.placeholder || custom.label || undefined} onInput={event => setReply(event.currentTarget.value)} onKeyDown={event => { if (cancelPhoneField(event, () => setReply(""))) return; if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); if (!pending && !tooShort) onChoose({ id: custom.id }, reply) } }} />}
             </label>
           ) : null}
           {describedChoices.length ? <dl className="interaction-message">
