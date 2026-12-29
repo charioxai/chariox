@@ -588,6 +588,43 @@ fn row_2836_old_call_words_and_brief_survive_kernel_restarts_and_explicit_delete
                 !dispatched_call_prompt.contains("CEDARNOTE_2836"),
                 "dispatched phone-call turn leaked old call words: {dispatched_call_prompt}"
             );
+            // Provider acceptance of a withheld phone-call turn must neither mark the run as
+            // holding Room history nor consume any pending handoff.
+            state.owned.consume_pending_context_handoff(
+                &session_id,
+                &agent_id,
+                Some(call_prompt.id()),
+                &run,
+            );
+            state.owned.consume_delivered_turn_context(
+                &session_id,
+                &agent_id,
+                call_prompt.id(),
+                &run,
+            );
+            crate::app::NativePromptHandoffPolicy::accepted(
+                &state.owned,
+                &session_id,
+                &agent_id,
+                run.id(),
+                Some(call_prompt.id()),
+            )
+            .unwrap();
+            crate::app::NativePromptHandoffPolicy::accepted(
+                &state.owned,
+                &session_id,
+                &agent_id,
+                run.id(),
+                None,
+            )
+            .unwrap();
+            assert!(
+                !state
+                    .owned
+                    .pending_agent_context_handoffs
+                    .run_holds_conversation(&session_id, &agent_id, &run),
+                "accepting a withheld phone-call turn must not mark the run as holding Room history"
+            );
 
             harness
                 .dispatch(LocalDaemonRequest::Call(CallRequest {
@@ -611,8 +648,25 @@ fn row_2836_old_call_words_and_brief_survive_kernel_restarts_and_explicit_delete
                     tokio::time::sleep(Duration::from_millis(10)).await
                 });
             }
+            // Even a late acceptance callback arriving after Hangup for the call turn ID must not
+            // mark the run as holding Room history.
+            state.owned.consume_pending_context_handoff(
+                &session_id,
+                &agent_id,
+                Some(call_prompt.id()),
+                &run,
+            );
+            assert!(
+                !state
+                    .owned
+                    .pending_agent_context_handoffs
+                    .run_holds_conversation(&session_id, &agent_id, &run),
+                "late phone-call acceptance after Hangup must not mark the run as holding Room history"
+            );
 
-            // Control check: once off the call, stored Room history/brief IS still live for a non-call turn.
+            // Control check: once off the call, stored Room history/brief IS still delivered to
+            // this same run on an ordinary Room turn, and only ordinary-turn acceptance marks the
+            // run as holding conversation.
             let non_call_injected = state
                 .owned
                 .prompt_with_pending_context_handoff(
@@ -627,6 +681,188 @@ fn row_2836_old_call_words_and_brief_survive_kernel_restarts_and_explicit_delete
             assert!(
                 non_call_injected.contains("CEDARNOTE_2836"),
                 "control check expected stored CEDARNOTE_2836 in non-call handoff: {non_call_injected}"
+            );
+            state.owned.consume_pending_context_handoff(
+                &session_id,
+                &agent_id,
+                Some("prompt-person-followup"),
+                &run,
+            );
+            assert!(
+                state
+                    .owned
+                    .pending_agent_context_handoffs
+                    .run_holds_conversation(&session_id, &agent_id, &run),
+                "accepting an ordinary Room turn must mark the run as holding Room history"
+            );
+
+            // End the first call's active prompt so the agent is idle for the second call.
+            harness.with_app_mut(|app| {
+                app.prompt_owner_complete_active_prompt_only(&session_id, &agent_id)
+                    .expect("first call turn should complete");
+            });
+
+            // A pre-existing explicit pending handoff must also stay pending across an accepted
+            // phone call and still be delivered to the next ordinary Room turn after Hangup.
+            state
+                .owned
+                .prepare_agent_fork_context_handoff(&run, &agent_id, &run);
+            assert!(
+                state
+                    .owned
+                    .pending_agent_context_handoffs
+                    .peek_matching(&session_id, &agent_id, &run)
+                    .is_some(),
+                "expected pre-existing explicit pending handoff"
+            );
+            modem.simulate_incoming_call("0", "+491709990001").unwrap();
+            harness.block_on_test_task(state.reconcile_calls(ModemSignal::Calls));
+            let LocalDaemonResponse::Call {
+                result: CallResult::Status { status },
+            } = harness
+                .dispatch(LocalDaemonRequest::Call(CallRequest {
+                    command: CallCommand::Status,
+                }))
+                .unwrap()
+            else {
+                panic!("expected phone status for second call");
+            };
+            let second_call = status
+                .open_calls
+                .into_iter()
+                .map(|open| open.call)
+                .find(|call| call.number.as_deref() == Some("+491709990001"))
+                .expect("second incoming call ringing");
+            harness
+                .dispatch(LocalDaemonRequest::Call(CallRequest {
+                    command: CallCommand::Answer {
+                        call_id: second_call.call_id.clone(),
+                        handler: CallHandlerChoice::Agent {
+                            instruction: "Take a message for Lena.".into(),
+                        },
+                    },
+                }))
+                .unwrap();
+            let second_deadline = Instant::now() + Duration::from_secs(10);
+            let second_call_prompt = loop {
+                if let Some(prompt) = harness.with_app(|app| {
+                    app.sessions()
+                        .get_session(&session_id)
+                        .ok()
+                        .and_then(|session| {
+                            session
+                                .active_prompt_for_agent(&agent_id)
+                                .into_iter()
+                                .chain(
+                                    session
+                                        .queued_prompts_for_agent(&agent_id)
+                                        .into_iter()
+                                        .flatten(),
+                                )
+                                .find(|prompt| {
+                                    prompt
+                                        .text_for_provider()
+                                        .contains("Take a message for Lena.")
+                                })
+                                .cloned()
+                        })
+                }) {
+                    break prompt;
+                }
+                assert!(
+                    Instant::now() < second_deadline,
+                    "second call did not start a call-agent turn in time"
+                );
+                harness.block_on_test_task(async {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                });
+            };
+            assert!(
+                state
+                    .owned
+                    .context_handoff_for_dispatch(
+                        &session_id,
+                        &agent_id,
+                        &run,
+                        second_call_prompt.id(),
+                        false,
+                    )
+                    .unwrap()
+                    .is_none(),
+                "phone-call turn must withhold pre-existing pending handoff"
+            );
+            state.owned.consume_pending_context_handoff(
+                &session_id,
+                &agent_id,
+                Some(second_call_prompt.id()),
+                &run,
+            );
+            crate::app::NativePromptHandoffPolicy::accepted(
+                &state.owned,
+                &session_id,
+                &agent_id,
+                run.id(),
+                Some(second_call_prompt.id()),
+            )
+            .unwrap();
+            assert!(
+                state
+                    .owned
+                    .pending_agent_context_handoffs
+                    .peek_matching(&session_id, &agent_id, &run)
+                    .is_some(),
+                "accepting a phone-call turn must preserve a pre-existing pending handoff"
+            );
+            harness
+                .dispatch(LocalDaemonRequest::Call(CallRequest {
+                    command: CallCommand::Hangup {
+                        call_id: second_call.call_id,
+                    },
+                }))
+                .unwrap();
+            let second_hangup_deadline = Instant::now() + Duration::from_secs(10);
+            while state
+                .owned
+                .calls
+                .active_agent_call_of(&session_id, &agent_id)
+                .is_some()
+            {
+                assert!(
+                    Instant::now() < second_hangup_deadline,
+                    "second call did not clear active call state after Hangup"
+                );
+                harness.block_on_test_task(async {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                });
+            }
+            let after_second_call = state
+                .owned
+                .prompt_with_pending_context_handoff(
+                    &session_id,
+                    &agent_id,
+                    &run,
+                    "prompt-person-after-second-call",
+                    "Follow up after Lena's call",
+                    false,
+                )
+                .unwrap();
+            assert!(
+                after_second_call.contains("CEDARNOTE_2836"),
+                "preserved pending handoff must be delivered after Hangup: {after_second_call}"
+            );
+            state.owned.consume_pending_context_handoff(
+                &session_id,
+                &agent_id,
+                Some("prompt-person-after-second-call"),
+                &run,
+            );
+            assert!(
+                state
+                    .owned
+                    .pending_agent_context_handoffs
+                    .peek_matching(&session_id, &agent_id, &run)
+                    .is_none(),
+                "accepting the post-Hangup ordinary turn must consume the pending handoff"
             );
 
             // Explicit deletion by the person must still delete every word and handoff brief completely.

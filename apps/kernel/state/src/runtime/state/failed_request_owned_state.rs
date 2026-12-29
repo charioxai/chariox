@@ -88,7 +88,12 @@ impl KernelRuntimeOwnedState {
         delivered_prompt_id: &str,
         target_run: &crate::provider::RuntimeProviderRun,
     ) {
-        self.consume_pending_context_handoff(session_id, agent_id, target_run);
+        self.consume_pending_context_handoff(
+            session_id,
+            agent_id,
+            Some(delivered_prompt_id),
+            target_run,
+        );
         self.consume_failed_requests(agent_id, delivered_prompt_id);
     }
 

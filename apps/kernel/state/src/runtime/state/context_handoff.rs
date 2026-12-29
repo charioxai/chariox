@@ -144,7 +144,7 @@ impl PendingAgentContextHandoffStore {
             .cloned()
     }
 
-    fn run_holds_conversation(
+    pub fn run_holds_conversation(
         &self,
         session_id: &str,
         agent_id: &str,
@@ -960,12 +960,24 @@ impl super::KernelRuntimeOwnedState {
     }
 
     /// The run received the prompt, and with it any handoff it carried.
+    /// When the phone-call guard withheld a handoff for this prompt, keep any pending handoff
+    /// intact and do not mark the run as holding prior Room conversation.
     pub fn consume_pending_context_handoff(
         &self,
         session_id: &str,
         agent_id: &str,
+        prompt_id: Option<&str>,
         target_run: &RuntimeProviderRun,
     ) {
+        if prompt_id.is_some_and(|prompt_id| {
+            super::call_room::is_call_prompt(&self.calls, session_id, agent_id, prompt_id)
+        }) || self
+            .calls
+            .active_agent_call_of(session_id, agent_id)
+            .is_some()
+        {
+            return;
+        }
         if let Some(revision) = self
             .pending_agent_context_handoffs
             .consume_matching(session_id, agent_id, target_run)
@@ -1171,6 +1183,7 @@ mod tests {
         another_router.owned.consume_pending_context_handoff(
             &fixture.session_id,
             &fixture.agent_id,
+            None,
             &target,
         );
         assert!(
@@ -1679,6 +1692,7 @@ mod tests {
         fixture.runtime.owned.consume_pending_context_handoff(
             &fixture.session_id,
             &fixture.agent_id,
+            None,
             &returning,
         );
         assert!(
@@ -1703,6 +1717,7 @@ mod tests {
         fixture.runtime.owned.consume_pending_context_handoff(
             &fixture.session_id,
             &fixture.agent_id,
+            None,
             &reset,
         );
         assert!(
@@ -2044,6 +2059,7 @@ mod tests {
         fixture.runtime.owned.consume_pending_context_handoff(
             &fixture.session_id,
             &fixture.agent_id,
+            None,
             &fresh,
         );
 

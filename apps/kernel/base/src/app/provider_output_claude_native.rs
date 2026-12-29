@@ -232,7 +232,13 @@ pub trait NativePromptHandoffPolicy: Send + Sync {
         prompt_id: &str,
     ) -> Result<Option<crate::session::PromptQueueItem>, DaemonError>;
 
-    fn accepted(&self, session_id: &str, agent_id: &str, run_id: &str) -> Result<(), DaemonError>;
+    fn accepted(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        run_id: &str,
+        prompt_id: Option<&str>,
+    ) -> Result<(), DaemonError>;
 
     /// The run's transcript produced `chunks`: a turn is working on it.
     fn note_turn_work(&self, run_id: &str, active_prompt: Option<&str>);
@@ -1088,10 +1094,12 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
                     }
                     (_, context) => (context, Vec::new()),
                 };
-                let native_started = matches!(
-                    &outcome,
-                    crate::session::PromptSubmissionOutcome::Started { .. }
-                );
+                let started_prompt_id = match &outcome {
+                    crate::session::PromptSubmissionOutcome::Started { prompt } => {
+                        Some(prompt.id().to_string())
+                    }
+                    _ => None,
+                };
                 if let crate::session::PromptSubmissionOutcome::Started { prompt } = outcome {
                     fs::write(format!("{context_file}.approval-origin"), prompt.id()).map_err(
                         |error| DaemonError::LocalTransport {
@@ -1109,7 +1117,7 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
                 {
                     // Reply with the protected packet just prepared, never a
                     // mutable cache reread or an empty fallback after read failure.
-                    if native_started
+                    if started_prompt_id.is_some()
                         && provider_run
                             .pty_env()
                             .get("CHARIOX_CLAUDE_NATIVE_CONTEXT_RECEIPTS")
@@ -1140,9 +1148,14 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
                         continue;
                     }
                     write_claude_hook_context_response(context_file, request_id, context)?;
-                    if native_started {
+                    if let Some(prompt_id) = started_prompt_id.as_deref() {
                         if let Some(policy) = self.prompt_handoff {
-                            policy.accepted(session_id, &agent_id, provider_run_id)?;
+                            policy.accepted(
+                                session_id,
+                                &agent_id,
+                                provider_run_id,
+                                Some(prompt_id),
+                            )?;
                         }
                     }
                 }
