@@ -26,6 +26,7 @@ function fallbackBoxChrome(box: HTMLElement, attachments: boolean): number {
 }
 
 function setOverlayExtra(box: HTMLElement, next: string): void {
+  if (box.closest<HTMLElement>(".prompt-bar")?.dataset.desktopHidden === "true") return
   const shell = box.closest<HTMLElement>(".shell")
   if (!shell) return
   const current = shell.style.getPropertyValue("--prompt-overlay-extra")
@@ -210,7 +211,11 @@ export function useComposerSize(
     const boxRect = box.getBoundingClientRect()
     const elementRect = element.getBoundingClientRect()
     if (cache.observedWidth < 0 && elementRect.width > 0) cache.observedWidth = Math.round(elementRect.width)
-    const maximumBoxHeight = Math.max(40, systemBar ? boxRect.bottom - systemBar.getBoundingClientRect().bottom - 8 : 40)
+    const isDesktopFloating = box.closest<HTMLElement>(".prompt-bar")?.dataset.desktopFloating === "true"
+    const systemBottom = systemBar ? systemBar.getBoundingClientRect().bottom : 0
+    const maximumBoxHeight = isDesktopFloating
+      ? Math.max(40, view.innerHeight - systemBottom - 44)
+      : Math.max(40, systemBar ? boxRect.bottom - systemBottom - 8 : 40)
     const chromeHeight = boxRect.height > 0 && elementRect.height > 0
       ? Math.max(0, boxRect.height - elementRect.height)
       : fallbackBoxChrome(box, attachments)

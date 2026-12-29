@@ -14,6 +14,7 @@ import { roomViewStyles } from "./room-view-styles.js"
 import { agentsPanelStyles } from "./agents-panel/agents-panel-styles.js"
 import { buttonStyles } from "./button-styles.js"
 import { hiddenAnimationStyles } from "./hidden-animation-styles.js"
+import { floatingPromptStyles } from "./floating-prompt-styles.js"
 
 // What the prototype leaves to its script: the tiles' gaps, the Room canvas grid, the Prompt box's
 // extra control, and the native scrollbars every scroll area hides (a region capture refuses one).
@@ -486,5 +487,5 @@ ${hiddenAnimationStyles.trim()}
 
 // The Workflows window's own rules sit between these two parts once its code loads (shell-sheets.ts).
 export const terminalOsStylesBeforeWorkflows = shellFontFaces + "\n" + prototypeStyles + dockStyles + roomViewStyles + workflowStyles
-export const terminalOsStylesAfterWorkflows = shellStyles + paneStyles + buttonStyles + notificationStyles + responsibleStyles + paneStripStyles + agentsPanelStyles + materialStyles + batteryModeStyles
+export const terminalOsStylesAfterWorkflows = shellStyles + paneStyles + buttonStyles + notificationStyles + responsibleStyles + paneStripStyles + agentsPanelStyles + materialStyles + batteryModeStyles + floatingPromptStyles
 export const terminalOsStyles = terminalOsStylesBeforeWorkflows + terminalOsStylesAfterWorkflows

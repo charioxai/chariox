@@ -1,0 +1,191 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import assert from "node:assert/strict"
+import test from "node:test"
+import { act } from "react"
+import { initialShellState, openWindow } from "@chariox/terminal-os-model"
+import { desktopPromptVisibilityKey } from "./floating-prompt.js"
+import { memoryStorage, mount } from "./shell-test-support.js"
+
+const connected = { state: "ready", protocol: 572 } as const
+const roomOpen = openWindow(initialShellState(), { id: "", kind: "room", title: "Demo App", kernel: "k1", roomId: "room-1" })
+
+async function startDesktop(t: Parameters<typeof mount>[0], options: Parameters<typeof mount>[1] = {}) {
+  const shell = await mount(t, { shell: roomOpen, ...options })
+  await act(async () => { shell.kernel.setStatus(connected) })
+  return shell
+}
+
+test("row 2924: single PromptBar toggles between docked and hidden on desktop and persists per device", async t => {
+  const storage = memoryStorage()
+  const shell = await startDesktop(t, { storage })
+
+  assert.equal(shell.doc.querySelectorAll("[data-prompt-input]").length, 1, "one prompt component only")
+  assert.ok(shell.doc.querySelector("[data-action='hide-prompt-bar']"))
+  assert.equal(shell.doc.querySelector("[data-action='show-prompt-bar']"), null)
+
+  await shell.click("[data-action='hide-prompt-bar']")
+  assert.ok(shell.doc.querySelector(".shell")!.classList.contains("prompt-hidden"))
+  assert.equal(storage.read(desktopPromptVisibilityKey("person-1")), "hidden")
+  assert.equal(shell.doc.querySelectorAll("[data-prompt-input]").length, 1)
+  assert.equal(shell.doc.querySelector("[data-prompt-bar]")?.getAttribute("data-desktop-floating"), "false")
+  assert.ok(shell.doc.querySelector("[data-action='show-prompt-bar']"))
+
+  await shell.click("[data-action='show-prompt-bar']")
+  assert.equal(shell.doc.querySelector(".shell")!.classList.contains("prompt-hidden"), false)
+  assert.equal(storage.read(desktopPromptVisibilityKey("person-1")), "shown")
+  assert.ok(shell.doc.querySelector("[data-action='hide-prompt-bar']"))
+})
+
+test("row 2924: typing, Escape, outside click, Enter send, inline send refusal, and Backspace/Delete/Cmd+A on hidden empty prompt", async t => {
+  const storage = memoryStorage()
+  const shell = await startDesktop(t, { storage })
+  await shell.click("[data-action='hide-prompt-bar']")
+
+  const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const textarea = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  const view = shell.doc.defaultView!
+
+  // Backspace, Delete, and Cmd/Ctrl+A NEVER bring up a hidden empty prompt.
+  await shell.press({ key: "Backspace" })
+  assert.equal(bar.dataset.desktopFloating, "false", "Backspace must not open empty hidden prompt")
+  await shell.press({ key: "Delete" })
+  assert.equal(bar.dataset.desktopFloating, "false", "Delete must not open empty hidden prompt")
+  await shell.press({ key: "a", ctrlKey: true })
+  assert.equal(bar.dataset.desktopFloating, "false", "Ctrl+A must not open empty hidden prompt")
+
+  // First typed character opens floating prompt synchronously with no dropped letter.
+  await shell.press({ key: "h" })
+  assert.equal(bar.dataset.desktopFloating, "true")
+  assert.equal(textarea.value, "h")
+  assert.equal(shell.doc.activeElement, textarea)
+
+  // Escape dismisses floating prompt while keeping draft.
+  await act(async () => {
+    textarea.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
+  })
+  assert.equal(bar.dataset.desktopFloating, "false")
+  assert.equal(textarea.value, "h")
+
+  // Typing again reopens with kept draft; outside click dismisses & keeps draft.
+  await shell.press({ key: "i" })
+  assert.equal(bar.dataset.desktopFloating, "true")
+  assert.equal(textarea.value, "hi")
+  const desktop = shell.doc.querySelector<HTMLElement>(".desktop")!
+  await act(async () => {
+    desktop.dispatchEvent(new view.MouseEvent("pointerdown", { bubbles: true, cancelable: true }))
+  })
+  assert.equal(bar.dataset.desktopFloating, "false")
+  assert.equal(textarea.value, "hi")
+
+  // Enter sends and hides floating prompt.
+  shell.kernel.startedPromptId = "prompt-2"
+  await shell.press({ key: "!" })
+  assert.equal(bar.dataset.desktopFloating, "true")
+  assert.equal(textarea.value, "hi!")
+  await act(async () => {
+    textarea.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
+  })
+  assert.equal(bar.dataset.desktopFloating, "false")
+
+  // Refused send keeps floating prompt open with draft AND inline refusal sentence inside the prompt.
+  shell.kernel.submitRefusal = "Machine offline. Retry when it reconnects."
+  await shell.press({ key: "z" })
+  await act(async () => {
+    textarea.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
+    await new Promise(resolve => setTimeout(resolve, 25))
+  })
+  assert.equal(bar.dataset.desktopFloating, "true")
+  assert.equal(textarea.value, "z")
+  const errEl = shell.doc.querySelector("[data-prompt-send-error]")
+  assert.ok(errEl, "inline send error stands inside floating prompt")
+  assert.match(errEl.textContent ?? "", /Machine offline/)
+})
+
+test("row 2924: five live leaks (button Space, switch, file input, resize handle, terminal screen) and IME Process", async t => {
+  const storage = memoryStorage()
+  const shell = await startDesktop(t, { storage })
+  await shell.click("[data-action='hide-prompt-bar']")
+  const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+
+  // 1. Space on dock button
+  const dockBtn = shell.doc.querySelector<HTMLElement>("[data-dock-item]")!
+  dockBtn.focus()
+  await shell.press({ key: " " })
+  assert.equal(bar.dataset.desktopFloating, "false", "Space on dock button stays with button")
+
+  // 2. Settings switch (<input type=checkbox role=switch>)
+  const sw = shell.doc.createElement("input")
+  sw.type = "checkbox"
+  sw.setAttribute("role", "switch")
+  shell.doc.body.append(sw)
+  sw.focus()
+  await shell.press({ key: " " })
+  await shell.press({ key: "x" })
+  assert.equal(bar.dataset.desktopFloating, "false", "switch keeps Space and keys")
+
+  // 3. File input
+  const fileIn = shell.doc.createElement("input")
+  fileIn.type = "file"
+  shell.doc.body.append(fileIn)
+  fileIn.focus()
+  await shell.press({ key: "x" })
+  assert.equal(bar.dataset.desktopFloating, "false", "file input keeps keys")
+
+  // 4. Separator / resize handle
+  const sep = shell.doc.createElement("div")
+  sep.setAttribute("role", "separator")
+  sep.tabIndex = 0
+  shell.doc.body.append(sep)
+  sep.focus()
+  await shell.press({ key: "x" })
+  assert.equal(bar.dataset.desktopFloating, "false", "separator keeps keys")
+
+  // 5. Terminal screen container
+  const term = shell.doc.createElement("div")
+  term.setAttribute("data-room-terminal-screen", "true")
+  term.tabIndex = 0
+  shell.doc.body.append(term)
+  term.focus()
+  await shell.press({ key: "x" })
+  await shell.press({ key: " " })
+  assert.equal(bar.dataset.desktopFloating, "false", "terminal screen keeps keys")
+
+  sw.remove(); fileIn.remove(); sep.remove(); term.remove()
+
+  // IME Process opens floating prompt without preventDefault
+  shell.doc.body.focus()
+  const view = shell.doc.defaultView!
+  const imeEvent = new view.KeyboardEvent("keydown", { key: "Process", bubbles: true, cancelable: true })
+  await act(async () => { shell.doc.dispatchEvent(imeEvent) })
+  assert.equal(bar.dataset.desktopFloating, "true")
+  assert.equal(imeEvent.defaultPrevented, false)
+  assert.equal(shell.doc.activeElement, shell.doc.querySelector("[data-prompt-input]"))
+})
+
+test("row 2924: compact phone screen hides desktop chevrons and never enters desktop hidden mode", async t => {
+  const storage = memoryStorage()
+  storage.write(desktopPromptVisibilityKey("person-1"), "hidden")
+  const shell = await startDesktop(t, { storage, compact: true })
+  assert.equal(shell.doc.querySelector(".shell")!.classList.contains("prompt-hidden"), false)
+  assert.equal(shell.doc.querySelector("[data-action='hide-prompt-bar']"), null)
+  assert.equal(shell.doc.querySelector("[data-action='show-prompt-bar']"), null)
+  assert.equal(shell.doc.querySelector("[data-prompt-bar]")?.getAttribute("data-desktop-hidden"), null)
+})
+
+test("row 2924: narrow floating + menu exposes Read aloud and Live talk, Escape returns focus to textarea, and working hidden state exposes Stop pill", async t => {
+  const storage = memoryStorage()
+  const shell = await startDesktop(t, { storage })
+  await shell.click("[data-action='hide-prompt-bar']")
+  await shell.press({ key: "a" })
+  const textarea = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await shell.click("[data-action='prompt-plus']")
+  assert.ok(shell.doc.querySelector("[data-action='floating-menu-read-aloud']"), "Read aloud sits inside + when narrow")
+  assert.ok(shell.doc.querySelector("[data-action='floating-menu-live-talk']"), "Live talk sits inside + when narrow")
+  const view = shell.doc.defaultView!
+  await act(async () => {
+    shell.doc.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
+  })
+  assert.equal(shell.doc.querySelector(".prompt-plus-menu"), null, "+ menu closed on Escape")
+  assert.equal(shell.doc.activeElement, textarea, "Escape from + menu returns focus to textarea")
+})

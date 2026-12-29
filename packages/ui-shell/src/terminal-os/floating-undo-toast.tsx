@@ -8,6 +8,7 @@ function floatingUndoBottom(doc: Document): string | undefined {
   if (!view) return undefined
   let highestTop = view.innerHeight
   for (const el of doc.querySelectorAll<HTMLElement>(".prompt-bar, .room-window-footer")) {
+    if (el.dataset.desktopHidden === "true") continue
     const box = el.getBoundingClientRect()
     if (box.height > 0 && box.width > 0 && box.top < highestTop && box.top > view.innerHeight * 0.4) {
       highestTop = box.top

@@ -36,6 +36,7 @@ import { CarryLayer } from "./carry-layer.js"
 import { PanePlaceContext } from "./pane-place-context.js"
 import { PaneClipboardContext } from "./pane-clipboard.js"
 import { PromptBar, type EnsureDefaultAssistantInput } from "./prompt-bar.js"
+import { useDesktopPromptHidden } from "./floating-prompt.js"
 import { openProjectWindow } from "./project-window-state.js"
 import type { EnvironmentPopoutsState } from "./environment-popouts-bridge.js"
 import { openEnvironmentWindow } from "./environment-window-state.js"
@@ -656,6 +657,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     setHeadersHidden(next)
     if (!saved.saved) reportUiError("headers-hidden.save", saved.reason)
   }
+  const desktopPrompt = useDesktopPromptHidden(storage, noticePrincipal)
   const fullscreen = useFullscreen()
   const dictationKernel = session.status === "ready" ? promptTargetKernel(resolvePromptTarget(shellPromptContext(session.state), room => agents[room.kernelId]?.[room.sessionId]?.filter(agent => !agent.hidden).map(agent => agent.id))) : null
   const { state: providerUsageState, setMenuOpen: setUsageViewerOpen, setPanelOpen: setPanelUsageOpen, refreshKernel: refreshProviderUsageKernel, refreshStaleKernel: refreshStaleProviderUsageKernel } = useOptionalProviderUsage(navigator, storage, session.status === "ready" ? session.principal : null)
@@ -932,7 +934,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     // On a phone the agents panel lies over the Prompt bar, as the Sidebar drawer did; it closes first.
     if (compact && agentsPanel.open) agentsPanel.setOpen(false)
     // A folded phone Prompt bar hides its input; the bar unfolds itself and focuses the input once it shows.
-    const folded = host.querySelector<HTMLElement>('.prompt-bar[data-phone-folded="true"]')
+    const folded = host.querySelector<HTMLElement>('.prompt-bar[data-phone-folded="true"], .prompt-bar[data-desktop-hidden="true"]')
     if (folded) return void folded.dispatchEvent(new (folded.ownerDocument.defaultView ?? window).Event(unfoldPromptEvent))
     const field = host.querySelector<HTMLTextAreaElement>("[data-prompt-input]")
     if (!field) return
@@ -1623,7 +1625,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       const target = event.target as Element
       if (target.closest(".phone-assistant")) focusOverlay(true)
       else if (target.closest("[data-window-id]")) focusOverlay(false)
-    }} onClickCapture={personActed} onKeyDownCapture={personActed} onInputCapture={personActed} data-phone-window={phoneFrame ? "true" : undefined} data-local-restarted={localRestarted ? "true" : undefined} data-shell-locked={screenLocked ? "true" : undefined} inert={screenLocked && !compact || undefined} aria-hidden={screenLocked || undefined} className={`shell variant-a${popouts.child ? " browser-popout-shell" : ""}${!compact && topBarAutoHide ? " topbar-auto-hide" : ""}${topBarMenuCount > 0 ? " top-bar-menu-open" : ""}${!compact && headersHidden ? " headers-hidden" : ""}${dock.preferences.hidden ? " dock-hidden" : ""}${agentsPanel.beside ? " agents-panel-beside" : ""}`}>
+    }} onClickCapture={personActed} onKeyDownCapture={personActed} onInputCapture={personActed} data-phone-window={phoneFrame ? "true" : undefined} data-local-restarted={localRestarted ? "true" : undefined} data-shell-locked={screenLocked ? "true" : undefined} inert={screenLocked && !compact || undefined} aria-hidden={screenLocked || undefined} className={`shell variant-a${popouts.child ? " browser-popout-shell" : ""}${!compact && topBarAutoHide ? " topbar-auto-hide" : ""}${topBarMenuCount > 0 ? " top-bar-menu-open" : ""}${!compact && headersHidden ? " headers-hidden" : ""}${!compact && !popouts.child && desktopPrompt.hidden ? " prompt-hidden" : ""}${dock.preferences.hidden ? " dock-hidden" : ""}${agentsPanel.beside ? " agents-panel-beside" : ""}`}>
       {session.status === "ready" && (!popouts.child || shown) ? <button type="button" className="skip-to-prompt" data-action="skip-to-prompt" onClick={focusPrompt}>Skip to prompt</button> : null}
       {floating && !enforcedLock && session.status === "ready" && phoneAssistant && phoneRow &&
         <PhoneAssistantHostSlot rows={assistantRows} navigator={navigator} storage={storage}
@@ -1668,6 +1670,8 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       {needsEnvironmentBridge ? <Suspense fallback={null}><LazyEnvironmentPopoutsBridge navigator={navigator} kernels={outline} state={environmentState} onState={handleEnvironmentState} /></Suspense> : null}
       {shown ? <ReadyDesktop directoryReady={directoryState === "ready"} rememberedPrincipal={session.status === "loading" ? identity.lastPrincipal() : null} environment={environment} machines={machines} machinesFocus={machinesFocus} extensions={extensions} notify={announce} withdraw={withdraw} dictationRecorder={dictation} openDictationSettings={openDictationSettings} openVault={onDeskOpenVault} favorites={favorites} favoriteActions={stableFavoriteActions} builtins={desktopBuiltins} machineApps={machineApps} onAppUninstalled={handleAppUninstalled} appUninstallRevision={appUninstallRevision} roomViews={roomViews} openRoom={openRoom} onPrepared={onPrepared} onCloseWindow={windowClose.requestClose} state={shown} focusPopout={popouts.focus} changeWindows={popouts.changeWindows} popOutWindow={popOutWindowForDesktop} returnWindow={popouts.child ? popouts.returnWindow : undefined} change={session.status === "ready" ? session.change : previewChange} compact={compact || popouts.child} sidePanelOpen={!compact && !popouts.child && agentsPanel.open} navigator={navigator} data={data} outline={desktopNeedsFullOutline(shown) ? outline : kernelChoicesOutline} kernelChoices={kernelChoicesOutline} roomBrowser={roomBrowser} storage={storage} look={look} principal={noticePrincipal} settingsRequest={settingsRequest} hasEnrollment={hasEnrollment} settingsFor={settingsFor} providerUsageState={providerUsageState} files={filesRegistry} inbox={inbox} focusedInboxCardId={focusedInboxCardId} clearFocusedInboxCard={clearFocusedInboxCard} onNewRoom={onNewRoom} assistants={assistantRows} onCreateAssistant={createAssistant} onSetDefaultAssistant={setDefaultAssistant} onRenameAssistant={renameAssistant} onDeleteAssistant={deleteAssistant} onOpenAssistantBrowserTab={openAssistantBrowserTab} onOpenMachineUpdate={openMachineUpdate} onClaimRemoteCall={claimRemoteCall} onReleaseRemoteCall={releaseRemoteCall} tabAudio={tabAudioFor} registerOpenApp={registerBannerOpenApp} /> : popouts.child ? <main className="popout-unavailable"><h1>Window unavailable</h1><p>Return to the original Chariox tab and open it again.</p></main> : <main className="desktop" aria-label="Desktop" />}
       {session.status === "ready" && (!popouts.child || shown) ? <PromptBar machineContributions={machines} assistants={assistantRows} assistantFocus={assistantFocus} homeAssistant={phoneHomeAssistant} shellPerson={shellPerson}
+        desktopPromptHidden={!popouts.child && desktopPrompt.hidden}
+        onDesktopPromptHiddenChange={popouts.child ? undefined : desktopPrompt.setHidden}
         canEnsureDefaultAssistant={canEnsureDefaultAssistant}
         onEnsureDefaultAssistant={ensureDefaultAssistant}
         // The Prompt bar calls it only while that assistant is still the composer's recipient (a dismissed float is not).
