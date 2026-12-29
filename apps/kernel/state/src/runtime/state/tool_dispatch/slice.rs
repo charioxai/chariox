@@ -214,6 +214,12 @@ impl KernelRuntimeState {
                     operation: "runtime_tool_paste_secret_to_slice",
                     message: format!("invalid tool arguments: {error}"),
                 })?;
+                if args.field == crate::transport::runtime_tools::BrowserCredentialField::Username {
+                    return Err(DaemonError::LocalTransport {
+                        operation: "runtime_tool_paste_secret_to_slice",
+                        message: "Username fill requires the protected browser controller, which is unavailable on the legacy slice browser path.".to_string(),
+                    });
+                }
                 let status_output =
                     run_slice_screen_command(vec!["browser-status".to_string()]).await?;
                 let browser_status = slice_browser_json(&status_output)?;
@@ -221,30 +227,14 @@ impl KernelRuntimeState {
                 ensure_browser_target_matches_expectations(&browser_status, &args)?;
                 let selector = browser_selector(args.selector.as_deref(), args.field_id.as_deref());
                 ensure_browser_fill_target(&browser_status, selector.as_deref())?;
-                let is_username =
-                    args.field == crate::transport::runtime_tools::BrowserCredentialField::Username;
-                if is_username {
-                    ensure_browser_username_target_is_editable(
-                        &browser_status,
-                        selector.as_deref(),
-                    )?;
-                } else {
-                    ensure_browser_secret_target_is_editable(&browser_status, selector.as_deref())?;
-                }
-                let remote_injection = if is_username {
-                    crate::transport::relay_peer::RemoteCredentialSecretInjection::BrowserUsername {
-                        target_url: browser_url.clone(),
-                    }
-                } else {
-                    crate::transport::relay_peer::RemoteCredentialSecretInjection::Browser {
-                        target_url: browser_url.clone(),
-                    }
-                };
+                ensure_browser_secret_target_is_editable(&browser_status, selector.as_deref())?;
                 let secret = match self
                     .resolve_remote_home_credential_secret(
                         provider_run,
                         &args.credential_id,
-                        remote_injection,
+                        crate::transport::relay_peer::RemoteCredentialSecretInjection::Browser {
+                            target_url: browser_url.clone(),
+                        },
                     )
                     .await?
                 {
@@ -262,25 +252,14 @@ impl KernelRuntimeState {
                             credentials,
                             &user_config.credential_vault,
                         )?;
-                        if is_username {
-                            service.validate_browser_username_input_for_target_url(
-                                &args.credential_id,
-                                &browser_url,
-                            )?;
-                            zeroize::Zeroizing::new(service.browser_username_input_for_target_url(
-                                &args.credential_id,
-                                &browser_url,
-                            )?)
-                        } else {
-                            service.validate_browser_secret_input_for_target_url(
-                                &args.credential_id,
-                                &browser_url,
-                            )?;
-                            zeroize::Zeroizing::new(service.browser_secret_input_for_target_url(
-                                &args.credential_id,
-                                &browser_url,
-                            )?)
-                        }
+                        service.validate_browser_secret_input_for_target_url(
+                            &args.credential_id,
+                            &browser_url,
+                        )?;
+                        zeroize::Zeroizing::new(service.browser_secret_input_for_target_url(
+                            &args.credential_id,
+                            &browser_url,
+                        )?)
                     }
                 };
                 let mut command_args = vec![if args.submit {

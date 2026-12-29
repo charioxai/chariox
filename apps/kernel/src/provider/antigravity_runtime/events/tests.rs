@@ -392,6 +392,7 @@ fn antigravity_native_question_registers_in_yolo_and_resolves_choice_or_custom_r
             reply: Some("option-1".to_string()),
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         },
     });
     let preset =
@@ -411,6 +412,7 @@ fn antigravity_native_question_registers_in_yolo_and_resolves_choice_or_custom_r
                 reply: Some("staging".to_string()),
                 withdrawn: false,
                 files: Vec::new(),
+                site_login: false,
             },
         });
     let custom_match = resolve_permission_request_with_origin(
@@ -434,6 +436,7 @@ fn antigravity_native_question_registers_in_yolo_and_resolves_choice_or_custom_r
                 reply: Some("abort everything".to_string()),
                 withdrawn: false,
                 files: Vec::new(),
+                site_login: false,
             },
         });
     let unmatched = resolve_permission_request_with_origin(

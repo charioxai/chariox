@@ -614,6 +614,7 @@ fn typed(
         reply: Some(value.into()),
         withdrawn: false,
         files: Vec::new(),
+        site_login: false,
     })
     .unwrap();
     receive
@@ -963,4 +964,270 @@ async fn the_owners_hand_off_save_keeps_a_browser_record_of_another_site() {
         .unwrap()
         .unwrap();
     assert_eq!(kept.as_str(), "first-value");
+}
+
+#[tokio::test]
+async fn row_2989_post_password_protection_failure_rolls_back_prior_secret_site_login_and_new_entry(
+) {
+    let fixture = request_fixture("r2989-rollback").await;
+    let runtime = &fixture.room.runtime;
+    let room_id = fixture.room.session_id.clone();
+
+    let make_browser_cred =
+        |id: &str, origin: &str, kind: crate::config::VaultValueKind, desc: &str| {
+            crate::config::UserCredentialConfig {
+                id: id.into(),
+                description: Some(desc.into()),
+                source: crate::config::UserCredentialSourceConfig::Vault { key: id.into() },
+                allowed_hosts: vec!["github.com".into()],
+                allowed_uses: vec![crate::config::UserCredentialUse::Browser],
+                injection: crate::config::UserCredentialInjectionConfig::Browser,
+                metadata: Some(crate::config::UserCredentialMetadata {
+                    session_id: Some(room_id.clone()),
+                    use_binding: Some(crate::config::VaultUseBinding {
+                        target: crate::config::VaultUseTarget::Site {
+                            origin: origin.into(),
+                        },
+                        extra_targets: Vec::new(),
+                        value_kind: kind,
+                    }),
+                    ..Default::default()
+                }),
+            }
+        };
+
+    // (a) Brand-new SiteLogin entry: injected failure after password protection before username
+    // registration must delete the newly written Vault slot and remove the registry entry.
+    let new_cred = make_browser_cred(
+        "new_gh",
+        "https://github.com",
+        crate::config::VaultValueKind::SiteLogin,
+        "GitHub login",
+    );
+    let new_pair = crate::config::SiteLogin::new("new-user", "new-pass").unwrap();
+    super::super::lifecycle::arm_post_password_protection_failure();
+    let err = runtime
+        .upsert_observed_vault_credential(
+            &fixture.service,
+            &fixture.registry,
+            new_cred,
+            new_pair.canonical().as_str(),
+            false,
+        )
+        .await
+        .expect_err("injected failure must propagate");
+    assert!(err.to_string().contains("injected failure"), "{err}");
+    assert!(fixture.registry.get("new_gh").unwrap().is_none());
+    assert!(fixture
+        .service
+        .vault_secret_for_dictation("new_gh")
+        .unwrap()
+        .is_none());
+
+    // (b) Prior Secret entry upgraded to SiteLogin: injected failure must restore prior Secret
+    // bytes and prior Secret metadata/description.
+    let prior_secret = make_browser_cred(
+        "prior_secret_gh",
+        "https://github.com",
+        crate::config::VaultValueKind::Secret,
+        "Original password-only entry",
+    );
+    runtime
+        .upsert_observed_vault_credential(
+            &fixture.service,
+            &fixture.registry,
+            prior_secret.clone(),
+            "old-secret-pw",
+            false,
+        )
+        .await
+        .unwrap();
+    let upgraded_cred = make_browser_cred(
+        "prior_secret_gh",
+        "https://github.com",
+        crate::config::VaultValueKind::SiteLogin,
+        "Upgraded login",
+    );
+    let upgraded_pair = crate::config::SiteLogin::new("up-user", "up-pass").unwrap();
+    super::super::lifecycle::arm_post_password_protection_failure();
+    assert!(runtime
+        .upsert_observed_vault_credential(
+            &fixture.service,
+            &fixture.registry,
+            upgraded_cred,
+            upgraded_pair.canonical().as_str(),
+            true,
+        )
+        .await
+        .is_err());
+    let restored_secret_meta = fixture.registry.get("prior_secret_gh").unwrap().unwrap();
+    assert!(!crate::config::vault_kind::VaultKind::is_site_login(
+        &restored_secret_meta
+    ));
+    assert_eq!(
+        restored_secret_meta.description.as_deref(),
+        Some("Original password-only entry")
+    );
+    assert_eq!(
+        fixture
+            .service
+            .vault_secret_for_dictation("prior_secret_gh")
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        "old-secret-pw"
+    );
+
+    // (c) Prior SiteLogin entry overwritten with new SiteLogin: injected failure must restore
+    // prior username + password bytes and prior metadata.
+    let prior_login_cred = make_browser_cred(
+        "prior_login_gh",
+        "https://github.com",
+        crate::config::VaultValueKind::SiteLogin,
+        "Original SiteLogin",
+    );
+    let prior_pair = crate::config::SiteLogin::new("orig-user", "orig-pass").unwrap();
+    runtime
+        .upsert_observed_vault_credential(
+            &fixture.service,
+            &fixture.registry,
+            prior_login_cred,
+            prior_pair.canonical().as_str(),
+            false,
+        )
+        .await
+        .unwrap();
+    let replacement_cred = make_browser_cred(
+        "prior_login_gh",
+        "https://github.com",
+        crate::config::VaultValueKind::SiteLogin,
+        "Replaced SiteLogin",
+    );
+    let replacement_pair = crate::config::SiteLogin::new("new-u", "new-p").unwrap();
+    super::super::lifecycle::arm_post_password_protection_failure();
+    assert!(runtime
+        .upsert_observed_vault_credential(
+            &fixture.service,
+            &fixture.registry,
+            replacement_cred,
+            replacement_pair.canonical().as_str(),
+            true,
+        )
+        .await
+        .is_err());
+    let restored_login_meta = fixture.registry.get("prior_login_gh").unwrap().unwrap();
+    assert!(crate::config::vault_kind::VaultKind::is_site_login(
+        &restored_login_meta
+    ));
+    assert_eq!(
+        restored_login_meta.description.as_deref(),
+        Some("Original SiteLogin")
+    );
+    let restored_raw = fixture
+        .service
+        .vault_secret_for_dictation("prior_login_gh")
+        .unwrap()
+        .unwrap();
+    let restored_pair = crate::config::SiteLogin::parse(restored_raw.as_str()).unwrap();
+    assert_eq!(restored_pair.username(), "orig-user");
+    assert_eq!(restored_pair.password(), "orig-pass");
+
+    // (d) Username fill command registers the filled username for observation masking.
+    let cmd = crate::transport::room_browser_controller::RoomBrowserControllerCommand::Action {
+        agent_id: None,
+        execution_id: "u-mask".into(),
+        target_id: "t-1".into(),
+        document_id: "doc-1".into(),
+        node_ref: "backend:7".into(),
+        action: crate::runtime::browser_controller_action::BrowserLocatorAction::Fill {
+            text: "secret-login-handle".into(),
+            append: false,
+            submit: false,
+            expected_document_url: Some("https://github.com/login".into()),
+            username_target: true,
+        },
+        timeout_ms: 1000,
+    };
+    runtime
+        .owned
+        .room_secret_observations
+        .register_command(&room_id, &cmd)
+        .unwrap();
+    assert_eq!(
+        runtime
+            .owned
+            .room_secret_observations
+            .scrub_text_or_withhold(&room_id, "signed in as secret-login-handle ok"),
+        "signed in as [redacted] ok"
+    );
+}
+
+#[tokio::test]
+async fn row_2989_owner_handoff_save_preserves_site_login_username_on_same_origin_and_refuses_other_origin(
+) {
+    let fixture = request_fixture("r2989-handoff-sitelogin").await;
+    let runtime = &fixture.room.runtime;
+    let existing = crate::config::UserCredentialConfig {
+        id: "gh_handoff".into(),
+        description: Some("GitHub".into()),
+        source: crate::config::UserCredentialSourceConfig::Vault {
+            key: "gh_handoff".into(),
+        },
+        allowed_hosts: vec!["example.com".into()],
+        allowed_uses: vec![crate::config::UserCredentialUse::Browser],
+        injection: crate::config::UserCredentialInjectionConfig::Browser,
+        metadata: Some(crate::config::UserCredentialMetadata {
+            use_binding: Some(crate::config::VaultUseBinding {
+                target: crate::config::VaultUseTarget::Site {
+                    origin: "https://example.com".into(),
+                },
+                extra_targets: Vec::new(),
+                value_kind: crate::config::VaultValueKind::SiteLogin,
+            }),
+            ..Default::default()
+        }),
+    };
+    let pair = crate::config::SiteLogin::new("kept-user", "old-pw").unwrap();
+    runtime
+        .upsert_observed_vault_credential(
+            &fixture.service,
+            &fixture.registry,
+            existing,
+            pair.canonical().as_str(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    // Different port on same host -> must be refused without touching the SiteLogin.
+    assert!(runtime
+        .save_handoff_secret(
+            &handoff_on("https://example.com:8443"),
+            "gh_handoff",
+            "wrong-port-pw",
+        )
+        .await
+        .is_err());
+
+    // Exact same origin -> updates password while preserving encrypted username and SiteLogin kind.
+    runtime
+        .save_handoff_secret(
+            &handoff_on("https://example.com"),
+            "gh_handoff",
+            "new-handoff-pw",
+        )
+        .await
+        .unwrap();
+    let updated_meta = fixture.registry.get("gh_handoff").unwrap().unwrap();
+    assert!(crate::config::vault_kind::VaultKind::is_site_login(
+        &updated_meta
+    ));
+    let updated_raw = fixture
+        .service
+        .vault_secret_for_dictation("gh_handoff")
+        .unwrap()
+        .unwrap();
+    let updated_pair = crate::config::SiteLogin::parse(updated_raw.as_str()).unwrap();
+    assert_eq!(updated_pair.username(), "kept-user");
+    assert_eq!(updated_pair.password(), "new-handoff-pw");
 }

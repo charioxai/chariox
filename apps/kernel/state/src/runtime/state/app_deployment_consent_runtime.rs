@@ -453,6 +453,7 @@ mod tests {
             reply: None,
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         };
         assert_eq!(deployment_consent_decision(&timed_out), None);
 
@@ -462,6 +463,7 @@ mod tests {
             reply: Some("decline".into()),
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         };
         assert_eq!(deployment_consent_decision(&timed_out_with_default), None);
 
@@ -471,6 +473,7 @@ mod tests {
             reply: Some("decline".into()),
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         };
         assert_eq!(deployment_consent_decision(&declined), Some(false));
 
@@ -480,6 +483,7 @@ mod tests {
             reply: Some("approve".into()),
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         };
         assert_eq!(deployment_consent_decision(&approved), Some(true));
     }

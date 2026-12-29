@@ -696,6 +696,7 @@ for line in sys.stdin:
                     reply: Some("eu-west-1".to_string()),
                     withdrawn: false,
                     files: Vec::new(),
+                    site_login: false,
                 })
             }
         }
@@ -791,6 +792,7 @@ for line in sys.stdin:
                     reply: None,
                     withdrawn: false,
                     files: Vec::new(),
+                    site_login: false,
                 })
             }
         }

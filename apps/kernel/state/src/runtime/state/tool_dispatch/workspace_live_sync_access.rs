@@ -215,6 +215,7 @@ mod tests {
             reply: Some("deny".into()),
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         };
         let result = workspace_live_sync_permission_outcome("sync-1", &timed_out)
             .expect("timeout should stop the mutation");
@@ -227,6 +228,7 @@ mod tests {
             reply: Some("deny".into()),
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         };
         let result = workspace_live_sync_permission_outcome("sync-1", &denied)
             .expect("explicit deny should stop the mutation");
@@ -238,6 +240,7 @@ mod tests {
             reply: Some("allow".into()),
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         };
         assert!(workspace_live_sync_permission_outcome("sync-1", &approved).is_none());
     }

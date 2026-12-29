@@ -419,6 +419,7 @@ mod tests {
                     reply: None,
                     files: Vec::new(),
                     withdrawn: true,
+                    site_login: false,
                 })
             })
         }
@@ -437,6 +438,7 @@ mod tests {
                     reply: None,
                     files: Vec::new(),
                     withdrawn: true,
+                    site_login: false,
                 });
             }
             self.request_blocking(session_id, interaction)
@@ -636,6 +638,7 @@ mod tests {
             reply: Some(reply.into()),
             files: Vec::new(),
             withdrawn: false,
+            site_login: false,
         })
     }
 

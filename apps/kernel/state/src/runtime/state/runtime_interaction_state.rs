@@ -218,6 +218,7 @@ impl KernelRuntimeState {
                             reply: resolution.reply,
                             withdrawn: resolution.withdrawn,
                             files,
+                            site_login: resolution.site_login,
                         });
                     }
                 });
@@ -851,7 +852,7 @@ impl KernelRuntimeState {
         Option<(
             super::runtime_interaction_owned_state::SecretStoreReservation,
             tokio::sync::OwnedRwLockWriteGuard<()>,
-            SecretUndo,
+            super::room_secret_observation::lifecycle::VaultEntryRollback,
         )>,
         DaemonError,
     > {
@@ -894,13 +895,34 @@ impl KernelRuntimeState {
             }
             .into(),
         })?;
+        let mut credential_to_store = request.credential.clone();
         let stored_value = if custom_choice.username().is_some() {
-            let typed_username = username.ok_or_else(|| DaemonError::LocalTransport {
-                operation: "credential secret card",
-                message: "Enter your username.".into(),
-            })?;
-            let login = crate::config::SiteLogin::new(typed_username, secret)?;
-            login.canonical()
+            match username {
+                Some(typed_username) => {
+                    let login = crate::config::SiteLogin::new(typed_username, secret)?;
+                    login.canonical()
+                }
+                None => {
+                    // Older client that omitted `username`: validate password only, never store
+                    // an unsubmitted prefill, and downgrade `SiteLogin` -> `Secret` so a brand-new
+                    // entry saves password-only while overwriting an existing same-site `SiteLogin`
+                    // preserves its saved username.
+                    super::runtime_interaction_owned_state::validate_runtime_interaction_custom_reply(
+                        custom_choice,
+                        secret,
+                    )?;
+                    if let Some(binding) = credential_to_store
+                        .metadata
+                        .as_mut()
+                        .and_then(|metadata| metadata.use_binding.as_mut())
+                    {
+                        if binding.value_kind == crate::config::VaultValueKind::SiteLogin {
+                            binding.value_kind = crate::config::VaultValueKind::Secret;
+                        }
+                    }
+                    zeroize::Zeroizing::new(secret.to_owned())
+                }
+            }
         } else {
             if username.is_some() {
                 return Err(DaemonError::LocalTransport {
@@ -927,11 +949,15 @@ impl KernelRuntimeState {
         // resolution and any rollback: nothing else can change the entry in between, so taking a refused
         // answer back never undoes another operation's update.
         let vault_guard = self.vault_observation_mutation_guard().await;
-        let undo = SecretUndo::capture(&service, &registry, &request.credential)?;
+        let undo = super::room_secret_observation::lifecycle::VaultEntryRollback::capture(
+            &service,
+            &registry,
+            &credential_to_store,
+        )?;
         self.upsert_vault_credential_locked(
             &service,
             &registry,
-            request.credential.clone(),
+            credential_to_store,
             stored_value.as_str(),
             request.overwrite,
         )
@@ -1120,65 +1146,5 @@ impl KernelRuntimeState {
             });
         }
         Ok(delivered)
-    }
-}
-
-/// What the Vault held for a secret card's entry before its answer was stored, so an answer the card
-/// then refuses (its asking agent was destroyed, its Room ended) leaves the Vault as it was.
-struct SecretUndo {
-    service: crate::secret::RuntimeSecretService,
-    registry: crate::credential::CharioxCredentialRegistry,
-    credential_id: String,
-    vault_key: Option<String>,
-    previous_entry: Option<crate::config::UserCredentialConfig>,
-    previous_value: Option<zeroize::Zeroizing<String>>,
-}
-
-impl SecretUndo {
-    fn capture(
-        service: &crate::secret::RuntimeSecretService,
-        registry: &crate::credential::CharioxCredentialRegistry,
-        credential: &crate::config::UserCredentialConfig,
-    ) -> Result<Self, DaemonError> {
-        let vault_key = match &credential.source {
-            crate::config::UserCredentialSourceConfig::Vault { key } => Some(key.clone()),
-            _ => None,
-        };
-        let previous_value = match &vault_key {
-            Some(key) => service.vault_secret_for_dictation(key)?,
-            None => None,
-        };
-        Ok(Self {
-            service: service.clone(),
-            registry: registry.clone(),
-            credential_id: credential.id.clone(),
-            vault_key,
-            previous_entry: registry.get(&credential.id)?,
-            previous_value,
-        })
-    }
-
-    fn restore(self) {
-        let outcome = (|| -> Result<(), DaemonError> {
-            match (&self.vault_key, &self.previous_value) {
-                (Some(key), Some(value)) => self.service.set_vault_secret(key, value.as_str())?,
-                (Some(key), None) => self.service.delete_vault_secret(key)?,
-                (None, _) => {}
-            }
-            match self.previous_entry {
-                Some(entry) => {
-                    // Use `rebind` so rolling back a same-site `Secret -> SiteLogin` upgrade
-                    // restores the exact previous `value_kind`, metadata, and description.
-                    self.registry.rebind(entry)?;
-                }
-                None => {
-                    self.registry.remove(&self.credential_id)?;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(error) = outcome {
-            tracing::error!(%error, "a refused secret answer could not be taken back from the Vault");
-        }
     }
 }

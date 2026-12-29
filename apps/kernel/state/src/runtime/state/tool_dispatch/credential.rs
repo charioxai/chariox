@@ -304,6 +304,7 @@ impl KernelRuntimeState {
                                 ),
                                 withdrawn: false,
                                 files: Vec::new(),
+                                site_login: false,
                             }
                         }
                         Err(error) => {
@@ -321,6 +322,7 @@ impl KernelRuntimeState {
                         reply: resolution.reply,
                         withdrawn: false,
                         files: Vec::new(),
+                        site_login: resolution.site_login,
                     }
                 };
                 if resolution.status
@@ -367,7 +369,18 @@ impl KernelRuntimeState {
                             .to_string(),
                     }
                 })?);
-                let has_username = crate::config::vault_kind::VaultKind::is_site_login(&credential);
+                let mut credential = credential;
+                if !resolution.site_login {
+                    if let Some(binding) = credential
+                        .metadata
+                        .as_mut()
+                        .and_then(|metadata| metadata.use_binding.as_mut())
+                    {
+                        if binding.value_kind == crate::config::VaultValueKind::SiteLogin {
+                            binding.value_kind = crate::config::VaultValueKind::Secret;
+                        }
+                    }
+                }
                 let registry = crate::credential::CharioxCredentialRegistry::user()?;
                 let result = self
                     .upsert_observed_vault_credential(
@@ -378,6 +391,9 @@ impl KernelRuntimeState {
                         args.overwrite,
                     )
                     .await?;
+                let has_username = registry.get(&result.credential_id)?.is_some_and(|saved| {
+                    crate::config::vault_kind::VaultKind::is_site_login(&saved)
+                });
                 let mut payload = serde_json::json!({
                     "credential_id": result.credential_id,
                     "status": "stored",
@@ -1125,6 +1141,7 @@ impl KernelRuntimeState {
                     ),
                     withdrawn: false,
                     files: Vec::new(),
+                    site_login: false,
                 }
             }
             Err(error) => {
@@ -1179,7 +1196,18 @@ impl KernelRuntimeState {
                 message: "credential secret interaction resolved without a secret".to_string(),
             }
         })?);
-        let has_username = crate::config::vault_kind::VaultKind::is_site_login(&credential);
+        let mut credential = credential;
+        if !resolution.site_login {
+            if let Some(binding) = credential
+                .metadata
+                .as_mut()
+                .and_then(|metadata| metadata.use_binding.as_mut())
+            {
+                if binding.value_kind == crate::config::VaultValueKind::SiteLogin {
+                    binding.value_kind = crate::config::VaultValueKind::Secret;
+                }
+            }
+        }
         let registry = crate::credential::CharioxCredentialRegistry::user()?;
         let result = self
             .upsert_observed_vault_credential(
@@ -1190,6 +1218,9 @@ impl KernelRuntimeState {
                 args.overwrite,
             )
             .await?;
+        let has_username = registry
+            .get(&result.credential_id)?
+            .is_some_and(|saved| crate::config::vault_kind::VaultKind::is_site_login(&saved));
         let mut payload = serde_json::json!({
             "credential_id": result.credential_id,
             "status": "stored",

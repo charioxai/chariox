@@ -281,10 +281,16 @@ fn sanitize_label(raw: &str, username: &str, password: &str) -> Option<String> {
         .chars()
         .take(MAX_LABEL_CHARS)
         .collect();
+    let leaks_username_prefix = !username.is_empty() && {
+        let user_prefix: String = username.chars().take(16).collect();
+        cleaned == username
+            || cleaned.contains(username)
+            || (user_prefix.chars().count() >= 8 && cleaned.contains(&user_prefix))
+    };
     if cleaned.is_empty()
         || cleaned == password
         || cleaned.contains(password)
-        || (!username.is_empty() && (cleaned == username || cleaned.contains(username)))
+        || leaks_username_prefix
     {
         return None;
     }

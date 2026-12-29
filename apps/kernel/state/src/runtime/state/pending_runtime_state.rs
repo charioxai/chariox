@@ -435,6 +435,9 @@ pub struct PendingInteractionResolution {
     pub reply: Option<String>,
     /// Protocol 1101 (row 2409): files materialized by the kernel for an agent file-request card.
     pub files: Vec<crate::local::InteractionDeliveredFile>,
+    /// Protocol 1128 / peer 488 (row 2989): true only when the person submitted an explicit
+    /// username on a sign-in card (distinguishing it from an older client omitting `username`).
+    pub site_login: bool,
     /// True only when an already-admitted card was withdrawn (turn stop, agent/session end, or shutdown),
     /// not on admission refusal or timeout.
     pub withdrawn: bool,
@@ -465,6 +468,7 @@ impl std::fmt::Debug for PendingInteractionResolution {
             .field("choice_id", &self.choice_id)
             .field("reply", &self.reply.as_ref().map(|_| "[REDACTED]"))
             .field("files", &self.files.len())
+            .field("site_login", &self.site_login)
             .field("withdrawn", &self.withdrawn)
             .finish()
     }

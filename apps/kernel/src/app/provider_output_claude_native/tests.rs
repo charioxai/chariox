@@ -75,6 +75,7 @@ impl ProviderNativeInteractionBridge for RecordingPermissionBridge {
             reply: Some("allow".to_string()),
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         })
     }
 }
@@ -3957,6 +3958,7 @@ impl ProviderNativeInteractionBridge for RefusedPermissionBridge {
             reply: None,
             withdrawn: false,
             files: Vec::new(),
+            site_login: false,
         })
     }
 }

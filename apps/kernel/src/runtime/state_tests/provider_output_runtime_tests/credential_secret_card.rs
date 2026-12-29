@@ -877,12 +877,21 @@ fn row_2989_signin_card_stores_encrypted_pair_and_never_leaks_to_metadata_or_age
             "site_origin must come strictly from kernel use_binding"
         );
 
-        // Missing username is refused and keeps the card open.
+        // Present empty/whitespace username is refused and keeps the card open.
         assert!(
-            answer_secret_with_username_result(&f, &id, "secret", Some(SHORT_PASS), None)
+            answer_secret_with_username_result(&f, &id, "secret", Some(SHORT_PASS), Some(""))
                 .await
                 .is_err()
         );
+        assert!(answer_secret_with_username_result(
+            &f,
+            &id,
+            "secret",
+            Some(SHORT_PASS),
+            Some("   ")
+        )
+        .await
+        .is_err());
         assert_eq!(secret_cards(&f).len(), 1);
 
         // Answering with username + 1-char password stores both encrypted together.
@@ -1152,6 +1161,110 @@ fn row_2989_same_site_upgrade_other_site_refusal_and_password_only_preservation(
                 .browser_secret_input_for_target_url("gh-account", "https://github.com/login")
                 .unwrap(),
             "password-only-3"
+        );
+    });
+}
+
+/// Row 2989: an older client omitting `username` (`None`) on a two-field sign-in card (even with
+/// a prefilled username on the card) never stores the unsubmitted prefill: brand-new entries save
+/// as password-only `Secret`, while same-site overwrite of an existing `SiteLogin` preserves the
+/// existing encrypted username.
+#[test]
+fn row_2989_older_client_omitted_username_never_stores_prefill_and_preserves_existing_site_login() {
+    on_kernel_stack(|| async {
+        let f = fixture("signin-older-client", true).await;
+        let _home = Home::new(&f, "signin-older-client");
+        f.begin(&f.prompt_id);
+
+        let mut req_new = signin_request("older-gh-new", "https://github.com", false);
+        req_new["prompt"]["username"]["value"] = serde_json::json!("unsubmitted-prefill");
+        let asked_new = ask_secret_with(&f, req_new).await.unwrap();
+        let id_new = asked_new["interaction_id"].as_str().unwrap().to_string();
+
+        // Older client sends only custom_reply (`username: None`) -> saves password-only Secret,
+        // NOT SiteLogin and NEVER stores "unsubmitted-prefill".
+        answer_secret_with_username_result(&f, &id_new, "secret", Some("pw-only-old-client"), None)
+            .await
+            .unwrap();
+        let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+        let saved_new = registry.get("older-gh-new").unwrap().unwrap();
+        assert!(
+            !crate::config::vault_kind::VaultKind::is_site_login(&saved_new),
+            "omitted username on brand-new entry must save password-only Secret"
+        );
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        assert_eq!(
+            service
+                .browser_secret_input_for_target_url("older-gh-new", "https://github.com/login")
+                .unwrap(),
+            "pw-only-old-client"
+        );
+        assert!(
+            service
+                .browser_username_input_for_target_url("older-gh-new", "https://github.com/login")
+                .is_err(),
+            "unsubmitted prefill must never be stored"
+        );
+
+        // Now create a real SiteLogin, then overwrite it via a two-field sign-in card answered by
+        // an older client (`username: None`) with a different prefill on the card.
+        let asked_pair = ask_secret_with(
+            &f,
+            signin_request("older-gh-existing", "https://github.com", false),
+        )
+        .await
+        .unwrap();
+        let id_pair = asked_pair["interaction_id"].as_str().unwrap().to_string();
+        answer_secret_with_username_result(
+            &f,
+            &id_pair,
+            "secret",
+            Some("first-pw"),
+            Some("original-user"),
+        )
+        .await
+        .unwrap();
+
+        let mut req_overwrite = signin_request("older-gh-existing", "https://github.com", true);
+        req_overwrite["prompt"]["username"]["value"] = serde_json::json!("ignored-prefill");
+        let asked_overwrite = ask_secret_with(&f, req_overwrite).await.unwrap();
+        let id_overwrite = asked_overwrite["interaction_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        answer_secret_with_username_result(
+            &f,
+            &id_overwrite,
+            "secret",
+            Some("updated-pw-by-older-client"),
+            None,
+        )
+        .await
+        .unwrap();
+        let saved_existing = registry.get("older-gh-existing").unwrap().unwrap();
+        assert!(
+            crate::config::vault_kind::VaultKind::is_site_login(&saved_existing),
+            "same-site overwrite with omitted username must preserve SiteLogin kind"
+        );
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        assert_eq!(
+            service
+                .browser_username_input_for_target_url(
+                    "older-gh-existing",
+                    "https://github.com/login"
+                )
+                .unwrap(),
+            "original-user",
+            "must preserve existing encrypted username and never overwrite with unsubmitted prefill"
+        );
+        assert_eq!(
+            service
+                .browser_secret_input_for_target_url(
+                    "older-gh-existing",
+                    "https://github.com/login"
+                )
+                .unwrap(),
+            "updated-pw-by-older-client"
         );
     });
 }

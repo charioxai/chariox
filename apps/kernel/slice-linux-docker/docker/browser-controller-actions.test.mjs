@@ -1056,4 +1056,87 @@ test("Row 2989: username_target accepts only editable text/email inputs and reje
     }),
     { code: "browser_action_invalid" },
   );
+
+  // Navigation or field-type mutation during focus must abort before writing the username.
+  for (const [label, mutateOnFocus, expectedCode] of [
+    [
+      "navigation on focus",
+      (el) => { el.ownerDocument.defaultView.location.href = "https://evil.example/phish"; },
+      "browser_secret_target_changed",
+    ],
+    [
+      "type mutated to search on focus",
+      (el, attrMap) => { attrMap.set("type", "search"); },
+      "browser_secret_target_not_username",
+    ],
+  ]) {
+    const attrMap = new Map([["type", "text"]]);
+    class FakeElement {}
+    FakeElement.prototype.getAttribute = function (name) {
+      const key = String(name).toLowerCase();
+      return attrMap.has(key) ? attrMap.get(key) : null;
+    };
+    FakeElement.prototype.hasAttribute = function (name) {
+      return attrMap.has(String(name).toLowerCase());
+    };
+    class FakeInput extends FakeElement {
+      set value(v) { this._value = v; }
+      get value() { return this._value ?? ""; }
+    }
+    const ownerWindow = {
+      location: { href: targetUrl },
+      HTMLInputElement: FakeInput,
+      Element: FakeElement,
+      Event: class FakeEvent { constructor(type, opts) { this.type = type; Object.assign(this, opts); } },
+    };
+    const ownerDocument = { defaultView: ownerWindow, activeElement: null };
+    const el = new FakeInput();
+    el.ownerDocument = ownerDocument;
+    el.isContentEditable = false;
+    el.matches = (sel) => sel === "input";
+    el.focus = () => {
+      ownerDocument.activeElement = el;
+      mutateOnFocus(el, attrMap);
+    };
+    el.dispatchEvent = () => true;
+    let callIdx = 0;
+    const connection = {
+      async send(method, params) {
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { loaderId: "loader-1" } } };
+        if (method === "DOMSnapshot.captureSnapshot") return { documents: [{ frameId: 0, nodes: { backendNodeId: [10] } }], strings: ["frame-1"] };
+        if (method === "Page.createIsolatedWorld") return { executionContextId: 1 };
+        if (method === "DOM.resolveNode") return { object: { objectId: "obj-1" } };
+        if (method === "Runtime.releaseObject") return {};
+        if (method === "Runtime.callFunctionOn") {
+          callIdx += 1;
+          if (callIdx <= 2) return { result: { value: { state: "ready", x: 10, y: 10, width: 100, height: 24, editable: true } } };
+          const fn = new Function(`return (${params.functionDeclaration})`)();
+          const argValues = (params.arguments ?? []).map(a => a.value);
+          return { result: { value: fn.apply(el, argValues) } };
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+    };
+    await assert.rejects(
+      performBrowserAction({
+        connection,
+        sessionId: "s1",
+        targetId: "t1",
+        documentId: "loader-1",
+        nodeRef: "backend:10",
+        action: {
+          kind: "fill",
+          text: "demo-user@example.test",
+          append: false,
+          submit: false,
+          expected_document_url: targetUrl,
+          username_target: true,
+        },
+        sleep: async () => {},
+      }),
+      { code: expectedCode },
+      label,
+    );
+    assert.equal(el.value, "", `${label} must not write username`);
+  }
 });
