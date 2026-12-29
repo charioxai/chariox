@@ -458,7 +458,7 @@ pub fn credential_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
     let canonical = vec![
         RuntimeToolSpec {
             name: LIST_CREDENTIAL_HANDLES_TOOL.to_string(),
-            description: "List Chariox credential handles available to this runtime. Values are never returned; use a handle id with http_request_with_credential when a request needs a secret.".to_string(),
+            description: "List Chariox Vault credential handles (id, name/description, allowed hosts and uses) available to this runtime. Values are never returned; use a handle id or unique name with chariox.kernel_browser_paste_secret, chariox.vault.fill_field, chariox.vault.use_env, chariox.vault.write_file or chariox.http_request_with_credential.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {},

@@ -27,8 +27,8 @@ pub struct PasteArgs {
 pub fn paste_spec() -> RuntimeToolSpec {
     RuntimeToolSpec {
         name: PASTE.into(),
-        description: "MD-5: insert a Vault credential into an observed editable text field in a user-domain tab. Use tab/generation/document_id/node_ref from a fresh snapshot. Secret bytes never enter tool arguments/results. TOTP handles compute a current code at insertion; backup_codes consumes an unused code. A saved payment card fills one checkout field per call: set card_field and describe the payment in payment {merchant, amount, currency} on every call. The owner approves each payment once; then every field of that card for that payment at that site fills as often as the checkout needs (retries, reloads) until your turn ends or 15 minutes pass. Another site, merchant, amount or currency asks the owner again. For saved cards submit must be false: use the observed checkout button to pay after filling. A payment submits once; if its result is uncertain, inspect the receipt before starting another payment. Default submit=false; use ordinary input to click a separate sign-in button. With submit=true the field's native form is submitted and the result carries submitted:{navigated,url,title}: a form that navigates is a successful submit, so continue from that page and do not paste again.".into(),
-        input_schema: json!({"type":"object","properties":{"credential_id":{"type":"string"},"tab_id":{"type":"string"},"generation":{"type":"integer","minimum":1},"document_id":{"type":"string"},"node_ref":{"type":"string"},"submit":{"type":"boolean","default":false},"card_field":{"type":"string","enum":["number","expiry","expiry_month","expiry_year","security_code","name"]},"payment":{"type":"object","required":["merchant","amount","currency"],"properties":{"merchant":{"type":"string","minLength":1,"maxLength":100},"amount":{"type":"string","pattern":"^[0-9]{1,12}(\\.[0-9]{1,4})?$"},"currency":{"type":"string","pattern":"^[A-Z]{3}$"}},"additionalProperties":false}},"required":["credential_id","tab_id","generation","document_id","node_ref"],"additionalProperties":false}),
+        description: "MD-5: insert a Vault credential (by credential_id or unique saved entry name; call chariox.list_credential_handles to list saved handles) into an observed editable text field in a user-domain tab with no owner prompt when the Vault is unlocked. Use tab/generation/document_id/node_ref from a fresh snapshot. Secret bytes never enter tool arguments/results. TOTP handles compute a current code at insertion; backup_codes consumes an unused code. A saved payment card fills one checkout field per call: set card_field and describe the payment in payment {merchant, amount, currency} on every call. The owner approves each payment once; then every field of that card for that payment at that site fills as often as the checkout needs (retries, reloads) until your turn ends or 15 minutes pass. Another site, merchant, amount or currency asks the owner again. For saved cards submit must be false: use the observed checkout button to pay after filling. A payment submits once; if its result is uncertain, inspect the receipt before starting another payment. Default submit=false; use ordinary input to click a separate sign-in button. With submit=true the field's native form is submitted and the result carries submitted:{navigated,url,title}: a form that navigates is a successful submit, so continue from that page and do not paste again.".into(),
+        input_schema: json!({"type":"object","properties":{"credential_id":{"type":"string","description":"Vault credential_id or unique saved entry name/description"},"tab_id":{"type":"string"},"generation":{"type":"integer","minimum":1},"document_id":{"type":"string"},"node_ref":{"type":"string"},"submit":{"type":"boolean","default":false},"card_field":{"type":"string","enum":["number","expiry","expiry_month","expiry_year","security_code","name"]},"payment":{"type":"object","required":["merchant","amount","currency"],"properties":{"merchant":{"type":"string","minLength":1,"maxLength":100},"amount":{"type":"string","pattern":"^[0-9]{1,12}(\\.[0-9]{1,4})?$"},"currency":{"type":"string","pattern":"^[A-Z]{3}$"}},"additionalProperties":false}},"required":["credential_id","tab_id","generation","document_id","node_ref"],"additionalProperties":false}),
     }
 }
 
@@ -315,9 +315,8 @@ impl KernelRuntimeState {
         admission: KernelBrowserAdmission,
         plain: bool,
     ) -> Result<RuntimeToolResult, DaemonError> {
-        let args: PasteArgs = serde_json::from_value(arguments)
+        let mut args: PasteArgs = serde_json::from_value(arguments)
             .map_err(|_| host_error("MD-5: invalid Vault input arguments".into()))?;
-        let target = SecretTarget::of(&args);
         let user = self.provider_account_authority_owner_user_id(agent.owner_user_id());
         let user = user.as_str();
         require_vault_owner(user)?;
@@ -331,11 +330,29 @@ impl KernelRuntimeState {
         // Validate the observed document before prompting for unlock. Recheck
         // metadata, focus and target afterward, under the actual input barrier.
         let target_urls = self
-            .kernel_browser_secret_target_urls(user, &admission, &target, true)
+            .kernel_browser_secret_target_urls(user, &admission, &SecretTarget::of(&args), true)
             .await?;
         check_authority()?;
         let service = self.home_runtime_secret_service()?;
-        let credential = service.credential(&args.credential_id)?.clone();
+        let entries: Vec<super::vault_command::entry_ref::EntryName> = service
+            .list_handles()
+            .into_iter()
+            .map(|handle| super::vault_command::entry_ref::EntryName {
+                id: handle.id,
+                description: handle.description,
+            })
+            .collect();
+        let requested_ref = args.credential_id.clone();
+        args.credential_id =
+            super::vault_command::entry_ref::resolve_entry_ref(&entries, &args.credential_id)?;
+        let credential = service
+            .credential(&args.credential_id)
+            .map_err(|_| {
+                host_error(format!(
+                    "unknown Vault entry `{requested_ref}`; call chariox.list_credential_handles to see saved entry names and credential_ids"
+                ))
+            })?
+            .clone();
         let is_payment_card = credential
             .metadata
             .as_ref()
@@ -437,7 +454,12 @@ impl KernelRuntimeState {
             ));
         }
         let target_urls = self
-            .kernel_browser_secret_target_urls_bound(user, &admission, &target, true)
+            .kernel_browser_secret_target_urls_bound(
+                user,
+                &admission,
+                &SecretTarget::of(&args),
+                true,
+            )
             .await?;
         let approval_url = if is_payment_card {
             crate::config::vault_use::vault_origin(&target_urls.node_url)?;
