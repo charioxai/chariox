@@ -1191,7 +1191,7 @@ export class Mirror2 {
   }
   stream(stream) {
     this.host.timing?.(`mirror2_subscribe ${this.service.streams.size}`, timestamp());
-    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, fallback: null, frames: new Map(), frameSlots: new Map(), deferredFrames: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, scrollDirY: 0, scrollDirX: 0, lastScrollPos: null, scrollRebalancePending: false, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
+    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, fallback: null, frames: new Map(), frameSlots: new Map(), deferredFrames: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, scrollDirY: 0, scrollDirX: 0, lastScrollPos: null, lastElementScrollPos: new Map(), scrollRebalancePending: false, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
     return stream;
   }
   // Closed shadow roots (owner decision: opaque regions): inspect only hosts
@@ -1650,7 +1650,7 @@ export class Mirror2 {
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
-      stream.deferredFrames?.clear(); stream.scrollDirY = 0; stream.scrollDirX = 0; stream.lastScrollPos = null; stream.scrollRebalancePending = false;
+      stream.deferredFrames?.clear(); stream.scrollDirY = 0; stream.scrollDirX = 0; stream.lastScrollPos = null; stream.lastElementScrollPos?.clear(); stream.scrollRebalancePending = false;
       stream.pushedDeltas = this.pushedSince(world, stream, tab.document_id); stream.leavingNeedsResync = false; stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); stream.lastFocused = null; stream.hoverScrollEpoch = 0; stream.lastPointer = null;
     }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
@@ -1824,6 +1824,10 @@ export class Mirror2 {
       for (const op of delta.ops) {
         if (op.op === 'scroll') {
           stream.scrollEpoch = (stream.scrollEpoch ?? 0) + 1;
+          if (stream.deferredFrames?.size > 0) {
+            this.noteElementScrollDirection(stream, op.id, op.scroll);
+            stream.scrollRebalancePending = true;
+          }
           if (stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)) continue; // this viewer's own scroll
           stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
           if (stream.hasOpaque) { stream.movedAt = Date.now(); stream.scrollTilesPending = true; }
@@ -2472,6 +2476,18 @@ export class Mirror2 {
     const prev = stream.lastScrollPos;
     stream.lastScrollPos = [x, y];
     if (!prev) return;
+    const dx = x - prev[0], dy = y - prev[1];
+    if (dy !== 0) stream.scrollDirY = dy > 0 ? 1 : -1;
+    if (dx !== 0) stream.scrollDirX = dx > 0 ? 1 : -1;
+    if ((dx !== 0 || dy !== 0) && stream.deferredFrames?.size > 0) stream.scrollRebalancePending = true;
+  }
+  noteElementScrollDirection(stream, id, nextScroll) {
+    if (!id || !Array.isArray(nextScroll) || nextScroll.length !== 2) return;
+    const x = Number(nextScroll[0]) || 0, y = Number(nextScroll[1]) || 0;
+    const map = stream.lastElementScrollPos ?? (stream.lastElementScrollPos = new Map());
+    const prev = map.get(id) ?? [0, 0];
+    map.set(id, [x, y]);
+    if (map.size > 64) map.delete(map.keys().next().value);
     const dx = x - prev[0], dy = y - prev[1];
     if (dy !== 0) stream.scrollDirY = dy > 0 ? 1 : -1;
     if (dx !== 0) stream.scrollDirX = dx > 0 ? 1 : -1;
@@ -3535,6 +3551,7 @@ export class Mirror2 {
           if (prevChildPos !== childPosKey) {
             stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
             this.schedulePostScrollRehover(stream, tab, world);
+            if (stream.deferredFrames?.size > 0) { stream.scrollRebalancePending = true; this.wake(stream); }
           } else if (stream.lastPointer && stream.lastPointer.document_id === tab.document_id && stream.lastPointer.scrollEpoch !== (stream.hoverScrollEpoch ?? 0)) {
             this.schedulePostScrollRehover(stream, tab, world);
           }
@@ -3553,6 +3570,7 @@ export class Mirror2 {
         const movedAt = Math.max((stream.movedAt ?? 0) + 1, Date.now());
         stream.movedAt = movedAt;
         if (!action.node_id) this.noteScrollDirection(stream, pos);
+        else this.noteElementScrollDirection(stream, action.node_id, pos);
         const posKey = JSON.stringify(pos);
         // The copy the viewer shows by now was built before this scroll: it still has to hear of it.
         const shown = input.sequence >= stream.resetAt;
@@ -3571,7 +3589,7 @@ export class Mirror2 {
         if (prevPosKey !== posKey) {
           stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
           this.schedulePostScrollRehover(stream, tab, world);
-          if (!action.node_id && stream.deferredFrames?.size > 0) this.wake(stream);
+          if (stream.deferredFrames?.size > 0) { stream.scrollRebalancePending = true; this.wake(stream); }
         } else if (stream.lastPointer && stream.lastPointer.document_id === tab.document_id && stream.lastPointer.scrollEpoch !== (stream.hoverScrollEpoch ?? 0)) {
           this.schedulePostScrollRehover(stream, tab, world);
         }

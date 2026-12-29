@@ -10329,3 +10329,143 @@ test('Row 2961: deferred kind=frame owners are excluded from opaqueBoxes/regionB
   const rbox = await mirror.regionBox(stream, tab, 'n17');
   assert.deepEqual(rbox, { missing: 'frame' }, 'deferred kind=frame owner n17 must report missing=frame in regionBox');
 });
+
+test('Row 2961: inner overflow-scrolling container moves rebalance deferred frames on fixed-root pages (both element scroll ops, including locally echoed, and scroll_to with node_id)', async () => {
+  const policy = { targets: [] };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
+  const connection = { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) };
+  const world = { connection, sessionId: 'S', frame: { loaderId: 'D1' }, ref: 'm' };
+  const deferredFrames = new Map(Array.from({ length: 4 }, (_, i) => [`n${17 + i}`, { hostSlot: 0, depth: 1 }]));
+  const stream = {
+    tab_id: 't',
+    world,
+    issued: 2,
+    acked: 1,
+    resetAt: 1,
+    document_id: 'D1',
+    policy,
+    fallback: null,
+    resources: new Map(),
+    attrSequence: new Map(),
+    clickSequence: new Map(),
+    ownScrolls: new Map(),
+    reconciledScrolls: new Map(),
+    frames: new Map(),
+    frameSlots: new Map(),
+    deferredFrames,
+    frameSlot: 16,
+    movedAt: 0,
+    scrollInputAt: 0,
+    scrollDirY: 0,
+    scrollDirX: 0,
+    lastScrollPos: [0, 0],
+    scrollRebalancePending: false,
+    pageScroll: '[0,0]',
+    tileKeys: '',
+    hurry: 0,
+    chain: Promise.resolve(),
+    header: { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+  };
+  const host = {
+    protection: policy,
+    generation: 1,
+    pageSize,
+    scales: new Map([['t', 1]]),
+    tabs: new Map([['t', tab]]),
+    displayTarget: async () => tab,
+    mirrorTarget: async () => tab,
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]) },
+  };
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+  mirror.world = async () => world;
+  mirror.encode = async (_s, packet) => packet;
+
+  let rebalanceCalls = 0;
+  let wakes = 0;
+  mirror.frames = {
+    drain: async () => ({ ops: [], resources: [], changed: [], sheetOps: [] }),
+    project: (_, source) => source,
+    rebalance: async () => {
+      rebalanceCalls++;
+      return { ops: [{ op: 'frame_attached', id: 'n17' }], resources: [], sheetOps: [], opaqueGrew: false };
+    },
+  };
+  mirror.wake = () => { wakes++; };
+
+  // 1. Fixed-root page: scroll_to targeting an inner container (node_id='n50') must record direction, arm rebalance, and wake stream.
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.scrollTo(')) return { pos: [0, 900], regions: [] };
+    return null;
+  };
+  const step1 = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 2, action: { kind: 'scroll_to', node_id: 'n50', x: 0, y: 900 } }, 'scope');
+  await step1.perform();
+  assert.equal(stream.scrollRebalancePending, true, 'scroll_to on inner container must arm scrollRebalancePending');
+  assert.ok(wakes >= 1, 'scroll_to on inner container must wake stream when deferredFrames is non-empty');
+  assert.equal(stream.scrollDirY, 1, 'scroll_to on inner container must record downward scroll direction');
+
+  // 2. Observer drains a locally echoed element scroll op (ownScrolls matches '[0,900]') while root delta.scroll stays [0,0].
+  stream.scrollRebalancePending = false;
+  const echoedDelta = {
+    snapshot_complete: true,
+    ops: [{ op: 'scroll', id: 'n50', scroll: [0, 900] }],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 0],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('drain') || expr.includes('waitDrain')) return echoedDelta;
+    return null;
+  };
+  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 1, 'locally echoed element scroll op must still trigger deferred-frame rebalance on fixed-root page');
+
+  // 3. Programmatic / wheel element scroll op (not in ownScrolls) while root delta.scroll stays [0,0] must also trigger rebalance and update direction.
+  const wheelDelta = {
+    snapshot_complete: true,
+    ops: [{ op: 'scroll', id: 'n50', scroll: [0, 1600] }],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 0],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('drain') || expr.includes('waitDrain')) return wheelDelta;
+    return null;
+  };
+  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 2, 'non-echoed element scroll op must trigger deferred-frame rebalance on fixed-root page');
+  assert.equal(stream.scrollDirY, 1, 'element scroll op moving down must preserve downward scrollDirY');
+
+  // 4. Scrolling the inner container back up updates scrollDirY to -1 and triggers rebalance again while root stays [0,0].
+  const upDelta = {
+    snapshot_complete: true,
+    ops: [{ op: 'scroll', id: 'n50', scroll: [0, 300] }],
+    changed: [],
+    resources: [],
+    sheets: [],
+    scroll: [0, 0],
+    focused: null,
+    selection: null,
+    fragment: null,
+    opaque: false,
+    pressed: 0,
+  };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('drain') || expr.includes('waitDrain')) return upDelta;
+    return null;
+  };
+  await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 3, wait_ms: 50 }, 'scope');
+  assert.equal(rebalanceCalls, 3, 'upward element scroll op must trigger deferred-frame rebalance on fixed-root page');
+  assert.equal(stream.scrollDirY, -1, 'element scroll op moving up must record upward scrollDirY');
+});
