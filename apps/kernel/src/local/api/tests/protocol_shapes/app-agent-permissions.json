@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1117,
+  "local_protocol": 1141,
   "requests": [
     {
       "ListAppAgentPermissions": {

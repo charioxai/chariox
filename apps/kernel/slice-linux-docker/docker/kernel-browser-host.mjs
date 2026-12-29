@@ -374,6 +374,7 @@ export class KernelBrowserHost {
     this.agentBusy = new Map(); this.spin = 0; this.spinner = null; this.groupLabels = null; this.keepTimer = null;
     this.restoring = false;
     this.quarantinedRestoreUrls = new Map();
+    this.quarantinedRestoreTitles = new Map();
     this.deferredRestoreTabs = new Map();
     this.resumingRestoreTabs = new Map();
     this.savedFavicons = new Map();
@@ -488,7 +489,7 @@ export class KernelBrowserHost {
         const projectId = this.webBotAuthProjects.get(tab_id) ?? deferred?.projectId;
         const restoreUrl = quarantinedUrl ?? deferred?.url ?? deferredBg?.url ?? pendingRestoreUrl ?? url;
         const safeUrl = redactObservation(restoreUrl, this.protection.values) === restoreUrl ? restorationUrl(restoreUrl) : "about:blank";
-        const rawTitle = (typeof title === "string" && title && title !== "about:blank" && title !== restoreUrl) ? title : (deferredBg?.title ?? title);
+        const rawTitle = (typeof title === "string" && title && title !== "about:blank" && title !== restoreUrl) ? title : (deferredBg?.title ?? this.quarantinedRestoreTitles.get(tab_id) ?? title);
         const safeTitle = safeUrl !== "about:blank" && typeof rawTitle === "string" && rawTitle && rawTitle !== "about:blank" && redactObservation(rawTitle, this.protection.values) === rawTitle
           ? rawTitle.slice(0, 256)
           : null;
@@ -634,6 +635,7 @@ export class KernelBrowserHost {
     this.clearFormDraftTimers();
     this.tabs.clear();this.restoredOpeners.clear();this.tabHistory.clear();this.formDrafts.clear();this.secretFilledDocs.clear();this.header.clear();this.layouts.clear();this.layoutRevisions.clear();this.windowLayout=null;this.resizeSettled=null;
     this.quarantinedRestoreUrls.clear();
+    this.quarantinedRestoreTitles.clear();
     this.deferredRestoreTabs.clear();
     this.resumingRestoreTabs.clear();
     this.savedFavicons.clear();
@@ -789,7 +791,10 @@ export class KernelBrowserHost {
         const savedFavicon = url !== "about:blank" ? validFaviconPngBase64(tab.favicon_png_base64) : null;
         if (savedFavicon) this.savedFavicons.set(tab.tab_id, savedFavicon);
         const deferForLayout = Boolean(savedWindowLayout) && !quarantined && !defer && !deferBg && url !== "about:blank";
-        if (quarantined) this.quarantinedRestoreUrls.set(tab.tab_id, url);
+        if (quarantined) {
+          this.quarantinedRestoreUrls.set(tab.tab_id, url);
+          if (savedTitle) this.quarantinedRestoreTitles.set(tab.tab_id, savedTitle);
+        }
         if (hasWebBotAuth) this.webBotAuthProjects.set(tab.tab_id, tab.web_bot_auth_project_id);
         if (deferForLayout) {
           this.pendingRestoreUrls.set(tab.tab_id, url);
@@ -1653,6 +1658,16 @@ export class KernelBrowserHost {
   }
   // MP-08/MP-10/MP-11: reconciles can overlap (a state poll beside input). They
   // apply in start order: an older observation reports the newer current tabs.
+  heldTabTitle(tab) {
+    const savedTitle = this.quarantinedRestoreTitles?.get(tab.tab_id);
+    if (savedTitle && savedTitle !== "about:blank") return savedTitle;
+    const own = typeof tab.title === "string" ? tab.title.trim() : "";
+    if (own && own !== "about:blank") return own;
+    const savedUrl = this.quarantinedRestoreUrls?.get(tab.tab_id);
+    if (savedUrl && savedUrl !== "about:blank") return savedUrl;
+    const ownUrl = typeof tab.url === "string" ? tab.url.trim() : "";
+    return ownUrl && ownUrl !== "about:blank" ? ownUrl : "";
+  }
   tabState() {
     const active = this.visibleActiveTabId();
     this.header.update([...this.tabs.values()], active, this.browser, this.tabGroups);
@@ -1663,17 +1678,19 @@ export class KernelBrowserHost {
     // can tell its own page's popup from one another window's page opened.
     const tabIds = new Map([...this.tabs.values()].map(tab => [tab.target_id, tab.tab_id]));
     return redactBrowserState({ state: "ready", generation: this.generation, _observation: this.observed, _tab_creation_actions,
-      active_tab_id: active, downloads: this.downloads.state(), tabs: [...this.tabs.values()].map(({ target_id, opener_target_id, muted, audible, ...tab }) => ({
-        ...tab,
-        muted: Boolean(muted),
-        audible: Boolean(audible) && !Boolean(muted),
-        ...(tabIds.has(opener_target_id) ? { opener_tab_id: tabIds.get(opener_target_id) } : this.restoredOpener(tab.tab_id, tabIds)),
-        ...this.header.read(tab),
-        ...(this.deferredRestoreTabs.has(tab.tab_id) ? { url: this.deferredRestoreTabs.get(tab.tab_id).url, title: this.deferredRestoreTabs.get(tab.tab_id).title || this.deferredRestoreTabs.get(tab.tab_id).url } : {}),
-        ...(this.webBotAuthRestoreUrls.has(tab.tab_id) ? { title: "Web Bot Auth restore requires an agent to resume this tab" } : {}),
-        ...(this.quarantinedRestoreUrls.has(tab.tab_id) ? { title: "Tab held back after browser crash (reload to restore)", held_after_crash: true } : {}),
-        ...(this.browser?.rendererRecovery?.isQuarantined?.(target_id) ? { title: "Tab crashed repeatedly (reload or navigate to restore)", held_after_crash: true } : {}),
-      })), dialogs, viewport:this.viewport(), chrome_window: this.chromeWindow(),
+      active_tab_id: active, downloads: this.downloads.state(), tabs: [...this.tabs.values()].map(({ target_id, opener_target_id, muted, audible, ...tab }) => {
+        const held = this.quarantinedRestoreUrls.has(tab.tab_id) || Boolean(this.browser?.rendererRecovery?.isQuarantined?.(target_id));
+        return {
+          ...tab,
+          muted: Boolean(muted),
+          audible: Boolean(audible) && !Boolean(muted),
+          ...(tabIds.has(opener_target_id) ? { opener_tab_id: tabIds.get(opener_target_id) } : this.restoredOpener(tab.tab_id, tabIds)),
+          ...this.header.read(tab),
+          ...(this.deferredRestoreTabs.has(tab.tab_id) ? { url: this.deferredRestoreTabs.get(tab.tab_id).url, title: this.deferredRestoreTabs.get(tab.tab_id).title || this.deferredRestoreTabs.get(tab.tab_id).url } : {}),
+          ...(this.webBotAuthRestoreUrls.has(tab.tab_id) ? { title: "Web Bot Auth restore requires an agent to resume this tab" } : {}),
+          ...(held ? { title: this.heldTabTitle(tab), held_after_crash: true } : {}),
+        };
+      }), dialogs, viewport:this.viewport(), chrome_window: this.chromeWindow(),
       // MP-11: whether Chromium's managed policies apply, or only the kernel's CDP lockdown layer.
       browser_lockdown: this.chromium?.policy ?? null }, this.protection.values);
   }
@@ -1916,7 +1933,10 @@ export class KernelBrowserHost {
     }
     for (const id of [...this.quarantinedRestoreUrls.keys()]) {
       const current = this.tabs.get(id);
-      if (!current || current.url !== "about:blank") this.quarantinedRestoreUrls.delete(id);
+      if (!current || current.url !== "about:blank") {
+        this.quarantinedRestoreUrls.delete(id);
+        this.quarantinedRestoreTitles.delete(id);
+      }
     }
     for (const id of [...this.deferredRestoreTabs.keys()]) {
       if (!this.tabs.has(id)) this.deferredRestoreTabs.delete(id);
@@ -2502,6 +2522,7 @@ export class KernelBrowserHost {
     const tab = this.tabs.get(tabId);
     if (!tab) {
       this.quarantinedRestoreUrls.delete(tabId);
+      this.quarantinedRestoreTitles.delete(tabId);
       return { still_loading: false };
     }
     const connection = await this.browser.ensureConnection();
@@ -2509,6 +2530,7 @@ export class KernelBrowserHost {
     this.tabHistory.noteTabCreated(tabId, url);
     const sent = await sendNavigation(connection, url, sessionId);
     this.quarantinedRestoreUrls.delete(tabId);
+    this.quarantinedRestoreTitles.delete(tabId);
     tab.url = url;
     await this.save().catch(() => {});
     this.stateSignal.notify();
@@ -3947,6 +3969,7 @@ export class KernelBrowserHost {
       this.webBotAuthRestoreUrls.delete(tab.tab_id);
       this.restoredOpeners.delete(tab.tab_id);
       this.quarantinedRestoreUrls.delete(tab.tab_id);
+      this.quarantinedRestoreTitles.delete(tab.tab_id);
       this.deferredRestoreTabs.delete(tab.tab_id);
       this.savedFavicons.delete(tab.tab_id);
       this.pendingRestoreUrls.delete(tab.tab_id);
@@ -4115,6 +4138,7 @@ export class KernelBrowserHost {
       const wasDeferred = this.webBotAuthRestoreUrls.delete(tab.tab_id);
       const wasDeferredBg = this.deferredRestoreTabs.delete(tab.tab_id);
       const wasQuarantined = this.quarantinedRestoreUrls.delete(tab.tab_id);
+      this.quarantinedRestoreTitles.delete(tab.tab_id);
       this.browser?.rendererRecovery?.clearQuarantine?.(tab.target_id);
       if (!(wasDeferredBg && requestedUrl === "about:blank")) this.savedFavicons.delete(tab.tab_id);
       this.pendingRestoreUrls.delete(tab.tab_id);
@@ -4153,13 +4177,14 @@ export class KernelBrowserHost {
       const quarantinedRestore = this.quarantinedRestoreUrls.has(tab.tab_id);
       const rendererQuarantined = Boolean(this.browser?.rendererRecovery?.isQuarantined?.(tab.target_id));
       const heldAfterCrash = quarantinedRestore || rendererQuarantined;
+      const heldTitle = heldAfterCrash ? this.heldTabTitle(tab) : "";
       const baseSnapshot = rendererQuarantined
-        ? { url: tab.url, title: "Tab crashed repeatedly (reload or navigate to restore)", document_id: tab.document_id, nodes: [] }
+        ? { url: tab.url, title: heldTitle, document_id: tab.document_id, nodes: [] }
         : await this.browser.snapshot(binding);
       const snapshot = heldAfterCrash
         ? {
             ...baseSnapshot,
-            ...(quarantinedRestore ? { title: "Tab held back after browser crash (reload to restore)" } : {}),
+            title: heldTitle,
             held_after_crash: true,
             message: "This page closed unexpectedly. Reload to open it again.",
           }

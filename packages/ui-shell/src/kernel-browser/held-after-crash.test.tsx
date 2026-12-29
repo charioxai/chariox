@@ -88,7 +88,7 @@ for (const embedded of [false, true]) {
           tab_id: "tab-held",
           document_id: "doc-1",
           url: "about:blank",
-          title: "Tab held back after browser crash (reload to restore)",
+          title: "Example Page",
           held_after_crash: true,
           active: true,
           can_go_back: true,

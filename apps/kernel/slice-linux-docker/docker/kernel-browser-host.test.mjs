@@ -2722,11 +2722,13 @@ test('Row 3072: crash-held tab exposes held_after_crash in state and agent snaps
   assert.equal(state.tabs.find(t=>t.tab_id===safe.tab_id)?.held_after_crash, undefined, 'healthy tab is not marked held_after_crash');
   const heldTab = state.tabs.find(t=>t.tab_id===bad.tab_id);
   assert.equal(heldTab?.held_after_crash, true, 'quarantined tab reports held_after_crash in state');
+  assert.ok(heldTab?.title && !/crash|held back/i.test(heldTab.title), `held tab keeps page title or address, got: ${heldTab?.title}`);
 
   // Agent snapshot reads the same held_after_crash state.
   const snap = await host.request({op:'snapshot', tab_id: bad.tab_id, generation: state.generation, observed_by: agent});
   assert.equal(snap.held_after_crash, true, 'snapshot reply exposes held_after_crash');
   assert.equal(snap.snapshot?.held_after_crash, true, 'snapshot payload exposes held_after_crash');
+  assert.ok(snap.snapshot?.title && !/crash|held back/i.test(snap.snapshot.title), `held snapshot keeps page title or address, got: ${snap.snapshot?.title}`);
 
   // Agent reloads the held-back tab via BrowserReload key and held_after_crash clears permanently.
   const reloaded = await host.request({op:'input', tab_id: bad.tab_id, generation: state.generation, document_id: heldTab.document_id, input: {kind:'key', key:'BrowserReload'}, observed_by: agent});
@@ -2770,9 +2772,11 @@ test('Row 3072: renderer-quarantined tab exposes held_after_crash in state and a
     const rqState = await host.request({op:'state', observed_by: agent});
     const rqTab = rqState.tabs.find(t=>t.tab_id===tab.tab_id);
     assert.equal(rqTab?.held_after_crash, true, 'renderer-quarantined tab reports held_after_crash in state');
+    assert.ok(rqTab?.title && !/crash|held back/i.test(rqTab.title), `renderer-quarantined tab keeps page title or address, got: ${rqTab?.title}`);
     const rqSnap = await host.request({op:'snapshot', tab_id: tab.tab_id, generation: rqState.generation, observed_by: agent});
     assert.equal(rqSnap.held_after_crash, true, 'renderer-quarantined snapshot succeeds and reports held_after_crash');
     assert.equal(rqSnap.snapshot?.held_after_crash, true, 'renderer-quarantined snapshot payload reports held_after_crash');
+    assert.ok(rqSnap.snapshot?.title && !/crash|held back/i.test(rqSnap.snapshot.title), `renderer-quarantined snapshot keeps page title or address, got: ${rqSnap.snapshot?.title}`);
     const rqReloaded = await host.request({op:'navigate', tab_id: tab.tab_id, generation: rqState.generation, url: rqTab.url, observed_by: agent});
     assert.equal(host.browser.rendererRecovery.isQuarantined(targetId), false, 'navigate reload clears renderer quarantine');
     assert.equal(rqReloaded.tabs.find(t=>t.tab_id===tab.tab_id)?.held_after_crash, undefined, 'navigate reload clears held_after_crash immediately');
@@ -2900,7 +2904,8 @@ test('Row 1322: renderer-quarantined tab reports clear title and recovers via to
   assert.equal(host.browser.rendererRecovery.isQuarantined(targetId),true);
   const quarantinedState=await host.request({op:'state'});
   const qTab=quarantinedState.tabs.find(t=>t.tab_id===tab.tab_id);
-  assert.equal(qTab.title,'Tab crashed repeatedly (reload or navigate to restore)');
+  assert.equal(qTab.held_after_crash,true);
+  assert.ok(qTab.title && !/crash|held back/i.test(qTab.title), `quarantined tab keeps page title or address, got: ${qTab.title}`);
   // Human toolbar BrowserReload clears quarantine and reloads the tab cleanly.
   const reloaded=await host.request({
     op:'input',
@@ -2910,7 +2915,7 @@ test('Row 1322: renderer-quarantined tab reports clear title and recovers via to
     input:{kind:'key',key:'BrowserReload'},
   });
   assert.equal(host.browser.rendererRecovery.isQuarantined(targetId),false);
-  assert.notEqual(reloaded.tabs.find(t=>t.tab_id===tab.tab_id)?.title,'Tab crashed repeatedly (reload or navigate to restore)');
+  assert.equal(reloaded.tabs.find(t=>t.tab_id===tab.tab_id)?.held_after_crash,undefined);
 
   // Re-quarantine and verify address-bar navigate also escapes renderer quarantine cleanly.
   emit({method:'Inspector.targetCrashed',sessionId,params:{}});

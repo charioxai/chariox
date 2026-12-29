@@ -6533,6 +6533,12 @@ navigation history bounds, `null` while unknown) and `favicon_png_base64` (a bou
 without one). `null` means unknown: a client keeps Back and Forward disabled for it and never invents an icon. They are presentation
 hints; they never admit input or pixels. `mp08_mp10_browser_header_933_shape_and_hash` pins the shape.
 
+Allocated 1141 (row 3072, relay peer unchanged) adds optional `held_after_crash: bool` (`true` when present, omitted
+otherwise) to `KernelBrowser` Tab state and `snapshot` replies while a tab is held back after repeated crashes so
+viewers render one plain recovery prompt with a Reload action in the page area and agents can read the same state
+and reload it. The held tab keeps the page's own title (or its address when no title is known) rather than an
+internal status string. `mp08_browser_held_after_crash_1141_shape_and_hash` pins the shape.
+
 Allocated 932 (relay peer 381; allocated as 386) adds the HTTP trigger source `{"kind": "http", "ingress_id", "port"}` (the
 create request sends `{"kind": "http"}` and the kernel picks both), `InvokeAgentTrigger
 {session_id, trigger_id, payload}` answering `AgentTriggerInvoked {invocation}` and
