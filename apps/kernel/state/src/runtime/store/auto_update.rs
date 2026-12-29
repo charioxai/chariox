@@ -164,7 +164,6 @@ struct PendingStoreUpdate {
     package_bytes: u64,
     verified_key: TrustedPublisher,
     check_epoch: u64,
-    needs_contract_update: bool,
 }
 
 #[derive(Clone)]
@@ -739,7 +738,6 @@ pub async fn auto_update_store_apps(
             package_bytes: entry.package_bytes,
             verified_key: verified_key.clone(),
             check_epoch,
-            needs_contract_update,
         };
 
         let now_ms = crate::session::unix_epoch_ms();

@@ -5867,18 +5867,26 @@ pub mod tests {
             serde_json::json!({}),
         );
         let v1_2_sha = format!("sha256:{:x}", Sha256::digest(&store_v1_2_pkg));
+        let now_ms = crate::session::unix_epoch_ms();
         let catalog_bytes = serde_json::to_vec(&serde_json::json!({
-            "schemaVersion": 1,
+            "schema": STORE_CATALOG_SCHEMA,
+            "generated_at_ms": now_ms.saturating_sub(1_000),
+            "expires_at_ms": now_ms.saturating_add(3_600_000),
+            "publisher": { "id": publisher.publisher_id, "name": "Pub", "key_id": publisher.key_id },
             "apps": [{
-                "appId": "com.example.reval.app",
-                "name": "Reval App",
+                "app_id": "com.example.reval.app",
+                "display_name": "Reval App",
                 "summary": "revalidation test",
+                "description": "revalidation test",
+                "category": "Productivity",
                 "version": "1.2.0",
-                "minKernelProtocol": 1,
-                "publisher": { "id": publisher.publisher_id, "keyId": publisher.key_id, "name": "Pub" },
-                "packageUrl": "packages/app-1.2.0.tar.gz",
-                "packageSha256": v1_2_sha,
-                "packageBytes": store_v1_2_pkg.len()
+                "publisher": { "id": publisher.publisher_id, "name": "Pub", "key_id": publisher.key_id },
+                "min_kernel_protocol": 1,
+                "required_features": [],
+                "runtime_engine": "wasm",
+                "package_url": "/v1/packages/com.example.reval.app/1.2.0/app.chariox-app",
+                "package_sha256": v1_2_sha,
+                "package_bytes": store_v1_2_pkg.len() as u64
             }]
         }))
         .unwrap();
@@ -6131,18 +6139,26 @@ pub mod tests {
             serde_json::json!({}),
         );
         let v2_sha = format!("sha256:{:x}", Sha256::digest(&v2_pkg));
+        let now_ms = crate::session::unix_epoch_ms();
         let catalog_bytes = serde_json::to_vec(&serde_json::json!({
-            "schemaVersion": 1,
+            "schema": STORE_CATALOG_SCHEMA,
+            "generated_at_ms": now_ms.saturating_sub(1_000),
+            "expires_at_ms": now_ms.saturating_add(3_600_000),
+            "publisher": { "id": publisher.publisher_id, "name": "Pub", "key_id": publisher.key_id },
             "apps": [{
-                "appId": "com.example.held.app",
-                "name": "Held App",
+                "app_id": "com.example.held.app",
+                "display_name": "Held App",
                 "summary": "held download test",
+                "description": "held download test",
+                "category": "Productivity",
                 "version": "1.1.0",
-                "minKernelProtocol": 1,
-                "publisher": { "id": publisher.publisher_id, "keyId": publisher.key_id, "name": "Pub" },
-                "packageUrl": "packages/app-1.1.0.tar.gz",
-                "packageSha256": v2_sha,
-                "packageBytes": v2_pkg.len()
+                "publisher": { "id": publisher.publisher_id, "name": "Pub", "key_id": publisher.key_id },
+                "min_kernel_protocol": 1,
+                "required_features": [],
+                "runtime_engine": "wasm",
+                "package_url": "/v1/packages/com.example.held.app/1.1.0/app.chariox-app",
+                "package_sha256": v2_sha,
+                "package_bytes": v2_pkg.len() as u64
             }]
         }))
         .unwrap();
@@ -6298,27 +6314,50 @@ pub mod tests {
             108,
             "com.example.nonterm.app",
             "1.1.0",
+            pub_json.clone(),
+            serde_json::json!({}),
+        );
+        let v3_pkg = crate::runtime::app_package_preparation::test_package::archive_signed(
+            108,
+            "com.example.nonterm.app",
+            "1.2.0",
             pub_json,
             serde_json::json!({}),
         );
         let v2_sha = format!("sha256:{:x}", Sha256::digest(&v2_pkg));
-        let catalog_bytes = serde_json::to_vec(&serde_json::json!({
-            "schemaVersion": 1,
-            "apps": [{
-                "appId": "com.example.nonterm.app",
-                "name": "NonTerm App",
-                "summary": "nonterminal test",
-                "version": "1.1.0",
-                "minKernelProtocol": 1,
-                "publisher": { "id": publisher.publisher_id, "keyId": publisher.key_id, "name": "Pub" },
-                "packageUrl": "packages/app-1.1.0.tar.gz",
-                "packageSha256": v2_sha,
-                "packageBytes": v2_pkg.len()
-            }]
-        }))
-        .unwrap();
-        let sig_text = base64::engine::general_purpose::STANDARD
-            .encode(signing.sign(&catalog_bytes).to_bytes());
+        let v3_sha = format!("sha256:{:x}", Sha256::digest(&v3_pkg));
+        let now_ms = crate::session::unix_epoch_ms();
+        let make_catalog = |version: &str, sha: &str, len: usize| {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "schema": STORE_CATALOG_SCHEMA,
+                "generated_at_ms": now_ms.saturating_sub(1_000),
+                "expires_at_ms": now_ms.saturating_add(3_600_000),
+                "publisher": { "id": publisher.publisher_id, "name": "Pub", "key_id": publisher.key_id },
+                "apps": [{
+                    "app_id": "com.example.nonterm.app",
+                    "display_name": "NonTerm App",
+                    "summary": format!("v{version}"),
+                    "description": format!("v{version}"),
+                    "category": "Productivity",
+                    "version": version,
+                    "publisher": { "id": publisher.publisher_id, "name": "Pub", "key_id": publisher.key_id },
+                    "min_kernel_protocol": 1,
+                    "required_features": [],
+                    "runtime_engine": "wasm",
+                    "package_url": format!("/v1/packages/com.example.nonterm.app/{version}/app.chariox-app"),
+                    "package_sha256": sha,
+                    "package_bytes": len as u64
+                }]
+            }))
+            .unwrap();
+            let sig =
+                base64::engine::general_purpose::STANDARD.encode(signing.sign(&bytes).to_bytes());
+            (bytes, sig)
+        };
+        let (v2_catalog, v2_sig) = make_catalog("1.1.0", &v2_sha, v2_pkg.len());
+        let (v3_catalog, v3_sig) = make_catalog("1.2.0", &v3_sha, v3_pkg.len());
+        let serve_v3 = Arc::new(AtomicBool::new(false));
+        let serve_v3_srv = Arc::clone(&serve_v3);
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -6326,7 +6365,8 @@ pub mod tests {
         let stop_srv = Arc::clone(&stop);
         let pkg_downloads = Arc::new(AtomicUsize::new(0));
         let pkg_downloads_srv = Arc::clone(&pkg_downloads);
-        let pkg_bytes = v2_pkg.clone();
+        let v2_bytes = v2_pkg.clone();
+        let v3_bytes = v3_pkg.clone();
         let server = std::thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
             while !stop_srv.load(Ordering::Acquire) {
@@ -6339,28 +6379,36 @@ pub mod tests {
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let line = req.lines().next().unwrap_or("");
+                let use_v3 = serve_v3_srv.load(Ordering::Acquire);
                 if line.starts_with("GET /v1/catalog.json") {
+                    let body = if use_v3 { &v3_catalog } else { &v2_catalog };
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        catalog_bytes.len()
+                        body.len()
                     );
                     let _ = stream.write_all(hdr.as_bytes());
-                    let _ = stream.write_all(&catalog_bytes);
+                    let _ = stream.write_all(body);
                 } else if line.starts_with("GET /v1/catalog.sig") {
+                    let sig = if use_v3 { &v3_sig } else { &v2_sig };
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        sig_text.len()
+                        sig.len()
                     );
                     let _ = stream.write_all(hdr.as_bytes());
-                    let _ = stream.write_all(sig_text.as_bytes());
+                    let _ = stream.write_all(sig.as_bytes());
                 } else if line.starts_with("GET /v1/packages/") {
                     pkg_downloads_srv.fetch_add(1, Ordering::SeqCst);
+                    let body = if line.contains("/1.2.0/") {
+                        &v3_bytes
+                    } else {
+                        &v2_bytes
+                    };
                     let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        pkg_bytes.len()
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
                     );
                     let _ = stream.write_all(hdr.as_bytes());
-                    let _ = stream.write_all(&pkg_bytes);
+                    let _ = stream.write_all(body);
                 }
             }
         });
@@ -6373,11 +6421,12 @@ pub mod tests {
             public_key_base64: Some(pub_b64),
         };
         let runtime = build_store_test_runtime(&config);
+        let owner = runtime.kernel_owner_user_id();
         let store = runtime.durable_state_store();
 
         row2350_install_release(
             store,
-            "alice",
+            &owner,
             "nonterm-app",
             &v1_pkg,
             &publisher,
@@ -6391,19 +6440,19 @@ pub mod tests {
             .app_control()
             .deferred_store_updates()
             .set_settle_limit_for_test(Duration::ZERO);
-        auto_update_store_apps(&config, &runtime, "alice", true).await;
+        auto_update_store_apps(&config, &runtime, &owner, true).await;
 
         let req_id = runtime
             .app_control()
             .deferred_store_updates()
-            .in_flight_request_id_for_test("alice", "nonterm-app")
+            .in_flight_request_id_for_test(&owner, "nonterm-app")
             .expect("non-terminal operation must be retained in_flight");
         assert_eq!(pkg_downloads.load(Ordering::SeqCst), 1);
         assert!(runtime
             .app_control()
             .deferred_store_updates()
-            .has_pending("alice", "nonterm-app"));
-        let progress = runtime.app_control().store_installs().read(store, "alice");
+            .has_pending(&owner, "nonterm-app"));
+        let progress = runtime.app_control().store_installs().read(store, &owner);
         assert!(
             progress
                 .iter()
@@ -6411,17 +6460,13 @@ pub mod tests {
             "non-terminal timeout must never be classified as Failed: {progress:?}"
         );
 
-        // Hold the operation non-terminal (`awaiting_approval`, unapproved) so pumping leaves it
-        // non-terminal and verify a subsequent forced auto-update check stays gated (no second download).
-        {
-            let conn = rusqlite::Connection::open(store.path()).unwrap();
-            conn.execute(
-                "UPDATE app_installation_operations SET phase = 'awaiting_approval', approved = 0 WHERE owner_id = 'alice' AND request_id = ?1",
-                rusqlite::params![&req_id],
-            )
-            .unwrap();
-        }
-        auto_update_store_apps(&config, &runtime, "alice", true).await;
+        // Even when the catalog advertises 1.2.0 while the 1.1.0 operation is still non-terminal,
+        // a forced auto-update check must stay gated and start zero new downloads.
+        serve_v3.store(true, Ordering::Release);
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        auto_update_store_apps(&config, &runtime, &owner, true).await;
         assert_eq!(
             pkg_downloads.load(Ordering::SeqCst),
             1,
@@ -6431,31 +6476,28 @@ pub mod tests {
             runtime
                 .app_control()
                 .deferred_store_updates()
-                .in_flight_request_id_for_test("alice", "nonterm-app")
+                .in_flight_request_id_for_test(&owner, "nonterm-app")
                 .as_deref(),
             Some(req_id.as_str())
         );
 
-        // Once the operation transitions to terminal (`preparing` -> pumped to `committed`),
-        // reconciliation clears in_flight and finishes the update cleanly.
+        // Pump via apply_deferred_store_updates until the real operation reaches terminal Committed
+        // and releases the in-flight gate cleanly.
+        let settle_deadline = Instant::now() + Duration::from_secs(10);
+        while runtime
+            .app_control()
+            .deferred_store_updates()
+            .in_flight_request_id_for_test(&owner, "nonterm-app")
+            .is_some()
         {
-            let conn = rusqlite::Connection::open(store.path()).unwrap();
-            conn.execute(
-                "UPDATE app_installation_operations SET phase = 'preparing' WHERE owner_id = 'alice' AND request_id = ?1",
-                rusqlite::params![&req_id],
-            )
-            .unwrap();
+            assert!(
+                Instant::now() < settle_deadline,
+                "timed out waiting for non-terminal operation to settle"
+            );
+            apply_deferred_store_updates(&runtime, &owner, Some("nonterm-app")).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        apply_deferred_store_updates(&runtime, "alice", Some("nonterm-app")).await;
-        assert_eq!(
-            runtime
-                .app_control()
-                .deferred_store_updates()
-                .in_flight_request_id_for_test("alice", "nonterm-app"),
-            None,
-            "terminal commit must release the in-flight gate"
-        );
-        let inst_after = store.get_app_installation("alice", "nonterm-app").unwrap();
+        let inst_after = store.get_app_installation(&owner, "nonterm-app").unwrap();
         assert_eq!(inst_after.generation, 2);
         assert_eq!(inst_after.active.unwrap().release.version, "1.1.0");
 
