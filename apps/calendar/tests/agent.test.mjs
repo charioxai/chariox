@@ -166,7 +166,14 @@ test('a guest list too large to review cannot issue a partial confirmation', asy
 });
 
 test('row 1447: agent can pass scope this or future on repeating edit and delete without any confirmation question', async (t) => {
-  const { tools } = await connected(t);
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => startMs - 1,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  const { tools } = app;
   const { tools: schemaTools } = JSON.parse(
     readFileSync(new URL('../schemas/tools.json', import.meta.url), 'utf8'),
   );

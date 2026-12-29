@@ -189,7 +189,7 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
             <ToolbarButton className="bar-button" label="Close calendar" onClick={onDismiss}><Icon name="close" /></ToolbarButton>
           </div>
         </header>
-        <div ref={gridRef} onKeyDown={onGridKeyDown} style={{ display: "grid", gridTemplateColumns: "auto repeat(7, minmax(0, 1fr))", textAlign: "center" }}>
+        <div ref={gridRef} role="grid" onKeyDown={onGridKeyDown} style={{ display: "grid", gridTemplateColumns: "auto repeat(7, minmax(0, 1fr))", textAlign: "center" }}>
           <small aria-hidden="true" />
           {WEEKDAYS.map(day => <small key={day}>{day}</small>)}
           {monthWeeks.flatMap(row => [

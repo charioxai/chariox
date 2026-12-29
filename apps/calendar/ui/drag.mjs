@@ -46,13 +46,13 @@ export function dragEvents(hours, { label, timeLabel, commit, clocks }) {
   dragTime.hidden = true;
   const dragTimeBadge = document.createElement('span');
   dragTime.append(dragTimeBadge);
-  hours.append(dragTime);
   const formatTime = timeLabel ?? ((ms) => label({ startMs: ms, endMs: ms }));
   const showDragTime = (minutePos, perMinute, ms) => {
     if (minutePos == null || !Number.isFinite(minutePos)) {
       dragTime.hidden = true;
       return;
     }
+    if (!dragTime.isConnected) hours.append(dragTime);
     dragTime.style.top = minutePos * perMinute + 'px';
     dragTimeBadge.textContent = formatTime(ms);
     dragTime.hidden = false;
