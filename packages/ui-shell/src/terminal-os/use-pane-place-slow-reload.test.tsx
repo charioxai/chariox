@@ -16,6 +16,10 @@ const saved = { turnId: "t1", offset: 30 }
 /** One pane whose reader was in turn t1 before the reload. `show` draws it with these turns and this state of its history. */
 async function reloadedPane(t: TestContext) {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 })
+  const view = document.defaultView as Window & typeof globalThis
+  const prevRaf = view.requestAnimationFrame, prevCancel = view.cancelAnimationFrame
+  view.requestAnimationFrame = fn => view.setTimeout(() => fn(Date.now()), 16) as unknown as number
+  view.cancelAnimationFrame = id => view.clearTimeout(id)
   const store = new Map<string, string>()
   const storage: ClientStorage = {
     read(key) { const raw = store.get(key.name); return raw === undefined ? undefined : key.parse(raw) },
@@ -33,7 +37,12 @@ async function reloadedPane(t: TestContext) {
   const host = document.createElement("div")
   document.body.appendChild(host)
   const root = createRoot(host)
-  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    view.requestAnimationFrame = prevRaf
+    view.cancelAnimationFrame = prevCancel
+  })
   const show = (turns: readonly string[], history: PaneHistory) => act(async () => root.render(<PanePlaceContext.Provider value={{ storage, principal: "p1" }}><Probe turns={turns} history={history} /></PanePlaceContext.Provider>))
   const wait = (ms: number) => act(async () => { t.mock.timers.tick(ms) })
   return { seen, show, wait, kept: () => readPanePlace(storage, "p1", address) }
