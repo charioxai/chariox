@@ -929,8 +929,12 @@ impl DurableKernelStateStore {
     ) -> Result<Vec<AgentTaskExecution>, DaemonError> {
         self.read_tasks(
             "agent.lifecycle.unpublished_done",
-            "rowid IN (SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_done_pending \
-             WHERE state='done' AND terminal_outcome_recorded=0 AND room_id=?1 AND agent_id=?2)",
+            "rowid IN (\
+             SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_done_pending \
+              WHERE state='done' AND terminal_outcome_recorded=0 AND room_id=?1 AND agent_id=?2 \
+             UNION \
+             SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_cancelled_pending \
+              WHERE state='cancelled' AND terminal_outcome_recorded=0 AND room_id=?1 AND agent_id=?2)",
             params![room, agent],
         )
     }

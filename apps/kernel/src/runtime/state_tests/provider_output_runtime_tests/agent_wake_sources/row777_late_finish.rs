@@ -484,3 +484,125 @@ async fn row777_two_tasks_finishing_in_opposite_order_both_tell_parent() {
     );
     f.runtime.task_work_settled().await;
 }
+
+/// Row 777: a child's turn that ended with `provider_crashed` while the child has other open tasks
+/// publishes through both `publish_other_finished_tasks` (without skipping `Cancelled` tasks) and
+/// `publish_due_finished_tasks`, carrying the `provider_crashed` outcome and one plain late-age
+/// line at the top of the wake when it arrives a minute or more after the crash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row777_provider_crashed_turn_publishes_while_other_tasks_are_open_and_dates_late_notice() {
+    let f = child_fixture("row777-provider-crashed").await;
+    let now = crate::session::unix_epoch_ms();
+    let crash_age_ms = 13_690_000;
+    let crashed_at_ms = now.saturating_sub(crash_age_ms);
+
+    // Keep an unrelated running prompt (`f.prompt_id`) and a second open Working task on the child.
+    let other_open = f.begin("other-open-turn");
+    assert_eq!(f.task(&other_open.task_id).state, ExecutionState::Working);
+
+    // Record a failed turn whose provider crashed 3h 48m ago and ended its plain task as Cancelled.
+    let crashed = f.begin("crashed-turn");
+    let crash_outcome = crate::provider::TurnOutcome::new(
+        crate::provider::TurnOutcomeKind::ProviderCrashed,
+        true,
+        "The provider process stopped unexpectedly.",
+    );
+    f.runtime
+        .owned
+        .operational_history_store
+        .append_prompt_settlement(
+            false,
+            &f.room,
+            &f.agent,
+            &crashed.prompt_id,
+            Some(&f.run),
+            crashed_at_ms,
+            "failed",
+            Some(&crash_outcome),
+        )
+        .unwrap();
+    let ended = crate::durable_state::agent_lifecycle::end_failed_turn(
+        f.store(),
+        &crashed,
+        crash_outcome.reason.clone(),
+    )
+    .unwrap()
+    .expect("plain working task transitions on EndFailedTurn");
+    assert_eq!(ended.state, ExecutionState::Cancelled);
+
+    // A peer turn continuing/settling on the child (`publish_other_finished_tasks`) must also
+    // publish the unpublished `Cancelled` (`provider_crashed`) task without waiting for open tasks.
+    f.runtime
+        .publish_other_finished_tasks(&other_open)
+        .await
+        .unwrap();
+    let event = wait_for_child_finished(&f, &crashed.task_id).await;
+    assert_eq!(event.payload["outcome"]["kind"], "provider_crashed");
+    assert_eq!(event.payload["success"], false);
+    assert_eq!(event.payload["other_tasks_unfinished"], true);
+    let note = event.payload["note"]
+        .as_str()
+        .expect("late provider_crashed finish carries one plain age line");
+    assert!(!note.contains('\n'), "note must be one single line: {note}");
+    assert!(
+        note.starts_with("This turn ended 3h 48m ago (") && note.contains("worked on since"),
+        "{note}"
+    );
+    let wake_text = f
+        .runtime
+        .inline_wake(&f.room, f.parent.as_ref().unwrap(), &event, &[], 0)
+        .unwrap()
+        .text;
+    let quoted_lines: Vec<&str> = wake_text
+        .lines()
+        .filter(|line| line.starts_with("> "))
+        .collect();
+    assert_eq!(
+        quoted_lines.len(),
+        2,
+        "one plain top line plus one JSON line, never a duplicate note line: {wake_text}"
+    );
+    assert_eq!(quoted_lines[0], format!("> {note}"));
+    assert!(
+        !quoted_lines[1].contains("\"note\""),
+        "note must not be duplicated in JSON body: {wake_text}"
+    );
+
+    // A fresh `provider_crashed` task publishes immediately via `publish_due_finished_tasks` while
+    // other tasks stay open, with no late-age note.
+    let fresh_crash = f.begin("fresh-crashed-turn");
+    f.runtime
+        .owned
+        .operational_history_store
+        .append_prompt_settlement(
+            false,
+            &f.room,
+            &f.agent,
+            &fresh_crash.prompt_id,
+            Some(&f.run),
+            now,
+            "failed",
+            Some(&crash_outcome),
+        )
+        .unwrap();
+    let fresh_ended = crate::durable_state::agent_lifecycle::end_failed_turn(
+        f.store(),
+        &fresh_crash,
+        crash_outcome.reason.clone(),
+    )
+    .unwrap()
+    .expect("plain working task transitions on EndFailedTurn");
+    assert_eq!(fresh_ended.state, ExecutionState::Cancelled);
+
+    f.runtime.publish_due_finished_tasks();
+    let fresh_event = wait_for_child_finished(&f, &fresh_crash.task_id).await;
+    assert_eq!(fresh_event.payload["outcome"]["kind"], "provider_crashed");
+    assert_eq!(fresh_event.payload["success"], false);
+    assert_eq!(fresh_event.payload["other_tasks_unfinished"], true);
+    assert!(
+        fresh_event.payload.get("note").is_none(),
+        "a fresh provider_crashed finish gets no late-age line: {}",
+        fresh_event.payload
+    );
+    f.runtime.task_work_settled().await;
+}
