@@ -216,11 +216,7 @@ impl KernelRuntimeState {
         if contended.get() {
             return None;
         }
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        serde_json::to_string(&(&tree.totals, &tree.nodes))
-            .unwrap_or_default()
-            .hash(&mut hasher);
-        let fingerprint = hasher.finish();
+        let fingerprint = tree_change_fingerprint(&tree);
         tree.rev = tree_rev::observe(session.id(), root, fingerprint);
         Some((tree, fingerprint))
     }
@@ -309,4 +305,42 @@ impl KernelRuntimeState {
                 .any(|agent| agent.id() == root)
         });
     }
+}
+
+/// Fingerprint of what a watcher or Room view sees change in a tree: membership, hierarchy,
+/// state, outcome, deadline, held waits/cards, and stall state. Volatile activity clocks
+/// (`last_activity_at_ms`), per-sample `/proc` command jitter (`Tool` wait `since_ms`/`detail`),
+/// and `stop_ends` progress ordering stay out of the fingerprint while readers of `ListDescendants`
+/// still receive the freshest projection.
+fn tree_change_fingerprint(tree: &AgentTree) -> u64 {
+    let normalized_nodes: Vec<_> = tree
+        .nodes
+        .iter()
+        .map(|node| {
+            let mut node = node.clone();
+            node.liveness = node.liveness.take().and_then(fingerprint_liveness);
+            node
+        })
+        .collect();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(&(&tree.totals, &normalized_nodes))
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
+fn fingerprint_liveness(
+    mut liveness: crate::runtime::projection::AgentLiveness,
+) -> Option<crate::runtime::projection::AgentLiveness> {
+    use crate::runtime::projection::AgentWaitKind;
+    liveness.last_activity_at_ms = None;
+    if let Some(on) = &mut liveness.waiting_on {
+        if on.kind == AgentWaitKind::Tool {
+            on.detail.clear();
+            on.since_ms = 0;
+            on.due_at_ms = None;
+        }
+    }
+    liveness.stop_ends.sort();
+    (!liveness.is_quiet()).then_some(liveness)
 }

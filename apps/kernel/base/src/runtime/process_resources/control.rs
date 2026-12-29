@@ -106,6 +106,20 @@ impl RegisteredObservationForTest {
         observation.frozen.clear();
         observation.admission.clear();
     }
+
+    pub fn update_running_command_sample_for_test(
+        &self,
+        command: &str,
+        sampled_at_ms: u64,
+        age_ms: u64,
+    ) {
+        let mut observation = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sample) = observation.samples.first_mut() {
+            sample.command = command.to_owned();
+            sample.sampled_at_ms = sampled_at_ms;
+            sample.age_ms = age_ms;
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -147,6 +161,57 @@ pub fn register_paused_process_for_test(
             age_ms: 0,
         }],
         frozen: std::collections::BTreeMap::from([(pid, (now_ms, command.to_owned()))]),
+        ..Observation::default()
+    };
+    let state = Arc::new(Mutex::new(observation));
+    {
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.retain(|_, entry| entry.strong_count() > 0);
+        reg.insert(key.to_owned(), Arc::downgrade(&state));
+    }
+    RegisteredObservationForTest {
+        key: key.to_owned(),
+        state,
+    }
+}
+
+/// Registers an observation with one non-harness running command under `key` for tree-churn tests.
+#[cfg(any(test, feature = "test-support"))]
+pub fn register_running_command_for_test(
+    key: &str,
+    pid: u32,
+    command: &str,
+    sampled_at_ms: u64,
+    age_ms: u64,
+) -> RegisteredObservationForTest {
+    let observation = Observation {
+        samples: vec![ProcessSample {
+            process_id: format!("process-test-{pid}"),
+            pid,
+            command: command.to_owned(),
+            resident_set_bytes: 0,
+            cpu_millis: 0,
+            disk_io_bytes: None,
+            disk_written_bytes: None,
+            deleted_open_bytes: 0,
+            outlived: false,
+            sampled_at_ms,
+            age_ms,
+        }],
+        commands: vec![pool::CommandUse {
+            pid,
+            deleted_open: 0,
+            group: None,
+            resident: 0,
+            growth: 0,
+            measured_growth: 0,
+            steady_growth: 0,
+            writes: 0,
+            write_growth: 0,
+            write_rate: 0,
+            effective: pid,
+            root: false,
+        }],
         ..Observation::default()
     };
     let state = Arc::new(Mutex::new(observation));
