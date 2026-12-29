@@ -3,8 +3,13 @@
 // Interaction card, browser-region and passkey popup rules: loaded lazily with their chunks, never in the first paint.
 export const interactionCardStyles = `
 .terminal-os .interaction-message { margin: 0 0 var(--text-fade-width); line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.terminal-os .signin-card-title { margin: 0 0 calc(var(--density-pad-block) * 0.75); font-size: calc(var(--size-14) + 2px); font-weight: 600; line-height: 1.3; color: var(--ink); overflow-wrap: anywhere; }
+.terminal-os .signin-card-subtitle { margin: 0 0 calc(var(--density-gap) * 1.5); font-size: var(--size-13); line-height: 1.45; color: var(--muted); overflow-wrap: anywhere; }
+.terminal-os .interaction-problem { margin: 0 0 var(--density-gap); font-size: var(--size-13); color: var(--danger); font-weight: 500; line-height: 1.35; }
+.terminal-os .interaction-field-error { display: block; margin-top: 2px; font-size: var(--size-12); color: var(--danger); font-weight: 500; line-height: 1.3; }
 /* Row 655: a card's choices (Done, Cancel, Done in browser) never scroll out of view: long text scrolls inside the card. */
 .terminal-os [data-interaction-detail] :is(.dialog-actions, .work-editor-actions) { position: sticky; bottom: 0; z-index: var(--z-raised); background: var(--paper); }
+.terminal-os [data-interaction-detail][data-signin-card] .dialog-actions { background: transparent; border-top: 0; padding-top: var(--density-gap); }
 .terminal-os [data-interaction-detail] .interaction-message { max-height: 22vh; overflow: auto; }
 .terminal-os .passkey-popup-meta { margin: 0 0 var(--density-gap); color: var(--muted); overflow-wrap: anywhere; }
 .terminal-os .interaction-browser-region { min-width: 0; margin: calc(var(--density-gap) + var(--density-pad-block) / 2) 0; }

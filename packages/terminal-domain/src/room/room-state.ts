@@ -236,6 +236,13 @@ function readRoomBrowserRegion(value: unknown): RoomBrowserRegion | undefined {
   return { tab_id: text(region.tab_id), ref: text(region.ref), generation: Number(region.generation), document_id: text(region.document_id), origin: text(region.origin),
     rect: { x: Number(rect.x), y: Number(rect.y), width: Number(rect.width), height: Number(rect.height) }, viewport_width: Number(region.viewport_width), viewport_height: Number(region.viewport_height) }
 }
+export interface RoomInteractionUsernameField {
+  readonly label: string
+  readonly placeholder?: string
+  readonly value?: string
+  /** Kernel-owned site origin from the Vault entry's use_binding (never from agent title/message). */
+  readonly siteOrigin?: string
+}
 export interface RoomInteractionReply {
   readonly id: string
   readonly label: string
@@ -245,6 +252,8 @@ export interface RoomInteractionReply {
   readonly maxLength: number | null
   /** Typed as a password: the reply is a secret the kernel asked for. */
   readonly secret: boolean
+  /** Optional sign-in username box shown above the password box on the same card (protocol 1128). */
+  readonly username?: RoomInteractionUsernameField
 }
 export interface RoomInteractionChoice {
   readonly id: string
@@ -436,7 +445,7 @@ function readInteraction(item: Record<string, unknown>): RoomDecision {
     ...(readBrowserTabId(item) ? { browserTabId: readBrowserTabId(item) } : {}),
     ...(readRoomBrowserRegion(item.view) ? { browserRegion: readRoomBrowserRegion(item.view)!, ...(readRoomBrowserBinding(item.view) ? { browserRoom: readRoomBrowserBinding(item.view)! } : {}) } : {}),
     // The kernel's defaults: at least one character, no upper bound.
-    ...(custom && text(custom.id) ? { custom: { id: text(custom.id), label: text(custom.label), ...(text(custom.description) ? { description: text(custom.description) } : {}), placeholder: text(custom.placeholder), minLength: length(custom.min_length) ?? 1, maxLength: length(custom.max_length), secret: custom.input_kind === "secret" } } : {}),
+    ...(custom && text(custom.id) ? { custom: { id: text(custom.id), label: text(custom.label), ...(text(custom.description) ? { description: text(custom.description) } : {}), placeholder: text(custom.placeholder), minLength: length(custom.min_length) ?? 1, maxLength: length(custom.max_length), secret: custom.input_kind === "secret", ...(readUsernameField(custom.username) ? { username: readUsernameField(custom.username)! } : {}) } } : {}),
   }
 }
 
@@ -446,6 +455,16 @@ function readWaitEvents(raw: unknown): RoomWaitEvent[] {
     ? [{ id: text(event.id), label: text(event.label), taskId: text(event.work_id), waitStartedAtMs: event.wait_started_at_ms,
       ...(roomWaitKinds.includes(event.kind as RoomWaitKind) ? { kind: event.kind as RoomWaitKind } : {}), ...(typeof event.since_ms === "number" ? { sinceMs: event.since_ms } : {}), ...(typeof event.due_at_ms === "number" ? { dueAtMs: event.due_at_ms } : {}),
       ...(text(event.cancel_wake_id) ? { cancelWakeId: text(event.cancel_wake_id) } : {}) }] : [])
+}
+
+function readUsernameField(raw: unknown): RoomInteractionUsernameField | undefined {
+  const field = record(raw)
+  if (!field) return undefined
+  const label = text(field.label) || "Username"
+  const placeholder = text(field.placeholder)
+  const value = text(field.value)
+  const siteOrigin = text(field.site_origin)
+  return { label, ...(placeholder ? { placeholder } : {}), ...(value ? { value } : {}), ...(siteOrigin ? { siteOrigin } : {}) }
 }
 
 /** The kernel counts a reply's characters, not its UTF-16 units. */
@@ -601,8 +620,9 @@ function readInteractionPresentation(raw: Record<string, unknown>): RoomInteract
   if (!id || !message) return null
   const level: RoomInteraction["level"] = raw.level === "critical" || raw.level === "warning" ? raw.level : "info"
   const custom = record(raw.custom_choice)
+  const customUsername = custom ? readUsernameField(custom.username) : undefined
   const customChoice = raw.kind !== "permission" && custom && text(custom.id)
-    ? { id: text(custom.id), label: text(custom.label), ...(text(custom.description) ? { description: text(custom.description) } : {}), placeholder: text(custom.placeholder), minLength: typeof custom.min_length === "number" ? custom.min_length : 0, maxLength: typeof custom.max_length === "number" ? custom.max_length : null, secret: custom.input_kind === "secret" }
+    ? { id: text(custom.id), label: text(custom.label), ...(text(custom.description) ? { description: text(custom.description) } : {}), placeholder: text(custom.placeholder), minLength: typeof custom.min_length === "number" ? custom.min_length : 0, maxLength: typeof custom.max_length === "number" ? custom.max_length : null, secret: custom.input_kind === "secret", ...(customUsername ? { username: customUsername } : {}) }
     : null
   if (choices.length === 0 && !customChoice) return null
   const details = record(raw.call)
