@@ -2864,3 +2864,200 @@ async fn placed_agent_jobs() {
 }
 
 mod taxonomy_popup;
+
+#[test]
+fn row3053_leased_provider_error_keeps_reply_wait_alive_and_delivers_once_after_resume() {
+    run_test(leased_provider_error_keeps_reply_wait_alive_and_delivers_once_after_resume);
+}
+
+async fn leased_provider_error_keeps_reply_wait_alive_and_delivers_once_after_resume() {
+    let _tools = with_room_tools();
+    let mut fixture = LiveWorker::start().await;
+    let room = fixture.rooms[0].clone();
+    let (child, _) = spawn_leased(&mut fixture, &room, "native-tui-idle").await;
+    let parent = local_agent(&fixture, &room, &child).await;
+    let store = store(&fixture).await;
+    let task = delegator_waiting_on(&store, &room, &parent, &child);
+
+    let mut request = ledger::occurrence(
+        &room,
+        &child,
+        &parent,
+        "row3053-leased-reply",
+        "message",
+        json!({"message": "return the verified worker result"}),
+    );
+    request.reply_requested = true;
+    request.urgent = true;
+    let Outcome::Event(request) = store
+        .agent_lifecycle(Operation::Send {
+            task: task.clone(),
+            prompt: "a10-delegator-turn".into(),
+            event: request,
+        })
+        .unwrap()
+    else {
+        panic!("requested reply admitted");
+    };
+    let reply_source = format!("agent-event-{child}-{}", request.sequence);
+
+    fixture
+        .home
+        .runtime_state
+        .deliver_agent_inbox_for_test(&room, &child)
+        .await
+        .unwrap();
+    leased_run(&fixture, &room, &child).await;
+
+    // Fail the running turn on the real worker kernel with a provider error.
+    let worker_run = eventually("worker running provider run", || {
+        fixture
+            .worker
+            .runtime_state
+            .owned
+            .provider_store
+            .list_runs()
+            .into_iter()
+            .find(|run| run.state() == crate::provider::ProviderRunState::Running)
+    })
+    .await;
+    let ended = fixture
+        .worker
+        .runtime_state
+        .fail_owned_provider_prompt_with_termination_if_matches(
+            worker_run.session_id(),
+            worker_run.id(),
+            "Verification Required",
+            false,
+            None,
+            None,
+            Some(crate::provider::TurnOutcome::new(
+                crate::provider::TurnOutcomeKind::Other,
+                false,
+                "Verification Required",
+            )),
+        )
+        .await
+        .unwrap();
+    assert!(ended, "worker run had an active prompt to fail");
+
+    // Wait for home to settle the failed remote turn.
+    eventually("home settles failed leased turn", || {
+        let state = store.agent_task(&reply_source).ok().flatten()?.state;
+        matches!(
+            state,
+            ledger::ExecutionState::Blocked | ledger::ExecutionState::Cancelled
+        )
+        .then_some(state)
+    })
+    .await;
+    fixture
+        .home
+        .runtime_state
+        .sweep_agent_lifecycle()
+        .await
+        .unwrap();
+
+    let parent_events = store.agent_inbox(&room, &parent, 0).unwrap();
+    assert!(
+        parent_events.iter().all(|event| {
+            event.kind != "source_lost"
+                && event.payload["public_answer"]["kind"] != "delegate_gone"
+        }),
+        "waiting agent on home must not read gone when leased worker stops on provider error: {parent_events:?}"
+    );
+    let stopped_notices: Vec<_> = parent_events
+        .iter()
+        .filter(|event| event.kind == "message_turn_failed" && event.source_id == child)
+        .collect();
+    assert_eq!(
+        stopped_notices.len(),
+        1,
+        "waiting agent must learn leased agent stopped with reason and can be resumed: {parent_events:?}"
+    );
+    let notice_text = stopped_notices[0].payload["note"]
+        .as_str()
+        .or_else(|| stopped_notices[0].payload["summary"].as_str())
+        .unwrap_or_default();
+    assert!(
+        notice_text.contains("stopped")
+            && notice_text.contains("Verification Required")
+            && notice_text.contains("resumed")
+            && !notice_text.to_lowercase().contains("gone")
+            && !notice_text.contains('\n'),
+        "unexpected stopped notice text: {notice_text:?}"
+    );
+    let leased_task = store.agent_task(&reply_source).unwrap().unwrap();
+    assert_eq!(
+        leased_task.state,
+        ledger::ExecutionState::Blocked,
+        "failed leased reply task must stay Blocked for agent resume"
+    );
+
+    // Resume the leased agent via the real `agent resume` path on home.
+    let agent_b = fixture
+        .home
+        .runtime_state
+        .owned
+        .agent_store
+        .get_agent(&child)
+        .unwrap();
+    fixture
+        .home
+        .runtime_state
+        .resolve_blocked_task_command(
+            &agent_b,
+            None,
+            crate::local::UsageLimitStopAction::ResumeWhenBack,
+        )
+        .await
+        .expect("agent resume must succeed for leased agent");
+
+    leased_run(&fixture, &room, &child).await;
+    fixture
+        .home
+        .runtime_state
+        .record_leased_answer_for_test(&room, &child, "resumed worker findings")
+        .unwrap();
+    let remote = binding(&fixture, &child).await;
+    complete_worker_turn(&fixture.worker, &remote.leased_agent_id).await;
+
+    let replies = eventually("resumed leased reply delivered once", || {
+        let events: Vec<_> = store
+            .agent_inbox(&room, &parent, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.source_id == reply_source)
+            .collect();
+        (!events.is_empty()).then_some(events)
+    })
+    .await;
+    fixture
+        .home
+        .runtime_state
+        .sweep_agent_lifecycle()
+        .await
+        .unwrap();
+    let all_replies: Vec<_> = store
+        .agent_inbox(&room, &parent, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.source_id == reply_source)
+        .collect();
+    fixture
+        .worker
+        .app
+        .lock()
+        .await
+        .teardown_provider_processes(Some("managed-dev-stub"), true)
+        .unwrap();
+    fixture.stop().await;
+
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(all_replies.len(), 1, "{all_replies:?}");
+    assert_eq!(all_replies[0].kind, "source_completed");
+    assert_eq!(
+        all_replies[0].payload["public_answer"]["excerpt"],
+        "resumed worker findings"
+    );
+}
