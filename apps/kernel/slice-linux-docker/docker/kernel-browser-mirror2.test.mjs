@@ -10198,3 +10198,191 @@ test('a failed credit without changes, or on a page that is leaving, asks for no
   leaving.now = false; host.browser.documentIdsByTarget.set('T', 'D2'); mirror.received(stream, { turn: 3, ops: [{ op: 'text', id: 'n2', text: 'b' }] }, 0, false); mirror.creditFailed(stream);
   assert.equal(stream.resetAt, 1, 'a new document starts with a snapshot anyway');
 });
+
+test('Row 3075: slow tiles() capture stamps tilesAt on completion so back-to-back captures cannot starve the stream', async () => {
+  const { encodePng } = await import('./kernel-browser-pixels.mjs');
+  const realNow = Date.now;
+  let now = 1_700_000_000_000;
+  Date.now = () => now;
+  try {
+    const size = { width: 1280, height: 800 };
+    const shotPng = encodePng(100, 100, Buffer.alloc(100 * 100 * 4, 200));
+    let shots = 0;
+    const host = {
+      pageSize: () => size,
+      scales: new Map([['t', 1]]),
+      async screenshot() {
+        shots++;
+        now += 2500;
+        return { data_base64: shotPng };
+      },
+    };
+    const stream = {
+      frames: new Map(), frameSlots: new Map(),
+      tileKeys: 'n5', tilesAt: 0, tilesPending: false, hasOpaque: true, scrollTilesPending: false, movedAt: 0, inputAt: 0,
+    };
+    const mirror = new Mirror2({ host, streams: new Map() });
+    mirror.frames = { opaqueBoxes: async () => [] };
+    mirror.evaluate = async (_w, expr) => {
+      if (expr.includes('.opaqueBoxes()')) return [{ id: 'n5', box: [0, 0, 100, 100], foreign: false, video: true }];
+      if (expr.includes('.elementPixels(')) return null;
+      if (expr.includes('.videoLayers(')) return [];
+      return [];
+    };
+    const world = { ref: 'w', sessionId: 's', connection: { send: async () => ({ result: { value: [] } }) } };
+    const out = await mirror.tiles(world, { tab_id: 't' }, stream, false, true);
+    assert.equal(out.length, 1);
+    assert.equal(shots, 1);
+    assert.equal(stream.tilesAt, now, 'tilesAt must be stamped at capture completion, not before slow screenshot work');
+    assert.equal(mirror.tilesDue(stream), false, 'tilesDue must stay false immediately after a slow capture completes');
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('Row 3075: pending region subscriptions and active wheel scrolling defer slow viewport screenshot tiles without starving display_subscribe', async () => {
+  const { encodePng } = await import('./kernel-browser-pixels.mjs');
+  const size = { width: 1280, height: 800 };
+  const shotPng = encodePng(100, 100, Buffer.alloc(100 * 100 * 4, 180));
+  let shots = 0;
+  let tilesCalls = 0;
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const connection = { isOpen: () => true, send: async () => ({ result: { value: [] } }) };
+  const world = { connection, sessionId: 's1', ref: 'm', frame: { id: 'f1', loaderId: 'D1', url: 'https://example.test/' } };
+  const stream = {
+    id: 'sub-1', wire: 2, tab_id: 't', document_id: 'D1', policy: 'none',
+    issued: 2, resetAt: 1, acked: 2, bulkSeq: 0, fallback: null, world,
+    header: { snapshot_complete: 'true', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'true', media_playing: 'false', font_failures: '[]' },
+    sentScroll: [0, 0], attrSequence: new Map(), identity: new Map(), introduced: new Map(),
+    ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), resources: new Map(),
+    tileKeys: 'n5', tilesAt: 0, tilesPending: false, hasOpaque: true, scrollTilesPending: true,
+    movedAt: Date.now() - 400, scrollInputAt: 0, inputAt: 0, wheelAt: Date.now(), pageWheel: true,
+    regionWaiting: 2,
+  };
+  const host = {
+    generation: 1, protection: 'none',
+    tabs: new Map([['t', tab]]), scales: new Map([['t', 1]]),
+    pageSize: () => size,
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 's1']]) },
+    async screenshot() { shots++; return { data_base64: shotPng }; },
+  };
+  const mirror = new Mirror2({ require: () => stream, streams: new Map([['sub-1', stream]]), host });
+  stream.layoutKey = mirror.layoutKey('t');
+  mirror.syncScriptFonts = async () => {};
+  mirror.regions = { record() {}, endDirectLeases() {}, hasActiveDisplay: () => false };
+  mirror.frames = {
+    drain: async () => ({ ops: [], sheetOps: [], resources: [], changed: [] }),
+    project: (_s, d) => d, hasPendingSheets: () => false, opaqueBoxes: async () => [],
+  };
+  mirror.viewerOps = (_s, ops) => ops;
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.drain(')) {
+      return {
+        snapshot_complete: true, scroll: [0, 0], focused: null, focus_visible: false,
+        selection: null, fragment: null, font_failures: [], ops: [{ op: 'attr', id: 'n2', name: 'data-step', value: '1' }], sheets: [], resources: [], changed: [], loaded: 0, opaque: true,
+      };
+    }
+    if (expr.includes('.opaqueBoxes()')) return [{ id: 'n5', box: [0, 0, 100, 100], foreign: false, video: true }];
+    if (expr.includes('.elementPixels(')) return null;
+    if (expr.includes('.videoLayers(')) return [];
+    return [];
+  };
+
+  // 1. While regionWaiting > 0, buildLive ships the scroll delta immediately without entering tiles().
+  const origTiles = mirror.tiles.bind(mirror);
+  mirror.tiles = async (...args) => { tilesCalls++; return origTiles(...args); };
+  await mirror.buildLive(stream, { subscription_id: 'sub-1', generation: 1, after_sequence: 2, wait_ms: 0 }, 'owner');
+  assert.equal(tilesCalls, 0, 'buildLive must skip tiles() while regionWaiting > 0 so display_subscribe is not starved');
+  assert.equal(stream.tilesPending, true, 'skipped tiles capture remains pending for after regionWaiting drains');
+  assert.equal(stream.scrollTilesPending, true, 'scrollTilesPending stays armed until tiles actually run');
+
+  // 2. Inside tiles(), an active wheel burst (fresh scrollInputAt) defers the slow viewport screenshot fallback
+  // while keeping tilesPending and scrollTilesPending armed for capture once scrolling pauses.
+  stream.regionWaiting = 0;
+  stream.scrollInputAt = Date.now();
+  stream.movedAt = Date.now() - 400;
+  const duringScroll = await origTiles(world, tab, stream, false, true, false, true);
+  assert.equal(duringScroll.length, 0);
+  assert.equal(shots, 0, 'active wheel scroll must not lock sampleLane with a viewport screenshot fallback');
+  assert.equal(stream.tilesAt, 0, 'deferred active-scroll screenshot must restore prior tilesAt instead of stamping completion');
+  assert.equal(stream.tilesPending, true);
+  assert.equal(stream.scrollTilesPending, true);
+  assert.equal(mirror.scrollingTiles(stream), true, 'deferred screenshot arms settle window so credits do not spin');
+
+  // 3. If regionWaiting rises mid-tiles (during elementPixels), tiles() also bails before host.screenshot().
+  stream.scrollInputAt = Date.now() - 1000;
+  stream.movedAt = Date.now() - 1000;
+  stream.tilesAt = 0;
+  const origEval = mirror.evaluate;
+  mirror.evaluate = async (w, expr) => {
+    if (expr.includes('.elementPixels(')) { stream.regionWaiting = 1; return null; }
+    return origEval(w, expr);
+  };
+  const midRegion = await origTiles(world, tab, stream, false, true, false, true);
+  assert.equal(midRegion.length, 0);
+  assert.equal(shots, 0, 'tiles() must bail before host.screenshot() when regionWaiting arrives during elementPixels');
+  assert.equal(stream.tilesPending, true);
+  assert.equal(stream.tilesAt, 0, 'deferred regionWaiting bail preserves immediate retry eligibility');
+
+  // 4. Once quiet and regionWaiting === 0, screenshot fallback captures cleanly.
+  mirror.evaluate = origEval;
+  stream.regionWaiting = 0;
+  const settled = await origTiles(world, tab, stream, false, true, false, true);
+  assert.equal(settled.length, 1);
+  assert.equal(shots, 1, 'settled unbacked video tile captures cleanly once scrolling and region waits finish');
+});
+
+test('Row 3075: MP-08/MP-11 mirror wheel under a held capture asks the page once before dispatch and keeps hitCheck when a further guard runs', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const asked = [];
+  let gone = false;
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'T', loaderId: 'D' } } };
+      if (method !== 'Runtime.evaluate') return {};
+      const question = ['.point(', '.hitCheck('].find(name => params.expression.includes(name));
+      if (!question) return { result: { value: true } };
+      asked.push(question);
+      if (gone) return { exceptionDetails: { exception: { description: 'Error: mirror2 stale node' } } };
+      return { result: { value: question === '.point(' ? { x: 40, y: 20, visible: true } : true } };
+    },
+  };
+  const inputCapture = { displayLeases: new Map([['s1', {}]]), isHeld: () => true };
+  const host = {
+    generation: 1, protection: { unknown: false, targets: [], values: [] }, pageSize, scales: new Map(),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D']]), sessionsByTarget: new Map([['T', 's1']]), inputCapture },
+  };
+  const service = new MirrorService(host);
+  const stream = service.v2.stream({
+    id: 'm1', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60000, policy: host.protection,
+    releaseRender: async () => {}, initialDocument: 'D', density: 1,
+  });
+  Object.assign(stream, { wire: 2, document_id: 'D', issued: 1, resetAt: 1, world: { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } } });
+  service.streams.set('m1', stream);
+  const resolve = (action = {}, signal) => service.resolveInput({ tab_id: 't1', target_id: 'T', document_id: 'D' },
+    { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'scroll', node_id: 'n1', x: 5, y: 5, delta_x: 0, delta_y: 120, ...action } }, 'owner', signal);
+  try {
+    const scroll = await resolve();
+    assert.equal(scroll.resumeFocus, false, 'mirror wheel must not request focus emulation resume');
+    assert.equal(typeof scroll.aim, 'function', 'mirror wheel under held capture uses single-question late aim');
+    assert.deepEqual(asked, [], 'nothing is asked before aim');
+    assert.deepEqual(await scroll.aim(false), { x: 40, y: 20 });
+    await scroll.guard();
+    assert.deepEqual(asked, ['.point('], 'one live point({wheel:true}) answers without redundant hitCheck');
+
+    asked.length = 0;
+    const guardedScroll = await resolve();
+    await guardedScroll.aim(true);
+    await guardedScroll.guard();
+    assert.deepEqual(asked, ['.point(', '.hitCheck('], 'a further guard in between retains live hitCheck');
+
+    const removed = await resolve();
+    gone = true;
+    await assert.rejects(removed.aim(false), /mirror observation unavailable|changed mirror input target|stale/i, 'a removed scroll target is still refused');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
