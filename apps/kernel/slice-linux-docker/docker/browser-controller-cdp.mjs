@@ -190,6 +190,8 @@ export class BrowserCdpClient {
     this.suspendedPageFrames = new Map();
     // Targets whose next page has been asked for and has not arrived; until it does, reads of the page may not answer.
     this.arrivingTargets = new Set();
+    // Targets with a cross-document main-frame load in progress (until loadEventFired, frameStoppedLoading, or detach/crash).
+    this.loadingTargets = new Set();
     // Whether a page was visible when it last answered.
     this.visibleByTarget = new Map();
     // Destination URL reported by Page.navigate before Page.frameNavigated seeds pageFramesByTarget.
@@ -491,7 +493,7 @@ export class BrowserCdpClient {
     this.downloadCancellationReasons.clear();
     this.downloadDiskCheckPending = false;
     this.downloadDiskCheckRequested = false;
-    this.documentIdsByTarget.clear(); this.pageFramesByTarget.clear(); this.suspendedPageFrames.clear(); this.arrivingTargets.clear(); this.visibleByTarget.clear(); this.pendingNavigationByTarget.clear();
+    this.documentIdsByTarget.clear(); this.pageFramesByTarget.clear(); this.suspendedPageFrames.clear(); this.arrivingTargets.clear(); this.loadingTargets.clear(); this.visibleByTarget.clear(); this.pendingNavigationByTarget.clear();
     this.fillTargets.clear();
     this.snapshotStateByTarget.clear();
     this.pagePermissions?.clear();
@@ -845,7 +847,7 @@ export class BrowserCdpClient {
     this.responseBodies.drop(sessionId);
     this.sessionsByTarget.delete(targetId);
     this.viewportByTarget.delete(targetId); this.layoutByTarget.delete(targetId); this.layoutQueue.delete(targetId);
-    this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId); this.arrivingTargets.delete(targetId); this.visibleByTarget.delete(targetId); this.pendingNavigationByTarget.delete(targetId);
+    this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId); this.arrivingTargets.delete(targetId); if (this.loadingTargets.delete(targetId)) this.onLoadingChanged?.(targetId, false); this.visibleByTarget.delete(targetId); this.pendingNavigationByTarget.delete(targetId);
     this.documentHttpStatusByTarget.delete(targetId); this.openNavigationOutcomesByTarget.delete(targetId);
     if (deleteDeferredOpen) this.deferredOpenOptionsByTarget.delete(targetId);
     this.historyEntryDocumentsByTarget?.delete(targetId);
@@ -2002,8 +2004,17 @@ export class BrowserCdpClient {
         this.dialogDefaults.delete(targetId);
         this.documentHttpStatusByTarget.delete(targetId);
         this.openNavigationOutcomesByTarget.delete(targetId);
+        this.arrivingTargets.delete(targetId);
+        if (this.loadingTargets.delete(targetId)) this.onLoadingChanged?.(targetId, false);
         this.targetsByFrame.removeTarget(targetId);
         void this.frameSessions.removeTarget(targetId);
+      }
+    }
+    if (message?.method === "Inspector.targetCrashed" || message?.method === "Target.targetCrashed") {
+      const crashedTarget = this.targetsBySession.get(message.sessionId) ?? message.params?.targetId;
+      if (typeof crashedTarget === "string") {
+        this.arrivingTargets.delete(crashedTarget);
+        if (this.loadingTargets.delete(crashedTarget)) this.onLoadingChanged?.(crashedTarget, false);
       }
     }
     this.targetsByFrame.record(message, this.targetsBySession.get(message?.sessionId));
@@ -2016,7 +2027,10 @@ export class BrowserCdpClient {
       const navType = message.params?.navigationType;
       if (navType !== "sameDocument" && navType !== "historySameDocument") {
         const targetId = this.targetsBySession.get(message.sessionId), entry = this.pageFramesByTarget.get(targetId);
-        if (targetId && targetId === message.params?.frameId) this.arrivingTargets.add(targetId);
+        if (targetId && targetId === message.params?.frameId) {
+          this.arrivingTargets.add(targetId);
+          if (!this.loadingTargets.has(targetId)) { this.loadingTargets.add(targetId); this.onLoadingChanged?.(targetId, true); }
+        }
         if (entry?.frame.id === message.params?.frameId) { this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.set(targetId, entry); }
         // After a load that came to nothing the record is still here: a new one stands for the new navigation (row 1768).
         else { const left = this.suspendedPageFrames.get(targetId); if (!entry && left?.frame.id === message.params?.frameId) this.suspendedPageFrames.set(targetId, { ...left }); }
@@ -2027,6 +2041,9 @@ export class BrowserCdpClient {
       const frameId = message.params?.frameId;
       const wasArriving = this.arrivingTargets.delete(frameId);
       const targetId = this.targetsBySession.get(message.sessionId);
+      if (targetId && frameId === targetId && this.loadingTargets.delete(targetId)) {
+        this.onLoadingChanged?.(targetId, false);
+      }
       const left = wasArriving && targetId && frameId === targetId ? this.suspendedPageFrames.get(targetId) : null;
       if (left && left.frame.id === frameId && !this.pageFramesByTarget.has(targetId)) {
         this.suspendedPageFrames.delete(targetId);
@@ -2038,6 +2055,10 @@ export class BrowserCdpClient {
       // A history traversal inside the document starts navigating but never commits one: the record it retired is still current.
       const targetId = this.targetsBySession.get(message.sessionId);
       if (targetId) {
+        if (targetId === message.params?.frameId) {
+          const wasArriving = this.arrivingTargets.delete(targetId);
+          if (wasArriving && this.loadingTargets.delete(targetId)) this.onLoadingChanged?.(targetId, false);
+        }
         this.navigationHistoryByTarget?.delete(targetId);
         (this.historyRevisionByTarget ??= new Map()).set(targetId, (this.historyRevisionByTarget?.get(targetId) ?? 0) + 1);
       }
@@ -2072,6 +2093,9 @@ export class BrowserCdpClient {
     }
     if (message?.method === "Page.loadEventFired") {
       const loadTargetId = this.targetsBySession.get(message.sessionId);
+      if (loadTargetId && !this.arrivingTargets.has(loadTargetId) && this.loadingTargets.delete(loadTargetId)) {
+        this.onLoadingChanged?.(loadTargetId, false);
+      }
       const committed = this.pageFramesByTarget.get(loadTargetId)?.navigatedAt;
       if (committed) this.pageTiming?.("page_load", committed, performance.timeOrigin + performance.now());
       if (loadTargetId) this.onDocumentLoaded?.(loadTargetId, this.documentIdsByTarget.get(loadTargetId) ?? null, message.sessionId);

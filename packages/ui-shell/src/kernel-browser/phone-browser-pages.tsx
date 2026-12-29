@@ -700,7 +700,8 @@ export function PhoneBrowserPages({
           return <article className="phone-browser-page-row" key={tab.tab_id} data-phone-tab-tile={tab.tab_id} data-selected={selected || undefined}>
             <header className="phone-browser-tile-head" onClick={event => { if (!(event.target as Element).closest(".phone-browser-page-close")) selectThisTab() }}>
               <span className="phone-browser-url-icon" aria-hidden="true">
-                {headerAvailable && tab.favicon_png_base64
+                {tab.loading ? <span className="kernel-browser-tab-loading-spinner" />
+                  : headerAvailable && tab.favicon_png_base64
                   ? <img src={`data:image/png;base64,${tab.favicon_png_base64}`} width={15} height={15} alt="" />
                   : <IconWorld size={15} />}
               </span>

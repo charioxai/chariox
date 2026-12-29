@@ -18,11 +18,11 @@ export function addressText(tab: ShownTab | null, submitted: SubmittedAddress | 
   return !tab || tab.url === blank ? "" : tab.url
 }
 
-/** The submitted address has done its job: the Tab shows a navigation (or the same URL / explicit about:blank after the request ended), its Tab closed, another Tab is shown, or the request failed. */
-export function addressArrived(tab: ShownTab | null, submitted: SubmittedAddress, failed: boolean): boolean {
+/** The submitted address has done its job: the Tab shows a navigation (or the same URL / explicit about:blank after the request ended and Chrome stopped loading), its Tab closed, another Tab is shown, or the request failed. */
+export function addressArrived(tab: ShownTab | null, submitted: SubmittedAddress, failed: boolean, loading = false): boolean {
   if (failed) return true
   if (!tab) return submitted.tabId !== null
   if (submitted.tabId !== null && submitted.tabId !== tab.tab_id) return true
   if (submitted.settled && tab.url === blank && isBlankTarget(submitted.text)) return true
-  return committed(tab) && (tab.url !== submitted.from || submitted.settled)
+  return committed(tab) && (tab.url !== submitted.from || (submitted.settled && !loading))
 }

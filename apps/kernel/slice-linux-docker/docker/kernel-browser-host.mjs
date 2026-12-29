@@ -670,6 +670,7 @@ export class KernelBrowserHost {
     this.browser.pageTiming = this.timing;
     this.browser.onPermissionChanged = () => this.stateSignal.notify();
     this.browser.onPasswordSaveChanged = () => this.stateSignal.notify();
+    this.browser.onLoadingChanged = () => this.stateSignal.notify();
     this.browser.onFrameStoppedLoading = () => this.busyInputs.wake();
     this.requestedPlaybackTargets.clear();
     this.commitsToRead.clear();
@@ -1667,6 +1668,7 @@ export class KernelBrowserHost {
         ...tab,
         muted: Boolean(muted),
         audible: Boolean(audible) && !Boolean(muted),
+        ...(this.browser?.loadingTargets?.has(target_id) || this.browser?.arrivingTargets?.has(target_id) ? { loading: true } : {}),
         ...(tabIds.has(opener_target_id) ? { opener_tab_id: tabIds.get(opener_target_id) } : this.restoredOpener(tab.tab_id, tabIds)),
         ...this.header.read(tab),
         ...(this.deferredRestoreTabs.has(tab.tab_id) ? { url: this.deferredRestoreTabs.get(tab.tab_id).url, title: this.deferredRestoreTabs.get(tab.tab_id).title || this.deferredRestoreTabs.get(tab.tab_id).url } : {}),

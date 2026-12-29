@@ -210,7 +210,6 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   useEffect(() => { if (active) void controller.openHome() }, [active, controller.stateLoaded, current, controller.tabs.length, controller.busy, controller])
   // No Tab left (the last one closed): an empty address, never the closed Tab's.
   useEffect(() => { if ((!editing || (selectNewTabAddress.current && !url)) && !awaitingNewTab) setUrl(addressText(current?.tab ?? null, submitted)) }, [current?.tab.url, current?.tab.tab_id, editing, submitted, awaitingNewTab, url])
-  useEffect(() => { if (submitted && addressArrived(current?.tab ?? null, submitted, !!controller.error)) setSubmitted(null) }, [submitted, current?.tab.url, current?.tab.tab_id, controller.error])
   useLayoutEffect(() => {
     if (selectNewTabAddress.current && url && !awaitingNewTab && address.current && address.current === document.activeElement) {
       selectNewTabAddress.current = false
@@ -275,6 +274,31 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const headerNavigation = useBandNavigation(paintMode, current?.tab.document_id, modeReports, current?.tab.url)
   const cancelHeaderNavigation = headerNavigation.cancel, keepHeaderNavigation = headerNavigation.keepWaiting, answeredHeaderNavigation = headerNavigation.stopWaiting
   useEffect(() => { if (controller.error) cancelHeaderNavigation() }, [controller.error, cancelHeaderNavigation])
+  const currentLoading = Boolean(current?.tab.loading) || headerNavigation.navigating || linkNavigation.navigating
+  useEffect(() => { if (submitted && addressArrived(current?.tab ?? null, submitted, !!controller.error, currentLoading)) setSubmitted(null) }, [submitted, current?.tab.url, current?.tab.tab_id, controller.error, currentLoading])
+  // Chrome's own loading state outlives fallback timers on never-finishing loads and clears headerNavigation at once on stop/204/tab switch.
+  const loadingTabRef = useRef<{ tabId: string; documentId?: string; loading: boolean } | null>(null)
+  useEffect(() => {
+    const tab = current?.tab
+    const prev = loadingTabRef.current
+    if (!tab) { loadingTabRef.current = null; return }
+    const isLoading = Boolean(tab.loading)
+    if (prev && prev.tabId !== tab.tab_id) {
+      cancelHeaderNavigation()
+      loadingTabRef.current = { tabId: tab.tab_id, documentId: tab.document_id, loading: isLoading }
+      return
+    }
+    if (prev && prev.loading && !isLoading) {
+      if (prev.documentId === tab.document_id) cancelHeaderNavigation()
+      loadingTabRef.current = { tabId: tab.tab_id, documentId: tab.document_id, loading: false }
+      return
+    }
+    if (!prev || (!prev.loading && isLoading)) {
+      loadingTabRef.current = { tabId: tab.tab_id, documentId: tab.document_id, loading: isLoading }
+    } else if (!isLoading) {
+      loadingTabRef.current = { tabId: tab.tab_id, documentId: tab.document_id, loading: false }
+    }
+  }, [current?.tab.tab_id, current?.tab.document_id, current?.tab.loading, cancelHeaderNavigation])
   const navigationStarts=bandNavigation.started+linkNavigation.started+headerNavigation.started,bandStarts=bandNavigation.starts,linkStarts=linkNavigation.starts,headerStarts=headerNavigation.starts
   const previewing=previewShowing(preview,current?viewKey(current):null,navigationStarts)
   const isCurrent=useCallback((view:BrowserView)=>!controller.current||viewKey(view)===viewKey(controller.current),[controller])
@@ -567,13 +591,13 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     const isCurrentView = !suspendSurfaces && currentKey !== null && key === currentKey
     return <div key={key} className="kernel-browser-layer" data-incoming={view === incoming || undefined} data-left={view === leaving || undefined}
       data-background={isBackground || undefined} inert={suspendSurfaces || view === incoming || isBackground || windowFront || !isCurrentView}>
-      <BrowserPageSurface view={view} quiet={embedded} displayReady={controller.displayReadinessFor(view.generation, view.attachmentRevision)} retention={controller.retention} resizeCache={controller.resizeCache} track={controller.trackPage} registerHistoryPreview={controller.registerHistoryPreview} contextMenuActions={{ openTab: url => { void controller.open(url) }, back: () => { void controller.history("back") }, forward: () => { void controller.history("forward") }, reload: () => { void controller.reload() }, canGoBack: Boolean(historyAvailable && view.tab.can_go_back), canGoForward: Boolean(historyAvailable && view.tab.can_go_forward) }} pointer={isCurrentView ? pointer : null} anchor={native ? "top" : "center"} current={(embedded || !!area) && view !== incoming && !isBackground && isCurrentView} covered={windowFront} suspended={suspendSurfaces} layoutSettled={sizeSettled && !(phone && (editing || phoneKeyboardSettling))} onNavigation={onNavigation} onPlaying={onPlaying} onMode={onMode} onError={onError} {...embedded&&onInputLost?{onInputLost:onPageInputLost}:{}} onPainted={onPainted} onViewport={onPageViewport} onGeneration={onGeneration} onActivity={onActivity} />
+      <BrowserPageSurface view={view} quiet={embedded} displayReady={controller.displayReadinessFor(view.generation, view.attachmentRevision)} retention={controller.retention} resizeCache={controller.resizeCache} track={controller.trackPage} registerHistoryPreview={controller.registerHistoryPreview} contextMenuActions={{ openTab: url => { void controller.open(url) }, back: () => { startHeaderNavigation(() => controller.history("back")) }, forward: () => { startHeaderNavigation(() => controller.history("forward")) }, reload: () => { startHeaderNavigation(() => controller.reload()) }, canGoBack: Boolean(historyAvailable && view.tab.can_go_back), canGoForward: Boolean(historyAvailable && view.tab.can_go_forward) }} pointer={isCurrentView ? pointer : null} anchor={native ? "top" : "center"} current={(embedded || !!area) && view !== incoming && !isBackground && isCurrentView} covered={windowFront} suspended={suspendSurfaces} layoutSettled={sizeSettled && !(phone && (editing || phoneKeyboardSettling))} onNavigation={onNavigation} onPlaying={onPlaying} onMode={onMode} onError={onError} {...embedded&&onInputLost?{onInputLost:onPageInputLost}:{}} onPainted={onPainted} onViewport={onPageViewport} onGeneration={onGeneration} onActivity={onActivity} />
     </div>
   })
-  return <><section ref={windowElement} role={embedded ? "region" : "dialog"} aria-modal={embedded ? undefined : "false"} data-embedded={embedded || undefined} data-phone={phone || undefined} data-suspended={suspendSurfaces ? "true" : undefined} aria-hidden={!open || undefined} inert={!open} className="kernel-browser-window" aria-label="Browser" onWheelCapture={event => { if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.noteForegroundInput() }} onPointerDownCapture={event => { if (!(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown() }} onKeyDownCapture={event => { const tabShortcut = browserTabShortcut(event); if (tabShortcut) { event.preventDefault(); event.stopPropagation(); handleTabShortcut(tabShortcut); return } if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown(); const direction = historyShortcut(event.nativeEvent); if (direction) { event.preventDefault(); event.stopPropagation(); void controller.history(direction) } }} data-band={native ? "" : undefined}
+  return <><section ref={windowElement} role={embedded ? "region" : "dialog"} aria-modal={embedded ? undefined : "false"} data-embedded={embedded || undefined} data-phone={phone || undefined} data-suspended={suspendSurfaces ? "true" : undefined} aria-hidden={!open || undefined} inert={!open} className="kernel-browser-window" aria-label="Browser" onWheelCapture={event => { if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.noteForegroundInput() }} onPointerDownCapture={event => { if (!(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown() }} onKeyDownCapture={event => { const tabShortcut = browserTabShortcut(event); if (tabShortcut) { event.preventDefault(); event.stopPropagation(); handleTabShortcut(tabShortcut); return } if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown(); const direction = historyShortcut(event.nativeEvent); if (direction) { event.preventDefault(); event.stopPropagation(); startHeaderNavigation(() => controller.history(direction)) } }} data-band={native ? "" : undefined}
     style={area ? { left: area.left, top: area.top, width: area.width, height: area.height } : undefined}
     onKeyDown={event => event.stopPropagation()} onKeyUp={event => event.stopPropagation()} onKeyPress={event => event.stopPropagation()}>
-    {phone && open && <PhoneBrowserPages addressRef={address} onAddressNode={node => { if (node && pendingNewTabFocus.current && openingFromRef.current && focusNewTabAddress()) pendingNewTabFocus.current = false }} url={url} editing={editing} loading={opening || !!leaving || bandNavigation.navigating || linkNavigation.navigating || headerNavigation.navigating} headerAvailable={headerAvailable} chooseRoom={chooseRoom} controller={controller} historyAvailable={historyAvailable} session={closeTabs => renderSession(closeTabs)} label={tabLabel} agentLine={agentLine} onUrlChange={value => { selectNewTabAddress.current = false; setEditing(true); setUrl(value) }} onUrlFocus={hasValue => { if (!focusingNewTab.current && hasValue) selectNewTabAddress.current = false; setEditing(true) }} onUrlBlur={() => { selectNewTabAddress.current = false; setEditing(false) }} onSubmit={(value, browser) => startHeaderNavigation(() => enterAddress(value, browser))} onHistory={direction => { if (!controller.current || controller.busy) return; startHeaderNavigation(() => controller.history(direction)) }} onReload={() => { if (!controller.current) return; startHeaderNavigation(() => controller.reload()) }} onNewTab={openNewTab} onSelectTab={activateTab} onCloseTab={closeTab} />}
+    {phone && open && <PhoneBrowserPages addressRef={address} onAddressNode={node => { if (node && pendingNewTabFocus.current && openingFromRef.current && focusNewTabAddress()) pendingNewTabFocus.current = false }} url={url} editing={editing} loading={opening || !!leaving || currentLoading || bandNavigation.navigating} headerAvailable={headerAvailable} chooseRoom={chooseRoom} controller={controller} historyAvailable={historyAvailable} session={closeTabs => renderSession(closeTabs)} label={tabLabel} agentLine={agentLine} onUrlChange={value => { selectNewTabAddress.current = false; setEditing(true); setUrl(value) }} onUrlFocus={hasValue => { if (!focusingNewTab.current && hasValue) selectNewTabAddress.current = false; setEditing(true) }} onUrlBlur={() => { selectNewTabAddress.current = false; setEditing(false) }} onSubmit={(value, browser) => startHeaderNavigation(() => enterAddress(value, browser))} onHistory={direction => { if (!controller.current || controller.busy) return; startHeaderNavigation(() => controller.history(direction)) }} onReload={() => { if (!controller.current) return; startHeaderNavigation(() => controller.reload()) }} onNewTab={openNewTab} onSelectTab={activateTab} onCloseTab={closeTab} />}
     {phone ? null : native ? (embedded ? null : <div className="kernel-browser-sessionbar">{session}</div>) : <><div className="kernel-browser-tabstrip">
       <div className="kernel-browser-tabs" role="tablist" aria-label="Browser tabs" ref={strip} onKeyDown={event => tabStripKey(event, tab => { closeTab(tab) })}
         onWheel={event => { if (!event.deltaX) event.currentTarget.scrollLeft += event.deltaY }}>
@@ -585,7 +609,8 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
           const isDropBefore = dropTarget?.tabId === tab.tab_id && dropTarget.place === "before"
           const isDropAfter = dropTarget?.tabId === tab.tab_id && dropTarget.place === "after"
           const playing = Boolean(tab.audible) && !tab.muted
-          return <div key={tab.tab_id} className="kernel-browser-tab" data-selected={selected || undefined} data-audible={playing ? "true" : undefined} data-muted={tab.muted ? "true" : undefined} data-agent-tab={tabAgent ? "true" : undefined} data-dragging={draggingTabId === tab.tab_id || undefined} data-drop-before={isDropBefore || undefined} data-drop-after={isDropAfter || undefined}
+          const tabLoading = Boolean(tab.loading) || (selected && currentLoading)
+          return <div key={tab.tab_id} className="kernel-browser-tab" data-selected={selected || undefined} data-loading={tabLoading ? "true" : undefined} data-audible={playing ? "true" : undefined} data-muted={tab.muted ? "true" : undefined} data-agent-tab={tabAgent ? "true" : undefined} data-dragging={draggingTabId === tab.tab_id || undefined} data-drop-before={isDropBefore || undefined} data-drop-after={isDropAfter || undefined}
             draggable
             onMouseDown={event => { if (event.button === 1) event.preventDefault() }}
             onAuxClick={event => { if (event.button === 1) { event.preventDefault(); closeTab(tab.tab_id) } }}
@@ -608,9 +633,9 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
               if (fromId && fromId !== tab.tab_id) controller.moveTab(fromId, tab.tab_id, place)
             }}
             onDragEnd={() => { setDraggingTabId(null); setDropTarget(null) }}>
-            <button type="button" role="tab" id={`${panelId}-${tab.tab_id}`} aria-selected={selected} aria-controls={selected ? panelId : undefined} tabIndex={(current ? current.tab.tab_id === tab.tab_id : tab === tabs[0]) ? 0 : -1} data-tab-id={tab.tab_id} title={agentName ? `${label} (${agentName}) — ${tab.url}` : `${label} — ${tab.url}`} onClick={() => { activateTab(tab.tab_id) }}
+            <button type="button" role="tab" id={`${panelId}-${tab.tab_id}`} aria-selected={selected} aria-busy={tabLoading || undefined} aria-controls={selected ? panelId : undefined} tabIndex={(current ? current.tab.tab_id === tab.tab_id : tab === tabs[0]) ? 0 : -1} data-tab-id={tab.tab_id} title={agentName ? `${label} (${agentName}) — ${tab.url}` : `${label} — ${tab.url}`} onClick={() => { activateTab(tab.tab_id) }}
               onPointerEnter={selected ? undefined : () => { clearTimeout(hoverWarm.current); hoverWarm.current = setTimeout(() => controller.prewarm(tab.tab_id), HOVER_WARM_MS) }} onPointerLeave={() => clearTimeout(hoverWarm.current)}>
-              {headerAvailable && tab.favicon_png_base64 ? <img className="kernel-browser-tab-icon" src={`data:image/png;base64,${tab.favicon_png_base64}`} width={16} height={16} alt="" /> : <IconWorld className="kernel-browser-tab-icon" size={16} aria-hidden="true" />}
+              {tabLoading ? <span className="kernel-browser-tab-icon kernel-browser-tab-loading-spinner" aria-hidden="true" /> : headerAvailable && tab.favicon_png_base64 ? <img className="kernel-browser-tab-icon" src={`data:image/png;base64,${tab.favicon_png_base64}`} width={16} height={16} alt="" /> : <IconWorld className="kernel-browser-tab-icon" size={16} aria-hidden="true" />}
               <span className="kernel-browser-tab-title">{label}</span>
               {tabAgent ? <span className="kernel-browser-tab-agent-pill" title={`Agent: ${agentName}`}>{tabAgentLine?.mark ?? <span className="kernel-browser-tab-agent-dot" aria-hidden="true" />}<span className="kernel-browser-tab-agent-name">{agentName}</span></span> : null}
             </button>
@@ -662,7 +687,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
             windowGeneration={chromeWindow.window_generation} unscaled={liveResize} wanted={windowDemand.wanted} immediate={windowDemand.immediate} displayReady={controller.displayReadinessFor(current.generation, undefined, { windowGeneration: chromeWindow.window_generation, tabId: bandTab.current!.tabId })} onPainted={setWindowPainted} /> : null}
           {pages}
           {leaving ? <div className="kernel-browser-tab-loading" role="progressbar" aria-label={`Loading ${tabLabel(incoming!.tab)}`} aria-busy="true"><span className="kernel-browser-tab-loading-bar" /><span className="kernel-browser-tab-loading-spinner" /></div>
-            : !phone && !nativeBand && headerNavigation.navigating && current ? <div className="kernel-browser-tab-loading" role="progressbar" aria-label={`Loading ${tabLabel(current.tab)}`} aria-busy="true"><span className="kernel-browser-tab-loading-bar" /></div> : null}
+            : !phone && !nativeBand && currentLoading && current ? <div className="kernel-browser-tab-loading" role="progressbar" aria-label={`Loading ${tabLabel(current.tab)}`} aria-busy="true"><span className="kernel-browser-tab-loading-bar" /></div> : null}
         </div>
         {nativeBand && native.box && popups?.length && supportsBrowserChromePopups(current.client.localDaemonProtocolVersion) ?
           <ChromePopups client={controller.bandClient() ?? current.client} tabId={bandTab.current!.tabId} generation={current.generation} deviceScaleFactor={current.deviceScaleFactor}
