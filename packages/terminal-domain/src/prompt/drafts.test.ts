@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { emptyPromptDraft, holdUnsentPrompt, markUnsentPromptDispatched, promptDraftId, readPromptDraft, readUnacceptedPrompt, recoverUnsentPrompts, refuseUnsentPrompt, releaseUnsentPrompt, savePromptDraft, type PromptDraft } from "./drafts.js"
+import { emptyPromptDraft, holdUnsentPrompt, isExternalDraftAttachment, markUnsentPromptDispatched, promptDraftId, readPromptDraft, readUnacceptedPrompt, recoverUnsentPrompts, refuseUnsentPrompt, releaseUnsentPrompt, savePromptDraft, splitPromptDraftAttachments, storedDraftAttachmentUrls, storedDraftDestinations, withoutExternalDraftAttachments, type PromptDraft } from "./drafts.js"
 import type { ClientStorage } from "../platform/client-storage.js"
 import type { KernelId } from "../platform/kernel-link.js"
 
@@ -147,6 +147,28 @@ test("MP-08/09/10/11 recovery leaves another person's destination and another ta
   recoverUnsentPrompts(m.storage, "person", new Set(["target", "other"]), "target")
   assert.equal(readPromptDraft(m.storage, "person", "target").text, "target")
   assert.equal(readPromptDraft(m.storage, "person", "other").text, "")
+})
+
+test("Row 3024: splitPromptDraftAttachments offloads attachments over the 2 MB localStorage cap into stubs and tracks stored URLs", () => {
+  const small = { filename: "small.txt", url: "chariox-terminal://prompt-attachment/1/small.txt", mime: "text/plain", contents_base64: "aGk=" }
+  const big = { filename: "big.bin", url: "chariox-terminal://prompt-attachment/2/big.bin", mime: "application/octet-stream", contents_base64: "A".repeat(3_000_000) }
+  const draft: PromptDraft = { text: "check this", attachments: [small, big] }
+  const { stored, offloaded } = splitPromptDraftAttachments(draft)
+  assert.equal(offloaded.length, 1)
+  assert.equal(offloaded[0]?.url, big.url)
+  assert.equal(stored.attachments.length, 2)
+  assert.equal(isExternalDraftAttachment(stored.attachments[0]!), false)
+  assert.equal(isExternalDraftAttachment(stored.attachments[1]!), true)
+  assert.equal(stored.attachments[1]?.contents_base64, undefined)
+  const shareable = withoutExternalDraftAttachments(stored)
+  assert.deepEqual(shareable.attachments.map(a => a.url), [small.url])
+
+  const m = memory()
+  assert.equal(savePromptDraft(m.storage, "person", "d1", stored).saved, true)
+  assert.deepEqual(storedDraftAttachmentUrls(m.storage, "person", "d1"), [small.url, big.url])
+  assert.equal(holdUnsentPrompt(m.storage, "person", { sendId: "s1", draftId: "d1", draft: stored }).saved, true)
+  assert.deepEqual(storedDraftDestinations(m.storage, "person"), ["d1"])
+  assert.deepEqual(storedDraftAttachmentUrls(m.storage, "person", "d1"), [small.url, big.url])
 })
 
 for (let seed = 1; seed <= 24; seed++) test(`MP-08/09/10/11 storage state machine seed ${seed}`, () => {

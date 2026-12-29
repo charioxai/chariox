@@ -45,8 +45,8 @@ const idleMachineRoom: MachineRoomLaunchState = {
   cancelMachineRoom: async () => false,
 }
 import {
-  assistantKey, defaultAssistantOf, dictationSetupKey, isKernelAwayMessage, isCreationDraftId, newRoomDraftId, rememberCreationDraft, forgetCreationDraft, recoverCreationDrafts, agentsOfRoom, agentContextView, insertDictatedWords, promptTargetKernel, kernelConnectivity, roomsOf, noteFile, noteMime, readNote, promptHistoryKey, promptDraftId, readPromptDraft, resolvePromptTarget, savePromptDraft, holdUnsentPrompt, markUnsentPromptDispatched, refuseUnsentPrompt, releaseUnsentPrompt, recoverUnsentPrompts, PreparedRoomCreationError,
-  type KernelId, type NewRoomOptions, type AgentRef, type ClientStorage, type ClientStorageKey, type DictationRecorder, type KernelLink, type Navigator, type PersonAssistantRow, type PromptDraft, type PromptTarget,
+  assistantKey, defaultAssistantOf, dictationSetupKey, isKernelAwayMessage, isCreationDraftId, newRoomDraftId, rememberCreationDraft, forgetCreationDraft, recoverCreationDrafts, agentsOfRoom, agentContextView, insertDictatedWords, promptTargetKernel, kernelConnectivity, roomsOf, noteFile, noteMime, readNote, promptHistoryKey, promptDraftId, readPromptDraft, resolvePromptTarget, savePromptDraft, holdUnsentPrompt, markUnsentPromptDispatched, refuseUnsentPrompt, releaseUnsentPrompt, recoverUnsentPrompts, PreparedRoomCreationError, isExternalDraftAttachment, splitPromptDraftAttachments, storedDraftAttachmentUrls, storedDraftDestinations,
+  type KernelId, type NewRoomOptions, type AgentRef, type ClientStorage, type ClientStorageKey, type DictationRecorder, type KernelLink, type Navigator, type PersonAssistantRow, type PromptAttachment, type PromptDraft, type PromptTarget,
 } from "@chariox/terminal-domain"
 import { activeDesk, shouldFocusPromptForKey, shouldSelectPromptForKey, shellCreatingRoom, shellPromptContext, type CreatingRoom, type ShellState } from "@chariox/terminal-os-model"
 import type { PromptCaptureHost } from "../platform/prompt-capture.js"
@@ -367,6 +367,17 @@ export function promptAgentsSignature(agents: ReturnType<Navigator["agents"]["ge
   }
   return parts.join("\x1e")
 }
+
+const blobDraftsIndexKey = (principal: string): ClientStorageKey<readonly string[]> => ({
+  name: `chariox.os.v1.prompt-blob-drafts:${encodeURIComponent(principal)}`,
+  parse(stored) {
+    try {
+      const value = JSON.parse(stored) as { principal?: unknown; ids?: unknown }
+      return value.principal === principal && Array.isArray(value.ids) && value.ids.every(entry => typeof entry === "string") ? value.ids : undefined
+    } catch { return undefined }
+  },
+  serialize: ids => JSON.stringify({ principal, ids }),
+})
 
 const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus, homeAssistant, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts, unlockedTalk = null, unlockedTalkSurfaceKey, deskWindowKey, manualHeights, setManualHeights }: PromptBarInnerProps) {
   const [panel, setPanel] = useState<"newRoom" | "plus" | "dictation" | "usage" | null>(null)
@@ -914,14 +925,172 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const latestHistory = useRef(history)
   const historyIndex = useRef(-1)
   const historyDraft = useRef("")
-  const persist = (key: string, draft: PromptDraft) => {
-    const result = savePromptDraft(storage, principal, key, draft, [...restored.current.get(key) ?? []])
-    if (result.saved) {
-      restored.current.delete(key)
-      notifyPromptDraftChanged(principal, key, draft)
+  // Row 3024 (tracker#1970): large draft attachments (> 2 MB) keep their bytes in IndexedDB while localStorage keeps lightweight stubs.
+  const activePrincipalRef = useRef(principal)
+  activePrincipalRef.current = principal
+  const storedBlobUrls = useRef(new Set<string>())
+  const sourceBlobs = useRef(new Map<string, Blob>())
+  const pendingBlobWrites = useRef(new Set<string>())
+  const blobHydrations = useRef(new Map<string, Promise<PromptDraft>>())
+  const preparingSends = useRef(new Set<string>())
+  useEffect(() => {
+    storedBlobUrls.current.clear()
+    sourceBlobs.current.clear()
+    pendingBlobWrites.current.clear()
+    blobHydrations.current.clear()
+    preparingSends.current.clear()
+  }, [storage, principal])
+  const rememberBlobDraft = (draftId: string) => {
+    const key = blobDraftsIndexKey(principal)
+    const ids = storage.read(key) ?? []
+    if (!ids.includes(draftId)) storage.write(key, [...ids, draftId])
+  }
+  const forgetBlobDraftIfUnused = (draftId: string) => {
+    const key = blobDraftsIndexKey(principal)
+    const ids = storage.read(key) ?? []
+    if (!ids.includes(draftId)) return
+    if (storedDraftAttachmentUrls(storage, principal, draftId).length > 0) return
+    storage.write(key, ids.filter(candidate => candidate !== draftId))
+  }
+  const referencedAttachmentUrls = () => {
+    const referenced = new Set<string>(pendingBlobWrites.current)
+    for (const held of drafts.current.values()) {
+      for (const attachment of held.attachments) referenced.add(attachment.url)
     }
-    if (!result.saved) reportUiError("prompt-bar.draft-save", result.reason)
-    return result.saved
+    const indexedIds = new Set<string>([
+      ...(storage.read(blobDraftsIndexKey(principal)) ?? []),
+      ...storedDraftDestinations(storage, principal),
+      id,
+    ])
+    for (const draftId of indexedIds) {
+      for (const url of storedDraftAttachmentUrls(storage, principal, draftId)) referenced.add(url)
+    }
+    return referenced
+  }
+  const deleteUnusedBlobs = (candidateUrls: readonly string[]) => {
+    if (candidateUrls.length === 0) return
+    const referenced = referencedAttachmentUrls()
+    const unused = [...new Set(candidateUrls)].filter(url => !referenced.has(url))
+    if (unused.length === 0) return
+    for (const url of unused) {
+      storedBlobUrls.current.delete(url)
+      sourceBlobs.current.delete(url)
+    }
+    const blobIds = storage.read(blobDraftsIndexKey(principal)) ?? []
+    if (blobIds.length > 0) {
+      const stillIndexed = blobIds.filter(draftId => storedDraftAttachmentUrls(storage, principal, draftId).length > 0)
+      if (stillIndexed.length !== blobIds.length) storage.write(blobDraftsIndexKey(principal), stillIndexed)
+    }
+    const scopedPrincipal = principal
+    void import("./prompt-draft-blobs.js").then(blobs => blobs.deleteDraftAttachmentBlobs(scopedPrincipal, unused)).catch(() => {})
+  }
+  const ensureBlobsStored = async (attachments: readonly PromptAttachment[]): Promise<boolean> => {
+    const missing = attachments.filter(attachment =>
+      !storedBlobUrls.current.has(attachment.url) && (attachment.contents_base64 != null || sourceBlobs.current.has(attachment.url)),
+    )
+    if (missing.length === 0) return true
+    const scopedPrincipal = principal
+    for (const attachment of missing) pendingBlobWrites.current.add(attachment.url)
+    try {
+      const blobs = await import("./prompt-draft-blobs.js")
+      const saved = await blobs.putDraftAttachmentBlobs(
+        scopedPrincipal,
+        missing.map(attachment => ({ attachment, ...(sourceBlobs.current.has(attachment.url) ? { blob: sourceBlobs.current.get(attachment.url) } : {}) })),
+      )
+      if (saved && activePrincipalRef.current === scopedPrincipal) {
+        for (const attachment of missing) storedBlobUrls.current.add(attachment.url)
+      }
+      return saved
+    } catch {
+      return false
+    } finally {
+      for (const attachment of missing) pendingBlobWrites.current.delete(attachment.url)
+    }
+  }
+  const hydrateDraft = (key: string): Promise<PromptDraft> => {
+    const currentDraft = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
+    const stubUrls = currentDraft.attachments.filter(isExternalDraftAttachment).map(attachment => attachment.url)
+    if (stubUrls.length === 0) return Promise.resolve(currentDraft)
+    const existing = blobHydrations.current.get(key)
+    if (existing) return existing
+    const scopedPrincipal = principal
+    for (const url of stubUrls) storedBlobUrls.current.add(url)
+    const stubUrlSet = new Set(stubUrls)
+    const promise = import("./prompt-draft-blobs.js")
+      .then(blobs => blobs.readDraftAttachmentBlobs(scopedPrincipal, stubUrls))
+      .then(loaded => {
+        if (activePrincipalRef.current !== scopedPrincipal) return currentDraft
+        const latestDraft = drafts.current.get(key) ?? readPromptDraft(storage, scopedPrincipal, key)
+        let changed = false
+        let droppedMissing = false
+        const nextAttachments: PromptAttachment[] = []
+        for (const attachment of latestDraft.attachments) {
+          if (isExternalDraftAttachment(attachment) && stubUrlSet.has(attachment.url)) {
+            const found = loaded.get(attachment.url)
+            if (found) {
+              sourceBlobs.current.set(attachment.url, found.blob)
+              nextAttachments.push({ ...attachment, contents_base64: found.contents_base64 })
+              changed = true
+            } else {
+              storedBlobUrls.current.delete(attachment.url)
+              droppedMissing = true
+              changed = true
+            }
+          } else {
+            nextAttachments.push(attachment)
+          }
+        }
+        if (!changed) return latestDraft
+        const hydrated: PromptDraft = { ...latestDraft, attachments: nextAttachments }
+        drafts.current.set(key, hydrated)
+        if (droppedMissing) persist(key, hydrated)
+        redraw(value => value + 1)
+        return hydrated
+      })
+      .catch(error => {
+        reportUiError("prompt-bar.draft-blob-read", error)
+        return drafts.current.get(key) ?? currentDraft
+      })
+      .finally(() => {
+        if (blobHydrations.current.get(key) === promise) blobHydrations.current.delete(key)
+      })
+    blobHydrations.current.set(key, promise)
+    return promise
+  }
+  const persist = (key: string, draft: PromptDraft, previousAttachments?: readonly PromptAttachment[]) => {
+    const { stored, offloaded } = splitPromptDraftAttachments(draft)
+    const removedUrls = (previousAttachments ?? [])
+      .map(attachment => attachment.url)
+      .filter(url => !draft.attachments.some(attachment => attachment.url === url))
+    if (offloaded.length === 0 || offloaded.every(attachment => storedBlobUrls.current.has(attachment.url))) {
+      const result = savePromptDraft(storage, principal, key, stored, [...restored.current.get(key) ?? []])
+      if (result.saved) {
+        if (stored.attachments.some(isExternalDraftAttachment)) rememberBlobDraft(key)
+        else forgetBlobDraftIfUnused(key)
+        restored.current.delete(key)
+        notifyPromptDraftChanged(principal, key, draft)
+        if (removedUrls.length > 0) deleteUnusedBlobs(removedUrls)
+      }
+      if (!result.saved) reportUiError("prompt-bar.draft-save", result.reason)
+      return result.saved
+    }
+    const scopedPrincipal = principal
+    void ensureBlobsStored(offloaded).then(savedToIdb => {
+      if (activePrincipalRef.current !== scopedPrincipal) return
+      const latestDraft = drafts.current.get(key) ?? draft
+      if (savedToIdb) {
+        persist(key, latestDraft, previousAttachments)
+        return
+      }
+      const fallback = savePromptDraft(storage, scopedPrincipal, key, latestDraft, [...restored.current.get(key) ?? []])
+      if (fallback.saved) {
+        restored.current.delete(key)
+        notifyPromptDraftChanged(scopedPrincipal, key, latestDraft)
+      } else {
+        reportUiError("prompt-bar.draft-save", fallback.reason)
+      }
+    })
+    return true
   }
   const pendingPersist = useRef<{ key: string; draft: PromptDraft; timer: ReturnType<typeof setTimeout> | null } | null>(null)
   const flushPersist = () => {
@@ -1005,7 +1174,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       // Cancel any pending debounced write whenever this draft is replaced or cleared, including
       // non-persisting send clears (deliver() calls put(key, emptyDraft, false) after holdUnsentPrompt).
       cancelPendingPersist(key)
-      if (persistDraft) saved = persist(key, draft)
+      if (persistDraft) saved = persist(key, draft, previous?.attachments)
     }
     if (deferRender) startTransition(() => redraw(value => value + 1))
     else redraw(value => value + 1)
@@ -1038,6 +1207,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     if (recovered.text || recovered.attachments.length) {
       put(key, recovered, false)
       notifyPromptDraftChanged(principal, key, recovered)
+      if (recovered.attachments.some(isExternalDraftAttachment)) void hydrateDraft(key)
     }
   }
   useEffect(() => {
@@ -1071,7 +1241,21 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const recovered = recoverCreationDrafts(storage, principal)
     if (!recovered.saved) reportUiError("prompt-bar.draft-restore", recovered.reason)
     else if (recovered.recovered > 0) redraw(value => value + 1)
+    const activeDraft = drafts.current.get(id) ?? readPromptDraft(storage, principal, id)
+    if (activeDraft.attachments.some(isExternalDraftAttachment)) {
+      void hydrateDraft(id)
+    }
+    const indexed = storage.read(blobDraftsIndexKey(principal)) ?? []
+    if (indexed.length > 0) {
+      const scopedPrincipal = principal
+      const keep = referencedAttachmentUrls()
+      void import("./prompt-draft-blobs.js").then(blobs => blobs.pruneDraftAttachmentBlobs(scopedPrincipal, keep)).catch(() => {})
+    }
   }, [storage, principal])
+  useEffect(() => {
+    const activeDraft = drafts.current.get(id) ?? readPromptDraft(storage, principal, id)
+    if (activeDraft.attachments.some(isExternalDraftAttachment)) void hydrateDraft(id)
+  }, [storage, principal, id])
   // `$` lists the focused agent's skills; the text field keeps the focus and its cursor.
   const [cursor, setCursor] = useState(0)
   const skills = useSkillPicker({
@@ -1355,9 +1539,26 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     try {
       const attachments = await readPromptFiles(files)
       if (options?.shouldCommit && !options.shouldCommit()) return false
+      attachments.forEach((attachment, index) => {
+        const file = files[index]
+        if (file) sourceBlobs.current.set(attachment.url, file)
+      })
       const destination = draftKeyNow(key)
       const draft = drafts.current.get(destination) ?? readPromptDraft(storage, principal, destination)
-      put(destination, { ...draft, attachments: [...draft.attachments, ...attachments] })
+      const combined: PromptDraft = { ...draft, attachments: [...draft.attachments, ...attachments] }
+      const { offloaded } = splitPromptDraftAttachments(combined)
+      if (offloaded.length > 0) {
+        await ensureBlobsStored(offloaded)
+        if (options?.shouldCommit && !options.shouldCommit()) {
+          deleteUnusedBlobs(attachments.map(attachment => attachment.url))
+          return false
+        }
+        const latestDestination = draftKeyNow(key)
+        const latestDraft = drafts.current.get(latestDestination) ?? readPromptDraft(storage, principal, latestDestination)
+        put(latestDestination, { ...latestDraft, attachments: [...latestDraft.attachments, ...attachments] })
+      } else {
+        put(destination, combined)
+      }
       options?.onCommitted?.()
       return true
     } catch (error) { reportUiError("prompt-bar.attachments", error); return false }
@@ -1389,77 +1590,142 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     sourceWindowKey: string = promptWindowKeyRef.current(),
   ) => {
     const key = submittedAssistant ? assistantDraftId(submittedAssistant) : promptDraftId(target)
+    if (!preserveDraft && preparingSends.current.has(key)) return
     const edits = draftEdits.current.get(key) ?? 0
-    const restoredSends = [...restored.current.get(key) ?? []]
+    if (!preserveDraft) preparingSends.current.add(key)
+    let readySent = sent
+    let keepsCopy = false
+    let sendId = ""
+    let shouldClearDraft = false
+    let clearedSaved = false
+    let cleared = edits
+    let dispatchFailed = false
+    let dispatch: () => void = () => {}
+    let selections: ReturnType<typeof skills.selections>
+    let sentChips: ReturnType<typeof skills.take>
     const targetAgent = target.kind === "agent" || target.kind === "roomDefault" ? target.agent : null
     const targetKernelId = targetAgent?.kernelId ?? (target.kind === "workflowNode" ? target.node.kernelId : null)
     const targetKernel = targetKernelId ? navigator.kernels.get().byId[targetKernelId] : undefined
     const targetAway = targetKernel ? kernelConnectivity(targetKernel) : null
-    const restoreEarly = () => {
-      if (!preserveDraft) {
-        const current = drafts.current.get(key)
-        if (current && (current.text || current.attachments.length > 0)) persist(key, current)
-        return
+    try {
+      if (readySent.attachments.some(isExternalDraftAttachment)) {
+        const hydratedDraft = await hydrateDraft(key)
+        const byUrl = new Map(hydratedDraft.attachments.map(attachment => [attachment.url, attachment]))
+        const stillMissing = readySent.attachments
+          .filter(attachment => isExternalDraftAttachment(attachment) && !byUrl.get(attachment.url)?.contents_base64)
+          .map(attachment => attachment.url)
+        const directLoaded = stillMissing.length > 0
+          ? await import("./prompt-draft-blobs.js").then(blobs => blobs.readDraftAttachmentBlobs(principal, stillMissing)).catch(() => new Map())
+          : new Map()
+        readySent = {
+          ...readySent,
+          attachments: readySent.attachments.map(attachment => {
+            if (!isExternalDraftAttachment(attachment)) return attachment
+            const fromDraft = byUrl.get(attachment.url)
+            if (fromDraft && !isExternalDraftAttachment(fromDraft)) return fromDraft
+            const fromDb = directLoaded.get(attachment.url)
+            return fromDb ? { ...attachment, contents_base64: fromDb.contents_base64 } : attachment
+          }),
+        }
+        const missingUrls = new Set(readySent.attachments.filter(isExternalDraftAttachment).map(attachment => attachment.url))
+        if (missingUrls.size > 0) {
+          if (!preserveDraft) {
+            const latestDraft = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
+            if (latestDraft.attachments.some(attachment => missingUrls.has(attachment.url))) {
+              put(key, { ...latestDraft, attachments: latestDraft.attachments.filter(attachment => !missingUrls.has(attachment.url)) })
+            }
+          }
+          reportUiError("prompt-bar.draft-blob-missing", "Attached file is no longer in browser storage.")
+          notify("An attached file is no longer in browser storage. Attach it again.")
+          return
+        }
       }
-      const now = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
-      const empty = !now.text && now.attachments.length === 0
-      put(key, empty ? sent : { text: [sent.text, now.text].filter(Boolean).join("\n\n"), attachments: [...sent.attachments, ...now.attachments] })
-    }
-    if (targetKernel && targetAway && (targetAway.state === "offline" || targetAway.state === "unreachable" || targetAway.state === "access-expired" || targetAway.state === "needs-update")) {
-      restoreEarly()
-      const cause = promptFailureCause(targetAway, undefined)
-      if (targetAgent) navigator.prompts.fail({ agent: targetAgent, action: "send", cause, kernelName: targetKernel.name })
-      else if (target.kind === "workflowNode") notify(await workflowSendFailureNotice(targetKernel.name, cause))
-      return
-    }
-    // Until it leaves for the kernel the send is kept in storage too, so a reload while it waits behind another puts it back in the Prompt bar.
-    if (!preserveDraft) cancelPendingPersist(key)
-    const preservedDraft = preserveDraft ? (drafts.current.get(key) ?? readPromptDraft(storage, principal, key)) : null
-    const sendId = crypto.randomUUID()
-    const held = holdUnsentPrompt(storage, principal, { sendId, draftId: key, draft: sent }, restoredSends)
-    // Row 302 (decided 11-21, UX first): a browser that denies storage outright still sends; only the reload-recovery copy is skipped,
-    // and the Prompt bar says once that drafts do not survive a reload here. A reachable storage that refuses (full) keeps the not-sent state.
-    const keepsCopy = held.saved
-    if (!held.saved) {
-      reportUiError("prompt-bar.unsent-save", held.reason)
-      if (!held.unavailable) {
-        // Nothing was sent, so the draft stays; the pane says so, like any prompt that did not go, and Try again sends it as it is now.
+      const restoredSends = [...restored.current.get(key) ?? []]
+      const restoreEarly = () => {
+        if (!preserveDraft) {
+          const current = drafts.current.get(key)
+          if (current && (current.text || current.attachments.length > 0)) persist(key, current)
+          return
+        }
+        const now = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
+        const empty = !now.text && now.attachments.length === 0
+        put(key, empty ? readySent : { text: [readySent.text, now.text].filter(Boolean).join("\n\n"), attachments: [...readySent.attachments, ...now.attachments] })
+      }
+      if (targetKernel && targetAway && (targetAway.state === "offline" || targetAway.state === "unreachable" || targetAway.state === "access-expired" || targetAway.state === "needs-update")) {
         restoreEarly()
-        if (targetAgent && targetKernel) navigator.prompts.fail({ agent: targetAgent, action: "send", cause: { kind: "unsaved" }, kernelName: targetKernel.name, retry: () => { void sendLatest.current() } })
-        else notify(await workflowSendFailureNotice(targetKernel?.name ?? "", { kind: "unsaved" }))
+        const cause = promptFailureCause(targetAway, undefined)
+        if (targetAgent) navigator.prompts.fail({ agent: targetAgent, action: "send", cause, kernelName: targetKernel.name })
+        else if (target.kind === "workflowNode") notify(await workflowSendFailureNotice(targetKernel.name, cause))
         return
       }
-      setStorageUnavailable(true)
-    }
-    restored.current.delete(key)
-    let dispatchFailed = false
-    const dispatch = () => {
-      if (!keepsCopy) return
-      const marked = markUnsentPromptDispatched(storage, principal, sendId)
-      if (!marked.saved) { dispatchFailed = true; throw new Error(marked.reason) }
-    }
-    // The Prompt bar empties at once, as in any chat; a refused send puts the message back unless the person has typed since.
-    if (!preserveDraft && partialAnchor.current?.id === key) partialAnchor.current = null
-    if (!preserveDraft && dictationAnchor.current?.id === key) dictationAnchor.current = null
-    const shouldClearDraft = !preserveDraft && (draftEdits.current.get(key) ?? 0) === edits
-    const clearedSaved = shouldClearDraft && put(key, { text: "", attachments: [] }, false)
-    if (shouldClearDraft) resetPromptHeight(sourceWindowKey)
-    if (preserveDraft) {
-      const kept = drafts.current.get(key) ?? preservedDraft
-      if (kept && (kept.text || kept.attachments.length > 0)) {
-        drafts.current.set(key, kept)
-        persist(key, kept)
+      // Until it leaves for the kernel the send is kept in storage too, so a reload while it waits behind another puts it back in the Prompt bar.
+      if (!preserveDraft) cancelPendingPersist(key)
+      const preservedDraft = preserveDraft ? (drafts.current.get(key) ?? readPromptDraft(storage, principal, key)) : null
+      sendId = crypto.randomUUID()
+      const { stored: storedSent, offloaded: offloadedSent } = splitPromptDraftAttachments(readySent)
+      const storedInIdb = offloadedSent.length === 0 ? true : await ensureBlobsStored(offloadedSent)
+      const draftToHold = storedInIdb ? storedSent : readySent
+      const held = holdUnsentPrompt(storage, principal, { sendId, draftId: key, draft: draftToHold }, restoredSends)
+      if (held.saved && draftToHold.attachments.some(isExternalDraftAttachment)) rememberBlobDraft(key)
+      // Row 302 (decided 11-21, UX first): a browser that denies storage outright still sends; only the reload-recovery copy is skipped,
+      // and the Prompt bar says once that drafts do not survive a reload here. A reachable storage that refuses (full) keeps the not-sent state.
+      keepsCopy = held.saved
+      if (!held.saved) {
+        reportUiError("prompt-bar.unsent-save", held.reason)
+        if (!held.unavailable) {
+          // Nothing was sent, so the draft stays; the pane says so, like any prompt that did not go, and Try again sends it as it is now.
+          restoreEarly()
+          if (targetAgent && targetKernel) navigator.prompts.fail({ agent: targetAgent, action: "send", cause: { kind: "unsaved" }, kernelName: targetKernel.name, retry: () => { void sendLatest.current() } })
+          else notify(await workflowSendFailureNotice(targetKernel?.name ?? "", { kind: "unsaved" }))
+          return
+        }
+        setStorageUnavailable(true)
       }
+      restored.current.delete(key)
+      dispatch = () => {
+        if (!keepsCopy) return
+        const marked = markUnsentPromptDispatched(storage, principal, sendId)
+        if (!marked.saved) { dispatchFailed = true; throw new Error(marked.reason) }
+      }
+      // The Prompt bar empties at once, as in any chat; a refused send puts the message back unless the person has typed since.
+      if (!preserveDraft && partialAnchor.current?.id === key) partialAnchor.current = null
+      if (!preserveDraft && dictationAnchor.current?.id === key) dictationAnchor.current = null
+      shouldClearDraft = !preserveDraft && (draftEdits.current.get(key) ?? 0) === edits
+      clearedSaved = shouldClearDraft && put(key, { text: "", attachments: [] }, false)
+      if (shouldClearDraft) resetPromptHeight(sourceWindowKey)
+      if (preserveDraft) {
+        const kept = drafts.current.get(key) ?? preservedDraft
+        if (kept && (kept.text || kept.attachments.length > 0)) {
+          drafts.current.set(key, kept)
+          persist(key, kept)
+        }
+      } else if (!shouldClearDraft) {
+        const kept = drafts.current.get(key)
+        if (kept) {
+          const sentUrls = new Set(readySent.attachments.map(attachment => attachment.url))
+          const remaining = sentUrls.size > 0
+            ? { ...kept, attachments: kept.attachments.filter(attachment => !sentUrls.has(attachment.url)) }
+            : kept
+          if (remaining.attachments.length !== kept.attachments.length) {
+            put(key, remaining, true)
+          } else if (remaining.text || remaining.attachments.length > 0) {
+            drafts.current.set(key, remaining)
+            persist(key, remaining)
+          }
+        }
+      }
+      cleared = draftEdits.current.get(key) ?? 0
+      selections = skills.selections(key)
+      sentChips = skills.take(key)
+    } finally {
+      if (!preserveDraft) preparingSends.current.delete(key)
     }
-    const cleared = draftEdits.current.get(key) ?? 0
-    const selections = skills.selections(key)
-    const sentChips = skills.take(key)
     // A typed question follows the single speaker button: if double-press deferred idle read_aloud so the kernel's
     // press_to_talk watcher stays unblocked between presses, release that defer as the typed prompt is submitted.
     setDeferReadAloudAfterDoublePress(false)
     // An assistant's sends leave after that machine's first prompt still waiting for its assistant: the person's order.
     const ahead = firstAhead ? [firstAhead] : [sends.current.get(key), submittedAssistant && sends.current.get(submittedAssistant.kernel_id)]
-    const submitted = Promise.all(ahead).then(() => navigator.prompts.submit(target, sent.text, sent.attachments, dispatch, selections))
+    const submitted = Promise.all(ahead).then(() => navigator.prompts.submit(target, readySent.text, readySent.attachments, dispatch, selections))
     const settled = submitted.catch(() => {})
     sends.current.set(key, settled)
     void settled.then(() => { if (sends.current.get(key) === settled) sends.current.delete(key) })
@@ -1470,6 +1736,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         const released = releaseUnsentPrompt(storage, principal, sendId)
         if (!released.saved) reportUiError("prompt-bar.admitted-save", released.reason)
       }
+      if (readySent.attachments.length > 0) deleteUnusedBlobs(readySent.attachments.map(attachment => attachment.url))
       if (submittedAssistant && shouldFocusSubmitted()) onAssistantPromptSubmitted?.(submittedAssistant)
       if (clearedSaved) recoverDraft(key)
       // Clear (or immediately replace) the machine-local continuity draft only once the machine accepted this send
@@ -1480,7 +1747,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         const currentDraft = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
         notifyPromptDraftChanged(principal, key, currentDraft, true)
       }
-      const nextHistory = [sent.text, ...latestHistory.current.filter(value => value !== sent.text)].slice(0, 50)
+      const nextHistory = [readySent.text, ...latestHistory.current.filter(value => value !== readySent.text)].slice(0, 50)
       latestHistory.current = nextHistory
       setHistory(nextHistory)
       const savedHistory = storage.write(promptHistoryKey(principal), nextHistory)
@@ -1495,10 +1762,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       const now = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
       const edits = draftEdits.current.get(key) ?? 0
       const empty = !now.text && now.attachments.length === 0
-      const [first, second] = edits === restoredAt.current.get(key) ? [now, sent] : [sent, now]
+      const [first, second] = edits === restoredAt.current.get(key) ? [now, readySent] : [readySent, now]
       const replaceDraft = (shouldClearDraft && edits === cleared) || empty
       if (replaceDraft) skills.restore(key, sentChips)
-      put(key, replaceDraft ? sent : { text: [first.text, second.text].filter(Boolean).join("\n\n"), attachments: [...first.attachments, ...second.attachments] })
+      put(key, replaceDraft ? readySent : { text: [first.text, second.text].filter(Boolean).join("\n\n"), attachments: [...first.attachments, ...second.attachments] })
       restoredAt.current.set(key, draftEdits.current.get(key) ?? 0)
       reportUiError("prompt-bar.send", error)
       // A Workflow node has no agent pane notice of its own, so a refused send reports once here instead of returning silently.
