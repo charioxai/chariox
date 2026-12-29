@@ -111,7 +111,7 @@ export const browserStyles = `
 .kernel-browser-page-surface { position: absolute; inset: 0; overflow: hidden; background: var(--paper); }
 .kernel-browser-page-placeholder { position: absolute; inset: 0; z-index: var(--z-raised); display: grid; place-items: center; background: var(--paper); color: var(--muted); pointer-events: none; }
 .kernel-browser-page-picture { position: absolute; inset: 0; z-index: var(--z-raised); display: block; width: 100%; height: 100%; pointer-events: none; user-select: none; }
-.kernel-browser-empty { pointer-events: auto; }
+.kernel-browser-empty { pointer-events: auto; z-index: calc(var(--z-raised) + 1); }
 .kernel-browser-empty .kernel-browser-new-tab { width: calc(var(--px) * 56); height: calc(var(--px) * 56); margin: 0; font-size: var(--ui-text); }
 .kernel-browser-empty-failed { display: flex; flex-direction: column; align-items: center; gap: var(--ap-gap); max-width: min(24rem, calc(100% - var(--ap-gap) * 2)); text-align: center; }
 .kernel-browser-empty-message { margin: 0; color: var(--muted); font-size: var(--ui-text-small); line-height: 1.45; }

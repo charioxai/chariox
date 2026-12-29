@@ -1025,4 +1025,5 @@ pub use workspace::*;
 /// Local 1115 (row 2409, relay peer 483): `RuntimeInteraction.file_request` and `RespondToInteractionRequest.files` let agents ask the person for files on a Question card.
 /// Local 1116 (row 2426, relay peer unchanged) removes the obsolete Room App Tab open request and reply.
 /// Local 1117 (row 2534, relay peer unchanged): `SmsDeliveryState::Uncertain` for an outbound SMS handed to the modem whose outcome is not confirmed yet.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1117;
+/// Local 1141 (row 3072, relay peer unchanged): `KernelBrowser` Tab state and `snapshot` replies add optional `held_after_crash: bool` (`true` while a tab is held back after repeated crashes; the tab keeps the page's own title or address).
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1141;

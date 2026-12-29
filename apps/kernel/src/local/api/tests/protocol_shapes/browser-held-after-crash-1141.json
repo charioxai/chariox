@@ -1,0 +1,55 @@
+{
+  "local_protocol": 1141,
+  "peer_protocol": 483,
+  "state_response": {
+    "KernelBrowser": {
+      "result": {
+        "state": "ready",
+        "generation": 7,
+        "active_tab_id": "t",
+        "tabs": [
+          {
+            "tab_id": "t",
+            "document_id": "d",
+            "url": "about:blank",
+            "title": "Example",
+            "can_go_back": true,
+            "can_go_forward": false,
+            "favicon_png_base64": null,
+            "held_after_crash": true
+          }
+        ],
+        "viewport": {
+          "width": 1280,
+          "height": 800,
+          "device_scale_factor": 2
+        },
+        "chrome_window": null,
+        "browser_lockdown": "managed",
+        "downloads": [],
+        "dialogs": []
+      }
+    }
+  },
+  "snapshot_response": {
+    "KernelBrowser": {
+      "result": {
+        "generation": 7,
+        "tab_id": "t",
+        "held_after_crash": true,
+        "snapshot": {
+          "url": "about:blank",
+          "title": "Example",
+          "document_id": "d",
+          "nodes": [],
+          "held_after_crash": true,
+          "message": "This page closed unexpectedly. Reload to open it again."
+        },
+        "page_size": {
+          "css_width": 1280,
+          "css_height": 800
+        }
+      }
+    }
+  }
+}

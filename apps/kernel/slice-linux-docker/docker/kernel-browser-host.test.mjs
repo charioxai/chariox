@@ -2664,7 +2664,8 @@ test('Row 954: rapid crash loop quarantines tabs while preserving their URLs in 
     assert.equal(after2.tabs.find(t=>t.tab_id===safe.tab_id)?.url,'https://example.com/','other tab still restored');
     const quarantined=after2.tabs.find(t=>t.tab_id===bad.tab_id);
     assert.equal(quarantined?.url,'about:blank','crashing active tab is not re-opened on crash loop');
-    assert.match(quarantined?.title??'',/held back after browser crash/i);
+    assert.equal(quarantined?.held_after_crash,true,'crashing active tab reports held_after_crash');
+    assert.ok(quarantined?.title && !/crash|held back/i.test(quarantined.title),`held tab keeps page title or address, got ${quarantined?.title}`);
     assert.ok(logged.some(l=>l.includes('browser_restore_quarantined scope=active count=1 rapid_crashes=2')),`expected quarantine log, got ${JSON.stringify(logged)}`);
     const saved2=JSON.parse(await readFile(path.join(host.root,'tabs.json'),'utf8'));
     assert.equal(saved2.tabs.find(t=>t.tab_id===bad.tab_id)?.url,'https://console.cloud.google.com/auth/clients','tabs.json preserves quarantined tab URL');
@@ -2705,6 +2706,85 @@ test('Row 954: rapid crash loop quarantines tabs while preserving their URLs in 
     process.stderr.write=origWrite;
   }
 }));
+
+test('Row 3072: crash-held tab exposes held_after_crash in state and agent snapshot, and agent reload clears it for good', {timeout:10000}, () => using(async ({host,chromium,handlers}) => {
+  const safe=await host.request({op:'open',url:'https://example.com/'});
+  const bad=await host.request({op:'open',url:'https://news.example/story'});
+  // Two rapid crashes quarantine the active tab.
+  chromium.child.signalCode='SIGSEGV';
+  for(const handler of [...handlers])handler({method:'Chariox.browserDisconnected',params:{code:'browser_cdp_disconnected'}});
+  await new Promise(r=>setTimeout(r,300));
+  await host.request({op:'state'});
+  chromium.child.signalCode='SIGSEGV';
+  for(const handler of [...handlers])handler({method:'Chariox.browserDisconnected',params:{code:'browser_cdp_disconnected'}});
+  await new Promise(r=>setTimeout(r,550));
+  const agent = { actor_id: 'agent:test', display_label: 'Agent', kind: 'agent' };
+  const state = await host.request({op:'state', observed_by: agent});
+  assert.equal(state.tabs.find(t=>t.tab_id===safe.tab_id)?.held_after_crash, undefined, 'healthy tab is not marked held_after_crash');
+  const heldTab = state.tabs.find(t=>t.tab_id===bad.tab_id);
+  assert.equal(heldTab?.held_after_crash, true, 'quarantined tab reports held_after_crash in state');
+  assert.ok(heldTab?.title && !/crash|held back/i.test(heldTab.title), `held tab keeps page title or address, got: ${heldTab?.title}`);
+
+  // Agent snapshot reads the same held_after_crash state.
+  const snap = await host.request({op:'snapshot', tab_id: bad.tab_id, generation: state.generation, observed_by: agent});
+  assert.equal(snap.held_after_crash, true, 'snapshot reply exposes held_after_crash');
+  assert.equal(snap.snapshot?.held_after_crash, true, 'snapshot payload exposes held_after_crash');
+  assert.ok(snap.snapshot?.title && !/crash|held back/i.test(snap.snapshot.title), `held snapshot keeps page title or address, got: ${snap.snapshot?.title}`);
+
+  // Agent reloads the held-back tab via BrowserReload key and held_after_crash clears permanently.
+  const reloaded = await host.request({op:'input', tab_id: bad.tab_id, generation: state.generation, document_id: heldTab.document_id, input: {kind:'key', key:'BrowserReload'}, observed_by: agent});
+  assert.equal(reloaded.tabs.find(t=>t.tab_id===bad.tab_id)?.url, 'https://news.example/story', 'agent BrowserReload resumes saved URL');
+  assert.equal(reloaded.tabs.find(t=>t.tab_id===bad.tab_id)?.held_after_crash, undefined, 'held_after_crash clears on agent reload');
+  const afterState = await host.request({op:'state', observed_by: agent});
+  assert.equal(afterState.tabs.find(t=>t.tab_id===bad.tab_id)?.held_after_crash, undefined, 'held_after_crash stays cleared on later state reads');
+}));
+
+test('Row 3072: renderer-quarantined tab exposes held_after_crash in state and agent snapshot without touching dead renderer, and clears on reload', {timeout:10000}, () => using(async ({host,connection,pages,handlers}) => {
+  const origSend=connection.send.bind(connection);
+  connection.send=async(method,params,session)=>{
+    if(method==='Page.reload'){
+      const target=session?.replace('session-','');
+      if(pages.has(target))pages.set(target,{...pages.get(target),document_id:'loader-reloaded'});
+      return {};
+    }
+    if(method==='Page.navigate'){
+      const target=session?.replace('session-','');
+      if(pages.has(target))pages.set(target,{...pages.get(target),url:params.url,document_id:'loader-navigated'});
+      return {frameId:'frame',loaderId:'loader-navigated'};
+    }
+    return origSend(method,params,session);
+  };
+  const opened=await host.request({op:'open',url:'https://news.example/live'});
+  const tab=opened.tabs.find(t=>t.tab_id===opened.tab_id);
+  const targetId=host.tabs.get(tab.tab_id).target_id;
+  const sessionId=host.browser.sessionsByTarget.get(targetId);
+  const emit=msg=>{for(const h of [...handlers])h(msg);};
+  emit({method:'Inspector.targetCrashed',sessionId,params:{}});
+  emit({method:'Page.frameNavigated',sessionId,params:{frame:{loaderId:'loader-r1'}}});
+  emit({method:'Inspector.targetCrashed',sessionId,params:{}});
+  emit({method:'Page.frameNavigated',sessionId,params:{frame:{loaderId:'loader-r2'}}});
+  emit({method:'Inspector.targetCrashed',sessionId,params:{}});
+  assert.equal(host.browser.rendererRecovery.isQuarantined(targetId),true);
+
+  const agent = { actor_id: 'agent:test', display_label: 'Agent', kind: 'agent' };
+  const origSnap = host.browser.snapshot.bind(host.browser);
+  host.browser.snapshot = async () => { throw new Error('dead renderer must not be queried during quarantined snapshot'); };
+  try {
+    const rqState = await host.request({op:'state', observed_by: agent});
+    const rqTab = rqState.tabs.find(t=>t.tab_id===tab.tab_id);
+    assert.equal(rqTab?.held_after_crash, true, 'renderer-quarantined tab reports held_after_crash in state');
+    assert.ok(rqTab?.title && !/crash|held back/i.test(rqTab.title), `renderer-quarantined tab keeps page title or address, got: ${rqTab?.title}`);
+    const rqSnap = await host.request({op:'snapshot', tab_id: tab.tab_id, generation: rqState.generation, observed_by: agent});
+    assert.equal(rqSnap.held_after_crash, true, 'renderer-quarantined snapshot succeeds and reports held_after_crash');
+    assert.equal(rqSnap.snapshot?.held_after_crash, true, 'renderer-quarantined snapshot payload reports held_after_crash');
+    assert.ok(rqSnap.snapshot?.title && !/crash|held back/i.test(rqSnap.snapshot.title), `renderer-quarantined snapshot keeps page title or address, got: ${rqSnap.snapshot?.title}`);
+    const rqReloaded = await host.request({op:'navigate', tab_id: tab.tab_id, generation: rqState.generation, url: rqTab.url, observed_by: agent});
+    assert.equal(host.browser.rendererRecovery.isQuarantined(targetId), false, 'navigate reload clears renderer quarantine');
+    assert.equal(rqReloaded.tabs.find(t=>t.tab_id===tab.tab_id)?.held_after_crash, undefined, 'navigate reload clears held_after_crash immediately');
+  } finally {
+    host.browser.snapshot = origSnap;
+  }
+}, { realCdp: true }));
 
 test('Row 954: persisted rapid_crashes survives a controller restart without quarantining on clean start, and preserves Web Bot Auth binding on quarantine', {timeout:10000}, () => using(async ({host,chromium,handlers}, root) => {
   await writeFile(path.join(root,'tabs.json'),JSON.stringify({
@@ -2825,7 +2905,8 @@ test('Row 1322: renderer-quarantined tab reports clear title and recovers via to
   assert.equal(host.browser.rendererRecovery.isQuarantined(targetId),true);
   const quarantinedState=await host.request({op:'state'});
   const qTab=quarantinedState.tabs.find(t=>t.tab_id===tab.tab_id);
-  assert.equal(qTab.title,'Tab crashed repeatedly (reload or navigate to restore)');
+  assert.equal(qTab.held_after_crash,true);
+  assert.ok(qTab.title && !/crash|held back/i.test(qTab.title), `quarantined tab keeps page title or address, got: ${qTab.title}`);
   // Human toolbar BrowserReload clears quarantine and reloads the tab cleanly.
   const reloaded=await host.request({
     op:'input',
@@ -2835,7 +2916,7 @@ test('Row 1322: renderer-quarantined tab reports clear title and recovers via to
     input:{kind:'key',key:'BrowserReload'},
   });
   assert.equal(host.browser.rendererRecovery.isQuarantined(targetId),false);
-  assert.notEqual(reloaded.tabs.find(t=>t.tab_id===tab.tab_id)?.title,'Tab crashed repeatedly (reload or navigate to restore)');
+  assert.equal(reloaded.tabs.find(t=>t.tab_id===tab.tab_id)?.held_after_crash,undefined);
 
   // Re-quarantine and verify address-bar navigate also escapes renderer quarantine cleanly.
   emit({method:'Inspector.targetCrashed',sessionId,params:{}});
