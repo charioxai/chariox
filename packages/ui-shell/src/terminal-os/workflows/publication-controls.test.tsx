@@ -42,8 +42,9 @@ test("row 3009: PublicationCard shows one plain sentence when Start fails and cl
   const alert = host.querySelector<HTMLElement>("[data-publication-error]")
   assert.ok(alert, "expected plain error sentence on failed start")
   assert.equal(alert.getAttribute("role"), "alert")
-  assert.match(alert.textContent ?? "", /missing the workflow trigger server/i)
+  assert.equal(alert.textContent, "This machine's Chariox is incomplete. Update it.")
   assert.doesNotMatch(alert.textContent ?? "", /chariox-cli|CHARIOX_CLI_BIN|\/usr\//)
+  assert.doesNotMatch(host.textContent ?? "", /No address yet\. Start the trigger to get one\./, "failed start shows only the reason, not the empty-address prompt")
 
   await act(async () => {
     root.render(<PublicationCard publication={{ ...(publication as object), status: "running", open_url: "http://127.0.0.1:4100/" } as never} roomId="room-1" controller={controller} run={fn => { void fn() }} />)

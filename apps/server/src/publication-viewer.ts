@@ -449,7 +449,8 @@ function setStatus(status, warning = false, workflowRun = null) {
   if (statusEl) statusEl.textContent = status;
   const normalized = String(status || '').toLowerCase();
   const terminal = isTerminalStatus(normalized);
-  if (runDotEl) runDotEl.dataset.state = warning ? 'warning' : terminal ? 'terminal' : normalized === 'ready' ? 'ready' : 'active';
+  const failed = ['failed', 'cancelled', 'canceled', 'error'].some((value) => normalized.includes(value));
+  if (runDotEl) runDotEl.dataset.state = (warning || failed) ? 'warning' : terminal ? 'terminal' : normalized === 'ready' ? 'ready' : 'active';
   if (terminal) postSettledRun(status, workflowRun);
 }
 

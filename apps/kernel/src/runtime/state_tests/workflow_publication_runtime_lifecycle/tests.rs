@@ -48,13 +48,17 @@ async fn orphaned_deployment_scan_allocates_nothing_per_room() {
 #[test]
 fn launched_publication_runtime_status_cases() {
     {
-        eprintln!("case: launched_ingress_runtime_waits_for_endpoint_registration");
-        assert_eq!(launched_publication_runtime_status(false), "starting");
+        eprintln!("case: launched_bound_ingress_runtime_waits_for_endpoint_registration");
+        assert_eq!(launched_publication_runtime_status(false, true), "starting");
         assert!(launched_publication_runtime_message(false).contains("endpoint registration"));
     }
     {
+        eprintln!("case: launched_local_ingress_runtime_is_running_once_healthy");
+        assert_eq!(launched_publication_runtime_status(false, false), "running");
+    }
+    {
         eprintln!("case: launched_runtime_without_ingress_is_running_without_registration");
-        assert_eq!(launched_publication_runtime_status(true), "running");
+        assert_eq!(launched_publication_runtime_status(true, true), "running");
         assert!(launched_publication_runtime_message(true).contains("no ingress endpoint"));
     }
 }
@@ -151,10 +155,13 @@ async fn publications_started_together_each_get_their_own_free_port() {
 }
 
 #[test]
-fn no_free_port_in_the_search_range_says_which_range_was_tried() {
+fn no_free_port_in_the_search_range_gives_plain_sentence() {
     let error = super::first_free_runtime_port_in("127.0.0.1", 3000, 0, &|_| false)
         .expect_err("nothing is free");
-    assert!(error.to_string().contains("3000"), "{error}");
+    assert!(
+        error.to_string().contains("No free port on this machine."),
+        "{error}"
+    );
 }
 
 #[test]
@@ -169,9 +176,12 @@ fn ingress_runtime_local_url_points_to_gateway_root() {
 fn ingress_runtime_rejects_zero_port() {
     let error = validate_publication_runtime_bind_address("127.0.0.1", 0, false)
         .expect_err("ingress port 0 should be rejected");
-    assert!(error
-        .to_string()
-        .contains("port must be between 1 and 65535"));
+    assert!(
+        error
+            .to_string()
+            .contains("That port is not valid on this machine."),
+        "{error}"
+    );
 }
 
 #[test]
@@ -182,8 +192,12 @@ fn bind_cases() {
         let port = listener.local_addr().expect("local addr").port();
         let error = validate_publication_runtime_bind_address("127.0.0.1", port, false)
             .expect_err("occupied ingress port should be rejected");
-        assert!(error.to_string().contains("not available"));
-        assert!(error.to_string().contains(&port.to_string()));
+        assert!(
+            error
+                .to_string()
+                .contains("That port is already in use on this machine."),
+            "{error}"
+        );
     }
     {
         eprintln!("case: schedule_only_runtime_skips_ingress_port_check");
@@ -712,7 +726,7 @@ fn row3009_resolves_shipped_workflow_publication_gateway_matching_release_manife
         .expect_err("missing gateway must fail");
     let text = missing.to_string();
     assert!(
-        text.contains("This machine is missing the workflow trigger server."),
+        text.contains("This machine's Chariox is incomplete. Update it."),
         "expected plain missing-server sentence, got: {text}"
     );
     assert!(
@@ -723,7 +737,7 @@ fn row3009_resolves_shipped_workflow_publication_gateway_matching_release_manife
     );
 
     let busy = super::plain_publication_start_failure("listen EADDRINUSE 127.0.0.1:4123", 4123);
-    assert!(busy.contains("Port 4123 is already in use."));
+    assert!(busy.contains("That port is already in use on this machine."));
     let crashed = super::plain_publication_start_failure(
         "publication gateway exited before becoming ready with status exit status: 1: /usr/local/bin/node error",
         4123,

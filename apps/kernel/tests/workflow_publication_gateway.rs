@@ -311,7 +311,7 @@ fn missing_workflow_publication_gateway_returns_one_plain_sentence() {
             .expect_err("missing gateway must refuse start");
             let text = refused.to_string();
             assert!(
-                text.contains("This machine is missing the workflow trigger server."),
+                text.contains("This machine's Chariox is incomplete. Update it."),
                 "expected plain missing-server sentence, got: {text}"
             );
             assert!(
@@ -319,6 +319,14 @@ fn missing_workflow_publication_gateway_returns_one_plain_sentence() {
                     && !text.contains("CHARIOX_")
                     && !text.contains(&scratch.display().to_string()),
                 "error must contain no command, env var, or path: {text}"
+            );
+            let failed_state =
+                get_publication_state(&mut socket, &session_id, &publication_id).await;
+            assert_eq!(failed_state["status"].as_str(), Some("stopped"));
+            assert!(failed_state["open_url"].is_null());
+            assert_eq!(
+                failed_state["runtime_last_error"].as_str(),
+                Some("This machine's Chariox is incomplete. Update it.")
             );
         });
     assert!(
@@ -656,4 +664,409 @@ fn release_layout_starts_real_packed_workflow_publication_server_with_auth_token
         "one-shot auth token file must be consumed and cleaned up: {leftovers:?}"
     );
     let _ = std::fs::remove_dir_all(&scratch);
+}
+
+async fn create_extra_publication(
+    socket: &mut real_kernel::Socket,
+    session_id: &str,
+    alias: &str,
+    route: &str,
+) -> String {
+    let spawned = request(
+        socket,
+        json!({"SpawnAgent": {"session_id": session_id, "alias": format!("worker-{alias}"),
+            "provider": "codex", "model": "gpt-6-luna", "effort": "low",
+            "worktree_id": null, "no_subscribe": true}}),
+    )
+    .await
+    .unwrap();
+    let agent_id = spawned["AgentSpawned"]["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let created_workflow = request(
+        socket,
+        json!({"CreateWorkflow": {"session_id": session_id, "alias": format!("flow-{alias}")}}),
+    )
+    .await
+    .unwrap();
+    let workflow_id = created_workflow["WorkflowCreated"]["workflow"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let added_node = request(
+        socket,
+        json!({"AddWorkflowNode": {"session_id": session_id, "workflow_ref": workflow_id, "agent_id": agent_id}}),
+    )
+    .await
+    .unwrap();
+    let node_id = added_node["WorkflowNodeAdded"]["node"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let created_endpoint = request(
+        socket,
+        json!({"CreateWorkflowEndpoint": {"session_id": session_id, "workflow_ref": workflow_id, "entry_node_id": node_id, "alias": "entry"}}),
+    )
+    .await
+    .unwrap();
+    let endpoint_id = created_endpoint["WorkflowEndpointCreated"]["endpoint"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let created_pub = request(
+        socket,
+        json!({"CreateWorkflowPublication": {
+            "session_id": session_id,
+            "workflow_ref": workflow_id,
+            "endpoint_ref": endpoint_id,
+            "alias": alias,
+            "kind": "ingress",
+            "route": route,
+            "methods": ["POST"]
+        }}),
+    )
+    .await
+    .unwrap();
+    created_pub["WorkflowPublicationCreated"]["publication"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn fetch_health_json(port: u16) -> Option<serde_json::Value> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .ok()?;
+    stream
+        .write_all(
+            format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .ok()?;
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).await.ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    if !text.starts_with("HTTP/1.1 200") {
+        return None;
+    }
+    let (_, body) = text.split_once("\r\n\r\n")?;
+    serde_json::from_str(body).ok()
+}
+
+async fn get_publication_state(
+    socket: &mut real_kernel::Socket,
+    session_id: &str,
+    publication_id: &str,
+) -> serde_json::Value {
+    let state = request(
+        socket,
+        json!({"GetSessionState": {"session_id": session_id}}),
+    )
+    .await
+    .expect("GetSessionState");
+    state["SessionState"]["session"]["workflow_publications"]
+        .as_array()
+        .expect("workflow_publications array")
+        .iter()
+        .find(|item| item["id"].as_str() == Some(publication_id))
+        .cloned()
+        .expect("publication present in session state")
+}
+
+#[test]
+fn published_workflows_recover_across_real_kernel_restart() {
+    let scratch = std::env::temp_dir().join(format!("wpg-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    for directory in ["bin", "codex-home", "record"] {
+        std::fs::create_dir_all(scratch.join(directory)).unwrap();
+    }
+    let installed_kernel = install_kernel_layout(&scratch, true);
+    let gateway_file =
+        scratch.join("install/share/chariox/agent-trigger-gateway/workflow-publication-main.mjs");
+    std::fs::write(scratch.join("fake_codex.py"), FAKE_CODEX).unwrap();
+    write_executable(
+        &scratch.join("bin/codex"),
+        &format!(
+            "#!/bin/sh\nexec python3 {} \"$@\"\n",
+            scratch.join("fake_codex.py").display()
+        ),
+    );
+    let node_dirs = node_path(&scratch);
+    let path_with_node = std::env::join_paths(
+        std::iter::once(scratch.join("bin")).chain(std::env::split_paths(&node_dirs)),
+    )
+    .unwrap();
+    let base_env: Vec<(&str, std::ffi::OsString)> = vec![
+        ("PATH", path_with_node.clone()),
+        ("CHARIOX_CODEX_BIN", scratch.join("bin/codex").into()),
+        ("CHARIOX_FAKE_CODEX_RECORD", scratch.join("record").into()),
+        ("CODEX_HOME", scratch.join("codex-home").into()),
+    ];
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        // 1. Start kernel #1 and launch two publications (pub_on, pub_taken) + stop a third (pub_off).
+        let kernel1 = real_kernel::start_binary(&installed_kernel, &scratch, &base_env, None);
+        let mut socket1 = connect(&kernel1).await;
+        let session_id = create_session(&mut socket1, &scratch).await;
+        let pub_on = create_extra_publication(&mut socket1, &session_id, "stay-on", "/stay-on").await;
+        let pub_taken =
+            create_extra_publication(&mut socket1, &session_id, "port-taken", "/port-taken").await;
+        let pub_off = create_extra_publication(&mut socket1, &session_id, "stay-off", "/stay-off").await;
+
+        let started_on = request(
+            &mut socket1,
+            json!({"ControlWorkflowPublicationRuntime": {
+                "session_id": session_id,
+                "publication_ref": pub_on,
+                "action": "start",
+                "host": "127.0.0.1"
+            }}),
+        )
+        .await
+        .expect("start pub_on");
+        let url_on = started_on["WorkflowPublicationRuntimeControlled"]["local_url"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let port_on: u16 = url_on
+            .trim_start_matches("http://127.0.0.1:")
+            .trim_end_matches('/')
+            .parse()
+            .unwrap();
+
+        let started_taken = request(
+            &mut socket1,
+            json!({"ControlWorkflowPublicationRuntime": {
+                "session_id": session_id,
+                "publication_ref": pub_taken,
+                "action": "start",
+                "host": "127.0.0.1"
+            }}),
+        )
+        .await
+        .expect("start pub_taken");
+        let url_taken = started_taken["WorkflowPublicationRuntimeControlled"]["local_url"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let port_taken: u16 = url_taken
+            .trim_start_matches("http://127.0.0.1:")
+            .trim_end_matches('/')
+            .parse()
+            .unwrap();
+        assert_ne!(port_on, port_taken);
+
+        request(
+            &mut socket1,
+            json!({"ControlWorkflowPublicationRuntime": {
+                "session_id": session_id,
+                "publication_ref": pub_off,
+                "action": "start",
+                "host": "127.0.0.1"
+            }}),
+        )
+        .await
+        .expect("start pub_off");
+        request(
+            &mut socket1,
+            json!({"ControlWorkflowPublicationRuntime": {
+                "session_id": session_id,
+                "publication_ref": pub_off,
+                "action": "stop"
+            }}),
+        )
+        .await
+        .expect("stop pub_off");
+
+        assert!(fetch_health_json(port_on).await.is_some());
+        assert!(fetch_health_json(port_taken).await.is_some());
+        drop(socket1);
+
+        // Clean real shutdown of kernel #1 keeping state on disk.
+        kernel1
+            .stop_keeping_state(std::time::Duration::from_secs(15))
+            .await;
+
+        // Wait until port_taken is free, then hold it to simulate another service taking it while down.
+        let port_blocker = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port_taken)) {
+                    break listener;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("old pub_taken gateway must exit after kernel shutdown");
+
+        // 2. Start kernel #2 on the same state. Without any clicks:
+        //    - pub_on comes back on the exact same port_on and answers /health
+        //    - pub_taken comes back on a new free port and updates open_url
+        //    - pub_off stays stopped
+        let kernel2 = real_kernel::start_binary(&installed_kernel, &scratch, &base_env, None);
+        let mut socket2 = connect(&kernel2).await;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let (state_on, state_taken) = loop {
+            let on = get_publication_state(&mut socket2, &session_id, &pub_on).await;
+            let taken = get_publication_state(&mut socket2, &session_id, &pub_taken).await;
+            let on_ready = on["status"].as_str() == Some("running")
+                && on["open_url"].as_str() == Some(url_on.as_str())
+                && fetch_health_json(port_on).await.is_some();
+            let taken_url = taken["open_url"].as_str().unwrap_or_default();
+            let taken_port = taken_url
+                .strip_prefix("http://127.0.0.1:")
+                .and_then(|rest| rest.trim_end_matches('/').parse::<u16>().ok());
+            let taken_ready = taken["status"].as_str() == Some("running")
+                && taken_port.is_some_and(|port| port != port_taken)
+                && match taken_port {
+                    Some(port) => fetch_health_json(port).await.is_some(),
+                    None => false,
+                };
+            if on_ready && taken_ready {
+                break (on, taken);
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!(
+                    "publications did not recover automatically after restart: pub_on={on} pub_taken={taken}"
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        };
+        assert_eq!(state_on["status"].as_str(), Some("running"));
+        assert_eq!(state_on["open_url"].as_str(), Some(url_on.as_str()));
+        assert_eq!(state_taken["status"].as_str(), Some("running"));
+        assert_ne!(state_taken["open_url"].as_str(), Some(url_taken.as_str()));
+
+        let state_off = get_publication_state(&mut socket2, &session_id, &pub_off).await;
+        assert_eq!(state_off["status"].as_str(), Some("stopped"));
+        assert!(state_off["open_url"].is_null());
+
+        drop(port_blocker);
+        drop(socket2);
+        kernel2
+            .stop_keeping_state(std::time::Duration::from_secs(15))
+            .await;
+
+        // 3. Remove the gateway file so recovery cannot start: state must settle to "stopped"
+        //    with one plain sentence (never "running" while nothing answers).
+        std::fs::remove_file(&gateway_file).unwrap();
+        let kernel3 = real_kernel::start_binary(&installed_kernel, &scratch, &base_env, None);
+        let mut socket3 = connect(&kernel3).await;
+        let fail_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let failed_on = loop {
+            let on = get_publication_state(&mut socket3, &session_id, &pub_on).await;
+            assert_ne!(
+                on["status"].as_str(),
+                Some("running"),
+                "publication must never show running when gateway cannot start: {on}"
+            );
+            if on["status"].as_str() == Some("stopped")
+                && on["runtime_last_error"].as_str().is_some_and(|e| !e.is_empty())
+            {
+                break on;
+            }
+            if std::time::Instant::now() >= fail_deadline {
+                panic!("publication did not settle to stopped with error when gateway missing: {on}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        };
+        assert!(failed_on["open_url"].is_null());
+        let err_text = failed_on["runtime_last_error"].as_str().unwrap();
+        assert_eq!(
+            err_text,
+            "This machine's Chariox is incomplete. Update it.",
+            "failed start error must be one plain sentence without internal prefixes or paths"
+        );
+        drop(socket3);
+        kernel3
+            .stop_keeping_state(std::time::Duration::from_secs(15))
+            .await;
+
+        // 4. Surviving gateway on port_on: restore gateway file, launch a standalone stub_gateway
+        //    on port_on without stdin-close exit, start kernel #4, and verify kernel #4 adopts
+        //    the surviving gateway (exact same PID) instead of starting a second one.
+        std::fs::write(&gateway_file, STUB_GATEWAY).unwrap();
+        let node_bin = scratch.join("tools/bin/node");
+        let mut survivor = std::process::Command::new(&node_bin)
+            .arg(&gateway_file)
+            .env("HOST", "127.0.0.1")
+            .env("PORT", port_on.to_string())
+            .env("CHARIOX_PUBLICATION_SESSION_ID", &session_id)
+            .env("CHARIOX_PUBLICATION_ID", &pub_on)
+            .env("CHARIOX_KERNEL_URL", "ws://127.0.0.1:1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn surviving gateway");
+        let survivor_pid = survivor.id();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if fetch_health_json(port_on).await.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("surviving gateway listens on port_on");
+
+        let kernel4 = real_kernel::start_binary(&installed_kernel, &scratch, &base_env, None);
+        let mut socket4 = connect(&kernel4).await;
+        let adopt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let on = get_publication_state(&mut socket4, &session_id, &pub_on).await;
+            if on["status"].as_str() == Some("running")
+                && on["open_url"].as_str() == Some(url_on.as_str())
+            {
+                break;
+            }
+            if std::time::Instant::now() >= adopt_deadline {
+                let _ = survivor.kill();
+                let _ = survivor.wait();
+                panic!("kernel did not adopt surviving gateway on port_on: {on}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+        let health = fetch_health_json(port_on)
+            .await
+            .expect("adopted gateway answers /health");
+        assert_eq!(
+            health["pid"].as_u64(),
+            Some(u64::from(survivor_pid)),
+            "kernel must adopt the surviving gateway without starting a second one"
+        );
+        // Explicitly stopping the publication must stop the adopted surviving gateway too.
+        request(
+            &mut socket4,
+            json!({"ControlWorkflowPublicationRuntime": {
+                "session_id": session_id,
+                "publication_ref": pub_on,
+                "action": "stop"
+            }}),
+        )
+        .await
+        .expect("stop adopted publication");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if survivor.try_wait().unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("stopping adopted publication must stop the surviving gateway process");
+        drop(socket4);
+        drop(kernel4);
+    });
 }

@@ -84,7 +84,22 @@ if (port === 0) {
 } else {
   const server = createServer((req, res) => {
     if (req.url === '/health') {
-      const body = Buffer.from(JSON.stringify({ status: 'ok', publication_id: publicationId }), 'utf8');
+      const body = Buffer.from(JSON.stringify({ status: 'ok', publication_id: publicationId, pid: process.pid }), 'utf8');
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': body.length, Connection: 'close' });
+      res.end(body);
+      return;
+    }
+    if (req.url === '/.well-known/chariox/publication/status') {
+      const body = Buffer.from(
+        JSON.stringify({
+          status: 'running',
+          process_id: process.pid,
+          publication_id: publicationId,
+          runtime_session_id: sessionId,
+          runtime: { reachable: true },
+        }),
+        'utf8',
+      );
       res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': body.length, Connection: 'close' });
       res.end(body);
       return;

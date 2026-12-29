@@ -30,15 +30,16 @@ const PublicationControls = memo(function PublicationControls({ publication, roo
     try { await controller.publicationRuntime(publication.id, action) }
     catch (cause) {
       reportUiError("workflow.trigger-control", cause)
-      if (action === "start") setStartError(plainPublicationRuntimeError(cause) || "The trigger could not start on this machine; try Start again.")
+      if (action === "start") setStartError(plainPublicationRuntimeError(cause) || "The trigger could not start on this machine.")
     }
     finally { setControlling(false) }
   })
   return <div className="workflow-trigger-row" data-publication-controls={publication.id}>
     <span>
       <strong>{status.label}</strong>
-      <small>{address ?? (disabled ? "Disabled" : appEvents ? "Delivers App events" : "No address yet. Start the trigger to get one.")}</small>
-      {shownError ? <small role="alert" data-publication-error>{shownError}</small> : null}
+      {shownError
+        ? <small role="alert" data-publication-error>{shownError}</small>
+        : <small>{address ?? (disabled ? "Disabled" : appEvents ? "Delivers App events" : "No address yet. Start the trigger to get one.")}</small>}
     </span>
     <span>
       {disabled || appEvents ? null : <ActionControl action="workflow.publication"><button type="button" className={running ? "button-secondary button-compact" : "button-inverted button-compact"} disabled={controlling} onClick={() => control(running ? "stop" : "start")}>{running ? "Stop" : "Start"}</button></ActionControl>}

@@ -36,13 +36,17 @@ test("MP-08 the kernel's start answer names what happened and where the trigger 
 
 test("row 3009: start failure text is one plain sentence without file paths, commands, or env vars", () => {
   const missingOld = plainPublicationRuntimeError("chariox-cli was not found beside `/usr/local/bin/chariox-kernel`; set CHARIOX_CLI_BIN to enable publication runtime lifecycle")
-  assert.equal(missingOld, "This machine is missing the workflow trigger server; update or reinstall Chariox and try again.")
+  assert.equal(missingOld, "This machine's Chariox is incomplete. Update it.")
   assert.doesNotMatch(missingOld, /chariox-cli|CHARIOX_CLI_BIN|\/usr\//)
 
-  const missingNew = plainPublicationRuntimeError("This machine is missing the workflow trigger server. Reinstall or update Chariox, then try Start again.")
+  const missingNew = plainPublicationRuntimeError("This machine's Chariox is incomplete. Update it.")
+  assert.equal(missingNew, "This machine's Chariox is incomplete. Update it.")
   assert.doesNotMatch(missingNew, /chariox-cli|CHARIOX_|\/usr\//)
 
+  const noFreePort = plainPublicationRuntimeError("No free port on this machine.")
+  assert.equal(noFreePort, "No free port on this machine.")
+
   const rawPath = plainPublicationRuntimeError("spawn /opt/chariox/bin/node ENOENT")
-  assert.equal(rawPath, "The trigger could not start on this machine; try Start again.")
+  assert.equal(rawPath, "The trigger could not start on this machine.")
   assert.doesNotMatch(rawPath, /\/opt\/|node/)
 })

@@ -309,6 +309,9 @@ impl RuntimeSession {
         self.workflow_schedules = state.workflow_schedules;
         self.workflow_consoles = state.workflow_consoles;
         self.workflow_publication_state.workflow_publications = state.workflow_publications;
+        for publication in &mut self.workflow_publication_state.workflow_publications {
+            publication.clear_stale_running_status_on_restore();
+        }
         self.workflow_publication_state
             .workflow_publication_snapshots = state.workflow_publication_snapshots;
     }

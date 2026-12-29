@@ -858,3 +858,22 @@ test("gateway requires a valid deployment contract for package v4", async () => 
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test("publication viewer renders failed and cancelled statuses with warning (red) dot state", async () => {
+  const { app } = buildServer({
+    ...baseConfig,
+    transport: "human_http",
+    route: "/intake",
+  }, {
+    invokeWorkflow: async () => ({ accepted: true }),
+  })
+  try {
+    const response = await app.inject({ method: "GET", url: "/" })
+    assert.equal(response.statusCode, 200)
+    const html = response.body
+    assert.match(html, /const failed = \['failed', 'cancelled', 'canceled', 'error'\]/)
+    assert.match(html, /runDotEl\.dataset\.state = \(warning \|\| failed\) \? 'warning'/)
+  } finally {
+    await app.close()
+  }
+})
