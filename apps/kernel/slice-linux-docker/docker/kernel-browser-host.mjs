@@ -62,7 +62,7 @@ import { ChromeWindows, InputArbiter } from "./kernel-browser-chrome-window.mjs"
 import { StateSignal, stateChangingEvent } from "./kernel-browser-state-signal.mjs";
 import { redactObservation, redactSnapshot, redactBrowserState } from "./browser-controller-snapshot.mjs";
 import {resizeBrowserPage} from './kernel-browser-resize.mjs';
-import { HistoryNavigationRefused, TextInsertionRefused, inputHostTab } from "./kernel-browser-input.mjs";
+import { HistoryNavigationRefused, TextInsertionRefused, inputHostTab, settleTabScroll } from "./kernel-browser-input.mjs";
 import { publicUploadFailure } from "./kernel-browser-upload.mjs";
 import { BusyInputQueue, lateInputAck, markDispatched } from "./kernel-browser-input-queue.mjs";
 import { BrowserPopupEvidence, popupActionId } from "./kernel-browser-popup-evidence.mjs";
@@ -4149,6 +4149,11 @@ export class KernelBrowserHost {
       return this.observe(await saveResource(this, tab, command, signal), tab, scope);
     }
     if (command.op === "snapshot") {
+      const activeScroll = this.scrolling.get(tab.tab_id);
+      if (activeScroll && activeScroll.document_id === tab.document_id && activeScroll.until > performance.now()) {
+        await settleTabScroll(this.browser, tab, { signal });
+        this.scrolling.delete(tab.tab_id);
+      }
       const snapshot = await this.browser.snapshot(binding);
       await rememberCardReferences(this, scope, tab, snapshot);
       const page = this.pageSize(tab.tab_id);
@@ -4250,7 +4255,7 @@ export class KernelBrowserHost {
           const dispatch = async (inputTimestamp, inputToken) => {
             await this.paymentActions.beforeInput(this.browser, tab, command);
             if (command.input.kind !== "scroll") await this.tabGroups?.openingInput?.(tab.target_id, Boolean(agentRequest));
-            return this.popupEvidence.capture(this.browser, tab, historyKey ? null : popupActionId(command), beginDispatch => inputHostTab(this.browser, tab, command.input, { uploadRoots: command._upload_roots, signal, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused: () => Boolean(this.arbiter?.chromeFocus), slow: (name, operation) => slowMark(this.timing, `input_wait ${name}`, operation), onDispatch: () => { onDispatch(); return beginDispatch(); }, viewport:{css_width:this.pageSize(tab.tab_id).width,css_height:this.pageSize(tab.tab_id).height}, asyncScroll: ()=>viewerActive()&&(handoverOrdered||owned?.attested&&typeof owned.valid==='function'&&owned.valid()), nativeWheel, nativeClick, nativeKey, resolveMirror: input => this.mirror.resolveInput(tab,input,scope,signal), navigateHistory: (direction, context) => this.tabHistory.navigateHistory(tab.tab_id, direction, { ...context, deferred: this.webBotAuthRestoreUrls.has(tab.tab_id) }) }));
+            return this.popupEvidence.capture(this.browser, tab, historyKey ? null : popupActionId(command), beginDispatch => inputHostTab(this.browser, tab, command.input, { uploadRoots: command._upload_roots, signal, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused: () => Boolean(this.arbiter?.chromeFocus), slow: (name, operation) => slowMark(this.timing, `input_wait ${name}`, operation), onDispatch: () => { onDispatch(); return beginDispatch(); }, viewport:{css_width:this.pageSize(tab.tab_id).width,css_height:this.pageSize(tab.tab_id).height}, asyncScroll: ()=>viewerActive()&&(handoverOrdered||owned?.attested&&typeof owned.valid==='function'&&owned.valid()), settleScroll: command._display_input !== true, nativeWheel, nativeClick, nativeKey, resolveMirror: input => this.mirror.resolveInput(tab,input,scope,signal), navigateHistory: (direction, context) => this.tabHistory.navigateHistory(tab.tab_id, direction, { ...context, deferred: this.webBotAuthRestoreUrls.has(tab.tab_id) }) }));
           };
           if (command.input.kind === 'upload') this.activeUploads.add(tab.tab_id);
           let result;
@@ -4297,7 +4302,7 @@ export class KernelBrowserHost {
         throw error;
       }
       const post = timestamp();
-      if(command.input.kind === 'scroll')this.scrolling.set(tab.tab_id,{document_id:tab.document_id,until:performance.now()+400});
+      if (command.input.kind === 'scroll' && command._display_input === true) this.scrolling.set(tab.tab_id, { document_id: tab.document_id, until: performance.now() + 400 });
       // MP-08/MP-10: a person's wheel cannot add, close or retarget a Tab; the state events and the next state read do.
       // A viewer's key is the same: no input-lane reconcile (the lane serializes the next key behind it).
       if (historyKey) this.header.invalidate(tab.tab_id);

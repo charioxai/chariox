@@ -5,7 +5,7 @@ import { uploadHostFiles } from './kernel-browser-upload.mjs';
 // MD-3: document-bound physical input, sharing Room cancellation and document checks.
 import { AgentToolRefusal, PointerOutsideViewport, UserDomainRefusal } from "./kernel-browser-refusal.mjs";
 import { topLevelNodeId, withLiveNode } from "./kernel-browser-node-ref.mjs";
-import { BrowserActionError, assertCurrentDocument, assertNotCancelled } from "./browser-controller-actions.mjs";
+import { BrowserActionError, assertCurrentDocument, assertNotCancelled, raceNotCancelled } from "./browser-controller-actions.mjs";
 import { knownCrossDocumentHistoryUrl, liveCommittedDocumentId, recordHistoryEntryDocument } from "./kernel-browser-header.mjs";
 // A definitive text refusal holds no keys/buttons and needs no browser reset.
 export class TextInsertionRefused extends BrowserActionError {
@@ -56,8 +56,111 @@ async function nativeOnce(dispatch) {
 // Match Chromium's native multi-click window so rapid clicks fire dblclick / triple-click.
 const MULTI_CLICK_MAX_MS = 500;
 const MULTI_CLICK_MAX_PX = 4;
+// Row 2990: bound scroll-settle waits so continuously scrolling pages return honestly with no error.
+const SCROLL_SETTLE_MAX_MS = 500;
 
-export async function inputHostTab(browser, tab, input, { viewport=canonicalViewport, signal, onDispatch, resolveMirror, asyncScroll = false, nativeWheel = null, nativeClick = null, nativeKey = null, viewScale = 1, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused = () => false, slow = (_name, operation) => operation , uploadRoots, navigateHistory = null } = {}) {
+function scrollSettleExpression(maxWaitMs) {
+  return `(maxWaitMs => new Promise(resolve => {
+    const start = performance.now();
+    const readWindow = () => [
+      window.scrollX,
+      window.scrollY,
+      window.visualViewport ? window.visualViewport.pageLeft : 0,
+      window.visualViewport ? window.visualViewport.pageTop : 0,
+    ];
+    const tracked = new Map();
+    const recordTarget = target => {
+      if (!target || target === window || target === document) return;
+      if (typeof target.scrollLeft === "number" && typeof target.scrollTop === "number") {
+        tracked.set(target, [target.scrollLeft, target.scrollTop]);
+      }
+    };
+    let sawScroll = false;
+    const onScroll = event => {
+      sawScroll = true;
+      recordTarget(event?.target);
+    };
+    window.addEventListener("scroll", onScroll, true);
+    document.addEventListener("scroll", onScroll, true);
+    let lastWin = readWindow();
+    let quietFrames = 0;
+    let settled = false;
+    let rafId = 0;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (rafId) cancelAnimationFrame(rafId);
+      window.removeEventListener("scroll", onScroll, true);
+      document.removeEventListener("scroll", onScroll, true);
+      resolve({ x: window.scrollX, y: window.scrollY });
+    };
+    const timer = setTimeout(finish, maxWaitMs);
+    const step = () => {
+      if (settled) return;
+      const win = readWindow();
+      let moved = sawScroll || win.some((value, index) => value !== lastWin[index]);
+      sawScroll = false;
+      lastWin = win;
+      for (const [el, prev] of tracked) {
+        if (el.scrollLeft !== prev[0] || el.scrollTop !== prev[1]) {
+          moved = true;
+          tracked.set(el, [el.scrollLeft, el.scrollTop]);
+        }
+      }
+      if (moved) {
+        quietFrames = 0;
+      } else {
+        quietFrames += 1;
+        if (quietFrames >= 2) { finish(); return; }
+      }
+      if (performance.now() - start >= maxWaitMs) { finish(); return; }
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
+  }))(${Math.max(1, Math.trunc(maxWaitMs))})`;
+}
+
+/** Wait until the document and any scrolled element keep identical offsets across two drawn frames, bounded by maxWaitMs. */
+export async function waitForScrollSettle(connection, sessionId, { signal, contextId, maxWaitMs = SCROLL_SETTLE_MAX_MS } = {}) {
+  assertNotCancelled(signal);
+  let timeoutId;
+  const hostCap = new Promise(resolve => {
+    timeoutId = setTimeout(resolve, maxWaitMs + 250);
+    timeoutId.unref?.();
+  });
+  try {
+    const evalPromise = connection.send("Runtime.evaluate", {
+      ...(contextId ? { contextId } : {}),
+      expression: scrollSettleExpression(maxWaitMs),
+      awaitPromise: true,
+      returnByValue: true,
+    }, sessionId);
+    evalPromise.catch(() => {});
+    const pending = Promise.race([evalPromise, hostCap]);
+    await (signal ? raceNotCancelled(pending, signal) : pending);
+  } catch (error) {
+    assertNotCancelled(signal);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+/** Settle any in-flight scroll on a tab (e.g. a recent display wheel tick before an agent snapshot). */
+export async function settleTabScroll(browser, tab, { signal, maxWaitMs = SCROLL_SETTLE_MAX_MS } = {}) {
+  assertNotCancelled(signal);
+  try {
+    const cachedTarget = !browser.rendererRecovery?.crashed?.has?.(tab.target_id) ? browser.committedPageDocument?.(tab.target_id) : null;
+    const { connection, sessionId } = cachedTarget ?? await browser.resolvePageTarget(tab.target_id);
+    const cached = browser.chariox_text_worlds?.get?.(tab.target_id);
+    const contextId = cached?.document === tab.document_id ? cached.contextId : undefined;
+    await waitForScrollSettle(connection, sessionId, { signal, contextId, maxWaitMs });
+  } catch (error) {
+    assertNotCancelled(signal);
+  }
+}
+
+export async function inputHostTab(browser, tab, input, { viewport=canonicalViewport, signal, onDispatch, resolveMirror, asyncScroll = false, settleScroll = false, nativeWheel = null, nativeClick = null, nativeKey = null, viewScale = 1, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused = () => false, slow = (_name, operation) => operation , uploadRoots, navigateHistory = null } = {}) {
     assertNotCancelled(signal);
     const lastClicks = (browser.chariox_last_clicks ??= new Map());
     const clearLastClick = () => lastClicks.delete(tab.target_id);
@@ -109,6 +212,17 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
       const evaluate = async contextId => (await connection.send("Runtime.evaluate", { contextId, expression, returnByValue: true }, sessionId)).result?.value;
       try { return await evaluate(await textWorld()); }
       catch (error) { if (error?.code === "stale_document_reference") throw error; return await evaluate(await textWorld(true)); }
+    };
+    const settleCurrentScroll = async () => {
+      assertNotCancelled(signal);
+      let contextId;
+      try { contextId = await textWorld(); }
+      catch (error) {
+        assertNotCancelled(signal);
+        if (error?.code === "stale_document_reference") return;
+        contextId = undefined;
+      }
+      await waitForScrollSettle(connection, sessionId, { signal, contextId });
     };
     // `document.hasFocus()` cannot tell who holds the window's keyboard: after an address opened a page it is still
     // Chrome's own address field, and a key pressed on the window there loads the page again. A click pressed on the
@@ -396,6 +510,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         clearLastClick();
         await withLiveNode(() => connection.send("DOM.scrollIntoViewIfNeeded", { backendNodeId }, sessionId));
         assertNotCancelled(signal);
+        if (settleScroll) await settleCurrentScroll();
         onDispatch?.()?.();
       } else {
         // B3: the viewer's pointer left the page: the mouse moves off the page (Chrome fires mouseout/leave, :hover ends).
@@ -484,7 +599,11 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
             if (await nativeOnce(() => nativeWheel(input.x, input.y, nx, ny))) { clearLastClick(); onDispatch?.(); return; }
           }
           const params = { type: "mouseWheel", x: input.x * viewScale, y: input.y * viewScale, deltaX: input.delta_x, deltaY: input.delta_y };
-          if (!asyncScroll || (typeof asyncScroll === 'function' && !asyncScroll())) { await sendInput("Input.dispatchMouseEvent", params, clearLastClick); return; }
+          if (!asyncScroll || (typeof asyncScroll === 'function' && !asyncScroll())) {
+            await sendInput("Input.dispatchMouseEvent", params, clearLastClick);
+            if (settleScroll) await settleCurrentScroll();
+            return;
+          }
           // MP-08/MP-10: the document fence and dispatch stay serialized; the
           // caller does not hold the input lane for the renderer's
           // frame-aligned wheel ack. CDP preserves dispatch order.

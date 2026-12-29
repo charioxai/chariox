@@ -1220,3 +1220,53 @@ test('row 2488: direct agent pointer move dispatches mouseMoved without pressing
     /stale_document_reference/,
   );
 });
+
+test('row 2990: settleScroll awaits frame-quiet scroll settlement after wheel and target scroll, skips on display path, and tolerates transient context loss', async () => {
+  const { browser, sent } = fixture();
+  await inputHostTab(browser, tab, { kind: 'scroll', x: 10, y: 20, delta_x: 0, delta_y: 80 }, { settleScroll: true });
+  const wheelEval = sent.filter(c => c.method === 'Runtime.evaluate');
+  assert.equal(wheelEval.length, 1, 'wheel scroll with settleScroll awaits one settle evaluation');
+  assert.equal(wheelEval[0].params.awaitPromise, true);
+  assert.match(wheelEval[0].params.expression, /requestAnimationFrame/);
+  assert.match(wheelEval[0].params.expression, /addEventListener\("scroll"/);
+
+  sent.length = 0;
+  await inputHostTab(browser, tab, { kind: 'scroll', target: 'backend:42' }, { settleScroll: true });
+  assert.equal(sent.filter(c => c.method === 'DOM.scrollIntoViewIfNeeded').length, 1);
+  assert.equal(sent.filter(c => c.method === 'Runtime.evaluate').length, 1, 'scroll target with settleScroll awaits settle evaluation');
+
+  sent.length = 0;
+  await inputHostTab(browser, tab, { kind: 'scroll', x: 10, y: 20, delta_x: 0, delta_y: 80 }, { settleScroll: false });
+  assert.equal(sent.filter(c => c.method === 'Runtime.evaluate').length, 0, 'display scroll path (settleScroll=false) does not run settle evaluation');
+
+  // Non-cancellation Runtime.evaluate error (e.g. navigation during scroll) degrades cleanly without failing the already-dispatched scroll.
+  const failingConn = {
+    send: async method => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f', loaderId: 'doc' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method === 'Runtime.evaluate') throw new Error('Execution context was destroyed');
+      return {};
+    },
+  };
+  const failingBrowser = { resolvePageTarget: async () => ({ connection: failingConn, sessionId: 's' }), inputCapture: { run: async (_c, _s, fn) => fn() } };
+  await inputHostTab(failingBrowser, tab, { kind: 'scroll', x: 10, y: 20, delta_x: 0, delta_y: 80 }, { settleScroll: true });
+
+  // Cancellation during settle still propagates.
+  const ac = new AbortController();
+  const cancellingConn = {
+    send: async method => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f', loaderId: 'doc' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method === 'Runtime.evaluate') {
+        ac.abort();
+        return new Promise(() => {});
+      }
+      return {};
+    },
+  };
+  const cancellingBrowser = { resolvePageTarget: async () => ({ connection: cancellingConn, sessionId: 's' }), inputCapture: { run: async (_c, _s, fn) => fn() } };
+  await assert.rejects(
+    inputHostTab(cancellingBrowser, tab, { kind: 'scroll', x: 10, y: 20, delta_x: 0, delta_y: 80 }, { settleScroll: true, signal: ac.signal }),
+    error => error?.code === 'browser_action_cancelled',
+  );
+});
