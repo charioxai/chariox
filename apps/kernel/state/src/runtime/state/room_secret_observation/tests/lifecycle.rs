@@ -1132,33 +1132,63 @@ async fn row_2989_post_password_protection_failure_rolls_back_prior_secret_site_
     assert_eq!(restored_pair.username(), "orig-user");
     assert_eq!(restored_pair.password(), "orig-pass");
 
-    // (d) Username fill command registers the filled username for observation masking.
-    let cmd = crate::transport::room_browser_controller::RoomBrowserControllerCommand::Action {
-        agent_id: None,
-        execution_id: "u-mask".into(),
-        target_id: "t-1".into(),
-        document_id: "doc-1".into(),
-        node_ref: "backend:7".into(),
-        action: crate::runtime::browser_controller_action::BrowserLocatorAction::Fill {
-            text: "secret-login-handle".into(),
-            append: false,
-            submit: false,
-            expected_document_url: Some("https://github.com/login".into()),
-            username_target: true,
-        },
-        timeout_ms: 1000,
-    };
+    // (d) Username fill command must NOT add the username to observation scrubbing, while password
+    // fill commands MUST mask the filled password.
+    let user_cmd =
+        crate::transport::room_browser_controller::RoomBrowserControllerCommand::Action {
+            agent_id: None,
+            execution_id: "u-no-mask".into(),
+            target_id: "t-1".into(),
+            document_id: "doc-1".into(),
+            node_ref: "backend:7".into(),
+            action: crate::runtime::browser_controller_action::BrowserLocatorAction::Fill {
+                text: "visible-login-handle".into(),
+                append: false,
+                submit: false,
+                expected_document_url: Some("https://github.com/login".into()),
+                username_target: true,
+            },
+            timeout_ms: 1000,
+        };
     runtime
         .owned
         .room_secret_observations
-        .register_command(&room_id, &cmd)
+        .register_command(&room_id, &user_cmd)
         .unwrap();
     assert_eq!(
         runtime
             .owned
             .room_secret_observations
-            .scrub_text_or_withhold(&room_id, "signed in as secret-login-handle ok"),
-        "signed in as [redacted] ok"
+            .scrub_text_or_withhold(&room_id, "signed in as visible-login-handle ok"),
+        "signed in as visible-login-handle ok"
+    );
+    let pass_cmd =
+        crate::transport::room_browser_controller::RoomBrowserControllerCommand::Action {
+            agent_id: None,
+            execution_id: "p-mask".into(),
+            target_id: "t-1".into(),
+            document_id: "doc-1".into(),
+            node_ref: "backend:8".into(),
+            action: crate::runtime::browser_controller_action::BrowserLocatorAction::Fill {
+                text: "secret-pass-value".into(),
+                append: false,
+                submit: false,
+                expected_document_url: Some("https://github.com/login".into()),
+                username_target: false,
+            },
+            timeout_ms: 1000,
+        };
+    runtime
+        .owned
+        .room_secret_observations
+        .register_command(&room_id, &pass_cmd)
+        .unwrap();
+    assert_eq!(
+        runtime
+            .owned
+            .room_secret_observations
+            .scrub_text_or_withhold(&room_id, "leaked secret-pass-value ok"),
+        "leaked [redacted] ok"
     );
 }
 
@@ -1230,4 +1260,250 @@ async fn row_2989_owner_handoff_save_preserves_site_login_username_on_same_origi
     let updated_pair = crate::config::SiteLogin::parse(updated_raw.as_str()).unwrap();
     assert_eq!(updated_pair.username(), "kept-user");
     assert_eq!(updated_pair.password(), "new-handoff-pw");
+}
+
+#[tokio::test]
+async fn row_2989_username_stays_visible_in_room_history_and_observations_while_password_stays_protected(
+) {
+    const USER: &str = "alice@example.com";
+    const PASS: &str = "S3cr3t-Pass-2989!";
+    const SAME: &str = "same-user-and-pass-2989";
+
+    let fixture = request_fixture("r2989-username-visible").await;
+    let runtime = &fixture.room.runtime;
+    let room_id = fixture.room.session_id.clone();
+    let owner = runtime
+        .owned
+        .session_store
+        .get_session(&room_id)
+        .unwrap()
+        .owner_user_id()
+        .to_owned();
+    let history = &runtime.owned.operational_history_store;
+
+    let msg_with_user = history
+        .append_operational_event(
+            crate::history::HistoryEventKind::UserPrompt,
+            None,
+            Some(format!("please check mail for {USER} on github")),
+            Default::default(),
+            crate::history::HistoryEventTurnContext {
+                session_id: Some(room_id.clone()),
+                agent_id: Some(fixture.room.agent_id.clone()),
+                public_history_owner_user_id: Some(owner.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let msg_with_pass = history
+        .append_operational_event(
+            crate::history::HistoryEventKind::UserPrompt,
+            None,
+            Some(format!("prior echo {PASS}")),
+            Default::default(),
+            crate::history::HistoryEventTurnContext {
+                session_id: Some(room_id.clone()),
+                agent_id: Some(fixture.room.agent_id.clone()),
+                public_history_owner_user_id: Some(owner.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let msg_with_same = history
+        .append_operational_event(
+            crate::history::HistoryEventKind::UserPrompt,
+            None,
+            Some(format!("prior echo {SAME}")),
+            Default::default(),
+            crate::history::HistoryEventTurnContext {
+                session_id: Some(room_id.clone()),
+                agent_id: Some(fixture.room.agent_id.clone()),
+                public_history_owner_user_id: Some(owner.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Save SiteLogin via the card/Room path.
+    let login_cred = crate::config::UserCredentialConfig {
+        id: "gh_visible_user".into(),
+        description: Some("GitHub".into()),
+        source: crate::config::UserCredentialSourceConfig::Vault {
+            key: "gh_visible_user".into(),
+        },
+        allowed_hosts: vec!["github.com".into()],
+        allowed_uses: vec![crate::config::UserCredentialUse::Browser],
+        injection: crate::config::UserCredentialInjectionConfig::Browser,
+        metadata: Some(crate::config::UserCredentialMetadataConfig {
+            session_id: Some(room_id.clone()),
+            use_binding: Some(crate::config::VaultUseBinding {
+                target: crate::config::VaultUseTarget::Site {
+                    origin: "https://github.com".into(),
+                },
+                extra_targets: Vec::new(),
+                value_kind: crate::config::VaultValueKind::SiteLogin,
+            }),
+            ..Default::default()
+        }),
+    };
+    let pair = crate::config::SiteLogin::new(USER, PASS).unwrap();
+    runtime
+        .upsert_observed_vault_credential(
+            &fixture.service,
+            &fixture.registry,
+            login_cred,
+            pair.canonical().as_str(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    // (a) Prior Room message naming the username stays searchable; message naming password is retired.
+    {
+        let _guard = history.lock_public_history().unwrap();
+        let user_hits = history
+            .search_public_history_locked(&owner, &room_id, None, USER, 50, None)
+            .unwrap()
+            .hits;
+        assert!(
+            !user_hits.is_empty(),
+            "prior Room message naming the username must stay searchable by agents"
+        );
+        assert!(history
+            .read_public_history_locked(&owner, &room_id, &msg_with_user.event_id)
+            .unwrap()
+            .is_some());
+        assert!(history
+            .search_public_history_locked(&owner, &room_id, None, PASS, 50, None)
+            .unwrap()
+            .hits
+            .is_empty());
+        assert!(history
+            .read_public_history_locked(&owner, &room_id, &msg_with_pass.event_id)
+            .unwrap()
+            .is_none());
+    }
+
+    // (b) & (c) After card save, page/observation text keeps username readable while password is masked.
+    assert_eq!(
+        runtime
+            .owned
+            .room_secret_observations
+            .scrub_text_or_withhold(&room_id, &format!("Signed in as {USER} with {PASS}")),
+        format!("Signed in as {USER} with [redacted]")
+    );
+
+    // Save a second login where username == password: password's protection counts.
+    let same_cred = crate::config::UserCredentialConfig {
+        id: "gh_same_user_pass".into(),
+        description: Some("GitHub same".into()),
+        source: crate::config::UserCredentialSourceConfig::Vault {
+            key: "gh_same_user_pass".into(),
+        },
+        allowed_hosts: vec!["github.com".into()],
+        allowed_uses: vec![crate::config::UserCredentialUse::Browser],
+        injection: crate::config::UserCredentialInjectionConfig::Browser,
+        metadata: Some(crate::config::UserCredentialMetadataConfig {
+            session_id: Some(room_id.clone()),
+            use_binding: Some(crate::config::VaultUseBinding {
+                target: crate::config::VaultUseTarget::Site {
+                    origin: "https://github.com".into(),
+                },
+                extra_targets: Vec::new(),
+                value_kind: crate::config::VaultValueKind::SiteLogin,
+            }),
+            ..Default::default()
+        }),
+    };
+    let same_pair = crate::config::SiteLogin::new(SAME, SAME).unwrap();
+    runtime
+        .upsert_observed_vault_credential(
+            &fixture.service,
+            &fixture.registry,
+            same_cred,
+            same_pair.canonical().as_str(),
+            false,
+        )
+        .await
+        .unwrap();
+    {
+        let _guard = history.lock_public_history().unwrap();
+        assert!(history
+            .search_public_history_locked(&owner, &room_id, None, SAME, 50, None)
+            .unwrap()
+            .hits
+            .is_empty());
+        assert!(history
+            .read_public_history_locked(&owner, &room_id, &msg_with_same.event_id)
+            .unwrap()
+            .is_none());
+    }
+    assert_eq!(
+        runtime
+            .owned
+            .room_secret_observations
+            .scrub_text_or_withhold(&room_id, &format!("echo {SAME}")),
+        "echo [redacted]"
+    );
+
+    // (b) & (c) Browser "Save to Vault" path: username remains readable in kernel browser observations
+    // while password is masked; Vault metadata, handle list, label, and error texts never contain username.
+    let browser_user = "bob@example.com";
+    let browser_pass = "Browser-Pass-2989!";
+    let req = crate::runtime::state::kernel_browser_password_save::PasswordSaveDialogRequest {
+        tab_id: "tab-1".into(),
+        generation: 1,
+        document_id: "doc-1".into(),
+        dialog_id: "dlg-2989-vis".into(),
+        action: crate::local::KernelBrowserDialogAction::Accept,
+        prompt_text: None,
+    };
+    let peek = serde_json::json!({
+        "found": true,
+        "origin": "https://github.com/login",
+        "username": browser_user,
+        "password": browser_pass,
+        "default_prompt": "github.com",
+    });
+    let (saved_id, saved_label, saved_origin) = runtime
+        .save_peeked_browser_password_to_vault("local", &req, &peek)
+        .await
+        .unwrap();
+    assert_eq!(saved_origin, "https://github.com");
+    assert!(!saved_label.contains(browser_user));
+    let scope = crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key("local");
+    assert_eq!(
+        runtime
+            .owned
+            .kernel_browser_secret_observations
+            .scrub_text_or_withhold(
+                &scope,
+                &format!("Account {browser_user} secret {browser_pass}")
+            ),
+        format!("Account {browser_user} secret [redacted]")
+    );
+
+    // (d) Vault handle list, YAML metadata, and refusal errors never echo either username.
+    let reloaded = runtime.home_runtime_secret_service().unwrap();
+    let handles_json = serde_json::to_string(&reloaded.list_handles()).unwrap();
+    assert!(!handles_json.contains(USER), "{handles_json}");
+    assert!(!handles_json.contains(browser_user), "{handles_json}");
+    assert!(!handles_json.contains(PASS), "{handles_json}");
+    assert!(!handles_json.contains(browser_pass), "{handles_json}");
+    let wrong_origin_err = reloaded
+        .browser_username_input_for_target_url(&saved_id, "https://evil.example/login")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !wrong_origin_err.contains(browser_user),
+        "{wrong_origin_err}"
+    );
+    assert!(
+        !wrong_origin_err.contains(browser_pass),
+        "{wrong_origin_err}"
+    );
+    let yaml_path = fixture.registry.path_for(&saved_id).unwrap();
+    let yaml = std::fs::read_to_string(yaml_path).unwrap();
+    assert!(!yaml.contains(browser_user), "{yaml}");
+    assert!(!yaml.contains(browser_pass), "{yaml}");
 }

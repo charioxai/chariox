@@ -96,6 +96,43 @@ impl KernelRuntimeState {
             return Ok(Some(result));
         }
 
+        let (credential_id, label, exact_origin) = self
+            .save_peeked_browser_password_to_vault(&user, request, &peek)
+            .await?;
+
+        let mut result = self
+            .kernel_browser_operation_admitted(
+                &user,
+                Some(admission),
+                "host.secret",
+                json!({
+                    "op": "discard_password_save",
+                    "tab_id": request.tab_id,
+                    "generation": request.generation,
+                    "dialog_id": request.dialog_id,
+                }),
+            )
+            .await?;
+        super::kernel_browser_favicons::name_favicons(&mut result, None);
+        if let Some(object) = result.as_object_mut() {
+            object.insert(
+                "saved_to_vault".into(),
+                json!({
+                    "credential_id": credential_id,
+                    "label": label,
+                    "origin": exact_origin,
+                }),
+            );
+        }
+        Ok(Some(result))
+    }
+
+    pub(crate) async fn save_peeked_browser_password_to_vault(
+        &self,
+        user: &str,
+        request: &PasswordSaveDialogRequest,
+        peek: &Value,
+    ) -> Result<(String, String, String), DaemonError> {
         let raw_origin = peek
             .get("origin")
             .and_then(Value::as_str)
@@ -147,7 +184,7 @@ impl KernelRuntimeState {
             &label,
             &exact_origin,
             value_kind,
-            &user,
+            user,
             now,
         );
 
@@ -177,41 +214,13 @@ impl KernelRuntimeState {
             })?;
         }
 
-        // Protect the saved password (and username when present) against model observation before
+        // Protect only the saved password (never the username) against model observation before
         // retiring the prompt.
-        let scope = KernelBrowserHost::profile_key(&user);
+        let scope = KernelBrowserHost::profile_key(user);
         let protection = &self.owned.kernel_browser_secret_observations;
         protection.register_credential_source(&scope, Some(&credential_id))?;
         protection.register(&scope, password.as_str())?;
-        if let Some(login) = &site_login {
-            protection.register(&scope, login.username())?;
-        }
-
-        let mut result = self
-            .kernel_browser_operation_admitted(
-                &user,
-                Some(admission),
-                "host.secret",
-                json!({
-                    "op": "discard_password_save",
-                    "tab_id": request.tab_id,
-                    "generation": request.generation,
-                    "dialog_id": request.dialog_id,
-                }),
-            )
-            .await?;
-        super::kernel_browser_favicons::name_favicons(&mut result, None);
-        if let Some(object) = result.as_object_mut() {
-            object.insert(
-                "saved_to_vault".into(),
-                json!({
-                    "credential_id": credential_id,
-                    "label": label,
-                    "origin": exact_origin,
-                }),
-            );
-        }
-        Ok(Some(result))
+        Ok((credential_id, label, exact_origin))
     }
 }
 

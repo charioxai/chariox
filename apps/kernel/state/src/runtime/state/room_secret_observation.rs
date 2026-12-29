@@ -898,6 +898,7 @@ pub fn command_secret(command: &Command) -> Option<&str> {
                 crate::runtime::browser_controller_action::BrowserLocatorAction::Fill {
                     text,
                     expected_document_url: Some(_),
+                    username_target: false,
                     ..
                 },
             ..
@@ -907,6 +908,7 @@ pub fn command_secret(command: &Command) -> Option<&str> {
                 crate::runtime::browser_controller_action::BrowserLocatorAction::Fill {
                     text,
                     expected_document_url: Some(_),
+                    username_target: false,
                     ..
                 },
             ..

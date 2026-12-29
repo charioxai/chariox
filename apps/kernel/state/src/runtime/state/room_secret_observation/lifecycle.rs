@@ -403,7 +403,7 @@ impl KernelRuntimeState {
                                 .owned
                                 .room_secret_observations
                                 .register_credential_source(&room, key.as_deref());
-                            // Protect the value even if persisting its provenance fails.
+                            // Protect only the password (never the username) even if persisting its provenance fails.
                             let protection = if let Some(login) = &site_login_parts {
                                 let pass = self
                                     .owned
@@ -419,15 +419,7 @@ impl KernelRuntimeState {
                                     (),
                                     DaemonError,
                                 > = Ok(());
-                                let user = pass.and(injected).and_then(|()| {
-                                    self.owned
-                                        .room_secret_observations
-                                        .register_stored_with_locked_public_history(
-                                            &room,
-                                            login.username(),
-                                        )
-                                });
-                                user
+                                pass.and(injected)
                             } else {
                                 self.owned
                                     .room_secret_observations
