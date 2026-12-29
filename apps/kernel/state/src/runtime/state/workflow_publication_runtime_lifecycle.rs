@@ -2112,18 +2112,29 @@ pub async fn remove_orphaned_deployment_copies(runtime_state: &KernelRuntimeStat
             })
             .collect::<Vec<_>>()
     };
-    if let Ok(ended) = runtime_state.owned.session_store.ended_sessions() {
-        for session in ended {
-            for publication in session.workflow_publications() {
-                if publication.apps().is_some()
-                    && !is_deployment_copy(publication)
-                    && session.workflow(publication.workflow_id()).is_some()
-                {
-                    existing_sources.insert((
-                        publication.created_by_user_id().to_owned(),
-                        publication.id().to_owned(),
-                    ));
-                }
+    let ended = match runtime_state.owned.session_store.ended_sessions() {
+        Ok(ended) => ended,
+        Err(error) => {
+            crate::logging::warn_with_fields(
+                "daemon.publication_runtime",
+                "failed to read retired sessions before reconciling orphaned deployment copies; skipping cleanup",
+                serde_json::json!({
+                    "error": error.to_string(),
+                }),
+            );
+            return;
+        }
+    };
+    for session in ended {
+        for publication in session.workflow_publications() {
+            if publication.apps().is_some()
+                && !is_deployment_copy(publication)
+                && session.workflow(publication.workflow_id()).is_some()
+            {
+                existing_sources.insert((
+                    publication.created_by_user_id().to_owned(),
+                    publication.id().to_owned(),
+                ));
             }
         }
     }

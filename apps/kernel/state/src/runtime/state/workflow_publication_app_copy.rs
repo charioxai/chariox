@@ -242,9 +242,20 @@ impl KernelRuntimeState {
         let mut to_retire: BTreeSet<(String, String)> = BTreeSet::new();
         let mut deleted_source_publications: BTreeSet<(String, String)> = BTreeSet::new();
         let mut sessions = self.owned.session_store.read().list_all_sessions();
-        if let Ok(ended) = self.owned.session_store.ended_sessions() {
-            sessions.extend(ended);
-        }
+        let ended = match self.owned.session_store.ended_sessions() {
+            Ok(ended) => ended,
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.publication_runtime",
+                    "failed to read retired sessions while reconciling orphaned deployment copies; skipping cleanup",
+                    serde_json::json!({
+                        "error": error.to_string(),
+                    }),
+                );
+                return;
+            }
+        };
+        sessions.extend(ended);
         for session in sessions.into_iter().filter(|session| session.is_hidden()) {
             let owner = session.owner_user_id().to_owned();
             let is_ended = session.status() == crate::session::SessionStatus::Ended;
@@ -320,9 +331,7 @@ impl KernelRuntimeState {
         let mut copy_sessions: BTreeSet<String> = BTreeSet::new();
         let mut deployments_to_uninstall: BTreeSet<(String, String)> = BTreeSet::new();
         let mut sessions = self.owned.session_store.read().list_all_sessions();
-        if let Ok(ended) = self.owned.session_store.ended_sessions() {
-            sessions.extend(ended);
-        }
+        sessions.extend(self.owned.session_store.ended_sessions()?);
         for session in sessions.into_iter().filter(|session| session.is_hidden()) {
             let owner = session.owner_user_id().to_owned();
             for publication in session.workflow_publications() {
