@@ -11,6 +11,7 @@ import { initialShellState, openWindow, type ShellState } from "@chariox/termina
 import type { CaptureDeps } from "../screenshot/overlay.js"
 import { originalImage } from "../screenshot/editor/version.js"
 import { DataProvider } from "./data/data-context.js"
+import { subscribePromptDraftChanges } from "./data/prompt-draft-events.js"
 import { PromptBar } from "./prompt-bar.js"
 import { SelectedMachineContext } from "./selected-machine.js"
 import { FakeKernel, id, memoryStorage, mount } from "./shell-test-support.js"
@@ -751,13 +752,12 @@ test("row 3026: Enter while reading shows prompt and filename in transcript imme
 })
 
 test("row 3026: read failure or storage quota refusal clears staged pending row and restores draft", async t => {
-  let blockLargeWrite = false
+  let blockAllWrites = false
   const baseStorage = memoryStorage()
   const storage: ReturnType<typeof memoryStorage> = {
     ...baseStorage,
     write: (key, value) => {
-      const serialized = key.serialize(value)
-      if (blockLargeWrite && serialized.includes("QUJDRA==")) return { saved: false, reason: "QuotaExceededError" }
+      if (blockAllWrites) return { saved: false, reason: "QuotaExceededError" }
       return baseStorage.write(key, value)
     },
   }
@@ -784,8 +784,7 @@ test("row 3026: read failure or storage quota refusal clears staged pending row 
   assert.equal(shell.doc.querySelector("[data-pending-prompt]"), null, "read failure must clear staged pending row")
   assert.equal(inputOf(shell).value, "will fail read")
 
-  // 2) Storage quota failure on holdUnsentPrompt after FileReader succeeds clears staged pending row and restores draft + attachment.
-  blockLargeWrite = true
+  // 2) Full storage quota failure on holdUnsentPrompt (even text-only blocked) after FileReader succeeds clears staged pending row and restores draft + attachment.
   await act(async () => {
     area.value = "too big for localStorage"
     fireEvent.input(area)
@@ -794,6 +793,7 @@ test("row 3026: read failure or storage quota refusal clears staged pending row 
   await act(async () => { pressEnter(area) })
   await settle(2)
   assert.ok(shell.doc.querySelector("[data-pending-prompt]"), "staged row visible while reading large file")
+  blockAllWrites = true
   await act(async () => { reads[1]!.succeed("data:application/octet-stream;base64,QUJDRA==") })
   await settle(2)
   assert.equal(shell.doc.querySelector("[data-pending-prompt]"), null, "storage refusal must clear staged pending row")
@@ -870,4 +870,220 @@ test("row 3026: first-default-assistant creation while reading preserves follow-
   assert.equal(sent[0]!.prompt, "first prompt with file")
   assert.deepEqual(sent[0]!.attachments?.map(a => a.filename), ["first-file.txt"])
   assert.equal(inputOf(shell).value, "follow-up kept after assistant created", "follow-up typed after Enter must hand off to the newly created default assistant")
+})
+
+test("row 3026: accepted queued-behind-read send emits immediate continuity clear unless a newer send took over", async t => {
+  const shell = await mount(t)
+  shell.kernel.startedPromptId = "p-1"
+  const reads = installControlledFileReader(t)
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  await settle()
+
+  const events: Array<{ readonly draftId: string; readonly text: string; readonly attachments: number; readonly immediate: boolean }> = []
+  const unsub = subscribePromptDraftChanges((_principal, draftId, draft, immediate) => {
+    events.push({ draftId, text: draft.text, attachments: draft.attachments.length, immediate: immediate === true })
+  }, () => ({ text: "", attachments: [] }))
+  t.after(unsub)
+
+  const area = inputOf(shell)
+  await act(async () => {
+    fireEvent.focus(area)
+    area.value = "clear continuity after read"
+    fireEvent.input(area)
+    pasteFiles(area, [new File(["c"], "clear.txt", { type: "text/plain" })])
+  })
+  await act(async () => { pressEnter(area) })
+  events.length = 0
+
+  await act(async () => { reads[0]!.succeed("data:text/plain;base64,Yw==") })
+  await settle(4)
+
+  const clearEvent = events.find(e => e.immediate && e.text === "" && e.attachments === 0)
+  assert.ok(clearEvent, "accepted queued-behind-read send must emit immediate empty continuity clear so reload does not restore sent text")
+
+  // Second case: if a newer send already took over `sends.current`, the first send's acceptance must NOT emit an empty clear over it.
+  await act(async () => {
+    area.value = "first while reading"
+    fireEvent.input(area)
+    pasteFiles(area, [new File(["1"], "one.txt", { type: "text/plain" })])
+  })
+  await act(async () => { pressEnter(area) })
+  await act(async () => {
+    area.value = "second queued behind first"
+    fireEvent.input(area)
+    pressEnter(area)
+  })
+  events.length = 0
+  let releaseSecondSubmit!: () => void
+  const origSend = shell.kernel.send.bind(shell.kernel)
+  let submitCount = 0
+  shell.kernel.send = (async <T,>(request: Record<string, unknown>): Promise<T> => {
+    if ("SubmitPrompt" in request) {
+      submitCount += 1
+      if (submitCount === 2) await new Promise<void>(resolve => { releaseSecondSubmit = resolve })
+    }
+    return origSend<T>(request)
+  }) as FakeKernel["send"]
+
+  await act(async () => { reads[1]!.succeed("data:text/plain;base64,MQ==") })
+  await settle(4)
+  assert.equal(submitCount, 2, "second send is now in flight")
+  assert.equal(events.some(e => e.immediate && e.text === "" && e.attachments === 0), false, "first send must not emit continuity clear while second send holds sends.current")
+
+  releaseSecondSubmit()
+  await settle(4)
+  assert.equal(events.some(e => e.immediate && e.text === "" && e.attachments === 0), true, "second send emits immediate continuity clear once accepted")
+})
+
+test("row 3026: pending prompt draws the same sent file tile above text from millisecond 0 (no jump)", async t => {
+  const shell = await mount(t)
+  shell.kernel.startedPromptId = "p-1"
+  const reads = installControlledFileReader(t)
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  await settle()
+
+  const area = inputOf(shell)
+  await act(async () => {
+    fireEvent.focus(area)
+    area.value = "check tile layout"
+    fireEvent.input(area)
+    pasteFiles(area, [new File([new Uint8Array(1024 * 1024)], "report.txt", { type: "text/plain" })])
+  })
+  await act(async () => { pressEnter(area) })
+  await settle(2)
+
+  const pendingEl = shell.doc.querySelector<HTMLElement>("[data-pending-prompt]")!
+  assert.ok(pendingEl, "pending prompt renders immediately")
+  const section = pendingEl.querySelector<HTMLElement>(".freeform-user-prompt")!
+  const strip = section.querySelector<HTMLElement>('.freeform-attachment-strip[data-context="sent"]')
+  assert.ok(strip, "non-image attachment renders inside .freeform-attachment-strip[data-context='sent'] within .freeform-user-prompt")
+  const paragraph = section.querySelector("p")!
+  assert.ok(Boolean(strip.compareDocumentPosition(paragraph) & Node.DOCUMENT_POSITION_FOLLOWING), "attachment strip must stand above the prompt text")
+  assert.equal(strip.querySelector(".freeform-attachment-file")?.textContent, "TXT")
+  assert.match(strip.textContent ?? "", /report\.txt/)
+  assert.match(strip.textContent ?? "", /1\.0 MB/)
+  assert.equal(pendingEl.querySelector("small"), null, "must not draw legacy small inline filename beside text")
+  reads[0]!.succeed("data:text/plain;base64,QQ==")
+  await settle(2)
+})
+
+test("row 3026: very first Assistant prompt while reading is visible on screen from millisecond 0 before ensure resolves", async t => {
+  const kernel = new FakeKernel(id("k1"))
+  kernel.startedPromptId = "p-1"
+  let releaseEnsure!: () => void
+  const origSend = kernel.send.bind(kernel)
+  kernel.send = (async <T,>(request: Record<string, unknown>): Promise<T> => {
+    if ("Assistants" in request && (request.Assistants as { action?: string }).action === "ensure_default") {
+      await new Promise<void>(resolve => { releaseEnsure = resolve })
+    }
+    return origSend<T>(request)
+  }) as FakeKernel["send"]
+  const shell = await mount(t, { kernels: [kernel] })
+  const reads = installControlledFileReader(t)
+  await act(async () => { kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await settle(2)
+
+  const area = inputOf(shell)
+  await act(async () => {
+    fireEvent.focus(area)
+    area.value = "first ever assistant message"
+    fireEvent.input(area)
+    pasteFiles(area, [new File(["hello"], "first.txt", { type: "text/plain" })])
+  })
+  await act(async () => { pressEnter(area) })
+  await settle(1)
+
+  // Before EITHER ensure_default OR FileReader completes, the sent prompt + file tile must already be visible.
+  const visiblePending = shell.doc.querySelector<HTMLElement>("[data-pending-prompt]")
+  assert.ok(visiblePending, "very first Assistant prompt must be visible from millisecond 0 before ensure or FileReader completes")
+  assert.match(visiblePending.textContent ?? "", /first ever assistant message/)
+  assert.match(visiblePending.textContent ?? "", /first\.txt/)
+  assert.match(visiblePending.textContent ?? "", /sending…/)
+
+  // After FileReader completes, ensure_default is still in flight; the pending prompt must STAY visible until ensure resolves.
+  await act(async () => { reads[0]!.succeed("data:text/plain;base64,aGVsbG8=") })
+  await settle(4)
+  assert.ok(shell.doc.querySelector("[data-pending-prompt]"), "pending prompt stays visible while ensure_default is in flight")
+  assert.equal(submitRequests(kernel).length, 0)
+
+  releaseEnsure()
+  await settle(6)
+
+  const sent = submitRequests(kernel)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0]!.prompt, "first ever assistant message")
+  assert.deepEqual(sent[0]!.attachments?.map(a => a.filename), ["first.txt"])
+  assert.equal(shell.doc.querySelector("[data-unanchored-pending]"), null, "unanchored preview clears once accepted")
+})
+
+test("row 3026: attachment exceeding browser localStorage quota keeps text recovery and still delivers the file to the kernel", async t => {
+  const baseStorage = memoryStorage()
+  const storage: ReturnType<typeof memoryStorage> = {
+    ...baseStorage,
+    write: (key, value) => {
+      const serialized = key.serialize(value)
+      // Simulate Chromium's ~5 MB localStorage quota rejecting an oversized attachment payload while accepting plain text.
+      if (serialized.includes("T1ZFUlNJWkVE")) return { saved: false, reason: "QuotaExceededError" }
+      return baseStorage.write(key, value)
+    },
+  }
+  const kernel = new FakeKernel(id("k1"))
+  kernel.startedPromptId = "p-1"
+  const shell = await mount(t, { kernels: [kernel], storage })
+  const reads = installControlledFileReader(t)
+  await act(async () => { kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  await settle()
+
+  const area = inputOf(shell)
+  await act(async () => {
+    fireEvent.focus(area)
+    area.value = "send oversized 20mb file"
+    fireEvent.input(area)
+    pasteFiles(area, [new File(["OVERSIZED"], "archive-20mb.bin", { type: "application/octet-stream" })])
+  })
+  await act(async () => { pressEnter(area) })
+  await act(async () => { reads[0]!.succeed("data:application/octet-stream;base64,T1ZFUlNJWkVE") })
+  await settle(4)
+
+  const sent = submitRequests(kernel)
+  assert.equal(sent.length, 1, "oversized attachment exceeding localStorage quota must still send to the kernel")
+  assert.equal(sent[0]!.prompt, "send oversized 20mb file")
+  assert.deepEqual(sent[0]!.attachments?.map(a => a.filename), ["archive-20mb.bin"])
+  assert.equal(shell.navigator.prompts.failures.get().length, 0, "no bogus 'Try again' failure card when attachment only exceeded localStorage")
+})
+
+test("row 3026: synchronous submit refusal after clearing restores both attachment and visible textarea value", async t => {
+  const kernel = new FakeKernel(id("k1"))
+  const origSend = kernel.send.bind(kernel)
+  kernel.send = (async <T,>(request: Record<string, unknown>): Promise<T> => {
+    if ("SubmitPrompt" in request) {
+      throw new Error("Prompt and attachments exceed the 12 MiB relay request limit. Attach smaller files or use file.transfer.")
+    }
+    return origSend<T>(request)
+  }) as FakeKernel["send"]
+  const shell = await mount(t, { kernels: [kernel] })
+  const reads = installControlledFileReader(t)
+  await act(async () => { kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  await settle()
+
+  const area = inputOf(shell)
+  await act(async () => {
+    fireEvent.focus(area)
+    area.value = "keep this text on 12MiB refusal"
+    fireEvent.input(area)
+    pasteFiles(area, [new File(["big"], "over-limit.bin", { type: "application/octet-stream" })])
+  })
+  await act(async () => { reads[0]!.succeed("data:application/octet-stream;base64,Ymln") })
+  await settle(2)
+
+  // Press Enter after file is already read so deliver() clears textarea.value = "" and submit() rejects in the same batch.
+  await act(async () => { pressEnter(area) })
+  await settle(2)
+
+  assert.equal(inputOf(shell).value, "keep this text on 12MiB refusal", "visible uncontrolled textarea value must be restored after same-batch submit refusal")
+  assert.match(shell.doc.querySelector("[data-prompt-bar]")?.textContent ?? "", /over-limit\.bin/)
 })

@@ -6,6 +6,7 @@ import { PaneImage } from "./pane-images.js"
 import { PromptWithCode, promptHasCode } from "./room-transcript.js"
 import { memo, useEffect, useState } from "react"
 import { TurnMeta } from "./pane-turn-info.js"
+import { SentAttachmentStrip } from "./sent-attachment-strip.js"
 
 /** What the pane knows of a turn in the Room's transcript. */
 export interface ShownTurn { readonly id: string; readonly promptId?: string; readonly text: string }
@@ -111,9 +112,9 @@ function useSlow(row: PendingUserPrompt): boolean {
 
 const PendingTurn = memo(function PendingTurn({ row, starting, stopping }: { readonly row: PendingUserPrompt; readonly starting: boolean; readonly stopping: boolean }) {
   const slow = useSlow(row)
-  // The transcript's own markup for a person's prompt, so the turn that takes its place draws the same bubble.
+  // The transcript's own markup for a person's prompt (including sent file tiles above text), so the turn that takes its place draws the same bubble.
   return <article className="terminal-os-turn ap-turn live" data-pending-prompt={row.id} data-prompt-state={row.state} aria-busy="true">
-    <div className="pane-transcript-prompt"><div data-entry-key={`pending:${row.id}`}><section className="freeform-message freeform-user-prompt">{!row.attachments.length && promptHasCode(row.text) ? <PromptWithCode text={row.text.trim()} /> : <p>{row.text.trim()}</p>}</section></div>{row.attachments.filter(file => !picture(file)).map(file => <small key={file.url}>{file.filename ?? "Attachment"} </small>)}</div>
+    <div className="pane-transcript-prompt"><div data-entry-key={`pending:${row.id}`}><section className="freeform-message freeform-user-prompt"><SentAttachmentStrip attachments={row.attachments} sizes={row.attachmentSizes} />{row.text.trim() ? (!row.attachments.length && promptHasCode(row.text) ? <PromptWithCode text={row.text.trim()} /> : <p>{row.text.trim()}</p>) : null}</section></div></div>
     {/* A sent picture is drawn where and as the Room's turn draws it, so the hand-off moves nothing. */}
     {row.attachments.some(picture) ? <div className="ap-prompt-images">{row.attachments.filter(picture).map(file => <PaneImage key={file.url} src={file.contents_base64 ? `data:${file.mime};base64,${file.contents_base64}` : undefined} caption={file.filename ?? "Image"} showCaption={false} />)}</div> : null}
     <TurnMeta><span className="ap-meta-text">{pendingMeta(row, slow, starting, stopping)}</span></TurnMeta>

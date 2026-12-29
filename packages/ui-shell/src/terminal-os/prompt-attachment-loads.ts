@@ -17,6 +17,7 @@ export interface ClaimedAttachmentLoads {
   readonly waitId: number
   readonly loads: readonly { readonly id: number; readonly promise: Promise<AttachmentLoadOutcome> }[]
   readonly pendingAttachments: readonly PromptAttachment[]
+  readonly pendingAttachmentSizes: Readonly<Record<string, number>>
   readonly finish: () => void
 }
 
@@ -26,17 +27,27 @@ interface ActiveLoad {
   claimed: boolean
   settled: boolean
   readonly pendingAttachments: readonly PromptAttachment[]
+  readonly pendingAttachmentSizes: Readonly<Record<string, number>>
   readonly promise: Promise<AttachmentLoadOutcome>
   readonly resolve: (outcome: AttachmentLoadOutcome) => void
 }
 
-/** Lightweight attachment descriptors available synchronously before FileReader finishes. */
-export function pendingAttachmentsForFiles(files: readonly File[], prefix: string): readonly PromptAttachment[] {
-  return files.map((file, index) => ({
-    url: `pending-attachment://${prefix}/${index}`,
-    filename: sanitizeExternalFileName(file.name) ?? "attachment",
-    mime: file.type || "application/octet-stream",
-  }))
+/** Lightweight attachment descriptors and byte sizes available synchronously before FileReader finishes. */
+export function pendingAttachmentsForFiles(files: readonly File[], prefix: string): {
+  readonly attachments: readonly PromptAttachment[]
+  readonly sizes: Readonly<Record<string, number>>
+} {
+  const sizes: Record<string, number> = {}
+  const attachments = files.map((file, index) => {
+    const url = `pending-attachment://${prefix}/${index}`
+    sizes[url] = file.size
+    return {
+      url,
+      filename: sanitizeExternalFileName(file.name) ?? "attachment",
+      mime: file.type || "application/octet-stream",
+    }
+  })
+  return { attachments, sizes }
 }
 
 /**
@@ -49,7 +60,7 @@ export class PromptAttachmentLoads {
   private readonly loads = new Map<number, ActiveLoad>()
   private readonly waitingSends = new Map<number, { key: string }>()
 
-  start(draftKey: string, pendingAttachments: readonly PromptAttachment[] = []): AttachmentLoadHandle {
+  start(draftKey: string, pendingAttachments: readonly PromptAttachment[] = [], pendingAttachmentSizes: Readonly<Record<string, number>> = {}): AttachmentLoadHandle {
     const id = ++this.nextId
     let resolveOutcome!: (outcome: AttachmentLoadOutcome) => void
     const promise = new Promise<AttachmentLoadOutcome>(resolve => { resolveOutcome = resolve })
@@ -59,6 +70,7 @@ export class PromptAttachmentLoads {
       claimed: false,
       settled: false,
       pendingAttachments,
+      pendingAttachmentSizes,
       promise,
       resolve: outcome => {
         if (entry.settled) return
@@ -116,11 +128,13 @@ export class PromptAttachmentLoads {
   claim(draftKey: string, resolveKey: (key: string) => string): ClaimedAttachmentLoads | null {
     const matched: { readonly id: number; readonly promise: Promise<AttachmentLoadOutcome> }[] = []
     const pendingAttachments: PromptAttachment[] = []
+    const pendingAttachmentSizes: Record<string, number> = {}
     for (const entry of this.loads.values()) {
       if (!entry.settled && !entry.claimed && resolveKey(entry.key) === draftKey) {
         entry.claimed = true
         matched.push({ id: entry.id, promise: entry.promise })
         pendingAttachments.push(...entry.pendingAttachments)
+        Object.assign(pendingAttachmentSizes, entry.pendingAttachmentSizes)
       }
     }
     if (matched.length === 0) return null
@@ -130,6 +144,7 @@ export class PromptAttachmentLoads {
       waitId,
       loads: matched,
       pendingAttachments,
+      pendingAttachmentSizes,
       finish: () => { this.waitingSends.delete(waitId) },
     }
   }

@@ -44,6 +44,8 @@ export interface PendingUserPrompt {
   readonly agent: AgentRef
   readonly text: string
   readonly attachments: readonly PromptAttachment[]
+  /** Client-only byte sizes for staged attachments whose base64 contents are still being read. */
+  readonly attachmentSizes?: Readonly<Record<string, number>>
   /**
    * `accepted`: the kernel started the prompt; the row stays until the Room's transcript shows the turn (`promptId` is its turn id) or `acceptedRowLifetimeMs` passes.
    * `queued`: the kernel queued it behind the running turn; the row stays until the Room's queue lists it (`promptId` is its queue id) or `acceptedRowLifetimeMs` passes.
@@ -228,7 +230,7 @@ export interface PromptService {
    * file names stand in the transcript from Enter onward (Row 3026). Hand the returned `id` to
    * `submit` to transition it in place, or call `release` if reading or sending aborts before `submit`.
    */
-  stagePending?(agent: AgentRef, prompt: string, attachments: readonly PromptAttachment[]): { readonly id: string; readonly release: () => void } | null
+  stagePending?(agent: AgentRef, prompt: string, attachments: readonly PromptAttachment[], attachmentSizes?: Readonly<Record<string, number>>): { readonly id: string; readonly release: () => void } | null
   /** What the person's last request to each agent ran into; one entry per agent and action, until it is dismissed. */
   readonly failures: Store<readonly PromptFailure[]>
   fail(failure: PromptFailure): void
@@ -1010,11 +1012,11 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
     settingRefusals,
     dismissSettingRefusal: agent => settingRefusals.update(rows => rows.some(row => sameAgent(row.agent, agent)) ? rows.filter(row => !sameAgent(row.agent, agent)) : rows),
     pending,
-    stagePending(agent, prompt, attachments) {
+    stagePending(agent, prompt, attachments, attachmentSizes) {
       if (promptSchedule(prompt)) return null
       const localId = `prompt-${Date.now()}-${++sequence}`
       const sentAtMs = Date.now()
-      pending.update(rows => [...rows, { id: localId, agent, text: prompt, attachments, state: "waiting", sentAtMs }])
+      pending.update(rows => [...rows, { id: localId, agent, text: prompt, attachments, ...(attachmentSizes ? { attachmentSizes } : {}), state: "waiting", sentAtMs }])
       return {
         id: localId,
         release: () => { pending.update(rows => rows.some(row => row.id === localId) ? rows.filter(row => row.id !== localId) : rows) },
