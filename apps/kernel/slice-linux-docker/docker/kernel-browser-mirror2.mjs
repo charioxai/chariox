@@ -133,10 +133,20 @@ const POINTER_COSMETIC_ATTR = name =>
 const HISTORY_BYTES = 8 * 1024 * 1024;
 // GATE-bytes: sheets from this size (normalized text) are pruned to their used rules for a first paint.
 const FIRST_PAINT_SHEET = 32 * 1024;
-// At most one bulk packet (>= 32 KB on the wire: large reset, continuation chunk, deferred sheets, or
-// resource batch) stays unacknowledged in flight so background page backfill never queues ahead of
+// At most one bulk packet (>= 32 KB on the wire: large reset, continuation chunk, or deferred sheets)
+// stays unacknowledged ahead of background continuation/sheets so backfill never queues ahead of
 // user input echoes or navigations on bandwidth-limited links.
 const BULK_PACKET_BYTES = 32 * 1024;
+// Resource batches pipeline while unacked bulk bytes stay below 320 KB (at most ~2 full 256 KB
+// resource packets in flight, ~580 KB max unacked) so WAN links avoid per-packet RTT dead air
+// while viewer memory stays tightly bounded and recent user input falls back to single-bulk pacing.
+// On high-RTT / slow links (ack >= 180 ms, e.g. 150 ms / 5 Mbps), halve slice size (128 KB) and
+// pipeline threshold (160 KB -> <= ~260 KB max in flight, identical to one 256 KB packet) so
+// mid-burst clicks/DOM echoes do not suffer extra serialization delay while the pipe stays full.
+const RESOURCE_PIPELINE_BYTES = 320 * 1024;
+const SLOW_LINK_ACK_MS = 180;
+const SLOW_RESOURCE_PACKET_BYTES = 128 * 1024;
+const SLOW_RESOURCE_PIPELINE_BYTES = 160 * 1024;
 // The observer's own pattern: selectors on a link's or element's value (sheetCss).
 const VALUE_SELECTOR = { href: /\[\s*chariox-href\s*[~|^$*]?=/i, src: /\[\s*chariox-src\s*[~|^$*]?=/i };
 // A font sent as a subset is checked against the document's characters at most this often.
@@ -695,7 +705,7 @@ export class Mirror2 {
     const liveDoc = this.liveDocumentForWake(stream, expectedWorld);
     if (liveDoc === null) return false;
     if (expectedDoc && liveDoc && liveDoc !== expectedDoc) return false;
-    if (!this.bulkReady(stream) || this.inputBurst(stream) || (stream.regionWaiting ?? 0) > 0) return false;
+    if (!this.resourcesReady(stream) || this.inputBurst(stream) || (stream.regionWaiting ?? 0) > 0) return false;
     return true;
   }
   onResponseSettled(event) {
@@ -1230,7 +1240,7 @@ export class Mirror2 {
   }
   // Row 486: the page or one of its attached child frames plays a video or audio element (muted or not).
   mediaPlaying(stream, source) { return source?.media_playing === true || [...(stream.frames?.values() ?? [])].some(entry => entry.playing === true); }
-  invalidate(stream) { stream.policy = null; stream.early = null; stream.replies = null; stream.history = null; stream.historyBytes = 0; stream.resources.clear(); }
+  invalidate(stream) { stream.policy = null; stream.early = null; stream.replies = null; stream.history = null; stream.historyBytes = 0; stream.resources.clear(); stream.inflightBulk?.clear(); stream.ackTimed?.clear(); }
   cancelPostScrollRehover(stream) {
     if (stream?.hoverRefreshTimer) {
       clearTimeout(stream.hoverRefreshTimer);
@@ -1275,6 +1285,8 @@ export class Mirror2 {
     stream.pushWake?.(); stream.pushWake = null; stream.pushedDeltas = null;
     if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
     if (stream.responseWakeTimer) { clearTimeout(stream.responseWakeTimer); stream.responseWakeTimer = null; }
+    stream.inflightBulk?.clear();
+    stream.ackTimed?.clear();
     if (stream.askedFonts) this.host.browser?.responseBodies?.forgetFonts(stream.world);
     this.regions.retireStream(stream);
     stream.deflate?.close(); stream.deflate = null; this.css.release(stream.id);
@@ -1412,8 +1424,11 @@ export class Mirror2 {
     // bulk packet is acknowledged, preventing multi-packet bufferbloat ahead of navigations/echoes.
     if (command.after_sequence > 0 && command.after_sequence <= (stream.issued ?? 0)) {
       const prevAcked = stream.acked ?? 0;
+      const wasBulkBlocked = !this.bulkReady(stream);
+      const wasResBlocked = !this.resourcesReady(stream);
       stream.acked = Math.max(prevAcked, command.after_sequence);
-      if ((stream.bulkSeq ?? 0) > prevAcked && stream.acked >= stream.bulkSeq) this.wake(stream);
+      this.pruneInflightBulk(stream);
+      if ((wasBulkBlocked && this.bulkReady(stream)) || (wasResBlocked && this.resourcesReady(stream))) this.wake(stream);
     }
     // A reset credit (lost base) must not queue behind a waiting long poll.
     if (command.after_sequence === 0 || resend || command.flush) this.hurry(stream);
@@ -1741,7 +1756,7 @@ export class Mirror2 {
       this.cancelPostScrollRehover(stream);
       // Observer copy numbers start at a random value in each document.
       stream.snapshotCopy = undefined;
-      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
+      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
@@ -2013,7 +2028,7 @@ export class Mirror2 {
       const fontsAt = timestamp();
       if (!reset && !this.inputBurst(stream)) await this.refreshFonts(stream, world);
       prunedOnly = !reset && this.prunedSheetsOnly(stream, source);
-      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : this.bulkReady(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
+      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.resourcesReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : this.resourcesReady(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
       if (reset) this.host.timing?.('mirror2_fonts', fontsAt);
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
@@ -2043,7 +2058,7 @@ export class Mirror2 {
         // arrived during the await delivers pending sheets or resources immediately instead of parking.
         if (this.sheetsDue(stream)) break;
         const settledBefore = stream.responseSettledSeq ?? 0;
-        if (this.bulkReady(stream) && !this.inputBurst(stream) && !(yieldable && stream.regionWaiting > 0)) {
+        if (this.resourcesReady(stream) && !this.inputBurst(stream) && !(yieldable && stream.regionWaiting > 0)) {
           resources = await this.materialize(world, stream, null, source.loaded);
           if (resources.length) break;
           if (!retriedSettled && (stream.responseSettledSeq ?? 0) > settledBefore) { retriedSettled = true; continue; }
@@ -2062,8 +2077,8 @@ export class Mirror2 {
         if (this.empty(stream, source)) {
           await this.refreshFonts(stream, world);
           assertLiveStream();
-          resources = this.bulkReady(stream) && !this.inputBurst(stream) && !(yieldable && stream.regionWaiting > 0) ? await this.materialize(world, stream, null, more.loaded) : [];
-        } else if (this.bulkReady(stream) && !this.inputBurst(stream) && !(yieldable && stream.regionWaiting > 0) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || this.prunedSheetsOnly(stream, source))) {
+          resources = this.resourcesReady(stream) && !this.inputBurst(stream) && !(yieldable && stream.regionWaiting > 0) ? await this.materialize(world, stream, null, more.loaded) : [];
+        } else if (this.resourcesReady(stream) && !this.inputBurst(stream) && !(yieldable && stream.regionWaiting > 0) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || this.prunedSheetsOnly(stream, source))) {
           const prunedRide = this.prunedSheetsOnly(stream, source);
           resources = await this.materialize(world, stream, null, more.loaded, prunedRide);
         }
@@ -2269,7 +2284,7 @@ export class Mirror2 {
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
     // Row 1870: which copy of the page the viewer saw at which sequence, and what changed in it since.
     if (reset && stream.snapshotCopy !== undefined) stream.copies = [...(stream.copies ?? []), { sequence, copy: stream.snapshotCopy, introduced: stream.introduced, identity: stream.identity, lists: stream.lists }].slice(-3);
-    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); }
+    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); }
     stream.header = sent; stream.sentScroll = header.scroll;
     if (reset) stream.pageScroll = JSON.stringify(header.scroll);
     // A position the viewer did not set has reached it: echoes count again.
@@ -2283,7 +2298,13 @@ export class Mirror2 {
     if (!follows) this.layoutMoved(stream, tab, layoutKey);
     const wireBytes = this.remember(stream, sequence, wire, reset);
     stream.handed = false;
-    if (wireBytes >= BULK_PACKET_BYTES) stream.bulkSeq = sequence;
+    const sentAt = Date.now();
+    if (wireBytes >= BULK_PACKET_BYTES) {
+      stream.bulkSeq = sequence;
+      (stream.inflightBulk ??= new Map()).set(sequence, { bytes: wireBytes, sentAt });
+    } else if (reset) {
+      (stream.ackTimed ??= new Map()).set(sequence, sentAt);
+    }
     if (!reset && packetAffectsRegionLayout(packet.ops)) this.regions.revalidateStreamLeases?.(stream);
     mark('serialize'); this.host.timing?.('mirror2_total', started);
     return wire;
@@ -2496,8 +2517,48 @@ export class Mirror2 {
     }
     return now;
   }
-  packetBytes(stream) { return this.recentInput(stream) ? INPUT_PACKET_BYTES : RESOURCE_PACKET_BYTES; }
+  isSlowLink(stream) { return (stream.ackRttMs ?? 0) >= SLOW_LINK_ACK_MS; }
+  packetBytes(stream) { return this.recentInput(stream) ? INPUT_PACKET_BYTES : this.isSlowLink(stream) ? SLOW_RESOURCE_PACKET_BYTES : RESOURCE_PACKET_BYTES; }
+  resourcePipelineBytes(stream) { return this.isSlowLink(stream) ? SLOW_RESOURCE_PIPELINE_BYTES : RESOURCE_PIPELINE_BYTES; }
+  recordAckRtt(stream, sentAt) {
+    if (!Number.isFinite(sentAt)) return;
+    const sample = Date.now() - sentAt;
+    if (sample < 0 || sample > 5000) return;
+    stream.ackRttMs = stream.ackRttMs === undefined ? sample : Math.round(stream.ackRttMs * 0.6 + sample * 0.4);
+  }
+  pruneInflightBulk(stream) {
+    const acked = stream.acked ?? 0;
+    let latestSeq = 0;
+    let latestSentAt;
+    if (stream.ackTimed?.size) {
+      for (const [seq, sentAt] of stream.ackTimed) {
+        if (seq <= acked) {
+          stream.ackTimed.delete(seq);
+          if (seq > latestSeq) { latestSeq = seq; latestSentAt = sentAt; }
+        }
+      }
+    }
+    let total = 0;
+    if (stream.inflightBulk?.size) {
+      for (const [seq, entry] of stream.inflightBulk) {
+        const bytes = typeof entry === 'number' ? entry : entry.bytes;
+        if (seq <= acked) {
+          stream.inflightBulk.delete(seq);
+          if (typeof entry === 'object' && seq > latestSeq) { latestSeq = seq; latestSentAt = entry.sentAt; }
+        } else {
+          total += bytes;
+        }
+      }
+    }
+    if (latestSentAt !== undefined && stream.hiddenAt === undefined) this.recordAckRtt(stream, latestSentAt);
+    return total;
+  }
+  inflightBulkBytes(stream) {
+    if (stream.inflightBulk) return this.pruneInflightBulk(stream);
+    return this.bulkReady(stream) ? 0 : this.resourcePipelineBytes(stream);
+  }
   bulkReady(stream) { return (stream.bulkSeq ?? 0) <= (stream.acked ?? 0); }
+  resourcesReady(stream) { return this.recentInput(stream) ? this.bulkReady(stream) : this.inflightBulkBytes(stream) < this.resourcePipelineBytes(stream); }
   sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0 || Boolean(this.frames.hasPendingSheets?.(stream))) && !this.recentInput(stream) && this.bulkReady(stream); }
   // Pruned first-paint full copies already have every active selector on the viewer; let ready
   // fonts and in-viewport images complete handover before shipping unused full CSS rules.

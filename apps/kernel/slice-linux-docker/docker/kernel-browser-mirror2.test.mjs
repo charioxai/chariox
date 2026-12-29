@@ -2978,7 +2978,7 @@ test('discoverClosedHosts skips scanning and cloning source.nodes and source.ops
  assert.equal(closedSource.opaque, true);
 });
 
-test('large background resource batches are paced to one unacked batch in flight and wake on viewer ack', async () => {
+test('large background resource batches are byte-bounded in flight and wake on viewer ack', async () => {
  const policy = { targets: [] }, tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
  const connection = { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) };
  const world = { connection, sessionId: 'S', frame: { loaderId: 'D1' }, ref: 'm' };
@@ -3002,29 +3002,32 @@ test('large background resource batches are paced to one unacked batch in flight
  };
  let batch = 0;
  mirror.materialize = async () => {
-  if (batch >= 2) return [];
+  if (batch >= 3) return [];
   batch++;
-  return [{ key: `r${batch}`, resource_id: 'a'.repeat(64), mime_type: 'image/png', data_base64: 'A'.repeat(40 * 1024) }];
+  return [{ key: `r${batch}`, resource_id: 'a'.repeat(64), mime_type: 'image/png', data_base64: 'A'.repeat(200 * 1024) }];
  };
- // Credit 1 sends batch 1 immediately (seq 2).
+ // Credit 1 sends batch 1 immediately (seq 2, ~200 KB); credit 2 pipelines batch 2 (seq 3, ~400 KB total unacked >= 320 KB cap).
  const p1 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
  assert.equal(p1.sequence, 2);
  assert.equal(p1.resources.length, 1);
  assert.equal(stream.bulkSeq, 2);
-
- // Credit 2 arrives before seq 2 is acked: must wait instead of stacking batch 2 into the pipe.
- let p2Done = false;
- const p2Promise = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope').then(p => { p2Done = true; return p; });
- await new Promise(resolve => setTimeout(resolve, 40));
- assert.equal(p2Done, false, 'batch 2 must wait while batch 1 is unacked');
-
- // Credit 3 arrives acknowledging seq 2: wakes credit 2 immediately to deliver batch 2.
- const p3Promise = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
- const p2 = await p2Promise;
+ const p2 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
  assert.equal(p2.sequence, 3);
- assert.equal(p2.resources.length, 1);
  assert.equal(p2.resources[0].key, 'r2');
- await p3Promise;
+
+ // Credit 3 arrives while ~400 KB is unacked: must wait instead of stacking unbounded batches into the pipe.
+ let p3Done = false;
+ const p3Promise = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope').then(p => { p3Done = true; return p; });
+ await new Promise(resolve => setTimeout(resolve, 40));
+ assert.equal(p3Done, false, 'batch 3 must wait while unacked bytes exceed pipeline cap');
+
+ // Credit 4 arrives acknowledging seq 2: drops unacked bytes below cap and wakes credit 3 immediately to deliver batch 3.
+ const p4Promise = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
+ const p3 = await p3Promise;
+ assert.equal(p3.sequence, 4);
+ assert.equal(p3.resources.length, 1);
+ assert.equal(p3.resources[0].key, 'r3');
+ await p4Promise;
 });
 
 test('deferred sheets ship ahead of continuation and large packets pace next bulk chunk until viewer ack', async () => {
