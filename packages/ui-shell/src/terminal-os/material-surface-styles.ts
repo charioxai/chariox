@@ -5,14 +5,15 @@
 const host = ".terminal-os[data-look]"
 const shell = ".terminal-os[data-look] .shell"
 const lockedCall = ".terminal-os[data-look] > dialog.call-layer"
-const overlays = ':is(dialog,[role="dialog"],[role="menu"],[role="listbox"],[role="tooltip"],.toast,.provider-menu,.app-popup,.sub-agents-popup,.desk-arrangement-popover,.phone-model-sheet,.phone-room-menu,.incoming-call-banner-wrap > :where(.center-card))'
+const dialogs = ':is(dialog,[role="dialog"],.app-popup)'
+const overlays = ':is([role="menu"],[role="listbox"],[role="tooltip"],.toast,.provider-menu,.sub-agents-popup,.desk-arrangement-popover,.phone-model-sheet,.phone-room-menu,.incoming-call-banner-wrap > :where(.center-card))'
 const cards = ':is(.theme-card,.desk-card,.desk-card-preview,.phone-card-preview,.phone-model-sheet-card,.window-card,.phone-card,.app-view-agent-turn,.room-history-card,.files-viewer-card,.app-folder-grant-card,.agent-work-item,.settings-account-output,.settings-notif-card,.work-choice:not(:where(.primary)),.messages-rule-card,.messages-contact-list,.phone-transcript,.center-card,.center-talk,.center-preview,.center-example,.store-card,.store-detail-section)'
 const controls = ':is(.ui-input,.ui-select,.ui-textarea,.window-action,.window-tab-action,.app-view-footer-btn,.phone-sheet-controls,button.secondary-button,button.primary-button,.button-secondary,.button-danger,.button-success,.button-inverted,.work-choice:where(.primary),.button-ghost,.view-tab,.center-filter-pill,.kernel-browser-tab,.kernel-browser-omnibox,.kernel-browser-tool,.phone-switch-desk,.phone-switcher-start,.phone-key,.phone-control-btn,.phone-tab,.phone-search,.messages-input,.messages-btn,.person-call-control,.person-call-banner-collapse,.incoming-call-audio-btn,.store-machine-trigger)'
 
 /** Row 1363: a film below the page shows only where the page has exactly one colour. A soft shadow changes that colour and
  * would leave a black edge beside the menu until the page shows its own pictures again. */
 const filmBelow = `
-:root[data-chariox-film-below] .terminal-os.terminal-os.terminal-os :is(${overlays},.notification-banner,.live-call-panel,.person-call-banner,.center-card,.session-flyout-panel,[data-phone-sheet]) { box-shadow: none !important; }
+:root[data-chariox-film-below] .terminal-os.terminal-os.terminal-os :is(${dialogs},${overlays},.notification-banner,.live-call-panel,.person-call-banner,.center-card,.session-flyout-panel,[data-phone-sheet]) { box-shadow: none !important; }
 `
 
 export const materialSurfaces = filmBelow + `
@@ -30,6 +31,18 @@ ${shell} :is(.provider-menu,.session-flyout-panel)[data-phone-sheet] {
   border-color: var(--edge);
   box-shadow: var(--lift) !important;
   backdrop-filter: var(--frost);
+}
+/* Row 2989: dialogs stay 100% opaque at rest in every theme and viewport so underlying text never shines through. */
+${shell} ${dialogs},
+${host} dialog.ds-modal {
+  border-radius: var(--pane-curve);
+  corner-shape: var(--cut, round);
+  background: var(--tint, var(--panel));
+  color: var(--ink);
+  border-color: var(--edge);
+  box-shadow: var(--lift) !important;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 /* A menu that holds a second list beside it must not blur by itself: a filter makes it the frame its fixed list is placed in and cut off by.
    A layer behind its rows blurs instead, and draws the bright line at the top, which it would blur away otherwise. */
