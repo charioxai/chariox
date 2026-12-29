@@ -176,8 +176,57 @@ impl FolderSyncService {
 
     pub fn register_joined_sync(
         self: &Arc<Self>,
-        record: FolderSyncRecord,
+        mut record: FolderSyncRecord,
     ) -> Result<FolderSyncSummary, String> {
+        let bridge = self.require_bridge()?;
+        let machine = bridge.machine();
+        let canonical = validate_sync_root(&record.local_path, machine.guard(), true)?;
+        let canonical_str = canonical.to_string_lossy().into_owned();
+        let existing = self
+            .slots
+            .lock()
+            .expect("sync slots")
+            .get(&record.sync_id)
+            .cloned();
+        if let Some(slot) = existing {
+            let merged_summary = {
+                let mut rec = slot.record.lock().expect("sync record");
+                let preserves_other_peer = rec.local_path == canonical_str
+                    && rec.peers.iter().any(|existing_peer| {
+                        !record
+                            .peers
+                            .iter()
+                            .any(|incoming| incoming.kernel_id == existing_peer.kernel_id)
+                    });
+                if preserves_other_peer {
+                    for incoming in std::mem::take(&mut record.peers) {
+                        if let Some(peer) = rec
+                            .peers
+                            .iter_mut()
+                            .find(|peer| peer.kernel_id == incoming.kernel_id)
+                        {
+                            peer.machine = incoming.machine;
+                            peer.remote_path = incoming.remote_path;
+                            peer.state = FolderSyncState::Syncing;
+                            peer.error = None;
+                            peer.baseline.clear();
+                        } else {
+                            rec.peers.push(incoming);
+                        }
+                    }
+                    rec.paused = false;
+                    self.persist(&rec)?;
+                    Some(rec.summary())
+                } else {
+                    None
+                }
+            };
+            if let Some(summary) = merged_summary {
+                slot.creator_ready.notify_one();
+                slot.notify.notify_one();
+                return Ok(summary);
+            }
+        }
         self.register(record, true, true)
     }
 
@@ -304,7 +353,7 @@ impl FolderSyncService {
 
         let local_machine = bridge.local_machine_name();
         let mut reenrolled: Vec<(String, String, String)> = Vec::with_capacity(stopped_peers.len());
-        let mut join_error: Option<String> = None;
+        let mut failed_peers: Vec<(String, String)> = Vec::new();
         for (peer_kernel_id, peer_machine, remote_path) in stopped_peers {
             let reply = bridge
                 .send_peer_request(
@@ -330,42 +379,68 @@ impl FolderSyncService {
                     reenrolled.push((peer_kernel_id, machine_name, joined_path));
                 }
                 Ok(RelayPeerResponse::FileRefused { reason }) => {
-                    join_error = Some(format!("`{peer_machine}` refused folder sync: {reason}"));
-                    break;
+                    failed_peers.push((
+                        peer_kernel_id,
+                        format!("`{peer_machine}` refused folder sync: {reason}"),
+                    ));
                 }
                 Ok(_) => {
-                    join_error = Some(format!(
-                        "`{peer_machine}` answered with an unexpected folder sync response"
+                    failed_peers.push((
+                        peer_kernel_id,
+                        format!(
+                            "`{peer_machine}` answered with an unexpected folder sync response"
+                        ),
                     ));
-                    break;
                 }
                 Err(err) => {
-                    join_error = Some(format!("could not reach `{peer_machine}`: {err}"));
-                    break;
+                    failed_peers.push((
+                        peer_kernel_id,
+                        format!("could not reach `{peer_machine}`: {err}"),
+                    ));
                 }
             }
         }
 
-        if let Some(err) = join_error {
-            if !reenrolled.is_empty() {
-                let mut rec = slot.record.lock().expect("sync record");
-                for (peer_kernel_id, machine_name, joined_path) in reenrolled {
-                    if let Some(peer) = rec
-                        .peers
-                        .iter_mut()
-                        .find(|peer| peer.kernel_id == peer_kernel_id)
-                    {
-                        peer.machine = machine_name;
-                        peer.remote_path = joined_path;
-                        peer.state = FolderSyncState::Syncing;
-                        peer.error = None;
-                        peer.baseline.clear();
-                    }
+        if let Some((_, first_err)) = failed_peers.first().cloned() {
+            let mut rec = slot.record.lock().expect("sync record");
+            for (peer_kernel_id, machine_name, joined_path) in &reenrolled {
+                if let Some(peer) = rec
+                    .peers
+                    .iter_mut()
+                    .find(|peer| peer.kernel_id == *peer_kernel_id)
+                {
+                    peer.machine = machine_name.clone();
+                    peer.remote_path = joined_path.clone();
+                    peer.state = FolderSyncState::Syncing;
+                    peer.error = None;
+                    peer.baseline.clear();
                 }
-                let _ = self.persist(&rec);
+            }
+            for (peer_kernel_id, peer_err) in &failed_peers {
+                if let Some(peer) = rec
+                    .peers
+                    .iter_mut()
+                    .find(|peer| peer.kernel_id == *peer_kernel_id)
+                {
+                    peer.state = FolderSyncState::Paused;
+                    peer.error = Some(peer_err.clone());
+                }
+            }
+            let any_active = rec
+                .peers
+                .iter()
+                .any(|peer| peer.state != FolderSyncState::Paused);
+            if any_active {
+                // At least one peer is back online and syncing; unpause the group so the
+                // worker reconciles restored peers while failed peers remain Paused with errors.
+                rec.paused = false;
+            }
+            let _ = self.persist(&rec);
+            drop(rec);
+            if any_active {
                 slot.notify.notify_one();
             }
-            return Err(err);
+            return Err(first_err);
         }
 
         let summary = {
