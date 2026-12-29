@@ -382,6 +382,10 @@ const SENSITIVE_AUTOCOMPLETE_TOKENS = new Set([
 const SENSITIVE_FIELD_NAME_RE = /(?:pass(?:word|wd|phrase|code)|secret|csrf|xsrf|totp|cvv|cvc|csc|iban|mnemonic|card[-_ ]?num|credit[-_ ]?card|api[-_ ]?key|private[-_ ]?key|seed[-_ ]?phrase|recovery[-_ ]?code|(?:^|[^a-z])(?:pwd|token|otp|2fa|mfa|pin|ssn)(?:$|[^a-z])|(?:^|[^a-z])(?:otp|pin|pwd|ssn|cvv|cvc)(?=[A-Z]))/i;
 const SENSITIVE_CAMEL_RE = /(?:^|[a-z])(?:Password|Passwd|Passphrase|Passcode|Secret|Token|Otp|Totp|Pin|Cvv|Cvc|Csc|Ssn|Iban|CardNum|CreditCard|ApiKey|PrivateKey|SeedPhrase|RecoveryCode)(?:$|[A-Z0-9_ -])/;
 
+export function isTransientDraftPageUrl(rawUrl) {
+  return typeof rawUrl !== "string" || !rawUrl || rawUrl === "about:blank" || rawUrl.startsWith("chrome-error://");
+}
+
 export function normalizeDraftUrl(raw, protectedValues = []) {
   const clean = sanitizedHistoryUrl(raw, protectedValues);
   if (!clean) return null;
@@ -648,7 +652,7 @@ export class TabFormDraftRegistry {
 
   noteLiveTab(tabId, url, documentId = null) {
     const entry = this.tabs.get(tabId);
-    if (!entry || typeof url !== "string" || !url || url === "about:blank") return false;
+    if (!entry || isTransientDraftPageUrl(url)) return false;
     const normalized = normalizeDraftUrl(url);
     if (!normalized || normalized !== entry.url) {
       this.tabs.delete(tabId);
