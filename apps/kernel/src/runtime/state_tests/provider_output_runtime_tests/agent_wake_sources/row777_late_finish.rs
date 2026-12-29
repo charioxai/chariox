@@ -265,6 +265,12 @@ async fn row777_late_notice_adds_one_plain_age_line_and_joins_row1892_without_du
         let now = crate::session::unix_epoch_ms();
         let five_min_ago = now.saturating_sub(5 * 60_000);
         let task = f.begin(&f.prompt_id);
+        // Clear the fixture's active prompt before recording the backdated settlement, because
+        // `complete_local_prompt_without_advance` appends a settlement stamped with `unix_epoch_ms()`.
+        f.runtime
+            .owned
+            .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+            .unwrap();
         record_settled_answer(&f, &task.prompt_id, "Solo delayed answer.", five_min_ago);
         f.end_turn(&task.prompt_id).await;
         let event = wait_for_child_finished(&f, &task.task_id).await;
@@ -300,6 +306,10 @@ async fn row777_late_notice_adds_one_plain_age_line_and_joins_row1892_without_du
         assert_eq!(f.task(&older_parked.task_id).state, ExecutionState::Waiting);
 
         let delayed = f.begin(&f.prompt_id);
+        f.runtime
+            .owned
+            .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+            .unwrap();
         record_settled_answer(
             &f,
             &delayed.prompt_id,
@@ -330,7 +340,6 @@ async fn row777_late_notice_adds_one_plain_age_line_and_joins_row1892_without_du
         let now = crate::session::unix_epoch_ms();
         let twelve_min_ago = now.saturating_sub(12 * 60_000);
         let first = f.begin(&f.prompt_id);
-        record_settled_answer(&f, &first.prompt_id, "Started long build.", twelve_min_ago);
         let mut wake = f.wake(&first, "long");
         wake.kind = "process".into();
         wake.label = "long build".into();
@@ -353,6 +362,7 @@ async fn row777_late_notice_adds_one_plain_age_line_and_joins_row1892_without_du
             .owned
             .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
             .unwrap();
+        record_settled_answer(&f, &first.prompt_id, "Started long build.", twelve_min_ago);
 
         let second = f.begin("turn-second");
         let mut short_wake = f.wake(&second, "short");
@@ -403,13 +413,13 @@ async fn row777_two_tasks_finishing_in_opposite_order_both_tell_parent() {
 
     // Task 1 starts first and waits on its wake.
     let first = f.begin(&f.prompt_id);
-    record_settled_answer(&f, &first.prompt_id, "First task waiting.", two_min_ago);
     let wake = f.arm(&first, "wake-first").unwrap();
     f.wait_on(&first, &wake.registration_id);
     f.runtime
         .owned
         .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
         .unwrap();
+    record_settled_answer(&f, &first.prompt_id, "First task waiting.", two_min_ago);
 
     // Task 2 starts later and finishes FIRST.
     let second = f.begin("second-turn");
