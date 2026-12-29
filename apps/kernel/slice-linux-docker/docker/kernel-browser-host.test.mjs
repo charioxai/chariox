@@ -11453,3 +11453,337 @@ test("passive state_wait read after freezing does not wake frozen tab or evaluat
   assert.equal(explicit.ok, true);
   assert.deepEqual(states(), ["frozen", "active"], "explicit op:state still wakes the frozen tab");
 }, { shownIdleMs: 50 }));
+
+test("Row 1484: non-readOnly reconcile, header.update, and snapshotTabFormDrafts keep frozen background tabs asleep", () => using(async ({ host, sent }) => {
+  const bg = await host.request({ op: "open", url: "https://bg.example/frozen-reconcile" });
+  const fg = await host.request({ op: "open", url: "https://fg.example/active" });
+  const bgTab = host.tabs.get(bg.tab_id);
+  const bgTarget = bgTab.target_id;
+  const fgTarget = host.tabs.get(fg.tab_id).target_id;
+  host.activeTarget = fgTarget;
+
+  const fgStream = { id: "m-fg", tab_id: fg.tab_id, hiddenAt: undefined, left: false, phone: true };
+  host.mirror.streams.set(fgStream.id, fgStream);
+  host.noteMirrorViewer(bg.tab_id, true);
+  host.noteTabUnwatched(bg.tab_id);
+
+  await new Promise(resolve => setTimeout(resolve, 80));
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has(bgTarget), true, "background tab freezes while foreground is watched");
+  assert.equal(host.frozenTargets.has(fgTarget), false, "watched foreground tab stays active");
+
+  const reconcileOpts = [];
+  const origReconcile = host.browser.reconcile.bind(host.browser);
+  host.browser.reconcile = async (viewport, options) => {
+    reconcileOpts.push(options);
+    return origReconcile(viewport, options);
+  };
+  let faviconPolls = 0;
+  const origTabGroups = host.tabGroups;
+  host.tabGroups = {
+    ...(origTabGroups ?? {}),
+    favicon: async targetId => {
+      if (targetId === bgTarget) faviconPolls++;
+      return origTabGroups?.favicon?.(targetId) ?? null;
+    },
+  };
+  host.header.invalidate(bg.tab_id);
+  const sentBefore = sent.length;
+
+  // Non-readOnly reconcile (as triggered by foreground clicks, navigations, opens, and closes) must still pass frozenTargetIds.
+  await host.reconcile();
+  assert.equal(reconcileOpts.at(-1)?.frozenTargetIds?.has(bgTarget), true, "non-readOnly reconcile passes frozenTargetIds");
+  assert.equal(host.frozenTargets.has(bgTarget), true, "frozen background tab stays frozen across non-readOnly reconcile");
+
+  // Header refresh and form-draft snapshot must not poke the frozen background renderer via CDP or favicon polling.
+  host.header.update([...host.tabs.values()], fg.tab_id, host.browser, host.tabGroups);
+  await host.snapshotTabFormDrafts();
+  const bgCalls = sent.slice(sentBefore).filter(call => call.session === `session-${bgTarget}`);
+  assert.deepEqual(
+    bgCalls.filter(call => call.method === "Runtime.evaluate" || call.method === "Page.getNavigationHistory"),
+    [],
+    "frozen background tab must not receive Runtime.evaluate or Page.getNavigationHistory while asleep",
+  );
+  assert.equal(faviconPolls, 0, "frozen background tab must not be polled for favicon while asleep");
+
+  host.tabGroups = origTabGroups;
+  host.mirror.streams.delete(fgStream.id);
+}, { shownIdleMs: 120_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 30_000, phoneShownIdleMs: 40, phoneUnwatchedMediaPauseMs: 15, phoneBackgroundFreezeMs: 40 }));
+
+test("Row 1484: background-tab ops and host housekeeping do not wake an unwatched frozen activeTarget or extend usedAt", () => using(async ({ host, sent }) => {
+  const activeOpen = await host.request({ op: "open", url: "https://phone.example/home-frozen" });
+  const bgOpen = await host.request({ op: "open", url: "https://agent.example/bg-work" });
+  const activeTarget = host.tabs.get(activeOpen.tab_id).target_id;
+  const bgTarget = host.tabs.get(bgOpen.tab_id).target_id;
+  host.activeTarget = activeTarget;
+  host.noteMirrorViewer(activeOpen.tab_id, true);
+  host.noteTabUnwatched(activeOpen.tab_id);
+
+  await new Promise(resolve => setTimeout(resolve, 80));
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has(activeTarget), true, "unwatched activeTarget freezes");
+  const usedBefore = host.usedAt;
+  const activeStatesBefore = sent.filter(c => c.method === "Page.setWebLifecycleState" && c.session === `session-${activeTarget}`).map(c => c.params.state);
+  assert.deepEqual(activeStatesBefore, ["frozen"]);
+
+  // 1. Host housekeeping (host.protect, signed_in_sites) must not wake activeTarget or extend usedAt.
+  const prot = await host.handle({ id: 801, method: "host.protect", params: { values: [], targets: [], unknown: false } });
+  assert.equal(prot.ok, true);
+  assert.equal(host.frozenTargets.has(activeTarget), true, "host.protect keeps unwatched activeTarget frozen");
+  assert.equal(host.usedAt, usedBefore, "host.protect does not extend usedAt");
+
+  // 2. Agent opening a background tab must not wake activeTarget or extend usedAt.
+  const bgAgentOpen = await host.handle({
+    id: 802,
+    method: "host.browser",
+    params: { op: "open", url: "https://agent.example/bg-2", _agent_input: true, observed_by: "agent:bg" },
+  });
+  assert.equal(bgAgentOpen.ok, true);
+  assert.equal(host.frozenTargets.has(activeTarget), true, "background agent open keeps unwatched activeTarget frozen");
+  assert.equal(host.usedAt, usedBefore, "background agent open does not extend usedAt");
+
+  // 3. Operation targeting another tab (e.g. closing bgOpen) wakes only that tab, never activeTarget.
+  const closeBg = await host.handle({
+    id: 803,
+    method: "host.browser",
+    params: { op: "close", tab_id: bgOpen.tab_id, generation: host.generation },
+  });
+  assert.equal(closeBg.ok, true);
+  assert.equal(host.frozenTargets.has(activeTarget), true, "closing another tab keeps unwatched activeTarget frozen");
+  assert.equal(host.usedAt, usedBefore, "closing another tab does not extend usedAt");
+
+  const activeStatesAfter = sent.filter(c => c.method === "Page.setWebLifecycleState" && c.session === `session-${activeTarget}`).map(c => c.params.state);
+  assert.deepEqual(activeStatesAfter, ["frozen"], "unwatched activeTarget never received Page.setWebLifecycleState(active)");
+  assert.equal(host.frozenTargets.has(bgTarget), false);
+}, { shownIdleMs: 120_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 30_000, phoneShownIdleMs: 40, phoneUnwatchedMediaPauseMs: 15, phoneBackgroundFreezeMs: 40 }));
+
+test("Row 1484: newly discovered background tab from phone-viewed opener inherits phone limits and freezes promptly while computer/agent tabs keep main limits", () => using(async ({ host, pages }) => {
+  const phoneOpener = await host.request({ op: "open", url: "https://phone.example/feed" });
+  const computerOpener = await host.request({ op: "open", url: "https://desktop.example/docs" });
+  const phoneOpenerTarget = host.tabs.get(phoneOpener.tab_id).target_id;
+  const computerOpenerTarget = host.tabs.get(computerOpener.tab_id).target_id;
+  host.activeTarget = phoneOpenerTarget;
+  const fgStream = { id: "m-phone-opener", tab_id: phoneOpener.tab_id, hiddenAt: undefined, left: false, phone: true };
+  host.mirror.streams.set(fgStream.id, fgStream);
+  host.noteMirrorViewer(phoneOpener.tab_id, true);
+  host.noteMirrorViewer(computerOpener.tab_id, false);
+
+  // Page opens two background tabs (one from the phone-viewed tab, one from the computer-viewed tab).
+  pages.set("bg-from-phone", { url: "https://news.example/article", opener_target_id: phoneOpenerTarget });
+  pages.set("bg-from-computer", { url: "https://docs.example/ref", opener_target_id: computerOpenerTarget });
+  await host.reconcile();
+
+  const phoneChild = [...host.tabs.values()].find(tab => tab.target_id === "bg-from-phone");
+  const computerChild = [...host.tabs.values()].find(tab => tab.target_id === "bg-from-computer");
+  assert.ok(phoneChild && computerChild, "both newly discovered background tabs are registered");
+  assert.equal(host.isTabLastViewedByPhone(phoneChild.tab_id), true, "background tab opened by phone-viewed opener inherits phone viewer limits");
+  assert.equal(host.tabUnwatchedAt.has(phoneChild.tab_id), true, "newly discovered background tab stamps tabUnwatchedAt immediately");
+  assert.equal(host.isTabLastViewedByPhone(computerChild.tab_id), false, "background tab opened by computer-viewed opener keeps main limits");
+
+  await new Promise(resolve => setTimeout(resolve, 80));
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has("bg-from-phone"), true, "phone-opened background tab freezes after short phoneBackgroundFreezeMs");
+  assert.equal(host.frozenTargets.has("bg-from-computer"), false, "computer-opened background tab waits for full backgroundFreezeMs");
+  assert.equal(host.frozenTargets.has(phoneOpenerTarget), false, "watched phone foreground tab stays active");
+
+  host.mirror.streams.delete(fgStream.id);
+}, { shownIdleMs: 120_000, unwatchedMediaPauseMs: 5_000, backgroundFreezeMs: 30_000, phoneShownIdleMs: 40, phoneUnwatchedMediaPauseMs: 15, phoneBackgroundFreezeMs: 40 }));
+
+test("Row 1484: phone-opened background tab that starts audio or live MediaStream after the early 250 ms check stays unfrozen at freeze time", () => using(async ({ host, pages }) => {
+  const phoneOpener = await host.request({ op: "open", url: "https://phone.example/home" });
+  const phoneOpenerTarget = host.tabs.get(phoneOpener.tab_id).target_id;
+  host.activeTarget = phoneOpenerTarget;
+  const fgStream = { id: "m-phone-media-race", tab_id: phoneOpener.tab_id, hiddenAt: undefined, left: false, phone: true };
+  host.mirror.streams.set(fgStream.id, fgStream);
+  host.noteMirrorViewer(phoneOpener.tab_id, true);
+
+  pages.set("bg-music", { url: "https://radio.example/stream", opener_target_id: phoneOpenerTarget });
+  pages.set("bg-call", { url: "https://meet.example/call", opener_target_id: phoneOpenerTarget });
+  await host.reconcile();
+  const musicTab = [...host.tabs.values()].find(tab => tab.target_id === "bg-music");
+  const callTab = [...host.tabs.values()].find(tab => tab.target_id === "bg-call");
+  assert.ok(musicTab && callTab);
+
+  // At the early unwatched media check (250 ms in prod, 15 ms here), both tabs are still loading/connecting:
+  // pauseMedia reports no audio and no liveStream yet, caching both in mediaCheckedTargets.
+  let musicStarted = false;
+  let callStarted = false;
+  const origPauseMedia = host.pauseMedia.bind(host);
+  host.pauseMedia = async (targetId, connection, sessionId) => {
+    if (targetId === "bg-music") {
+      return { pausedCount: 0, pausedAudibleCount: 0, audioPlaying: musicStarted ? 1 : 0, liveStreamPlaying: 0, timedOut: false };
+    }
+    if (targetId === "bg-call") {
+      return { pausedCount: 0, pausedAudibleCount: 0, audioPlaying: 0, liveStreamPlaying: callStarted ? 1 : 0, timedOut: false };
+    }
+    return origPauseMedia(targetId, connection, sessionId);
+  };
+  const origTabGroups = host.tabGroups;
+  host.tabGroups = { audibleTargets: async () => (musicStarted ? ["bg-music"] : []) };
+
+  await new Promise(resolve => setTimeout(resolve, 25));
+  await host.pauseUnwatchedMedia();
+  assert.equal(host.mediaCheckedTargets.has("bg-music"), true, "early check cached bg-music");
+  assert.equal(host.mediaCheckedTargets.has("bg-call"), true, "early check cached bg-call");
+  assert.equal(host.mediaPausedTargets.has("bg-music"), false);
+  assert.equal(host.mediaPausedTargets.has("bg-call"), false);
+
+  // Between the early media check and the background freeze deadline, music and the WebRTC call start
+  // with NO intervening reconcile() (so tab.audible stays false on both).
+  musicStarted = true;
+  callStarted = true;
+  assert.equal(musicTab.audible, false);
+  assert.equal(callTab.audible, false);
+
+  await new Promise(resolve => setTimeout(resolve, 45));
+  await host.freezeIdleBackground();
+  assert.equal(host.frozenTargets.has("bg-music"), false, "background music tab started after early check must stay unfrozen");
+  assert.equal(host.audioPlayingTargets.has("bg-music"), true, "bg-music is marked audio-playing before freeze");
+  assert.equal(musicTab.audible, true, "bg-music refreshed tab.audible from native audibleTargets before freeze");
+  assert.equal(host.frozenTargets.has("bg-call"), false, "WebRTC call tab (liveStreamPlaying > 0, audible=false) must stay unfrozen");
+  assert.equal(host.audioPlayingTargets.has("bg-call"), true, "bg-call is marked audio-playing before freeze");
+
+  host.tabGroups = origTabGroups;
+  host.mirror.streams.delete(fgStream.id);
+}, { shownIdleMs: 120_000, unwatchedMediaPauseMs: 5_000, backgroundFreezeMs: 30_000, phoneShownIdleMs: 60, phoneUnwatchedMediaPauseMs: 15, phoneBackgroundFreezeMs: 60 }));
+
+test("Row 1484: background film (<video> with sound, e.g. YouTube) keeps playing on phone while a silent background tab freezes", () => using(async ({ host, connection, pages }) => {
+  const playedRanges = (start, end) => ({ length: 1, start: () => start, end: () => end });
+  const fg = await host.request({ op: "open", url: "https://phone.example/reading" });
+  const fgTarget = host.tabs.get(fg.tab_id).target_id;
+  const film = await host.request({ op: "open", url: "https://video.example/watch?v=sound" });
+  const filmTarget = host.tabs.get(film.tab_id).target_id;
+  const silent = await host.request({ op: "open", url: "https://feed.example/muted-loop" });
+  const silentTarget = host.tabs.get(silent.tab_id).target_id;
+  host.activeTarget = fgTarget;
+
+  const fgStream = { id: "m-fg-film", tab_id: fg.tab_id, hiddenAt: undefined, left: false, phone: true };
+  host.mirror.streams.set(fgStream.id, fgStream);
+  host.noteMirrorViewer(fg.tab_id, true);
+  host.noteMirrorViewer(film.tab_id, true);
+  host.noteMirrorViewer(silent.tab_id, true);
+
+  // Also open a new background film tab from the watched phone tab whose playback starts AFTER the early 250 ms check.
+  pages.set("bg-late-film", { url: "https://video.example/watch?v=late-sound", opener_target_id: fgTarget });
+  await host.reconcile();
+  const lateFilmTab = [...host.tabs.values()].find(tab => tab.target_id === "bg-late-film");
+  assert.ok(lateFilmTab, "background film tab opened from phone tab is discovered");
+
+  const filmPage = await makeVideoPage([
+    { paused: false, muted: false, volume: 1, currentTime: 12, played: playedRanges(0, 12), webkitAudioDecodedByteCount: 65_536, webkitDecodedFrameCount: 300 },
+  ]);
+  const lateFilmPage = await makeVideoPage([
+    { paused: true, muted: false, volume: 1, currentTime: 0, played: playedRanges(0, 0), webkitAudioDecodedByteCount: 0, webkitDecodedFrameCount: 0 },
+  ]);
+  const silentPage = await makeVideoPage([
+    { paused: false, muted: true, volume: 1, currentTime: 4, played: playedRanges(0, 4), webkitAudioDecodedByteCount: 0, webkitDecodedFrameCount: 90 },
+  ]);
+  const videoPages = new Map([
+    [`session-${filmTarget}`, filmPage],
+    ["session-bg-late-film", lateFilmPage],
+    [`session-${silentTarget}`, silentPage],
+  ]);
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    const page = videoPages.get(sessionId);
+    if (page && method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      return { result: { value: page.evalExpr(params.expression) } };
+    }
+    return origSend(method, params, sessionId);
+  };
+  const origTabGroups = host.tabGroups;
+  let latePlaying = false;
+  host.tabGroups = { audibleTargets: async () => (latePlaying ? [filmTarget, "bg-late-film"] : [filmTarget]) };
+
+  host.noteTabUnwatched(film.tab_id);
+  host.noteTabUnwatched(silent.tab_id);
+
+  // Early media check: silent muted video pauses and freezes; already-playing film with sound keeps playing; late film has not started yet.
+  await new Promise(resolve => setTimeout(resolve, 25));
+  await host.pauseUnwatchedMedia();
+  assert.equal(filmPage.videos[0].paused, false, "background film with sound must not be paused");
+  assert.equal(host.frozenTargets.has(filmTarget), false, "background film with sound must stay unfrozen");
+  assert.equal(silentPage.videos[0].paused, true, "silent muted background video pauses");
+  assert.equal(host.frozenTargets.has(silentTarget), true, "silent background tab freezes");
+
+  // Before the background freeze deadline, the late-starting background film begins playing with sound.
+  lateFilmPage.videos[0].paused = false;
+  lateFilmPage.videos[0].currentTime = 3;
+  lateFilmPage.videos[0].played = playedRanges(0, 3);
+  lateFilmPage.videos[0].webkitAudioDecodedByteCount = 16_384;
+  lateFilmPage.videos[0].webkitDecodedFrameCount = 75;
+  latePlaying = true;
+
+  await new Promise(resolve => setTimeout(resolve, 55));
+  await host.freezeIdleShown();
+
+  assert.equal(filmPage.videos[0].paused, false, "background film with sound still playing after freezeIdleShown");
+  assert.equal(host.frozenTargets.has(filmTarget), false, "background film with sound stays unfrozen after freezeIdleShown");
+  assert.equal(host.audioPlayingTargets.has(filmTarget), true, "background film with sound tracked as audioPlaying");
+  assert.equal(lateFilmPage.videos[0].paused, false, "late-starting background film with sound must not be paused at freeze time");
+  assert.equal(host.frozenTargets.has("bg-late-film"), false, "late-starting background film with sound stays unfrozen");
+  assert.equal(host.audioPlayingTargets.has("bg-late-film"), true, "late-starting background film tracked as audioPlaying");
+  assert.equal(host.frozenTargets.has(silentTarget), true, "silent background tab stays frozen");
+
+  host.tabGroups = origTabGroups;
+  connection.send = origSend;
+  host.mirror.streams.delete(fgStream.id);
+}, { shownIdleMs: 120_000, unwatchedMediaPauseMs: 5_000, backgroundFreezeMs: 30_000, phoneShownIdleMs: 60, phoneUnwatchedMediaPauseMs: 15, phoneBackgroundFreezeMs: 60 }));
+
+test("Row 1484: show_tab and _bring_to_front navigate on a background tab renew usedAt so the newly active tab is not immediately re-frozen", () => using(async ({ host, connection }) => {
+  const tabA = await host.request({ op: "open", url: "https://example.com/a" });
+  const targetA = host.tabs.get(tabA.tab_id).target_id;
+  const tabB = await host.request({ op: "open", url: "https://example.com/b" });
+  const targetB = host.tabs.get(tabB.tab_id).target_id;
+  host.activeTarget = targetA;
+  host.frozenTargets.set(targetA, { connection, sessionId: `session-${targetA}`, targetId: targetA });
+  host.frozenTargets.set(targetB, { connection, sessionId: `session-${targetB}`, targetId: targetB });
+  host.usedAt = Date.now() - 200_000;
+
+  const shown = await host.handle({ id: 1, method: "host.browser", params: { op: "show_tab", tab_id: tabB.tab_id, generation: host.generation } });
+  assert.equal(shown.ok, true);
+  assert.equal(host.activeTarget, targetB);
+  assert.equal(host.frozenTargets.has(targetB), false, "show_tab wakes the newly active tab");
+  assert.ok(host.usedAt > Date.now() - 10_000, "show_tab refreshes usedAt for the newly active tab");
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has(targetB), false, "newly shown tab keeps its shownIdleMs grace");
+
+  host.usedAt = Date.now() - 200_000;
+  host.frozenTargets.set(targetA, { connection, sessionId: `session-${targetA}`, targetId: targetA });
+  const nav = await host.handle({
+    id: 2,
+    method: "host.browser",
+    params: { op: "navigate", tab_id: tabA.tab_id, generation: host.generation, url: "https://example.com/a-next", _bring_to_front: true },
+  });
+  assert.equal(nav.ok, true);
+  assert.equal(host.activeTarget, targetA);
+  assert.ok(host.usedAt > Date.now() - 10_000, "_bring_to_front navigate refreshes usedAt");
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has(targetA), false, "newly navigated foreground tab keeps its shownIdleMs grace");
+}, { shownIdleMs: 60_000 }));
+
+test("Row 1484: reconcile wakes a frozen tab when Chrome activates it natively", () => using(async ({ host, connection, sent }) => {
+  const tabA = await host.request({ op: "open", url: "https://example.com/front" });
+  const targetA = host.tabs.get(tabA.tab_id).target_id;
+  const tabB = await host.request({ op: "open", url: "https://example.com/back" });
+  const targetB = host.tabs.get(tabB.tab_id).target_id;
+  host.activeTarget = targetA;
+  host.frozenTargets.set(targetB, { connection, sessionId: `session-${targetB}`, targetId: targetB });
+  assert.equal(host.frozenTargets.has(targetB), true);
+  host.usedAt = Date.now() - 200_000;
+
+  const origTabGroups = host.tabGroups;
+  host.tabGroups = { active: async () => targetB, sync: async () => true, close() {}, keepalive: async () => {}, viewport: () => null };
+  sent.length = 0;
+  await host.reconcile();
+
+  assert.equal(host.activeTarget, targetB, "reconcile adopts native active tab");
+  assert.equal(host.frozenTargets.has(targetB), false, "reconcile wakes frozen tab that became native foreground");
+  assert.ok(
+    sent.some(call => call.method === "Page.setWebLifecycleState" && call.params?.state === "active"),
+    "reconcile sends Page.setWebLifecycleState(active) for the woken tab",
+  );
+  assert.ok(host.usedAt > Date.now() - 10_000, "reconcile refreshes usedAt when native foreground changes");
+  host.tabGroups = origTabGroups;
+}, { shownIdleMs: 60_000 }));
