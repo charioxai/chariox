@@ -559,18 +559,28 @@ test('MP-08/MP-10/MP-11: a packet on an unchanged document reuses its world; a n
     assert.deepEqual(await run(changed), ['displayTarget', 'world'], `MP-11: ${JSON.stringify(changed)} resolves afresh`);
 });
 
-// Row 448: on a headed browser, opaque regions over most of the viewport travel only as region video leases. Their
-// still refresh still counts as done, so the long poll waits for the page instead of answering every credit at once.
+// Row 448 + Row 2961: an over-budget opaque region still refreshes cleanly until a live region display
+// has presented its first frame, and once refreshed (or presented) is not due again at every credit.
 test('row 448: a headed page whose opaque regions are over the budget is not due again at every credit', async () => {
   for (const display of [':1', undefined]) {
     const mirror = new Mirror2({ host: { pageSize, scales: new Map(), chromium: { display } } }), calls = [];
-    mirror.evaluate = async (_world, expression) => { calls.push(expression); return [{ id: 'n4', box: [0, 0, 1280, 800] }]; };
+    mirror.evaluate = async (_world, expression) => {
+      calls.push(expression);
+      if (expression.includes('opaqueBoxes')) return [{ id: 'n4', box: [0, 0, 1280, 800] }];
+      if (expression.includes('elementPixels')) return { x: 0, y: 0, width: 1280, height: 800, data_base64: 'AAAA', opaque: true };
+      return null;
+    };
     mirror.frames = { opaqueBoxes: async () => [] };
     const stream = { frames: new Map(), tileKeys: '', tilesAt: 0, inputAt: 0 }, world = { ref: 'm' };
-    if (display) assert.deepEqual(await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false), [], 'its leases carry the pixels');
-    else await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false).catch(() => {});
+    const tiles = await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false);
+    assert.equal(tiles.length, 1, `${display ? 'headed' : 'headless'}: unbacked region gets a still before a live display presents`);
     assert.equal(stream.tileKeys, 'n4');
     assert.equal(mirror.tilesDue(stream), false, `${display ? 'headed' : 'headless'}: the refresh is done until TILE_REFRESH_MS`);
+    if (display) {
+      mirror.regions = { hasPresentedDisplay: (_s, id) => id === 'n4' };
+      stream.tilesAt = Date.now() - 5000;
+      assert.equal(mirror.tilesDue(stream), false, 'once a live region display has presented, stills are no longer due');
+    }
   }
 });
 
@@ -6471,21 +6481,23 @@ test('Row 1449: active region video displays and 0x0 closed_shadow overlays do n
   assert.equal(tiles2.length, 1, 'large 0x0 closed_shadow overlay still captures its ink still');
   assert.equal(tiles2[0].node_id, 'n9');
 
-  // 3. Row 448 guard preserved: an unbacked full-viewport <canvas> with a positive box still defers to its video lease.
-  const shotsBefore = shots.length;
+  // 3. Row 2961: an unbacked full-viewport <canvas> gets its still until a live region display presents its first frame.
   mirror.opaqueBoxes = async () => [{ id: 'n10', box: [0, 0, 768, 842] }];
   const tiles3 = await mirror.tiles(world, tab, { frames: new Map(), movedAt: 0, tilesAt: 0 }, false, true, false, true);
-  assert.equal(tiles3.length, 0, 'full-viewport display-eligible canvas still skips lossless still on headed display');
-  assert.equal(shots.length, shotsBefore, 'no screenshot taken for over-budget display-eligible canvas');
+  assert.equal(tiles3.length, 1, 'unbacked full-viewport canvas receives a still before a live display presents');
+  assert.equal(tiles3[0].node_id, 'n10');
 
-  // 4. Full-viewport unbacked <canvas> + 0x0 closed_shadow overlay: canvas defers to lease while closed_shadow gets its still.
+  // 4. Once that full-viewport <canvas> has a presented live display, its still is skipped while a 0x0 closed_shadow overlay still gets its still.
+  active.add('n10');
+  const shotsBefore = shots.length;
   mirror.opaqueBoxes = async () => [
     { id: 'n10', box: [0, 0, 768, 842] },
     { id: 'n671', box: [0, 0, 0, 0], ink: [5, 441, 758, 379] },
   ];
   const tiles4 = await mirror.tiles(world, tab, { frames: new Map(), movedAt: 0, tilesAt: 0 }, false, true, false, true);
-  assert.equal(tiles4.length, 1, '0x0 closed_shadow overlay still captures its still over an over-budget canvas');
+  assert.equal(tiles4.length, 1, '0x0 closed_shadow overlay still captures its still while the presented canvas skips stills');
   assert.equal(tiles4[0].node_id, 'n671');
+  assert.equal(shots.length, shotsBefore + 1);
 });
 
 test('Row 1449: sanitizeMirrorCss prunes redundant legacy data: font fallbacks after unconditional woff2 data: sources while preserving tech(), local(), empty, non-woff2-first, and http fallbacks', async () => {
@@ -10197,4 +10209,64 @@ test('a failed credit without changes, or on a page that is leaving, asks for no
   assert.deepEqual([stream.resetAt, stream.leavingNeedsResync], [1, true]);
   leaving.now = false; host.browser.documentIdsByTarget.set('T', 'D2'); mirror.received(stream, { turn: 3, ops: [{ op: 'text', id: 'n2', text: 'b' }] }, 0, false); mirror.creditFailed(stream);
   assert.equal(stream.resetAt, 1, 'a new document starts with a snapshot anyway');
+});
+
+test('Row 2961: tiles above 60% viewport still get stills until a bound live region display has shown its first frame, and visible-first ordering protects STILL_PACKET_BYTES', async () => {
+  const { encodePng } = await import('./kernel-browser-pixels.mjs');
+  const size = { width: 1280, height: 800 };
+  const shots = [];
+  const host = {
+    pageSize: () => size,
+    scales: new Map([['tab', 1]]),
+    chromium: { display: { active: true } },
+    async screenshot(_tab, clip) {
+      shots.push(clip);
+      return { data_base64: encodePng(clip.width, clip.height, Buffer.alloc(clip.width * clip.height * 4, 180)) };
+    },
+  };
+  const mirror = new Mirror2({ host });
+  const presented = new Set();
+  const bound = new Set(['n10']);
+  mirror.regions = {
+    hasActiveDisplay: (_stream, id) => bound.has(id),
+    hasPresentedDisplay: (_stream, id) => presented.has(id),
+  };
+  mirror.frames = { opaqueBoxes: async () => [] };
+  const pixelCalls = [];
+  mirror.evaluate = async (_w, expr) => {
+    pixelCalls.push(expr);
+    return null;
+  };
+  const world = { ref: 'world', connection: { send: async () => ({}) }, sessionId: 's' };
+  const tab = { tab_id: 'tab' };
+
+  // 1. A 100%-viewport tile with a bound display that has NOT shown its first frame must still receive a still.
+  mirror.opaqueBoxes = async () => [{ id: 'n10', box: [0, 0, 1280, 800] }];
+  const stream = { frames: new Map(), movedAt: 0, tilesAt: 0 };
+  const tilesUnpresented = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(tilesUnpresented.length, 1, 'tile > 60% viewport gets a still before first live frame is shown');
+  assert.equal(tilesUnpresented[0].node_id, 'n10');
+  assert.equal(mirror.hasUnbackedTiles(stream), true, 'unpresented display still counts as unbacked for refresh');
+
+  // 2. Once the live display has shown its first frame, the still is skipped and hasUnbackedTiles becomes false.
+  presented.add('n10');
+  assert.equal(mirror.hasUnbackedTiles(stream), false, 'presented display stops redundant 1 Hz still refreshes');
+  const shotsBefore = shots.length;
+  const tilesPresented = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(tilesPresented.length, 0, 'presented live display skips lossless still');
+  assert.equal(shots.length, shotsBefore);
+
+  // 3. Off-screen tiles are dropped and visible tiles are ordered by visible area descending (largest first).
+  pixelCalls.length = 0;
+  presented.clear();
+  bound.clear();
+  mirror.opaqueBoxes = async () => [
+    { id: 'nOff', box: [0, 2400, 1200, 700] },
+    { id: 'nSmall', box: [10, 10, 120, 80] },
+    { id: 'nHero', box: [80, 100, 1000, 600] },
+  ];
+  const streamOrder = { frames: new Map(), movedAt: 0, tilesAt: 0 };
+  const ordered = await mirror.tiles(world, tab, streamOrder, false, true, false, true);
+  assert.deepEqual(ordered.map(t => t.node_id), ['nHero', 'nSmall'], 'off-screen tile dropped and visible tiles prioritized largest-first');
+  assert.equal(pixelCalls.some(expr => expr.includes('"nOff"')), false, 'off-screen tile must never invoke elementPixels');
 });
