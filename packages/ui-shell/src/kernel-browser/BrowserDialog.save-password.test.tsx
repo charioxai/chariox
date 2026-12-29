@@ -8,6 +8,7 @@ import { createRoot } from "react-dom/client"
 import type { KernelBrowserDialog } from "@chariox/kernel-client/kernel-browser"
 import { BrowserDialog } from "./BrowserDialog.js"
 import { KernelBrowserController } from "./controller.js"
+import { KernelBrowserModal } from "./modal.js"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import { Overlay } from "../terminal-os/overlay.js"
 import { screenshotStyles } from "../styles/screenshot.js"
@@ -287,4 +288,108 @@ test("row 3005: answerDialog retires save_password at once on saved_to_vault eve
   await controller.refreshWindowAccess(true)
   assert.equal(controller.dialogs.length, 0)
   assert.equal(sent.filter(c => c.op === "dialog").length, 1)
+})
+
+test("row 3005: save_password error notice survives document_id change after post-login navigation", async (t) => {
+  const { shellRoot, host } = makeShellViewport()
+  const originalScrollIntoView = window.Element.prototype.scrollIntoView
+  window.Element.prototype.scrollIntoView = () => {}
+  let currentDoc = "doc-login"
+  let vaultLocked = true
+  const dialogCommands: Array<Record<string, unknown>> = []
+  const lockError = "The Vault is locked. Unlock the Vault, then click Save to Vault again."
+  const makeSaveDialog = (): KernelBrowserDialog => ({
+    dialog_id: "dlg-save-nav",
+    tab_id: "tab-1",
+    generation: 1,
+    document_id: currentDoc,
+    kind: "save_password",
+    message: "Save password for accounts.example.test to Vault?",
+    origin: "https://accounts.example.test",
+    default_prompt: "accounts.example.test",
+  })
+
+  const client = {
+    localDaemonProtocolVersion: 1117,
+    send: async (req: { KernelBrowser?: { command?: Record<string, unknown> } }) => {
+      const cmd = req.KernelBrowser?.command ?? {}
+      if (cmd.op === "dialog") {
+        dialogCommands.push(cmd)
+        if (vaultLocked) throw new Error(lockError)
+        return {
+          KernelBrowser: {
+            result: {
+              saved_to_vault: {
+                credential_id: "browser-login-accounts-example-test-0123456789",
+                label: "accounts.example.test",
+                origin: "https://accounts.example.test",
+              },
+            },
+          },
+        }
+      }
+      return {
+        KernelBrowser: {
+          result: {
+            generation: 1,
+            tabs: [],
+            dialogs: [makeSaveDialog()],
+          },
+        },
+      }
+    },
+  } as unknown as UserAppKernelClient
+
+  const controller = new KernelBrowserController({
+    client: () => client,
+    bindingKey: () => "local",
+    withoutBand: true,
+  })
+  controller.dialogs = [makeSaveDialog()]
+
+  const root = createRoot(host)
+  t.after(async () => {
+    window.Element.prototype.scrollIntoView = originalScrollIntoView
+    await act(async () => root.unmount())
+    shellRoot.remove()
+  })
+
+  await act(async () => {
+    root.render(<KernelBrowserModal controller={controller} open embedded />)
+  })
+
+  const saveButton = document.querySelector<HTMLButtonElement>(".kernel-browser-dialog [data-dialog-action='accept']")
+  assert.ok(saveButton, "save_password dialog must be mounted by KernelBrowserModal")
+
+  await act(async () => {
+    saveButton.click()
+  })
+
+  const alertBefore = document.querySelector<HTMLElement>(".kernel-browser-dialog [role='alert']")
+  assert.equal(alertBefore?.textContent, lockError)
+
+  // Post-login navigation commits (/login -> /signed-in) and updates save_password.document_id
+  // while keeping tab_id, generation, and dialog_id unchanged.
+  currentDoc = "doc-signed-in"
+  await act(async () => {
+    await controller.refreshWindowAccess(true)
+  })
+
+  const alertAfter = document.querySelector<HTMLElement>(".kernel-browser-dialog [role='alert']")
+  assert.equal(
+    alertAfter?.textContent,
+    lockError,
+    "updating document_id on the same save_password offer must not remount BrowserDialog and wipe the Vault error notice",
+  )
+
+  // Unlocking the Vault and retrying sends the latest document_id and retires the offer cleanly.
+  vaultLocked = false
+  const retryButton = document.querySelector<HTMLButtonElement>(".kernel-browser-dialog [data-dialog-action='accept']")
+  assert.ok(retryButton)
+  await act(async () => {
+    retryButton.click()
+  })
+  assert.equal(dialogCommands.length, 2)
+  assert.equal(dialogCommands[1]?.document_id, "doc-signed-in")
+  assert.equal(document.querySelector(".kernel-browser-dialog"), null)
 })
