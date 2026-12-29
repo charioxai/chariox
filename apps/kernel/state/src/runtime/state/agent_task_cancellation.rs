@@ -271,6 +271,34 @@ impl KernelRuntimeOwnedState {
             && !self
                 .agent_task_has_prompt(&self.session_store.get_session(&task.room_id)?, &current))
     }
+    /// Row 3051: removes any non-daemon repeating schedule triggers handed over from a paused
+    /// Antigravity turn for `(room, agent)` when owner Stop runs.
+    pub fn cancel_handed_over_schedule_triggers(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<usize, DaemonError> {
+        let trigger_ids = self
+            .durable_state_store
+            .take_handed_over_schedule_triggers(room, agent)?;
+        if trigger_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut deleted = 0usize;
+        {
+            let mut sessions = self.session_store.write();
+            for trigger_id in &trigger_ids {
+                if sessions.delete_agent_trigger(room, trigger_id).is_ok() {
+                    deleted += 1;
+                }
+            }
+        }
+        if deleted > 0 {
+            self.persist_agent_trigger_session(room, "agent_trigger_deleted")?;
+            self.terminal_stream.notify_terminal_projection_change(room);
+        }
+        Ok(deleted)
+    }
 }
 impl KernelRuntimeState {
     pub fn agent_cancellation_response(
@@ -374,8 +402,26 @@ impl KernelRuntimeState {
                 .prompt_state_owner
                 .active_prompt_for_agent(&session, agent)
                 .is_some()
-            || !self.owned.config_projection.snapshot().room_agent_tools
         {
+            return Ok(None);
+        }
+        // Row 3051: owner Stop ends non-daemon repeating schedule triggers handed over from a
+        // paused Antigravity turn even when room_agent_tools is disabled or no parked task exists.
+        let ended_triggers = self
+            .owned
+            .cancel_handed_over_schedule_triggers(session.id(), agent)?;
+        if ended_triggers > 0 {
+            crate::logging::info_with_fields(
+                "daemon.provider.antigravity",
+                "deleted handed-over repeating schedule triggers on owner Stop",
+                serde_json::json!({
+                    "session_id": session.id(),
+                    "agent_id": agent,
+                    "deleted_triggers": ended_triggers,
+                }),
+            );
+        }
+        if !self.owned.config_projection.snapshot().room_agent_tools {
             return Ok(None);
         }
         // AgentRuntime already checked the caller against the agent owner,

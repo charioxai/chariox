@@ -154,6 +154,8 @@ mod agent_peek;
 mod agent_tree_state;
 mod agent_wake_sources;
 mod answer_other_room;
+#[cfg(unix)]
+mod antigravity_schedule_pause;
 mod app_quiet_tool_guard;
 mod approval_lifetime;
 mod background_hold;

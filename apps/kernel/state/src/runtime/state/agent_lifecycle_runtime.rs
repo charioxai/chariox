@@ -724,7 +724,9 @@ impl KernelRuntimeOwnedState {
                 };
             }
         }
-        if !cancelled {
+        if cancelled {
+            crate::provider::antigravity_runtime::clear_handed_over_timers(run);
+        } else {
             // Row 554: what would strand the agent gets a wake first; the turn end is never refused.
             let answer = super::agent_task_projection::task_public_outputs(
                 &entries,

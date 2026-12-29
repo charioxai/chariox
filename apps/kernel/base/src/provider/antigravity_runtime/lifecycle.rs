@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::mpsc::TryRecvError;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -20,7 +20,10 @@ use crate::session::unix_epoch_ms;
 use crate::terminal::TerminalOutputKind;
 
 use super::events::{
-    apply_antigravity_message, report_undelivered_steers, sync_continuation_paused_background_tool,
+    apply_antigravity_message, build_unclaimed_steer_prompt_blocks,
+    close_continuation_paused_background_tool, has_active_real_background_work, is_schedule_tool,
+    reconcile_superseded_active_tools, report_undelivered_steers,
+    sync_continuation_paused_background_tool,
 };
 use super::process::{spawn_antigravity_child, stop_child, AntigravityRuntimeMessage};
 use super::protocol::{
@@ -29,8 +32,8 @@ use super::protocol::{
     supports_system_prompt_append,
 };
 use super::state::{
-    AntigravityRunSelection, AntigravityRuntimeBinding, AntigravityRuntimeState,
-    AntigravityTurnSegments,
+    AntigravityHandedOverTimer, AntigravityRunSelection, AntigravityRuntimeBinding,
+    AntigravityRuntimeState, AntigravityTurnSegments,
 };
 use super::steer_hooks::{
     strip_antigravity_steer_hook_args, AntigravitySteerChannel, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
@@ -42,6 +45,42 @@ const ANTIGRAVITY_CONFIG_TIMEOUT: Duration = Duration::from_secs(15);
 const ANTIGRAVITY_CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_ANTIGRAVITY_IDLE_SETTLE_GRACE: Duration = Duration::from_secs(5);
 const ANTIGRAVITY_EVENT_DRAIN_MAX_MESSAGES: usize = 256;
+const MAX_HANDED_OVER_LABEL_CHARS: usize = 160;
+
+fn handed_over_timers_registry() -> &'static Mutex<BTreeMap<String, Vec<AntigravityHandedOverTimer>>>
+{
+    static REGISTRY: OnceLock<Mutex<BTreeMap<String, Vec<AntigravityHandedOverTimer>>>> =
+        OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn record_handed_over_timers(provider_run_id: &str, timers: Vec<AntigravityHandedOverTimer>) {
+    let mut guard = handed_over_timers_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if timers.is_empty() {
+        guard.remove(provider_run_id);
+    } else {
+        guard.insert(provider_run_id.to_string(), timers);
+    }
+}
+
+/// Takes any durable timer handovers recorded when an Antigravity timer-only pause settled.
+pub fn take_handed_over_timers(provider_run_id: &str) -> Vec<AntigravityHandedOverTimer> {
+    handed_over_timers_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(provider_run_id)
+        .unwrap_or_default()
+}
+
+/// Discards any pending handed-over timers for `provider_run_id` (for example on Stop/cancel).
+pub fn clear_handed_over_timers(provider_run_id: &str) {
+    handed_over_timers_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(provider_run_id);
+}
 
 fn antigravity_idle_settle_grace() -> Duration {
     std::env::var("CHARIOX_ANTIGRAVITY_IDLE_SETTLE_GRACE_MS")
@@ -131,7 +170,7 @@ fn initialize_antigravity_runtime_inner(
     let mut args = run.pty_args().to_vec();
     let mut env = run.process_environment();
     let steer_channel = if attach_steer_channel {
-        AntigravitySteerChannel::from_env(&env)
+        AntigravitySteerChannel::from_env(run.id(), &env)
     } else {
         env.remove(ANTIGRAVITY_STEER_HOOK_DIR_ENV);
         args = strip_antigravity_steer_hook_args(&args);
@@ -208,6 +247,9 @@ fn initialize_antigravity_runtime_inner(
         tool_calls: std::collections::BTreeMap::new(),
         last_background_tool_id: None,
         continuation_paused_tool_id: None,
+        active_real_background_tools: BTreeMap::new(),
+        active_schedule_calls: Vec::new(),
+        yield_requested: false,
         adopted_turn: false,
     };
 
@@ -310,6 +352,7 @@ pub fn submit_antigravity_prompt(
         &envelope.attachments,
     );
 
+    clear_handed_over_timers(run.id());
     if let Some(channel) = state.steer_channel.as_mut() {
         channel.begin_turn();
     }
@@ -337,6 +380,9 @@ pub fn submit_antigravity_prompt(
     state.tool_calls.clear();
     state.last_background_tool_id = None;
     state.continuation_paused_tool_id = None;
+    state.active_real_background_tools.clear();
+    state.active_schedule_calls.clear();
+    state.yield_requested = false;
     Ok(())
 }
 
@@ -344,6 +390,7 @@ pub fn abort_antigravity_turn(
     run: &RuntimeProviderRun,
     state: &mut AntigravityRuntimeState,
 ) -> Result<(), DaemonError> {
+    clear_handed_over_timers(run.id());
     let Some(active_req_id) = state.active_prompt_request_id else {
         return Ok(());
     };
@@ -356,6 +403,7 @@ pub fn abort_antigravity_turn(
     if let Some(channel) = state.steer_channel.as_ref() {
         channel.clear_pending();
         channel.clear_continuation_paused();
+        channel.clear_turn_pause_markers();
     }
     let cancel_result = match state.session_id.clone() {
         Some(session_id) => {
@@ -1132,14 +1180,169 @@ pub fn reconcile_antigravity_turn_lifecycle(
         }
     }
     // Non-final `Stop` (`continuation-paused`) proves model generation paused while an internal
-    // Antigravity background task/timer keeps `session/prompt` open. Reconcile any still-open
-    // foreground tools non-fatally and keep the background command/task visible in prompt
-    // activity until `continuation-paused` clears so the kernel never raises "Agent stalled".
+    // Antigravity background task/timer keeps `session/prompt` open.
+    //
+    // Row 3051: when no real background command/subagent/workflow/swarm is running and the turn
+    // paused only on provider-native `schedule` timer(s) or after `chariox.events.yield`, settle
+    // immediately (0 ms wait) and hand any active `schedule` timers over to Chariox's durable
+    // wake scheduler so the agent enters `Waiting` cleanly and urgent messages / watched programs
+    // can wake it immediately. When any real background work is running (even alongside a
+    // `schedule` call), keep the turn alive with no time limit (Row 2252).
     let paused_age = state
         .steer_channel
         .as_ref()
         .and_then(AntigravitySteerChannel::continuation_paused_age);
+    if paused_age.is_some() {
+        reconcile_superseded_active_tools(state, batch);
+        let yield_requested = state.yield_requested
+            || state
+                .steer_channel
+                .as_ref()
+                .is_some_and(AntigravitySteerChannel::yield_requested);
+        if !has_active_real_background_work(state)
+            && (!state.active_schedule_calls.is_empty() || yield_requested)
+        {
+            settle_schedule_paused_antigravity_turn(run, state, batch, yield_requested);
+            return;
+        }
+    }
     sync_continuation_paused_background_tool(state, paused_age, batch);
+}
+
+fn schedule_timer_label(prompt: &str) -> String {
+    let one_line = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.is_empty() {
+        "scheduled timer".to_string()
+    } else {
+        one_line.chars().take(MAX_HANDED_OVER_LABEL_CHARS).collect()
+    }
+}
+
+fn buffered_messages_have_schedule_call(buffered: &VecDeque<Value>) -> bool {
+    buffered.iter().any(|message| {
+        if message.get("method").and_then(Value::as_str) != Some("session/update") {
+            return false;
+        }
+        let Some(update) = message.get("params").and_then(|p| p.get("update")) else {
+            return false;
+        };
+        let kind = update.get("sessionUpdate").and_then(Value::as_str);
+        if !matches!(kind, Some("tool_call" | "tool_call_update")) {
+            return false;
+        }
+        update
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(is_schedule_tool)
+    })
+}
+
+fn settle_schedule_paused_antigravity_turn(
+    run: &RuntimeProviderRun,
+    state: &mut AntigravityRuntimeState,
+    batch: &mut ProviderPromptSignalBatch,
+    yield_requested: bool,
+) {
+    close_continuation_paused_background_tool(state, batch);
+    let unclaimed = state
+        .steer_channel
+        .as_ref()
+        .map(AntigravitySteerChannel::take_unclaimed_steers)
+        .unwrap_or_default();
+    if !unclaimed.is_empty() {
+        let prompt_blocks = build_unclaimed_steer_prompt_blocks(&unclaimed);
+        if !prompt_blocks.is_empty() {
+            let resume_delivery =
+                restart_antigravity_child(run, state)
+                    .and_then(|()| ensure_antigravity_session_ready(run, state, "", None, None))
+                    .and_then(|()| {
+                        let session_id = state.session_id.clone().ok_or_else(|| {
+                            DaemonError::ProviderProtocol {
+                                provider_run_id: run.id().to_string(),
+                                operation: "antigravity_steer_resume",
+                                message: "Antigravity ACP session id missing after restart"
+                                    .to_string(),
+                            }
+                        })?;
+                        if let Some(channel) = state.steer_channel.as_mut() {
+                            channel.begin_turn();
+                        }
+                        send_request(
+                            state,
+                            "session/prompt",
+                            json!({
+                                "sessionId": session_id,
+                                "prompt": prompt_blocks,
+                            }),
+                        )
+                    });
+            match resume_delivery {
+                Ok(next_request_id) => {
+                    crate::logging::info_with_fields(
+                        "daemon.provider.antigravity",
+                        "delivered unclaimed urgent steers by resuming Antigravity turn instead of retiring schedule pause",
+                        serde_json::json!({
+                            "provider_run_id": run.id(),
+                            "unclaimed_steers": unclaimed.len(),
+                        }),
+                    );
+                    state.active_prompt_request_id = Some(next_request_id);
+                    return;
+                }
+                Err(error) => {
+                    crate::logging::warn_with_fields(
+                        "daemon.provider.antigravity",
+                        "failed to resume Antigravity turn for unclaimed urgent steers during schedule pause retirement",
+                        serde_json::json!({
+                            "provider_run_id": run.id(),
+                            "unclaimed_steers": unclaimed.len(),
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+            }
+        }
+    }
+    let timers: Vec<AntigravityHandedOverTimer> = state
+        .active_schedule_calls
+        .iter()
+        .map(|entry| AntigravityHandedOverTimer {
+            label: schedule_timer_label(&entry.prompt),
+            prompt: entry.prompt.clone(),
+            spec: entry.spec.clone(),
+        })
+        .collect();
+    let had_assistant_output = state.turn_emitted_assistant_output;
+    let message_id = state
+        .session_id
+        .as_ref()
+        .map(|session_id| format!("antigravity:{session_id}:{}", state.result_number))
+        .unwrap_or_else(|| format!("antigravity:result:{}", state.result_number));
+    crate::logging::info_with_fields(
+        "daemon.provider.antigravity",
+        "settling Antigravity timer-only continuation pause and handing schedule timers to kernel",
+        serde_json::json!({
+            "provider_run_id": run.id(),
+            "handed_over_timers": timers.len(),
+            "yield_requested": yield_requested,
+            "emitted_assistant_output": had_assistant_output,
+            "unclaimed_steers": unclaimed.len(),
+        }),
+    );
+    preserve_antigravity_resume_state(state, batch);
+    retire_antigravity_child(run, state);
+    record_handed_over_timers(run.id(), timers);
+    state.result_number = state.result_number.saturating_add(1);
+    if !unclaimed.is_empty() {
+        report_undelivered_steers(batch, unclaimed.len(), None);
+    }
+    if had_assistant_output {
+        batch.completions.push(ProviderAssistantCompletion {
+            message_id,
+            completed_at_ms: unix_epoch_ms(),
+        });
+    }
+    batch.prompt_completed = true;
 }
 
 fn settle_idle_stopped_antigravity_turn(
@@ -1266,6 +1469,9 @@ fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
     state.tool_calls.clear();
     state.last_background_tool_id = None;
     state.continuation_paused_tool_id = None;
+    state.active_real_background_tools.clear();
+    state.active_schedule_calls.clear();
+    state.yield_requested = false;
 }
 
 fn antigravity_child_exited(state: &mut AntigravityRuntimeState) -> bool {
@@ -1293,10 +1499,12 @@ fn release_antigravity_resources_for_restart(
 }
 
 fn retire_antigravity_child(run: &RuntimeProviderRun, state: &mut AntigravityRuntimeState) {
+    clear_handed_over_timers(run.id());
     if let Some(channel) = state.steer_channel.as_ref() {
         channel.clear_pending();
         channel.clear_stop_allowed();
         channel.clear_continuation_paused();
+        channel.clear_turn_pause_markers();
     }
     release_antigravity_resources_for_restart(run, state);
     let domain_run = state.domain_run.take();
@@ -1351,6 +1559,20 @@ fn submit_antigravity_steer(
         .steer_not_submitted(true));
     }
 
+    // Row 3051: when the turn is a timer-only pause candidate (no real background command,
+    // subagent, workflow, or swarm running; native `schedule` or `chariox.events.yield` active),
+    // enforce the Dekker fence against `continuation-paused` both before and after writing to
+    // `pending/` so a concurrent pause either claims the steer or causes `enqueue_steer` to
+    // retract it and return `SteeredTurnEnded.steer_not_submitted(true)`.
+    let timer_only_candidate = !has_active_real_background_work(state)
+        && (!state.active_schedule_calls.is_empty()
+            || buffered_messages_have_schedule_call(&state.buffered_messages)
+            || state.yield_requested
+            || state
+                .steer_channel
+                .as_ref()
+                .is_some_and(AntigravitySteerChannel::yield_requested));
+
     let Some(channel) = state.steer_channel.as_mut() else {
         return Err(DaemonError::ProviderProtocol {
             provider_run_id: run.id().to_string(),
@@ -1362,7 +1584,7 @@ fn submit_antigravity_steer(
         .steer_not_submitted(true));
     };
 
-    channel.enqueue_steer(run.id(), envelope)
+    channel.enqueue_steer_with_pause_fence(run.id(), envelope, timer_only_candidate)
 }
 
 fn restart_antigravity_child(
@@ -1415,6 +1637,9 @@ fn restart_antigravity_child(
     state.tool_calls.clear();
     state.last_background_tool_id = None;
     state.continuation_paused_tool_id = None;
+    state.active_real_background_tools.clear();
+    state.active_schedule_calls.clear();
+    state.yield_requested = false;
     state.exit_reported = false;
     perform_initialize_handshake(run, state)
 }

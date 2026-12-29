@@ -14,14 +14,20 @@ pub use handover::{hand_over_antigravity_runtime, AntigravityHandover};
 #[cfg(any(test, feature = "test-support"))]
 pub use lifecycle::initialize_antigravity_runtime;
 pub use lifecycle::{
-    abort_antigravity_turn, antigravity_run_exited_while_idle, drain_antigravity_events,
-    initialize_antigravity_runtime_with_credentials, run_antigravity_utility_prompt,
-    submit_antigravity_prompt,
+    abort_antigravity_turn, antigravity_run_exited_while_idle, clear_handed_over_timers,
+    drain_antigravity_events, initialize_antigravity_runtime_with_credentials,
+    run_antigravity_utility_prompt, submit_antigravity_prompt, take_handed_over_timers,
 };
-pub use state::{AntigravityRunSelection, AntigravityRuntimeBinding, AntigravityRuntimeState};
+pub use state::{
+    AntigravityHandedOverTimer, AntigravityRunSelection, AntigravityRuntimeBinding,
+    AntigravityRuntimeState, AntigravityScheduleSpec,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use steer_hooks::AFTER_STEER_PUBLISH_BEFORE_FENCE;
 pub use steer_hooks::{
     attach_antigravity_steer_hooks, cleanup_antigravity_steer_hook_dir,
-    strip_antigravity_steer_hook_args, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+    note_antigravity_yield_requested, strip_antigravity_steer_hook_args,
+    ANTIGRAVITY_STEER_HOOK_DIR_ENV,
 };
 
 #[cfg(test)]
@@ -4929,6 +4935,7 @@ for line in sys.stdin:
         let hook_dir = dir.path().join("hooks-1");
         fs::create_dir_all(&hook_dir).expect("mkdir hooks");
         binding1.state.steer_channel = Some(super::steer_hooks::AntigravitySteerChannel::adopt(
+            run1.id(),
             hook_dir.clone(),
             1,
         ));
@@ -4978,6 +4985,7 @@ for line in sys.stdin:
         let hook_dir2 = dir.path().join("hooks-2");
         fs::create_dir_all(&hook_dir2).expect("mkdir hooks-2");
         binding2.state.steer_channel = Some(super::steer_hooks::AntigravitySteerChannel::adopt(
+            run2.id(),
             hook_dir2.clone(),
             2,
         ));
@@ -5224,5 +5232,712 @@ for line in sys.stdin:
             final_output.contains("BACKGROUND_CMD_FINISHED_OK"),
             "expected final completion output, got: {final_output:?}"
         );
+    }
+
+    #[test]
+    fn row3051_schedule_bounce_cancels_native_timer_and_completes_cleanly() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let dir = crate::test_temp_dir::TestTempDir::new("row3051-bounce-cancel");
+        let script = dir.path().join("mock-acp-bounce-cancel.py");
+        let gate_file = dir.path().join("bounce.gate");
+        let body = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+session_id = "ag-r3051-bounce-1"
+gate_path = {gate_path:?}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif method in ("session/new", "session/resume"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": session_id, "configOptions": [{{"id": "mode", "currentValue": "default"}}]}}}})
+    elif method == "session/set_config_option":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": params.get("configId"), "currentValue": params.get("value")}}]}}}})
+    elif method == "session/prompt":
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call", "toolCallId": "call_sched_bc", "name": "schedule", "status": "in_progress", "args": {{"DurationSeconds": 600, "Prompt": "check soon"}}}}}}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call_update", "toolCallId": "call_sched_bc", "status": "completed", "rawOutput": {{"taskId": "sched-bc-1"}}}}}}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "BEFORE_BOUNCE"}}}}}}}})
+        deadline = time.time() + 10.0
+        while not os.path.exists(gate_path) and time.time() < deadline:
+            time.sleep(0.02)
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call", "toolCallId": "call_kill_bc", "name": "manage_task", "status": "in_progress", "args": {{"Action": "kill", "TaskId": "sched-bc-1"}}}}}}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call_update", "toolCallId": "call_kill_bc", "status": "completed", "rawOutput": {{"killed": True}}}}}}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": " CANCELLED_CLEANLY"}}}}}}}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            gate_path = gate_file.display().to_string()
+        );
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let request = LaunchProviderRequest::new(
+            "session-r3051-bc",
+            "antigravity",
+            "antigravity",
+            "default",
+            "",
+        )
+        .with_working_directory(dir.path().to_path_buf())
+        .with_execution_mode(AgentExecutionMode::Build)
+        .with_permission_level(AgentPermissionLevel::Yolo);
+        let mut launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: Some(script.display().to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(dir.path().to_path_buf()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach steer hooks")
+            .expect("hook root");
+        let hook_root = hook_guard.path().to_path_buf();
+        hook_guard.persist_for_launch();
+
+        let run = RuntimeProviderRun::new("run-r3051-bc", &request, launch);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+        let initial_pid = binding.state.child_pid();
+        let turn = PromptEnvelope::new("START", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn).expect("submit");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw = false;
+        while Instant::now() < deadline && !saw {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            if batch.chunks.iter().any(|c| {
+                c.kind == TerminalOutputKind::ProviderOutput
+                    && String::from_utf8_lossy(&c.bytes).contains("BEFORE_BOUNCE")
+            }) {
+                saw = true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw);
+        assert_eq!(binding.state.active_schedule_calls.len(), 1);
+
+        let mut hook_child = Command::new("node")
+            .arg("./chariox-steer-hook.mjs")
+            .current_dir(hook_root.join(".agents"))
+            .env(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV, &hook_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn hook");
+        hook_child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                br#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false,"continuationActive":true}"#,
+            )
+            .unwrap();
+        let out = hook_child.wait_with_output().expect("wait hook");
+        assert!(out.status.success());
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json decision");
+        assert_eq!(parsed["decision"], "continue");
+
+        // Model reacts to bounce by cancelling native timer and finishing cleanly.
+        fs::write(&gate_file, "go").expect("release");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut done = false;
+        while Instant::now() < deadline && !done {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            assert!(batch.terminal_failure.is_none());
+            done = batch.prompt_completed;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done);
+        assert_eq!(
+            binding.state.child_pid(),
+            initial_pid,
+            "clean completion after bounce must not retire ACP child"
+        );
+        assert!(super::take_handed_over_timers(run.id()).is_empty());
+    }
+
+    #[test]
+    fn row3051_cron_schedule_handover_preserves_interval_and_prompt() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let dir = crate::test_temp_dir::TestTempDir::new("row3051-cron");
+        let script = dir.path().join("mock-acp-cron.py");
+        let body = r#"#!/usr/bin/env python3
+import json, sys, time
+
+session_id = "ag-r3051-cron-1"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method in ("session/new", "session/resume"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": [{"id": "mode", "currentValue": "default"}]}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": params.get("configId"), "currentValue": params.get("value")}]}})
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_cron_1", "name": "schedule", "status": "in_progress", "args": {"CronExpression": "*/5 * * * *", "Prompt": "five minute heartbeat"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_cron_1", "status": "completed", "rawOutput": {"taskId": "cron-1"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "CRON_PARKED"}}}})
+        time.sleep(30.0)
+"#;
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let request = LaunchProviderRequest::new(
+            "session-r3051-cron",
+            "antigravity",
+            "antigravity",
+            "default",
+            "",
+        )
+        .with_working_directory(dir.path().to_path_buf())
+        .with_execution_mode(AgentExecutionMode::Build)
+        .with_permission_level(AgentPermissionLevel::Yolo);
+        let mut launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: Some(script.display().to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(dir.path().to_path_buf()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach steer hooks")
+            .expect("hook root");
+        let hook_root = hook_guard.path().to_path_buf();
+        hook_guard.persist_for_launch();
+
+        let run = RuntimeProviderRun::new("run-r3051-cron", &request, launch);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+        let turn = PromptEnvelope::new("START", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn).expect("submit");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw = false;
+        while Instant::now() < deadline && !saw {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            if batch.chunks.iter().any(|c| {
+                c.kind == TerminalOutputKind::ProviderOutput
+                    && String::from_utf8_lossy(&c.bytes).contains("CRON_PARKED")
+            }) {
+                saw = true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw);
+
+        for _ in 0..2 {
+            let mut hook_child = Command::new("node")
+                .arg("./chariox-steer-hook.mjs")
+                .current_dir(hook_root.join(".agents"))
+                .env(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV, &hook_root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn hook");
+            hook_child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(
+                    br#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false,"continuationActive":true}"#,
+                )
+                .unwrap();
+            assert!(hook_child.wait_with_output().unwrap().status.success());
+        }
+
+        let settle = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+        assert!(settle.prompt_completed);
+        let handed = super::take_handed_over_timers(run.id());
+        assert_eq!(handed.len(), 1);
+        assert_eq!(handed[0].label, "five minute heartbeat");
+        assert_eq!(handed[0].prompt, "five minute heartbeat");
+        match &handed[0].spec {
+            super::AntigravityScheduleSpec::Cron {
+                expression,
+                timezone,
+                max_iterations,
+                is_daemon,
+            } => {
+                assert_eq!(expression, "0 */5 * * * *");
+                assert!(!timezone.is_empty());
+                assert_eq!(*max_iterations, None);
+                assert!(!is_daemon);
+            }
+            other => panic!("expected Cron spec, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn row3051_urgent_steer_dekker_race_both_orders_and_unclaimed_resume() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let run_hook = |hook_root: &std::path::Path, payload: &[u8]| -> serde_json::Value {
+            let mut hook_child = Command::new("node")
+                .arg("./chariox-steer-hook.mjs")
+                .current_dir(hook_root.join(".agents"))
+                .env(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV, hook_root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn hook");
+            hook_child.stdin.take().unwrap().write_all(payload).unwrap();
+            let out = hook_child.wait_with_output().expect("hook output");
+            assert!(out.status.success());
+            serde_json::from_slice(&out.stdout).expect("hook json")
+        };
+
+        let spawn_schedule_run = |name: &str| {
+            let dir = crate::test_temp_dir::TestTempDir::new(name);
+            let script = dir.path().join(format!("mock-{name}.py"));
+            let trace = dir.path().join("trace.jsonl");
+            let body = format!(
+                r#"#!/usr/bin/env python3
+import json, sys, time
+
+session_id = "ag-{name}-1"
+trace_path = {trace:?}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif method in ("session/new", "session/resume"):
+        if method == "session/resume" and params.get("sessionId"):
+            session_id = params["sessionId"]
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": session_id, "configOptions": [{{"id": "mode", "currentValue": "default"}}]}}}})
+    elif method == "session/set_config_option":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": params.get("configId"), "currentValue": params.get("value")}}]}}}})
+    elif method == "session/prompt":
+        blocks = params.get("prompt") or []
+        text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        with open(trace_path, "a") as tf:
+            tf.write(json.dumps({{"prompt": text}}) + "\n")
+        if "START" in text:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call", "toolCallId": "call_s1", "name": "schedule", "status": "in_progress", "args": {{"DurationSeconds": 600, "Prompt": "wait"}}}}}}}})
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call_update", "toolCallId": "call_s1", "status": "completed", "rawOutput": {{"taskId": "s1"}}}}}}}})
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "READY"}}}}}}}})
+            time.sleep(30.0)
+        else:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "DELIVERED:" + text}}}}}}}})
+            send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+                trace = trace.display().to_string(),
+            );
+            fs::write(&script, body).expect("write mock script");
+            #[cfg(unix)]
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+            let request = LaunchProviderRequest::new(
+                format!("session-{name}"),
+                "antigravity",
+                "antigravity",
+                "default",
+                "",
+            )
+            .with_working_directory(dir.path().to_path_buf())
+            .with_execution_mode(AgentExecutionMode::Build)
+            .with_permission_level(AgentPermissionLevel::Yolo);
+            let mut launch = ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::Managed,
+                process_label: "antigravity:acp".to_string(),
+                pty_target: None,
+                pty_program: Some(script.display().to_string()),
+                pty_args: Vec::new(),
+                pty_env: BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: Some(dir.path().to_path_buf()),
+                structured_endpoint: Some("stdio://antigravity".to_string()),
+            };
+            let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
+                .expect("attach steer hooks")
+                .expect("hook root");
+            let hook_root = hook_guard.path().to_path_buf();
+            hook_guard.persist_for_launch();
+            let run = RuntimeProviderRun::new(format!("run-{name}"), &request, launch);
+            let mut binding = initialize_antigravity_runtime(&run).expect("init");
+            let turn = PromptEnvelope::new("START", "", Vec::new(), Default::default());
+            submit_antigravity_prompt(&run, &mut binding.state, &turn).expect("submit");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut saw = false;
+            while Instant::now() < deadline && !saw {
+                let batch =
+                    drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+                if batch.chunks.iter().any(|c| {
+                    c.kind == TerminalOutputKind::ProviderOutput
+                        && String::from_utf8_lossy(&c.bytes).contains("READY")
+                }) {
+                    saw = true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(saw);
+            // Consume the 1-bounce so the next non-final Stop publishes continuation-paused.
+            let _ = run_hook(
+                &hook_root,
+                br#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false,"continuationActive":true}"#,
+            );
+            (dir, trace, hook_root, run, binding)
+        };
+
+        // Order A: steer writes pending/ first, then concurrent Stop publishes
+        // `continuation-paused` without claiming (e.g. canContinue=false or post-claim) right
+        // before enqueue_steer's post-write Dekker check -> steer retracts and returns
+        // SteeredTurnEnded.steer_not_submitted(true) so caller starts a fresh turn.
+        {
+            let (_dir, _trace, hook_root, run, mut binding) = spawn_schedule_run("r3051-race-a");
+            let hook_root_for_race = hook_root.clone();
+            super::AFTER_STEER_PUBLISH_BEFORE_FENCE.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let decision = run_hook(
+                        &hook_root_for_race,
+                        br#"{"hookEventName":"Stop","terminationReason":"MAX_TURNS","fullyIdle":false,"continuationActive":true}"#,
+                    );
+                    assert_eq!(decision["decision"], "allow");
+                }));
+            });
+            let mut urgent =
+                PromptEnvelope::new("URGENT_ORDER_A", "", Vec::new(), Default::default());
+            urgent.steering = true;
+            let err = submit_antigravity_prompt(&run, &mut binding.state, &urgent)
+                .expect_err("race Order A must retract pending steer and refuse submission");
+            assert!(
+                err.steer_was_refused(),
+                "must be steer_not_submitted: {err}"
+            );
+            assert!(
+                err.steered_turn_ended(),
+                "must report SteeredTurnEnded: {err}"
+            );
+            let remaining: Vec<_> = fs::read_dir(hook_root.join("pending"))
+                .unwrap()
+                .flatten()
+                .collect();
+            assert!(
+                remaining.is_empty(),
+                "retracted steer file must not linger in pending/: {remaining:?}"
+            );
+        }
+
+        // Order B: steer writes pending/ first, then concurrent Stop (canContinue=true) runs
+        // before enqueue_steer's post-write Dekker check, claims the file, clears
+        // continuation-paused, and returns decision:"continue" -> enqueue_steer returns Ok(())
+        // because the running program genuinely received the urgent message.
+        {
+            let (_dir, _trace, hook_root, run, mut binding) = spawn_schedule_run("r3051-race-b");
+            let hook_root_for_race = hook_root.clone();
+            let hook_decision = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let hook_decision_capture = hook_decision.clone();
+            super::AFTER_STEER_PUBLISH_BEFORE_FENCE.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let decision = run_hook(
+                        &hook_root_for_race,
+                        br#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false,"continuationActive":true}"#,
+                    );
+                    *hook_decision_capture.lock().unwrap() = Some(decision);
+                }));
+            });
+            let mut urgent =
+                PromptEnvelope::new("URGENT_ORDER_B", "", Vec::new(), Default::default());
+            urgent.steering = true;
+            submit_antigravity_prompt(&run, &mut binding.state, &urgent)
+                .expect("race Order B: Stop claimed the steer so Ok(()) is accurate");
+            let decision = hook_decision
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("Stop hook ran during Dekker window");
+            assert_eq!(decision["decision"], "continue");
+            assert!(
+                decision["reason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("URGENT_ORDER_B"),
+                "Stop hook must inject URGENT_ORDER_B into running turn: {decision}"
+            );
+        }
+
+        // Defense-in-depth: if an unclaimed steer is ever present in pending/ when
+        // settle_schedule_paused_antigravity_turn runs, it resumes the ACP session and delivers
+        // the steer instead of silently dropping it.
+        {
+            let (_dir, trace, hook_root, run, mut binding) = spawn_schedule_run("r3051-race-c");
+            fs::write(hook_root.join("continuation-paused"), b"1").unwrap();
+            fs::write(
+                hook_root.join("pending").join("00000000000000000099.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "userMessage": "URGENT_UNCLAIMED_RECOVERY",
+                    "systemMessage": null,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            assert!(
+                !batch.prompt_completed,
+                "turn must continue on resumed ACP child to deliver unclaimed steer"
+            );
+            assert!(
+                batch.notices.is_empty(),
+                "delivered steer must not emit undelivered notice: {:?}",
+                batch.notices
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut delivered = false;
+            while Instant::now() < deadline && !delivered {
+                let next =
+                    drain_antigravity_events(&run, &mut binding.state, None).expect("drain next");
+                if next.chunks.iter().any(|c| {
+                    c.kind == TerminalOutputKind::ProviderOutput
+                        && String::from_utf8_lossy(&c.bytes)
+                            .contains("DELIVERED:URGENT_UNCLAIMED_RECOVERY")
+                }) {
+                    delivered = true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                delivered,
+                "resumed ACP child must execute the unclaimed steer"
+            );
+            let recorded = fs::read_to_string(&trace).unwrap_or_default();
+            assert!(
+                recorded.contains("URGENT_UNCLAIMED_RECOVERY"),
+                "trace must show resumed session/prompt received steer: {recorded}"
+            );
+        }
+    }
+
+    #[test]
+    fn row3051_background_work_pruning_unmarked_subagents_and_yield_bounce_wording() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let run_hook = |hook_root: &std::path::Path| -> serde_json::Value {
+            let mut hook_child = Command::new("node")
+                .arg("./chariox-steer-hook.mjs")
+                .current_dir(hook_root.join(".agents"))
+                .env(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV, hook_root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn hook");
+            hook_child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(
+                    br#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false,"continuationActive":true}"#,
+                )
+                .unwrap();
+            let out = hook_child.wait_with_output().expect("hook output");
+            assert!(out.status.success());
+            serde_json::from_slice(&out.stdout).expect("hook json")
+        };
+
+        let run_script = |name: &str, prompt_body: &str| {
+            let dir = crate::test_temp_dir::TestTempDir::new(name);
+            let script = dir.path().join(format!("mock-{name}.py"));
+            let body = format!(
+                r#"#!/usr/bin/env python3
+import json, sys, time
+
+session_id = "ag-{name}-1"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif method in ("session/new", "session/resume"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": session_id, "configOptions": [{{"id": "mode", "currentValue": "default"}}]}}}})
+    elif method == "session/set_config_option":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": params.get("configId"), "currentValue": params.get("value")}}]}}}})
+    elif method == "session/prompt":
+{prompt_body}
+"#,
+            );
+            fs::write(&script, body).expect("write mock script");
+            #[cfg(unix)]
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+            let request = LaunchProviderRequest::new(
+                format!("session-{name}"),
+                "antigravity",
+                "antigravity",
+                "default",
+                "",
+            )
+            .with_working_directory(dir.path().to_path_buf())
+            .with_execution_mode(AgentExecutionMode::Build)
+            .with_permission_level(AgentPermissionLevel::Yolo);
+            let mut launch = ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::Managed,
+                process_label: "antigravity:acp".to_string(),
+                pty_target: None,
+                pty_program: Some(script.display().to_string()),
+                pty_args: Vec::new(),
+                pty_env: BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: Some(dir.path().to_path_buf()),
+                structured_endpoint: Some("stdio://antigravity".to_string()),
+            };
+            let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
+                .expect("attach steer hooks")
+                .expect("hook root");
+            let hook_root = hook_guard.path().to_path_buf();
+            hook_guard.persist_for_launch();
+            let run = RuntimeProviderRun::new(format!("run-{name}"), &request, launch);
+            let mut binding = initialize_antigravity_runtime(&run).expect("init");
+            let turn = PromptEnvelope::new("START", "", Vec::new(), Default::default());
+            submit_antigravity_prompt(&run, &mut binding.state, &turn).expect("submit");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut saw = false;
+            while Instant::now() < deadline && !saw {
+                let batch =
+                    drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+                if batch.chunks.iter().any(|c| {
+                    c.kind == TerminalOutputKind::ProviderOutput
+                        && String::from_utf8_lossy(&c.bytes).contains("DONE_SETUP")
+                }) {
+                    saw = true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(saw);
+            (dir, hook_root, run, binding)
+        };
+
+        // (a) Background run_command killed via manage_task leaves active_real_background_tools,
+        // so a later schedule call in the same turn hands over cleanly.
+        {
+            let (_dir, hook_root, run, mut binding) = run_script(
+                "r3051-bg-killed",
+                r#"        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_cmd_1", "name": "run_command", "status": "in_progress", "args": {"CommandLine": "sleep 60"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_cmd_1", "status": "completed", "rawOutput": "Tool is running as a background task with task id: bg-task-42"}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_kill_1", "name": "manage_task", "status": "in_progress", "args": {"Action": "kill", "TaskId": "bg-task-42"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_kill_1", "status": "completed", "rawOutput": "Task killed"}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_sched_after", "name": "schedule", "status": "in_progress", "args": {"DurationSeconds": 120, "Prompt": "after bg kill"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_sched_after", "status": "completed", "rawOutput": {"taskId": "sched-after"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "DONE_SETUP"}}}})
+        time.sleep(30.0)"#,
+            );
+            assert!(
+                !super::events::has_active_real_background_work(&binding.state),
+                "killed background command must leave active_real_background_tools"
+            );
+            assert_eq!(run_hook(&hook_root)["decision"], "continue");
+            assert_eq!(run_hook(&hook_root)["decision"], "allow");
+            let settle = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            assert!(
+                settle.prompt_completed,
+                "schedule after bg kill must hand over"
+            );
+            let handed = super::take_handed_over_timers(run.id());
+            assert_eq!(handed.len(), 1);
+            assert_eq!(handed[0].prompt, "after bg kill");
+        }
+
+        // (b) run_workflow with WaitMsBeforeAsync > 0 and NO background mark in output still
+        // counts as real background work beside a schedule call -> program is NOT ended.
+        {
+            let (_dir, hook_root, run, mut binding) = run_script(
+                "r3051-unmarked-wf",
+                r#"        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_wf_1", "name": "run_workflow", "status": "in_progress", "args": {"WaitMsBeforeAsync": 5000, "Description": "fan out"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_wf_1", "status": "completed", "rawOutput": {"workflowId": "wf-99"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_sched_wf", "name": "schedule", "status": "in_progress", "args": {"DurationSeconds": 120, "Prompt": "check wf"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_sched_wf", "status": "completed", "rawOutput": {"taskId": "sched-wf"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "DONE_SETUP"}}}})
+        time.sleep(30.0)"#,
+            );
+            assert!(
+                super::events::has_active_real_background_work(&binding.state),
+                "unmarked run_workflow must count as active real background work"
+            );
+            assert_eq!(run_hook(&hook_root)["decision"], "allow");
+            let drain = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            assert!(
+                !drain.prompt_completed,
+                "program must NOT be ended while run_workflow is active beside schedule"
+            );
+        }
+
+        // (c) yield_requested with NO schedule call active uses yield-specific bounce wording
+        // (does not tell the agent to cancel a native timer with manage_task).
+        {
+            let (_dir, hook_root, run, mut binding) = run_script(
+                "r3051-yield-wording",
+                r#"        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "DONE_SETUP"}}}})
+        time.sleep(30.0)"#,
+            );
+            super::note_antigravity_yield_requested(run.id());
+            let bounce = run_hook(&hook_root);
+            assert_eq!(bounce["decision"], "continue");
+            let reason = bounce["reason"].as_str().unwrap_or_default();
+            assert!(
+                reason.contains("chariox.events.yield"),
+                "yield-only bounce must mention chariox.events.yield: {reason}"
+            );
+            assert!(
+                !reason.contains("manage_task"),
+                "yield-only bounce must not mention cancelling a native timer with manage_task: {reason}"
+            );
+            let _ = &mut binding;
+        }
     }
 }
