@@ -3712,6 +3712,150 @@ for (const position of ['shown', 'background']) {
     await host.freezeIdleShown();
     assert.equal(host.agentActivity.has(tab.tab_id), false, 'the idle sweep forgets closed Tabs');
   }));
+
+  test(`row 2704: a live turn keeps a ${position} video awake until its last user lets go`, () => using(async ({ host, connection }) => {
+    const other = await host.request({ op: 'open', url: 'https://example.com/other' });
+    const act = async (turn, command) => host.handle({ id: 1, method: 'host.browser',
+      params: { ...command, _agent_input: true, _agent_turn: turn } });
+    const end = turn => host.handle({ id: 2, method: 'host.revoke_subscriptions',
+      params: { subscription_owners: [turn] } });
+    const opened = await act('a', { op: 'open', url: 'https://example.com/movie' });
+    assert.equal(opened.ok, true);
+    const tab = host.tabs.get(opened.result.tab_id);
+    const ref = { tab_id: tab.tab_id, generation: host.generation };
+    host.activeTarget = position === 'shown' ? tab.target_id : host.tabs.get(other.tab_id).target_id;
+    host.mirror.streams.set('viewer', { tab_id: other.tab_id });
+    const send = connection.send.bind(connection);
+    let pauses = 0;
+    connection.send = async (method, params = {}, sessionId) => {
+      if (method === 'Runtime.evaluate' && params.expression?.includes("querySelectorAll('video")) {
+        pauses++;
+        return { result: { value: { paused: 1, pausedAudible: 0, audioPlaying: 0, liveStreamPlaying: 0 } } };
+      }
+      return send(method, params, sessionId);
+    };
+    const idle = async () => {
+      // Remove the independent capture and spinner protections and age every idle clock.
+      await host.releaseBackground(tab.target_id);
+      host.agentBusy.delete(tab.tab_id);
+      const old = Date.now() - grace - 60_000;
+      host.usedAt = old;
+      host.agentActivity.set(tab.tab_id, old);
+      host.tabUnwatchedAt.set(tab.tab_id, old);
+      await host.freezeIdleShown();
+    };
+    await idle();
+    assert.equal(pauses, 0, 'a long turn must not pause even muted video');
+    assert.equal(host.frozenTargets.has(tab.target_id), false);
+    assert.equal(host.shouldAutoReloadCrashedTarget(tab.target_id), true, 'a live turn auto-reloads a crashed tab even after agentBusy clears');
+    assert.equal((await act('b', { op: 'snapshot', ...ref })).ok, true);
+    assert.equal((await act('b', { op: 'rest', ...ref, generation: host.generation + 1 })).ok, false);
+    assert.equal((await end('a')).ok, true);
+    await idle();
+    assert.equal(pauses, 0, 'the second user still needs the tab');
+    assert.equal((await act('b', { op: 'rest', ...ref })).ok, true);
+    await idle();
+    assert.equal(host.frozenTargets.has(tab.target_id), true);
+    assert.ok(pauses > 0);
+    assert.equal((await act('b', { op: 'snapshot', ...ref })).ok, true);
+    await idle();
+    assert.equal(host.frozenTargets.has(tab.target_id), false, 'using the tab reacquires it');
+    await end('b');
+    await idle();
+    assert.equal(host.frozenTargets.has(tab.target_id), true, 'the kernel ends the final turn');
+  }));
+
+  test(`row 2704: ending a turn or calling rest inside the 1.5 s agentBusy linger releases background hold and arms unwatched timer on ${position} Tab without manual cleanup`, () => using(async ({ host }) => {
+    const other = await host.request({ op: 'open', url: 'https://example.com/other' });
+    const act = async (turn, command) => host.handle({ id: 1, method: 'host.browser',
+      params: { ...command, _agent_input: true, _agent_turn: turn } });
+    const end = turn => host.handle({ id: 2, method: 'host.revoke_subscriptions',
+      params: { subscription_owners: [turn] } });
+    for (const releaseMode of ['rest', 'revoke']) {
+      const opened = await act('turn-linger', { op: 'open', url: `https://example.com/${releaseMode}` });
+      assert.equal(opened.ok, true);
+      const tab = host.tabs.get(opened.result.tab_id);
+      const ref = { tab_id: tab.tab_id, generation: host.generation };
+      host.activeTarget = position === 'shown' ? tab.target_id : host.tabs.get(other.tab_id).target_id;
+      host.mirror.streams.set('viewer', { tab_id: other.tab_id });
+
+      assert.equal((await act('turn-linger', { op: 'snapshot', ...ref })).ok, true);
+      assert.equal(host.agentBusy.has(tab.tab_id), true, 'snapshot leaves agentBusy set during the 1.5 s linger');
+      assert.equal(host.backgroundHolds.has(tab.target_id), true, 'snapshot acquires a background hold');
+      if (position === 'background') {
+        assert.equal(host.shouldAutoReloadCrashedTarget(tab.target_id), true, 'active turn auto-reloads crashed background tab');
+      }
+
+      if (releaseMode === 'rest') {
+        assert.equal((await act('turn-linger', { op: 'rest', ...ref })).ok, true);
+      } else {
+        assert.equal((await end('turn-linger')).ok, true);
+      }
+      assert.equal(host.turnUsesTab(tab.tab_id), false, 'turn no longer holds the tab');
+      assert.equal(host.agentBusy.has(tab.tab_id), true, 'agentBusy is still lingering immediately after release');
+
+      // Wait for the real SPINNER_LINGER_MS (1.5 s) timer to clear agentBusy without touching host state by hand.
+      const deadline = Date.now() + 3_000;
+      while ((host.agentBusy.has(tab.tab_id) || host.backgroundHolds.has(tab.target_id) || !host.tabUnwatchedAt.has(tab.tab_id)) && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 40));
+      }
+      assert.equal(host.agentBusy.has(tab.tab_id), false, `${releaseMode}: agentBusy cleared naturally after linger`);
+      assert.equal(host.backgroundHolds.has(tab.target_id), false, `${releaseMode}: background hold released once linger cleared`);
+      assert.equal(host.tabUnwatchedAt.has(tab.tab_id), true, `${releaseMode}: tabUnwatchedAt set once linger cleared`);
+      assert.ok(host.unwatchedTimer !== null && Number.isFinite(host.unwatchedTimerAt), `${releaseMode}: unwatched timer armed once linger cleared`);
+
+      if (releaseMode === 'rest') assert.equal((await end('turn-linger')).ok, true);
+    }
+  }));
+
+  test(`row 2704: unwatched ${position} agent Tab with muted video stays unfrozen at 35 s until 120 s grace while a truly idle control freezes`, () => using(async ({ host, connection }) => {
+    const agentOpen = await host.request({ op: 'open', url: 'https://example.com/agent-muted-video' });
+    const idleOpen = await host.request({ op: 'open', url: 'https://example.com/idle-muted-video' });
+    const otherOpen = await host.request({ op: 'open', url: 'https://example.com/other' });
+    const agentTab = host.tabs.get(agentOpen.tab_id);
+    const idleTab = host.tabs.get(idleOpen.tab_id);
+    const otherTab = host.tabs.get(otherOpen.tab_id);
+    host.activeTarget = position === 'shown' ? agentTab.target_id : otherTab.target_id;
+    host.mirror.streams.set('viewer', { tab_id: otherTab.tab_id });
+
+    const origSend = connection.send.bind(connection);
+    let mediaPauseCalls = 0;
+    connection.send = async (method, params = {}, sessionId) => {
+      if (method === 'Runtime.evaluate' && typeof params.expression === 'string' && params.expression.includes("querySelectorAll('video")) {
+        mediaPauseCalls++;
+        return { result: { value: { paused: 1, pausedAudible: 0, audioPlaying: 0, liveStreamPlaying: 0, remembered: 1 } } };
+      }
+      return origSend(method, params, sessionId);
+    };
+
+    const now = Date.now();
+    // Agent tab: 35 s after last agent action (> 30 s backgroundIdleMs, < 120 s AGENT_FREEZE_IDLE_MS), unwatched since then (past 5 s pause grace).
+    host.noteAgentTabActivity(agentTab, now - 35_000);
+    host.usedAt = now - 35_000;
+    host.tabUnwatchedAt.set(agentTab.tab_id, now - 35_000);
+    // Truly idle control: no agent activity, unwatched past 5 s pause grace.
+    host.tabUnwatchedAt.set(idleTab.tab_id, now - 6_000);
+
+    assert.equal(host.isTabActiveOrProtected(agentTab, now), false, 'full-speed 30 s agent hold has ended at 35 s');
+    await host.pauseUnwatchedMedia();
+
+    assert.ok(mediaPauseCalls >= 2, 'both tabs ran pauseMedia with a muted video');
+    assert.equal(host.frozenTargets.has(idleTab.target_id), true, 'truly idle control with muted video still freezes immediately after pauseMedia');
+    assert.equal(host.frozenTargets.has(agentTab.target_id), false, 'row 2704: agent Tab with muted video must not freeze at 35 s inside the 120 s agent grace');
+
+    // Scheduling: next unwatched sweep for the agent Tab must land at the 120 s agent freeze deadline, not poll early.
+    const expectedDeadline = now - 35_000 + grace;
+    host.scheduleUnwatchedCheck(undefined, now);
+    assert.equal(host.unwatchedTimerAt, expectedDeadline, 'row 2704: agent Tab schedules its freeze at the 120 s deadline');
+
+    // Once the 120 s agent grace ends, the agent Tab freezes cleanly.
+    const expiredNow = Date.now();
+    host.noteAgentTabActivity(agentTab, expiredNow - (grace + 1_000));
+    host.usedAt = expiredNow - (grace + 1_000);
+    host.tabUnwatchedAt.set(agentTab.tab_id, expiredNow - (grace + 1_000));
+    await host.freezeIdleShown();
+    assert.equal(host.frozenTargets.has(agentTab.target_id), true, 'agent Tab freezes once the 120 s grace ends');
+  }));
 }
 
 // brperf: an agent Tab nobody acts in stops rendering; the agent's next action wakes it before it acts.

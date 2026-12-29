@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MD-5: user-domain scope over the Room Vault/observation implementation.
 use super::kernel_browser_runtime::{host_error, PASTE};
 use super::*;
@@ -168,7 +170,19 @@ impl KernelRuntimeState {
         let agent_open = admission.is_some_and(KernelBrowserAdmission::is_agent)
             && method == "host.browser"
             && params["op"] == "open";
-        let admission = admission.cloned().map(|admission| {
+        let mut admission = admission.cloned();
+        if method == "host.browser" && (agent_open || params["tab_id"].is_string()) {
+            if let Some(call) = admission.as_mut().filter(|call| call.is_agent()) {
+                let agent = self.owned.agent_store.get_agent(call.agent_id().unwrap())?;
+                let session = self.grant_holder_session(agent.session_id())?;
+                call.browser_prompt_id = self.owned.prompt_state_owner.with_active_prompt(
+                    &session,
+                    agent.id(),
+                    |prompt| Ok(prompt.map(|p| p.id().to_owned())),
+                )?;
+            }
+        }
+        let admission = admission.map(|admission| {
             if model_mutation {
                 let state = self.clone();
                 let owner = user.to_owned();
