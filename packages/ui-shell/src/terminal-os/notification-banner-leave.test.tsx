@@ -422,7 +422,7 @@ test("row 2891: opensOwnCard matches app_install and sibling PasskeyPopup reques
     card: {
       ...entry("pk-1").card,
       interaction: {
-        ...(entry("pk-1").card as { interaction: Record<string, unknown> }).interaction,
+        ...(entry("pk-1").card as unknown as { interaction: Record<string, unknown> }).interaction,
         choices: [{ id: "approve", label: "Approve", style: "primary", requiresPasskey: true, unlock: null }],
       },
     },
@@ -432,7 +432,7 @@ test("row 2891: opensOwnCard matches app_install and sibling PasskeyPopup reques
     card: {
       ...entry("vault-sec-1").card,
       interaction: {
-        ...(entry("vault-sec-1").card as { interaction: Record<string, unknown> }).interaction,
+        ...(entry("vault-sec-1").card as unknown as { interaction: Record<string, unknown> }).interaction,
         cardType: "vault_secret_request",
         customChoice: { id: "secret", label: "Secret", placeholder: "", minLength: 1, maxLength: null, secret: true },
       },
@@ -443,7 +443,7 @@ test("row 2891: opensOwnCard matches app_install and sibling PasskeyPopup reques
     card: {
       ...entry("vault-unlock-1").card,
       interaction: {
-        ...(entry("vault-unlock-1").card as { interaction: Record<string, unknown> }).interaction,
+        ...(entry("vault-unlock-1").card as unknown as { interaction: Record<string, unknown> }).interaction,
         cardType: "card_action",
         customChoice: { id: "secret", label: "Passphrase", placeholder: "", minLength: 1, maxLength: null, secret: true },
       },
@@ -463,7 +463,7 @@ test("row 2891: Room-scoped secret cards (e.g. Vault unlock) show their banner i
     card: {
       ...entry("vault-unlock").card,
       interaction: {
-        ...(entry("vault-unlock").card as { interaction: Record<string, unknown> }).interaction,
+        ...(entry("vault-unlock").card as unknown as { interaction: Record<string, unknown> }).interaction,
         cardType: "card_action",
         customChoice: { id: "passphrase", label: "Passphrase", placeholder: "", minLength: 1, maxLength: null, secret: true },
       },
