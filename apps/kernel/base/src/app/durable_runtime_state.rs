@@ -872,8 +872,76 @@ impl DaemonApp {
         if reconciled_runtime_state || repaired_session_focus_count > 0 {
             self.save_durable_state_snapshot()?;
         }
+        self.restore_failed_agent_states_from_history(&history)?;
         self.restore_workflow_workspace_claims_after_restart();
         self.reconcile_restored_slices_after_restart()
+    }
+
+    fn restore_failed_agent_states_from_history(
+        &self,
+        history: &crate::history::OperationalHistoryStore,
+    ) -> Result<(), DaemonError> {
+        let held_agents = self
+            .prompt_state_owner
+            .held_ended_turns()
+            .into_iter()
+            .map(|(session_id, agent_id, _)| (session_id, agent_id))
+            .collect::<BTreeSet<_>>();
+        let pending_remote_agents = self
+            .durable_state
+            .pending_remote_prompt_settlements()?
+            .into_iter()
+            .map(|settlement| (settlement.session_id, settlement.agent_id))
+            .collect::<BTreeSet<_>>();
+        let sessions = self.sessions.read().store().list();
+        let mut owned_candidates = Vec::new();
+        for session in &sessions {
+            let session_id = session.id();
+            for agent in self.agents.get_session_agents(session_id) {
+                if agent.archived()
+                    || agent.state() == crate::agent::AgentState::Error
+                    || session.active_prompt_for_agent(agent.id()).is_some()
+                {
+                    continue;
+                }
+                let key = (session_id.to_string(), agent.id().to_string());
+                if held_agents.contains(&key) || pending_remote_agents.contains(&key) {
+                    continue;
+                }
+                owned_candidates.push(key);
+            }
+        }
+        if owned_candidates.is_empty() {
+            return Ok(());
+        }
+        let candidate_refs = owned_candidates
+            .iter()
+            .map(|(session_id, agent_id)| (session_id.as_str(), agent_id.as_str()))
+            .collect::<Vec<_>>();
+        let failed_agents = history.latest_unfollowed_failed_agents(&candidate_refs)?;
+        if failed_agents.is_empty() {
+            return Ok(());
+        }
+        let mut updated_sessions = BTreeSet::new();
+        for (session_id, agent_id) in failed_agents {
+            let Ok(mut agent) = self.agents.get_agent(&agent_id) else {
+                continue;
+            };
+            if agent.archived() || agent.state() == crate::agent::AgentState::Error {
+                continue;
+            }
+            agent.apply_projected_activity(crate::agent::AgentState::Error, false);
+            self.agents.restore_agent(agent);
+            updated_sessions.insert(session_id);
+        }
+        for session_id in updated_sessions {
+            if let Ok(mut session) = self.sessions.get_session(&session_id) {
+                session.set_agents(self.agents.get_session_agents(&session_id));
+                let session = self.sessions.restore_session(session);
+                self.update_session_projection(session);
+            }
+        }
+        Ok(())
     }
 
     fn reconcile_restored_slices_after_restart(&self) -> Result<(), DaemonError> {

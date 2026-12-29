@@ -1,4 +1,6 @@
-use std::collections::BTreeMap;
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::MutexGuard;
 
 use rusqlite::{params, OptionalExtension};
@@ -791,6 +793,66 @@ impl OperationalHistoryStore {
         agent_id: &str,
     ) -> Result<Option<HistoryEvent>, DaemonError> {
         self.load_settlement_event(session_id, agent_id, None)
+    }
+
+    /// Agents among `candidates` whose latest stored prompt outcome is `"failed"` with no newer
+    /// `user_prompt` event after it. Walks `idx_history_events_agent_sequence` backwards per
+    /// candidate so startup cost stays proportional to restored agents, not total history length.
+    pub fn latest_unfollowed_failed_agents(
+        &self,
+        candidates: &[(&str, &str)],
+    ) -> Result<BTreeSet<(String, String)>, DaemonError> {
+        if candidates.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        self.delay_read_if_configured();
+        let connection = self.lock_read_connection(None)?;
+        let mut statement = connection
+            .prepare(
+                "SELECT kind, json_extract(event_json, ?3)
+                 FROM history_events
+                 WHERE agent_id = ?1
+                   AND session_id = ?2
+                   AND (
+                     kind = 'user_prompt'
+                     OR (kind = 'provider_status' AND json_extract(event_json, ?4) IS NOT NULL)
+                   )
+                 ORDER BY sequence DESC
+                 LIMIT 1",
+            )
+            .map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: None,
+                operation: "prepare latest failed agent settlement query",
+                message: error.to_string(),
+            })?;
+        let status_path = format!(
+            "$.metadata.{}",
+            super::PROMPT_SETTLEMENT_STATUS_METADATA_KEY
+        );
+        let settled_at_path = format!("$.metadata.{}", super::PROMPT_SETTLED_AT_MS_METADATA_KEY);
+        let mut failed = BTreeSet::new();
+        for &(session_id, agent_id) in candidates {
+            let latest = statement
+                .query_row(
+                    params![agent_id, session_id, &status_path, &settled_at_path],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()
+                .map_err(|error| DaemonError::SessionHistoryFailed {
+                    session_id: Some(session_id.to_string()),
+                    operation: "load latest agent prompt settlement status",
+                    message: error.to_string(),
+                })?;
+            if let Some((kind, status)) = latest {
+                if kind == "provider_status"
+                    && status.as_deref()
+                        == Some(crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str())
+                {
+                    failed.insert((session_id.to_string(), agent_id.to_string()));
+                }
+            }
+        }
+        Ok(failed)
     }
 
     /// When and how the prompt ended, if its end is stored.
