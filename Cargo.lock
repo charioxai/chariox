@@ -848,6 +848,7 @@ dependencies = [
  "shell-words",
  "str0m",
  "strsim",
+ "syn 2.0.118",
  "tar",
  "tempfile",
  "thiserror 2.0.18",

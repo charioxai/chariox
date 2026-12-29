@@ -2693,11 +2693,12 @@ fn request_decode_refusal_preserves_websocket_correlation_for_malformed_field() 
     assert!(!error.retryable);
     assert!(
         error.message.contains(
-            "AcceptAppHostAction.operation_id: invalid type: integer `17`, expected a string"
+            "AcceptAppHostAction.operation_id: invalid type: an integer, expected a string"
         ),
         "{}",
         error.message
     );
+    assert!(!error.message.contains("17"), "{}", error.message);
     assert!(!error
         .message
         .contains("update the Chariox client or kernel"));

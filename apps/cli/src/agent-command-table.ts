@@ -390,7 +390,15 @@ export function parseArguments(command: string, argv: readonly string[]): { flag
   }
   const required = spec.args?.filter(arg => !arg.startsWith("[")).length ?? 0
   const variadic = spec.args?.some(arg => arg.includes("...")) ?? false
-  if (positionals.length < required || (!variadic && positionals.length > (spec.args?.length ?? 0))) throw new CommandFailure("usage", usage(spec))
+  if (positionals.length < required || (!variadic && positionals.length > (spec.args?.length ?? 0))) {
+    if (command === "request" && positionals.length > 0) {
+      throw new CommandFailure(
+        "usage",
+        "chariox request reads one JSON request object from standard input, not from command arguments. Example: printf '%s\\n' '{\"ListSessions\":null}' | chariox request",
+      )
+    }
+    throw new CommandFailure("usage", usage(spec))
+  }
   return { flags: values, repeated, positionals }
 }
 
