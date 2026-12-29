@@ -4091,7 +4091,6 @@ pub mod tests {
         use chariox_app_package::v2::{
             ActionDoes, AgentActionGroup, Build, ManifestV2, RequiredFeature, RuntimeV2,
         };
-        use chariox_app_package::VerifiedApp as _;
         use chariox_app_package::{
             verify_app, Capabilities, Limits, Publisher, Ui, VerificationPolicy,
         };
@@ -4470,9 +4469,7 @@ pub mod tests {
             ActionDoes, AgentActionGroup, Build, ManifestV2, RequiredFeature, RuntimeV2,
         };
         use chariox_app_package::VerifiedApp as _;
-        use chariox_app_package::{
-            Capabilities, Limits, Publisher, TrustedPublisher, Ui, VerifiedApp as _,
-        };
+        use chariox_app_package::{Capabilities, Limits, Publisher, TrustedPublisher, Ui};
         use std::collections::BTreeMap;
         use std::sync::atomic::AtomicUsize;
 
@@ -4974,50 +4971,66 @@ pub mod tests {
             101,
             "com.example.inuse.app",
             "1.1.0",
+            pub_json.clone(),
+            serde_json::json!({}),
+        );
+        let v3_pkg = crate::runtime::app_package_preparation::test_package::archive_signed(
+            101,
+            "com.example.inuse.app",
+            "1.2.0",
             pub_json,
             serde_json::json!({}),
         );
         let v2_sha = format!("sha256:{:x}", Sha256::digest(&v2_pkg));
+        let v3_sha = format!("sha256:{:x}", Sha256::digest(&v3_pkg));
         let pkg_downloads = Arc::new(AtomicUsize::new(0));
         let pkg_downloads_srv = Arc::clone(&pkg_downloads);
         let now_ms = crate::session::unix_epoch_ms();
-        let catalog_bytes = serde_json::to_vec(&serde_json::json!({
-            "schema": STORE_CATALOG_SCHEMA,
-            "generated_at_ms": now_ms.saturating_sub(1_000),
-            "expires_at_ms": now_ms.saturating_add(3_600_000),
-            "publisher": {
-                "id": publisher.publisher_id,
-                "name": "InUse Publisher",
-                "key_id": publisher.key_id
-            },
-            "apps": [{
-                "app_id": "com.example.inuse.app",
-                "display_name": "InUse App",
-                "summary": "v1.1.0",
-                "description": "v1.1.0",
-                "category": "Productivity",
-                "version": "1.1.0",
+        let make_catalog = |version: &str, sha: &str, len: usize| {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "schema": STORE_CATALOG_SCHEMA,
+                "generated_at_ms": now_ms.saturating_sub(1_000),
+                "expires_at_ms": now_ms.saturating_add(3_600_000),
                 "publisher": {
                     "id": publisher.publisher_id,
                     "name": "InUse Publisher",
                     "key_id": publisher.key_id
                 },
-                "min_kernel_protocol": 1,
-                "required_features": [],
-                "runtime_engine": "wasm",
-                "package_url": "/v1/packages/com.example.inuse.app/1.1.0/app.chariox-app",
-                "package_sha256": v2_sha,
-                "package_bytes": v2_pkg.len() as u64
-            }]
-        }))
-        .unwrap();
-        let sig_text = base64::engine::general_purpose::STANDARD
-            .encode(signing.sign(&catalog_bytes).to_bytes());
+                "apps": [{
+                    "app_id": "com.example.inuse.app",
+                    "display_name": "InUse App",
+                    "summary": format!("v{version}"),
+                    "description": format!("v{version}"),
+                    "category": "Productivity",
+                    "version": version,
+                    "publisher": {
+                        "id": publisher.publisher_id,
+                        "name": "InUse Publisher",
+                        "key_id": publisher.key_id
+                    },
+                    "min_kernel_protocol": 1,
+                    "required_features": [],
+                    "runtime_engine": "wasm",
+                    "package_url": format!("/v1/packages/com.example.inuse.app/{version}/app.chariox-app"),
+                    "package_sha256": sha,
+                    "package_bytes": len as u64
+                }]
+            }))
+            .unwrap();
+            let sig = base64::engine::general_purpose::STANDARD
+                .encode(signing.sign(&bytes).to_bytes());
+            (bytes, sig)
+        };
+        let (v2_catalog, v2_sig) = make_catalog("1.1.0", &v2_sha, v2_pkg.len());
+        let (v3_catalog, v3_sig) = make_catalog("1.2.0", &v3_sha, v3_pkg.len());
+        let serve_v3 = Arc::new(AtomicBool::new(false));
+        let serve_v3_srv = Arc::clone(&serve_v3);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_srv = Arc::clone(&stop);
-        let pkg_bytes = v2_pkg.clone();
+        let v2_bytes = v2_pkg.clone();
+        let v3_bytes = v3_pkg.clone();
         let server = std::thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
             while !stop_srv.load(Ordering::Acquire) {
@@ -5030,28 +5043,36 @@ pub mod tests {
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let line = req.lines().next().unwrap_or("");
+                let use_v3 = serve_v3_srv.load(Ordering::Acquire);
                 if line.starts_with("GET /v1/catalog.json") {
+                    let body = if use_v3 { &v3_catalog } else { &v2_catalog };
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        catalog_bytes.len()
+                        body.len()
                     );
                     let _ = stream.write_all(hdr.as_bytes());
-                    let _ = stream.write_all(&catalog_bytes);
+                    let _ = stream.write_all(body);
                 } else if line.starts_with("GET /v1/catalog.sig") {
+                    let sig = if use_v3 { &v3_sig } else { &v2_sig };
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        sig_text.len()
+                        sig.len()
                     );
                     let _ = stream.write_all(hdr.as_bytes());
-                    let _ = stream.write_all(sig_text.as_bytes());
+                    let _ = stream.write_all(sig.as_bytes());
                 } else if line.starts_with("GET /v1/packages/") {
                     pkg_downloads_srv.fetch_add(1, Ordering::SeqCst);
+                    let body = if line.contains("/1.2.0/") {
+                        &v3_bytes
+                    } else {
+                        &v2_bytes
+                    };
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        pkg_bytes.len()
+                        body.len()
                     );
                     let _ = stream.write_all(hdr.as_bytes());
-                    let _ = stream.write_all(&pkg_bytes);
+                    let _ = stream.write_all(body);
                 }
             }
         });
@@ -5136,7 +5157,7 @@ pub mod tests {
         runtime
             .app_control()
             .deferred_store_updates()
-            .backdate_deferred_for_test(&owner, "inuse-app", Duration::from_secs(25 * 60 * 60));
+            .set_max_defer_for_test(Duration::ZERO);
         apply_deferred_store_updates(&runtime, &owner, Some("inuse-app")).await;
         assert_eq!(
             pkg_downloads.load(Ordering::SeqCst),
@@ -5144,8 +5165,18 @@ pub mod tests {
             "App with due waiting schedule must stay deferred even past always-in-use ceiling"
         );
 
-        // 4. Remove waiting schedule while phone view stays open and backdated > 24h:
-        //    always-in-use ceiling triggers handoff once quiescent (no active calls/deliveries/schedules).
+        // 4. Remove waiting schedule while phone view stays open and past always-in-use ceiling:
+        //    wait for any background warm-up start from open_user_app_view to finish, then verify
+        //    always-in-use ceiling triggers handoff once quiescent.
+        let warmup_deadline = Instant::now() + Duration::from_secs(10);
+        while runtime
+            .app_control()
+            .lifecycle()
+            .has_in_flight_operation(&owner, "inuse-app")
+            && Instant::now() < warmup_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         scheduled
             .remove_schedule(&owner, "inuse-app", "due-job")
             .unwrap();
@@ -5156,8 +5187,13 @@ pub mod tests {
             "quiescent App past always-in-use ceiling must trigger draft-preserving handoff update"
         );
 
-        // 5. Fresh check while phone view is still open (< 24h) defers again, then closing the
-        //    last view wakes the pump and applies the deferred update automatically.
+        // 5. Fresh check for v1.2.0 while phone view is still open (< 24h) defers again, then
+        //    closing the last view wakes the pump and applies the deferred update automatically.
+        serve_v3.store(true, Ordering::Release);
+        runtime
+            .app_control()
+            .deferred_store_updates()
+            .set_max_defer_for_test(Duration::from_secs(24 * 60 * 60));
         clear_catalog_cache_for_test();
         auto_update_store_apps(&config, &runtime, &owner, true).await;
         assert_eq!(

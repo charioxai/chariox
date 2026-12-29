@@ -345,16 +345,8 @@ impl DeferredStoreUpdates {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn backdate_deferred_for_test(&self, owner: &str, installation_id: &str, age: Duration) {
-        if let Some(entry) = self
-            .lock()
-            .deferred
-            .get_mut(&(owner.to_owned(), installation_id.to_owned()))
-        {
-            if let Some(earlier) = Instant::now().checked_sub(age) {
-                entry.first_deferred_at = earlier;
-            }
-        }
+    pub fn set_max_defer_for_test(&self, max_defer: Duration) {
+        self.lock().max_defer = max_defer;
     }
 }
 
@@ -399,7 +391,7 @@ pub(crate) async fn is_app_actively_busy(
         }
         if control
             .lifecycle()
-            .has_pending_owner(owner, installation_id)
+            .has_in_flight_operation(owner, installation_id)
         {
             return true;
         }
