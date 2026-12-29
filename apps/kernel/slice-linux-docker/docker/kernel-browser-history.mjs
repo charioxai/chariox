@@ -841,52 +841,66 @@ export function buildScrollRestoreDocumentScript(target) {
       this.cancelled = true;
       cleanup();
     },
-    tryApply() {
+    tryApply({ allowClamp = false } = {}) {
       if (this.cancelled) return { status: "cancelled", readyState: document.readyState };
+      if (this.applied) return { status: "applied", x: this.lastX, y: this.lastY, readyState: document.readyState };
       const nowUrl = normUrl();
       if (nowUrl !== TARGET.url) { cleanup(); return { status: "url_mismatch", currentUrl: nowUrl, readyState: document.readyState }; }
       const { se, x, y, maxX, maxY } = readScroll();
       if (!se) return { status: "loading", readyState: document.readyState };
       if ((x !== 0 || y !== 0) && (Math.abs(x - this.lastX) > 2 || Math.abs(y - this.lastY) > 2)) {
+        if (Math.abs(x - TARGET.x) <= 2 && Math.abs(y - TARGET.y) <= 2) {
+          this.applied = true;
+          this.lastX = x;
+          this.lastY = y;
+          cleanup();
+          return { status: "applied", x, y, readyState: document.readyState };
+        }
         this.cancel();
         return { status: "user_scrolled", x, y, readyState: document.readyState };
       }
-      if (maxX === 0 && maxY === 0) {
-        return { status: document.readyState === "loading" ? "loading" : "not_scrollable", x, y, maxX, maxY, readyState: document.readyState };
+      const canReach = maxX >= TARGET.x - 2 && maxY >= TARGET.y - 2;
+      if (!canReach) {
+        if (!allowClamp) {
+          return { status: document.readyState === "loading" ? "loading" : "growing", x, y, maxX, maxY, readyState: document.readyState };
+        }
+        if (maxX === 0 && maxY === 0) {
+          this.applied = true;
+          cleanup();
+          return { status: "not_scrollable", x: 0, y: 0, maxX: 0, maxY: 0, readyState: document.readyState };
+        }
       }
       const wantX = Math.min(TARGET.x, maxX);
       const wantY = Math.min(TARGET.y, maxY);
       window.scrollTo({ left: wantX, top: wantY, behavior: "instant" });
       const after = readScroll();
+      // Apply at most ONE scroll movement: never chain small jumps while growing and never chase endless lists.
+      this.applied = true;
       this.lastX = after.x;
       this.lastY = after.y;
-      if (Math.abs(after.x - TARGET.x) <= 2 && Math.abs(after.y - TARGET.y) <= 2) {
-        this.applied = true;
-        cleanup();
-        return { status: "applied", x: after.x, y: after.y, readyState: document.readyState };
-      }
-      return { status: "partial", x: after.x, y: after.y, maxX: after.maxX, maxY: after.maxY, readyState: document.readyState };
+      cleanup();
+      return { status: "applied", clamped: !canReach, x: after.x, y: after.y, readyState: document.readyState };
     },
   };
   globalThis.__charioxScrollRestore = state;
   const attachObserver = () => {
     if (ro || state.cancelled || state.applied || typeof ResizeObserver !== "function" || !document.documentElement) return;
     try {
-      ro = new ResizeObserver(() => { state.tryApply(); });
+      ro = new ResizeObserver(() => { state.tryApply({ allowClamp: false }); });
       ro.observe(document.documentElement);
     } catch {}
   };
   const onReady = () => {
     attachObserver();
-    state.tryApply();
+    state.tryApply({ allowClamp: false });
     if (!state.cancelled && !state.applied && typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(() => { state.tryApply(); });
+      requestAnimationFrame(() => { state.tryApply({ allowClamp: false }); });
     }
   };
   const onLoad = () => {
     onReady();
     if (!state.cancelled && !state.applied && !settleTimer) {
-      settleTimer = setTimeout(() => { cleanup(); }, 3000);
+      settleTimer = setTimeout(() => { state.tryApply({ allowClamp: true }); }, 600);
     }
   };
   for (const type of ["wheel", "touchstart", "pointerdown", "keydown"]) {
@@ -899,14 +913,15 @@ export function buildScrollRestoreDocumentScript(target) {
 })()`;
 }
 
-export function buildRestoreScrollPositionExpression(target) {
+export function buildRestoreScrollPositionExpression(target, { allowClamp = false } = {}) {
   return `(() => {
   /* charioxScrollRestore */
   ${scrollRestoreHelpersSource(target)}
+  const ALLOW_CLAMP = ${allowClamp ? "true" : "false"};
   const existing = globalThis.__charioxScrollRestore;
   if (existing && existing.url === TARGET.url && existing.x === TARGET.x && existing.y === TARGET.y) {
     if (existing.applied) return { status: "applied", x: existing.lastX, y: existing.lastY, readyState: document.readyState };
-    return existing.tryApply();
+    return existing.tryApply({ allowClamp: ALLOW_CLAMP });
   }
   const currentUrl = normUrl();
   if (currentUrl !== TARGET.url) return { status: "url_mismatch", currentUrl, readyState: document.readyState };
@@ -915,21 +930,27 @@ export function buildRestoreScrollPositionExpression(target) {
   if (!se) return { status: "loading", readyState: document.readyState };
   if (x !== 0 || y !== 0) {
     if (Math.abs(x - TARGET.x) <= 2 && Math.abs(y - TARGET.y) <= 2) {
+      globalThis.__charioxScrollRestore = { url: TARGET.url, x: TARGET.x, y: TARGET.y, applied: true, cancelled: false, lastX: x, lastY: y, cancel() { this.cancelled = true; }, tryApply() { return { status: "applied", x: this.lastX, y: this.lastY, readyState: document.readyState }; } };
       return { status: "applied", x, y, readyState: document.readyState };
     }
     return { status: "user_scrolled", x, y, readyState: document.readyState };
   }
-  if (maxX === 0 && maxY === 0) {
-    return { status: "not_scrollable", x, y, maxX, maxY, readyState: document.readyState };
+  const canReach = maxX >= TARGET.x - 2 && maxY >= TARGET.y - 2;
+  if (!canReach) {
+    if (!ALLOW_CLAMP) {
+      return { status: "growing", x, y, maxX, maxY, readyState: document.readyState };
+    }
+    if (maxX === 0 && maxY === 0) {
+      globalThis.__charioxScrollRestore = { url: TARGET.url, x: TARGET.x, y: TARGET.y, applied: true, cancelled: false, lastX: 0, lastY: 0, cancel() { this.cancelled = true; }, tryApply() { return { status: "not_scrollable", x: 0, y: 0, maxX: 0, maxY: 0, readyState: document.readyState }; } };
+      return { status: "not_scrollable", x: 0, y: 0, maxX: 0, maxY: 0, readyState: document.readyState };
+    }
   }
   const wantX = Math.min(TARGET.x, maxX);
   const wantY = Math.min(TARGET.y, maxY);
   window.scrollTo({ left: wantX, top: wantY, behavior: "instant" });
   const after = readScroll();
-  if (Math.abs(after.x - TARGET.x) <= 2 && Math.abs(after.y - TARGET.y) <= 2) {
-    return { status: "applied", x: after.x, y: after.y, readyState: document.readyState };
-  }
-  return { status: "partial", x: after.x, y: after.y, maxX: after.maxX, maxY: after.maxY, readyState: document.readyState };
+  globalThis.__charioxScrollRestore = { url: TARGET.url, x: TARGET.x, y: TARGET.y, applied: true, cancelled: false, lastX: after.x, lastY: after.y, cancel() { this.cancelled = true; }, tryApply() { return { status: "applied", x: this.lastX, y: this.lastY, readyState: document.readyState }; } };
+  return { status: "applied", clamped: !canReach, x: after.x, y: after.y, readyState: document.readyState };
 })()`;
 }
 

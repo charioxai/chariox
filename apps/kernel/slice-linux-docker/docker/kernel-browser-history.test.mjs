@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 664: focused unit tests for TabHistoryRegistry trimming, restoration, redaction, and edge cases.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -1061,12 +1063,13 @@ test("Row 3068: TabScrollPositionRegistry persists non-zero reading place, prese
   assert.equal(reg.serialize("host-tab-2", "https://other.org/long", []), null);
 });
 
-test("Row 3068: document-start scroll restore script runs in isolated world, never touches history.scrollRestoration, handles growing height, and yields immediately to user scroll", () => {
+test("Row 3068: document-start scroll restore script runs in isolated world, never touches history.scrollRestoration, applies at most one movement on multi-step growth and endless lists, and yields to user scroll", () => {
   const url = "https://reading.example.com/long";
-  const makeEnv = ({ scrollHeight = 4000, readyState = "interactive", isIframe = false } = {}) => {
+  const makeEnv = ({ scrollHeight = 4000, readyState = "interactive", isIframe = false, onScroll = null } = {}) => {
     const winListeners = new Map();
     const docListeners = new Map();
     let scrollRestorationWrites = 0;
+    const scrollCalls = [];
     const history = {
       _sr: "auto",
       get scrollRestoration() { return this._sr; },
@@ -1089,6 +1092,8 @@ test("Row 3068: document-start scroll restore script runs in isolated world, nev
         win.scrollY = Math.min(maxY, Math.max(0, Math.round(top || 0)));
         docEl.scrollLeft = win.scrollX;
         docEl.scrollTop = win.scrollY;
+        scrollCalls.push({ x: win.scrollX, y: win.scrollY });
+        onScroll?.({ x: win.scrollX, y: win.scrollY, maxY, docEl });
       },
       addEventListener(type, fn) { (winListeners.get(type) ?? winListeners.set(type, new Set()).get(type)).add(fn); },
       removeEventListener(type, fn) { winListeners.get(type)?.delete(fn); },
@@ -1121,24 +1126,66 @@ test("Row 3068: document-start scroll restore script runs in isolated world, nev
       clearTimeout,
     });
     ctx.globalThis = ctx;
-    return { ctx, win, document, docEl, getScrollRestorationWrites: () => scrollRestorationWrites, triggerResize: () => resizeCb?.() };
+    return { ctx, win, document, docEl, scrollCalls, getScrollRestorationWrites: () => scrollRestorationWrites, triggerResize: () => resizeCb?.() };
   };
 
-  // 1. Growing page: starts at 1400px (maxY=600 -> partial), grows to 4000px -> ResizeObserver applies exact 1800px; history.scrollRestoration untouched!
-  const env1 = makeEnv({ scrollHeight: 1400, readyState: "interactive" });
+  // 1. Multi-step growing page (800 -> 1400 -> 2000 -> 4000px): ZERO intermediate jumps, ONE single movement to 1800px; history.scrollRestoration untouched!
+  const env1 = makeEnv({ scrollHeight: 800, readyState: "interactive" });
   vm.runInContext(buildScrollRestoreDocumentScript({ url, x: 0, y: 1800 }), env1.ctx);
-  assert.equal(env1.win.scrollY, 600, "clamps to current maxY while page is still growing");
+  assert.equal(env1.scrollCalls.length, 0, "must not scroll while height is below target");
+  env1.docEl.scrollHeight = 1400;
+  env1.triggerResize();
+  assert.equal(env1.scrollCalls.length, 0, "must not jump to 600px on intermediate step 1");
+  env1.docEl.scrollHeight = 2000;
+  env1.triggerResize();
+  assert.equal(env1.scrollCalls.length, 0, "must not jump to 1200px on intermediate step 2");
   env1.docEl.scrollHeight = 4000;
   env1.triggerResize();
-  assert.equal(env1.win.scrollY, 1800, "reaches exact 1800px once layout grows");
+  assert.deepEqual(env1.scrollCalls, [{ x: 0, y: 1800 }], "must apply exactly ONE scroll movement directly to 1800px");
   assert.equal(env1.getScrollRestorationWrites(), 0, "must never write history.scrollRestoration");
   const probe1 = vm.runInContext(buildRestoreScrollPositionExpression({ url, x: 0, y: 1800 }), env1.ctx);
   assert.equal(probe1.status, "applied");
 
-  // 2. Person already scrolled (wheel or scrollY moved away) -> cancels immediately and never yanks back!
+  // 2. Endless list (starts at 1500px / maxY=700, target=3000; scrolling near bottom appends more pages):
+  // goes as far as the page is long ONCE and stops — NEVER chains page after page!
+  let appendedPages = 0;
+  const envEndless = makeEnv({
+    scrollHeight: 1500,
+    readyState: "complete",
+    onScroll: ({ y, maxY, docEl }) => {
+      if (y >= maxY - 50) {
+        appendedPages++;
+        docEl.scrollHeight += 1500;
+      }
+    },
+  });
+  vm.runInContext(buildScrollRestoreDocumentScript({ url, x: 0, y: 3000 }), envEndless.ctx);
+  assert.equal(envEndless.scrollCalls.length, 0, "does not prematurely scroll mid-load");
+  // Once settled, allowClamp=true scrolls ONCE to maxY=700 and stops, even though Page 2 appended!
+  const clamped = vm.runInContext(buildRestoreScrollPositionExpression({ url, x: 0, y: 3000 }, { allowClamp: true }), envEndless.ctx);
+  assert.equal(clamped.status, "applied");
+  assert.equal(clamped.clamped, true);
+  assert.deepEqual(envEndless.scrollCalls, [{ x: 0, y: 700 }], "endless list gets at most ONE scroll to initial bottom");
+  envEndless.triggerResize();
+  const afterAppend = vm.runInContext(buildRestoreScrollPositionExpression({ url, x: 0, y: 3000 }, { allowClamp: true }), envEndless.ctx);
+  assert.equal(afterAppend.status, "applied");
+  assert.equal(envEndless.scrollCalls.length, 1, "must NOT chase page 2 / page 3 on an endless list");
+  assert.equal(appendedPages, 1, "must not trigger additional endless-list page fetches");
+
+  // 3. Fallback path (no document-start script installed): growing -> applied, or clamped -> applied on follow-up probe (never self-cancels as user_scrolled!).
+  const envFb = makeEnv({ scrollHeight: 1500, readyState: "complete" });
+  const fbGrow = vm.runInContext(buildRestoreScrollPositionExpression({ url, x: 0, y: 3000 }, { allowClamp: false }), envFb.ctx);
+  assert.equal(fbGrow.status, "growing");
+  assert.equal(envFb.scrollCalls.length, 0);
+  const fbClamp = vm.runInContext(buildRestoreScrollPositionExpression({ url, x: 0, y: 3000 }, { allowClamp: true }), envFb.ctx);
+  assert.equal(fbClamp.status, "applied");
+  assert.equal(fbClamp.y, 700);
+  const fbFollowup = vm.runInContext(buildRestoreScrollPositionExpression({ url, x: 0, y: 3000 }, { allowClamp: true }), envFb.ctx);
+  assert.equal(fbFollowup.status, "applied", "fallback follow-up probe must recognize its own clamped scroll instead of returning user_scrolled");
+
+  // 4. Person already scrolled (wheel or scrollY moved away) -> cancels immediately and never yanks back!
   const env2 = makeEnv({ scrollHeight: 1400, readyState: "interactive" });
   vm.runInContext(buildScrollRestoreDocumentScript({ url, x: 0, y: 1800 }), env2.ctx);
-  assert.equal(env2.win.scrollY, 600);
   env2.win.dispatch("wheel");
   env2.docEl.scrollHeight = 4000;
   env2.win.scrollTo({ left: 0, top: 200 });
@@ -1147,15 +1194,15 @@ test("Row 3068: document-start scroll restore script runs in isolated world, nev
   const probe2 = vm.runInContext(buildRestoreScrollPositionExpression({ url, x: 0, y: 1800 }), env2.ctx);
   assert.equal(probe2.status, "cancelled");
 
-  // 3. Host-side cancel expression cancels in-page restore state cleanly.
+  // 5. Host-side cancel expression cancels in-page restore state cleanly.
   const env3 = makeEnv({ scrollHeight: 1400, readyState: "interactive" });
   vm.runInContext(buildScrollRestoreDocumentScript({ url, x: 0, y: 1800 }), env3.ctx);
   vm.runInContext(CANCEL_SCROLL_RESTORE_EXPRESSION, env3.ctx);
   env3.docEl.scrollHeight = 4000;
   env3.triggerResize();
-  assert.equal(env3.win.scrollY, 600, "host cancel stops further automatic scroll restoration");
+  assert.equal(env3.win.scrollY, 0, "host cancel stops further automatic scroll restoration");
 
-  // 4. Child iframe does not apply top-level scroll restore.
+  // 6. Child iframe does not apply top-level scroll restore.
   const env4 = makeEnv({ scrollHeight: 4000, readyState: "complete", isIframe: true });
   vm.runInContext(buildScrollRestoreDocumentScript({ url, x: 0, y: 1800 }), env4.ctx);
   assert.equal(env4.win.scrollY, 0, "iframe must not inherit top-frame scroll restore");

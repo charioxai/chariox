@@ -1756,8 +1756,13 @@ export class KernelBrowserHost {
       const value = reply?.result?.value;
       if (!value || typeof value !== "object") return false;
       const pageUrl = typeof value.url === "string" && value.url ? value.url : tab.url;
-      // Do not overwrite a still-pending scroll restore while the document is blank, loading, or an error page.
-      if (this.scrollPositions.pendingFor(tab.tab_id) && (isTransientDraftPageUrl(pageUrl) || value.readyState === "loading")) {
+      // Do not overwrite a still-pending scroll restore while the document is blank, loading, an error page,
+      // or still at (0, 0) waiting to finish restoring (an intentional user scroll clears pending first).
+      if (this.scrollPositions.pendingFor(tab.tab_id) && (
+        isTransientDraftPageUrl(pageUrl)
+        || value.readyState === "loading"
+        || (value.x === 0 && value.y === 0)
+      )) {
         return false;
       }
       return this.scrollPositions.observe(tab.tab_id, pageUrl, { x: value.x, y: value.y }, {
@@ -1844,9 +1849,8 @@ export class KernelBrowserHost {
     });
     const run = async () => {
       const ramp = [50, 100, 150, 250, 400, 500];
-      let completeUnreached = 0;
+      let completeGrowing = 0;
       let transientProbes = 0;
-      let lastPartial = null;
       for (;;) {
         if (this.generation !== generation || this.stopping || !this.isBrowserLive() || this.protection.unknown || this.isDraftRestoreHeld(tabId)) return;
         const target = this.scrollPositions.pendingFor(tabId);
@@ -1855,11 +1859,19 @@ export class KernelBrowserHost {
         let sawComplete = false;
         try {
           const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
-          const reply = await this.evaluateInScrollWorld(connection, sessionId, tab.target_id, buildRestoreScrollPositionExpression(target), 500);
+          // After complete page load + short settle (~600ms, 2 complete probes), allow ONE final clamped scroll and stop.
+          const allowClamp = completeGrowing >= 2;
+          const reply = await this.evaluateInScrollWorld(connection, sessionId, tab.target_id, buildRestoreScrollPositionExpression(target, { allowClamp }), 500);
           const outcome = reply?.result?.value;
           if (outcome?.status === "applied") {
             this.scrollPositions.markRestored(tabId, { x: outcome.x, y: outcome.y });
             void this.removeScrollRestoreScript(tabId);
+            if (outcome.clamped) void this.save().catch(() => {});
+            return;
+          } else if (outcome?.status === "not_scrollable") {
+            this.scrollPositions.clearPendingRestore(tabId, { drop: true });
+            void this.removeScrollRestoreScript(tabId);
+            void this.save().catch(() => {});
             return;
           } else if (outcome?.status === "cancelled" || outcome?.status === "user_scrolled") {
             this.scrollPositions.clearPendingRestore(tabId, { drop: true });
@@ -1875,36 +1887,22 @@ export class KernelBrowserHost {
               void this.save().catch(() => {});
               return;
             }
-            completeUnreached = 0;
+            completeGrowing = 0;
             transientProbes++;
-          } else if (outcome?.status === "partial" || outcome?.status === "not_scrollable") {
-            if (outcome.status === "partial" && Number.isFinite(outcome.x) && Number.isFinite(outcome.y)) {
-              lastPartial = { x: outcome.x, y: outcome.y };
-            }
-            if (outcome.readyState === "complete") {
-              sawComplete = true;
-              completeUnreached++;
-              transientProbes = 0;
-              if (completeUnreached >= 6) {
-                this.scrollPositions.clearPendingRestore(tabId, { settledPos: lastPartial });
-                void this.removeScrollRestoreScript(tabId);
-                void this.save().catch(() => {});
-                return;
-              }
-            } else {
-              completeUnreached = 0;
-              transientProbes++;
-            }
+          } else if (outcome?.status === "growing" && outcome.readyState === "complete") {
+            sawComplete = true;
+            completeGrowing++;
+            transientProbes = 0;
           } else {
-            completeUnreached = 0;
+            completeGrowing = 0;
             transientProbes++;
           }
         } catch {
-          completeUnreached = 0;
+          completeGrowing = 0;
           transientProbes++;
         }
         if (!sawComplete && transientProbes >= 60) return;
-        const waitMs = sawComplete ? 500 : (ramp[Math.max(0, transientProbes - 1)] ?? 1000);
+        const waitMs = sawComplete ? 300 : (ramp[Math.max(0, transientProbes - 1)] ?? 1000);
         await pause(waitMs);
       }
     };

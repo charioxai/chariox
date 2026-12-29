@@ -8825,9 +8825,13 @@ test("Row 3068: reading scroll position survives restart in isolated world witho
         if (cur.y > 0 && Math.abs(cur.y - target.y) > 2) {
           return { result: { value: { status: "user_scrolled", x: cur.x, y: cur.y, readyState: phase.readyState } } };
         }
+        const allowClamp = params.expression.includes("const ALLOW_CLAMP = true;");
+        if (phase.maxY < target.y - 2 && !allowClamp) {
+          return { result: { value: { status: "growing", x: cur.x, y: cur.y, readyState: phase.readyState } } };
+        }
         const appliedY = Math.min(target.y, phase.maxY);
         scrollByTarget.set(targetId, { x: target.x, y: appliedY });
-        return { result: { value: { status: appliedY >= target.y - 2 ? "applied" : "partial", x: target.x, y: appliedY, readyState: phase.readyState } } };
+        return { result: { value: { status: "applied", clamped: phase.maxY < target.y - 2, x: target.x, y: appliedY, readyState: phase.readyState } } };
       }
     }
     return origSend(method, params, sessionId);
@@ -8914,7 +8918,27 @@ test("Row 3068: reading scroll position survives restart in isolated world witho
     await advanceMs(400);
     assert.deepEqual(scrollByTarget.get(offTarget), { x: 0, y: 1800 }, "reload after offline error page restores 1800px");
 
-    // 4. Never fight a person who already scrolled (viewer scroll input cancels pending restore immediately).
+    // 4. stopNow() during a pending restore on an interactive y=0 page must NOT wipe scroll_position from tabs.json.
+    await host.stop();
+    await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+      generation: 11,
+      active_tab_id: "host-tab-scroll-interactive",
+      tabs: [
+        { tab_id: "host-tab-scroll-interactive", url: articleUrl, title: "Article", scroll_position: { url: articleUrl, x: 0, y: 1800 } },
+      ],
+    }));
+    pagePhaseByUrl.set(articleUrl, { url: articleUrl, readyState: "interactive", maxY: 600 });
+    scrollByTarget.clear();
+    await host.start();
+    assert.deepEqual(host.scrollPositions.pendingFor("host-tab-scroll-interactive"), { url: articleUrl, x: 0, y: 1800 });
+    await host.stop();
+    assert.deepEqual(
+      JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs.find(x => x.tab_id === "host-tab-scroll-interactive")?.scroll_position,
+      { url: articleUrl, x: 0, y: 1800 },
+      "stop() while pending restore is still at y=0 on interactive page must preserve scroll_position",
+    );
+
+    // 5. Never fight a person who already scrolled (viewer scroll input cancels pending restore immediately).
     await host.stop();
     await writeFile(path.join(root, "tabs.json"), JSON.stringify({
       generation: 12,
