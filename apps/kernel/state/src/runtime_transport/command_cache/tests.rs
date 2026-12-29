@@ -577,17 +577,17 @@ async fn persistent_command_cache_compacts_by_total_bytes() {
 
 #[tokio::test]
 async fn persistent_command_cache_drops_oversized_records_on_load() {
-    let path = temp_cache_path("drop-oversized-records");
+    let dir = crate::test_support::TestTempDir::new("drop-oversized-records");
+    let path = dir.path().join("command-results.jsonl");
     let oversized_fingerprint = CommandResultCache::fingerprint_from_bytes_for_test(b"huge");
     let small_fingerprint = CommandResultCache::fingerprint_from_bytes_for_test(b"small");
+    let oversized_payload = "x".repeat(COMMAND_RESULT_CACHE_MAX_PERSISTED_RECORD_BYTES as usize);
     let oversized = persistent_result_for_test(
         "command-huge",
         oversized_fingerprint.clone(),
         crate::session::unix_epoch_ms(),
         Some(serde_json::json!({
-            "payload": "x".repeat(
-                COMMAND_RESULT_CACHE_MAX_PERSISTED_RECORD_BYTES as usize
-            )
+            "payload": oversized_payload
         })),
     );
     let small = persistent_result_for_test(
@@ -601,20 +601,26 @@ async fn persistent_command_cache_drops_oversized_records_on_load() {
     let cache = CommandResultCache::new_with_persistent_path(path.clone())
         .expect("persistent cache should initialize");
 
-    assert!(matches!(
-        cache.reserve("command-huge", &oversized_fingerprint).await,
-        CommandReservation::Dispatch
-    ));
-    cache.forget_pending("command-huge").await;
+    let CommandReservation::Wait(rx) = cache.reserve("command-huge", &oversized_fingerprint).await
+    else {
+        panic!("oversized recovered command must be fenced instead of re-dispatched");
+    };
+    let cached = rx.await.expect("fenced oversized command result frame");
+    assert_eq!(*cached.response_value(), None);
+    let error = cached
+        .error
+        .expect("fenced oversized command must answer with an error");
+    assert_eq!(error.code, "command_result_lost");
+    assert!(!error.retryable);
     assert!(matches!(
         cache.reserve("command-small", &small_fingerprint).await,
         CommandReservation::Wait(_)
     ));
     let stored = fs::read_to_string(&path).expect("compacted cache should exist");
-    assert!(!stored.contains("command-huge"));
+    assert!(stored.contains("command-huge"));
+    assert!(stored.contains("command_result_lost"));
+    assert!(!stored.contains(&oversized_payload));
     assert!(stored.contains("command-small"));
-
-    let _ = fs::remove_file(path);
 }
 
 #[tokio::test]
@@ -720,7 +726,8 @@ async fn command_cache_byte_bounds_oversized_non_persisted_results_in_memory() {
 
 #[tokio::test]
 async fn persistent_command_cache_ignores_malformed_lines() {
-    let path = temp_cache_path("ignore-malformed");
+    let dir = crate::test_support::TestTempDir::new("ignore-malformed");
+    let path = dir.path().join("command-results.jsonl");
     fs::write(
             &path,
             [
@@ -735,8 +742,6 @@ async fn persistent_command_cache_ignores_malformed_lines() {
         .expect("malformed lines should not prevent cache load");
 
     assert_eq!(cache.completed_count().await, 1);
-
-    let _ = fs::remove_file(path);
 }
 
 #[test]
