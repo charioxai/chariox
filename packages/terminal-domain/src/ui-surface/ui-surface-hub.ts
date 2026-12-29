@@ -38,7 +38,7 @@ export class UiActionFailure extends Error {
 /** What runs the calls: the shell's declared actions and the one function that carries out each call. */
 export interface UiSurfaceHost {
   /** Read at each registration; the shell loads them then, not with its first paint. */
-  readonly declarations: () => Promise<readonly unknown[]>
+  readonly declarations: (protocol?: number | null) => Promise<readonly unknown[]>
   /** Resolves with the call's value; rejects with `UiActionFailure`. `signal` aborts when the kernel gives the call up. */
   run(call: UiCall, signal: AbortSignal): Promise<unknown>
 }
@@ -251,7 +251,7 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
       && (surface.protocol === null || surface.protocol >= uiSurfaceResumeMinimumProtocolVersion)
     void (async () => {
       const subscriptionId = await surface.link.openUiSurface!()
-      const registrations = await deps.host.declarations()
+      const registrations = await deps.host.declarations(surface.protocol)
       const reply = await surface.link.send<{ readonly UiSurfaceRegistered?: { readonly surface_id?: unknown } }>({
         RegisterUiSurface: {
           subscription_request_id: subscriptionId,
@@ -372,12 +372,13 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
       if (surface.refused) clearProgramRefusal(surface)
       return
     }
+    const protocolResolved = surface.protocol === null && status.protocol !== null
     const protocolChanged = surface.protocol !== null && status.protocol !== null && status.protocol !== surface.protocol
     if (status.protocol !== null && (!surface.refused || protocolChanged)) surface.protocol = status.protocol
-    if (!surface.linkInterrupted && !protocolChanged) return
+    if (!surface.linkInterrupted && !protocolChanged && !protocolResolved) return
     surface.linkInterrupted = false
     if (surface.refused) clearProgramRefusal(surface)
-    if (surface.surfaceId === null || surface.slowRetry || protocolChanged) retryNow(surface)
+    if (surface.surfaceId === null || surface.slowRetry || protocolChanged || protocolResolved) retryNow(surface, protocolResolved && !protocolChanged ? surface.surfaceId : undefined)
   }
 
   const onEvent = (surface: Surface) => (event: KernelEventRecord) => {

@@ -43,7 +43,7 @@ fn app_agent_rules_contract_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "aa8f8a6008b03d036382ddb1333e7294dde1b949961cdd2f0371b1759bd0c395"
+        "c5fcfebf1eeb74235ac145937c6a6a774b9db6d8ddf635e8b3de1149af248fe0"
     );
     // Three values only, one change at a time, and no field that names who asks.
     for forged in [

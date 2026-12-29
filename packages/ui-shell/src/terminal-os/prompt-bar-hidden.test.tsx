@@ -242,3 +242,49 @@ test("row 2924 round 2 breaks: inert hidden box, Escape/click-outside after send
   assert.equal(bar.dataset.desktopFloating, "false", "Escape must close floating prompt after send refusal")
   assert.equal(textarea.value, "é!", "draft stays kept after dismissing send refusal")
 })
+
+test("row 2924 commit 3 polish: Escape keeps draft with no badge, next letter appends intact, and Escape from prompt-box child restores prior focus", async t => {
+  const storage = memoryStorage()
+  const shell = await startDesktop(t, { storage })
+  await shell.click("[data-action='hide-prompt-bar']")
+  const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const textarea = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  const corner = shell.doc.querySelector<HTMLElement>(".prompt-hidden-corner")!
+  const view = shell.doc.defaultView!
+
+  // Focus a non-prompt button before typing so Escape can restore focus there.
+  const priorButton = shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-dock']")!
+  priorButton.focus()
+
+  // Type a draft, press Escape -> no kept-draft sign in corner, focus returns to priorButton.
+  await shell.press({ key: "h" })
+  assert.equal(bar.dataset.desktopFloating, "true")
+  assert.equal(textarea.value, "h")
+  await act(async () => {
+    textarea.value = "hi"
+    textarea.setSelectionRange(2, 2)
+    textarea.dispatchEvent(new view.Event("input", { bubbles: true }))
+  })
+  assert.equal(textarea.value, "hi")
+  await act(async () => {
+    textarea.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
+  })
+  assert.equal(bar.dataset.desktopFloating, "false")
+  assert.equal(corner.textContent?.trim(), "", "no kept-draft indicator when hidden after Escape")
+  assert.equal(shell.doc.activeElement, priorButton, "Escape returns focus to prior button")
+
+  // Next letter reopens floating prompt with kept draft + new letter intact (nothing lost).
+  await shell.press({ key: "!" })
+  assert.equal(bar.dataset.desktopFloating, "true")
+  assert.equal(textarea.value, "hi!", "kept draft returns and next letter appends without loss")
+
+  // Tabbing inside .prompt-box (e.g. onto .prompt-plus) and pressing Escape restores prior focus too.
+  const plusBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='prompt-plus']")!
+  plusBtn.focus()
+  assert.equal(shell.doc.activeElement, plusBtn)
+  await act(async () => {
+    plusBtn.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
+  })
+  assert.equal(bar.dataset.desktopFloating, "false", "Escape from prompt-box child dismisses floating prompt")
+  assert.equal(shell.doc.activeElement, priorButton, "Escape from prompt-box child restores prior focus instead of dropping to body")
+})

@@ -876,10 +876,11 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     totals,
     topBarFixed: !topBarAutoHide,
     headersHidden,
+    promptHidden: !compact && !popouts.child && desktopPrompt.hidden,
     fullscreen: fullscreen.active,
     notice: shownNotice,
     desktopApps: machineApps,
-  } : null, [readyState, uiSurfaceOutline, dock.preferences.kept, dock.preferences.hidden, dock.reveal.revealed, badges, agentsPanel.open, agentsPanel.controls.pinned, agentsPanel.controls.width, uiSurfaceTheme, compact, totals, topBarAutoHide, headersHidden, fullscreen.active, shownNotice, machineApps])
+  } : null, [readyState, uiSurfaceOutline, dock.preferences.kept, dock.preferences.hidden, dock.reveal.revealed, badges, agentsPanel.open, agentsPanel.controls.pinned, agentsPanel.controls.width, uiSurfaceTheme, compact, popouts.child, desktopPrompt.hidden, totals, topBarAutoHide, headersHidden, fullscreen.active, shownNotice, machineApps])
   const uiSurface = <UiSurface ReloadNotice={ReloadNotice} host={host} navigator={navigator} outline={kernelChoicesOutline} enabled={session.status === "ready" && !popouts.child} presence={uiPresence} panelShows={panelShows}
     onSurfaceOpened={floating ? parkPhoneAssistant : undefined}
     context={session.status === "ready" && change ? {
@@ -892,6 +893,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
         : popouts.open,
       focusWindow: windowId => { if (!popouts.focus(windowId)) change(current => focusWindow(current, windowId)) },
       dock: { kept: dock.preferences.kept, hidden: dock.preferences.hidden, revealed: dock.reveal.revealed, keep: dock.keep, remove: dock.remove, toggleHidden: dock.toggleHidden, show: dock.reveal.show },
+      prompt: { hidden: !popouts.child && desktopPrompt.hidden, compact, setHidden: desktopPrompt.setHidden },
       panel: { open: agentsPanel.open, pinned: agentsPanel.controls.pinned, width: agentsPanel.controls.width, setOpen: agentsPanel.setOpen, setPinned: agentsPanel.controls.setPinned, setWidth: agentsPanel.controls.setWidth,
         choose: setPanelChoice },
       // A command goes to the window the call named, rendered by then: its change above is flushed before the command looks for it.

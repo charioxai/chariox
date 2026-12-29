@@ -380,6 +380,22 @@ export const shellUiDeclarations = [
     }
   },
   {
+    "name": "prompt.hide",
+    "description": "Hide or show the desktop prompt area.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "hidden": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "hidden"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
     "name": "panel.open",
     "description": "Open or close the agents panel.",
     "inputSchema": {

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { uiSurfaceSentinel, type KernelEventRecord, type KernelId, type KernelLink } from "../platform/kernel-link.js"
+import { uiSurfaceSentinel, type KernelEventRecord, type KernelId, type KernelLink, type KernelLinkStatus } from "../platform/kernel-link.js"
 import { shareKernelLinks } from "../platform/shared-kernel-links.js"
 import { createUiSurfaceHub, UiActionFailure, type UiCall, type UiSurfaceHost } from "./ui-surface-hub.js"
 import { uiSurfaceMinimumProtocolVersion } from "./ui-surface-minimum.js"
@@ -902,4 +902,52 @@ test("row 2572: ui_action_mismatch notifies onMismatch once without retrying and
   await settle(); await settle()
   assert.equal(unsupportedSeen.length, 0)
   unsupportedHub.close()
+})
+
+test("row 2924: ui-surface-hub passes protocol to host.declarations and re-registers when protocol resolves from null", async () => {
+  const seenProtocols: Array<number | null | undefined> = []
+  const statusListeners = new Set<(status: KernelLinkStatus) => void>()
+  const linkStatus: KernelLinkStatus = { state: "ready", protocol: null }
+  const fake = fakeLink()
+  const link: KernelLink = {
+    ...fake.link,
+    status: () => linkStatus,
+    onStatus(listener) {
+      statusListeners.add(listener)
+      return () => { statusListeners.delete(listener) }
+    },
+  }
+  const hub = createUiSurfaceHub({
+    openLink: () => link,
+    identity,
+    host: {
+      declarations: async protocol => {
+        seenProtocols.push(protocol)
+        return typeof protocol === "number" && protocol >= 1130
+          ? [{ name: "dock.hide" }, { name: "prompt.hide" }]
+          : [{ name: "dock.hide" }]
+      },
+      run: async () => null,
+    },
+    schedule: () => () => {},
+  })
+
+  const release = hub.retain(kernelId)
+  await settle(); await settle()
+  assert.deepEqual(seenProtocols, [null])
+  const firstCalls = ofKind(fake.sent, "RegisterUiSurface")
+  assert.equal(firstCalls.length, 1)
+  assert.equal(firstCalls[0]!.resume_surface_id, undefined)
+  assert.deepEqual(firstCalls[0]!.registrations, [{ name: "dock.hide" }])
+
+  for (const listener of [...statusListeners]) listener({ state: "ready", protocol: 1130 })
+  await settle(); await settle()
+  assert.deepEqual(seenProtocols, [null, 1130])
+  const allCalls = ofKind(fake.sent, "RegisterUiSurface")
+  assert.equal(allCalls.length, 2)
+  assert.equal(allCalls[1]!.resume_surface_id, "uis-1")
+  assert.deepEqual(allCalls[1]!.registrations, [{ name: "dock.hide" }, { name: "prompt.hide" }])
+
+  release()
+  hub.close()
 })

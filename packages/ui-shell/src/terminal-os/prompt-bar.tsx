@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionControl } from "./action-control.js"
 import { PhoneSheet } from "./phone-sheet.js"
 import { workflowNodeAgentName as humanTargetName, workflowNodeDisplayName } from "./workflows/workflow-node-name.js"
 import { AgentTriggerMenu, AgentUsageMenu, DictationBanner, DictationModelMenu, DictationWaveform, NewRoomPromptSettings, PromptNotificationSourceMenu, PromptSound, PromptVoiceConversation } from "./lazy-surfaces.js"
@@ -1325,12 +1326,15 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     setSendRefusalNote(null)
     const prev = previousFocusRef.current
     previousFocusRef.current = null
-    if (input.current && input.current.ownerDocument.activeElement === input.current) {
-      if (restoreFocus && prev && prev.isConnected && prev !== input.current.ownerDocument.body && !promptBox.current?.contains(prev)) {
+    const doc = input.current?.ownerDocument ?? promptBox.current?.ownerDocument ?? null
+    const active = doc?.activeElement ?? null
+    if (active && (active === input.current || promptBox.current?.contains(active))) {
+      if (restoreFocus && prev && prev.isConnected && prev !== doc?.body && !promptBox.current?.contains(prev)) {
         prev.focus()
       }
-      if (input.current.ownerDocument.activeElement === input.current) {
-        input.current.blur()
+      const nowActive = doc?.activeElement ?? null
+      if (nowActive && (nowActive === input.current || promptBox.current?.contains(nowActive)) && "blur" in nowActive && typeof (nowActive as HTMLElement).blur === "function") {
+        ;(nowActive as HTMLElement).blur()
       }
     }
   }, [])
@@ -2450,9 +2454,9 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
             <span>{stopTurn.stopping ? "Stopping…" : "Stop"}</span>
           </button>
         ) : null}
-        <button type="button" className="prompt-restore-toggle" data-action="show-prompt-bar" data-tooltip="Show prompt area" aria-label="Show prompt area" onClick={() => { closeDesktopFloating(); onDesktopPromptHiddenChange?.(false) }}>
+        <ActionControl action="prompt.hide"><button type="button" className="prompt-restore-toggle" data-action="show-prompt-bar" data-tooltip="Show prompt area" aria-label="Show prompt area" onClick={() => { closeDesktopFloating(); onDesktopPromptHiddenChange?.(false) }}>
           <Icon name="chevrons-up" />
-        </button>
+        </button></ActionControl>
       </div>
     ) : null}
     {phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem ? (
@@ -2519,9 +2523,9 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       onBlur={event => { flushPersist(); if (!pointerInPromptBox.current && !event.currentTarget.contains(event.relatedTarget as Node | null)) setPromptFocused(false) }}
     >
       {!compact && !desktopHidden && onDesktopPromptHiddenChange ? (
-        <button type="button" className="prompt-hide-toggle" data-action="hide-prompt-bar" data-tooltip="Hide prompt area" aria-label="Hide prompt area" onClick={() => { setPanel(null); input.current?.blur(); onDesktopPromptHiddenChange(true) }}>
+        <ActionControl action="prompt.hide"><button type="button" className="prompt-hide-toggle" data-action="hide-prompt-bar" data-tooltip="Hide prompt area" aria-label="Hide prompt area" onClick={() => { setPanel(null); input.current?.blur(); onDesktopPromptHiddenChange(true) }}>
           <Icon name="chevrons-down" />
-        </button>
+        </button></ActionControl>
       ) : null}
       {showResizeHandle ? <div role="separator" aria-orientation="horizontal" aria-label="Resize prompt input" aria-controls={composerId} aria-valuemin={1} aria-valuemax={phone.active ? PHONE_AUTO_MAX_ROWS : DESKTOP_AUTO_MAX_ROWS} aria-valuenow={1} aria-valuetext="1 line" tabIndex={0} className="prompt-resize-handle" data-prompt-resize-handle data-dragging={resizingPrompt ? "true" : undefined} onPointerDown={onResizePointerDown} onKeyDown={onResizeKeyDown} onDoubleClick={() => resetPromptHeight()} /> : null}
       {hasAttachments ? <PromptAttachmentTiles attachments={current.attachments} pendingCaptures={visiblePendingCaptures} onEdit={capture || notes ? (index, tile) => { void editAttachment(index, tile).catch(error => reportUiError("prompt-bar.edit-attachment", error)) } : undefined} onRemove={index => put(id, { ...current, attachments: current.attachments.filter((_, i) => i !== index) })} onCancelPending={pendingId => { const item = pendingCaptures.find(candidate => candidate.id === pendingId); setPendingCaptures(prev => prev.filter(candidate => candidate.id !== pendingId)); item?.abort() }} /> : null}

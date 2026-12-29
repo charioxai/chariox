@@ -64,6 +64,7 @@ export interface ShellUiContext {
   readonly focusWindow: (windowId: string) => void
   /** `keep` with an index places the tile there, as dropping a dragged tile does. */
   readonly dock: { readonly kept: readonly string[]; readonly hidden: boolean; readonly revealed: boolean; keep(id: string, index?: number): void; remove(id: string): void; toggleHidden(): void; show(visible: boolean): void }
+  readonly prompt?: { readonly hidden: boolean; readonly compact: boolean; setHidden(hidden: boolean): void }
   readonly panel: {
     readonly open: boolean
     readonly pinned: boolean
@@ -642,6 +643,13 @@ export function runShellUiAction(context: ShellUiContext, action: string, input:
     case "dock.hide": {
       const hidden = input.hidden === true
       if (context.dock.hidden !== hidden) context.dock.toggleHidden()
+      return { hidden }
+    }
+    case "prompt.hide": {
+      const hidden = input.hidden === true
+      if (!context.prompt) fail("shell_not_ready", "The prompt area is not ready yet")
+      if (context.prompt.compact) fail("unavailable_on_phone", "Hiding the prompt area applies only to desktop screens; widen the window to use it")
+      if (context.prompt.hidden !== hidden) context.prompt.setHidden(hidden)
       return { hidden }
     }
     case "panel.open": {
@@ -1278,6 +1286,7 @@ export function shellUiControl(action: string, input: Input, focusedWindowId: st
     case "dock.keep": case "dock.remove": case "dock.reorder": return app ? `dock:${app}` : null
     case "extensions.open_app": return app ? `app:${app.trim()}` : "dock:apps"
     case "dock.hide": case "dock.show": return "bar:toggle-dock"
+    case "prompt.hide": return input.hidden === true ? "prompt:hide" : "prompt:show"
     case "desk.switch": case "desk.add": case "desk.previous": case "desk.next": case "desk.overview": case "desk.remove": return "bar:desk-overview"
     case "bar.fixed": return "bar:toggle-topbar"
     case "headers.show": return "bar:toggle-headers"
@@ -1381,6 +1390,7 @@ export function controlElement(root: ParentNode, control: string): HTMLElement |
     return firstElement(root, [`.system-bar [data-action="${escaped}"]`, `.phone-bar [data-action="${escaped}"]`])
   }
   const selector = kind === "window" ? `[data-window-id="${escaped}"]:not([hidden])`
+    : kind === "prompt" ? (id === "hide" ? '[data-action="hide-prompt-bar"]' : id === "show" ? '[data-action="show-prompt-bar"]' : null)
     : kind === "toast" ? (id === "undo-room-delete" ? '[data-action="undo-room-delete"]' : id === "undo-delete" ? '[data-action="undo-delete"]' : ".toast")
     : kind === "phone" ? (Object.prototype.hasOwnProperty.call(PHONE_CONTROL_SELECTORS, id) ? PHONE_CONTROL_SELECTORS[id]! : null)
     : kind === "panel" ? (Object.prototype.hasOwnProperty.call(PANEL_CONTROL_SELECTORS, id) ? PANEL_CONTROL_SELECTORS[id]! : null)

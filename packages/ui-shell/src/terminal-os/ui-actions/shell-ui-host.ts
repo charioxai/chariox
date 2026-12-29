@@ -27,6 +27,9 @@ export interface ShellUiHostDeps {
   readonly schedule?: (run: () => void, delayMs: number) => () => void
 }
 
+/** Minimum kernel protocol version whose compiled shell UI catalogue includes `prompt.hide` (Row 2924). */
+export const PROMPT_HIDE_MIN_PROTOCOL = 1130
+
 const surfaceOpeningActions = new Set(["app.open", "app.open_installed", "room.open", "project.open", "window.focus"])
 
 const wait = (delayMs: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
@@ -152,7 +155,12 @@ export function createShellUiHost(deps: ShellUiHostDeps): UiSurfaceHost {
   }
 
   return {
-    declarations: async () => (await import("./shell-ui-catalogue.js")).shellUiDeclarations,
+    declarations: async (protocol?: number | null) => {
+      const { shellUiDeclarations } = await import("./shell-ui-catalogue.js")
+      // Include `prompt.hide` only once the kernel protocol is known to be >= 1130 so older machines never fail registration with `ui_action_mismatch`.
+      if (typeof protocol === "number" && protocol >= PROMPT_HIDE_MIN_PROTOCOL) return shellUiDeclarations
+      return shellUiDeclarations.filter(declaration => declaration.name !== "prompt.hide")
+    },
     async run(call, signal) {
       begin(call.agent)
       try {
