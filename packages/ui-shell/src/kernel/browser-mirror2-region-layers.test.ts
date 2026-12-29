@@ -230,3 +230,41 @@ test('Row 3087: DOM removal of a backdrop via Mirror2RegionSlots.apply drops the
     ;(globalThis as any).IntersectionObserver = prevIO
   }
 })
+
+test('Row 3087: fading backdrop whose final layered frame arrives inside the 120 ms throttle window clears on trailing recheck', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { doc, body, makeEl } = makeLayersDom()
+  const video = makeEl('video', body, rect(0, 0, 320, 180))
+  const scrim = makeEl('div', body, rect(0, 0, 1280, 800), { position: 'fixed', backgroundColor: 'rgba(0, 0, 0, 0.75)', opacity: '1' })
+  doc.elementsFromPoint = () => [scrim, video, body, doc.documentElement]
+
+  const makeCanvas = () => ({
+    width: 320, height: 180, dataset: {} as Record<string, string>, style: makeStyleBag(), ownerDocument: owner,
+    getContext: () => ({ clearRect() {}, drawImage() {} }),
+    captureStream: () => ({ getVideoTracks: () => [{ requestFrame() {}, stop() {} }], getTracks: () => [{ stop() {} }] }),
+  })
+  const owner: any = {
+    nodeType: 9, defaultView: { devicePixelRatio: 1 },
+    createElement: (tag: string) => (tag === 'canvas' ? makeCanvas() : makeEl(tag, null, rect(0, 0, 0, 0))),
+  }
+  const prevIO = (globalThis as any).IntersectionObserver
+  ;(globalThis as any).IntersectionObserver = class FakeIO { observe() {} unobserve() {} disconnect() {} }
+  let surface: Awaited<ReturnType<typeof openMirror2RegionSurface>> | undefined
+  try {
+    surface = await openMirror2RegionSurface(video, [320, 180], owner, () => () => {})
+    const src = makeCanvas()
+    // First frame applies brightness(4) and sets layersAt = now.
+    surface.present(src as any, { x: 0, y: 0, width: 320, height: 180, scale: 1, layered: true })
+    assert.equal(video._activeFilter, 'brightness(4.00000) contrast(1.00000)')
+
+    // Backdrop fades via CSS transition to opacity 0 while the final layered frame lands inside the 120 ms throttle window.
+    scrim._computed.opacity = '0'
+    surface.present(src as any, { x: 0, y: 0, width: 320, height: 180, scale: 1, layered: true })
+    // Trailing 250 ms settled recheck must clear the stale brightness(4) filter even with no further frames or DOM ops.
+    t.mock.timers.tick(250)
+    assert.equal(video._activeFilter, '', 'trailing settled recheck clears filter after CSS-faded backdrop')
+  } finally {
+    surface?.close()
+    ;(globalThis as any).IntersectionObserver = prevIO
+  }
+})

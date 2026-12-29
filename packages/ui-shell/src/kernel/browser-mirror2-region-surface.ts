@@ -537,13 +537,17 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       layersSyncDoc = doc
       layersSyncOff = registerLayersSync(doc, () => {
         if (closed || !lastLayered) return
+        clearTimeout(layersTimer)
         layersAt = -Infinity
         applyLayers(true)
+        // Re-check once after a style/class-triggered CSS transition finishes over a static video.
+        layersTimer = setTimeout(() => { layersAt = -Infinity; applyLayers(lastLayered) }, 250)
       })
     }
-    // Re-check once if the first picture arrived before the video reached readyState >= 2; DOM layer changes are synced immediately by syncRegionLayers.
-    if (video.readyState < 2) layersTimer = setTimeout(() => { layersAt = -Infinity; applyLayers(lastLayered) }, 250)
-    else if (performance.now() - layersAt >= 120) applyLayers(true)
+    // Always keep a trailing settled recheck after the final layered frame (covers readyState < 2,
+    // throttled frames within 120 ms, and CSS opacity transitions that emit no further style packets).
+    layersTimer = setTimeout(() => { layersAt = -Infinity; applyLayers(lastLayered) }, 250)
+    if (video.readyState >= 2 && performance.now() - layersAt >= 120) applyLayers(true)
   }
   const applyLayers = (layered: boolean | undefined) => {
     if (closed) return
