@@ -158,3 +158,14 @@ test("Skills, Archived Rooms, Addresses, and DelayedDeviceWait stay quiet at t=0
   assert.ok(waitRow, "DelayedDeviceWait reveals status row after loaderDelayMs")
   assert.equal(waitRow.classList.contains("settings-kernel"), false, "DelayedDeviceWait must not require press-only settings-kernel class")
 })
+
+test("batch 6: .loading-mark keeps a transparent background while files-viewer-loading covers media with var(--panel)", async () => {
+  const { prototypeStyles } = await import("./prototype-styles.js")
+  const match = prototypeStyles.match(/\.terminal-os \.loading-mark\s*\{([^}]*)\}/)
+  assert.ok(match, "prototypeStyles defines .terminal-os .loading-mark")
+  assert.doesNotMatch(match[1]!, /\bbackground\b/, ".loading-mark must inherit its host page background instead of painting var(--panel)")
+  const { fileViewerStyles } = await import("./programs/files/file-viewer-styles.js")
+  const cover = fileViewerStyles.match(/\.terminal-os \[data-files-viewer\] \.files-viewer-loading\s*\{([^}]*)\}/)
+  assert.ok(cover, "fileViewerStyles defines .files-viewer-loading")
+  assert.match(cover[1]!, /\bbackground:\s*var\(--panel\)/, ".files-viewer-loading keeps var(--panel) so it covers loading media")
+})
