@@ -49,3 +49,23 @@ for (const compact of [false, true]) {
     assert.equal(field.value, "alphax")
   })
 }
+
+test("row 2991: moving focus to Send keeps the words the person is about to send", async t => {
+  const storage = memoryStorage()
+  const key = JSON.stringify(["k1", "room-1", "agent", "agent-1"])
+  const save = (text: string) => savePromptDraft(storage, "person-1", key, { text, attachments: [] })
+  assert.ok(save("alphaw").saved)
+  const shell = await mount(t, { storage })
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: null }))
+  await shell.openRoom()
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await act(async () => field.focus())
+  assert.ok(save("alpha").saved)
+  const send = shell.doc.querySelector<HTMLButtonElement>('[data-action="send-prompt"]')!
+  await act(async () => send.focus())
+  shell.kernel.renamedTo = "New name"
+  await act(async () => shell.kernel.emit({ event: "room_list_rows_changed" }))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  assert.equal(shell.doc.activeElement, send)
+  assert.equal(field.value, "alphaw")
+})

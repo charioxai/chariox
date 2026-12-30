@@ -880,16 +880,16 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     drafts.current.set(id, current)
     heldDraft.current = { id, draft: current }
   }
-  const releaseDraft = () => {
+  const releaseDraft = useCallback(() => {
     const held = heldDraft.current
     heldDraft.current = null
     // A local edit (including clearing the field) replaces the held object in put().
     if (held && drafts.current.get(held.id) === held.draft) drafts.current.delete(held.id)
-  }
+  }, [])
   useLayoutEffect(() => {
     if (input.current && input.current.ownerDocument.activeElement === input.current) holdDraft()
     return releaseDraft
-  }, [id])
+  }, [id, releaseDraft])
   const promptBox = useRef<HTMLDivElement | null>(null)
   const pointerInPromptBox = useRef(false)
   const pointerReleaseTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -901,8 +901,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     if (!pointerInPromptBox.current) return
     pointerInPromptBox.current = false
     const box = promptBox.current
-    if (box && !box.contains(box.ownerDocument.activeElement)) setPromptFocused(false)
-  }, [clearPointerRelease])
+    if (box && !box.contains(box.ownerDocument.activeElement)) { releaseDraft(); setPromptFocused(false) }
+  }, [clearPointerRelease, releaseDraft])
   useEffect(() => {
     const doc = promptBox.current?.ownerDocument
     if (!doc) return
@@ -2365,7 +2365,13 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         if (phone.active && (event.target as Element | null)?.closest?.(".prompt-plus") && !keyboardWasLast(event.currentTarget.ownerDocument)) return
         setPromptFocused(true)
       }}
-      onBlur={event => { flushPersist(); if (!pointerInPromptBox.current && !event.currentTarget.contains(event.relatedTarget as Node | null)) setPromptFocused(false) }}
+      onBlur={event => {
+        flushPersist()
+        if (!pointerInPromptBox.current && !event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          releaseDraft()
+          setPromptFocused(false)
+        }
+      }}
     >
       {showResizeHandle ? <div role="separator" aria-orientation="horizontal" aria-label="Resize prompt input" aria-controls={composerId} aria-valuemin={1} aria-valuemax={phone.active ? PHONE_AUTO_MAX_ROWS : DESKTOP_AUTO_MAX_ROWS} aria-valuenow={1} aria-valuetext="1 line" tabIndex={0} className="prompt-resize-handle" data-prompt-resize-handle data-dragging={resizingPrompt ? "true" : undefined} onPointerDown={onResizePointerDown} onKeyDown={onResizeKeyDown} onDoubleClick={() => resetPromptHeight()} /> : null}
       {hasAttachments ? <PromptAttachmentTiles attachments={current.attachments} pendingCaptures={visiblePendingCaptures} onEdit={capture || notes ? (index, tile) => { void editAttachment(index, tile).catch(error => reportUiError("prompt-bar.edit-attachment", error)) } : undefined} onRemove={index => put(id, { ...current, attachments: current.attachments.filter((_, i) => i !== index) })} onCancelPending={pendingId => { const item = pendingCaptures.find(candidate => candidate.id === pendingId); setPendingCaptures(prev => prev.filter(candidate => candidate.id !== pendingId)); item?.abort() }} /> : null}
@@ -2376,7 +2382,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         const note = !draftEmpty ? readInterruptedNote(id) : null
         return note ? <p className="prompt-bar-note" role="status" data-interrupted-draft-note>{note}</p> : null
       })()}
-      <textarea id={composerId} ref={input} data-prompt-input data-composer-collapsed={compact && !phoneExpanded ? "true" : undefined} data-dictation-partial={dictation.partialText ? "true" : undefined} className="prompt-composer" aria-label="Prompt" enterKeyHint={(!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback) ? "send" : "enter"} readOnly={heldAssistant?.kind === "pending"} rows={1} placeholder={dictationLive || recipientRemovedNote ? "" : placeholder} onFocus={event => { holdDraft(); touchRecipient(); setKeyboardFocus(keyboardWasLast(event.currentTarget.ownerDocument)) }} onBlur={() => { releaseDraft(); setKeyboardFocus(false) }} onPointerDown={() => setKeyboardFocus(false)} onInput={event => change(event.currentTarget.value, event.currentTarget.selectionStart)} onKeyUp={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }} onClick={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }}
+      <textarea id={composerId} ref={input} data-prompt-input data-composer-collapsed={compact && !phoneExpanded ? "true" : undefined} data-dictation-partial={dictation.partialText ? "true" : undefined} className="prompt-composer" aria-label="Prompt" enterKeyHint={(!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback) ? "send" : "enter"} readOnly={heldAssistant?.kind === "pending"} rows={1} placeholder={dictationLive || recipientRemovedNote ? "" : placeholder} onFocus={event => { holdDraft(); touchRecipient(); setKeyboardFocus(keyboardWasLast(event.currentTarget.ownerDocument)) }} onBlur={() => { setKeyboardFocus(false) }} onPointerDown={() => setKeyboardFocus(false)} onInput={event => change(event.currentTarget.value, event.currentTarget.selectionStart)} onKeyUp={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }} onClick={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }}
         onPaste={event => { const files = Array.from(event.clipboardData.files); if (files.length) { event.preventDefault(); void addFiles(files) } }}
         onKeyDown={event => {
           if ((!phone.active || event.key === "Escape") && skills.key(event)) return

@@ -7,6 +7,12 @@
 /** One value the client keeps. Stored text that `parse` rejects reads as absent. */
 export interface ClientStorageKey<T> {
   readonly name: string
+  /** Independent edits in different pages. Only a displayed version may be replaced by an edit. */
+  readonly pages?: {
+    readonly read: "display" | "current" | "all"
+    combine(values: readonly T[]): T
+    empty(value: T): boolean
+  }
   parse(stored: string): T | undefined
   serialize(value: T): string
 }

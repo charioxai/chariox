@@ -1,16 +1,19 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { settingsSectionStorageName, shellStateStorageName } from "@chariox/terminal-os-model"
+import { pageDrafts } from "./page-drafts.js"
 import type { ClientStorage, ClientStorageKey, ClientStorageWrite } from "@chariox/terminal-domain"
 
 // Each tab owns its Desks and its Settings section; shared preferences use local storage.
 // Private and hardened browser modes deny web storage: nothing is remembered,
 // and a write reports why so the caller can say so.
 export function browserClientStorage(storage: () => Storage = () => window.localStorage, tabStorage: () => Storage = () => window.sessionStorage): ClientStorage {
+  const drafts = pageDrafts(storage, tabStorage)
   return {
     read<T>(key: ClientStorageKey<T>): T | undefined {
       let stored: string | null = null
       try {
+        if (key.pages) return drafts.read(key, key.pages)
         if (key.name.startsWith(`${shellStateStorageName}:`)) {
           let tab: Storage | null = null
           try {
@@ -33,6 +36,7 @@ export function browserClientStorage(storage: () => Storage = () => window.local
     },
     write<T>(key: ClientStorageKey<T>, value: T): ClientStorageWrite {
       try {
+        if (key.pages) { drafts.write(key, key.pages, value); return { saved: true } }
         const serialized = key.serialize(value)
         if (key.name.startsWith(`${shellStateStorageName}:`)) tabStorage().setItem(key.name, serialized)
         const preferences = key.name === settingsSectionStorageName ? tabStorage() : storage()
