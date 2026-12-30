@@ -7,7 +7,13 @@ import { tabArrangementStyles } from "./tab-arrangement-styles.js"
 import { phoneShellStyles } from "./phone-shell-styles.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import { phoneServiceStyles } from "./phone-service-styles.js"
+import { overviewStyles } from "./overview-styles.js"
 import { screenshotEditorStyles } from "../styles/screenshot-editor.js"
+import { readFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+
+const here = dirname(fileURLToPath(import.meta.url))
 
 test("phone Tab Arrangement and Calendar Popover controls meet 44px touch targets", () => {
   assert.match(
@@ -17,6 +23,21 @@ test("phone Tab Arrangement and Calendar Popover controls meet 44px touch target
   assert.match(
     phoneShellStyles,
     /\.session-flyout-panel\[aria-label="Calendar"\]\s+:is\(\.bar-button,\s*\.nav-row\)\s*\{[^}]*height:\s*auto;\s*min-height:\s*var\(--touch-target\);/,
+  )
+  assert.match(
+    phoneShellStyles,
+    /\.session-flyout-panel\[aria-label="Calendar"\]\s+\.bar-button\s*\{[^}]*min-width:\s*var\(--touch-target\);/,
+  )
+})
+
+test("phone Shortcut Help search input and key-binding buttons meet 44px touch targets", () => {
+  assert.match(
+    overviewStyles,
+    /@media \(max-width: 700px\)\s*\{[\s\S]*\.shortcut-sheet\s+\.command-search\s+input\s*\{[^}]*min-height:\s*var\(--touch-target\);/,
+  )
+  assert.match(
+    overviewStyles,
+    /@media \(max-width: 700px\)\s*\{[\s\S]*\.shortcut-sheet\s+\.key-binding\s*\{[^}]*min-height:\s*var\(--touch-target\);/,
   )
 })
 
@@ -39,7 +60,9 @@ test("phone Pane Find input, Confirm Dialog checkbox row, and Floating Undo Toas
   )
 })
 
-test("Screenshot Editor uses border-box sizing and 44px phone controls, and Workflow Trigger buttons reach 44px on phone", () => {
+test("Screenshot Editor inherits terminal-os look, uses border-box sizing and 44px phone controls, and Workflow Trigger buttons reach 44px on phone", () => {
+  const dialogSource = readFileSync(join(here, "../screenshot/editor/dialog.tsx"), "utf8")
+  assert.match(dialogSource, /document\.querySelector\("\.terminal-os"\)\s*\?\?\s*document\.body/)
   assert.match(
     screenshotEditorStyles,
     /\.ds-modal\.screenshot-editor\[data-size="lg"\]\s*\{[^}]*box-sizing:\s*border-box;/,
@@ -47,6 +70,10 @@ test("Screenshot Editor uses border-box sizing and 44px phone controls, and Work
   assert.match(
     screenshotEditorStyles,
     /@media \(max-width: 700px\)\s*\{[\s\S]*\.screenshot-editor\s+:is\(\.screenshot-editor-tools\s+\.ds-button,\s*\.screenshot-editor-swatches\s+\.ds-button,\s*\.ds-modal-footer\s+\.ds-button\)\s*\{[^}]*min-height:\s*var\(--touch-target\);\s*min-width:\s*var\(--touch-target\);/,
+  )
+  assert.match(
+    screenshotEditorStyles,
+    /@media \(max-width: 700px\)\s*\{[\s\S]*\.screenshot-editor\s+\.ds-modal-footer\s*\{[^}]*flex-wrap:\s*wrap;/,
   )
   assert.match(
     phoneServiceStyles,

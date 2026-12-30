@@ -60,4 +60,8 @@ export const overviewStyles = `
 .terminal-os .shortcut-help { line-height: normal; margin: 0; padding: var(--text-fade-width) var(--nav-icon-size) var(--nav-icon-size); color: var(--muted); flex: none; border-top: var(--rule); }
 .terminal-os .shortcut-sheet [role="alert"] { color: var(--danger); }
 @media (max-width: 42.5rem) { .terminal-os .overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 700px) {
+  .terminal-os .shortcut-sheet .command-search input { min-height: var(--touch-target); }
+  .terminal-os .shortcut-sheet .key-binding { height: auto; min-height: var(--touch-target); }
+}
 `

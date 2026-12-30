@@ -260,6 +260,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell .window-layer { --desktop-tile-gap: 0px; }
   .terminal-os .shell .window-frame { min-width: 0; min-height: 0; border: 0; border-radius: 0; }
   .terminal-os .session-flyout-panel[aria-label="Calendar"] :is(.bar-button, .nav-row) { height: auto; min-height: var(--touch-target); }
+  .terminal-os .session-flyout-panel[aria-label="Calendar"] .bar-button { min-width: var(--touch-target); }
   .terminal-os .agent-head .command-search.pane-find { height: auto; min-height: var(--touch-target); }
   .terminal-os .pane-find input { min-height: var(--touch-target); }
   .terminal-os .ds-toast[data-undo-delete] .window-tab-action { min-height: var(--touch-target); min-width: var(--touch-target); }

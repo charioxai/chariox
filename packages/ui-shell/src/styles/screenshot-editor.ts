@@ -28,4 +28,6 @@ export const screenshotEditorStyles = `.ds-modal.screenshot-editor[data-size="lg
 .screenshot-editor-swatch { display: block; width: var(--ap-gap); height: var(--ap-gap); border: var(--rule); border-radius: 50%; }
 @media (max-width: 700px) {
   .screenshot-editor :is(.screenshot-editor-tools .ds-button, .screenshot-editor-swatches .ds-button, .ds-modal-footer .ds-button) { min-height: var(--touch-target); min-width: var(--touch-target); }
+  .screenshot-editor .phone-sheet-controls button { min-height: var(--touch-target); }
+  .screenshot-editor .ds-modal-footer { flex-wrap: wrap; }
 }`
