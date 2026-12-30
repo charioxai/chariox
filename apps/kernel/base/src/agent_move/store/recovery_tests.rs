@@ -365,3 +365,81 @@ fn row2907_fresh_leased_agent_can_be_destroyed_and_expired_during_journal_recove
         .retire_backing_for_agent("session-preboot", "agent-preboot")
         .is_err());
 }
+
+#[test]
+fn row2907_pre_boot_remote_agent_cannot_recreate_lease_during_unidentified_target_recovery() {
+    use crate::app::RemoteLeaseRuntime;
+    use crate::config::KernelRuntimeRole;
+
+    let mut config = DaemonConfig::for_tests();
+    config.accept_remote_leases = true;
+    config.kernel_runtime_role = KernelRuntimeRole::RemoteLeaseWorker;
+    config.remote_lease_capacity = Some(4);
+    let move_root = config.private_runtime_state_root().join("agent-moves");
+
+    // First boot: a remote agent ("traveller") is leased onto this worker and persists its
+    // durable leased-agent binding, as happens when an agent moves onto this machine.
+    let pre_boot_leased = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let lease = RemoteLeaseRuntime::new(&mut app)
+            .create_execution_lease("home-kernel", "home-room", "traveller", false, "user")
+            .unwrap();
+        RemoteLeaseRuntime::new(&mut app)
+            .create_leased_agent(
+                &lease.id,
+                "managed-dev-stub",
+                "default",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+    };
+
+    // Cut the worker's move target record in half and restart the worker.
+    let seed = AgentMoveStore::open(move_root);
+    fs::write(seed.record_path("moved-op", "target"), b"{\"partial\":").unwrap();
+
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+
+    // Home trying to recreate a lease for the pre-boot moved/remote agent must be refused,
+    // so it cannot bypass the hold or overwrite the agent's moved binding/workspace.
+    let err = RemoteLeaseRuntime::new(&mut app)
+        .create_execution_lease("home-kernel", "home-room", "traveller", false, "user")
+        .expect_err("pre-boot remote agent must stay held while target move record is unreadable");
+    assert!(
+        err.to_string().contains("unreadable move record"),
+        "expected move-recovery refusal, got: {err}"
+    );
+    assert!(
+        app.leased_agents.get(&pre_boot_leased.id).is_none(),
+        "pre-boot leased agent must not be active while target move record is unreadable"
+    );
+
+    // A genuinely brand-new remote agent ("fresh-guest") created after boot must still work
+    // and clean up cleanly on this worker.
+    let fresh_lease = RemoteLeaseRuntime::new(&mut app)
+        .create_execution_lease("home-kernel", "home-room", "fresh-guest", false, "user")
+        .expect("a brand-new remote agent must be allowed while target move record is unreadable");
+    let fresh_leased = RemoteLeaseRuntime::new(&mut app)
+        .create_leased_agent(
+            &fresh_lease.id,
+            "managed-dev-stub",
+            "default",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("creating a genuinely new leased agent must succeed");
+    RemoteLeaseRuntime::new(&mut app)
+        .destroy_leased_agent(&fresh_leased.id)
+        .expect("destroying a genuinely new leased agent must succeed");
+}
