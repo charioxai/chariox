@@ -116,6 +116,132 @@ test("LockSettingsPage stays quiet on fast open without flashing Checking lock s
   assert.equal(autoLock.querySelector(".nav-row-count")?.textContent, "5 minutes")
 })
 
+test("LockSettingsPage follows unknown-value rule across held, slow, failed (+ Try again), known On and known Off for every row including phone Talk/Hey phone/Lock this device", async t => {
+  const prevStorage = Object.getOwnPropertyDescriptor(window, "sessionStorage")
+  const sessionMap = new Map<string, string>([["chariox.kiosk", "1"]])
+  Object.defineProperty(window, "sessionStorage", {
+    configurable: true,
+    value: {
+      getItem: (key: string) => sessionMap.get(key) ?? null,
+      setItem: (key: string, value: string) => { sessionMap.set(key, value) },
+      removeItem: (key: string) => { sessionMap.delete(key) },
+    },
+  })
+  t.after(() => {
+    if (prevStorage) Object.defineProperty(window, "sessionStorage", prevStorage)
+  })
+
+  const phoneKernel: OutlineKernel = {
+    ...outlineKernel,
+    connectivity: { state: "connected", protocol: 1124 },
+  }
+  const store = createDataStore({ principal: "person", persistence: null })
+  let failRefresh = true
+  let nextState: Record<string, unknown> = {
+    pin_configured: true,
+    locked: false,
+    chariox_locked: false,
+    shell_locked: false,
+    screen_blanked: false,
+    failed_attempts: 0,
+    enforced_for_client: true,
+    auto_lock_secs: 60,
+    talk_while_locked: true,
+    hey_phone_while_locked: true,
+  }
+  const navigator = {
+    watchKernelResource: () => () => {},
+    requestKernel: async (_id: KernelId, req: Record<string, unknown>) => {
+      if ("Device" in req) {
+        if (failRefresh) throw new Error("device unreachable")
+        return { Device: { result: { op: "lock", lock: nextState } } }
+      }
+      return { VoiceStatus: { owner_voice_recorded: false } }
+    },
+  } as unknown as Navigator
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <LockSettingsPage navigator={navigator} kernels={[phoneKernel]} storage={memoryStorage()} principal="person" />
+      </DataProvider>,
+    )
+  })
+
+  // 1. Held (t=0): no "Off", no "Set PIN", no "Swipe up to unlock", no "Checking lock status…".
+  const textHeld = host.textContent ?? ""
+  assert.doesNotMatch(textHeld, /Checking lock status|Set PIN|No PIN set|Swipe up to unlock/, "held state shows no value-dependent copy")
+  assert.ok(host.querySelector("[data-lock-talk-while-locked]") === null, "Talk while locked must not render Off button before known")
+  assert.ok(host.querySelector("[data-lock-hey-phone-while-locked]") === null, "Hey phone while locked must not render Off button before known")
+  assert.ok(host.querySelector("[data-setting-pending='lock-talk']") !== null, "Talk while locked reserves button slot while pending")
+  assert.ok(host.querySelector("[data-setting-pending='lock-hey-phone']") !== null, "Hey phone while locked reserves button slot while pending")
+  assert.equal(host.querySelector("[data-lock-auto-lock] .nav-row-count")?.textContent, "")
+
+  // 2. Slow (> loaderDelayMs): calm loading words appear in rows; still no "Off" or "Set PIN".
+  await wait(loaderDelayMs + 50)
+  assert.match(host.querySelector("[data-lock-status-row] .device-lock-settings-meta")?.textContent ?? "", /Checking lock status…/)
+  assert.equal(host.querySelector("[data-lock-auto-lock] .nav-row-count")?.textContent, "Loading…")
+  assert.equal(host.querySelector("[data-setting-loading-text='lock-talk']")?.textContent, "Loading…")
+  assert.equal(host.querySelector("[data-setting-loading-text='lock-hey-phone']")?.textContent, "Loading…")
+  assert.ok(host.querySelector("[data-lock-talk-while-locked]") === null)
+  assert.ok(host.querySelector("[data-lock-hey-phone-while-locked]") === null)
+
+  // 3. Failed first read: trigger refresh while offline -> error + Try again, NEVER "No PIN set", "Set PIN", "Off", or "Swipe up to unlock".
+  const retrySlow = host.querySelector<HTMLButtonElement>("[data-action='lock-retry-status']")
+  assert.ok(retrySlow !== null, "slow lock row exposes Try again")
+  await act(async () => { retrySlow.click() })
+  await wait(25)
+  const textFailed = host.textContent ?? ""
+  assert.ok(host.querySelector("[role='alert']") !== null, "failed read shows alert with Try again")
+  assert.doesNotMatch(textFailed, /No PIN set|Swipe up to unlock|Auto-lock Off/, "failed read must never render unset PIN or Auto-lock Off")
+  assert.ok(host.querySelector("[data-action='lock-set-pin']") === null, "failed read must never offer Set PIN")
+  assert.ok(host.querySelector("[data-lock-talk-while-locked]") === null, "failed read must never render Talk Off button")
+  assert.ok(host.querySelector("[data-lock-hey-phone-while-locked]") === null, "failed read must never render Hey phone Off button")
+  assert.equal(host.querySelector("[data-lock-auto-lock] .nav-row-count")?.textContent, "Could not read")
+
+  // 4. Known ON via Try again: all rows populate to ON / PIN set.
+  failRefresh = false
+  const retryAlert = host.querySelector<HTMLButtonElement>("[role='alert'] button")
+  assert.ok(retryAlert !== null)
+  await act(async () => { retryAlert.click() })
+  await wait(25)
+  assert.equal(host.querySelector("[data-lock-status-row] .device-lock-settings-meta")?.textContent, "PIN set · Auto-lock 1 minute")
+  assert.equal(host.querySelector("[data-lock-auto-lock] .nav-row-count")?.textContent, "1 minute")
+  assert.equal(host.querySelector("[data-lock-talk-while-locked]")?.textContent, "On")
+  assert.equal(host.querySelector("[data-lock-hey-phone-while-locked]")?.textContent, "On")
+  assert.match(host.querySelector("[data-lock-now-row]")?.textContent ?? "", /Refuses agent and data requests/)
+
+  // 5. Known OFF: updates cleanly to No PIN set / Off / Swipe up to unlock.
+  await act(async () => {
+    store.put(deviceLockResource, k1, undefined, {
+      pin_configured: false,
+      locked: false,
+      chariox_locked: false,
+      shell_locked: false,
+      screen_blanked: false,
+      failed_attempts: 0,
+      enforced_for_client: true,
+      auto_lock_secs: 0,
+      talk_while_locked: false,
+      hey_phone_while_locked: false,
+    })
+  })
+  assert.equal(host.querySelector("[data-lock-status-row] .device-lock-settings-meta")?.textContent, "No PIN set · Swipe to unlock · Auto-lock Off")
+  assert.ok(host.querySelector("[data-action='lock-set-pin']") !== null)
+  assert.equal(host.querySelector("[data-lock-auto-lock] .nav-row-count")?.textContent, "Off")
+  assert.equal(host.querySelector("[data-lock-talk-while-locked]")?.textContent, "Off")
+  assert.equal(host.querySelector("[data-lock-hey-phone-while-locked]")?.textContent, "Off")
+  assert.match(host.querySelector("[data-lock-now-row]")?.textContent ?? "", /Swipe up to unlock, or set a PIN above\./)
+})
+
 test("SlicesWindow defers Loading slices and Loading logs flashes until loaderDelayMs", async t => {
   const listGate = deferred<Record<string, unknown>>()
   const logsGate = deferred<Record<string, unknown>>()

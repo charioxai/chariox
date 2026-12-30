@@ -9,8 +9,11 @@ import { createRoot } from "react-dom/client"
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 import { createDataStore, type KernelId, type KernelToolLoading, type OutlineKernel, type ToolLoadingSettings as ToolLoadingValue } from "@chariox/terminal-domain"
 import { DataProvider } from "./data/data-context.js"
+import { loaderDelayMs } from "./programs/files/delayed-loading-mark.js"
 import { SelectedMachineContext } from "./selected-machine.js"
 import { ToolLoadingSettings } from "./tool-loading-settings.js"
+
+const wait = (ms: number) => act(async () => { await new Promise(done => setTimeout(done, ms)) })
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -19,12 +22,12 @@ function deferred<T>() {
   return { promise, resolve, reject }
 }
 
-const kernel = (state: "connected" | "offline" = "connected"): OutlineKernel => ({
+const kernel = (state: "connected" | "offline" = "connected", protocol = 1051): OutlineKernel => ({
   id: "k1" as KernelId,
   name: "Workstation",
   machineName: "Workstation",
   lastSeenAt: null,
-  connectivity: state === "connected" ? { state: "connected", protocol: 1051 } : { state: "offline" },
+  connectivity: state === "connected" ? { state: "connected", protocol } : { state: "offline" },
   connectivityLabel: state === "connected" ? "Connected" : "Offline",
   machinePresence: state === "connected" ? "online" : "stopped",
   availability: state === "connected"
@@ -82,9 +85,14 @@ test("ToolLoadingSettings keeps both Agent tools rows mounted with empty values 
   assert.equal(roomAgent.querySelector(".nav-row-count")?.textContent, "")
   assert.doesNotMatch(section.textContent ?? "", /Ready upfront|Load as needed|Loading|Checking/)
 
+  // Slow read (> loaderDelayMs): calm "Loading…" appears in each row without moving rows.
+  await wait(loaderDelayMs + 50)
+  assert.equal(assistant.querySelector(".nav-row-count")?.textContent, "Loading…", "slow Assistant row shows calm Loading…")
+  assert.equal(roomAgent.querySelector(".nav-row-count")?.textContent, "Loading…", "slow Room agent row shows calm Loading…")
+
   await act(async () => { supportsGate.resolve(true) })
   await act(async () => { readGate.resolve({ assistant: "on_demand", roomAgent: "upfront" }) })
-  await act(async () => { await new Promise(done => setTimeout(done, 10)) })
+  await wait(15)
 
   assert.equal(host.querySelector("[data-assistant-tool-loading-choice]"), assistant, "same Assistant row populates in place")
   assert.equal(host.querySelector("[data-room-agent-tool-loading-choice]"), roomAgent, "same Room agent row populates in place")
@@ -96,7 +104,7 @@ test("ToolLoadingSettings keeps both Agent tools rows mounted with empty values 
   assert.equal(roomAgent.querySelector(".nav-row-count")?.textContent, "Ready upfront")
 })
 
-test("ToolLoadingSettings hides the section once an older kernel reports unsupported", async t => {
+test("ToolLoadingSettings does not flash blank rows on an older machine (< 1051) while support check is slow", async t => {
   const supportsGate = deferred<boolean>()
   const service: KernelToolLoading = {
     supports: () => supportsGate.promise,
@@ -104,12 +112,61 @@ test("ToolLoadingSettings hides the section once an older kernel reports unsuppo
     write: async (_id, _target, mode) => mode,
   }
 
-  const { host } = await mountToolLoading(t, service)
-  assert.ok(host.querySelector("[data-tool-loading-settings]") !== null)
+  const { host } = await mountToolLoading(t, service, kernel("connected", 1041))
+  assert.ok(host.querySelector("[data-tool-loading-settings]") === null, "older machine (< 1051) must not flash blank rows while supports() is pending")
 
   await act(async () => { supportsGate.resolve(false) })
-  await act(async () => { await new Promise(done => setTimeout(done, 10)) })
-  assert.ok(host.querySelector("[data-tool-loading-settings]") === null, "unsupported kernel hides Agent tools")
+  await wait(15)
+  assert.ok(host.querySelector("[data-tool-loading-settings]") === null, "unsupported kernel stays hidden")
+})
+
+test("ToolLoadingSettings surfaces supports() and read() failures with Try again and recovers cleanly to both modes", async t => {
+  let failSupports = true
+  let failRead = false
+  let supportsCalls = 0
+  let readCalls = 0
+  let mode: ToolLoadingValue = { assistant: "upfront", roomAgent: "on_demand" }
+  const service: KernelToolLoading = {
+    supports: async () => {
+      supportsCalls++
+      if (failSupports) throw new Error("schema timeout")
+      return true
+    },
+    read: async () => {
+      readCalls++
+      if (failRead) throw new Error("config timeout")
+      return mode
+    },
+    write: async (_id, _target, next) => next,
+  }
+
+  const { host } = await mountToolLoading(t, service)
+  await wait(25)
+
+  // 1. supports() failure must NOT leave blank rows forever: shows error + Try again.
+  const err1 = host.querySelector("[data-tool-loading-error]")
+  assert.ok(err1 !== null, "supports() failure renders error row instead of stuck blank rows")
+  assert.doesNotMatch(host.textContent ?? "", /Ready upfront|Load as needed/, "failed read never renders default values")
+  const retry1 = host.querySelector<HTMLButtonElement>("[data-action='retry-tool-loading']")
+  assert.ok(retry1 !== null, "error row offers Try again")
+
+  // 2. Retry succeeds supports() but fails read() -> still shows error + Try again.
+  failSupports = false
+  failRead = true
+  await act(async () => { retry1.click() })
+  await wait(25)
+  assert.equal(supportsCalls, 2)
+  assert.equal(readCalls, 1)
+  assert.ok(host.querySelector("[data-tool-loading-error]") !== null, "read() failure renders error row")
+
+  // 3. Retry succeeds read() -> shows known values (upfront / on_demand).
+  failRead = false
+  const retry2 = host.querySelector<HTMLButtonElement>("[data-action='retry-tool-loading']")!
+  await act(async () => { retry2.click() })
+  await wait(25)
+  assert.ok(host.querySelector("[data-tool-loading-error]") === null)
+  assert.equal(host.querySelector("[data-assistant-tool-loading-choice] .nav-row-count")?.textContent, "Ready upfront")
+  assert.equal(host.querySelector("[data-room-agent-tool-loading-choice] .nav-row-count")?.textContent, "Load as needed")
 })
 
 test("ToolLoadingSettings stays hidden when disconnected with no remembered value", async t => {
