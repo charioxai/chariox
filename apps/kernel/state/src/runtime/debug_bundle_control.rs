@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,6 +15,27 @@ use crate::runtime::state::room_secret_observation::RoomSecretObservations;
 
 const DEFAULT_DEBUG_BUNDLE_LIMIT: usize = 1000;
 const MAX_DEBUG_BUNDLE_LIMIT: usize = 10_000;
+
+/// One export at a time: a second one waits here, so two never hold their lines at once.
+static EXPORT_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Runs an export on a blocking thread, after any export already running, so that the
+/// kernel goes on answering others while the logs are read.
+pub async fn in_export_turn<T: Send + 'static>(
+    export: impl FnOnce() -> Result<T, DaemonError> + Send + 'static,
+) -> Result<T, DaemonError> {
+    let turn = EXPORT_TURN.lock().await;
+    tokio::task::spawn_blocking(move || {
+        // Held by the reading thread: a caller that goes away frees no second export.
+        let _turn = turn;
+        export()
+    })
+    .await
+    .map_err(|error| DaemonError::LocalTransport {
+        operation: "debug bundle export",
+        message: format!("debug bundle export worker failed: {error}"),
+    })?
+}
 
 pub fn execute_export_debug_bundle_request(
     request: ExportDebugBundleRequest,
@@ -55,13 +78,8 @@ fn export_debug_bundle_from_log_root(
         .limit
         .unwrap_or(DEFAULT_DEBUG_BUNDLE_LIMIT)
         .clamp(1, MAX_DEBUG_BUNDLE_LIMIT);
-    let records = matching_log_records(
-        log_root,
-        &request.session_id,
-        limit,
-        scrubbers,
-        withhold_all,
-    )?;
+    let records = newest_log_lines(log_root, &request.session_id, limit)?;
+    let record_count = records.len();
     let bundle_dir = default_debug_bundle_dir(
         log_root,
         &request.session_id,
@@ -85,7 +103,7 @@ fn export_debug_bundle_from_log_root(
             "session_id": request.session_id,
             "limit": limit,
         },
-        "record_count": records.len(),
+        "record_count": record_count,
         "files": ["logs.ndjson"],
     });
     write_text_file(
@@ -100,19 +118,13 @@ fn export_debug_bundle_from_log_root(
             })?
         ),
     )?;
-    let log_body = if records.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "{}\n",
-            records
-                .iter()
-                .map(|record| record.line.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        )
-    };
-    write_text_file(&logs_path, &log_body)?;
+    write_scrubbed_lines(
+        &logs_path,
+        &request.session_id,
+        records,
+        scrubbers,
+        withhold_all,
+    )?;
 
     crate::logging::info_with_fields(
         "daemon.debug_bundle",
@@ -120,7 +132,7 @@ fn export_debug_bundle_from_log_root(
         json!({
             "session_id": manifest["filters"]["session_id"].as_str(),
             "bundle_dir": bundle_dir.display().to_string(),
-            "record_count": records.len(),
+            "record_count": record_count,
             "limit": limit,
         }),
     );
@@ -129,29 +141,29 @@ fn export_debug_bundle_from_log_root(
         bundle_dir,
         manifest_path,
         logs_path,
-        record_count: records.len(),
+        record_count,
         limit,
     })
 }
 
-#[derive(Debug)]
+/// A log line as it stands in its file. Ordered by time, then by the order of reading.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct LogLine {
     timestamp_ms: u64,
     sequence: usize,
     line: String,
 }
 
-fn matching_log_records(
+/// The newest `limit` lines of the Room, oldest first. No other line stays in memory,
+/// however long the logs are.
+fn newest_log_lines(
     log_root: &Path,
     session_id: &str,
     limit: usize,
-    scrubbers: &[(&RoomSecretObservations, &str)],
-    withhold_all: bool,
 ) -> Result<Vec<LogLine>, DaemonError> {
-    let mut records = Vec::new();
     let entries = match fs::read_dir(log_root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(records),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
             return Err(DaemonError::LocalTransport {
                 operation: "debug bundle export",
@@ -160,6 +172,8 @@ fn matching_log_records(
         }
     };
 
+    // The oldest kept line is on top, ready to make room for a newer one.
+    let mut newest = BinaryHeap::new();
     let mut sequence = 0usize;
     for entry in entries {
         let entry = entry.map_err(|error| DaemonError::LocalTransport {
@@ -170,41 +184,31 @@ fn matching_log_records(
         if path.extension().and_then(|extension| extension.to_str()) != Some("ndjson") {
             continue;
         }
-        read_matching_log_file(
-            &path,
-            session_id,
-            scrubbers,
-            withhold_all,
-            &mut sequence,
-            &mut records,
-        )?;
+        read_matching_log_file(&path, session_id, limit, &mut sequence, &mut newest)?;
     }
 
-    records.sort_by_key(|record| (record.timestamp_ms, record.sequence));
-    if records.len() > limit {
-        records.drain(0..records.len() - limit);
-    }
+    let mut records: Vec<_> = newest.into_iter().map(|Reverse(record)| record).collect();
+    records.sort_unstable();
     Ok(records)
 }
 
 fn read_matching_log_file(
     path: &Path,
     session_id: &str,
-    scrubbers: &[(&RoomSecretObservations, &str)],
-    withhold_all: bool,
+    limit: usize,
     sequence: &mut usize,
-    records: &mut Vec<LogLine>,
+    newest: &mut BinaryHeap<Reverse<LogLine>>,
 ) -> Result<(), DaemonError> {
     let file = File::open(path).map_err(|error| DaemonError::LocalTransport {
         operation: "debug bundle export",
         message: format!("failed to open log file `{}`: {error}", path.display()),
     })?;
     for line in BufReader::new(file).lines() {
-        let line = line.map_err(|error| DaemonError::LocalTransport {
+        let mut line = line.map_err(|error| DaemonError::LocalTransport {
             operation: "debug bundle export",
             message: format!("failed to read log file `{}`: {error}", path.display()),
         })?;
-        let Ok(mut value) = serde_json::from_str::<Value>(&line) else {
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
             *sequence += 1;
             continue;
         };
@@ -216,21 +220,50 @@ fn read_matching_log_file(
             .get("timestamp_ms")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let redacted_line = redact_debug_bundle_log_value(
-            session_id,
+        line.shrink_to_fit();
+        newest.push(Reverse(LogLine {
             timestamp_ms,
+            sequence: *sequence,
+            line,
+        }));
+        if newest.len() > limit {
+            newest.pop();
+        }
+        *sequence += 1;
+    }
+    Ok(())
+}
+
+/// Writes the kept lines, scrubbing one at a time.
+fn write_scrubbed_lines(
+    path: &Path,
+    session_id: &str,
+    records: Vec<LogLine>,
+    scrubbers: &[(&RoomSecretObservations, &str)],
+    withhold_all: bool,
+) -> Result<(), DaemonError> {
+    let write_error = |error: std::io::Error| DaemonError::LocalTransport {
+        operation: "debug bundle export",
+        message: format!("failed to write `{}`: {error}", path.display()),
+    };
+    let file = File::create(path).map_err(|error| DaemonError::LocalTransport {
+        operation: "debug bundle export",
+        message: format!("failed to create `{}`: {error}", path.display()),
+    })?;
+    let mut file = BufWriter::new(file);
+    for record in records {
+        // It parsed when it was read.
+        let mut value = serde_json::from_str::<Value>(&record.line).unwrap_or_default();
+        let line = redact_debug_bundle_log_value(
+            session_id,
+            record.timestamp_ms,
             &mut value,
             scrubbers,
             withhold_all,
         );
-        records.push(LogLine {
-            timestamp_ms,
-            sequence: *sequence,
-            line: redacted_line,
-        });
-        *sequence += 1;
+        writeln!(file, "{line}").map_err(write_error)?;
     }
-    Ok(())
+    file.flush().map_err(write_error)
 }
 
 /// Scrubs keys, tokens, secret-named fields, and any Vault values registered for the Room or
@@ -562,6 +595,169 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// The export as it was: every matching line scrubbed and held, sorted, then cut.
+    fn every_line_then_cut(log_root: &Path, session_id: &str, limit: usize) -> String {
+        let mut records = Vec::new();
+        let mut sequence = 0usize;
+        for entry in fs::read_dir(log_root).expect("log root should be readable") {
+            let text = fs::read_to_string(entry.expect("entry").path()).expect("log");
+            for line in text.lines() {
+                sequence += 1;
+                let Ok(mut value) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if value["session_id"].as_str() != Some(session_id) {
+                    continue;
+                }
+                let timestamp_ms = value["timestamp_ms"].as_u64().unwrap_or(0);
+                let line =
+                    redact_debug_bundle_log_value(session_id, timestamp_ms, &mut value, &[], false);
+                records.push((timestamp_ms, sequence, line));
+            }
+        }
+        records.sort();
+        records.drain(0..records.len().saturating_sub(limit));
+        records
+            .into_iter()
+            .map(|(_, _, line)| format!("{line}\n"))
+            .collect()
+    }
+
+    #[test]
+    fn debug_bundle_keeps_the_same_lines_in_the_same_order_as_cutting_at_the_end() {
+        let root = test_root("debug-bundle-newest");
+        let log_root = root.join("logs");
+        fs::create_dir_all(&log_root).expect("log root should be created");
+        // Times out of order inside and across the files, and many equal ones.
+        for file in 0..4u64 {
+            let lines = (0..200u64)
+                .map(|line| match line % 17 {
+                    3 => "not a log line".to_string(),
+                    5 => String::new(),
+                    7 => json!({"timestamp_ms": 9999, "session_id": "session-2"}).to_string(),
+                    11 => json!({"session_id": "session-1", "message": format!("untimed {file}-{line}")})
+                        .to_string(),
+                    _ => json!({
+                        "timestamp_ms": (line * 7919 + file * 31) % 97,
+                        "session_id": "session-1",
+                        "message": format!("line {file}-{line}"),
+                    })
+                    .to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            write_text_file(&log_root.join(format!("{}.ndjson", 3 - file)), &lines)
+                .expect("log should be written");
+        }
+
+        for limit in [1, 2, 37, 500, MAX_DEBUG_BUNDLE_LIMIT] {
+            let export = export_debug_bundle_from_log_root(
+                &log_root,
+                ExportDebugBundleRequest {
+                    session_id: "session-1".to_string(),
+                    bundle_label: Some(format!("limit-{limit}")),
+                    limit: Some(limit),
+                },
+                &[],
+                false,
+            )
+            .expect("debug bundle should export");
+            let logs = fs::read_to_string(export.logs_path).expect("logs should be readable");
+            assert_eq!(
+                logs,
+                every_line_then_cut(&log_root, "session-1", limit),
+                "limit {limit}"
+            );
+            assert_eq!(export.record_count, logs.lines().count(), "limit {limit}");
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn debug_bundle_scrubs_a_very_long_line_whole() {
+        let root = test_root("debug-bundle-long-line");
+        let log_root = root.join("logs");
+        fs::create_dir_all(&log_root).expect("log root should be created");
+        let vault_secret = "chariox-vault-passphrase-at-the-far-end-4417";
+        let bearer = "ghp_1234567890abcdef1234567890abcdef1234";
+        let filler = "word ".repeat(1_000_000);
+        write_text_file(
+            &log_root.join("daemon.ndjson"),
+            &json!({
+                "timestamp_ms": 1,
+                "session_id": "session-1",
+                "message": format!("{filler}auth=Bearer {bearer} {filler}vault={vault_secret} end"),
+            })
+            .to_string(),
+        )
+        .expect("log should be written");
+        let room_obs =
+            RoomSecretObservations::new(root.join("obs"), std::collections::BTreeSet::new());
+        room_obs
+            .register("session-1", vault_secret)
+            .expect("register room vault value");
+
+        let export = export_debug_bundle_from_log_root(
+            &log_root,
+            ExportDebugBundleRequest {
+                session_id: "session-1".to_string(),
+                bundle_label: Some("long".to_string()),
+                limit: Some(1),
+            },
+            &[(&room_obs, "session-1")],
+            false,
+        )
+        .expect("debug bundle should export");
+
+        let logs = fs::read_to_string(export.logs_path).expect("logs should be readable");
+        assert!(
+            logs.len() > 10_000_000,
+            "the line stays whole: {}",
+            logs.len()
+        );
+        assert!(!logs.contains(bearer), "bearer token leaked in a long line");
+        assert!(
+            !logs.contains(vault_secret),
+            "Vault value leaked in a long line"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // One runtime thread: an export that ran on it would stop everything below.
+    #[tokio::test]
+    async fn debug_bundle_exports_take_turns_off_the_runtime_threads() {
+        let (running, mut first_runs) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let first = tokio::spawn(in_export_turn(move || {
+            running.send(()).expect("test waits");
+            Ok(released
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .is_ok())
+        }));
+        first_runs
+            .recv()
+            .await
+            .expect("the first export should run");
+
+        let (second_running, mut second_runs) = tokio::sync::mpsc::unbounded_channel();
+        let second = tokio::spawn(in_export_turn(move || {
+            second_running.send(()).expect("test waits");
+            Ok(())
+        }));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(second_runs.try_recv().is_err(), "the second export waits");
+
+        release.send(()).expect("the first export waits");
+        assert!(
+            first.await.expect("join").expect("export"),
+            "the runtime went on while the first export ran"
+        );
+        second.await.expect("join").expect("export");
+        assert!(second_runs.try_recv().is_ok());
     }
 
     fn test_root(name: &str) -> PathBuf {

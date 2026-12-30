@@ -319,7 +319,7 @@ pub fn retry_blocked_workflow_claims(app: &mut DaemonApp) -> BTreeSet<String> {
             &node_id,
             &prompt,
         ) {
-            app.record_error_notice(
+            app.record_internal_notice(
                 &session_id,
                 None,
                 app.attachments().list_session_attachment_ids(&session_id),

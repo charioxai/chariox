@@ -13,7 +13,9 @@ use crate::runtime::credential_enrollment_control::{
     execute_arm_credential_enrollment, execute_credential_enrollment_interaction,
 };
 use crate::runtime::daemon_health_projection::execute_daemon_health_request;
-use crate::runtime::debug_bundle_control::execute_export_debug_bundle_request_with_scrubbers;
+use crate::runtime::debug_bundle_control::{
+    execute_export_debug_bundle_request_with_scrubbers, in_export_turn,
+};
 use crate::runtime::external_provider_session_control::execute_external_provider_session_request;
 use crate::runtime::history_executor::{
     authorize_history_request, execute_history_request, execute_prompt_input_request,
@@ -470,26 +472,30 @@ impl CommandRouter {
                         }
                         Err(_) => (vec![own_browser_scope], true),
                     };
-                let session_id = request.session_id.clone();
-                let mut scrubbers: Vec<(
-                    &crate::runtime::state::room_secret_observation::RoomSecretObservations,
-                    &str,
-                )> = Vec::with_capacity(1 + browser_scopes.len());
-                scrubbers.push((
-                    &self.runtime_state.owned.room_secret_observations,
-                    session_id.as_str(),
-                ));
-                for scope in &browser_scopes {
+                let runtime_state = self.runtime_state.clone();
+                in_export_turn(move || {
+                    let session_id = request.session_id.clone();
+                    let mut scrubbers: Vec<(
+                        &crate::runtime::state::room_secret_observation::RoomSecretObservations,
+                        &str,
+                    )> = Vec::with_capacity(1 + browser_scopes.len());
                     scrubbers.push((
-                        &self.runtime_state.owned.kernel_browser_secret_observations,
-                        scope.as_str(),
+                        &runtime_state.owned.room_secret_observations,
+                        session_id.as_str(),
                     ));
-                }
-                execute_export_debug_bundle_request_with_scrubbers(
-                    request,
-                    &scrubbers,
-                    withhold_all,
-                )
+                    for scope in &browser_scopes {
+                        scrubbers.push((
+                            &runtime_state.owned.kernel_browser_secret_observations,
+                            scope.as_str(),
+                        ));
+                    }
+                    execute_export_debug_bundle_request_with_scrubbers(
+                        request,
+                        &scrubbers,
+                        withhold_all,
+                    )
+                })
+                .await
             }),
             LocalDaemonRequest::GetAgentUsageSnapshot(request) => boxed_handler(|| async move {
                 let (_, kernels) = self.remote_relay_inventory_projection.snapshot();
