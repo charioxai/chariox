@@ -8,7 +8,7 @@ import { memo, useEffect, useSyncExternalStore, type ComponentProps, type ReactN
 import { loadCarriedPane } from "./carry-layer.js"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { withWindowDecoders } from "./data/window-decoders.js"
-import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
+import { deferredChunk, useDeferredChunk, waitForForegroundChunks } from "./deferred-chunk.js"
 import { loadMarkdownLibrary } from "./markdown-library-chunk.js"
 import { loadNotificationCenter } from "./notification-center/notification-center-chunk.js"
 import { loadNotificationBanners } from "./use-notification-banners.js"
@@ -226,9 +226,11 @@ export const LazyFloatingUndoToast = floatingUndoToast.Surface
 export const PromptPlusMenu = promptPlusMenu.Surface
 
 const roomSurfaceLoaders: readonly (() => Promise<unknown>)[] = [roomWindow.load, roomWork.load, interactionCards.load, offerNotices.load, usageLimitStripe.load, noticeRow.load, loadMarkdownLibrary, promptAttachmentTiles.load, promptWorkspaceEditor.load, stopConfirmationDialog.load, promptPlusMenu.load]
-// Loaded in the very first background wave after first paint so call screen + hang-up, lock screen, Talk, and press-to-talk notices are ready before they are needed.
-const priorityPrefetchLoaders: readonly (() => Promise<unknown>)[] = [incomingCallSurface.load, deviceLockScreen.load, promptVoiceConversation.load, promptSound.load, deviceTalkNotice.load]
-const prefetchLoaders: readonly (() => Promise<unknown>)[] = [interactionCards.load, offerNotices.load, usageLimitStripe.load, noticeRow.load, loadNotificationCenter, loadNotificationBanners, agentTriggerMenu.load, roomContentsFlyout.load, modelChooser.load, variantChooser.load, kernelChooser.load, optionChooser.load, ownerViewIndicator.load, deskOverview.load, paneFind.load, dictationMenu.load, tabArrangement.load, roomWindows.load, roomWindow.load, workflowWindows.load, shortcutHelp.load, loadCarriedPane, appsLauncher.load, roomWork.load, roomExtensions.load, filesRoomView.load, loadFilesBrowser, loadNewRoomDialog, roomAgentMenu.load, promptNotificationSourceMenu.load, loadPhoneModelSheet, skillPickerMenu.load, settingRefusalNotice.load, promptOptionsMenu.load, loadMarkdownLibrary, promptAttachmentTiles.load, promptWorkspaceEditor.load, providerUsageMenu.load, stopConfirmationDialog.load, windowCloseConfirmation.load, floatingUndoToast.load, promptPlusMenu.load, loadScreenshotCapture]
+// Wave 1 loads the four wide shell overlays together immediately after first paint so their shared overlay/preview chunks coalesce into one round-trip even on a slow line (row 3094).
+const shellOverlayPrefetchLoaders: readonly (() => Promise<unknown>)[] = [deskOverview.load, roomWindows.load, appsLauncher.load, loadNewRoomDialog]
+// Loaded right after shell overlays so call screen + hang-up, lock screen, Talk, and press-to-talk notices are ready before they are needed.
+const urgentPrefetchLoaders: readonly (() => Promise<unknown>)[] = [incomingCallSurface.load, deviceLockScreen.load, promptVoiceConversation.load, promptSound.load, deviceTalkNotice.load]
+const prefetchLoaders: readonly (() => Promise<unknown>)[] = [kernelChooser.load, interactionCards.load, offerNotices.load, usageLimitStripe.load, noticeRow.load, loadNotificationCenter, loadNotificationBanners, agentTriggerMenu.load, roomContentsFlyout.load, modelChooser.load, variantChooser.load, optionChooser.load, ownerViewIndicator.load, paneFind.load, dictationMenu.load, tabArrangement.load, roomWindow.load, workflowWindows.load, shortcutHelp.load, loadCarriedPane, roomWork.load, roomExtensions.load, filesRoomView.load, loadFilesBrowser, roomAgentMenu.load, promptNotificationSourceMenu.load, loadPhoneModelSheet, skillPickerMenu.load, settingRefusalNotice.load, promptOptionsMenu.load, loadMarkdownLibrary, promptAttachmentTiles.load, promptWorkspaceEditor.load, providerUsageMenu.load, stopConfirmationDialog.load, windowCloseConfirmation.load, floatingUndoToast.load, promptPlusMenu.load, loadScreenshotCapture]
 let roomSurfacesPrefetched = false
 
 /** Starts the Room stripe and markdown chunks immediately when a Room opens or warms, so stripes never pop in behind history waiting for browser idle. */
@@ -238,15 +240,22 @@ export function prefetchRoomSurfaces(): void {
   for (const load of roomSurfaceLoaders) void load().catch(() => null)
 }
 
-/** Starts priority voice/call/lock chunks first, then every remaining lazy chunk once the first paint is done, in small waves so mobile ARM64 does not contend with hot first-tap surfaces (a failed prefetch is retried by the surface's own import). */
+/** Starts shell overlay chunks right after first paint, then call/lock/voice chunks, then the remaining lazy chunks in waves of 4 that yield while a user-opened surface is loading so background prefetch never starves clicks (row 3094). */
 export function prefetchLazySurfaces(schedule: (run: () => Promise<unknown>) => void = run => {
-  const idle = (globalThis as { requestIdleCallback?: (callback: () => unknown, options?: { readonly timeout?: number }) => unknown }).requestIdleCallback
-  if (idle) idle.call(globalThis, () => void run(), { timeout: 250 })
+  const raf = (globalThis as { requestAnimationFrame?: (callback: () => unknown) => unknown }).requestAnimationFrame
+  if (raf) raf.call(globalThis, () => { setTimeout(() => void run(), 0) })
   else setTimeout(() => void run(), 0)
 }): void {
   schedule(async () => {
-    const out: unknown[] = [...await Promise.all(priorityPrefetchLoaders.map(f => f().catch(() => null)))]
-    for (let i = 0; i < prefetchLoaders.length; i += 8) out.push(...await Promise.all(prefetchLoaders.slice(i, i + 8).map(f => f().catch(() => null))))
+    const out: unknown[] = []
+    await waitForForegroundChunks()
+    out.push(...await Promise.all(shellOverlayPrefetchLoaders.map(f => f().catch(() => null))))
+    await waitForForegroundChunks()
+    out.push(...await Promise.all(urgentPrefetchLoaders.map(f => f().catch(() => null))))
+    for (let i = 0; i < prefetchLoaders.length; i += 4) {
+      await waitForForegroundChunks()
+      out.push(...await Promise.all(prefetchLoaders.slice(i, i + 4).map(f => f().catch(() => null))))
+    }
     return out
   })
 }

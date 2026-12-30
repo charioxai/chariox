@@ -16,6 +16,28 @@ const CHUNK_FETCH_FAILURE = /Failed to fetch dynamically imported module|Importi
 const CHUNK_RETRY_DELAYS_MS = [300, 700] as const
 
 const chunkFailureListeners = new Set<() => void>()
+const trackedForegroundLoads = new WeakSet<Promise<unknown>>()
+let activeForegroundChunks = 0
+const foregroundIdleWaiters: (() => void)[] = []
+
+function trackForegroundLoad(loading: Promise<unknown>): void {
+  if (trackedForegroundLoads.has(loading)) return
+  trackedForegroundLoads.add(loading)
+  activeForegroundChunks += 1
+  const done = () => {
+    activeForegroundChunks = Math.max(0, activeForegroundChunks - 1)
+    if (activeForegroundChunks === 0) {
+      for (const wake of foregroundIdleWaiters.splice(0)) wake()
+    }
+  }
+  void loading.then(done, done)
+}
+
+/** Resolves at once when no mounted surface is waiting on a chunk, else once all active user-triggered chunk loads settle. */
+export function waitForForegroundChunks(): Promise<void> {
+  if (activeForegroundChunks === 0) return Promise.resolve()
+  return new Promise(resolve => { foregroundIdleWaiters.push(resolve) })
+}
 
 /** Subscribes to failed dynamic chunk fetches (e.g. HTTP 404 after a deploy) for on-demand build checks. */
 export function subscribeChunkLoadFailure(listener: () => void): () => void {
@@ -142,8 +164,18 @@ export function deferredChunk<M extends object>(
 /** The chunk as a component reads it, its load started by the first component that asks. Not a Suspense boundary: React keeps a boundary's content back for up to 300 ms after its fallback showed. */
 export function useDeferredChunk<M>(chunk: DeferredChunk<M>): DeferredChunkState<M> {
   const state = useSyncExternalStore(chunk.subscribe, chunk.state, chunk.state)
-  if (state === "loading") void chunk.load().catch(() => {})
+  if (state === "loading") {
+    const loading = chunk.load()
+    trackForegroundLoad(loading)
+    void loading.catch(() => {})
+  }
   // A component drawn after a failed load asks again once; one already drawn keeps the failure rather than asking on every render.
-  useEffect(() => { if (chunk.state() === "failed") void chunk.load().catch(() => {}) }, [chunk])
+  useEffect(() => {
+    if (chunk.state() === "failed") {
+      const loading = chunk.load()
+      trackForegroundLoad(loading)
+      void loading.catch(() => {})
+    }
+  }, [chunk])
   return state
 }
