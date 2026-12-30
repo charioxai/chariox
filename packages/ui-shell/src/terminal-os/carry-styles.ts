@@ -140,6 +140,8 @@ ${hiddenAreas} .carry-token.working::before { animation-play-state: paused !impo
 @media (max-width: 700px) {
   .terminal-os[data-look] .carry-token { backdrop-filter: none; -webkit-backdrop-filter: none; }
   .terminal-os .carry-token.working::before { will-change: transform; }
+  .terminal-os .carry-panel .carry-panel-head { height: auto; min-height: calc(var(--touch-target) + var(--density-pad-block)); }
+  .terminal-os .carry-panel .carry-panel-head button { width: auto; height: auto; min-width: var(--touch-target); min-height: var(--touch-target); }
 }
 ${carryBatteryModeStyles.trim()}
 `
