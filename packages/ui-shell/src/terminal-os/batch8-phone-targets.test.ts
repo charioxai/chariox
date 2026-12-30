@@ -80,3 +80,22 @@ test("Screenshot Editor inherits terminal-os look, uses border-box sizing and 44
     /\.workflow-workbench\s+\.workflow-trigger-row\s+button\s*\{[^}]*height:\s*auto;\s*min-height:\s*var\(--touch-target\);/,
   )
 })
+
+test("phone Sub-Agents stripe and tree card controls meet 44px touch targets", () => {
+  assert.match(
+    phoneShellStyles,
+    /\[data-sub-agents-stripe\]\s+:is\(\.work-copy,\s*\.work-icon-action\)\s*\{[^}]*height:\s*auto;\s*min-height:\s*var\(--touch-target\);/,
+  )
+  assert.match(
+    phoneShellStyles,
+    /\[data-sub-agents-stripe\]\s+\.work-icon-action\s*\{[^}]*min-width:\s*var\(--touch-target\);/,
+  )
+  assert.match(
+    phoneWorkSheetStyles,
+    /\[data-sub-agents-card\]\s+:is\(\.project-tree-open,\s*\.prompt-setting\)\s*\{[^}]*height:\s*auto;\s*min-height:\s*var\(--touch-target\);/,
+  )
+  assert.match(
+    phoneWorkSheetStyles,
+    /\[data-sub-agents-card\]\s+\.project-disclosure\s*\{[^}]*min-width:\s*var\(--touch-target\);/,
+  )
+})

@@ -63,8 +63,10 @@ export const phoneWorkSheetStyles = `
   .terminal-os [data-wait-detail] .ap-step-row { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); }
   .terminal-os [data-wait-detail] .ap-wait-stop { min-width: var(--touch-target); min-height: var(--touch-target); }
   .terminal-os [data-sub-agents-card] .project-tree-row { height: auto; min-height: var(--touch-target); }
+  .terminal-os [data-sub-agents-card] :is(.project-tree-open, .prompt-setting) { height: auto; min-height: var(--touch-target); }
   .terminal-os [data-sub-agents-card] .project-tree-open .tree-name { white-space: normal; overflow-wrap: anywhere; }
   .terminal-os [data-sub-agents-card] .project-disclosure, .terminal-os [data-sub-agents-card] .nav-row { min-height: var(--touch-target); }
+  .terminal-os [data-sub-agents-card] .project-disclosure { min-width: var(--touch-target); }
   .terminal-os [data-sub-agents-card] .project-session-list .project-session-list { padding-inline-start: 0; }
   .terminal-os .phone-sheet-controls .icon { transform: rotate(180deg); }
   .terminal-os [data-work-detail] { overflow-wrap: anywhere; }

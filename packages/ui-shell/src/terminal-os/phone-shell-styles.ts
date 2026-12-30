@@ -264,6 +264,8 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .agent-head .command-search.pane-find { height: auto; min-height: var(--touch-target); }
   .terminal-os .pane-find input { min-height: var(--touch-target); }
   .terminal-os .ds-toast[data-undo-delete] .window-tab-action { min-height: var(--touch-target); min-width: var(--touch-target); }
+  .terminal-os [data-sub-agents-stripe] :is(.work-copy, .work-icon-action) { height: auto; min-height: var(--touch-target); }
+  .terminal-os [data-sub-agents-stripe] .work-icon-action { min-width: var(--touch-target); }
 }
 @media (max-width: 700px) and (prefers-reduced-motion: no-preference) {
   @keyframes phone-window-enter {
