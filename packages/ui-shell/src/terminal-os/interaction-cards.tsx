@@ -45,8 +45,11 @@ const kindLabel = (interaction: RoomInteraction) => isStoppedWork(interaction) ?
 
 // A title that ends its sentence ("Allow Claude to run a command?") is followed by the message, not by a colon.
 const joined = (title: string, message: string) => `${title}${/[?.!]$/.test(title) ? " " : ": "}${message}`
+/** The cards whose message passes on someone's words, a text to send or an agent's reason to hand over a call: it is never read for a command. */
+export const carriesWords = (interaction: RoomInteraction) => interaction.cardType === "sms_reply_approval" || interaction.cardType === "call_hand_over"
+
 /** The command a request asks to run: the kernel's message names it after "Command:". */
-const requestedCommand = (message: string) => /(?:^|\n)Command:\s*\n+([^\n]+)/.exec(message)?.[1]?.trim()
+const requestedCommand = (interaction: RoomInteraction) => carriesWords(interaction) ? undefined : /(?:^|\n)Command:\s*\n+([^\n]+)/.exec(interaction.message)?.[1]?.trim()
 
 /** The card's words: the file a request is about is named by its name, first unless the title already says it; the full path stays in the tooltip and the popup. */
 /** The kernel names the asking agent and its purpose in the title of a machine request (#1701); the detail shows it above the quoted question. */
@@ -67,6 +70,9 @@ export function cardText(interaction: RoomInteraction): string {
   const title = (interaction.title || interaction.message).replace(path, name)
   return title.includes(name) ? title : `${name} · ${title}`
 }
+
+/** Words a card sends for the person: they stand apart as a quote, under the question that names who gets them. */
+export const sentWords = (interaction: RoomInteraction) => interaction.cardType === "sms_reply_approval" && interaction.title ? interaction.message : null
 
 /** A Vault unlock question offers durations as choices and takes its passphrase in the popup. */
 function vaultUnlockOptions(interaction: RoomInteraction): VaultUnlockOptions | null {
@@ -239,14 +245,15 @@ export const InteractionCards = memo(function InteractionCards({ roomId, interac
         const subAsker = askedBy?.(interaction) ?? null
         const confirmTitle = confirming && subAsker && !baseConfirmTitle.includes(subAsker) ? `${subAsker} · ${baseConfirmTitle}` : baseConfirmTitle
         const label = confirming ? confirmTitle : interaction.payment ? `${asker(interaction)} wants to pay` : `${who(interaction)}${interaction.title || kindLabel(interaction)}`
-        const words = confirming ? confirmTitle : interaction.payment ? `${asker(interaction)} wants to pay at ${interaction.payment.origin.replace(/^https:\/\//, "")}` : interaction.title && requestedCommand(interaction.message) ? null : `${who(interaction)}${cardText(interaction)}`
+        const quoted = sentWords(interaction)
+        const words = confirming ? confirmTitle : quoted !== null ? `${who(interaction)}${interaction.title}` : interaction.payment ? `${asker(interaction)} wants to pay at ${interaction.payment.origin.replace(/^https:\/\//, "")}` : interaction.title && requestedCommand(interaction) ? null : `${who(interaction)}${cardText(interaction)}`
         const kind = confirming ? "Confirm" : interaction.payment ? "Payment" : kindLabel(interaction)
         const time = formatRecentTimestamp(interaction.requestedAtMs, now)
         const hasFileChooser = Boolean((interaction.filePick && actions.grantFiles) || interaction.fileRequest)
         const visibleChoices = interaction.choices.filter(choice => (!unlock || choice.unlock === null) && !(choice.id === "choose_files" && interaction.filePick && actions.grantFiles) && !(choice.id === "files" && interaction.fileRequest))
         const leading = leadingChoice(interaction)
 
-        const shortenedMessage = !interaction.appInstall && words !== null && !words.includes(interaction.message)
+        const shortenedMessage = !interaction.appInstall && quoted === null && words !== null && !words.includes(interaction.message)
         const hasInlineReply = Boolean(interaction.customChoice && !unlock && !interaction.customChoice.secret)
         const hasWorkChoice = Boolean(
           (interaction.kind === "choice" && !unlock && tabId && actions.showPage)
@@ -256,12 +263,13 @@ export const InteractionCards = memo(function InteractionCards({ roomId, interac
           || interaction.customChoice,
         )
         return (
-          <article key={interaction.id} className="agent-work-item" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-work-choice={hasWorkChoice ? "true" : undefined} data-has-inline-reply={hasInlineReply ? "true" : undefined} data-has-inline-preview={confirming ? "true" : undefined} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} aria-label={label} aria-busy={pending === interaction.id}>
+          <article key={interaction.id} className="agent-work-item" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-work-choice={hasWorkChoice ? "true" : undefined} data-has-inline-reply={hasInlineReply ? "true" : undefined} data-has-inline-preview={confirming || quoted !== null ? "true" : undefined} data-card-quote={quoted !== null ? "true" : undefined} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} aria-label={label} aria-busy={pending === interaction.id}>
             <span className="work-kind">{kind}</span>
             <ActionControl action="interaction.answer"><button type="button" className="work-copy" data-action="read-interaction" title={shortenedMessage ? interaction.message : undefined} data-tooltip={!shortenedMessage ? (words ?? `${who(interaction)}${joined(interaction.title, interaction.message)}`) : undefined} data-tooltip-overflow={!shortenedMessage ? "span" : undefined} aria-label={`${words ?? `${who(interaction)}${joined(interaction.title, interaction.message)}`}. Read it`} onClick={() => read(interaction)}>
-              <span role={failed ? "alert" : undefined}>{failed ?? words ?? <>{who(interaction)}{interaction.title} <code className="inline">{requestedCommand(interaction.message)}</code></>}</span>
+              <span role={failed ? "alert" : undefined}>{failed ?? words ?? <>{who(interaction)}{interaction.title} <code className="inline">{requestedCommand(interaction)}</code></>}</span>
             </button></ActionControl>
             {confirming ? <AppConfirmationSummary confirmation={confirming} /> : null}
+            {quoted !== null ? <blockquote className="card-quote">{quoted}</blockquote> : null}
             <span className="work-actions">
               {time ? <time className="work-countdown" title={`Asked ${formatLocaleDateTime(interaction.requestedAtMs)}`}>{time}</time> : null}
               {interaction.kind === "choice" && !unlock && tabId && actions.showPage ? <ActionControl action="browser.tab_show"><button type="button" className="work-icon-action work-choice" data-action="show-page" disabled={!!interaction.browserRoom && (actions.browser?.room?.roomId!==interaction.browserRoom.session_id || !actions.browser?.host.openRoom)} onClick={() => actions.showPage!(tabId, interaction.browserRegion?.tab_id === tabId ? { interactionId: interaction.id, generation: interaction.browserRegion.generation } : undefined)}>Show page</button></ActionControl> : null}
@@ -324,7 +332,7 @@ const InteractionDetail = memo(function InteractionDetail({ browser, interaction
                 {sudo.fullTask ? <pre className="interaction-message">{sudo.fullTask}</pre> : null}
               </details>
             ) : null}
-          </> : <p className="interaction-message">{resolved.message}</p>}
+          </> : sentWords(interaction) !== null ? <><p className="card-question">{resolved.title}</p><blockquote className="card-quote">{resolved.message}</blockquote></> : <p className="interaction-message">{resolved.message}</p>}
           {requesterInfo ? <div className="passkey-popup-requester" data-interaction-requester>
             {machine && interaction.cardType === "kernel_access_grant" ? <p className="passkey-popup-meta">{runtimeCardCopy.kernel_access_grant.origin_machine_label}: {machine}</p> : null}
             <p className="passkey-popup-meta">{requesterInfo.summary}</p>
