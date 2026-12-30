@@ -6,9 +6,18 @@ import { memo, useEffect, useRef, useState } from "react"
 
 import { copyWording, type UnlockOutcome, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
 
+import { useHeadStyle } from "./head-style.js"
 import { Overlay } from "./overlay.js"
 import { useCompact } from "./use-compact.js"
 import { VaultUnlockForm } from "./vault-unlock-form.js"
+
+// A machine name can be 64 characters. The offer to reuse its passphrase shortens with dots; the fields and buttons stay inside the window.
+const vaultUnlockPopupStyles = `
+.terminal-os .vault-unlock-form, .terminal-os .vault-unlock-form > footer { min-width: 0; }
+.terminal-os .vault-unlock-form .work-editor-field > span { overflow-wrap: anywhere; }
+.terminal-os [data-vault-same-passphrase] { min-width: 0; max-width: 100%; }
+.terminal-os [data-vault-same-passphrase] > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+`
 
 /** A machine with no Vault: `create` gives it one with a typed passphrase, and each source offers the passphrase of an open Vault on another machine. */
 export interface VaultCreation {
@@ -18,6 +27,7 @@ export interface VaultCreation {
 
 export const VaultUnlockPopup = memo(function VaultUnlockPopup({ machine, options, submit: unlock, onClose, creation }: { readonly machine: string; readonly options: VaultUnlockOptions; readonly submit: (passphrase: string, duration: VaultUnlockDuration) => Promise<UnlockOutcome>; readonly onClose: () => void; readonly creation?: VaultCreation }) {
   const compact = useCompact()
+  useHeadStyle("vault-unlock-popup", vaultUnlockPopupStyles)
   const dialog = creation ? copyWording.create.dialog : copyWording.unlock.dialog
   const label = copyWording.unlock.machineLabel(machine)
   const [busy, setBusy] = useState(false)
@@ -35,7 +45,7 @@ export const VaultUnlockPopup = memo(function VaultUnlockPopup({ machine, option
   const cancel = <button type="button" className="button-secondary" data-vault-cancel onClick={close}>Cancel</button>
   const form = creation
     ? <VaultUnlockForm label={copyWording.create.label(machine)} action={copyWording.create.action} busy={busy} notice={notice} focus={!compact || notice !== null} create={{ confirm: copyWording.create.confirm, mismatch: copyWording.create.mismatch, onCreate: passphrase => void settle(creation.create(passphrase)) }}>
-      {creation.sources.map(source => <button key={source.machine} type="button" className="button-secondary" data-vault-same-passphrase disabled={busy} onClick={() => void settle(source.use())}>{copyWording.create.samePassphrase(source.machine)}</button>)}
+      {creation.sources.map(source => <button key={source.machine} type="button" className="button-secondary" data-vault-same-passphrase title={copyWording.create.samePassphrase(source.machine)} disabled={busy} onClick={() => void settle(source.use())}><span>{copyWording.create.samePassphrase(source.machine)}</span></button>)}
       {cancel}
     </VaultUnlockForm>
     : <VaultUnlockForm options={options} label={label} action={copyWording.panelUnlock.action} busy={busy} notice={notice} focus={!compact || notice !== null} onUnlock={(passphrase, duration) => void settle(unlock(passphrase, duration))}>
