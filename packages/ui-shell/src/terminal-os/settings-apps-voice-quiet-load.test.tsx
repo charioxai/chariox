@@ -522,6 +522,7 @@ test("batch 6 (orch21 988093): Voice in Talk places missing-key and locked-Vault
   await act(async () => { lockedBtn.click() })
   const unlockBtn = document.querySelector<HTMLButtonElement>("[data-action='unlock-talk-voice-vault']")
   assert.ok(unlockBtn, "Unlock Vault button appears inside opened Voice in Talk menu")
+  assert.equal(unlockBtn.getAttribute("role"), "menuitem", "Unlock Vault inside menu carries role=menuitem for screen readers")
   await act(async () => { unlockBtn.click() })
   assert.equal(vaultOpened, 1)
 })
@@ -642,4 +643,113 @@ test("batch 6 (orch21 985710): Apps H.264, Dictation, Speech output, Voice in Ta
   assert.equal(host.querySelector("[data-voice-service] .nav-row-count")?.textContent, "OpenAI")
   assert.equal(host.querySelector("[data-talk-voice] .nav-row-count")?.textContent, "Standard")
   assert.equal(host.querySelector("[data-calls-inbound-rule] .nav-row-count")?.textContent, "Ask me")
+})
+
+test("batch 6 (orch21 996752): later background refresh failures keep loaded Voice in Talk, Dictation, Speech output, and H.264 rows and choices usable", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  const data = createDataStore({ principal: "person-1", persistence: null })
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+
+  let failReads = false
+  let h264Reads = 0, dictReads = 0, voiceReads = 0, talkReads = 0
+  let h264Written: boolean | null = null
+
+  const nav = {
+    ...neverNavigator,
+    browserH264: {
+      read: async () => { h264Reads++; if (failReads) throw new Error("transient refresh error"); return true },
+      write: async (_id: KernelId, on: boolean) => { h264Written = on; return on },
+    } satisfies KernelBrowserH264,
+    requestKernel: async (_id: KernelId, request: Record<string, unknown>) => {
+      if ("Voice" in request) {
+        const op = (request.Voice as { command?: { op?: string } }).command?.op
+        if (op === "status") {
+          talkReads++
+          if (failReads) throw new Error("transient talk refresh error")
+          return { Voice: { result: { event: "status", status: { configured: true, talk_live_voice: { mode: "auto", provider: "openai", voice: null } } } } }
+        }
+        if (op === "capabilities") {
+          if (failReads) throw new Error("transient talk capabilities error")
+          return { Voice: { result: { event: "capabilities", providers: [{ id: "openai", display_name: "OpenAI", capabilities: ["duplex"], configured: true }] } } }
+        }
+      }
+      return {}
+    },
+  } as unknown as Navigator
+
+  const dictation = {
+    status: async () => {
+      dictReads++
+      if (failReads) throw new Error("transient dictation refresh error")
+      return { configured: true, service: "openai", languages: ["en"], languagesChosen: true, autoDetect: false, model: { state: "missing" }, modelSizeBytes: 0, keyState: "saved" }
+    },
+  } as unknown as KernelDictation
+
+  const voice = {
+    status: async () => {
+      voiceReads++
+      if (failReads) throw new Error("transient voice refresh error")
+      return { configured: true, service: "openai", localSupported: true, model: { state: "missing" }, modelSizeBytes: 0, keyState: "saved" }
+    },
+  } as unknown as KernelVoice
+
+  const flush = async (ms: number) => {
+    await act(async () => {
+      t.mock.timers.tick(ms)
+      for (let i = 0; i < 8; i++) await Promise.resolve()
+    })
+  }
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={data}>
+        <SelectedMachineContext.Provider value={{ kernel: selectedKernel, select: () => {} }}>
+          <div data-test-apps><AppsSettings kernels={[selectedKernel]} host={undefined} navigator={nav} /></div>
+          <div data-test-voice>
+            <DictationSettings dictation={dictation} voice={voice} callNavigator={nav} vaults={emptyVaults} kernels={[selectedKernel]} focus={false} />
+          </div>
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+    for (let i = 0; i < 8; i++) await Promise.resolve()
+  })
+
+  // Confirm initial load succeeded on all four rows.
+  assert.equal(host.querySelector<HTMLInputElement>("input[data-setting='browser-h264']")?.checked, true)
+  assert.equal(host.querySelector("[data-dictation-service] .nav-row-count")?.textContent, "OpenAI")
+  assert.equal(host.querySelector("[data-voice-service] .nav-row-count")?.textContent, "OpenAI")
+  assert.equal(host.querySelector("[data-talk-voice] .nav-row-count")?.textContent, "Live")
+
+  // Trigger a later failing background poll on all four rows.
+  failReads = true
+  await flush(6000)
+  assert.ok(h264Reads >= 2 && dictReads >= 2 && voiceReads >= 2 && talkReads >= 2, "all four polls attempted a background refresh that failed")
+
+  // Every loaded row, saved choice, and interactive control must stay visible and usable (no error row replacement).
+  assert.ok(host.querySelector("[data-setting-error='browser-h264']") === null, "H.264 keeps loaded switch on refresh failure")
+  assert.ok(host.querySelector("[data-dictation-load-error]") === null, "Dictation keeps loaded row on refresh failure")
+  assert.ok(host.querySelector("[data-voice-load-error]") === null, "Speech output keeps loaded row on refresh failure")
+  assert.ok(host.querySelector("[data-talk-voice-load-error]") === null, "Voice in Talk keeps loaded row on refresh failure")
+
+  const talkBtn = host.querySelector<HTMLButtonElement>("[data-talk-voice]")
+  const dictBtn = host.querySelector<HTMLButtonElement>("[data-dictation-service]")
+  const voiceBtn = host.querySelector<HTMLButtonElement>("[data-voice-service]")
+  const h264Switch = host.querySelector<HTMLInputElement>("input[data-setting='browser-h264']")
+  assert.ok(talkBtn && !talkBtn.disabled, "Voice in Talk stays present and interactive after refresh failure")
+  assert.ok(dictBtn && !dictBtn.disabled, "Dictation stays present and interactive after refresh failure")
+  assert.ok(voiceBtn && !voiceBtn.disabled, "Speech output stays present and interactive after refresh failure")
+  assert.ok(h264Switch && h264Switch.checked === true, "H.264 switch stays present and checked after refresh failure")
+  assert.equal(talkBtn.querySelector(".nav-row-count")?.textContent, "Live")
+  assert.equal(dictBtn.querySelector(".nav-row-count")?.textContent, "OpenAI")
+  assert.equal(voiceBtn.querySelector(".nav-row-count")?.textContent, "OpenAI")
+
+  // Controls remain usable: opening Voice in Talk menu shows choices, toggling H.264 writes cleanly.
+  await act(async () => { talkBtn.click() })
+  assert.ok(document.querySelector("[aria-label='Voice in Talk choices'] [data-choice='off']"), "Voice in Talk choice menu still opens after refresh failure")
+  await act(async () => { talkBtn.click() })
+  await act(async () => { h264Switch.click() })
+  assert.equal(h264Written, false, "H.264 switch still writes user choice after refresh failure")
 })

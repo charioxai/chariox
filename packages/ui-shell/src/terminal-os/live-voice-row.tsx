@@ -106,7 +106,7 @@ export const LiveVoiceRow = memo(function LiveVoiceRow({
     if (locked) {
       return <>
         <p className={noteClass} {...noteProps}>Standard is used until the Vault is unlocked.</p>
-        {openVault ? <button type="button" className={inMenu ? "nav-row nav-row-primary" : "button-secondary"} data-action={unlockAction} onClick={() => { close?.(); openVault() }}>{runtimeCardCopy.vault_unlock.phone_unlock}</button> : null}
+        {openVault ? <button type="button" role={inMenu ? "menuitem" : undefined} className={inMenu ? "nav-row nav-row-primary" : "button-secondary"} data-action={unlockAction} onClick={() => { close?.(); openVault() }}>{runtimeCardCopy.vault_unlock.phone_unlock}</button> : null}
       </>
     }
     if (missing) return <p className={noteClass} {...noteProps}>Standard is used until your {status.service} API key is saved.</p>
