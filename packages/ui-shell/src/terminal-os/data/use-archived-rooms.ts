@@ -38,10 +38,15 @@ export function useArchivedRooms(navigator: Navigator, kernels: readonly Outline
   const pointerHoldingRef = useRef(false)
   const pendingUpdatesRef = useRef<Map<KernelId, readonly ArchivedRoom[]>>(new Map())
   const stopPointerHoldRef = useRef<(() => void) | null>(null)
+  const kernelRevRef = useRef<Map<KernelId, number>>(new Map())
+  const bumpKernelRev = useCallback((kernelId: KernelId) => {
+    kernelRevRef.current.set(kernelId, (kernelRevRef.current.get(kernelId) ?? 0) + 1)
+  }, [])
   useEffect(() => {
     if (!dataStore) return
     const stopRetire = dataStore.onRetired(() => {
       pendingUpdatesRef.current.clear()
+      kernelRevRef.current.clear()
       pointerHoldingRef.current = false
       stopPointerHoldRef.current?.()
       stopPointerHoldRef.current = null
@@ -126,6 +131,7 @@ export function useArchivedRooms(navigator: Navigator, kernels: readonly Outline
       })
     }
     const stops = ids.map(kernelId => navigator.watchKernelResource(kernelId, archivedRoomsResource, undefined, {}, rooms => {
+      bumpKernelRev(kernelId)
       if (pointerHoldingRef.current) {
         const prevList = byKernelRef.current.get(kernelId)
         const changed = prevList !== undefined && (prevList.length !== rooms.length || prevList.some((r, i) => r.id !== rooms[i]?.id))
@@ -137,7 +143,7 @@ export function useArchivedRooms(navigator: Navigator, kernels: readonly Outline
       commitKernelRooms(kernelId, rooms, retireEpoch)
     }))
     return () => { for (const stop of stops) stop() }
-  }, [navigator, kernelIds, dataStore, retireEpoch, commitKernelRooms])
+  }, [navigator, kernelIds, dataStore, retireEpoch, commitKernelRooms, bumpKernelRev])
 
   const [restoring, setRestoring] = useState<ReadonlySet<string>>(new Set())
   // Read live from DataStore so sign-out, lock, or machine switch never shows a single frame of stale data.
@@ -169,15 +175,26 @@ export function useArchivedRooms(navigator: Navigator, kernels: readonly Outline
     const startEpoch = retireEpochRef.current
     setRestoring(current => new Set(current).add(rowKey(row)))
     const result = await restoreArchivedRoom(navigator, row.kernelId, row.room.id)
-    if (result.changed) return
+    if (result.changed) {
+      bumpKernelRev(row.kernelId)
+      return
+    }
+    const revBeforeRead = kernelRevRef.current.get(row.kernelId) ?? 0
+    const viewBeforeRead = dataStore?.view(archivedRoomsResource, row.kernelId, undefined)
     const fresh = await listArchivedRooms(navigator, row.kernelId)
     if (startEpoch !== retireEpochRef.current) return
-    if (fresh !== null) {
+    const currentView = dataStore?.view(archivedRoomsResource, row.kernelId, undefined)
+    const newerArrived = (kernelRevRef.current.get(row.kernelId) ?? 0) !== revBeforeRead
+      || (dataStore !== null && currentView !== viewBeforeRead)
+    if (fresh !== null && !newerArrived) {
       commitKernelRooms(row.kernelId, fresh, startEpoch)
-      if (!fresh.some(room => room.id === row.room.id)) {
-        setRestoring(current => { const next = new Set(current); next.delete(rowKey(row)); return next })
-        return
-      }
+    }
+    const latest = newerArrived
+      ? (pendingUpdatesRef.current.get(row.kernelId) ?? (currentView?.state === "data" ? currentView.data : byKernelRef.current.get(row.kernelId)) ?? null)
+      : fresh
+    if (latest !== null && !latest.some(room => room.id === row.room.id)) {
+      setRestoring(current => { const next = new Set(current); next.delete(rowKey(row)); return next })
+      return
     }
     setRestoring(current => { const next = new Set(current); next.delete(rowKey(row)); return next })
     navigator.roomNotice.update(() => `Couldn’t restore ${(row.room.alias ?? row.room.id)}; it stays archived.`)

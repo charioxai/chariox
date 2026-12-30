@@ -211,3 +211,37 @@ test("Archived Rooms Restore decides by re-reading archived state, not error tex
   assert.doesNotMatch(shell.doc.body.textContent ?? "", /belongs to archived Project|room-still|`p1`/, "raw kernel refusal text is never shown to the person")
   shell.kernel.restoreRefusal = null
 })
+
+test("Archived Rooms slow ListArchivedSessions after a refused restore never puts back a Room restored meanwhile (agy4 1008704)", async t => {
+  const shell = await openArchive(t)
+  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Old spike", "Bug bash"])
+
+  let releaseStaleList: ((value: unknown) => void) | null = null
+  const origRequest = shell.navigator.requestKernel.bind(shell.navigator)
+  const nav = shell.navigator as unknown as { requestKernel: (kernelId: unknown, req: Record<string, unknown>) => Promise<unknown> }
+  nav.requestKernel = (kernelId, req) => {
+    if ("ListArchivedSessions" in req) {
+      return new Promise(resolve => { releaseStaleList = resolve })
+    }
+    return origRequest(kernelId as never, req as never)
+  }
+
+  // 1. Restore room-old ("Old spike") -> refused -> slow ListArchivedSessions starts in flight.
+  const staleSnapshot = [...shell.kernel.archivedRooms]
+  shell.kernel.restoreRefusal = "Room `room-old` belongs to archived Project `p1`"
+  await shell.click("[data-archived-room='room-old'] button")
+  await settle()
+  assert.ok(releaseStaleList !== null, "refused restore triggered ListArchivedSessions re-read")
+
+  // 2. Meanwhile person restores room-bash ("Bug bash") -> succeeds -> live watch pushes only [room-old].
+  shell.kernel.restoreRefusal = null
+  await shell.click("[data-archived-room='room-bash'] button")
+  await settle()
+  assert.deepEqual(shell.kernel.archivedRooms.map(room => room.id), ["room-old"])
+
+  // 3. Now room-old's stale ListArchivedSessions reply [room-old, room-bash] arrives.
+  await act(async () => { releaseStaleList!({ ArchivedSessionsListed: { sessions: staleSnapshot } }) })
+  await settle()
+  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Old spike"], "already-restored Bug bash must NOT reappear from stale ListArchivedSessions reply")
+  assert.match(shell.doc.body.textContent ?? "", /Couldn’t restore Old spike; it stays archived\./, "refused Old spike still shows plain-words notice")
+})
