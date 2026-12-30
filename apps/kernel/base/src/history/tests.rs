@@ -1743,3 +1743,267 @@ fn row2615_room_history_keeps_first_message_after_growth_and_reopen() {
     assert!(entries.first().unwrap().text.starts_with("message 1 "));
     assert_eq!(entries.len(), 24);
 }
+
+#[test]
+fn row2735_first_prompt_of_provider_tool_uses_merge_key_index() {
+    let dir = crate::test_temp_dir::TestTempDir::new("row2735-index-plan");
+    let path = dir.path().join("history.db");
+    let store = OperationalHistoryStore::open(path).unwrap();
+    let connection = store.lock_read_connection(Some("room")).unwrap();
+    let mut statement = connection
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT prompt_id FROM history_events
+             WHERE session_id = ?1 AND agent_id IS ?2 AND merge_key = ?3
+               AND provider_run_id = ?4 AND kind = 'provider_tool'
+             ORDER BY sequence ASC LIMIT 1",
+        )
+        .unwrap();
+    let plan = statement
+        .query_map(
+            rusqlite::params!["room", Some("agent"), "toolu_bg", "run-1"],
+            |row| row.get::<_, String>(3),
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    assert!(
+        plan.contains("idx_history_events_session_agent_merge_sequence"),
+        "expected merge-key index lookup, got:\n{plan}"
+    );
+}
+
+#[test]
+fn row2735_refused_append_releases_uncommitted_tail_sequences() {
+    let dir = crate::test_temp_dir::TestTempDir::new("row2735-refused-append");
+    let path = dir.path().join("history.db");
+    let store = OperationalHistoryStore::open(path.clone()).unwrap();
+
+    let first = store
+        .append_transcript(
+            &SessionHistoryEntry::user_prompt("room", "att", "agent", "first"),
+            HistoryEventTurnContext::default(),
+        )
+        .unwrap();
+    assert_eq!(first.sequence, 1);
+
+    // Disabled capture must not burn a sequence number.
+    store.set_capture_enabled(false);
+    let skipped = store
+        .append_transcript(
+            &SessionHistoryEntry::user_prompt("room", "att", "agent", "skipped"),
+            HistoryEventTurnContext::default(),
+        )
+        .unwrap();
+    assert_eq!(skipped.sequence, 0);
+    store.set_capture_enabled(true);
+
+    // Refused single and batch appends must roll back uncommitted tail sequences.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER row2735_refuse_insert BEFORE INSERT ON history_events \
+         BEGIN SELECT RAISE(ABORT, 'refused for test'); END;",
+    )
+    .unwrap();
+    assert!(store
+        .append_transcript(
+            &SessionHistoryEntry::user_prompt("room", "att", "agent", "refused-one"),
+            HistoryEventTurnContext::default(),
+        )
+        .is_err());
+    let e1 = SessionHistoryEntry::user_prompt("room", "att", "agent", "refused-batch-1");
+    let e2 = SessionHistoryEntry::user_prompt("room", "att", "agent", "refused-batch-2");
+    assert!(store
+        .append_transcripts(vec![
+            (&e1, HistoryEventTurnContext::default()),
+            (&e2, HistoryEventTurnContext::default()),
+        ])
+        .is_err());
+    db.execute_batch("DROP TRIGGER row2735_refuse_insert;")
+        .unwrap();
+
+    let second = store
+        .append_transcript(
+            &SessionHistoryEntry::user_prompt("room", "att", "agent", "second"),
+            HistoryEventTurnContext::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        second.sequence, 2,
+        "first successful append after skipped and refused writes must take sequence 2"
+    );
+    let sequences = store
+        .query_events(HistoryEventQuery::default())
+        .unwrap()
+        .into_iter()
+        .map(|event| event.sequence)
+        .collect::<Vec<_>>();
+    assert_eq!(sequences, vec![1, 2]);
+}
+
+#[test]
+#[ignore = "writes a 3 GiB invented history database; run with -- --ignored --nocapture"]
+fn row2735_large_3gb_history_in_place_rewrite_has_no_sequence_gap() {
+    let dir = crate::test_temp_dir::TestTempDir::new("row2735-3gb-history");
+    let path = dir.path().join("history.db");
+    // Initialize schema and write the background tool launch row at sequence 1.
+    {
+        let store = OperationalHistoryStore::open(path.clone()).unwrap();
+        let launch = SessionHistoryEntry::provider_output(
+            "room-3gb",
+            "run-3gb",
+            Some("agent-3gb"),
+            crate::terminal::TerminalOutputKind::ProviderTool,
+            Some("toolu_bg_3gb".into()),
+            serde_json::json!({
+                "id": "toolu_bg_3gb",
+                "background": true,
+                "status": "running",
+                "finished_at_ms": null
+            })
+            .to_string(),
+        );
+        let launched = store
+            .append_transcript(
+                &launch,
+                HistoryEventTurnContext {
+                    session_id: Some("room-3gb".into()),
+                    agent_id: Some("agent-3gb".into()),
+                    turn_id: Some("prompt-1".into()),
+                    prompt_id: Some("prompt-1".into()),
+                    provider_run_id: Some("run-3gb".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(launched.sequence, 1);
+    }
+
+    // Populate >3.0 GiB of invented history rows inside the same session so any missing index
+    // would scan the full 3 GiB table.
+    let target_bytes: u64 = 3 * 1024 * 1024 * 1024;
+    let payload_pad = "p".repeat(1024 * 1024);
+    let bulk_rows: u64 = 3_200;
+    {
+        let mut db = rusqlite::Connection::open(&path).unwrap();
+        db.pragma_update(None, "synchronous", "OFF").unwrap();
+        let tx = db.transaction().unwrap();
+        {
+            let mut stmt = tx.prepare(super::OPERATIONAL_HISTORY_INSERT_SQL).unwrap();
+            let event_json = format!(r#"{{"pad":"{payload_pad}"}}"#);
+            for seq in 2..=(bulk_rows + 1) {
+                let event_id = format!("evt-3gb-{seq}");
+                stmt.execute(rusqlite::params![
+                    event_id,
+                    seq as i64,
+                    1_793_700_000_000_i64 + seq as i64,
+                    "provider_output",
+                    "room-3gb",
+                    "agent-3gb",
+                    Option::<&str>::None,
+                    Option::<&str>::None,
+                    "prompt-2",
+                    "prompt-2",
+                    "run-3gb",
+                    Option::<&str>::None,
+                    Option::<&str>::None,
+                    Option::<&str>::None,
+                    Option::<&str>::None,
+                    Option::<&str>::None,
+                    Option::<&str>::None,
+                    "invented bulk row",
+                    Option::<&str>::None,
+                    "",
+                    Option::<&str>::None,
+                    event_json,
+                ])
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+
+    let db_size_bytes = std::fs::metadata(&path).unwrap().len();
+    eprintln!(
+        "row2735_3gb_db_size_bytes={db_size_bytes} ({:.3} GiB), rows={}",
+        db_size_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        bulk_rows + 1
+    );
+    assert!(
+        db_size_bytes >= target_bytes,
+        "invented history db must be at least 3 GiB, got {db_size_bytes} bytes"
+    );
+
+    let store = OperationalHistoryStore::open(path.clone()).unwrap();
+    let max_before = bulk_rows + 1;
+
+    // Rewrite the Turn 1 background command in place under Turn 2 on the >3 GiB DB.
+    let finish = SessionHistoryEntry::provider_output(
+        "room-3gb",
+        "run-3gb",
+        Some("agent-3gb"),
+        crate::terminal::TerminalOutputKind::ProviderTool,
+        Some("toolu_bg_3gb".into()),
+        serde_json::json!({
+            "id": "toolu_bg_3gb",
+            "background": true,
+            "status": "completed",
+            "finished_at_ms": 1_793_700_009_999_u64
+        })
+        .to_string(),
+    );
+    let t0 = std::time::Instant::now();
+    let kept = store
+        .keep_background_tool_row_in_its_turn(
+            &finish,
+            &HistoryEventTurnContext {
+                session_id: Some("room-3gb".into()),
+                agent_id: Some("agent-3gb".into()),
+                turn_id: Some("prompt-2".into()),
+                prompt_id: Some("prompt-2".into()),
+                provider_run_id: Some("run-3gb".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("background finish must rewrite the Turn 1 row in place");
+    let rewrite_ms = t0.elapsed().as_millis();
+    assert_eq!(kept.sequence, 1);
+    assert_eq!(kept.prompt_id.as_deref(), Some("prompt-1"));
+
+    // Next real append must get `max_before + 1` with zero gap.
+    let t1 = std::time::Instant::now();
+    let appended = store
+        .append_transcript(
+            &SessionHistoryEntry::user_prompt("room-3gb", "att", "agent-3gb", "next after rewrite"),
+            HistoryEventTurnContext {
+                session_id: Some("room-3gb".into()),
+                agent_id: Some("agent-3gb".into()),
+                turn_id: Some("prompt-2".into()),
+                prompt_id: Some("prompt-2".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let append_ms = t1.elapsed().as_millis();
+    assert_eq!(appended.sequence, max_before + 1);
+
+    let (count, min_seq, max_seq): (i64, i64, i64) = {
+        let conn = store.lock_read_connection(Some("room-3gb")).unwrap();
+        conn.query_row(
+            "SELECT COUNT(*), MIN(sequence), MAX(sequence) FROM history_events",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    };
+    eprintln!(
+        "row2735_3gb_result: db_bytes={db_size_bytes} rewrite_ms={rewrite_ms} append_ms={append_ms} count={count} min={min_seq} max={max_seq}"
+    );
+    assert_eq!(min_seq, 1);
+    assert_eq!(max_seq as u64, max_before + 1);
+    assert_eq!(count as u64, max_before + 1);
+}

@@ -811,15 +811,18 @@ impl ProviderOutputFanout {
                 });
             }
             Ok(None) => {}
-            Err(error) => crate::logging::warn_with_fields(
-                "daemon.history",
-                "failed to keep a background tool row in its turn",
-                serde_json::json!({
-                    "session_id": session_id,
-                    "merge_key": entry.merge_key,
-                    "error": error.to_string(),
-                }),
-            ),
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.history",
+                    "failed to keep a background tool row in its turn",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "merge_key": entry.merge_key,
+                        "error": error.to_string(),
+                    }),
+                );
+                return StoredHistoryRow::NotStored;
+            }
         }
         match self
             .operational_history_store

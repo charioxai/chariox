@@ -26,13 +26,22 @@ pub struct PreparedHistoryEntry {
     pub position: usize,
     pub entry: SessionHistoryEntry,
     pub context: crate::history::HistoryEventTurnContext,
-    pub sequence: u64,
+    /// Reserved only when this entry will actually be appended to history.
+    /// `None` when the row replaced an earlier stored row in place or its
+    /// in-place write was refused.
+    pub sequence: Option<u64>,
     /// The earlier prompt whose turn this row stays in (see
     /// `keep_background_tool_in_its_turn`).
     pub kept_in_prompt: Option<ActivePromptTranscriptMetadata>,
     /// That row already took the place of the call's newest stored row, so it
     /// is not appended again.
     pub replaced_in_place: bool,
+}
+
+enum BackgroundToolHistoryDisposition {
+    Append,
+    ReplacedInPlace(ActivePromptTranscriptMetadata),
+    Refused,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -297,6 +306,7 @@ impl KernelRuntimeOwnedState {
             })
             .collect::<Vec<_>>();
         let mut prepared = self.prepare_history_entries(session_id, entries.clone());
+        prepared.retain(|item| item.sequence.is_some());
         // Another cancellation observer may release this prompt concurrently.
         // Keep its final tool updates on the captured turn.
         for item in &mut prepared {
@@ -983,13 +993,24 @@ impl KernelRuntimeOwnedState {
                     None,
                     active_turn,
                 );
-                let kept_in_prompt = self.keep_background_tool_in_its_turn(&entry, &context);
+                let (sequence, replaced_in_place, kept_in_prompt) =
+                    match self.keep_background_tool_in_its_turn(&entry, &context) {
+                        BackgroundToolHistoryDisposition::Append => (
+                            Some(self.operational_history_store.reserve_sequence()),
+                            false,
+                            None,
+                        ),
+                        BackgroundToolHistoryDisposition::ReplacedInPlace(kept) => {
+                            (None, true, Some(kept))
+                        }
+                        BackgroundToolHistoryDisposition::Refused => (None, false, None),
+                    };
                 Some(PreparedHistoryEntry {
                     position,
                     entry,
                     context,
-                    sequence: self.operational_history_store.reserve_sequence(),
-                    replaced_in_place: kept_in_prompt.is_some(),
+                    sequence,
+                    replaced_in_place,
                     kept_in_prompt,
                 })
             })
@@ -1016,12 +1037,13 @@ impl KernelRuntimeOwnedState {
         entries: Vec<SessionHistoryEntry>,
     ) -> Vec<Option<(Option<u64>, Option<ActivePromptTranscriptMetadata>)>> {
         let mut appended = vec![None; entries.len()];
-        let (replaced, to_append): (Vec<_>, Vec<_>) = self
-            .prepare_history_entries(session_id, entries)
-            .into_iter()
-            .partition(|item| item.replaced_in_place);
-        for item in replaced {
-            appended[item.position] = Some((None, item.kept_in_prompt));
+        let mut to_append = Vec::new();
+        for item in self.prepare_history_entries(session_id, entries) {
+            if item.replaced_in_place {
+                appended[item.position] = Some((None, item.kept_in_prompt));
+            } else if item.sequence.is_some() {
+                to_append.push(item);
+            }
         }
         let positions = to_append
             .iter()
@@ -1040,24 +1062,29 @@ impl KernelRuntimeOwnedState {
     /// The launching prompt of a background tool row that took the place of
     /// its call's newest stored row (see
     /// `OperationalHistoryStore::keep_background_tool_row_in_its_turn`).
-    pub fn keep_background_tool_in_its_turn(
+    fn keep_background_tool_in_its_turn(
         &self,
         entry: &SessionHistoryEntry,
         context: &crate::history::HistoryEventTurnContext,
-    ) -> Option<ActivePromptTranscriptMetadata> {
+    ) -> BackgroundToolHistoryDisposition {
         match self
             .operational_history_store
             .keep_background_tool_row_in_its_turn(entry, context)
         {
-            Ok(kept) => kept.map(|kept| {
+            Ok(Some(kept)) => {
                 let launch = kept.to_session_history_entry();
-                ActivePromptTranscriptMetadata {
+                BackgroundToolHistoryDisposition::ReplacedInPlace(ActivePromptTranscriptMetadata {
                     prompt_id: kept.prompt_id,
                     prompt_origin: launch.as_ref().and_then(|entry| entry.prompt_origin),
                     source_attachment_id: launch.and_then(|entry| entry.source_attachment_id),
-                }
-            }),
+                })
+            }
+            Ok(None) => BackgroundToolHistoryDisposition::Append,
             Err(error) => {
+                if let (Some(run), Some(prompt)) = (&context.provider_run_id, &context.prompt_id) {
+                    self.structured_output_records
+                        .note_lost_history_write(run, Some(prompt.clone()));
+                }
                 crate::logging::warn_with_fields(
                     "daemon.history",
                     "failed to keep a background tool row in its turn",
@@ -1067,7 +1094,7 @@ impl KernelRuntimeOwnedState {
                         "error": error.to_string(),
                     }),
                 );
-                None
+                BackgroundToolHistoryDisposition::Refused
             }
         }
     }
@@ -1335,15 +1362,19 @@ impl KernelRuntimeOwnedState {
         }
         let (entries, events): (Vec<_>, Vec<_>) = prepared
             .into_iter()
-            .map(|item| {
+            .filter_map(|item| {
+                let sequence = item.sequence?;
                 let entry = self
                     .room_secret_observations
                     .protect_transcript_entry(item.entry);
                 let event =
-                    crate::history::HistoryEvent::transcript(item.sequence, &entry, item.context);
-                (entry, event)
+                    crate::history::HistoryEvent::transcript(sequence, &entry, item.context);
+                Some((entry, event))
             })
             .unzip();
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
         let (updates, sequences) = {
             let _append_guard = self.transcript_history_append_guard();
             match self.operational_history_store.append_many(&events) {

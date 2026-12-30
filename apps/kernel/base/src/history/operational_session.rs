@@ -1181,8 +1181,12 @@ impl OperationalHistoryStore {
         else {
             return Ok(None);
         };
-        let Some(prompt_id) =
-            self.first_prompt_of_provider_tool(&entry.session_id, provider_run_id, merge_key)?
+        let Some(prompt_id) = self.first_prompt_of_provider_tool(
+            &entry.session_id,
+            entry.agent_id.as_deref(),
+            provider_run_id,
+            merge_key,
+        )?
         else {
             return Ok(None);
         };
@@ -1202,6 +1206,7 @@ impl OperationalHistoryStore {
     fn first_prompt_of_provider_tool(
         &self,
         session_id: &str,
+        agent_id: Option<&str>,
         provider_run_id: &str,
         merge_key: &str,
     ) -> Result<Option<String>, DaemonError> {
@@ -1209,10 +1214,10 @@ impl OperationalHistoryStore {
         connection
             .query_row(
                 "SELECT prompt_id FROM history_events
-                 WHERE session_id = ?1 AND provider_run_id = ?2 AND kind = 'provider_tool'
-                   AND merge_key = ?3
+                 WHERE session_id = ?1 AND agent_id IS ?2 AND merge_key = ?3
+                   AND provider_run_id = ?4 AND kind = 'provider_tool'
                  ORDER BY sequence ASC LIMIT 1",
-                params![session_id, provider_run_id, merge_key],
+                params![session_id, agent_id, merge_key, provider_run_id],
                 |row| row.get::<_, Option<String>>(0),
             )
             .optional()

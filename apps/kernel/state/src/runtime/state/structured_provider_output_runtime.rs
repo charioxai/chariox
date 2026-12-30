@@ -1221,10 +1221,10 @@ impl KernelRuntimeState {
         for item in &prepared {
             let output = &mut terminal_outputs[positions[item.position]];
             // A row that took an earlier one's place keeps that row's turn.
-            output.sequence = (!item.replaced_in_place).then_some(item.sequence);
+            output.sequence = item.sequence;
             output.prompt = item.kept_in_prompt.clone();
         }
-        prepared.retain(|item| !item.replaced_in_place);
+        prepared.retain(|item| item.sequence.is_some());
         // A view attached from here on reads these rows from history; one that
         // attached earlier is a recipient now, whatever the pump saw before it
         // waited for the run lane.

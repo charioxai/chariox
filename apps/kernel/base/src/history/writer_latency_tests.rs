@@ -83,6 +83,7 @@ fn worker_progress_while_commit_is_held(force_blocked_worker: bool) -> bool {
     let health = Arc::new(OperationalHistoryWriterHealth::default());
     let observed = health.clone();
     let path = store.path.clone();
+    let next_sequence = Arc::clone(&store.next_sequence);
     let worker = std::thread::spawn(move || {
         let mut connection = Connection::open(path).unwrap();
         let first = receiver.recv().unwrap();
@@ -96,8 +97,16 @@ fn worker_progress_while_commit_is_held(force_blocked_worker: bool) -> bool {
             &observed,
             &projector,
             &revision,
+            &next_sequence,
         );
-        run_operational_history_writer(connection, receiver, observed, projector, revision);
+        run_operational_history_writer(
+            connection,
+            receiver,
+            observed,
+            projector,
+            revision,
+            next_sequence,
+        );
     });
     store.writer = Arc::new(OperationalHistoryWriter {
         sender: Mutex::new(Some(sender)),
