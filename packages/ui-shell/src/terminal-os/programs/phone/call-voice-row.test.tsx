@@ -296,11 +296,8 @@ test("Row 2518: Voice in Talk unlock button opens the top-bar machine's Vault, n
   ))
   await settle()
 
-  const talkBtn = host.querySelector<HTMLButtonElement>("[data-talk-voice]")
-  assert.ok(talkBtn, "Voice in Talk row renders for top-bar machine B")
-  await act(async () => talkBtn.click())
-  const unlockBtn = document.querySelector<HTMLButtonElement>("[data-action='unlock-talk-voice-vault']")
-  assert.ok(unlockBtn, "Voice in Talk shows Unlock Vault inside its opened menu when the top-bar machine B's Vault is locked")
+  const unlockBtn = host.querySelector<HTMLButtonElement>("[data-action='unlock-talk-voice-vault']")
+  assert.ok(unlockBtn, "Voice in Talk shows Unlock Vault when the top-bar machine B's Vault is locked")
   await act(async () => unlockBtn.click())
   assert.deepEqual(openedVaults, [machineB.id], "unlock button opens top-bar machine B's Vault, never dictationKernel A's")
 })

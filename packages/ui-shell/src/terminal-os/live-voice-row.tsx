@@ -106,18 +106,22 @@ export const LiveVoiceRow = memo(function LiveVoiceRow({
     if (locked) {
       return <>
         <p className={noteClass} {...noteProps}>Standard is used until the Vault is unlocked.</p>
-        {openVault ? <button type="button" role={inMenu ? "menuitem" : undefined} className={inMenu ? "nav-row nav-row-primary" : "button-secondary"} data-action={unlockAction} onClick={() => { close?.(); openVault() }}>{runtimeCardCopy.vault_unlock.phone_unlock}</button> : null}
+        {!inMenu && openVault ? <button type="button" className="button-secondary" data-action={unlockAction} onClick={() => { close?.(); openVault() }}>{runtimeCardCopy.vault_unlock.phone_unlock}</button> : null}
       </>
     }
     if (missing) return <p className={noteClass} {...noteProps}>Standard is used until your {status.service} API key is saved.</p>
     if (lastCall) return <p className={noteClass} {...noteProps}>Last call: {lastCall}</p>
     return null
   }
+  const lockedRowAction = scope === "talk" && locked && mode !== "off" && openVault
+    ? { label: "Vault locked", ariaLabel: runtimeCardCopy.vault_unlock.phone_unlock, dataAction: unlockAction, onClick: openVault }
+    : undefined
   return <>
     <ChoiceRow
       label={label}
       value={mode}
-      note={mode === "auto" ? note : undefined}
+      note={lockedRowAction ? undefined : (mode === "auto" ? note : undefined)}
+      noteAction={lockedRowAction}
       disabled={false}
       menuFooter={scope === "talk" ? close => renderNote(true, close) : undefined}
       options={options}

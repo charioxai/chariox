@@ -15,6 +15,14 @@ export const settingsWindowStyles = `
 .terminal-os .settings-window > .nav-row-primary .icon:last-child { margin-left: auto; }
 .terminal-os [data-menu-anchor] { display: inline-flex; align-items: center; color: var(--muted); }
 .terminal-os [data-dictation-settings] .nav-row-compact { min-height: var(--density-row); padding-inline: 0; border-radius: 0; border-bottom: var(--rule); }
+.terminal-os .choice-row-split { display: flex; align-items: stretch; width: 100%; min-width: 0; }
+.terminal-os .choice-row-split > .nav-row-compact.choice-row-main { flex: 1 1 auto; min-width: 0; width: auto; padding-inline-end: var(--density-pad-inline); }
+.terminal-os .choice-row-split > .nav-row-compact.choice-row-note-action { flex: 0 0 auto; width: auto; align-self: stretch; justify-content: center; border-inline-start: var(--rule); padding-inline: var(--density-pad-inline); color: var(--accent); font-weight: 500; white-space: nowrap; }
+.terminal-os .settings-shell .choice-row-split > .choice-row-note-action > span { white-space: nowrap; overflow-wrap: normal; }
+@media (max-width: 700px) {
+  .terminal-os .choice-row-split > .nav-row-compact.choice-row-main,
+  .terminal-os .choice-row-split > .nav-row-compact.choice-row-note-action { min-height: var(--touch-target); }
+}
 .terminal-os [data-dictation-settings] .device-switch-row { padding-inline: 0; }
 .terminal-os [data-owner-voice] .status-row { min-height: calc(var(--ui-text) * 3 + var(--density-pad-block) * 2); }
 .terminal-os [data-dictation-settings] .nav-row-compact > .nav-row-count, .terminal-os [data-empty-apps] { color: var(--muted); }
@@ -83,5 +91,6 @@ export const settingsWindowStyles = `
 .terminal-os .settings-shell .inner-panel-tabs .settings-window-rule { margin: var(--density-gap) var(--density-pad-block); }
 .terminal-os .settings-window > small.nav-row-count, .terminal-os .settings-kernels > small.nav-row-count { color: var(--muted); }
 .terminal-os [data-dictation-settings] .nav-row-compact + .settings-window-rule { display: none; }
+.terminal-os [data-dictation-settings] .choice-row-split + .settings-window-rule { display: none; }
 .terminal-os .settings-sidebar-group { padding: var(--density-pad-block) var(--density-pad-inline); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 `

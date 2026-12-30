@@ -3,6 +3,7 @@
 import "./test-dom.js"
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
@@ -28,6 +29,11 @@ import { loaderDelayMs } from "./programs/files/delayed-loading-mark.js"
 import { SkillsWindow } from "./programs/skills-window.js"
 import { SelectedMachineContext } from "./selected-machine.js"
 import { SettingsAddresses } from "./settings-addresses.js"
+import { stylesheet } from "../styles.js"
+import { terminalOsStyles } from "./styles.js"
+import { phoneShellStyles } from "./phone-shell-styles.js"
+import { phoneTypeStyles } from "./phone-type-styles.js"
+import { settingsWindowStyles } from "./settings-window-styles.js"
 import { AppsSettings } from "./settings-apps.js"
 import { ArchivedRooms } from "./settings-archived-rooms.js"
 
@@ -500,7 +506,7 @@ test("batch 6 (orch21 988093): Voice in Talk places missing-key and locked-Vault
   assert.match(openedNote.textContent ?? "", /Standard is used until your OpenAI API key is saved\./)
   await act(async () => { talkBtn.click() })
 
-  // Case 2: locked Vault -> still 0 row insertion below Voice in Talk; unlock action lives inside opened menu and opens Vault.
+  // Case 2: locked Vault -> split row (Mac decision 20:37Z): "Vault locked" on the RIGHT is a separate button that unlocks at once without opening the list; the REST of the row opens the list without unlocking.
   vaultUnlocked = false
   await act(async () => {
     root.render(
@@ -516,15 +522,112 @@ test("batch 6 (orch21 988093): Voice in Talk places missing-key and locked-Vault
     await new Promise(resolve => setTimeout(resolve, 25))
   })
   assert.ok(host.querySelector("[data-talk-voice-note]") === null, "locked Vault note must not sit under Voice in Talk row")
-  assert.ok(host.querySelector("[data-action='unlock-talk-voice-vault']") === null, "Unlock Vault button must not sit under Voice in Talk row")
+  const split = host.querySelector<HTMLElement>("[data-choice-row-split]")
+  assert.ok(split, "locked Voice in Talk renders as a split row wrapper")
   const lockedBtn = host.querySelector<HTMLButtonElement>("[data-talk-voice]")!
-  assert.equal(lockedBtn.querySelector(".nav-row-count")?.textContent, "Live (Vault locked)")
-  await act(async () => { lockedBtn.click() })
-  const unlockBtn = document.querySelector<HTMLButtonElement>("[data-action='unlock-talk-voice-vault']")
-  assert.ok(unlockBtn, "Unlock Vault button appears inside opened Voice in Talk menu")
-  assert.equal(unlockBtn.getAttribute("role"), "menuitem", "Unlock Vault inside menu carries role=menuitem for screen readers")
+  const unlockBtn = host.querySelector<HTMLButtonElement>("[data-action='unlock-talk-voice-vault']")!
+  assert.ok(lockedBtn && unlockBtn, "both Voice in Talk trigger and right-side Vault locked button exist on the row")
+  assert.equal(lockedBtn.tagName, "BUTTON")
+  assert.equal(unlockBtn.tagName, "BUTTON")
+  assert.equal(lockedBtn.contains(unlockBtn), false, "no button inside a button")
+  assert.equal(unlockBtn.contains(lockedBtn), false, "no button inside a button")
+  assert.equal(lockedBtn.getAttribute("aria-label"), "Voice in Talk")
+  assert.equal(unlockBtn.getAttribute("aria-label"), "Unlock Vault")
+  assert.equal(unlockBtn.textContent?.trim(), "Vault locked")
+  assert.equal(lockedBtn.querySelector(".nav-row-count")?.textContent, "Live", "left side shows value without duplicating Vault locked")
+
+  // Tap right ("Vault locked"): opens unlocking once, list stays closed.
   await act(async () => { unlockBtn.click() })
-  assert.equal(vaultOpened, 1)
+  assert.equal(vaultOpened, 1, "tapping Vault locked opens unlocking once")
+  assert.equal(lockedBtn.getAttribute("aria-expanded"), "false", "tapping Vault locked never opens the choice list")
+  assert.ok(document.querySelector("[role='menu']") === null, "choice menu stays closed after tapping Vault locked")
+
+  // Tap rest of row: opens choice list, does not trigger unlocking.
+  await act(async () => { lockedBtn.click() })
+  assert.equal(lockedBtn.getAttribute("aria-expanded"), "true", "tapping the rest of the row opens the choice list")
+  assert.ok(document.querySelector("[role='menu']"), "choice menu is open")
+  assert.equal(vaultOpened, 1, "tapping the rest of the row does not open Vault unlocking")
+  await act(async () => { lockedBtn.click() })
+
+  // Real-browser geometry check (1440x900 and 390x844, light & dark): 0 px shift across loading/locked/unlocked,
+  // right Vault locked button matches full row height (>= 44px on phone), and targets never overlap.
+  const chromePath = [process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/bin/google-chrome-stable", "/usr/bin/google-chrome", "/usr/bin/chromium"]
+    .find((candidate): candidate is string => Boolean(candidate && existsSync(candidate)))
+  if (chromePath) {
+    const lockedHtml = host.querySelector("[data-dictation-settings]")!.outerHTML
+    const unlockedNav = {
+      ...neverNavigator,
+      requestKernel: async (_id: KernelId, request: Record<string, unknown>) => {
+        if ("Voice" in request) {
+          const op = (request.Voice as { command?: { op?: string } }).command?.op
+          if (op === "status") return { Voice: { result: { event: "status", status: { configured: true, talk_live_voice: { mode: "auto", provider: "openai", voice: null } } } } }
+          return { Voice: { result: { event: "capabilities", providers: [{ id: "openai", display_name: "OpenAI", capabilities: ["duplex"], configured: true }] } } }
+        }
+        return {}
+      },
+    } as unknown as Navigator
+    const pendingNav = { ...neverNavigator, requestKernel: () => new Promise<never>(() => {}) } as unknown as Navigator
+    await act(async () => {
+      root.render(
+        <DataProvider store={data}>
+          <SelectedMachineContext.Provider value={{ kernel: selectedKernel, select: () => {} }}>
+            <DictationSettings key="pending-geom" dictation={dictation} voice={voice} callNavigator={pendingNav} openVault={() => {}} vaults={emptyVaults} kernels={[selectedKernel]} focus={false} />
+          </SelectedMachineContext.Provider>
+        </DataProvider>,
+      )
+    })
+    const loadingHtml = host.querySelector("[data-dictation-settings]")!.outerHTML
+    await act(async () => {
+      root.render(
+        <DataProvider store={data}>
+          <SelectedMachineContext.Provider value={{ kernel: selectedKernel, select: () => {} }}>
+            <DictationSettings key="unlocked-geom" dictation={dictation} voice={voice} callNavigator={unlockedNav} openVault={() => {}} vaults={emptyVaults} kernels={[selectedKernel]} focus={false} />
+          </SelectedMachineContext.Provider>
+        </DataProvider>,
+      )
+      await new Promise(resolve => setTimeout(resolve, 25))
+    })
+    const unlockedHtml = host.querySelector("[data-dictation-settings]")!.outerHTML
+
+    const allCss = [stylesheet, terminalOsStyles, phoneShellStyles, phoneTypeStyles, settingsWindowStyles].join("\n")
+    const { chromium } = await import("playwright-core")
+    const browser = await chromium.launch({ headless: true, executablePath: chromePath, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
+    try {
+      for (const vp of [{ name: "wide1440", width: 1440, height: 900, mobile: false }, { name: "phone390", width: 390, height: 844, mobile: true }] as const) {
+        const page = await browser.newPage({ viewport: { width: vp.width, height: vp.height }, isMobile: vp.mobile, hasTouch: vp.mobile })
+        const measure = async (html: string) => {
+          await page.setContent(`<!doctype html><html data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${allCss}</style></head><body style="margin:0"><div class="terminal-os" data-look="opal-light" data-density="comfortable"><div class="shell variant-a"><div class="settings-shell"><div class="settings-window">${html}</div></div></div></div></body></html>`)
+          return page.evaluate(() => {
+            const talk = document.querySelector<HTMLElement>("[data-talk-voice]")
+            const splitEl = document.querySelector<HTMLElement>("[data-choice-row-split]")
+            const unlock = document.querySelector<HTMLElement>("[data-action='unlock-talk-voice-vault']")
+            const barge = document.querySelector<HTMLElement>("[data-barge-in-row], .device-switch-row")
+            const box = (el: HTMLElement | null) => {
+              if (!el) return null
+              const r = el.getBoundingClientRect()
+              return { top: Math.round(r.top), left: Math.round(r.left), right: Math.round(r.right), height: Math.round(r.height), width: Math.round(r.width) }
+            }
+            return { row: box(splitEl ?? talk), talk: box(talk), unlock: box(unlock), barge: box(barge) }
+          })
+        }
+        const mLoading = await measure(loadingHtml)
+        const mLocked = await measure(lockedHtml)
+        const mUnlocked = await measure(unlockedHtml)
+        assert.equal(mLocked.row?.height, mLoading.row?.height, `${vp.name}: 0px height diff between loading and locked Voice in Talk`)
+        assert.equal(mUnlocked.row?.height, mLoading.row?.height, `${vp.name}: 0px height diff between loading and unlocked Voice in Talk`)
+        assert.equal(mLocked.barge?.top, mLoading.barge?.top, `${vp.name}: 0px vertical movement of row below Voice in Talk`)
+        assert.equal(mUnlocked.barge?.top, mLoading.barge?.top, `${vp.name}: 0px vertical movement when unlocked`)
+        assert.equal(mLocked.unlock?.height, mLocked.row?.height, `${vp.name}: Vault locked button matches full row height`)
+        assert.ok((mLocked.talk?.right ?? 0) <= (mLocked.unlock?.left ?? -1), `${vp.name}: left trigger and right Vault locked button do not overlap`)
+        if (vp.mobile) {
+          assert.ok((mLocked.unlock?.height ?? 0) >= 44, `${vp.name}: Vault locked button >= 44px on phone (got ${mLocked.unlock?.height})`)
+        }
+        await page.close()
+      }
+    } finally {
+      await browser.close()
+    }
+  }
 })
 
 test("batch 6 (orch21 985710): Apps H.264, Dictation, Speech output, Voice in Talk, and Phone calls handle failed reads with Try again and recover cleanly", async t => {
