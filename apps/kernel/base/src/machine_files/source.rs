@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Where a transfer reads from: this machine, or another machine of the owner over the relay.
 //! `serve` is the other side of the second: the machine that holds the files answers a kernel of
 //! the same owner, one request at a time.
@@ -305,7 +307,7 @@ fn delete_path(
     expect_revision: Option<&str>,
 ) -> Result<(), String> {
     let absolute = Machine::absolute(path)?;
-    guard.check(&absolute)?;
+    guard.check_write(&absolute)?;
     let metadata =
         std::fs::symlink_metadata(&absolute).map_err(|_| format!("`{path}` does not exist"))?;
     if metadata.is_dir() {

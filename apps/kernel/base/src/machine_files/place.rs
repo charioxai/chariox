@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A whole machine as the place a copy reads from and writes to: absolute paths, links followed as
 //! the OS does, and everything below the kernel's own state refused.
 use std::path::{Component, Path, PathBuf};
@@ -58,9 +60,9 @@ impl Place for Machine {
                 "`{path}` is one of Chariox's own transfer files; choose another name"
             ));
         }
-        self.guard.check(&absolute)?;
         match access {
             Access::Read => {
+                self.guard.check(&absolute)?;
                 let real = absolute
                     .canonicalize()
                     .map_err(|_| format!("`{path}` does not exist"))?;
@@ -71,6 +73,7 @@ impl Place for Machine {
                 Ok(real)
             }
             Access::Write => {
+                self.guard.check_write(&absolute)?;
                 let target =
                     crate::runtime::kernel_files::prepare_write_target(&absolute, &self.guard)
                         .map_err(|error| match error {

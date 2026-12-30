@@ -19,7 +19,8 @@ impl OperationalHistoryStore {
             return Ok(());
         }
         let now = unix_epoch_ms();
-        let connection =
+        let roots = self.attachment_roots();
+        let mut connection =
             self.connection
                 .lock()
                 .map_err(|error| DaemonError::SessionHistoryFailed {
@@ -27,6 +28,13 @@ impl OperationalHistoryStore {
                     operation: "lock history archive outbox",
                     message: error.to_string(),
                 })?;
+        let tx = connection
+            .transaction()
+            .map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: None,
+                operation: "begin history archive outbox transaction",
+                message: error.to_string(),
+            })?;
         for event in events {
             let event_json = serde_json::to_string(event).map_err(|error| {
                 DaemonError::SessionHistoryFailed {
@@ -35,7 +43,7 @@ impl OperationalHistoryStore {
                     message: error.to_string(),
                 }
             })?;
-            connection
+            let changed = tx
                 .execute(
                     "INSERT INTO history_archive_outbox (
                         event_id,
@@ -59,7 +67,29 @@ impl OperationalHistoryStore {
                     operation: "enqueue history archive outbox event",
                     message: error.to_string(),
                 })?;
+            if changed > 0 {
+                crate::prompt_attachment_storage::ref_index::replace_refs_from_json(
+                    &tx,
+                    crate::prompt_attachment_storage::ref_index::OWNER_ARCHIVE_OUTBOX,
+                    event.event_id.as_str(),
+                    event.session_id.as_deref(),
+                    event.agent_id.as_deref(),
+                    &event_json,
+                    &roots,
+                )
+                .map_err(|error| DaemonError::SessionHistoryFailed {
+                    session_id: event.session_id.clone(),
+                    operation: "index history archive outbox attachments",
+                    message: error.to_string(),
+                })?;
+            }
         }
+        tx.commit()
+            .map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: None,
+                operation: "commit history archive outbox",
+                message: error.to_string(),
+            })?;
         Ok(())
     }
 

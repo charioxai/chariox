@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Agent command execution once a command has entered an agent lane.
 
 use crate::app::{KernelPreparedPromptSubmission, KernelPromptSubmission};
@@ -10,7 +12,9 @@ use crate::runtime::projection::{
 use crate::session::{PromptCompletion, PromptIdAllocator, PromptQueueItem, PromptStatus};
 
 use super::command_lane::PromptSubmitResponseMode;
-use super::prompt_attachment_materialization::materialize_inline_prompt_attachments;
+use super::prompt_attachment_materialization::{
+    materialize_inline_prompt_attachments_tracked, StagedPromptAttachmentGuard,
+};
 use super::AgentCommand;
 
 #[derive(Clone)]
@@ -160,11 +164,14 @@ impl AgentRuntimeCommandExecutor {
         let mut request = request;
         request.prompt =
             crate::prompt_notes::admit(std::mem::take(&mut request.prompt), &request.attachments)?;
-        let materialized_attachments = materialize_inline_prompt_attachments(
+        let materialized = materialize_inline_prompt_attachments_tracked(
             &request.session_id,
             &target_agent_id,
             request.attachments,
         )?;
+        let materialized_attachments = materialized.attachments;
+        let mut attachment_guard = StagedPromptAttachmentGuard::new(materialized.created_files);
+        let staged_upload_cache_sources = materialized.staged_upload_cache_sources;
         let meta_slash = crate::runtime::state::parse_meta_slash_command(&request.prompt);
         if let Some(meta_slash) = meta_slash.as_ref() {
             self.prompt_commands
@@ -185,6 +192,10 @@ impl AgentRuntimeCommandExecutor {
                         by_a_guest: self.prompt_commands.is_a_guests(&request.attachment_id),
                     },
                 )?;
+                attachment_guard.commit();
+                self.prompt_commands
+                    .cleanup_staged_upload_cache_sources(staged_upload_cache_sources)
+                    .await;
                 let queued_prompt = PromptQueueItem::new(
                     task.id(),
                     task.source_attachment_id(),
@@ -248,6 +259,10 @@ impl AgentRuntimeCommandExecutor {
                 refresh_projection: response_mode == PromptSubmitResponseMode::Full,
             })
             .await?;
+        attachment_guard.commit();
+        self.prompt_commands
+            .cleanup_staged_upload_cache_sources(staged_upload_cache_sources)
+            .await;
         timing.mark("admit");
         let mut response_session = prepared.session.clone();
         if !consumed_meta_slash {
@@ -411,13 +426,20 @@ impl AgentRuntimeCommandExecutor {
             .await?;
         request.prompt =
             crate::prompt_notes::admit(std::mem::take(&mut request.prompt), &request.attachments)?;
-        request.attachments = materialize_inline_prompt_attachments(
+        let materialized = materialize_inline_prompt_attachments_tracked(
             &request.session_id,
             &request.target_agent_id,
             request.attachments,
         )?;
+        request.attachments = materialized.attachments;
+        let mut attachment_guard = StagedPromptAttachmentGuard::new(materialized.created_files);
+        let staged_upload_cache_sources = materialized.staged_upload_cache_sources;
         let steer = self.prompt_commands.steer_active_prompt(&request).await?;
         if let Some((active_prompt_id, steer)) = steer {
+            attachment_guard.commit();
+            self.prompt_commands
+                .cleanup_staged_upload_cache_sources(staged_upload_cache_sources)
+                .await;
             return Ok(LocalDaemonResponse::ActivePromptSteered {
                 session_id: request.session_id,
                 agent_id: request.target_agent_id,
@@ -456,6 +478,10 @@ impl AgentRuntimeCommandExecutor {
                 refresh_projection: true,
             })
             .await?;
+        attachment_guard.commit();
+        self.prompt_commands
+            .cleanup_staged_upload_cache_sources(staged_upload_cache_sources)
+            .await;
         publish_session_runtime_projection(
             &self.session_projection,
             &self.agent_runtime_projection,

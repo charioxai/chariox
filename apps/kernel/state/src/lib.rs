@@ -63,6 +63,7 @@ pub use chariox_kernel_base::private_directory;
 pub use chariox_kernel_base::process_spawn;
 pub use chariox_kernel_base::project_environment;
 pub use chariox_kernel_base::prompt_assembly;
+pub use chariox_kernel_base::prompt_attachment_storage;
 pub use chariox_kernel_base::prompt_notes;
 pub use chariox_kernel_base::prompt_transcript;
 pub use chariox_kernel_base::provider;

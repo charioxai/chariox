@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::error::DaemonError;
 use crate::execution_lease::LeasedAgent;
 use crate::transport::relay_peer::RelayPromptAttachment;
@@ -32,7 +34,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
         &self,
         leased_agent: &LeasedAgent,
         attachments: Vec<RelayPromptAttachment>,
-    ) -> Result<Vec<crate::session::PromptAttachment>, DaemonError> {
+    ) -> Result<crate::prompt_attachment_storage::MaterializedPromptAttachments, DaemonError> {
         let attachments = attachments
             .into_iter()
             .map(|attachment| {
@@ -47,7 +49,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 }
             })
             .collect();
-        crate::boundary_helpers::prompt_attachment_materialization::materialize_inline_prompt_attachments(
+        crate::prompt_attachment_storage::materialize_inline_prompt_attachments_tracked(
             &leased_agent.backing_session_id,
             &leased_agent.backing_agent_id,
             attachments,

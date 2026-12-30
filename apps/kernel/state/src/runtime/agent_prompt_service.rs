@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::app::{
     KernelPreparedPromptSubmission, KernelPromptAbortDispatch, KernelPromptCancellation,
     KernelPromptDispatch, KernelPromptSubmission, KernelQueuedPromptCancellation,
@@ -54,6 +56,12 @@ impl AgentPromptCommandService {
     pub fn record_meta_migration_notice(&self, session_id: &str, agent_id: &str) {
         self.state
             .record_meta_migration_notice(session_id, agent_id);
+    }
+
+    pub async fn cleanup_staged_upload_cache_sources(&self, sources: Vec<std::path::PathBuf>) {
+        self.state
+            .cleanup_staged_upload_cache_sources(sources)
+            .await;
     }
 
     pub fn new(

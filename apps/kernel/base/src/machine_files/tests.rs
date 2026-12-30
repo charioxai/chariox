@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11 (files r1): what Files does on a machine and between machines,
 //! from the transfer job a client or an agent starts to the bytes on the destination's disk. The
 //! source is either this machine or another one behind a link that drops requests and loses
@@ -415,6 +417,37 @@ async fn a_transfer_never_writes_into_the_kernels_own_state_nor_reads_from_it() 
     assert_eq!(job.state, FileTransferState::Failed, "{job:?}");
     assert!(job.error.unwrap().contains("own state or Vault"));
     assert!(!other.join("vault.json").exists());
+}
+
+#[tokio::test]
+async fn transfer_into_prompt_attachment_card_dir_is_refused_without_probing_existence() {
+    let _env = crate::env_lock::lock();
+    let root = scratch("state-transfer-attachment");
+    let (kernel_home, other) = (root.join("kernel-home"), root.join("other-machine"));
+    let _restore = EnvRestore::set(&[("CHARIOX_HOME", &kernel_home)]);
+    let card_dir = crate::prompt_attachment_storage::ensure_inline_prompt_attachment_root(
+        "room-card",
+        "agent-card",
+    )
+    .expect("create attachment root")
+    .join("card-file-1000-0");
+    std::fs::create_dir_all(&card_dir).unwrap();
+    std::fs::write(card_dir.join("delivered.txt"), b"existing delivered").unwrap();
+    plant(&other.join("delivered.txt"), 128);
+
+    let guarded = Machine::new(StateGuard::new(None));
+    let jobs = Arc::new(TransferJobs::default());
+    let link = Link::new(Machine::new(StateGuard::default()));
+    let mut transfer = request(&other.join("delivered.txt"), &card_dir);
+    transfer.conflict = FileTransferConflict::Skip;
+    let job = jobs.start(transfer, link.source(), guarded);
+    let job = finished(&jobs, &job.job_id).await;
+    assert_eq!(
+        job.state,
+        FileTransferState::Failed,
+        "transfer into kernel attachment card-file dir must fail instead of skipping/probing: {job:?}"
+    );
+    assert!(job.error.unwrap().contains("own state or Vault"));
 }
 
 // ---- one file -------------------------------------------------------------------------------

@@ -1050,3 +1050,244 @@ fn the_mask_follows_the_one_list_of_protected_folders() {
     longer.push(added.clone());
     assert!(masked(super::Secrets { folders: longer }).contains(&added));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn row2475_state_confinement_exposes_only_own_prompt_attachment_root_read_only() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    if !crate::test_support::has_user_namespaces() {
+        return;
+    }
+    assert_test_process_dumpable();
+    let kernel = DummyKernelHome::new();
+    let own_root =
+        crate::prompt_attachment_storage::ensure_inline_prompt_attachment_root("room-a", "agent-a")
+            .expect("own attachment root");
+    let sibling_root =
+        crate::prompt_attachment_storage::ensure_inline_prompt_attachment_root("room-a", "agent-b")
+            .expect("sibling attachment root");
+    let other_room_root =
+        crate::prompt_attachment_storage::ensure_inline_prompt_attachment_root("room-b", "agent-c")
+            .expect("other-room attachment root");
+
+    let own_file = own_root.join("notes.txt");
+    let sibling_file = sibling_root.join("sibling.txt");
+    let other_room_file = other_room_root.join("other.txt");
+    std::fs::write(&own_file, "OWN_ATTACHMENT_VISIBLE_2475").unwrap();
+    std::fs::write(&sibling_file, "SIBLING_SECRET_2475").unwrap();
+    std::fs::write(&other_room_file, "OTHER_ROOM_SECRET_2475").unwrap();
+
+    let base_dir = crate::prompt_attachment_storage::inline_prompt_attachment_base_dir();
+    let script = format!(
+        "echo own=$(cat '{}' 2>&1)\n\
+         if cat '{}' >/dev/null 2>&1; then echo sibling=open; else echo sibling=masked; fi\n\
+         if cat '{}' >/dev/null 2>&1; then echo other=open; else echo other=masked; fi\n\
+         if ls '{}' 2>/dev/null | grep -q 'room-b'; then echo parent=open; else echo parent=closed; fi\n\
+         if touch '{}' 2>/dev/null; then echo write=open; else echo write=ro; fi\n\
+         if cat '{}/vault/vault.json' >/dev/null 2>&1; then echo vault=open; else echo vault=masked; fi\n\
+         if cat '{}/state/kernel.db' >/dev/null 2>&1; then echo state=open; else echo state=masked; fi\n",
+        own_file.display(),
+        sibling_file.display(),
+        other_room_file.display(),
+        base_dir.display(),
+        own_root.join("mutated.txt").display(),
+        kernel.home.display(),
+        kernel.home.display(),
+    );
+    let request = crate::provider::LaunchProviderRequest::new(
+        "room-a", "claude", "claude", "default", "sonnet",
+    )
+    .with_agent_id("agent-a")
+    .with_working_directory(kernel.workspace.clone());
+    let launch = crate::provider::ProviderLaunchResult {
+        endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+        process_label: "test-row2475-state-confinement".to_string(),
+        pty_target: None,
+        pty_program: Some("/bin/sh".to_string()),
+        pty_args: vec!["-c".to_string(), script],
+        pty_env: kernel.agent_environment(),
+        pty_env_remove: Vec::new(),
+        working_directory: Some(kernel.workspace.clone()),
+        structured_endpoint: None,
+    };
+    let confined =
+        crate::provider::managed_isolation::apply_managed_provider_isolation(launch, &request)
+            .expect("default state confinement launch should succeed");
+
+    let output = crate::provider::command_from_provider_launch(confined)
+        .expect("confined command should build")
+        .output()
+        .expect("confined shell should run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "confined shell failed: status={:?} stdout={stdout} stderr={stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains("own=OWN_ATTACHMENT_VISIBLE_2475"),
+        "agent must read its own prompt attachment inside default state confinement: {stdout}"
+    );
+    assert!(
+        stdout.contains("sibling=masked"),
+        "sibling agent's prompt attachment must stay masked: {stdout}"
+    );
+    assert!(
+        stdout.contains("other=masked"),
+        "other Room's prompt attachment must stay masked: {stdout}"
+    );
+    assert!(
+        stdout.contains("parent=closed"),
+        "parent prompt attachment directory must not expose neighbour rooms: {stdout}"
+    );
+    assert!(
+        stdout.contains("write=ro"),
+        "agent's own prompt attachment folder must be read-only: {stdout}"
+    );
+    assert!(
+        stdout.contains("vault=masked"),
+        "kernel vault must stay masked: {stdout}"
+    );
+    assert!(
+        stdout.contains("state=masked"),
+        "kernel state db must stay masked: {stdout}"
+    );
+    assert!(!stdout.contains("SIBLING_SECRET_2475"));
+    assert!(!stdout.contains("OTHER_ROOM_SECRET_2475"));
+    assert!(!stdout.contains(SECRET));
+
+    // Running agent with NO prior attachments at launch: first file arrives after start AND after
+    // a failed batch rollback; the running confined process must still see it via the same mount.
+    let late_request = crate::provider::LaunchProviderRequest::new(
+        "room-late",
+        "claude",
+        "claude",
+        "default",
+        "sonnet",
+    )
+    .with_agent_id("agent-late")
+    .with_working_directory(kernel.workspace.clone());
+    let late_root =
+        crate::prompt_attachment_storage::inline_prompt_attachment_root("room-late", "agent-late");
+    assert!(
+        !late_root.exists(),
+        "late attachment root should not exist before launch"
+    );
+    let late_script = "echo READY\nread target_path\ncat \"$target_path\"\n".to_string();
+    let late_launch = crate::provider::ProviderLaunchResult {
+        endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+        process_label: "test-row2475-late-attachment".to_string(),
+        pty_target: None,
+        pty_program: Some("/bin/sh".to_string()),
+        pty_args: vec!["-c".to_string(), late_script],
+        pty_env: kernel.agent_environment(),
+        pty_env_remove: Vec::new(),
+        working_directory: Some(kernel.workspace.clone()),
+        structured_endpoint: None,
+    };
+    let late_confined = crate::provider::managed_isolation::apply_managed_provider_isolation(
+        late_launch,
+        &late_request,
+    )
+    .expect("late-attachment confinement should create root and succeed");
+    assert!(
+        late_root.is_dir(),
+        "launch must create the agent's attachment root before bind-mounting"
+    );
+    let mut child = crate::provider::command_from_provider_launch(late_confined)
+        .expect("late confined command should build")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("late confined child should start");
+    let mut child_stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut ready_line = String::new();
+    child_stdout
+        .read_line(&mut ready_line)
+        .expect("read READY line");
+    assert_eq!(ready_line.trim(), "READY");
+
+    // Failed batch rollback while the provider is already running must not orphan the mount.
+    let good = crate::session::PromptAttachment::new(
+        "chariox-cloud://artifact/late-good",
+        "text/plain",
+        Some("late.txt".to_string()),
+    )
+    .with_contents_base64("TEFURV9BRlRFUl9TVEFSVF9BTkRfUk9MTEJBQ0tfMjQ3NQ==");
+    let bad = crate::session::PromptAttachment::new(
+        "chariox-cloud://artifact/late-bad",
+        "text/plain",
+        Some("broken.txt".to_string()),
+    )
+    .with_contents_base64("!!!bad-base64!!!");
+    assert!(
+        crate::prompt_attachment_storage::materialize_inline_prompt_attachments_tracked(
+            "room-late",
+            "agent-late",
+            vec![good.clone(), bad],
+        )
+        .is_err()
+    );
+    let tracked = crate::prompt_attachment_storage::materialize_inline_prompt_attachments_tracked(
+        "room-late",
+        "agent-late",
+        vec![good],
+    )
+    .expect("late valid attachment must materialize after rollback");
+    let late_file = &tracked.created_files[0];
+
+    {
+        let mut child_stdin = child.stdin.take().expect("stdin");
+        writeln!(child_stdin, "{}", late_file.display()).expect("send attachment path to child");
+    }
+    let mut body = String::new();
+    child_stdout
+        .read_line(&mut body)
+        .expect("read attachment body from confined child");
+    let status = child.wait().expect("wait late confined child");
+    assert!(status.success(), "late confined child failed: {status:?}");
+    assert_eq!(
+        body.trim(),
+        "LATE_AFTER_START_AND_ROLLBACK_2475",
+        "already-running confined agent must read first attachment written after launch and rollback"
+    );
+
+    // Sign-in / provider-account runs must never receive a prompt attachment bind.
+    let account_request = crate::provider::LaunchProviderRequest::new(
+        "provider-account",
+        "claude",
+        "claude",
+        "default",
+        "sonnet",
+    )
+    .with_agent_id("agent-a")
+    .with_working_directory(kernel.workspace.clone());
+    let account_launch = crate::provider::ProviderLaunchResult {
+        endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+        process_label: "test-row2475-account".to_string(),
+        pty_target: None,
+        pty_program: Some("/bin/true".to_string()),
+        pty_args: Vec::new(),
+        pty_env: kernel.agent_environment(),
+        pty_env_remove: Vec::new(),
+        working_directory: Some(kernel.workspace.clone()),
+        structured_endpoint: None,
+    };
+    let account_confined = crate::provider::managed_isolation::apply_managed_provider_isolation(
+        account_launch,
+        &account_request,
+    )
+    .expect("provider-account confinement should succeed");
+    assert!(
+        !account_confined
+            .pty_args
+            .iter()
+            .any(|arg| arg.contains("chariox-terminal-prompt-attachments")),
+        "provider-account launch must never bind prompt attachments: {:?}",
+        account_confined.pty_args
+    );
+}

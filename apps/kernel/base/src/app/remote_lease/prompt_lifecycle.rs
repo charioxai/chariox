@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::durable_state::worker_prompt_receipts::{
     WorkerPromptReceipt, WorkerPromptReceiptPhase, WorkerPromptReceiptRecord,
 };
@@ -28,6 +30,7 @@ pub struct PreparedLeasedPromptSubmission {
     pub prompt: String,
     pub hidden_system_context: String,
     pub materialized_attachments: Vec<PromptAttachment>,
+    pub staged_attachments: crate::prompt_attachment_storage::StagedPromptAttachmentGuard,
     pub workflow_context: Option<RemoteWorkflowTurnContext>,
     pub git_context: Option<RemoteGitTurnContext>,
     pub native_skill_selections: crate::transport::relay_peer::LeasedNativeSkills,
@@ -997,13 +1000,16 @@ impl<'a> RemoteLeaseRuntime<'a> {
             }
         };
         // Only for a prompt this worker takes: the home sends a refused one again.
-        let materialized_attachments =
+        let materialized =
             self.materialize_leased_prompt_attachments(&leased_agent, attachments)?;
         Ok(PreparedLeasedPromptSubmission {
             leased_agent,
             prompt: prompt.to_string(),
             hidden_system_context,
-            materialized_attachments,
+            materialized_attachments: materialized.attachments,
+            staged_attachments: crate::prompt_attachment_storage::StagedPromptAttachmentGuard::new(
+                materialized.created_files,
+            ),
             workflow_context,
             git_context,
             native_skill_selections,
@@ -1040,6 +1046,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             prompt,
             hidden_system_context,
             materialized_attachments,
+            mut staged_attachments,
             workflow_context,
             git_context,
             native_skill_selections,
@@ -1080,6 +1087,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 native_skill_selections,
                 skill_context,
             )?;
+        staged_attachments.commit();
         if home_prompt_id
             .as_deref()
             .is_some_and(|id| id.starts_with(super::TURN_REPEAT_PREFIX))
@@ -1299,8 +1307,13 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .ok_or_else(|| DaemonError::NoActivePrompt {
                 session_id: leased_agent.backing_session_id.clone(),
             })?;
-        let materialized_attachments =
+        let materialized =
             self.materialize_leased_prompt_attachments(&leased_agent, attachments)?;
+        let materialized_attachments = materialized.attachments;
+        let mut staged_attachments =
+            crate::prompt_attachment_storage::StagedPromptAttachmentGuard::new(
+                materialized.created_files,
+            );
         if self.leased_turn_is_waiting_for_capacity(leased_agent_id) {
             // The steer rides with the held turn, so it is accepted now. Persist
             // its exact receipt first so retries and receipt queries see that
@@ -1315,6 +1328,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     phase: LeasedPromptSteerReceiptPhase::Accepted,
                 },
             )?;
+            staged_attachments.commit();
             self.add_steer_to_held_turn(
                 leased_agent_id,
                 prompt,
@@ -1326,6 +1340,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             }
             return Ok((provider_run.id().to_string(), None));
         }
+        staged_attachments.commit();
         Ok((
             provider_run.id().to_string(),
             Some(crate::app::KernelPromptDispatch {
@@ -2415,6 +2430,70 @@ mod receipt_tests {
         assert_eq!(
             serde_json::to_value(private).unwrap()["leased_native_skills"],
             serde_json::to_value(selections).unwrap()
+        );
+    }
+
+    #[test]
+    fn prepared_leased_prompt_attachment_rolls_back_when_submission_is_aborted() {
+        use base64::Engine as _;
+
+        let _env = crate::env_lock::lock();
+        let dir = crate::test_support::TestTempDir::new("row2475-leased-prepare-rollback");
+        let chariox_home = dir.path().join("worker-home");
+        std::fs::create_dir_all(&chariox_home).expect("create worker home");
+        let prev_home = std::env::var_os("CHARIOX_HOME");
+        std::env::set_var("CHARIOX_HOME", &chariox_home);
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("CHARIOX_HOME", value),
+                    None => std::env::remove_var("CHARIOX_HOME"),
+                }
+            }
+        }
+        let _restore = RestoreHome(prev_home);
+
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let (leased_id, _, _, _, _) = submit_cancellable_prompt(&mut app, "rollback-check");
+        let attachment = RelayPromptAttachment {
+            url: "chariox-cloud://artifact/leased-rollback".to_string(),
+            mime: "text/plain".to_string(),
+            filename: Some("leased-rollback.txt".to_string()),
+            contents_base64: Some(
+                base64::engine::general_purpose::STANDARD.encode("worker rollback body"),
+            ),
+        };
+        let prepared = RemoteLeaseRuntime::new(&mut app)
+            .prepare_leased_prompt_submission(
+                &leased_id,
+                "leased prompt with attachment",
+                "",
+                vec![attachment],
+                None,
+                None,
+                vec![],
+                Default::default(),
+                Default::default(),
+            )
+            .expect("prepare leased prompt submission");
+        let staged_path = crate::provider::prompt_attachments::resolve_local_attachment_path(
+            prepared.materialized_attachments[0].url(),
+        )
+        .expect("materialized local path");
+        let staged_path = std::path::PathBuf::from(staged_path);
+        assert!(
+            staged_path.exists(),
+            "prepared leased attachment must exist before commit or abort"
+        );
+        // Dropping `prepared` before `finish_prepared_leased_prompt_submission` simulates a
+        // post-prepare account/launch failure and must remove the worker file immediately.
+        drop(prepared);
+        assert!(
+            !staged_path.exists(),
+            "aborted prepared leased prompt must remove its materialized attachment file"
         );
     }
 

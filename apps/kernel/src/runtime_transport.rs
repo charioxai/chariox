@@ -785,6 +785,7 @@ where
     let _kernel_presence = router
         .runtime_state()
         .follow_kernel_presence(router.relay_connection_changes().await);
+    router.runtime_state().start_attachment_cleanup_worker();
 
     tokio::pin!(shutdown);
 

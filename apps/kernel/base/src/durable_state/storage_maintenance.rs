@@ -785,6 +785,22 @@ fn compact_old_finished_task_obligations(
             [&encoded, task_id],
         )
         .map_err(|error| sql_error("durable_state.maintenance.update_compacted_task", error))?;
+        let roots = crate::prompt_attachment_storage::ref_index::active_attachment_roots();
+        crate::prompt_attachment_storage::ref_index::replace_refs_from_json(
+            tx,
+            crate::prompt_attachment_storage::ref_index::OWNER_AGENT_TASK,
+            task_id,
+            (!task.room_id.is_empty()).then_some(task.room_id.as_str()),
+            (!task.agent_id.is_empty()).then_some(task.agent_id.as_str()),
+            &encoded,
+            &roots,
+        )
+        .map_err(|error| {
+            sql_error(
+                "durable_state.maintenance.reindex_compacted_task_refs",
+                error,
+            )
+        })?;
         removed.compacted_tasks += 1;
         removed.pruned_obligations += pruned as u64;
     }
@@ -1771,5 +1787,105 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn compacting_old_task_obligations_reindexes_managed_attachment_refs() {
+        use crate::prompt_attachment_storage::{
+            normalize_managed_attachment_path, ref_index, ManagedAttachmentRoots,
+            INLINE_PROMPT_ATTACHMENT_DIR,
+        };
+
+        let temp = TestTempDir::new("storage-maintenance-task-attachment-refs");
+        let state_inline_root = temp.path().join("state").join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let legacy_inline_root = temp
+            .path()
+            .join("legacy")
+            .join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let roots =
+            ManagedAttachmentRoots::new(state_inline_root.clone(), legacy_inline_root, None);
+        let room_dir = state_inline_root.join("room-1").join("agent-compact");
+        std::fs::create_dir_all(&room_dir).unwrap();
+        let kept_file = room_dir.join("1-0-kept.txt");
+        let pruned_file = room_dir.join("2-0-pruned.txt");
+        std::fs::write(&kept_file, "kept").unwrap();
+        std::fs::write(&pruned_file, "pruned").unwrap();
+        let canonical_kept =
+            normalize_managed_attachment_path(kept_file.to_str().unwrap(), &roots).unwrap();
+        let canonical_pruned =
+            normalize_managed_attachment_path(pruned_file.to_str().unwrap(), &roots).unwrap();
+
+        let store = DurableKernelStateStore::open(temp.path().join("state.sqlite")).unwrap();
+        store.set_attachment_roots_for_tests(roots.clone());
+        let old_ms = 1_000;
+        let now_ms = old_ms + SETTLED_TASK_RETENTION_MS + 10_000;
+        let db = Connection::open(store.path()).unwrap();
+        let obligations = serde_json::json!([
+            {
+                "id": "ob-open",
+                "kind": "timer",
+                "status": "open",
+                "dispatch_state": "accepted",
+                "resource_id": serde_json::json!({"url": format!("file://{}", kept_file.display())}).to_string()
+            },
+            {
+                "id": "ob-closed",
+                "kind": "timer",
+                "status": "fulfilled",
+                "dispatch_state": "accepted",
+                "resource_id": serde_json::json!({"url": format!("file://{}", pruned_file.display())}).to_string()
+            }
+        ]);
+        seed_task_for(
+            &db,
+            "agent-compact",
+            "task-compact",
+            "done",
+            "done",
+            old_ms,
+            obligations,
+        );
+        let payload: String = db
+            .query_row(
+                "SELECT payload FROM agent_tasks WHERE task_id = 'task-compact'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        ref_index::replace_refs_from_json(
+            &db,
+            ref_index::OWNER_AGENT_TASK,
+            "task-compact",
+            Some("room-1"),
+            Some("agent-compact"),
+            &payload,
+            &roots,
+        )
+        .unwrap();
+        drop(db);
+
+        assert!(store
+            .is_managed_attachment_referenced(&canonical_kept)
+            .unwrap());
+        assert!(store
+            .is_managed_attachment_referenced(&canonical_pruned)
+            .unwrap());
+
+        let outcome = store
+            .maintain_storage(now_ms, StorageRetentionPolicy::default())
+            .unwrap();
+        assert_eq!(outcome.compacted_tasks, 1);
+        assert!(
+            store
+                .is_managed_attachment_referenced(&canonical_kept)
+                .unwrap(),
+            "open obligation attachment ref must remain indexed after task compaction"
+        );
+        assert!(
+            !store
+                .is_managed_attachment_referenced(&canonical_pruned)
+                .unwrap(),
+            "pruned obligation attachment ref must be removed after task compaction"
+        );
     }
 }
