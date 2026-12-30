@@ -33,6 +33,7 @@ fn rows() -> Vec<crate::local::AppConfirmationPreviewRow> {
         crate::local::AppConfirmationPreviewRow {
             label: label.into(),
             value: value.into(),
+            time_range: None,
         }
     })
     .collect()
@@ -2153,14 +2154,17 @@ async fn mail_send_app_view_confirmation_uses_plain_words_keeps_person_only_and_
         crate::local::AppConfirmationPreviewRow {
             label: "To".into(),
             value: "alice@example.com".into(),
+            time_range: None,
         },
         crate::local::AppConfirmationPreviewRow {
             label: "Subject".into(),
             value: "Friday lunch".into(),
+            time_range: None,
         },
         crate::local::AppConfirmationPreviewRow {
             label: "Text".into(),
             value: "See you at noon.".into(),
+            time_range: None,
         },
     ];
     let mail_frame = AppConfirmationFrame {

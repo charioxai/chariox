@@ -2,6 +2,7 @@
 // `ListInboxCards` with its cards already sectioned, grouped, ranked and with each action's request (the kernel
 // decides all of that); this module only merges the machines' answers by rank, finds a card, and hands back
 // the request its kernel listed.
+import { formatCalendarReminderBody } from "@chariox/kernel-client/local-clock"
 import { CommandFailure } from "./agent-command-table.js"
 
 export type InboxSection = "needs_you" | "apps" | "information"
@@ -14,10 +15,10 @@ export type InboxCard = {
   card_id: string
   session_id: string
   snoozed_until_ms?: number | null
-  origin: { kind: string; label: string; app_id?: string | null }
+  origin: { kind: string; label: string; app_id?: string | null; item_target?: { kind?: string; item_data?: unknown } | null }
   body:
     | { needs_you: { interaction: { message: string; title?: string | null; requested_at_ms: number } } }
-    | { notice: { title: string; body: string | null; read: boolean; created_at_ms: number } }
+    | { notice: { title: string; body: string | null; read: boolean; created_at_ms: number; action?: { kind?: string; item_data?: unknown } | null } }
 }
 export type InboxCardEntry = { card: InboxCard; section: InboxSection; group?: string | null; rank: [number, number, number]; actions: InboxCardAction[] }
 export type Mute = { session_id: string; agent_id: string }
@@ -75,9 +76,18 @@ export function actionName(action: InboxCardAction): string {
 /** One list row: enough to choose a card; `show` gives the rest. */
 export function rowOf({ machine, entry }: Located): Record<string, unknown> {
   const body = entry.card.body
+  const noticeBody = "needs_you" in body
+    ? null
+    : entry.card.origin.app_id === "com.chariox.calendar"
+      ? formatCalendarReminderBody(
+          body.notice.body,
+          entry.card.origin.item_target?.item_data ?? body.notice.action?.item_data ?? null,
+          body.notice.created_at_ms,
+        )
+      : body.notice.body
   const [title, text, read, createdAt] = "needs_you" in body
     ? [body.needs_you.interaction.title || body.needs_you.interaction.message, body.needs_you.interaction.message, null, body.needs_you.interaction.requested_at_ms]
-    : [body.notice.title, body.notice.body, body.notice.read, body.notice.created_at_ms]
+    : [body.notice.title, noticeBody, body.notice.read, body.notice.created_at_ms]
   return {
     machine: machine.machine,
     card_id: entry.card.card_id,

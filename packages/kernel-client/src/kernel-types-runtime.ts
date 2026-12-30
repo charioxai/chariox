@@ -287,6 +287,18 @@ export type AppFolderRequestPresentation = {
   mode: "read_only" | "read_write"
 }
 
+export type AppConfirmationTimeRange = {
+  start_ms: number
+  end_ms: number
+  all_day?: boolean
+}
+
+export type AppConfirmationPreviewRow = {
+  label: string
+  value: string
+  time_range?: AppConfirmationTimeRange | null
+}
+
 /** The App and publisher the kernel verified for a person-confirmed action. The App's own preview is the card's
  * `view` region; none of these words come from the App. */
 export type AppConfirmationFrame = {
@@ -302,8 +314,8 @@ export type AppConfirmationFrame = {
   labels?: AppActionLabel[]
   /** The exact input the kernel runs on Confirm, formatted by the kernel (pretty JSON as the agent supplied it, cut with a byte count). */
   input: string
-  /** The App's own rows for this exact input, when no App Tab shows the preview. Plain text. */
-  preview?: { label: string; value: string }[]
+  /** The App's own rows for this exact input, when no App Tab shows the preview. Plain text, optionally backed by `time_range`. */
+  preview?: AppConfirmationPreviewRow[]
 }
 
 /** One card payment the owner approves. `origin` is the page the kernel observed;

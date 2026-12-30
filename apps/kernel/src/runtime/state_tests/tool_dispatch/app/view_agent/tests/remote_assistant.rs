@@ -28,6 +28,7 @@ fn frame(preview: bool) -> crate::local::AppConfirmationFrame {
             vec![crate::local::AppConfirmationPreviewRow {
                 label: "Theme".into(),
                 value: "dark".into(),
+                time_range: None,
             }]
         }),
     }
@@ -308,14 +309,17 @@ async fn row1384_remote_assistant_mail_send_uses_plain_send_cancel_card_without_
         crate::local::AppConfirmationPreviewRow {
             label: "To".into(),
             value: "bob@example.com".into(),
+            time_range: None,
         },
         crate::local::AppConfirmationPreviewRow {
             label: "Subject".into(),
             value: "Lunch tomorrow".into(),
+            time_range: None,
         },
         crate::local::AppConfirmationPreviewRow {
             label: "Text".into(),
             value: "Want to grab lunch at 1pm?".into(),
+            time_range: None,
         },
     ]);
     let asked = person_card(&input, frame, "laptop");

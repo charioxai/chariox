@@ -193,3 +193,46 @@ test("an outside agent's chariox inbox reaches the kernel on its own socket, not
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test("row 3111: inbox list formats Calendar reminder preview in local day and hour", async () => {
+  const prevTz = process.env.TZ
+  process.env.TZ = "Europe/Madrid"
+  try {
+    const startMs = Date.UTC(2026, 11, 29, 8, 0, 0)
+    const createdAtMs = Date.UTC(2026, 11, 29, 7, 50, 0)
+    const calEntry: InboxCardEntry = {
+      card: {
+        card_id: "app:owner:com.chariox.calendar:ev-1",
+        session_id: "",
+        origin: {
+          kind: "app",
+          label: "Calendar",
+          app_id: "com.chariox.calendar",
+          item_target: { kind: "open_app", item_data: { eventId: "ev-1", startMs, allDay: false } },
+        },
+        body: {
+          notice: {
+            title: "Row 1447 Test Event",
+            body: "2026-12-29T08:00:00.000Z · Room B",
+            read: false,
+            created_at_ms: createdAtMs,
+          },
+        },
+      },
+      section: "apps",
+      group: null,
+      rank: [1, 1, -createdAtMs],
+      actions: [change("app:owner:com.chariox.calendar:ev-1", "dismiss", "Dismiss", { dismiss: {} })],
+    }
+    const send: InboxSend = async (body) => {
+      if ("ListInboxCards" in body) return { InboxCards: { kernel_id: "k1", machine: "b3", entries: [calEntry], mutes: [] } }
+      return { GatewayFanOut: { results: [] } }
+    }
+    const listed = (await runInbox({ verb: "list" }, send)) as { cards: { preview: string | null }[] }
+    assert.doesNotMatch(listed.cards[0]?.preview ?? "", /T\d{2}:\d{2}|Z\b|\bUTC\b/)
+    assert.equal(listed.cards[0]?.preview, "Dec 29, 09:00 · Room B")
+  } finally {
+    if (prevTz === undefined) delete process.env.TZ
+    else process.env.TZ = prevTz
+  }
+})

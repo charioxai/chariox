@@ -299,7 +299,9 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// Peer 482 (local 1106, row 2174): `RelayPeerEvent::LeasedRuntimeProjection` adds `notice_kinds` beside the
 /// unchanged texts in `notices`, so leased worker `Error`/`Status` kinds survive projection.
 /// Peer 486 (local 1124, row 2942): spoken::SpokenEvent over authenticated relay events.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 486;
+/// Peer 496 (local 1142, row 3111): `AppConfirmationPreviewRow.time_range` carries structured
+/// start/end epoch ms and `all_day` beside the plain-text `value` fallback.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 496;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -2687,7 +2689,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "bb9537e41e6ac27052ff31e84453714db82d37c2c40da5cb640f1cebedc8d047",
+            "13ce95e691e739898db0ae3baa90265b0cdd76cf38b07b9041748e3c789cbc42",
         );
     }
 

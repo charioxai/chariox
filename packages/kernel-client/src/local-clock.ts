@@ -14,6 +14,7 @@ type FormatKind =
   | "dayClock"
   | "dayMonth"
   | "monthDay"
+  | "calendarDate"
   | "weekdayClock"
   | "dateClock"
   | "exact"
@@ -26,6 +27,7 @@ const FORMAT_OPTIONS: Record<FormatKind, { readonly locale: string | undefined; 
   dayClock: { locale: undefined, options: { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" } },
   dayMonth: { locale: "en-GB", options: { day: "numeric", month: "short" } },
   monthDay: { locale: undefined, options: { month: "short", day: "numeric" } },
+  calendarDate: { locale: undefined, options: { year: "numeric", month: "short", day: "numeric" } },
   weekdayClock: { locale: "en-GB", options: { weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" } },
   dateClock: { locale: undefined, options: { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" } },
   exact: { locale: undefined, options: { year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" } },
@@ -148,4 +150,61 @@ export function browserTimeZone(): string | undefined {
 export function formatWaitClock(atMs: number, nowMs: number, timeZone?: string): string {
   const awayMs = atMs - nowMs
   return awayMs >= 24 * 60 * 60 * 1000 ? weekdayAndClockTime(atMs, timeZone) : clockTime(atMs, timeZone)
+}
+
+function sameCalendarYear(a: number, b: number, timeZone?: string): boolean {
+  const left = localDateKey(a, timeZone)
+  const right = localDateKey(b, timeZone)
+  return left.length >= 4 && left.slice(0, 4) === right.slice(0, 4)
+}
+
+/** Calendar event start in the screen's timezone and reader's language (all-day stays on its calendar date in UTC). */
+export function formatCalendarStart(startMs: number, allDay = false, referenceMs = Date.now(), timeZone?: string): string {
+  const date = toValidDate(startMs)
+  if (!date) return ""
+  if (allDay) {
+    const kind = sameCalendarYear(startMs, referenceMs, "UTC") ? "monthDay" : "calendarDate"
+    return getFormatter(kind, "UTC").format(date)
+  }
+  return sameCalendarYear(startMs, referenceMs, timeZone)
+    ? dayAndClockTime(date, timeZone)
+    : dateAndClockTime(date, timeZone)
+}
+
+/** Calendar event span in the screen's timezone and reader's language. */
+export function formatCalendarRange(startMs: number, endMs: number, allDay = false, referenceMs = Date.now(), timeZone?: string): string {
+  if (!toValidDate(startMs) || !toValidDate(endMs)) return ""
+  if (allDay) {
+    const lastDayMs = endMs - 86_400_000
+    if (lastDayMs <= startMs) return formatCalendarStart(startMs, true, referenceMs)
+    return `${formatCalendarStart(startMs, true, referenceMs)} – ${formatCalendarStart(lastDayMs, true, referenceMs)}`
+  }
+  const start = formatCalendarStart(startMs, false, referenceMs, timeZone)
+  if (localDateKey(startMs, timeZone) === localDateKey(endMs, timeZone)) {
+    return `${start} – ${clockTime(endMs, timeZone)}`
+  }
+  return `${start} – ${formatCalendarStart(endMs, false, referenceMs, timeZone)}`
+}
+
+/** Format a Calendar reminder notice body from its structured `itemData` (`startMs`, `allDay`, optional `location`) in the screen's local time. */
+export function formatCalendarReminderBody(
+  body: string | null,
+  itemData: unknown,
+  referenceMs = Date.now(),
+  timeZone?: string,
+): string | null {
+  if (!itemData || typeof itemData !== "object" || Array.isArray(itemData)) return body
+  const data = itemData as Record<string, unknown>
+  if (typeof data.startMs !== "number" || !Number.isFinite(data.startMs)) return body
+  const startText = formatCalendarStart(data.startMs, data.allDay === true, referenceMs, timeZone)
+  if (!startText) return body
+  const explicitLocation = typeof data.location === "string" ? data.location.trim() : ""
+  const fallbackLocation = !explicitLocation && body
+    ? (() => {
+        const sep = body.indexOf(" · ")
+        return sep >= 0 ? body.slice(sep + 3).trim() : ""
+      })()
+    : ""
+  const location = explicitLocation || fallbackLocation
+  return location ? `${startText} · ${location}` : startText
 }

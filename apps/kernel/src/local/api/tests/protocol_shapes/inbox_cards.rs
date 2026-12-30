@@ -11,7 +11,7 @@ fn inbox_cards_1049_snapshot_and_hash() {
     let bytes = include_bytes!("inbox-cards-1049.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "cd8c400917a447e62f2f5570470cc0d9ac022b2e1e04ab5c0c914ae2846308c0"
+        "61683f591937cc7ae1c59e22084df5272947f2a35cf07142cc1b94024af924af"
     );
 }
 

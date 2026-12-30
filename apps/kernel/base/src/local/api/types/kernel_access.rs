@@ -98,12 +98,27 @@ pub struct AppConfirmationFrame {
     pub preview: Option<Vec<AppConfirmationPreviewRow>>,
 }
 
-/// One line of a backend-supplied preview: plain text, never markup.
+/// One time span on a backend-supplied preview row (`start_ms` < `end_ms`, epoch milliseconds;
+/// `all_day` uses whole UTC days) so each screen renders the span in its own time zone and
+/// language while `value` remains a readable fallback with explicit zone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppConfirmationTimeRange {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_day: bool,
+}
+
+/// One line of a backend-supplied preview: plain text, never markup, optionally backed by a
+/// structured `time_range` for screen-local formatting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppConfirmationPreviewRow {
     pub label: String,
     pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_range: Option<AppConfirmationTimeRange>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

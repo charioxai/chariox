@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createCalendar } from '../runtime/calendar.mjs';
 import { remoteCalendars } from '../runtime/sync.mjs';
 import { groupOf } from './groups.mjs';
@@ -162,4 +163,85 @@ test('a guest list too large to review cannot issue a partial confirmation', asy
   const input = { calendarId: event.calendarId, title: 'Review', startMs, endMs, guests };
   assert.throws(() => preview('calendar_invite', input), /smaller.*provider/i);
   assert.equal(writes.length, 0);
+});
+
+test('meeting confirmation previews carry structured timeRange and explicit UTC fallback, never raw ISO', () => {
+  const run = (tz, locale, start, end, allDay = false) =>
+    JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `
+            const { createCalendar } = await import(${JSON.stringify(new URL('../runtime/calendar.mjs', import.meta.url).href)});
+            const { remoteCalendars } = await import(${JSON.stringify(new URL('../runtime/sync.mjs', import.meta.url).href)});
+            const start = ${start}, end = ${end}, allDay = ${JSON.stringify(allDay)};
+            const account = { host: 'www.googleapis.com', bindingId: 'fixture', account: 'Work' };
+            const item = {
+              id: 'one',
+              etag: 'initial',
+              summary: 'Planning',
+              start: allDay ? { date: new Date(start).toISOString().slice(0, 10) } : { dateTime: new Date(start).toISOString() },
+              end: allDay ? { date: new Date(end).toISOString().slice(0, 10) } : { dateTime: new Date(end).toISOString() },
+              organizer: { email: 'host@example.org' },
+              attendees: [{ email: 'me@example.org', self: true, responseStatus: 'needsAction' }],
+            };
+            const remote = remoteCalendars(
+              async () => [account],
+              async (_, url) =>
+                url.endsWith('calendarList')
+                  ? { text: JSON.stringify({ items: [{ id: 'work', accessRole: 'owner' }] }) }
+                  : { text: JSON.stringify({ items: [item], nextSyncToken: 'next' }) },
+            );
+            const app = createCalendar({
+              file: ':memory:',
+              remote,
+              now: () => start - 3600000,
+              schedule: { set() {}, cancel() {} },
+              notifications: { clear() {}, raise() {} },
+            });
+            await app.tools.calendar_sync();
+            const [synced] = (await app.tools.calendar_events({ startMs: start, endMs: end })).events;
+            const inviteRows = app.tools.calendar_invite_preview({
+              calendarId: synced.calendarId,
+              title: 'Sync',
+              startMs: start,
+              endMs: end,
+              allDay,
+              guests: ['guest@example.org'],
+            }).rows;
+            const respondRows = app.tools.calendar_respond_preview({
+              id: synced.id,
+              revision: synced.revision,
+              response: 'accepted',
+            }).rows;
+            await app.lifecycle.shutdown();
+            process.stdout.write(JSON.stringify({
+              inviteWhen: inviteRows.find((r) => r.label === 'When'),
+              respondWhen: respondRows.find((r) => r.label === 'When'),
+            }));
+          `,
+        ],
+        { encoding: 'utf8', env: { ...process.env, TZ: tz, LC_ALL: locale } },
+      ),
+    );
+
+  const s1 = Date.UTC(2026, 11, 29, 8, 0, 0), e1 = Date.UTC(2026, 11, 29, 9, 0, 0);
+  const sameDay = run('Europe/Madrid', 'en_US.UTF-8', s1, e1);
+  assert.doesNotMatch(sameDay.inviteWhen.value, /T\d{2}:\d{2}|Z\b/);
+  assert.equal(sameDay.inviteWhen.value, 'Dec 29, 08:00 – 09:00 UTC');
+  assert.deepEqual(sameDay.inviteWhen.timeRange, { startMs: s1, endMs: e1 });
+  assert.equal(sameDay.respondWhen.value, 'Dec 29, 08:00 – 09:00 UTC');
+  assert.deepEqual(sameDay.respondWhen.timeRange, { startMs: s1, endMs: e1 });
+
+  const s2 = Date.UTC(2026, 11, 29, 23, 30, 0), e2 = Date.UTC(2026, 11, 30, 0, 30, 0);
+  const crossDay = run('Europe/Madrid', 'en_US.UTF-8', s2, e2);
+  assert.equal(crossDay.inviteWhen.value, 'Dec 29, 23:30 – Dec 30, 00:30 UTC');
+  assert.deepEqual(crossDay.inviteWhen.timeRange, { startMs: s2, endMs: e2 });
+
+  const d1 = Date.UTC(2026, 11, 29), d2 = Date.UTC(2026, 11, 30);
+  const allDay = run('America/New_York', 'en_US.UTF-8', d1, d2, true);
+  assert.equal(allDay.inviteWhen.value, 'Dec 29');
+  assert.deepEqual(allDay.inviteWhen.timeRange, { startMs: d1, endMs: d2, allDay: true });
 });
