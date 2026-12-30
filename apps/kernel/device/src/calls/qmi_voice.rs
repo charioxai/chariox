@@ -307,7 +307,7 @@ impl QmiVoiceCallInfo {
     }
 }
 
-/// A discovered QRTR `(node, port)` serving `QMI_SERVICE_VOICE` (`0x09`).
+/// A discovered QRTR `(node, port)` of one QMI service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct QmiVoiceEndpoint {
     pub node: u32,
@@ -482,7 +482,17 @@ pub trait QmiVoiceTransport: Send + Sync {
         cancel: &QmiCancelToken,
     ) -> Result<Vec<QmiVoiceEndpoint>, QmiTransportError>;
 
-    /// Exchanges one QMI VOICE request/response with a specific pinned endpoint.
+    /// Discovers all registered `QMI_SERVICE_NAS` endpoints on QRTR. A transport without any leaves what the network
+    /// offers not known.
+    fn discover_network_endpoints(
+        &self,
+        _deadline: Instant,
+        _cancel: &QmiCancelToken,
+    ) -> Result<Vec<QmiVoiceEndpoint>, QmiTransportError> {
+        Ok(Vec::new())
+    }
+
+    /// Exchanges one QMI request/response with a specific pinned endpoint.
     fn exchange_on(
         &self,
         endpoint: QmiVoiceEndpoint,
@@ -586,11 +596,11 @@ pub fn encode_ind_register_call_events_request(txn_id: u16) -> Vec<u8> {
 }
 
 #[derive(Debug)]
-struct ParsedQmiPacket<'a> {
-    flags: u8,
-    msg_id: u16,
-    txn_id: u16,
-    tlvs: Vec<(u8, &'a [u8])>,
+pub(super) struct ParsedQmiPacket<'a> {
+    pub(super) flags: u8,
+    pub(super) msg_id: u16,
+    pub(super) txn_id: u16,
+    pub(super) tlvs: Vec<(u8, &'a [u8])>,
 }
 
 fn parse_qmi_packet(packet: &[u8]) -> Result<ParsedQmiPacket<'_>, QmiTransportError> {
@@ -636,7 +646,7 @@ fn parse_qmi_packet(packet: &[u8]) -> Result<ParsedQmiPacket<'_>, QmiTransportEr
     })
 }
 
-fn parse_qmi_response(packet: &[u8]) -> Result<ParsedQmiPacket<'_>, QmiTransportError> {
+pub(super) fn parse_qmi_response(packet: &[u8]) -> Result<ParsedQmiPacket<'_>, QmiTransportError> {
     let parsed = parse_qmi_packet(packet)?;
     if parsed.flags != 0x02 {
         return Err(QmiTransportError::Protocol(format!(
@@ -647,13 +657,13 @@ fn parse_qmi_response(packet: &[u8]) -> Result<ParsedQmiPacket<'_>, QmiTransport
     Ok(parsed)
 }
 
-enum QmiResultError {
+pub(super) enum QmiResultError {
     MissingOrMalformed(&'static str),
     ServiceError(u16),
 }
 
 /// Validates mandatory QMI result TLV `0x02` (`qmi_response_type_v01`, 4 bytes).
-fn check_qmi_result(resp: &ParsedQmiPacket<'_>) -> Result<(), QmiResultError> {
+pub(super) fn check_qmi_result(resp: &ParsedQmiPacket<'_>) -> Result<(), QmiResultError> {
     let Some((_, val)) = resp.tlvs.iter().find(|(tag, _)| *tag == 0x02) else {
         return Err(QmiResultError::MissingOrMalformed(
             "QMI response missing mandatory result TLV 0x02",
@@ -1485,9 +1495,9 @@ impl QrtrQmiVoiceTransport {
 }
 
 #[cfg(target_os = "linux")]
-impl QmiVoiceTransport for QrtrQmiVoiceTransport {
-    fn discover_endpoints(
-        &self,
+impl QrtrQmiVoiceTransport {
+    fn discover_service(
+        wanted: u32,
         deadline: Instant,
         cancel: &QmiCancelToken,
     ) -> Result<Vec<QmiVoiceEndpoint>, QmiTransportError> {
@@ -1495,7 +1505,7 @@ impl QmiVoiceTransport for QrtrQmiVoiceTransport {
 
         let mut lookup = [0u8; 20];
         lookup[0..4].copy_from_slice(&Self::QRTR_TYPE_NEW_LOOKUP.to_le_bytes());
-        lookup[4..8].copy_from_slice(&QMI_SERVICE_VOICE.to_le_bytes());
+        lookup[4..8].copy_from_slice(&wanted.to_le_bytes());
         let ctrl_addr = SockAddrQrtr {
             sq_family: Self::AF_QIPCRTR as libc::sa_family_t,
             sq_node: local.sq_node,
@@ -1552,7 +1562,7 @@ impl QmiVoiceTransport for QrtrQmiVoiceTransport {
             if node == 0 && port == 0 {
                 break; // QRTR end-of-lookup sentinel
             }
-            if service == QMI_SERVICE_VOICE {
+            if service == wanted {
                 let ep = QmiVoiceEndpoint { node, port };
                 if !endpoints.contains(&ep) {
                     endpoints.push(ep);
@@ -1560,6 +1570,25 @@ impl QmiVoiceTransport for QrtrQmiVoiceTransport {
             }
         }
         Ok(endpoints)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl QmiVoiceTransport for QrtrQmiVoiceTransport {
+    fn discover_endpoints(
+        &self,
+        deadline: Instant,
+        cancel: &QmiCancelToken,
+    ) -> Result<Vec<QmiVoiceEndpoint>, QmiTransportError> {
+        Self::discover_service(QMI_SERVICE_VOICE, deadline, cancel)
+    }
+
+    fn discover_network_endpoints(
+        &self,
+        deadline: Instant,
+        cancel: &QmiCancelToken,
+    ) -> Result<Vec<QmiVoiceEndpoint>, QmiTransportError> {
+        Self::discover_service(super::qmi_nas::QMI_SERVICE_NAS, deadline, cancel)
     }
 
     fn exchange_on(

@@ -190,9 +190,9 @@ fn modem_end_outcome(
                         CallEndCause::Busy
                         | CallEndCause::BusyOrRefused
                         | CallEndCause::NoAnswer => CallEndReason::RemoteEnded,
-                        CallEndCause::CreditOrBarred | CallEndCause::Network => {
-                            CallEndReason::Dropped
-                        }
+                        CallEndCause::CreditOrBarred
+                        | CallEndCause::Network
+                        | CallEndCause::NoVoiceHere => CallEndReason::Dropped,
                     };
                     return (reason, Some(cause));
                 }
