@@ -1,10 +1,11 @@
 //! Native invalidations only: no timers scan files or read their contents.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
@@ -13,14 +14,70 @@ use super::{Machine, StateGuard};
 pub const MAX_FILE_WATCH_PATHS: usize = 64;
 const COALESCE: Duration = Duration::from_millis(20);
 
+/// Result of one coalesced native filesystem invalidation window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileWatchBatch {
+    /// Only these client-requested paths (verbatim as passed to `FileWatch::new`) changed.
+    Paths(Vec<String>),
+    /// Full resync required (overflow/error, link repointed, watched dir moved/removed/recreated).
+    Resync,
+}
+
+struct RequestedEntry {
+    /// Exact path string passed by the client (preserving `~`, symlinks, trailing slashes).
+    raw: String,
+    /// Absolute path after `Machine::absolute(&raw)`.
+    abs: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedEntry {
+    raw: String,
+    abs: PathBuf,
+    target: Option<PathBuf>,
+    is_dir: bool,
+}
+
+#[derive(Default)]
+struct WatchIndex {
+    entries: Vec<ResolvedEntry>,
+    /// Any interest path (requested abs or canonical target) -> indices in `entries`.
+    by_interest: BTreeMap<PathBuf, Vec<usize>>,
+    /// Watched directory paths (abs and canonical target) -> indices in `entries`.
+    dir_by_path: BTreeMap<PathBuf, Vec<usize>>,
+    /// Interest paths that resolve to directories.
+    dir_interests: BTreeSet<PathBuf>,
+    /// Traversed symlinks on the way to any requested path: any event here forces Resync.
+    links: BTreeSet<PathBuf>,
+}
+
+#[derive(Default)]
+struct PendingChanges {
+    resync: bool,
+    /// Bounded by `MAX_FILE_WATCH_PATHS` because only client-requested strings enter this set.
+    paths: BTreeSet<String>,
+}
+
+enum EventEffect {
+    Ignore,
+    Resync,
+    Paths(Vec<String>),
+}
+
 pub struct FileWatch {
     watcher: RecommendedWatcher,
     /// The paths the client asked for. A link in one of them is followed afresh at every
     /// invalidation, because kernel reads and listings follow it afresh too.
-    requested: BTreeSet<PathBuf>,
-    /// What an event is checked against: the requested paths and where they lead now.
-    interests: Arc<Mutex<BTreeSet<PathBuf>>>,
+    requested: Vec<RequestedEntry>,
+    /// What an event is checked against: requested paths, canonical targets, and traversed links.
+    index: Arc<Mutex<WatchIndex>>,
+    /// Accumulated changes since the last drain; mutated together with the 1-slot wakeup channel
+    /// under this mutex so bursts, full channels, and mid-coalesce cancellation lose no path.
+    pending_changes: Arc<Mutex<PendingChanges>>,
     watched: BTreeMap<PathBuf, (u64, u64)>,
+    last_targets: Vec<(String, Option<PathBuf>)>,
+    last_links: BTreeSet<PathBuf>,
+    armed: bool,
     guard: StateGuard,
     changed: mpsc::Receiver<()>,
     pending: bool,
@@ -33,47 +90,57 @@ impl FileWatch {
                 "watch between 1 and {MAX_FILE_WATCH_PATHS} paths per client"
             ));
         }
-        let requested = paths
-            .iter()
-            .map(|path| {
-                let path = Machine::absolute(path)?;
-                guard.check(&path)?;
-                // Registration refuses a path that does not exist, just as the file read does.
-                path.canonicalize()
-                    .map_err(|e| format!("cannot watch {}: {e}", path.display()))?;
-                Ok(path)
-            })
-            .collect::<Result<BTreeSet<_>, String>>()?;
-        let interests = Arc::new(Mutex::new(BTreeSet::<PathBuf>::new()));
-        let callback_interests = Arc::clone(&interests);
+        let mut seen_raw = BTreeSet::new();
+        let mut requested = Vec::with_capacity(paths.len());
+        for raw in paths {
+            let abs = Machine::absolute(raw)?;
+            guard.check(&abs)?;
+            // Registration refuses a path that does not exist, just as the file read does.
+            abs.canonicalize()
+                .map_err(|e| format!("cannot watch {}: {e}", abs.display()))?;
+            if seen_raw.insert(raw.clone()) {
+                requested.push(RequestedEntry {
+                    raw: raw.clone(),
+                    abs,
+                });
+            }
+        }
+        let index = Arc::new(Mutex::new(WatchIndex::default()));
+        let pending_changes = Arc::new(Mutex::new(PendingChanges::default()));
+        let callback_index = Arc::clone(&index);
+        let callback_pending = Arc::clone(&pending_changes);
         let (tx, changed) = mpsc::channel(1);
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            let relevant = match event {
-                Ok(event) if matches!(event.kind, EventKind::Access(_)) => false,
-                Ok(event) => {
-                    event.need_rescan()
-                        || event.paths.iter().any(|path| {
-                            let interests = callback_interests.lock().expect("watch interests");
-                            interests.iter().any(|interest| {
-                                path == interest
-                                    || interest.starts_with(path)
-                                    || path.parent() == Some(interest.as_path())
-                            })
-                        })
-                }
-                // Overflow/backend errors require a resync of every interest, never a partial view.
-                Err(_) => true,
+            let effect = {
+                let guard = callback_index.lock().expect("watch index");
+                classify_event(event, &guard)
             };
-            if relevant {
-                let _ = tx.try_send(());
+            match effect {
+                EventEffect::Ignore => {}
+                EventEffect::Resync => {
+                    let mut pending = callback_pending.lock().expect("watch pending");
+                    pending.resync = true;
+                    let _ = tx.try_send(());
+                }
+                EventEffect::Paths(matched) => {
+                    let mut pending = callback_pending.lock().expect("watch pending");
+                    if !pending.resync {
+                        pending.paths.extend(matched);
+                    }
+                    let _ = tx.try_send(());
+                }
             }
         })
         .map_err(|e| format!("native filesystem notifications are unavailable: {e}"))?;
         let mut watch = Self {
             watcher,
             requested,
-            interests,
+            index,
+            pending_changes,
             watched: BTreeMap::new(),
+            last_targets: Vec::new(),
+            last_links: BTreeSet::new(),
+            armed: false,
             guard,
             changed,
             pending: false,
@@ -84,55 +151,112 @@ impl FileWatch {
 
     /// Resolves every requested path again and watches the directories that can change what
     /// it reads: its target, every existing ancestor of the path and of the target, and the
-    /// directory holding each link on the way. The ancestors stay watched when an editor
-    /// replaces a file, a link is repointed or a directory is removed, renamed or recreated.
-    fn rearm(&mut self) -> Result<(), String> {
-        let mut interests = self.requested.clone();
+    /// directory holding each link on the way. Returns true when any structural target, link,
+    /// or watched directory identity changed since the previous arm (forcing a full resync).
+    fn rearm(&mut self) -> Result<bool, String> {
+        let mut index = WatchIndex::default();
         let mut directories = BTreeSet::new();
-        for path in &self.requested {
-            self.guard.check(path)?;
-            directories.extend(existing_ancestors(path));
+        let mut resolved_targets = Vec::with_capacity(self.requested.len());
+        for entry in &self.requested {
+            self.guard.check(&entry.abs)?;
+            directories.extend(existing_ancestors(&entry.abs));
             // The links themselves are interests too: repointing one raises its event in the
             // directory that holds it, and that event must rearm the watch.
-            for link in traversed_links(path) {
-                directories.extend(link.parent().map(std::path::Path::to_path_buf));
-                interests.insert(link);
+            for link in traversed_links(&entry.abs) {
+                directories.extend(link.parent().map(Path::to_path_buf));
+                index.links.insert(link);
             }
             // A path that is gone, or a link whose target is gone, keeps its parent watched.
-            if let Ok(target) = path.canonicalize() {
-                self.guard.check(&target)?;
-                if target.is_dir() {
-                    directories.insert(target.clone());
+            let target = match entry.abs.canonicalize() {
+                Ok(target) => {
+                    self.guard.check(&target)?;
+                    if target.is_dir() {
+                        directories.insert(target.clone());
+                    }
+                    directories.extend(existing_ancestors(&target));
+                    Some(target)
                 }
-                directories.extend(existing_ancestors(&target));
-                interests.insert(target);
+                Err(_) => None,
+            };
+            let is_dir = target.as_deref().is_some_and(Path::is_dir);
+            resolved_targets.push((entry.raw.clone(), target.clone()));
+            let idx = index.entries.len();
+            index.entries.push(ResolvedEntry {
+                raw: entry.raw.clone(),
+                abs: entry.abs.clone(),
+                target: target.clone(),
+                is_dir,
+            });
+            index
+                .by_interest
+                .entry(entry.abs.clone())
+                .or_default()
+                .push(idx);
+            if is_dir {
+                index.dir_interests.insert(entry.abs.clone());
+                index
+                    .dir_by_path
+                    .entry(entry.abs.clone())
+                    .or_default()
+                    .push(idx);
+            }
+            if let Some(target) = target {
+                if target != entry.abs {
+                    index
+                        .by_interest
+                        .entry(target.clone())
+                        .or_default()
+                        .push(idx);
+                }
+                if is_dir {
+                    index.dir_interests.insert(target.clone());
+                    if target != entry.abs {
+                        index.dir_by_path.entry(target).or_default().push(idx);
+                    }
+                }
             }
         }
-        *self.interests.lock().expect("watch interests") = interests;
-        self.watched.retain(|path, _| {
-            if directories.contains(path) {
-                true
-            } else {
+
+        let mut structural_change = false;
+        if self.armed && (resolved_targets != self.last_targets || index.links != self.last_links) {
+            structural_change = true;
+        }
+        self.last_targets = resolved_targets;
+        self.last_links = index.links.clone();
+        *self.index.lock().expect("watch index") = index;
+
+        let mut new_watched = BTreeMap::new();
+        for (path, identity) in &self.watched {
+            if !directories.contains(path) {
                 let _ = self.watcher.unwatch(path);
-                false
+                if self.armed {
+                    structural_change = true;
+                }
+            } else {
+                new_watched.insert(path.clone(), *identity);
             }
-        });
+        }
         for directory in directories {
             self.guard.check(&directory)?;
             let metadata = std::fs::metadata(&directory).map_err(|e| e.to_string())?;
             let identity = (metadata.dev(), metadata.ino());
-            if self.watched.get(&directory) == Some(&identity) {
+            if new_watched.get(&directory) == Some(&identity) {
                 continue;
+            }
+            if self.armed {
+                structural_change = true;
             }
             self.watcher
                 .watch(&directory, RecursiveMode::NonRecursive)
                 .map_err(|e| format!("cannot watch {}: {e}", directory.display()))?;
-            self.watched.insert(directory, identity);
+            new_watched.insert(directory, identity);
         }
-        Ok(())
+        self.watched = new_watched;
+        self.armed = true;
+        Ok(structural_change)
     }
 
-    pub async fn changed(&mut self) -> Result<(), String> {
+    pub async fn changed(&mut self) -> Result<FileWatchBatch, String> {
         if !self.pending {
             self.changed
                 .recv()
@@ -142,19 +266,130 @@ impl FileWatch {
             // coalescing, so cancellation cannot consume and lose an event.
             self.pending = true;
         }
-        // A fixed window bounds latency even when writes never stop. A one-slot inbox
-        // bounds memory and turns an arbitrary burst into one complete invalidation.
+        // A fixed window bounds latency even when writes never stop. Draining the 1-slot
+        // channel and pending set under the same mutex as the callback ensures no path or
+        // wakeup can be lost between coalescing windows.
         tokio::time::sleep(COALESCE).await;
-        while self.changed.try_recv().is_ok() {}
+        let (resync, paths) = {
+            let mut pending = self.pending_changes.lock().expect("watch pending");
+            while self.changed.try_recv().is_ok() {}
+            let resync = pending.resync;
+            let paths = std::mem::take(&mut pending.paths);
+            pending.resync = false;
+            (resync, paths)
+        };
         self.pending = false;
-        self.rearm()
+        let structural_change = self.rearm()?;
+        if resync || structural_change || paths.is_empty() {
+            Ok(FileWatchBatch::Resync)
+        } else {
+            Ok(FileWatchBatch::Paths(paths.into_iter().collect()))
+        }
+    }
+}
+
+fn add_watched_dirs(index: &WatchIndex, dir: &Path, matched: &mut Vec<String>) {
+    if let Some(indices) = index.dir_by_path.get(dir) {
+        for &idx in indices {
+            matched.push(index.entries[idx].raw.clone());
+        }
+    }
+}
+
+fn add_parent_dirs(index: &WatchIndex, entry: &ResolvedEntry, matched: &mut Vec<String>) {
+    let mut parent_paths: Vec<&Path> = Vec::with_capacity(2);
+    if let Some(parent) = entry.abs.parent() {
+        parent_paths.push(parent);
+    }
+    if let Some(parent) = entry.target.as_deref().and_then(Path::parent) {
+        if !parent_paths.contains(&parent) {
+            parent_paths.push(parent);
+        }
+    }
+    for parent in parent_paths {
+        add_watched_dirs(index, parent, matched);
+    }
+}
+
+fn classify_event(event: notify::Result<notify::Event>, index: &WatchIndex) -> EventEffect {
+    let event = match event {
+        Ok(event) if matches!(event.kind, EventKind::Access(_)) => return EventEffect::Ignore,
+        Ok(event) => event,
+        // Overflow/backend errors require a resync of every interest, never a partial view.
+        Err(_) => return EventEffect::Resync,
+    };
+    if event.need_rescan() || event.paths.is_empty() {
+        return EventEffect::Resync;
+    }
+    // Creating, removing, or renaming an entry inside a directory updates that directory's
+    // own mtime, which appears in the listing of the directory above it; Linux emits no
+    // separate notification on the parent directory for that mtime update.
+    let changes_dir_mtime = matches!(
+        event.kind,
+        EventKind::Create(_)
+            | EventKind::Remove(_)
+            | EventKind::Modify(ModifyKind::Name(_))
+            | EventKind::Any
+            | EventKind::Other
+    );
+    let mut matched = Vec::new();
+    for path in &event.paths {
+        if index.links.contains(path) {
+            return EventEffect::Resync;
+        }
+        // Even if the intermediate directory (`path.parent()`) is not watched itself
+        // (e.g. an open file `/a/b/f` and ancestor `/a` are watched while `/a/b` is folded),
+        // an entry change inside `/a/b` updates `/a/b`'s mtime in `/a`'s listing.
+        if changes_dir_mtime {
+            if let Some(grandparent) = path.parent().and_then(Path::parent) {
+                add_watched_dirs(index, grandparent, &mut matched);
+            }
+        }
+        for (interest, indices) in &index.by_interest {
+            if path == interest {
+                if index.dir_interests.contains(interest)
+                    && matches!(
+                        event.kind,
+                        EventKind::Create(_)
+                            | EventKind::Remove(_)
+                            | EventKind::Modify(ModifyKind::Name(_))
+                    )
+                {
+                    return EventEffect::Resync;
+                }
+                for &idx in indices {
+                    let entry = &index.entries[idx];
+                    matched.push(entry.raw.clone());
+                    if changes_dir_mtime && !entry.is_dir {
+                        if let Some(grandparent) = entry.abs.parent().and_then(Path::parent) {
+                            add_watched_dirs(index, grandparent, &mut matched);
+                        }
+                    }
+                }
+            } else if interest.starts_with(path) {
+                return EventEffect::Resync;
+            } else if path.parent() == Some(interest.as_path()) {
+                for &idx in indices {
+                    let entry = &index.entries[idx];
+                    matched.push(entry.raw.clone());
+                    if changes_dir_mtime && entry.is_dir {
+                        add_parent_dirs(index, entry, &mut matched);
+                    }
+                }
+            }
+        }
+    }
+    if matched.is_empty() {
+        EventEffect::Ignore
+    } else {
+        EventEffect::Paths(matched)
     }
 }
 
 /// The links on the way to `path`, whatever their depth and including those reached through
 /// another link: repointing one of them changes what the path reads without any event in the
 /// directories watched below it.
-fn traversed_links(path: &std::path::Path) -> BTreeSet<PathBuf> {
+fn traversed_links(path: &Path) -> BTreeSet<PathBuf> {
     // The longest chain the system itself follows (`MAXSYMLINKS`).
     const MAX_LINKS: usize = 40;
     let mut links = BTreeSet::new();
@@ -165,15 +400,15 @@ fn traversed_links(path: &std::path::Path) -> BTreeSet<PathBuf> {
         .collect();
     let mut followed = 0;
     while let Some(part) = pending.pop_front() {
-        if part == std::path::Path::new("/") {
+        if part == Path::new("/") {
             resolved = part;
             continue;
         }
-        if part == std::path::Path::new("..") {
+        if part == Path::new("..") {
             resolved.pop();
             continue;
         }
-        if part == std::path::Path::new(".") {
+        if part == Path::new(".") {
             continue;
         }
         let next = resolved.join(&part);
@@ -201,11 +436,11 @@ fn traversed_links(path: &std::path::Path) -> BTreeSet<PathBuf> {
 
 /// Renaming a directory is reported only in the directory that holds it, so every ancestor
 /// is watched, not just the nearest: that is how a moved tree and its recreation are noticed.
-fn existing_ancestors(path: &std::path::Path) -> impl Iterator<Item = PathBuf> + '_ {
+fn existing_ancestors(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     path.ancestors()
         .skip(1)
         .filter(|parent| parent.is_dir())
-        .map(std::path::Path::to_path_buf)
+        .map(Path::to_path_buf)
 }
 
 #[cfg(test)]
@@ -219,11 +454,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("note");
         std::fs::write(&file, "before").unwrap();
-        let mut watch = FileWatch::new(
-            &[dir.display().to_string(), file.display().to_string()],
-            StateGuard::default(),
-        )
-        .unwrap();
+        let dir_str = dir.display().to_string();
+        let file_str = file.display().to_string();
+        let mut watch =
+            FileWatch::new(&[dir_str.clone(), file_str.clone()], StateGuard::default()).unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(60), watch.changed())
                 .await
@@ -236,32 +470,304 @@ mod tests {
                 .is_err()
         );
         std::fs::rename(dir.join("swap"), &file).unwrap();
-        tokio::time::timeout(Duration::from_millis(200), watch.changed())
+        let batch = tokio::time::timeout(Duration::from_millis(200), watch.changed())
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(batch, FileWatchBatch::Paths(vec![dir_str, file_str]));
         assert!(
             tokio::time::timeout(Duration::from_millis(60), watch.changed())
                 .await
                 .is_err()
         );
         std::fs::remove_dir_all(&dir).unwrap();
-        tokio::time::timeout(Duration::from_millis(200), watch.changed())
+        let removed = tokio::time::timeout(Duration::from_millis(200), watch.changed())
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(removed, FileWatchBatch::Resync);
         std::fs::create_dir(&dir).unwrap();
-        tokio::time::timeout(Duration::from_millis(200), watch.changed())
+        let recreated = tokio::time::timeout(Duration::from_millis(200), watch.changed())
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(recreated, FileWatchBatch::Resync);
         std::fs::write(&file, "recreated").unwrap();
-        tokio::time::timeout(Duration::from_millis(200), watch.changed())
+        let restored = tokio::time::timeout(Duration::from_millis(200), watch.changed())
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(restored, FileWatchBatch::Resync);
         drop(watch);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_watch_reports_changed_folder_and_parent_on_entry_change_but_only_folder_on_rewrite(
+    ) {
+        let root = std::env::temp_dir().join(format!("files-watch-{}", rand::random::<u64>()));
+        let a = root.join("a");
+        let b = a.join("b");
+        let c = b.join("c");
+        std::fs::create_dir_all(&c).unwrap();
+        let existing = b.join("existing.txt");
+        std::fs::write(&existing, "v0").unwrap();
+
+        let (a_s, b_s, c_s) = (
+            a.display().to_string(),
+            b.display().to_string(),
+            c.display().to_string(),
+        );
+        let mut watch = FileWatch::new(
+            &[a_s.clone(), b_s.clone(), c_s.clone()],
+            StateGuard::default(),
+        )
+        .unwrap();
+
+        // Wait a tick so b's mtime advances cleanly on create.
+        let mtime_before = std::fs::metadata(&b).unwrap().modified().unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // Creating a new file in /a/b updates /a/b's mtime shown in /a: both /a and /a/b must be named, never /a/b/c.
+        let created_file = b.join("new.txt");
+        std::fs::write(&created_file, "hello").unwrap();
+        let mtime_after = std::fs::metadata(&b).unwrap().modified().unwrap();
+        assert!(
+            mtime_after >= mtime_before,
+            "creating a file inside /a/b updates /a/b mtime"
+        );
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("create event")
+            .unwrap();
+        assert_eq!(
+            batch,
+            FileWatchBatch::Paths(vec![a_s.clone(), b_s.clone()]),
+            "new file in /a/b notifies /a/b and parent /a, not /a/b/c"
+        );
+
+        // Rewriting an existing file in /a/b in place does not change /a/b's mtime: only /a/b is named.
+        std::fs::write(&existing, "v1-updated").unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("rewrite event")
+            .unwrap();
+        assert_eq!(
+            batch,
+            FileWatchBatch::Paths(vec![b_s.clone()]),
+            "rewriting an existing file in /a/b notifies only /a/b, not /a or /a/b/c"
+        );
+
+        // Renaming a file inside /a/b notifies /a/b and parent /a.
+        let renamed_file = b.join("renamed.txt");
+        std::fs::rename(&created_file, &renamed_file).unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("rename event")
+            .unwrap();
+        assert_eq!(
+            batch,
+            FileWatchBatch::Paths(vec![a_s.clone(), b_s.clone()]),
+            "renaming inside /a/b notifies /a/b and parent /a"
+        );
+
+        // Removing a file inside /a/b notifies /a/b and parent /a.
+        std::fs::remove_file(&renamed_file).unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("remove event")
+            .unwrap();
+        assert_eq!(
+            batch,
+            FileWatchBatch::Paths(vec![a_s.clone(), b_s.clone()]),
+            "removing inside /a/b notifies /a/b and parent /a"
+        );
+
+        // Creating a file in upper folder /a does not notify /a/b or /a/b/c.
+        std::fs::write(a.join("top.txt"), "top").unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("upper create event")
+            .unwrap();
+        assert_eq!(
+            batch,
+            FileWatchBatch::Paths(vec![a_s.clone()]),
+            "creating in /a notifies only /a (root is not watched)"
+        );
+
+        // Multiple changes across /a and /a/b/c inside the coalesce window + mid-coalesce cancellation lose no path.
+        std::fs::write(a.join("top.txt"), "top-v2").unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), watch.changed())
+                .await
+                .is_err(),
+            "cancel mid-coalesce"
+        );
+        std::fs::write(c.join("deep.txt"), "deep").unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("coalesced after cancel")
+            .unwrap();
+        assert_eq!(
+            batch,
+            FileWatchBatch::Paths(vec![a_s, b_s, c_s]),
+            "both /a rewrite and /a/b/c create (plus parent /a/b) are retained across cancel"
+        );
+
+        drop(watch);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_watch_preserves_trailing_slash_and_symlink_parent_mtime() {
+        let root = std::env::temp_dir().join(format!("files-watch-{}", rand::random::<u64>()));
+        let target_a = root.join("releases/a");
+        let links = root.join("links");
+        std::fs::create_dir_all(&target_a).unwrap();
+        std::fs::create_dir_all(&links).unwrap();
+        let existing = target_a.join("note.txt");
+        std::fs::write(&existing, "v0").unwrap();
+        let current = links.join("current");
+        std::os::unix::fs::symlink(&target_a, &current).unwrap();
+
+        let links_with_slash = format!("{}/", links.display());
+        let current_raw = current.display().to_string();
+        let mut watch = FileWatch::new(
+            &[links_with_slash.clone(), current_raw.clone()],
+            StateGuard::default(),
+        )
+        .unwrap();
+
+        // Creating a file inside the symlinked folder notifies both the symlink path and its parent folder verbatim.
+        std::fs::write(target_a.join("added.txt"), "1").unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("symlink create event")
+            .unwrap();
+        match batch {
+            FileWatchBatch::Paths(paths) => {
+                let got: BTreeSet<String> = paths.into_iter().collect();
+                let expected: BTreeSet<String> = [current_raw.clone(), links_with_slash.clone()]
+                    .into_iter()
+                    .collect();
+                assert_eq!(
+                    got, expected,
+                    "create inside symlinked folder notifies both link path and watched parent with exact requested strings"
+                );
+            }
+            other => panic!("expected Paths batch, got {other:?}"),
+        }
+
+        // Rewriting an existing file inside the symlinked folder notifies only the symlink path verbatim.
+        std::fs::write(&existing, "v1").unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("symlink rewrite event")
+            .unwrap();
+        assert_eq!(
+            batch,
+            FileWatchBatch::Paths(vec![current_raw]),
+            "in-place rewrite inside symlinked folder notifies only the symlink path"
+        );
+
+        drop(watch);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_watch_notifies_grandparent_dir_when_open_file_is_replaced_in_unwatched_subfolder(
+    ) {
+        let root = std::env::temp_dir().join(format!("files-watch-{}", rand::random::<u64>()));
+        let a = root.join("a");
+        let b = a.join("b");
+        let other = root.join("other");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let file = b.join("f.txt");
+        std::fs::write(&file, "v0").unwrap();
+
+        let (a_s, file_s, other_s) = (
+            a.display().to_string(),
+            file.display().to_string(),
+            other.display().to_string(),
+        );
+        // Watch /a, /other, and open file /a/b/f.txt — NOT the intermediate folder /a/b.
+        let mut watch = FileWatch::new(
+            &[a_s.clone(), file_s.clone(), other_s],
+            StateGuard::default(),
+        )
+        .unwrap();
+
+        // Atomic replacement of f.txt changes /a/b's mtime in /a's listing, so both /a and /a/b/f.txt must be named (not /other).
+        let swap = b.join("f.txt.swap");
+        std::fs::write(&swap, "v1").unwrap();
+        std::fs::rename(&swap, &file).unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("atomic replace event")
+            .unwrap();
+        match batch {
+            FileWatchBatch::Paths(paths) => {
+                let got: BTreeSet<String> = paths.into_iter().collect();
+                let expected: BTreeSet<String> = [a_s, file_s.clone()].into_iter().collect();
+                assert_eq!(
+                    got, expected,
+                    "replacing /a/b/f.txt notifies both /a/b/f.txt and ancestor /a even when /a/b is not watched"
+                );
+            }
+            other => panic!("expected Paths batch, got {other:?}"),
+        }
+
+        // In-place rewrite of f.txt does not change /a/b's mtime, so only /a/b/f.txt is named.
+        std::fs::write(&file, "v2").unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("in-place rewrite event")
+            .unwrap();
+        assert_eq!(
+            batch,
+            FileWatchBatch::Paths(vec![file_s]),
+            "in-place rewrite of /a/b/f.txt notifies only the file, not /a or /other"
+        );
+
+        drop(watch);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn classify_event_preserves_tilde_raw_path_and_forces_resync_on_rescan_or_error() {
+        let mut index = WatchIndex::default();
+        let abs = PathBuf::from("/home/me/work");
+        index.entries.push(ResolvedEntry {
+            raw: "~/work".into(),
+            abs: abs.clone(),
+            target: Some(abs.clone()),
+            is_dir: true,
+        });
+        index.by_interest.insert(abs.clone(), vec![0]);
+        index.dir_by_path.insert(abs.clone(), vec![0]);
+        index.dir_interests.insert(abs.clone());
+
+        let event = notify::Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )))
+        .add_path(abs.join("note.txt"));
+        match classify_event(Ok(event), &index) {
+            EventEffect::Paths(paths) => assert_eq!(paths, vec!["~/work"]),
+            _ => panic!("expected verbatim ~/work path"),
+        }
+
+        let rescan = notify::Event::new(EventKind::Create(notify::event::CreateKind::File))
+            .add_path(abs.join("note.txt"))
+            .set_flag(notify::event::Flag::Rescan);
+        assert!(matches!(
+            classify_event(Ok(rescan), &index),
+            EventEffect::Resync
+        ));
+        assert!(matches!(
+            classify_event(Err(notify::Error::generic("overflow")), &index),
+            EventEffect::Resync
+        ));
     }
 
     #[tokio::test]
@@ -282,15 +788,20 @@ mod tests {
         let next = links.join("current.next");
         std::os::unix::fs::symlink(&b, &next).unwrap();
         std::fs::rename(&next, &current).unwrap();
-        tokio::time::timeout(Duration::from_millis(500), watch.changed())
+        let repoint = tokio::time::timeout(Duration::from_millis(500), watch.changed())
             .await
             .expect("repointing the link invalidates the listing")
             .unwrap();
+        assert_eq!(repoint, FileWatchBatch::Resync);
         std::fs::write(b.join("new"), "after").unwrap();
-        tokio::time::timeout(Duration::from_millis(500), watch.changed())
+        let after = tokio::time::timeout(Duration::from_millis(500), watch.changed())
             .await
             .expect("a change in the new target invalidates the listing")
             .unwrap();
+        assert_eq!(
+            after,
+            FileWatchBatch::Paths(vec![current.display().to_string()])
+        );
         std::fs::write(a.join("old"), "ignored").unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(100), watch.changed())
@@ -324,10 +835,11 @@ mod tests {
         let next = links.join("current.next");
         std::os::unix::fs::symlink(&b, &next).unwrap();
         std::fs::rename(&next, &current).unwrap();
-        tokio::time::timeout(Duration::from_millis(500), watch.changed())
+        let repoint = tokio::time::timeout(Duration::from_millis(500), watch.changed())
             .await
             .expect("repointing the link above the file invalidates it")
             .unwrap();
+        assert_eq!(repoint, FileWatchBatch::Resync);
         std::fs::write(b.join("note"), "after").unwrap();
         tokio::time::timeout(Duration::from_millis(500), watch.changed())
             .await
@@ -368,10 +880,11 @@ mod tests {
         let next = aliases.join("selected.next");
         std::os::unix::fs::symlink(&b, &next).unwrap();
         std::fs::rename(&next, &selected).unwrap();
-        tokio::time::timeout(Duration::from_millis(500), watch.changed())
+        let repoint = tokio::time::timeout(Duration::from_millis(500), watch.changed())
             .await
             .expect("repointing the middle link invalidates the file")
             .unwrap();
+        assert_eq!(repoint, FileWatchBatch::Resync);
         std::fs::write(b.join("note"), "after").unwrap();
         tokio::time::timeout(Duration::from_millis(500), watch.changed())
             .await
@@ -400,16 +913,18 @@ mod tests {
         )
         .unwrap();
         std::fs::rename(&app, &old).unwrap();
-        tokio::time::timeout(Duration::from_millis(500), watch.changed())
+        let renamed = tokio::time::timeout(Duration::from_millis(500), watch.changed())
             .await
             .expect("renaming an ancestor invalidates the file")
             .unwrap();
+        assert_eq!(renamed, FileWatchBatch::Resync);
         std::fs::create_dir_all(app.join("src")).unwrap();
         std::fs::write(app.join("src/note"), "recreated").unwrap();
-        tokio::time::timeout(Duration::from_millis(500), watch.changed())
+        let recreated = tokio::time::timeout(Duration::from_millis(500), watch.changed())
             .await
             .expect("recreating the tree invalidates the file")
             .unwrap();
+        assert_eq!(recreated, FileWatchBatch::Resync);
         while tokio::time::timeout(Duration::from_millis(60), watch.changed())
             .await
             .is_ok()

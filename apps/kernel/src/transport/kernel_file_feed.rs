@@ -1,6 +1,6 @@
 //! Native filesystem interests on the ordinary kernel resource subscription.
 use crate::local::{KernelFileWatchParams, KernelResourceWatch};
-use crate::machine_files::FileWatch;
+use crate::machine_files::{FileWatch, FileWatchBatch};
 use crate::runtime::command::{KernelCaller, KernelCommandSource};
 use crate::runtime::router::CommandRouter;
 use crate::transport::kernel_protocol::{KernelEvent, KernelResourceChange};
@@ -51,30 +51,45 @@ pub(super) async fn start(
     };
     let params = watch.params.clone();
     let epoch = format!("{:032x}", rand::random::<u128>());
-    let event = move |sequence: u64, error: Option<String>| KernelEvent::KernelResourceChanged {
-        resource: "file_changes".into(),
-        params: params.clone(),
-        revision: format!("{epoch}:{sequence}"),
-        body: KernelResourceChange::Snapshot {
-            data: serde_json::json!({"resync":true,"error":error}),
-        },
+    let event = move |sequence: u64, batch: &FileWatchBatch, error: Option<String>| {
+        let data = match (batch, &error) {
+            (FileWatchBatch::Paths(paths), None) if !paths.is_empty() => {
+                serde_json::json!({"resync":false,"paths":paths,"error":null})
+            }
+            _ => serde_json::json!({"resync":true,"error":error}),
+        };
+        KernelEvent::KernelResourceChanged {
+            resource: "file_changes".into(),
+            params: params.clone(),
+            revision: format!("{epoch}:{sequence}"),
+            body: KernelResourceChange::Snapshot { data },
+        }
     };
     // Register before acknowledging and invalidating, so writes racing the first read
     // are queued behind it. A new epoch resyncs changes made while disconnected.
-    let initial = event(0, None);
+    let initial = event(0, &FileWatchBatch::Resync, None);
     let task = tokio::spawn(async move {
         let mut sequence = 0u64;
         loop {
             let changed = match &mut source {
                 Source::Local(native) => native.changed().await,
-                Source::Remote(remote) => remote.changes.changed().await.map_err(|e| e.to_string()),
+                Source::Remote(remote) => remote
+                    .changes
+                    .changed()
+                    .await
+                    .map(|()| FileWatchBatch::Resync)
+                    .map_err(|e| e.to_string()),
             };
             sequence = sequence.wrapping_add(1);
+            let (batch, error) = match changed {
+                Ok(batch) => (batch, None),
+                Err(err) => (FileWatchBatch::Resync, Some(err)),
+            };
             if events
-                .send(event(sequence, changed.as_ref().err().cloned()))
+                .send(event(sequence, &batch, error.clone()))
                 .await
                 .is_err()
-                || changed.is_err()
+                || error.is_some()
             {
                 return;
             }
