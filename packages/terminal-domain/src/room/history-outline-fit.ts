@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Loaded lazily when a Room opens or hits the relay reply ceiling so the cold
-// desktop entry bundle pays near-zero bytes for split-turn merging and older-kernel fallback.
+// desktop entry bundle pays near-zero bytes for split-turn merging and relay-ceiling error checks.
 import type {
   SessionHistoryOutlineAgent,
   SessionHistoryOutlineBlob,
@@ -23,12 +23,19 @@ function entryIndexOf(row: unknown): number | null {
   return typeof index === "number" && Number.isFinite(index) ? index : null
 }
 
+function entrySequenceEndOf(row: unknown): number | null {
+  if (!row || typeof row !== "object") return null
+  const end = (row as { readonly sequence_end?: unknown }).sequence_end
+  if (typeof end === "number" && Number.isFinite(end)) return end
+  return entryIndexOf(row)
+}
+
 function maxTurnSequence(turn: SessionHistoryOutlineTurn): number {
-  let max = entryIndexOf(turn.user_prompt) ?? -1
-  const summarySeq = entryIndexOf(turn.summary)
+  let max = entrySequenceEndOf(turn.user_prompt) ?? -1
+  const summarySeq = entrySequenceEndOf(turn.summary)
   if (summarySeq !== null && summarySeq > max) max = summarySeq
   for (const row of turn.entries ?? []) {
-    const seq = entryIndexOf(row)
+    const seq = entrySequenceEndOf(row)
     if (seq !== null && seq > max) max = seq
   }
   for (const blob of turn.blobs ?? []) {
@@ -120,7 +127,7 @@ export function mergeSplitTurn(
     ...earlier,
     ...newer,
     user_prompt: newer.user_prompt ?? earlier.user_prompt,
-    summary: newer.summary !== undefined ? newer.summary : earlier.summary,
+    summary: newer.summary ?? earlier.summary,
     entries: mergedEntries,
     blobs: mergedBlobs,
   }
@@ -152,20 +159,4 @@ export function mergeOutlineTurns(
     turns.set(turn.turn_id, mergeSplitTurn(existing, turn, older, splitCutoff))
   }
   return [...turns.values()].sort((a, b) => a.started_at_ms - b.started_at_ms || a.turn_id.localeCompare(b.turn_id))
-}
-
-/**
- * Executes a single outline or attach request and, if an older kernel refuses with
- * `reply_too_large`, retries once with the smaller request (never looping).
- */
-export async function sendWithSingleSmallerFallback<T>(
-  primary: () => Promise<T>,
-  smaller: () => Promise<T>,
-): Promise<T> {
-  try {
-    return await primary()
-  } catch (error) {
-    if (!isReplyTooLargeError(error)) throw error
-    return await smaller()
-  }
 }

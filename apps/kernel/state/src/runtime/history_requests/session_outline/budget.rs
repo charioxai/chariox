@@ -98,18 +98,26 @@ pub fn fit_outline_response_to_budget(
         budget_bytes,
         preferred_agent_id,
         allow_drop_agents,
+        false,
     )
 }
 
 /// Shrinks outline `agents` and room `notices` in place so the serialized
 /// `LocalDaemonResponse::SessionHistoryOutline` fits within `budget_bytes`.
 /// Normal rooms that already fit take a single zero-allocation counting pass.
+///
+/// When `preserve_joining_turn` is true (a live refresh requesting `>= 2` turns), Pass 1 keeps
+/// at least two turns per multi-turn agent and Pass 2a trims the older joining turn (`turns[0]`)
+/// down to its newest tail instead of dropping it, so clients stay contiguous with earlier turns
+/// already on screen. Only if the latest turn alone still exceeds the budget does Pass 2b drop
+/// the joining turn and split the newest turn.
 pub fn fit_outline_to_budget(
     agents: &mut Vec<SessionHistoryOutlineAgent>,
     notices: &mut Vec<SessionHistoryPageEntry>,
     budget_bytes: usize,
     preferred_agent_id: Option<&str>,
     allow_drop_agents: bool,
+    preserve_joining_turn: bool,
 ) -> Result<bool, DaemonError> {
     if outline_response_byte_len(agents, notices)? <= budget_bytes {
         return Ok(false);
@@ -126,79 +134,32 @@ pub fn fit_outline_to_budget(
     }
 
     // Pass 1: drop oldest turns from the largest multi-turn agent until within budget
-    // or every remaining agent holds at most one turn.
-    loop {
+    // or every remaining agent holds at most `min_turns` turns (`2` for live refreshes so
+    // the joining turn stays attached to what is already on screen).
+    let min_turns = if preserve_joining_turn { 2 } else { 1 };
+    drop_oldest_turns_down_to(agents, notices, budget_bytes, preferred_agent_id, min_turns)?;
+    if outline_response_byte_len(agents, notices)? <= budget_bytes {
+        return Ok(true);
+    }
+
+    // Pass 2a: on live refreshes, trim each oversized agent's joining turn (`turns[0]`) down to
+    // its newest tail while keeping the live newest turn (`turns[1]`) intact.
+    if preserve_joining_turn {
+        split_oversized_turns_at_len(agents, notices, budget_bytes, 2)?;
         if outline_response_byte_len(agents, notices)? <= budget_bytes {
             return Ok(true);
         }
-        let mut best: Option<(usize, bool, usize)> = None;
-        for (index, agent) in agents.iter().enumerate() {
-            if agent.turns.len() <= 1 {
-                continue;
-            }
-            let bytes = json_byte_len(agent)?;
-            let is_preferred = preferred_agent_id == Some(agent.agent_id.as_str());
-            let better = match best {
-                None => true,
-                Some((_, best_preferred, best_bytes)) => {
-                    (best_preferred && !is_preferred && bytes.saturating_mul(2) >= best_bytes)
-                        || (is_preferred == best_preferred && bytes > best_bytes)
-                        || (!is_preferred && bytes > best_bytes)
-                }
-            };
-            if better {
-                best = Some((index, is_preferred, bytes));
-            }
+        // Pass 2b: only if even minimal joining-turn tails still exceed the budget (i.e. the
+        // newest turn itself exceeds the ceiling) drop the joining turn so Pass 2 can split it.
+        drop_oldest_turns_down_to(agents, notices, budget_bytes, preferred_agent_id, 1)?;
+        if outline_response_byte_len(agents, notices)? <= budget_bytes {
+            return Ok(true);
         }
-        let Some((index, _, _)) = best else {
-            break;
-        };
-        let agent = &mut agents[index];
-        agent.turns.remove(0);
-        let oldest_prompt_seq = agent.turns[0].user_prompt.entry_index as u64;
-        agent.next_cursor = Some(SessionHistoryOutlineCursor {
-            before_sequence: oldest_prompt_seq,
-        });
-        agent.notices.clear();
-        agent.delta_cursor = None;
-        agent.turn_deltas = None;
     }
 
     // Pass 2: split any single turn that still pushes the reply over budget into its
     // newest piece, setting an intra-turn `next_cursor` so `pageOlder` fetches the rest.
-    let mut unsplittable = BTreeSet::new();
-    loop {
-        let total_bytes = outline_response_byte_len(agents, notices)?;
-        if total_bytes <= budget_bytes {
-            return Ok(true);
-        }
-        let mut best: Option<(usize, usize)> = None;
-        for (index, agent) in agents.iter().enumerate() {
-            if agent.turns.len() != 1 || unsplittable.contains(&index) {
-                continue;
-            }
-            let bytes = json_byte_len(agent)?;
-            if best.is_none_or(|(_, best_bytes)| bytes > best_bytes) {
-                best = Some((index, bytes));
-            }
-        }
-        let Some((index, agent_bytes)) = best else {
-            break;
-        };
-        let other_bytes = total_bytes.saturating_sub(agent_bytes);
-        let fair_share = (budget_bytes / agents.len().max(1))
-            .max(MIN_SPLIT_AGENT_TARGET_BYTES)
-            .min(budget_bytes);
-        let target_bytes = if other_bytes >= budget_bytes {
-            fair_share
-        } else {
-            budget_bytes.saturating_sub(other_bytes)
-        };
-        let shrunk = split_single_turn_to_budget(&mut agents[index], target_bytes)?;
-        if !shrunk {
-            unsplittable.insert(index);
-        }
-    }
+    split_oversized_turns_at_len(agents, notices, budget_bytes, 1)?;
 
     // Pass 3: extreme tight-budget fallback (e.g. `AttachSessionView` when `SessionState`
     // alone consumes almost the entire ceiling). Clear room notices first, then omit
@@ -246,12 +207,98 @@ struct TurnItem {
     byte_len: usize,
 }
 
-fn split_single_turn_to_budget(
+fn drop_oldest_turns_down_to(
+    agents: &mut [SessionHistoryOutlineAgent],
+    notices: &[SessionHistoryPageEntry],
+    budget_bytes: usize,
+    preferred_agent_id: Option<&str>,
+    min_turns: usize,
+) -> Result<(), DaemonError> {
+    loop {
+        if outline_response_byte_len(agents, notices)? <= budget_bytes {
+            return Ok(());
+        }
+        let mut best: Option<(usize, bool, usize)> = None;
+        for (index, agent) in agents.iter().enumerate() {
+            if agent.turns.len() <= min_turns {
+                continue;
+            }
+            let bytes = json_byte_len(agent)?;
+            let is_preferred = preferred_agent_id == Some(agent.agent_id.as_str());
+            let better = match best {
+                None => true,
+                Some((_, best_preferred, best_bytes)) => {
+                    (best_preferred && !is_preferred && bytes.saturating_mul(2) >= best_bytes)
+                        || (is_preferred == best_preferred && bytes > best_bytes)
+                        || (!is_preferred && bytes > best_bytes)
+                }
+            };
+            if better {
+                best = Some((index, is_preferred, bytes));
+            }
+        }
+        let Some((index, _, _)) = best else {
+            return Ok(());
+        };
+        let agent = &mut agents[index];
+        agent.turns.remove(0);
+        let oldest_prompt_seq = agent.turns[0].user_prompt.entry_index as u64;
+        agent.next_cursor = Some(SessionHistoryOutlineCursor {
+            before_sequence: oldest_prompt_seq,
+        });
+        agent.notices.clear();
+        agent.delta_cursor = None;
+        agent.turn_deltas = None;
+    }
+}
+
+fn split_oversized_turns_at_len(
+    agents: &mut [SessionHistoryOutlineAgent],
+    notices: &[SessionHistoryPageEntry],
+    budget_bytes: usize,
+    required_turn_len: usize,
+) -> Result<(), DaemonError> {
+    let mut unsplittable = BTreeSet::new();
+    loop {
+        let total_bytes = outline_response_byte_len(agents, notices)?;
+        if total_bytes <= budget_bytes {
+            return Ok(());
+        }
+        let mut best: Option<(usize, usize)> = None;
+        for (index, agent) in agents.iter().enumerate() {
+            if agent.turns.len() != required_turn_len || unsplittable.contains(&index) {
+                continue;
+            }
+            let bytes = json_byte_len(agent)?;
+            if best.is_none_or(|(_, best_bytes)| bytes > best_bytes) {
+                best = Some((index, bytes));
+            }
+        }
+        let Some((index, agent_bytes)) = best else {
+            return Ok(());
+        };
+        let other_bytes = total_bytes.saturating_sub(agent_bytes);
+        let fair_share = (budget_bytes / agents.len().max(1))
+            .max(MIN_SPLIT_AGENT_TARGET_BYTES)
+            .min(budget_bytes);
+        let target_bytes = if other_bytes >= budget_bytes {
+            fair_share
+        } else {
+            budget_bytes.saturating_sub(other_bytes)
+        };
+        let shrunk = split_oldest_turn_to_budget(&mut agents[index], target_bytes)?;
+        if !shrunk {
+            unsplittable.insert(index);
+        }
+    }
+}
+
+fn split_oldest_turn_to_budget(
     agent: &mut SessionHistoryOutlineAgent,
     target_bytes: usize,
 ) -> Result<bool, DaemonError> {
     let before_bytes = json_byte_len(agent)?;
-    if before_bytes <= target_bytes || agent.turns.len() != 1 {
+    if before_bytes <= target_bytes || agent.turns.is_empty() {
         return Ok(false);
     }
 
@@ -361,6 +408,12 @@ fn split_single_turn_to_budget(
         });
     }
 
+    // For a joining turn (when a newer turn follows it), the client already holds its summary;
+    // dropping an oversized summary preserves the join anchor while staying inside budget.
+    if agent.turns.len() > 1 && json_byte_len(agent)? > target_bytes {
+        agent.turns[0].summary = None;
+    }
+
     let after_bytes = json_byte_len(agent)?;
     Ok(after_bytes < before_bytes)
 }
@@ -414,9 +467,12 @@ fn measure_turn_shell_bytes(agent: &SessionHistoryOutlineAgent) -> Result<usize,
         summary: turn.summary.clone(),
         blobs: Vec::new(),
     };
+    let mut turns = Vec::with_capacity(agent.turns.len());
+    turns.push(shell_turn);
+    turns.extend(agent.turns[1..].iter().cloned());
     let shell_agent = SessionHistoryOutlineAgent {
         agent_id: agent.agent_id.clone(),
-        turns: vec![shell_turn],
+        turns,
         notices: Vec::new(),
         delta_cursor: None,
         turn_deltas: None,

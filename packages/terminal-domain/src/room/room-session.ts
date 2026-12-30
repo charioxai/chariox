@@ -528,9 +528,9 @@ export function startRoomSession(deps: {
       let failed = false
       let tooLarge = false
       // A long stripe can fill the relay reply with blobs alone. Its rows load their own content as needed.
-      void loadOutlineFit().then(fit => fit.sendWithSingleSmallerFallback(
-        () => active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, [id], 2, null, false), { timeoutMs: followedHistoryTimeoutMs }),
-        () => active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, [id], 1, null, false), { timeoutMs: followedHistoryTimeoutMs }),
+      void loadOutlineFit().then(() => active.send<Record<string, unknown>>(
+        getSessionHistoryOutlineRequest(deps.roomId, [id], 2, null, false),
+        { timeoutMs: followedHistoryTimeoutMs },
       )).then(response => {
         if (followedReads.get(id) !== read || !followed.has(id) || memberAgentIds.has(id)) return
         const outline = parseSessionHistoryOutlineResponse(response)
@@ -660,17 +660,13 @@ export function startRoomSession(deps: {
     for (const [event, raw] of waiting) if (current(epoch) && !applyEmbedded(raw, event)) void refresh()
   }
   const attachView = async (epoch: number) => {
-    const fit = await loadOutlineFit()
+    await loadOutlineFit()
     const active = link!
     for (const retired of retiredAttachments) await active.unwatchSession(deps.roomId, retired).catch(() => {})
     if (attachedBefore && await roomEnded(active, deps.roomId)) throw new RoomEnded()
     const interactionsAtRead = interactionRevision
     const readOrder = nextRoomStateReadOrder()
-    const attachRequest = (latestPromptCount: number) => ({ AttachSessionView: { session_id: deps.roomId, client_id: clientId, capability_level: "FullTerminal", preferred_agent_id: deps.preferredAgentId ?? null, latest_prompt_count: latestPromptCount } })
-    const response = await fit.sendWithSingleSmallerFallback(
-      () => active.send<Record<string, unknown>>(attachRequest(attachTurns)),
-      () => active.send<Record<string, unknown>>(attachRequest(1)),
-    )
+    const response = await active.send<Record<string, unknown>>({ AttachSessionView: { session_id: deps.roomId, client_id: clientId, capability_level: "FullTerminal", preferred_agent_id: deps.preferredAgentId ?? null, latest_prompt_count: attachTurns } })
     const payload = record(response.SessionViewAttached)
     const attachment = record(payload?.attachment)
     const id = text(attachment?.id)
@@ -884,14 +880,8 @@ export function startRoomSession(deps: {
               const cursor = latestOutlineBases.get(agentId)?.delta_cursor
               return cursor ? [[agentId, cursor]] : []
             }))
-            const fit = await loadOutlineFit()
-            const response = await fit.sendWithSingleSmallerFallback(
-              () => active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, asked, 2, null, false, afterSequence)),
-              () => {
-                for (const id of asked) latestOutlineBases.delete(id)
-                return active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, asked, 1, null, false, {}))
-              },
-            )
+            await loadOutlineFit()
+            const response = await active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, asked, 2, null, false, afterSequence))
             if (!current(epoch)) return
             merge(parseSessionHistoryOutlineResponse(response, latestOutlineBases), asked, false, true)
             // Scoped to the agents asked (every agent when it asked for all): a history read that succeeds ends only a history failure for
@@ -918,14 +908,13 @@ export function startRoomSession(deps: {
             if (reuseEarly && earlyResult.status === "fulfilled" && earlyResult.value !== null) {
               history = earlyResult.value
             } else {
-              const fit = await loadOutlineFit()
+              await loadOutlineFit()
               try {
                 if (reuseEarly && earlyResult.status === "rejected") throw earlyResult.reason
                 history = await active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, ids, 2, null, true, {}))
               } catch (error) {
                 if (!current(epoch) || endedRefusal(error) || isKernelAwayMessage(reason(error))) throw error
-                const count = fit.isReplyTooLargeError(error) ? 1 : 2
-                history = await active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, ids, count, null, false, {}))
+                history = await active.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, ids, 2, null, false, {}))
                 pageBlobs = true
               }
             }
@@ -1187,11 +1176,8 @@ export function startRoomSession(deps: {
     const epoch = generation
     updateTranscript(agentId, { paging: true, error: null })
     try {
-      const fit = await loadOutlineFit()
-      const response = await fit.sendWithSingleSmallerFallback(
-        () => link!.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, [agentId], 4, before.cursor, memberAgentIds.has(agentId))),
-        () => link!.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, [agentId], 1, before.cursor, false)),
-      )
+      await loadOutlineFit()
+      const response = await link!.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, [agentId], 4, before.cursor, memberAgentIds.has(agentId)))
       if (current(epoch)) merge(parseSessionHistoryOutlineResponse(response), [agentId], true)
     } catch (error) {
       if (current(epoch)) {

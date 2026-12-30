@@ -600,3 +600,256 @@ async fn row2615_prefetch_skips_reloading_an_answer_that_cannot_fit() {
         "prefetch should skip reading an oversized blob from disk"
     );
 }
+
+#[tokio::test]
+async fn row3127_live_refresh_after_very_long_turn_keeps_joining_turn_with_and_without_delta() {
+    let (_dir, store) = temp_store("row3127-live-refresh-very-long");
+    let padding = "x".repeat(420);
+    let mut seq = 1u64;
+
+    // Early turn (already on screen before the very long turn).
+    store
+        .append_many(&[
+            prompt_event("agent-1", "turn-early", seq, "early prompt"),
+            output_event("agent-1", "turn-early", seq + 1, "early-ans", "early reply"),
+        ])
+        .expect("append early turn");
+    seq += 2;
+
+    // Very long turn whose serialized outline alone exceeds the 768 KiB reply budget.
+    let long_prompt_seq = seq;
+    let mut long_batch = vec![prompt_event("agent-1", "turn-long", seq, "run huge turn")];
+    seq += 1;
+    for step in 0..1_200 {
+        let call_id = format!("long-call-{step:04}");
+        long_batch.push(tool_event(
+            "agent-1",
+            "turn-long",
+            seq,
+            &call_id,
+            "completed",
+            &padding,
+        ));
+        seq += 1;
+    }
+    let long_last_seq = seq;
+    long_batch.push(output_event(
+        "agent-1",
+        "turn-long",
+        seq,
+        "long-final",
+        "long turn done",
+    ));
+    seq += 1;
+    store.append_many(&long_batch).expect("append long turn");
+
+    // Capture the delta cursor as the client held it right after `turn-long` finished.
+    let before_next = execute_session_history_outline_request(
+        store.clone(),
+        GetSessionHistoryOutlineRequest {
+            session_id: "session-1".to_string(),
+            agent_ids: Some(vec!["agent-1".to_string()]),
+            latest_prompt_count: Some(2),
+            cursor: None,
+            after_sequence: Some(BTreeMap::new()),
+            include_prefetched_content: false,
+        },
+    )
+    .await
+    .expect("outline before next prompt succeeds");
+    let LocalDaemonResponse::SessionHistoryOutline {
+        agents: before_agents,
+        ..
+    } = before_next
+    else {
+        panic!("expected outline");
+    };
+    let delta_cursor = before_agents[0]
+        .delta_cursor
+        .clone()
+        .expect("delta cursor returned before next prompt");
+
+    // Person sends the next prompt right after the very long turn.
+    store
+        .append_many(&[
+            prompt_event("agent-1", "turn-next", seq, "next question"),
+            output_event("agent-1", "turn-next", seq + 1, "next-ans", "short answer"),
+        ])
+        .expect("append next turn");
+
+    // 1) Live refresh WITHOUT a delta cursor (e.g. first refresh after AttachSessionView or
+    // state+history refresh): must stay below 1 MiB AND keep turn-long's tail alongside turn-next
+    // so mergeTranscript keeps earlier turns on screen.
+    let no_delta = execute_session_history_outline_request(
+        store.clone(),
+        GetSessionHistoryOutlineRequest {
+            session_id: "session-1".to_string(),
+            agent_ids: Some(vec!["agent-1".to_string()]),
+            latest_prompt_count: Some(2),
+            cursor: None,
+            after_sequence: None,
+            include_prefetched_content: false,
+        },
+    )
+    .await
+    .expect("no-delta live refresh succeeds");
+    assert!(
+        serialized_len(&no_delta) <= RELAY_CEILING_BYTES,
+        "no-delta live refresh must fit under 1 MiB"
+    );
+    let LocalDaemonResponse::SessionHistoryOutline {
+        agents: no_delta_agents,
+        ..
+    } = no_delta
+    else {
+        panic!("expected outline");
+    };
+    let turn_ids: Vec<&str> = no_delta_agents[0]
+        .turns
+        .iter()
+        .map(|turn| turn.turn_id.as_str())
+        .collect();
+    assert_eq!(
+        turn_ids,
+        vec!["turn-long", "turn-next"],
+        "live refresh after a very long turn must keep the joining turn alongside the new turn"
+    );
+    let split_cursor = no_delta_agents[0]
+        .next_cursor
+        .as_ref()
+        .expect("trimmed joining turn must carry an intra-turn next_cursor");
+    assert!(
+        split_cursor.before_sequence > long_prompt_seq
+            && split_cursor.before_sequence <= long_last_seq,
+        "joining turn split cursor ({}) must fall inside turn-long ({long_prompt_seq}..={long_last_seq})",
+        split_cursor.before_sequence
+    );
+
+    // 2) Live refresh WITH the client's delta cursor: post-delta sizing compresses turn-long into
+    // retained indices so both turns stay in turn_deltas without dropping turn-long.
+    let mut cursors = BTreeMap::new();
+    cursors.insert("agent-1".to_string(), delta_cursor);
+    let with_delta = execute_session_history_outline_request(
+        store.clone(),
+        GetSessionHistoryOutlineRequest {
+            session_id: "session-1".to_string(),
+            agent_ids: Some(vec!["agent-1".to_string()]),
+            latest_prompt_count: Some(2),
+            cursor: None,
+            after_sequence: Some(cursors),
+            include_prefetched_content: false,
+        },
+    )
+    .await
+    .expect("delta live refresh succeeds");
+    assert!(
+        serialized_len(&with_delta) <= RELAY_CEILING_BYTES,
+        "delta live refresh must fit under 1 MiB"
+    );
+    let LocalDaemonResponse::SessionHistoryOutline {
+        agents: delta_agents,
+        ..
+    } = with_delta
+    else {
+        panic!("expected outline");
+    };
+    assert_eq!(
+        delta_agents[0].turn_deltas.as_ref().map(Vec::len),
+        Some(2),
+        "delta live refresh must preserve both turn-long and turn-next via turn_deltas"
+    );
+}
+
+#[tokio::test]
+async fn row3127_live_refresh_multi_agent_medium_long_turns_keep_joining_turn_for_every_agent() {
+    let (_dir, store) = temp_store("row3127-live-refresh-multi-agent");
+    let padding = "m".repeat(420);
+    let agent_ids: Vec<String> = (1..=4).map(|i| format!("agent-{i}")).collect();
+    let mut seq = 1u64;
+
+    // Each of 4 agents has an early turn, a ~260 KiB medium-long turn (total > 1 MiB across 4
+    // agents), and a new follow-up turn.
+    for agent_id in &agent_ids {
+        store
+            .append_many(&[
+                prompt_event(agent_id, &format!("{agent_id}-early"), seq, "early"),
+                output_event(agent_id, &format!("{agent_id}-early"), seq + 1, "e", "ok"),
+            ])
+            .expect("append early");
+        seq += 2;
+
+        let mut medium_batch = vec![prompt_event(
+            agent_id,
+            &format!("{agent_id}-medium"),
+            seq,
+            "medium work",
+        )];
+        seq += 1;
+        for step in 0..380 {
+            let call_id = format!("{agent_id}-call-{step:03}");
+            medium_batch.push(tool_event(
+                agent_id,
+                &format!("{agent_id}-medium"),
+                seq,
+                &call_id,
+                "completed",
+                &padding,
+            ));
+            seq += 1;
+        }
+        medium_batch.push(output_event(
+            agent_id,
+            &format!("{agent_id}-medium"),
+            seq,
+            "m-done",
+            "medium done",
+        ));
+        seq += 1;
+        store
+            .append_many(&medium_batch)
+            .expect("append medium turn");
+
+        store
+            .append_many(&[
+                prompt_event(agent_id, &format!("{agent_id}-next"), seq, "next"),
+                output_event(agent_id, &format!("{agent_id}-next"), seq + 1, "n", "ok"),
+            ])
+            .expect("append next");
+        seq += 2;
+    }
+
+    let response = execute_session_history_outline_request(
+        store.clone(),
+        GetSessionHistoryOutlineRequest {
+            session_id: "session-1".to_string(),
+            agent_ids: Some(agent_ids.clone()),
+            latest_prompt_count: Some(2),
+            cursor: None,
+            after_sequence: None,
+            include_prefetched_content: false,
+        },
+    )
+    .await
+    .expect("multi-agent live refresh succeeds");
+    let bytes = serialized_len(&response);
+    assert!(
+        bytes <= RELAY_CEILING_BYTES,
+        "multi-agent live refresh was {bytes} bytes (> {RELAY_CEILING_BYTES})"
+    );
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = response else {
+        panic!("expected outline");
+    };
+    assert_eq!(agents.len(), 4);
+    for agent in &agents {
+        let ids: Vec<&str> = agent.turns.iter().map(|t| t.turn_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                format!("{}-medium", agent.agent_id),
+                format!("{}-next", agent.agent_id),
+            ],
+            "agent {} lost its joining turn during multi-agent live refresh",
+            agent.agent_id
+        );
+    }
+}

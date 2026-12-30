@@ -82,16 +82,43 @@ pub async fn execute_scoped_session_history_outline_request(
         } else {
             Vec::new()
         };
-        // Fit the outline itself under the reply budget before computing delta cursors
-        // or prefetching blobs, so delta bases match the trimmed wire shape and
-        // prefetch only uses whatever headroom remains.
         let envelope_reserve = agents.len().saturating_mul(256);
+        let outline_budget = budget::OUTLINE_REPLY_BUDGET_BYTES.saturating_sub(envelope_reserve);
+        let preserve_joining_turn = request.cursor.is_none() && latest_prompt_count >= 2;
+        // When a live refresh carries delta cursors and the raw outline exceeds the reply budget,
+        // try delta encoding first: unchanged rows of a very long joining turn compress to small
+        // integer indices and usually fit without dropping or splitting anything.
+        if request.cursor.is_none() && !request.include_prefetched_content {
+            if let Some(cursors) = &request.after_sequence {
+                if !cursors.is_empty()
+                    && budget::outline_response_byte_len(&agents, &notices)? > outline_budget
+                {
+                    let mut delta_agents = agents.clone();
+                    for agent in &mut delta_agents {
+                        let agent_id = agent.agent_id.clone();
+                        delta::apply(&request.session_id, agent, cursors.get(&agent_id))?;
+                    }
+                    if budget::outline_response_byte_len(&delta_agents, &notices)?
+                        <= budget::OUTLINE_REPLY_BUDGET_BYTES
+                    {
+                        return Ok(LocalDaemonResponse::SessionHistoryOutline {
+                            agents: delta_agents,
+                            notices,
+                        });
+                    }
+                }
+            }
+        }
+        // Fit the outline itself under the reply budget before computing delta cursors
+        // or prefetching blobs, preserving each agent's joining turn on live refreshes
+        // so the pane never drops earlier turns on the next prompt.
         budget::fit_outline_to_budget(
             &mut agents,
             &mut notices,
-            budget::OUTLINE_REPLY_BUDGET_BYTES.saturating_sub(envelope_reserve),
+            outline_budget,
             None,
             false,
+            preserve_joining_turn,
         )?;
         if request.cursor.is_none() {
             if let Some(cursors) = &request.after_sequence {
