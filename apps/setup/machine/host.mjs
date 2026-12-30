@@ -11,8 +11,9 @@ import { command } from "./remote.mjs"
 
 const PROFILES = "/etc/apparmor.d", PROFILE = "chariox-bwrap"
 const RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
-// The Browser's files are the ones of the root installer; Setup carries them and lists nothing a second time.
+// The Browser's and Slices' files are the ones of the root installer; Setup carries them and lists nothing a second time.
 export const BROWSER_FILES = ["install-root.sh", "install-browser-dependencies.sh", "kernel-browser-chromium.lock.json", "chariox-app-bwrap.apparmor"]
+export const SLICE_FILES = ["install-root.sh", "provision-docker-admission-locks.py", "chariox-docker-admission-locks.service"]
 const SETUP_BROWSER = "/var/lib/chariox-local-install/setup-browser"
 const UNUSED = "No enrollment code was consumed."
 const fail = message => { throw new Error(message) }
@@ -33,7 +34,7 @@ export const attachment = (path, space) => `^${space}*(profile${space}+([^{]+${s
 
 // Every step an administrator must take, as one program behind one sudo, so sudo asks at most once.
 // "-" leaves a step out. Its exit codes start at 40: sudo itself ends with 1 when it refuses.
-// The Browser comes last and has its own code, 46: everything before it is done then, and Setup goes on.
+// Slices (47) and Browser (46, or 48 if both failed) come last: everything before them is done then, and Setup goes on.
 export const PREPARE = `
 umask 022
 PATH="$PATH:/usr/sbin:/usr/bin:/sbin:/bin" LC_ALL=C DEBIAN_FRONTEND=noninteractive
@@ -76,17 +77,39 @@ if [ "$bwrap" != - ]; then
   fi
 fi
 [ "$linger" = - ] || loginctl enable-linger "$linger" >&2 || exit 44
-[ "\${8:--}" != - ] || exit 0
-kit=$(mktemp -d) || exit 46
-trap 'rm -rf "$log" "$kit"' EXIT
-printf '%s' "$8" >"$kit/${BROWSER_FILES[0]}" && printf '%s' "$9" >"$kit/${BROWSER_FILES[1]}" &&
-  printf '%s' "\${10}" >"$kit/${BROWSER_FILES[2]}" && printf '%s' "\${11}" >"$kit/${BROWSER_FILES[3]}" || exit 46
-say "System packages for the Browser (about 110 MB on a new system)"
-run bash "$kit/${BROWSER_FILES[1]}" || exit 46
-exec 3>&2
-CHARIOX_INSTALL_PROGRESS=3 run bash "$kit/${BROWSER_FILES[0]}" install-browser || exit 46
-say "The Browser has what it needs."
-exit 0
+slice_failed=0 browser_failed=0
+kit= slice_kit=
+trap 'rm -rf "$log" "$kit" "$slice_kit"' EXIT
+if [ "\${12:--}" != - ]; then
+  slice_kit=$(mktemp -d) || slice_failed=1
+  if [ "$slice_failed" -eq 0 ]; then
+    printf '%s' "\${12}" >"$slice_kit/${SLICE_FILES[0]}" && printf '%s' "\${13}" >"$slice_kit/${SLICE_FILES[1]}" &&
+      printf '%s' "\${14}" >"$slice_kit/${SLICE_FILES[2]}" || slice_failed=1
+  fi
+  if [ "$slice_failed" -eq 0 ]; then
+    run bash "$slice_kit/${SLICE_FILES[0]}" install-slices || slice_failed=1
+  fi
+fi
+if [ "\${8:--}" != - ]; then
+  kit=$(mktemp -d) || browser_failed=1
+  if [ "$browser_failed" -eq 0 ]; then
+    printf '%s' "$8" >"$kit/${BROWSER_FILES[0]}" && printf '%s' "$9" >"$kit/${BROWSER_FILES[1]}" &&
+      printf '%s' "\${10}" >"$kit/${BROWSER_FILES[2]}" && printf '%s' "\${11}" >"$kit/${BROWSER_FILES[3]}" || browser_failed=1
+  fi
+  if [ "$browser_failed" -eq 0 ]; then
+    say "System packages for the Browser (about 110 MB on a new system)"
+    run bash "$kit/${BROWSER_FILES[1]}" || browser_failed=1
+  fi
+  if [ "$browser_failed" -eq 0 ]; then
+    exec 3>&2
+    CHARIOX_INSTALL_PROGRESS=3 run bash "$kit/${BROWSER_FILES[0]}" install-browser || browser_failed=1
+  fi
+  [ "$browser_failed" -eq 0 ] && say "The Browser has what it needs."
+fi
+[ "$browser_failed" -eq 0 ] && [ "$slice_failed" -eq 0 ] && exit 0
+[ "$browser_failed" -ne 0 ] && [ "$slice_failed" -ne 0 ] && exit 48
+[ "$browser_failed" -ne 0 ] && exit 46
+exit 47
 `
 // The profile and the Browser go with the last Chariox install of any user, and only while they are what Setup wrote.
 export const WITHDRAW = `
@@ -125,7 +148,7 @@ function elevate([program, ...args]) {
 }
 const system = () => ({
   invoke: command, uid: process.getuid(), user: userInfo().username, path: process.env.PATH, profiles: PROFILES,
-  browserMark: SETUP_BROWSER, browserReady, terminal, elevate, notice: message => process.stderr.write(`${message}\n`),
+  browserMark: SETUP_BROWSER, browserReady, slicesReady, terminal, elevate, notice: message => process.stderr.write(`${message}\n`),
   restricted: () => readFile(RESTRICTION, "utf8").then(value => value.trim() === "1", () => false),
 })
 // A system without sudo has an administrator who works as root.
@@ -138,6 +161,23 @@ async function browserReady(files) {
     await command("bash", [join(kit, BROWSER_FILES[0]), "install-browser", "--check"])
     return true
   } catch { return false } finally { await rm(kit, { recursive: true, force: true }) }
+}
+/** The root installer's own look: are the host-wide Docker admission locks and boot unit in place? Changes nothing. */
+async function slicesReady(files) {
+  const kit = await mkdtemp(join(tmpdir(), "chariox-slices-"))
+  try {
+    for (const name of SLICE_FILES) await writeFile(join(kit, name), files[name], { mode: 0o600 })
+    await command("bash", [join(kit, SLICE_FILES[0]), "install-slices", "--check"])
+    return true
+  } catch { return false } finally { await rm(kit, { recursive: true, force: true }) }
+}
+/** Whether Setup should prepare Docker admission locks for Slices during host preparation. */
+async function slicesNeed(host, alreadyElevating) {
+  const { slices } = host
+  if (!slices?.files || slices.done) return false
+  if (await host.slicesReady(slices.files)) return false
+  if (!alreadyElevating && !await onPath("docker", host.path)) return false
+  return true
 }
 /** What stands between this system and a working Browser: null when nothing does, else "apt" when Setup can bring it. */
 async function browserNeed(host) {
@@ -223,32 +263,41 @@ export async function prepareHost(overrides = {}) {
   }
   const required = Boolean(needs.manager || needs.bwrap || needs.linger)
   const browser = await browserNeed(host)
-  if (!required && !browser) return
+  const slices = await slicesNeed(host, Boolean(required || browser))
+  if (!required && !browser && !slices) return
   const why = [
     ...(needs.manager ? ["install Bubblewrap (it keeps agents away from Chariox's secrets)"] : []),
     ...(needs.bwrap ? ["let Bubblewrap make its sandbox on this system"] : []),
     ...(needs.linger ? ["keep Chariox running after you log out"] : []),
+    ...(slices ? ["prepare Docker for Slices"] : []),
     ...(browser ? ["bring Chrome and the system packages the Browser needs (about 310 MB, a few minutes)"] : []),
   ]
   notice(`Setup needs administrator rights once, ${why.length > 1 ? "for this: " : "to "}${why.join("; ")}.${uid !== 0 && host.terminal() ? " If sudo asks for your password, only sudo reads it." : ""}`)
   const code = await administrator(host, PREPARE, [
     needs.manager ?? "-", needs.bwrap ?? "-", needs.linger ?? "-", profiles,
     needs.bwrap ? bubblewrapProfile(needs.bwrap) : "", needs.bwrap ? attachment(needs.bwrap, "[[:space:]]") : "", "600",
-    ...(browser ? BROWSER_FILES.map(name => host.browser.files[name]) : []),
+    ...(browser ? BROWSER_FILES.map(name => host.browser.files[name]) : slices ? ["-", "-", "-", "-"] : []),
+    ...(slices ? SLICE_FILES.map(name => host.slices.files[name]) : []),
   ])
   if (browser) host.browser.done = true
-  if (code === 46 || (code !== 0 && !required)) {
-    notice(code === 46
+  if (slices) host.slices.done = true
+  if (code === 47 || code === 48 || (code !== 0 && code !== 46 && !required && slices)) {
+    notice(code === 47 || code === 48
+      ? "Slices could not be prepared for Docker; the lines above say why. Everything else works. Run ~/.local/bin/chariox-setup --repair when that is solved."
+      : "Setup could not finish preparing Docker for Slices yet. Everything else works. Run ~/.local/bin/chariox-setup --repair when ready.")
+  }
+  if (code === 46 || code === 48 || (code !== 0 && code !== 47 && !required && browser)) {
+    notice(code === 46 || code === 48
       ? `The Browser could not be prepared; the lines above say why. ${LATER}`
       : `Setup did not get administrator rights, so the Browser will not start on this system yet. ${LATER}`)
-    if (!required) return
   }
+  if (!required && (code === 46 || code === 47 || code === 48 || code !== 0)) return
   const sudo = await sudoPrefix(host)
   const commands = `\n\n${commandsFor(needs, sudo)}\n`
   if (code === 40) fail(`This system was still busy with its own updates after 10 minutes. Start Setup again when they are done. ${UNUSED}`)
   if (code === 41) fail(`The package bubblewrap could not be installed; the lines above say why. Start Setup again when that is solved. ${UNUSED}`)
   if (code !== 0 && code < 40) fail(`Setup did not get administrator rights. Ask an administrator of this system to run the lines below${sudo ? "" : " as root"}, then start Setup again. ${UNUSED}${commands}`)
-  if (code !== 0 && code !== 46) fail(`A step that needs administrator rights did not work; the lines above say why. An administrator can run the steps by hand, then start Setup again. ${UNUSED}${commands}`)
+  if (code !== 0 && code !== 46 && code !== 47 && code !== 48) fail(`A step that needs administrator rights did not work; the lines above say why. An administrator can run the steps by hand, then start Setup again. ${UNUSED}${commands}`)
   if (!await confines()) fail(`Bubblewrap is installed, but this system still does not let it make a sandbox, and agents run inside it. Ask the administrator to allow user namespaces for ${await onPath("bwrap", host.path) ?? "bwrap"}, then start Setup again. ${UNUSED}`)
   if (!await lingers()) fail(`Chariox would stop when you log out. Ask the administrator to run "loginctl enable-linger ${user}", then start Setup again. ${UNUSED}`)
   notice("That is done. Setup goes on.")

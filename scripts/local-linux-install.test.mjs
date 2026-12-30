@@ -422,3 +422,26 @@ test("install-browser brings only the Browser, --check sees it without root, and
     for (const file of files) assert.ok(existsSync(p(h, file)), "the administrator's own installation stays")
   } finally { await rm(h.base, { recursive: true, force: true }) }
 })
+
+// Row 2977: Chariox Setup provisions Docker admission locks and their boot unit directly.
+test("install-slices provisions host-wide Docker admission locks and --check verifies them without root", { skip: !linux }, async () => {
+  const h = await harness()
+  try {
+    const check = () => h.run(["install-slices", "--check"], { HARNESS_UID: "1001" })
+    const locks = ["tmp/chariox-docker-memory-admission.lock", "tmp/chariox-docker-disk-admission.lock"]
+    const units = ["usr/libexec/chariox-docker-admission-locks", "etc/systemd/system/chariox-docker-admission-locks.service"]
+    assert.equal(check().status, 1, "missing locks and unit must fail --check")
+    for (const file of [...locks, ...units]) assert.ok(!existsSync(p(h, file)), `${file} must not be created by --check`)
+    assert.notEqual(h.run(["install-slices"], { HARNESS_UID: "1001" }).status, 0, "provisioning requires root")
+    const done = h.run(["install-slices"])
+    assert.equal(done.status, 0, done.out)
+    for (const file of [...locks, ...units]) assert.ok(existsSync(p(h, file)), file)
+    for (const lock of locks) assert.equal((await stat(p(h, lock))).mode & 0o777, 0o444)
+    assert.equal(check().status, 0, check().out)
+    assert.match(h.run(["install-slices"]).out, /unchanged/)
+    await rm(p(h, locks[0]))
+    assert.equal(check().status, 1, "a missing lock must fail --check")
+    assert.equal(h.run(["install-slices"]).status, 0)
+    assert.equal(check().status, 0, check().out)
+  } finally { await rm(h.base, { recursive: true, force: true }) }
+})

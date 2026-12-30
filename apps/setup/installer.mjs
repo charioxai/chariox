@@ -191,7 +191,7 @@ async function cliLink(home, root, id, remove = false) {
   }
 }
 export async function installLocal(options) {
-  const { home = process.env.HOME, version, publicKeyHex, releaseBase = "https://github.com/charioxai/chariox/releases/download", apiUrl, storeUrl, installId = "local", port: requestedPort, action = "install", ticket, userId, extractorSource, openBrowser = async () => {}, notice = message => process.stdout.write(`${message}\n`), serviceManager, browser = { files: options.browserFiles, platform: targetPlatform(options.platform?.split("-")[0], options.platform?.split("-")[1]) }, hostPreparation = () => prepareHost({ notice, browser }), hostWithdrawal = () => withdrawHost(home, { notice, browser }), kernelCommand } = options
+  const { home = process.env.HOME, version, publicKeyHex, releaseBase = "https://github.com/charioxai/chariox/releases/download", apiUrl, storeUrl, installId = "local", port: requestedPort, action = "install", ticket, userId, extractorSource, openBrowser = async () => {}, notice = message => process.stdout.write(`${message}\n`), serviceManager, browser = { files: options.browserFiles, platform: targetPlatform(options.platform?.split("-")[0], options.platform?.split("-")[1]) }, slices = { files: options.sliceFiles }, hostPreparation = () => prepareHost({ notice, browser, slices }), hostWithdrawal = () => withdrawHost(home, { notice, browser }), kernelCommand } = options
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version ?? "")) fail("a pinned release version is required")
   const platform = targetPlatform(options.platform?.split("-")[0], options.platform?.split("-")[1])
 
