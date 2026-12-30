@@ -316,7 +316,7 @@ impl KernelRuntimeState {
     ) -> Result<Value, ViewError> {
         let malformed = |error: serde_json::Error| failure("invalid_arguments", error.to_string());
         match name {
-            CATALOG => Ok(self.view_catalog(agent).await),
+            CATALOG => self.try_view_catalog(agent).await,
             INVOKE => {
                 let call: InvokeArguments = serde_json::from_value(arguments).map_err(malformed)?;
                 self.view_invoke(run_id, agent, &call.view, &call.action, call.input)
@@ -348,13 +348,17 @@ impl KernelRuntimeState {
 
     /// List granted backend-served Apps with their actions and state. A view that cannot
     /// be read is listed with the reason instead of failing the others.
-    pub async fn view_catalog(&self, agent: &crate::agent::AgentInstance) -> Value {
+    pub async fn try_view_catalog(
+        &self,
+        agent: &crate::agent::AgentInstance,
+    ) -> Result<Value, ViewError> {
         let mut views = Vec::new();
         let include_installed = self.assistant_uses_person_apps(agent);
-        for installation in self
+        let installations = self
             .app_control()
             .accessible_installations(agent, include_installed)
-        {
+            .map_err(|error| failure("app_catalog_unavailable", error.to_string()))?;
+        for installation in installations {
             let entry = match self.catalog_entry(agent, &installation).await {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -363,7 +367,13 @@ impl KernelRuntimeState {
             };
             views.push(entry);
         }
-        json!({"views": views})
+        Ok(json!({"views": views}))
+    }
+
+    pub async fn view_catalog(&self, agent: &crate::agent::AgentInstance) -> Value {
+        self.try_view_catalog(agent)
+            .await
+            .unwrap_or_else(|error| json!({"views": [], "error": error}))
     }
 
     /// An App in the catalog. Listing raises no card: a state the person has to be asked about

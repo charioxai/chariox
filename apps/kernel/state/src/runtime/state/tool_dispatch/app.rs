@@ -136,8 +136,7 @@ impl KernelRuntimeState {
     /// the person and their own Assistant (`voice_conversations`, not `calls.agent_calls`) is
     /// not refused.
     pub fn assistant_uses_person_apps(&self, agent: &crate::agent::AgentInstance) -> bool {
-        if !self.owned.is_assistant_agent(agent)
-            || !self.acts_for_kernel_owner(agent.owner_user_id())
+        if !self.acts_for_kernel_owner(agent.owner_user_id())
             || agent.answers_visitor()
             || agent.remote_execution().is_some()
             || self.slice_kernel_id().is_some()
@@ -149,23 +148,58 @@ impl KernelRuntimeState {
         {
             return false;
         }
-        let Ok(session) = self.owned.session_store.get_session(agent.session_id()) else {
+        // Single read-locked Room inspection with zero Room clones and zero nested locks.
+        let Some((is_own_assistant, session_prompt)) =
+            self.owned
+                .session_store
+                .with_live_session(agent.session_id(), |session| {
+                    let is_own_assistant = session.is_assistant_agent(agent)
+                        && !session
+                            .members()
+                            .iter()
+                            .any(|member| member.user_id() != agent.owner_user_id());
+                    let session_prompt = is_own_assistant
+                        .then(|| {
+                            session
+                                .active_prompt_for_agent(agent.id())
+                                .map(|prompt| (prompt.a_guest_wrote(), prompt.id().to_owned()))
+                        })
+                        .flatten();
+                    (is_own_assistant, session_prompt)
+                })
+        else {
             return false;
         };
-        if session
-            .members()
-            .iter()
-            .any(|member| member.user_id() != agent.owner_user_id())
-        {
+        if !is_own_assistant {
             return false;
         }
-        !self
+        let active_prompt = match self
             .owned
             .prompt_state_owner
-            .active_prompt_for_agent(&session, agent.id())
-            .is_some_and(|prompt| {
-                prompt.a_guest_wrote() || self.owned.calls.is_call_turn(prompt.id())
-            })
+            .active_prompt_if_tracked(agent.session_id(), agent.id())
+        {
+            Some(tracked) => tracked.map(|prompt| (prompt.a_guest_wrote(), prompt.id().to_owned())),
+            None => session_prompt,
+        };
+        !active_prompt.is_some_and(|(guest_wrote, prompt_id)| {
+            guest_wrote || self.owned.calls.is_call_turn(&prompt_id)
+        })
+    }
+
+    pub fn assistant_can_use_installed_app(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        installation: &str,
+    ) -> bool {
+        self.assistant_uses_person_apps(agent)
+            && self
+                .app_control()
+                .assistant_can_use_installation(
+                    agent.owner_user_id(),
+                    agent.session_id(),
+                    installation,
+                )
+                .unwrap_or(false)
     }
 
     pub fn agent_can_use_app(
@@ -174,7 +208,7 @@ impl KernelRuntimeState {
         installation: &str,
     ) -> bool {
         agent.has_extension_grant(ExtensionKind::App, installation)
-            || self.assistant_uses_person_apps(agent)
+            || self.assistant_can_use_installed_app(agent, installation)
     }
 
     pub fn switched_off_app_notes_for_auth_token(
@@ -387,14 +421,15 @@ impl KernelRuntimeState {
         tool_name: &str,
     ) -> bool {
         let include_installed = self.assistant_uses_person_apps(agent);
-        let Some(installation) = self
+        let Ok(apps) = self
             .app_control()
             .accessible_installations(agent, include_installed)
-            .into_iter()
-            .find(|installation| {
-                chariox_app_runtime::app_catalog::is_installation_tool_name(tool_name, installation)
-            })
         else {
+            return false;
+        };
+        let Some(installation) = apps.into_iter().find(|installation| {
+            chariox_app_runtime::app_catalog::is_installation_tool_name(tool_name, installation)
+        }) else {
             return false;
         };
         self.app_updating(agent.owner_user_id(), &installation)
@@ -409,14 +444,15 @@ impl KernelRuntimeState {
         tool_name: &str,
     ) -> bool {
         let include_installed = self.assistant_uses_person_apps(agent);
-        let Some(installation) = self
+        let Ok(apps) = self
             .app_control()
             .accessible_installations(agent, include_installed)
-            .into_iter()
-            .find(|installation| {
-                chariox_app_runtime::app_catalog::is_installation_tool_name(tool_name, installation)
-            })
         else {
+            return false;
+        };
+        let Some(installation) = apps.into_iter().find(|installation| {
+            chariox_app_runtime::app_catalog::is_installation_tool_name(tool_name, installation)
+        }) else {
             return false;
         };
         self.app_needs_update(agent.owner_user_id(), &installation)

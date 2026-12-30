@@ -44,30 +44,23 @@ pub struct SwitchedOffAppNote {
 impl AppControlService {
     /// One single installation set for an agent: its explicit `ExtensionKind::App` grants, plus
     /// (only when `include_installed` is true for an eligible local Assistant) the person's active
-    /// installed Apps visible on this machine.
+    /// installed Apps visible on this machine (excluding workflow deployment copies).
     pub fn accessible_installations(
         &self,
         agent: &AgentInstance,
         include_installed: bool,
-    ) -> BTreeSet<String> {
-        let mut apps: BTreeSet<String> = agent
-            .extension_grants()
-            .iter()
-            .filter(|grant| grant.kind == ExtensionKind::App)
-            .map(|grant| grant.name.clone())
-            .collect();
+    ) -> Result<BTreeSet<String>, AppToolsError> {
+        let mut apps = Self::explicit_app_grants(agent);
         if !include_installed {
-            return apps;
+            return Ok(apps);
         }
         let owner = agent.owner_user_id();
         let mut cursor: Option<String> = None;
         for _ in 0..8 {
-            let Ok(page) = self
+            let page = self
                 .store
-                .list_app_installations(owner, cursor.as_deref(), 100)
-            else {
-                break;
-            };
+                .list_app_installations_without_copies(owner, cursor.as_deref(), 100)
+                .map_err(installed_list_error)?;
             for installation in page.installations {
                 if installation.active.is_some()
                     && installation.visible_in_room(Some(agent.session_id()))
@@ -80,7 +73,48 @@ impl AppControlService {
                 None => break,
             }
         }
-        apps
+        Ok(apps)
+    }
+
+    /// Whether `installation` is an active, Room-visible App of `owner` that is not a workflow
+    /// deployment copy, so an eligible local Assistant may use it without an explicit grant.
+    pub fn assistant_can_use_installation(
+        &self,
+        owner: &str,
+        session_id: &str,
+        installation: &str,
+    ) -> Result<bool, AppToolsError> {
+        let Some(record) = self
+            .store
+            .get_app_installation_without_copies(owner, installation)
+            .map_err(installed_list_error)?
+        else {
+            return Ok(false);
+        };
+        Ok(record.active.is_some() && record.visible_in_room(Some(session_id)))
+    }
+
+    fn explicit_app_grants(agent: &AgentInstance) -> BTreeSet<String> {
+        agent
+            .extension_grants()
+            .iter()
+            .filter(|grant| grant.kind == ExtensionKind::App)
+            .map(|grant| grant.name.clone())
+            .collect()
+    }
+
+    fn accessible_installations_or_grants(
+        &self,
+        agent: &AgentInstance,
+        include_installed: bool,
+    ) -> BTreeSet<String> {
+        match self.accessible_installations(agent, include_installed) {
+            Ok(apps) => apps,
+            Err(error) => {
+                tracing::warn!(%error, "could not read installed Apps list");
+                Self::explicit_app_grants(agent)
+            }
+        }
     }
 
     /// `agent` and the occupied runtime namespace come from the existing kernel
@@ -148,7 +182,7 @@ impl AppControlService {
         _permit: &tokio::sync::OwnedSemaphorePermit,
         include_installed: bool,
     ) -> Result<Vec<RemoteExtensionTool>, AppToolsError> {
-        let apps = self.accessible_installations(agent, include_installed);
+        let apps = self.accessible_installations(agent, include_installed)?;
         let (mut tools, listed) = self.project_for_agent(agent, &apps, occupied)?;
         self.note_listing_for_apps(agent, &apps, &listed);
         let off = self.turned_off(agent, &listed);
@@ -205,7 +239,7 @@ impl AppControlService {
         agent: &AgentInstance,
         include_installed: bool,
     ) -> Vec<String> {
-        let apps = self.accessible_installations(agent, include_installed);
+        let apps = self.accessible_installations_or_grants(agent, include_installed);
         self.turned_off(agent, &apps)
             .into_iter()
             .flat_map(|app| app.groups)
@@ -221,7 +255,7 @@ impl AppControlService {
     ) -> Vec<SwitchedOffAppNote> {
         use crate::durable_state::app_worker_lifecycle::StartGate;
         let owner = agent.owner_user_id();
-        let apps = self.accessible_installations(agent, include_installed);
+        let apps = self.accessible_installations_or_grants(agent, include_installed);
         let mut notes = Vec::new();
         for installation in &apps {
             let catalog = self
@@ -321,7 +355,7 @@ impl AppControlService {
         _permit: &tokio::sync::OwnedSemaphorePermit,
         include_installed: bool,
     ) -> Result<Vec<RemoteExtensionTool>, AppToolsError> {
-        let apps = self.accessible_installations(agent, include_installed);
+        let apps = self.accessible_installations(agent, include_installed)?;
         Ok(self.project_for_agent(agent, &apps, occupied)?.0)
     }
 
@@ -366,7 +400,7 @@ impl AppControlService {
         listed: &BTreeSet<String>,
         include_installed: bool,
     ) {
-        let apps = self.accessible_installations(agent, include_installed);
+        let apps = self.accessible_installations_or_grants(agent, include_installed);
         self.note_listing_for_apps(agent, &apps, listed);
     }
 
@@ -415,6 +449,11 @@ impl AppControlService {
         self.workers.take_due()
     }
 
+    /// Owners for whom a non-dormant App started (so only their eligible assistants refresh).
+    pub fn take_started_app_owners(&self) -> Vec<String> {
+        self.workers.take_due_owners()
+    }
+
     /// Notified when an App starts that an agent's listing left out.
     pub fn started_app_refreshes_signal(&self) -> std::sync::Arc<tokio::sync::Notify> {
         self.workers.due_signal()
@@ -434,7 +473,7 @@ impl AppControlService {
         agent: &AgentInstance,
         include_installed: bool,
     ) {
-        let apps = self.accessible_installations(agent, include_installed);
+        let apps = self.accessible_installations_or_grants(agent, include_installed);
         self.seed_dormant_for_apps(agent.owner_user_id(), &apps);
     }
 
@@ -472,7 +511,7 @@ impl AppControlService {
         agent: &AgentInstance,
         include_installed: bool,
     ) -> bool {
-        let apps = self.accessible_installations(agent, include_installed);
+        let apps = self.accessible_installations_or_grants(agent, include_installed);
         if apps.is_empty() {
             return false;
         }
@@ -613,4 +652,11 @@ impl io::Write for EncodingBudget {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+fn installed_list_error(error: crate::durable_state::apps::AppRegistryError) -> AppToolsError {
+    AppToolsError::Storage(crate::error::DaemonError::LocalTransport {
+        operation: "app.tools",
+        message: format!("Could not read installed Apps list: {error}"),
+    })
 }

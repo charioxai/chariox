@@ -84,6 +84,15 @@ impl SessionStateStore {
         self.service().get_session(session_id)
     }
 
+    /// Reads a live Room without cloning it; returns `None` when not in memory.
+    pub fn with_live_session<R>(
+        &self,
+        session_id: &str,
+        f: impl FnOnce(&RuntimeSession) -> R,
+    ) -> Option<R> {
+        self.service().with_live_session(session_id, f)
+    }
+
     pub fn session_owner_user_id(&self, session_id: &str) -> Option<String> {
         self.service().session_owner_user_id(session_id)
     }

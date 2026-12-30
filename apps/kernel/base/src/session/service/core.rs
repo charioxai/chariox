@@ -1054,6 +1054,15 @@ impl SessionService {
         Ok(self.get_session(session_id)?.owner_user_id().to_owned())
     }
 
+    /// Reads a live Room without cloning it; returns `None` when not in memory.
+    pub fn with_live_session<R>(
+        &self,
+        session_id: &str,
+        f: impl FnOnce(&RuntimeSession) -> R,
+    ) -> Option<R> {
+        self.store.get(session_id).map(f)
+    }
+
     pub fn get_session(&self, session_id: &str) -> Result<RuntimeSession, DaemonError> {
         if let Some(session) = self.store.get(session_id) {
             return Ok(session.clone());

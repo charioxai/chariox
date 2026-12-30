@@ -937,3 +937,217 @@ fn row_3147_slice_and_collaborator_room_assistants_keep_main_open_view_right() {
         rig.assert_open_view_right_as_on_main("slice assistant", &slice_assistant, &view_id);
     }
 }
+
+/// Row 3147 (cal1 P2): deployment copies belong to their workflow deployment, not the person's
+/// own installed Apps, and `agent_can_use_app` / `held_app` must reject deployment copies as well
+/// as Apps belonging to another Room or not installed for the person.
+#[test]
+fn row_3147_excludes_deployment_copies_and_other_room_apps() {
+    let rig = AssistantAppRig::new();
+    let assistant = rig.assistant_agent();
+    assert!(
+        rig.router
+            .runtime_state
+            .agent_can_use_app(&assistant, "installed"),
+        "person's own active installed App must be usable before tagging as deployment copy"
+    );
+    assert!(
+        !rig.router
+            .runtime_state
+            .agent_can_use_app(&assistant, "other-room-or-unknown-app"),
+        "agent_can_use_app must not accept arbitrary or other-Room installation IDs"
+    );
+
+    // Tag `installed` as a workflow deployment copy.
+    rig.store
+        .fixture_tag_app_installation(OWNER, "installed", "deployment-copy-1");
+
+    assert!(
+        !rig.router
+            .runtime_state
+            .agent_can_use_app(&assistant, "installed"),
+        "deployment copy must be rejected by agent_can_use_app"
+    );
+    let tools = rig
+        .router
+        .runtime_state
+        .app_tools_for_agent(&assistant, &[], None)
+        .unwrap();
+    assert!(
+        tools.is_empty(),
+        "deployment copy must not appear in the assistant's App tools: {tools:?}"
+    );
+    let held = rig
+        .runtime
+        .block_on(rig.router.runtime_state.held_app(&assistant, "installed"))
+        .unwrap();
+    assert!(
+        held.is_none(),
+        "held_app / chariox.app_view_* must not open a deployment copy"
+    );
+
+    // P3 #1: a failed App-list read must return an error instead of silently returning empty.
+    let mut bad_owner_agent = assistant.clone();
+    bad_owner_agent.set_owner_user_id("");
+    let err = rig
+        .router
+        .runtime_state
+        .app_control()
+        .accessible_installations(&bad_owner_agent, true)
+        .expect_err("failed App-list read must return an error instead of empty list");
+    assert!(
+        err.to_string()
+            .contains("Could not read installed Apps list"),
+        "error must explain that the installed Apps list could not be read: {err}"
+    );
+}
+
+/// Row 3147 (cal1 P3): a waiting headless view call opened by an Assistant without an explicit
+/// grant must cancel promptly as soon as a phone call with another person begins.
+#[test]
+fn row_3147_waiting_headless_view_cancels_when_phone_call_begins() {
+    let rig = AssistantAppRig::new();
+    let assistant = rig.assistant_agent();
+    let (context, _) = rig
+        .runtime
+        .block_on(rig.router.runtime_state.held_app(&assistant, "installed"))
+        .unwrap()
+        .expect("idle assistant must open its installed App via held_app");
+    assert!(
+        !context.authority.is_cancelled(),
+        "headless view authority must stay live while idle"
+    );
+
+    rig.runtime.block_on(
+        rig.router
+            .runtime_state
+            .reconcile_calls(crate::calls::watcher::ModemSignal::Modems),
+    );
+    let (modem, _) = rig.router.runtime_state.owned.calls.test_parts();
+    modem.simulate_incoming_call("0", "+15550177").unwrap();
+    rig.runtime.block_on(
+        rig.router
+            .runtime_state
+            .reconcile_calls(crate::calls::watcher::ModemSignal::Calls),
+    );
+    let call_id = rig
+        .router
+        .runtime_state
+        .owned
+        .calls
+        .open_calls()
+        .into_iter()
+        .find(|call| call.number.as_deref() == Some("+15550177"))
+        .expect("simulated incoming call must be ringing")
+        .call_id;
+    let (_call, conversation) = rig
+        .runtime
+        .block_on(rig.router.runtime_state.owned.calls.answer_by_agent(
+            &call_id,
+            crate::calls::AgentBinding {
+                owner_id: OWNER.into(),
+                session_id: rig.session_id.clone(),
+                agent_id: rig.assistant_id.clone(),
+                instruction: "Screen the call.".into(),
+                opening: None,
+                live_voice: crate::voice_capabilities::LiveVoiceSettings::default(),
+                context: crate::calls::context::CallContext::default(),
+                system_prompt_additions: None,
+            },
+            crate::local::CallActor::Person {
+                client: "test-client".into(),
+            },
+        ))
+        .expect("simulated call answered by assistant");
+
+    assert!(
+        context.authority.is_cancelled(),
+        "headless view authority must cancel once a live phone call begins"
+    );
+    let cancelled_in_time = rig.runtime.block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            context.authority.cancelled(),
+        )
+        .await
+    });
+    assert!(
+        cancelled_in_time.is_ok(),
+        "waiting view call must wake promptly when a phone call begins"
+    );
+    conversation.end(crate::calls::agent_call::ConversationEnd::CallEnded);
+}
+
+/// Row 3147 (cal1 P1): calling an Assistant's ungranted App tool in a loop while another thread
+/// focuses agents in the same Room (`session_store.write()` -> `agent_store`) must never deadlock.
+#[test]
+fn row_3147_concurrent_assistant_app_tool_and_room_focus_does_not_deadlock() {
+    let rig = AssistantAppRig::new();
+    let state_calls = rig.router.runtime_state.clone();
+    let state_focus = rig.router.runtime_state.clone();
+    let token = rig.assistant_token.clone();
+    let tool_name = rig.tool_name.clone();
+    let session_id = rig.session_id.clone();
+    let assistant_id = rig.assistant_id.clone();
+    let run = state_calls
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token)
+        .into_iter()
+        .next()
+        .expect("assistant provider run");
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_focus = stop.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let handle = rig.runtime.handle().clone();
+
+    let focus_thread = std::thread::spawn(move || {
+        while !stop_focus.load(std::sync::atomic::Ordering::Acquire) {
+            if let Err(err) = state_focus
+                .owned
+                .focus_agent(&session_id, &assistant_id, OWNER)
+            {
+                return Err(format!("focus_agent failed: {err}"));
+            }
+            std::thread::yield_now();
+        }
+        Ok::<(), String>(())
+    });
+
+    let call_thread = std::thread::spawn(move || {
+        let result = handle.block_on(async {
+            // `fixture_sdk_tool` serves up to 32 calls before exiting cleanly.
+            for i in 0..28 {
+                let res = state_calls
+                    .try_dispatch_app_runtime_tool_call(
+                        &run,
+                        &token,
+                        &tool_name,
+                        serde_json::json!({"text": format!("concurrent-{i}")}),
+                    )
+                    .await
+                    .map_err(|err| format!("dispatch {i} failed: {err}"))?;
+                let Some(res) = res else {
+                    return Err(format!("dispatch {i} returned None"));
+                };
+                if !res.ok {
+                    return Err(format!("dispatch {i} not ok: {:?}", res.payload));
+                }
+            }
+            Ok::<(), String>(())
+        });
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = done_tx.send(result);
+    });
+
+    let call_outcome = done_rx
+        .recv_timeout(std::time::Duration::from_secs(12))
+        .expect("DEADLOCK: concurrent assistant App tool call and Room focus timed out");
+    call_outcome.expect("concurrent assistant App tool calls must succeed");
+    call_thread.join().unwrap();
+    focus_thread
+        .join()
+        .unwrap()
+        .expect("concurrent focus_agent loop must succeed");
+}

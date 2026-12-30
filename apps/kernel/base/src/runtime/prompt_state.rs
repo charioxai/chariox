@@ -903,12 +903,23 @@ impl PromptStateOwner {
         session: &RuntimeSession,
         agent_id: &str,
     ) -> Option<PromptQueueItem> {
-        let key = PromptStateKey::new(session.id(), agent_id);
+        self.active_prompt_if_tracked(session.id(), agent_id)
+            .flatten()
+    }
+
+    /// Returns `Some(active_prompt)` when `prompt_state_owner` already tracks `(session_id,
+    /// agent_id)`, or `None` when state has not been initialized for that agent yet.
+    pub fn active_prompt_if_tracked(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<Option<PromptQueueItem>> {
+        let key = PromptStateKey::new(session_id, agent_id);
         crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .states
             .get(&key)
-            .and_then(|state| state.active_prompt.clone())
+            .map(|state| state.active_prompt.clone())
     }
 
     /// The agent's active prompt and the first one queued behind it, read without creating state.

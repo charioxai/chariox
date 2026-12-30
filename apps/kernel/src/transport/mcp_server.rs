@@ -690,27 +690,26 @@ async fn handle_json_rpc_value_with_handover(
                             .await
                             .map(tool_loading::without_alias_twins)?,
                     );
-                    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-                    let switched_off = {
-                        let state = router.runtime_state().clone();
-                        let token = auth_token.to_owned();
-                        tokio::task::spawn_blocking(move || {
-                            state.switched_off_app_notes_for_auth_token(&token)
-                        })
-                        .await
-                        .unwrap_or_default()
-                    };
                     match lean.handle(auth_token, &effective_arguments, &catalog) {
                         Ok(lean_tools::LeanFindAction::Response(mut payload)) => {
                             #[cfg(any(
                                 target_os = "macos",
                                 all(target_os = "linux", target_env = "gnu")
                             ))]
-                            attach_switched_off_find_notes(
-                                &mut payload,
-                                &effective_arguments,
-                                &switched_off,
-                            );
+                            {
+                                let state = router.runtime_state().clone();
+                                let token = auth_token.to_owned();
+                                let switched_off = tokio::task::spawn_blocking(move || {
+                                    state.switched_off_app_notes_for_auth_token(&token)
+                                })
+                                .await
+                                .unwrap_or_default();
+                                attach_switched_off_find_notes(
+                                    &mut payload,
+                                    &effective_arguments,
+                                    &switched_off,
+                                );
+                            }
                             Some(Ok(crate::transport::runtime_tools::RuntimeToolResult {
                                 ok: true,
                                 payload,
@@ -729,10 +728,19 @@ async fn handle_json_rpc_value_with_handover(
                                 target_os = "macos",
                                 all(target_os = "linux", target_env = "gnu")
                             ))]
-                            if let Some(off_message) =
-                                switched_off_call_note(&effective_arguments, &switched_off)
-                            {
-                                return Ok(json_rpc_error_response(id, code, &off_message));
+                            if effective_arguments.get("call").is_some() {
+                                let state = router.runtime_state().clone();
+                                let token = auth_token.to_owned();
+                                let switched_off = tokio::task::spawn_blocking(move || {
+                                    state.switched_off_app_notes_for_auth_token(&token)
+                                })
+                                .await
+                                .unwrap_or_default();
+                                if let Some(off_message) =
+                                    switched_off_call_note(&effective_arguments, &switched_off)
+                                {
+                                    return Ok(json_rpc_error_response(id, code, &off_message));
+                                }
                             }
                             return Ok(json_rpc_error_response(id, code, &message));
                         }

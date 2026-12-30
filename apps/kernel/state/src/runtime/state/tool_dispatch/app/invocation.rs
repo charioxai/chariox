@@ -44,23 +44,26 @@ impl KernelRuntimeState {
         // MP-08/MP-11: every wait observes the captured binding generation,
         // including startup and reply admission, not just App execution.
         let authority_lost = || async {
-            while !turn_cancelled()
-                && self
-                    .owned
-                    .agent_store
-                    .get_agent(agent.id())
-                    .is_ok_and(|current| {
-                        !current.archived()
-                            && self.same_app_binding(
-                                &current,
-                                agent,
-                                &tool.name,
-                                &binding_epoch,
-                                binding_revision,
-                                allow_assistant,
-                            )
-                    })
-            {
+            while !turn_cancelled() {
+                let Ok(current) = self.owned.agent_store.get_agent(agent.id()) else {
+                    break;
+                };
+                if current.archived() {
+                    break;
+                }
+                let assistant_allowed = allow_assistant
+                    && !current.has_extension_grant(ExtensionKind::App, &tool.name)
+                    && self.assistant_uses_person_apps(&current);
+                if !same_app_binding(
+                    &current,
+                    agent,
+                    &tool.name,
+                    &binding_epoch,
+                    binding_revision,
+                    assistant_allowed,
+                ) {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
@@ -133,18 +136,24 @@ impl KernelRuntimeState {
             // The blocking closure retains admission even if the awaiting MCP
             // connection closes. No guard is held while awaiting App execution.
             let _permit = permit;
+            // Decide assistant installed-App access BEFORE acquiring `agent_store.read()` so
+            // `session_store` is never acquired underneath `agent_store` (lock order is
+            // `session_store` -> `agent_store` across the kernel).
+            let assistant_allowed =
+                remote.is_none() && state.assistant_can_use_installed_app(&expected, &tool.name);
             let agents = state.owned.agent_store.read();
             let current = agents.get_agent(expected.id())?;
             if current.archived() {
                 return Err(unavailable());
             }
-            state.require_app_binding(
+            require_app_binding(
                 &current,
                 &expected,
                 &tool,
                 remote.as_ref(),
                 &commit_epoch,
                 binding_revision,
+                assistant_allowed,
             )?;
             let caller = CallerContext {
                 actor: Actor::Agent(current.id().into()),
@@ -187,18 +196,23 @@ impl KernelRuntimeState {
             if turn_cancelled() {
                 return Err(unavailable());
             }
+            // Decide assistant installed-App access BEFORE acquiring `agent_store.read()` so
+            // `session_store` is never acquired underneath `agent_store`.
+            let assistant_allowed =
+                remote.is_none() && state.assistant_can_use_installed_app(&expected, &tool.name);
             let agents = state.owned.agent_store.read();
             let current = agents.get_agent(expected.id())?;
             if current.archived() {
                 return Err(unavailable());
             }
-            state.require_app_binding(
+            require_app_binding(
                 &current,
                 &expected,
                 &tool,
                 remote.as_ref(),
                 &reply_epoch,
                 binding_revision,
+                assistant_allowed,
             )?;
             let result = state
                 .owned
@@ -371,64 +385,59 @@ fn call_turn_id(
 
 // MP-08/MP-11/Row 3147: revoke/regrant cannot revive a retained call from the old binding: the
 // revision it was submitted under must still be the binding's revision. Remote leased invocations
-// (`allow_assistant == false`) always require an explicit App grant on the home machine.
-impl KernelRuntimeState {
-    fn require_app_binding(
-        &self,
-        current: &crate::agent::AgentInstance,
-        expected: &crate::agent::AgentInstance,
-        tool: &RemoteExtensionTool,
-        remote: Option<&crate::transport::relay_peer::RemoteExtensionInvocationContext>,
-        epoch: &AtomicU64,
-        revision: u64,
-    ) -> Result<(), DaemonError> {
-        if current.archived()
-            || current.owner_user_id() != expected.owner_user_id()
-            || current.session_id() != expected.session_id()
-            || !self.same_app_binding(
-                current,
-                expected,
-                &tool.name,
-                epoch,
-                revision,
-                remote.is_none(),
-            )
+// (`assistant_allowed == false`) always require an explicit App grant on the home machine.
+// Pure comparison under `agent_store.read()`: acquires no locks.
+fn require_app_binding(
+    current: &crate::agent::AgentInstance,
+    expected: &crate::agent::AgentInstance,
+    tool: &RemoteExtensionTool,
+    remote: Option<&crate::transport::relay_peer::RemoteExtensionInvocationContext>,
+    epoch: &AtomicU64,
+    revision: u64,
+    assistant_allowed: bool,
+) -> Result<(), DaemonError> {
+    if current.archived()
+        || current.owner_user_id() != expected.owner_user_id()
+        || current.session_id() != expected.session_id()
+        || !same_app_binding(
+            current,
+            expected,
+            &tool.name,
+            epoch,
+            revision,
+            remote.is_none() && assistant_allowed,
+        )
+    {
+        return Err(unavailable());
+    }
+    if let Some(context) = remote {
+        let binding = current.remote_execution().ok_or_else(unavailable)?;
+        if current.id() != context.home_agent_id
+            || current.session_id() != context.home_session_id
+            || binding.leased_agent_id != context.leased_agent_id
+            || context.worker_kernel_id.as_deref() != Some(binding.worker_kernel_id.as_str())
+            || binding.active_worker_provider_run_id.as_deref()
+                != Some(context.worker_provider_run_id.as_str())
         {
             return Err(unavailable());
         }
-        if let Some(context) = remote {
-            let binding = current.remote_execution().ok_or_else(unavailable)?;
-            if current.id() != context.home_agent_id
-                || current.session_id() != context.home_session_id
-                || binding.leased_agent_id != context.leased_agent_id
-                || context.worker_kernel_id.as_deref() != Some(binding.worker_kernel_id.as_str())
-                || binding.active_worker_provider_run_id.as_deref()
-                    != Some(context.worker_provider_run_id.as_str())
-            {
-                return Err(unavailable());
-            }
-        }
-        Ok(())
     }
+    Ok(())
+}
 
-    fn same_app_binding(
-        &self,
-        current: &crate::agent::AgentInstance,
-        expected: &crate::agent::AgentInstance,
-        name: &str,
-        epoch: &AtomicU64,
-        revision: u64,
-        allow_assistant: bool,
-    ) -> bool {
-        let authorized = if allow_assistant {
-            self.agent_can_use_app(current, name)
-        } else {
-            current.has_extension_grant(ExtensionKind::App, name)
-        };
-        epoch.load(Ordering::Acquire) == revision
-            && authorized
-            && current.remote_execution() == expected.remote_execution()
-    }
+fn same_app_binding(
+    current: &crate::agent::AgentInstance,
+    expected: &crate::agent::AgentInstance,
+    name: &str,
+    epoch: &AtomicU64,
+    revision: u64,
+    assistant_allowed: bool,
+) -> bool {
+    let authorized = current.has_extension_grant(ExtensionKind::App, name)
+        || (assistant_allowed && !current.answers_visitor());
+    epoch.load(Ordering::Acquire) == revision
+        && authorized
+        && current.remote_execution() == expected.remote_execution()
 }
 
 #[cfg(test)]
