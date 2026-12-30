@@ -2,6 +2,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,6 +42,9 @@ struct ResolvedEntry {
     via_link: bool,
     /// True when this watched directory contained at least one direct symlink entry at `scanned_epoch`.
     contains_symlink: bool,
+    /// True when an aliased mount point (device major:minor mounted at >1 path) sits directly in
+    /// this watched directory. Tracked separately from `contains_symlink` so folder scans never clear it.
+    contains_aliased_mount: bool,
     /// Epoch of `dirty_epoch` at which `contains_symlink` was last scanned off-lock in `rearm`.
     scanned_epoch: u64,
     /// Incremented by `classify_event` whenever entries inside this watched directory change.
@@ -94,6 +99,8 @@ pub struct FileWatch {
     watched: BTreeMap<PathBuf, (u64, u64)>,
     last_targets: Vec<(String, Option<PathBuf>)>,
     last_links: BTreeSet<PathBuf>,
+    mount_watch: Arc<MountWatch>,
+    aliased_mount_parents: BTreeSet<PathBuf>,
     armed: bool,
     guard: StateGuard,
     changed: mpsc::Receiver<()>,
@@ -124,15 +131,27 @@ impl FileWatch {
         }
         let index = Arc::new(Mutex::new(WatchIndex::default()));
         let pending_changes = Arc::new(Mutex::new(PendingChanges::default()));
+        // Open and poll /proc/self/mountinfo before the first read in `rearm` so no mount
+        // between startup and the initial read can fall through the cracks.
+        let mount_watch = Arc::new(MountWatch::open());
         let callback_index = Arc::clone(&index);
         let callback_pending = Arc::clone(&pending_changes);
+        let callback_mounts = Arc::clone(&mount_watch);
         let (tx, changed) = mpsc::channel(1);
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            if matches!(event, Ok(ref e) if matches!(e.kind, EventKind::Access(_))) {
+                return;
+            }
+            // Check mount-table changes off-lock before `classify_event`; zero disk read unless changed.
+            let mount_changed = callback_mounts.poll_changed();
             let effect = {
                 let mut guard = callback_index.lock().expect("watch index");
                 classify_event(&event, &mut guard)
             };
             let effect = match effect {
+                EventEffect::Ignore => EventEffect::Ignore,
+                EventEffect::Resync => EventEffect::Resync,
+                EventEffect::Paths(_) if mount_changed => EventEffect::Resync,
                 EventEffect::Paths(_) if event.as_ref().is_ok_and(event_hits_hard_linked_file) => {
                     EventEffect::Resync
                 }
@@ -163,6 +182,8 @@ impl FileWatch {
             watched: BTreeMap::new(),
             last_targets: Vec::new(),
             last_links: BTreeSet::new(),
+            mount_watch,
+            aliased_mount_parents: BTreeSet::new(),
             armed: false,
             guard,
             changed,
@@ -177,6 +198,9 @@ impl FileWatch {
     /// directory holding each link on the way. Returns true when any structural target, link,
     /// or watched directory identity changed since the previous arm (forcing a full resync).
     fn rearm(&mut self, rescan_symlinks: bool) -> Result<bool, String> {
+        let mount_changed_during_rearm = self
+            .mount_watch
+            .refresh_if_changed(&mut self.aliased_mount_parents);
         let mut index = WatchIndex::default();
         let mut directories = BTreeSet::new();
         let mut resolved_targets = Vec::with_capacity(self.requested.len());
@@ -205,6 +229,10 @@ impl FileWatch {
             let is_dir = target.as_deref().is_some_and(Path::is_dir);
             let via_link =
                 !entry_links.is_empty() || target.as_deref() != Some(entry.abs.as_path());
+            let contains_aliased_mount = is_dir
+                && target
+                    .as_deref()
+                    .is_some_and(|t| self.aliased_mount_parents.contains(t));
             resolved_targets.push((entry.raw.clone(), target.clone()));
             let idx = index.entries.len();
             index.entries.push(ResolvedEntry {
@@ -214,6 +242,7 @@ impl FileWatch {
                 is_dir,
                 via_link,
                 contains_symlink: false,
+                contains_aliased_mount,
                 scanned_epoch: 0,
                 dirty_epoch: u64::from(is_dir),
             });
@@ -247,7 +276,7 @@ impl FileWatch {
             }
         }
 
-        let mut structural_change = false;
+        let mut structural_change = self.armed && mount_changed_during_rearm;
         if self.armed && (resolved_targets != self.last_targets || index.links != self.last_links) {
             structural_change = true;
         }
@@ -418,6 +447,221 @@ fn add_watched_dirs(index: &WatchIndex, dir: &Path, matched: &mut Vec<String>) -
     false
 }
 
+/// Tracks Linux mount-table changes via `poll(POLLPRI | POLLERR, timeout=0)` on a kept
+/// `/proc/self/mountinfo` descriptor without timers, falling back to full Resync if
+/// `/proc/self/mountinfo` cannot be opened, polled, or read.
+#[cfg(target_os = "linux")]
+struct MountWatch {
+    poll_fd: Mutex<Option<std::fs::File>>,
+    changed: AtomicBool,
+    unavailable: AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+impl MountWatch {
+    fn open() -> Self {
+        match std::fs::File::open("/proc/self/mountinfo") {
+            Ok(file) => {
+                // Poll once before the first read so any mount between open and read stays visible.
+                if poll_mountinfo_fd(&file).is_err() {
+                    Self {
+                        poll_fd: Mutex::new(None),
+                        changed: AtomicBool::new(false),
+                        unavailable: AtomicBool::new(true),
+                    }
+                } else {
+                    Self {
+                        poll_fd: Mutex::new(Some(file)),
+                        changed: AtomicBool::new(true),
+                        unavailable: AtomicBool::new(false),
+                    }
+                }
+            }
+            Err(_) => Self {
+                poll_fd: Mutex::new(None),
+                changed: AtomicBool::new(false),
+                unavailable: AtomicBool::new(true),
+            },
+        }
+    }
+
+    fn poll_changed(&self) -> bool {
+        if self.unavailable.load(Ordering::Acquire) {
+            return true;
+        }
+        let polled = {
+            let guard = self.poll_fd.lock().expect("mountinfo poll_fd");
+            match guard.as_ref() {
+                Some(file) => match poll_mountinfo_fd(file) {
+                    Ok(changed) => changed,
+                    Err(()) => {
+                        self.unavailable.store(true, Ordering::Release);
+                        return true;
+                    }
+                },
+                None => {
+                    self.unavailable.store(true, Ordering::Release);
+                    return true;
+                }
+            }
+        };
+        if polled {
+            self.changed.store(true, Ordering::Release);
+            return true;
+        }
+        self.changed.load(Ordering::Acquire)
+    }
+
+    /// Re-reads `/proc/self/mountinfo` only when a change was flagged or polled.
+    /// Returns `true` when `poll()` observed a new mount change right now or `/proc/self/mountinfo` is unavailable.
+    fn refresh_if_changed(&self, parents: &mut BTreeSet<PathBuf>) -> bool {
+        if self.unavailable.load(Ordering::Acquire) {
+            return true;
+        }
+        let polled = {
+            let guard = self.poll_fd.lock().expect("mountinfo poll_fd");
+            match guard.as_ref() {
+                Some(file) => match poll_mountinfo_fd(file) {
+                    Ok(changed) => changed,
+                    Err(()) => {
+                        self.unavailable.store(true, Ordering::Release);
+                        return true;
+                    }
+                },
+                None => {
+                    self.unavailable.store(true, Ordering::Release);
+                    return true;
+                }
+            }
+        };
+        let needed = self.changed.swap(false, Ordering::AcqRel) || polled;
+        if !needed {
+            return false;
+        }
+        match std::fs::read_to_string("/proc/self/mountinfo") {
+            Ok(text) => {
+                *parents = parse_aliased_mount_parents(&text);
+                polled
+            }
+            Err(_) => {
+                self.unavailable.store(true, Ordering::Release);
+                true
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn poll_mountinfo_fd(file: &std::fs::File) -> Result<bool, ()> {
+    use std::os::unix::io::AsRawFd;
+    let mut pfd = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events: libc::POLLPRI | libc::POLLERR,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `pfd` is a valid stack-allocated `pollfd` for an open `File`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(());
+        }
+        if rc == 0 {
+            return Ok(false);
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            return Err(());
+        }
+        return Ok((pfd.revents & (libc::POLLPRI | libc::POLLERR)) != 0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct MountWatch;
+
+#[cfg(not(target_os = "linux"))]
+impl MountWatch {
+    fn open() -> Self {
+        Self
+    }
+
+    fn poll_changed(&self) -> bool {
+        false
+    }
+
+    fn refresh_if_changed(&self, _parents: &mut BTreeSet<PathBuf>) -> bool {
+        false
+    }
+}
+
+/// Unescapes Linux `/proc/self/mountinfo` octal escape sequences (such as `\040` for space
+/// and `\134` for backslash) back into the raw Unix path.
+fn unescape_mountinfo_path(raw: &str) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'3').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    PathBuf::from(OsString::from_vec(out))
+}
+
+/// Parses `/proc/self/mountinfo` text and returns the parent directories of every mount point
+/// whose device number (`major:minor`, field 3) appears in more than one line. Ordinary single
+/// mounts (unique `major:minor`) are excluded so `/` and unrelated parents stay scoped.
+fn parse_aliased_mount_parents(text: &str) -> BTreeSet<PathBuf> {
+    let mut entries: Vec<(&str, &str)> = Vec::new();
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for line in text.lines() {
+        let mut fields = line.split(' ');
+        let Some(_mount_id) = fields.next() else {
+            continue;
+        };
+        let Some(_parent_id) = fields.next() else {
+            continue;
+        };
+        let Some(dev) = fields.next() else {
+            continue;
+        };
+        let Some(_root) = fields.next() else {
+            continue;
+        };
+        let Some(mount_point) = fields.next() else {
+            continue;
+        };
+        *counts.entry(dev).or_insert(0) += 1;
+        entries.push((dev, mount_point));
+    }
+    let mut parents = BTreeSet::new();
+    for (dev, mount_point) in entries {
+        if counts.get(dev).copied().unwrap_or(0) > 1 {
+            let path = unescape_mountinfo_path(mount_point);
+            if let Some(parent) = path.parent() {
+                parents.insert(parent.to_path_buf());
+            }
+        }
+    }
+    parents
+}
+
 /// True when two distinct non-symlink watched directories share `(dev, ino)` (such as a bind
 /// mount). Linux inotify uses one watch descriptor for both paths, so an event may name only one
 /// of them; every non-ignored event therefore falls back to Resync.
@@ -550,12 +794,12 @@ fn classify_event(event: &notify::Result<notify::Event>, index: &mut WatchIndex)
     for idx in dirty_dirs {
         index.entries[idx].dirty_epoch = index.entries[idx].dirty_epoch.saturating_add(1);
     }
-    // A watched folder that contains a symlink (or changed since its last off-lock scan)
-    // may display target metadata for an entry modified elsewhere, so include it without
-    // doing any disk I/O on the notify callback thread.
+    // A watched folder that contains a symlink (or changed since its last off-lock scan) or an
+    // aliased mount point may display target metadata for an entry modified elsewhere, so include
+    // it without doing any disk I/O on the notify callback thread.
     for entry in &index.entries {
         if entry.is_dir
-            && (entry.contains_symlink || entry.symlink_dirty())
+            && (entry.contains_symlink || entry.symlink_dirty() || entry.contains_aliased_mount)
             && !matched.iter().any(|p| p == &entry.raw)
         {
             matched.push(entry.raw.clone());
@@ -1187,6 +1431,7 @@ mod tests {
             is_dir: true,
             via_link: false,
             contains_symlink: contains,
+            contains_aliased_mount: false,
             scanned_epoch: scanned,
             dirty_epoch: dirty,
         };
@@ -1268,6 +1513,7 @@ mod tests {
             is_dir: true,
             via_link: false,
             contains_symlink: false,
+            contains_aliased_mount: false,
             scanned_epoch: 0,
             dirty_epoch: 0,
         });
@@ -1463,6 +1709,7 @@ mod tests {
             is_dir: true,
             via_link: false,
             contains_symlink: false,
+            contains_aliased_mount: false,
             scanned_epoch: 0,
             dirty_epoch: 0,
         });
@@ -1501,6 +1748,294 @@ mod tests {
     }
 
     #[test]
+    fn parse_aliased_mount_parents_handles_binds_ordinary_mounts_btrfs_and_escapes() {
+        // 1. Bind of a folder (/a/m), bind of a file (/fdir/f2), ordinary single mounts (/boot, /proc, /home),
+        //    and a mount point name containing escaped space (\040) and backslash (\134).
+        let standard_table = "\
+29 1 8:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw\n\
+30 29 8:2 / /boot rw,relatime shared:2 - ext4 /dev/vda2 rw\n\
+31 29 0:24 / /proc rw,nosuid,nodev,noexec shared:3 - proc proc rw\n\
+32 29 8:3 / /home rw,relatime shared:4 - ext4 /dev/vda3 rw\n\
+33 29 8:1 /a/b/c /a/m rw,relatime shared:1 - ext4 /dev/vda1 rw\n\
+34 29 8:1 /a/b/f /fdir/f2 rw,relatime shared:1 - ext4 /dev/vda1 rw\n\
+35 29 8:1 /a/b/c /sp/my\\040mount\\134dir rw,relatime shared:1 - ext4 /dev/vda1 rw\n";
+        let parents = parse_aliased_mount_parents(standard_table);
+        let expected: BTreeSet<PathBuf> = [
+            PathBuf::from("/a"),
+            PathBuf::from("/fdir"),
+            PathBuf::from("/sp"),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            parents, expected,
+            "ordinary single mounts must not mark /, while folder/file binds and escaped names mark their parent"
+        );
+        assert_eq!(
+            unescape_mountinfo_path("/sp/my\\040mount\\134dir"),
+            PathBuf::from("/sp/my mount\\dir")
+        );
+
+        // 2. Btrfs with two subvolumes sharing the same major:minor (0:35) marks both parents (/ and /data).
+        let btrfs_table = "\
+29 1 8:1 / / rw,relatime - ext4 /dev/vda1 rw\n\
+40 29 0:35 /@data /data rw,relatime - btrfs /dev/vdb rw,subvol=/@data\n\
+41 40 0:35 /@home /data/home rw,relatime - btrfs /dev/vdb rw,subvol=/@home\n";
+        let btrfs_parents = parse_aliased_mount_parents(btrfs_table);
+        let expected_btrfs: BTreeSet<PathBuf> = [PathBuf::from("/"), PathBuf::from("/data")]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            btrfs_parents, expected_btrfs,
+            "btrfs subvolumes sharing major:minor mark their parent folders"
+        );
+
+        // 3. `contains_aliased_mount` is separate from `contains_symlink`: symlink scan clearing
+        //    `contains_symlink = false` never clears `contains_aliased_mount`, and `classify_event`
+        //    still includes the folder on events elsewhere.
+        let dir_a = PathBuf::from("/nonexistent/mount-a");
+        let dir_b = PathBuf::from("/nonexistent/mount-b");
+        let mut index = WatchIndex::default();
+        index.entries.push(ResolvedEntry {
+            raw: dir_a.display().to_string(),
+            abs: dir_a.clone(),
+            target: Some(dir_a.clone()),
+            is_dir: true,
+            via_link: false,
+            contains_symlink: false,
+            contains_aliased_mount: true,
+            scanned_epoch: 1,
+            dirty_epoch: 2,
+        });
+        index.entries.push(ResolvedEntry {
+            raw: dir_b.display().to_string(),
+            abs: dir_b.clone(),
+            target: Some(dir_b.clone()),
+            is_dir: true,
+            via_link: false,
+            contains_symlink: false,
+            contains_aliased_mount: false,
+            scanned_epoch: 1,
+            dirty_epoch: 1,
+        });
+        index.by_interest.insert(dir_a.clone(), vec![0]);
+        index.by_interest.insert(dir_b.clone(), vec![1]);
+        index.dir_by_path.insert(dir_a.clone(), vec![0]);
+        index.dir_by_path.insert(dir_b.clone(), vec![1]);
+        index.dir_interests.insert(dir_a.clone());
+        index.dir_interests.insert(dir_b.clone());
+
+        commit_symlink_scans(&mut index.entries, &[(0, Some(dir_a.clone()), 2, false)]);
+        assert!(
+            !index.entries[0].contains_symlink && !index.entries[0].symlink_dirty(),
+            "symlink scan cleared dirty and symlink flag"
+        );
+        assert!(
+            index.entries[0].contains_aliased_mount,
+            "symlink scan must not clear contains_aliased_mount"
+        );
+
+        let edit_b = notify::Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )))
+        .add_path(dir_b.join("f.txt"));
+        match classify_event(&Ok(edit_b), &mut index) {
+            EventEffect::Paths(paths) => {
+                let got: BTreeSet<String> = paths.into_iter().collect();
+                let expected: BTreeSet<String> =
+                    [dir_a.display().to_string(), dir_b.display().to_string()]
+                        .into_iter()
+                        .collect();
+                assert_eq!(got, expected, "folder with aliased mount included on event");
+            }
+            other => panic!("expected Paths, got {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_watch_resyncs_and_tracks_real_bind_mount_before_and_after_watch_setup() {
+        const CHILD_ENV: &str = "CHARIOX_WATCH_BIND_MOUNT_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("current test executable");
+            let output = std::process::Command::new("unshare")
+                .args([
+                    "-Urm",
+                    "--",
+                    exe.to_str().expect("utf8 exe path"),
+                    "--exact",
+                    "machine_files::watch::tests::native_watch_resyncs_and_tracks_real_bind_mount_before_and_after_watch_setup",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("spawn unshare -Urm");
+            assert!(
+                output.status.success(),
+                "real bind-mount test requires unshare -Urm and does not pass when disallowed (status={:?}, stdout={}, stderr={})",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let root =
+                std::env::temp_dir().join(format!("files-watch-bind-{}", rand::random::<u64>()));
+            let a = root.join("a");
+            let b = a.join("b");
+            let c = b.join("c");
+            let m = a.join("m");
+            let f = b.join("f.txt");
+            let f2 = a.join("f2.txt");
+            for d in [&c, &m] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            std::fs::write(&f, "v0").unwrap();
+            std::fs::write(&f2, "").unwrap();
+
+            let mount_bind = |src: &Path, dst: &Path| {
+                let st = std::process::Command::new("mount")
+                    .arg("--bind")
+                    .arg(src)
+                    .arg(dst)
+                    .status()
+                    .expect("mount --bind");
+                assert!(
+                    st.success(),
+                    "mount --bind {} {} failed ({st:?})",
+                    src.display(),
+                    dst.display()
+                );
+            };
+            let umount = |dst: &Path| {
+                let st = std::process::Command::new("umount")
+                    .arg(dst)
+                    .status()
+                    .expect("umount");
+                assert!(st.success(), "umount {} failed ({st:?})", dst.display());
+            };
+
+            let (root_s, a_s, b_s, c_s) = (
+                root.display().to_string(),
+                a.display().to_string(),
+                b.display().to_string(),
+                c.display().to_string(),
+            );
+
+            // Part 1: folder bind (/a/m -> /a/b/c) and file bind (/a/f2 -> /a/b/f) exist BEFORE watch setup.
+            mount_bind(&c, &m);
+            mount_bind(&f, &f2);
+            let mut watch = FileWatch::new(
+                &[root_s.clone(), a_s.clone(), b_s.clone(), c_s.clone()],
+                StateGuard::default(),
+            )
+            .unwrap();
+
+            // Creating a file in /a/b/c updates /a/m's mtime in /a -> /a must be named (and not /root).
+            std::fs::write(c.join("in-c-1.txt"), "1").unwrap();
+            let batch = tokio::time::timeout(Duration::from_millis(500), watch.changed())
+                .await
+                .expect("create inside pre-existing bind-mounted folder")
+                .unwrap();
+            match batch {
+                FileWatchBatch::Paths(paths) => {
+                    let got: BTreeSet<String> = paths.into_iter().collect();
+                    let expected: BTreeSet<String> =
+                        [a_s.clone(), b_s.clone(), c_s.clone()].into_iter().collect();
+                    assert_eq!(
+                        got, expected,
+                        "pre-existing bind mount /a/m causes /a to refresh on create in /a/b/c (without /root)"
+                    );
+                }
+                other => panic!("expected Paths batch for pre-existing bind mount, got {other:?}"),
+            }
+
+            // Rewriting /a/b/f updates /a/f2's size/mtime in /a -> /a must be named (and not /root or /a/b/c).
+            std::fs::write(&f, "v1-longer").unwrap();
+            let batch = tokio::time::timeout(Duration::from_millis(500), watch.changed())
+                .await
+                .expect("rewrite of pre-existing bind-mounted file")
+                .unwrap();
+            match batch {
+                FileWatchBatch::Paths(paths) => {
+                    let got: BTreeSet<String> = paths.into_iter().collect();
+                    let expected: BTreeSet<String> = [a_s.clone(), b_s.clone()].into_iter().collect();
+                    assert_eq!(
+                        got, expected,
+                        "pre-existing file bind mount /a/f2 causes /a to refresh on rewrite of /a/b/f"
+                    );
+                }
+                other => panic!("expected Paths batch for pre-existing file bind mount, got {other:?}"),
+            }
+            drop(watch);
+            umount(&f2);
+            umount(&m);
+
+            // Part 2: watch set up with NO bind mounts yet, then `mount --bind /a/b/c /a/m` created AFTER setup.
+            let mut watch = FileWatch::new(
+                &[root_s, a_s.clone(), b_s.clone(), c_s.clone()],
+                StateGuard::default(),
+            )
+            .unwrap();
+
+            // Without any bind mount, rewriting /a/b/f notifies only /a/b (not /a).
+            std::fs::write(&f, "v2-no-bind").unwrap();
+            let batch = tokio::time::timeout(Duration::from_millis(500), watch.changed())
+                .await
+                .expect("rewrite without bind mount")
+                .unwrap();
+            assert_eq!(
+                batch,
+                FileWatchBatch::Paths(vec![b_s.clone()]),
+                "without bind mount, rewrite of /a/b/f notifies only /a/b"
+            );
+
+            // Now mount /a/m AFTER the watch was created.
+            mount_bind(&c, &m);
+
+            // First event after the new mount MUST Resync via poll(POLLPRI|POLLERR) on /proc/self/mountinfo.
+            std::fs::write(c.join("in-c-after-mount-1.txt"), "after1").unwrap();
+            let batch = tokio::time::timeout(Duration::from_millis(500), watch.changed())
+                .await
+                .expect("first event after post-setup bind mount")
+                .unwrap();
+            assert_eq!(
+                batch,
+                FileWatchBatch::Resync,
+                "first event after a new mount must Resync via /proc/self/mountinfo poll"
+            );
+
+            // Second event after rearm re-read /proc/self/mountinfo includes /a via contains_aliased_mount (not /root).
+            std::fs::write(c.join("in-c-after-mount-2.txt"), "after2").unwrap();
+            let batch = tokio::time::timeout(Duration::from_millis(500), watch.changed())
+                .await
+                .expect("second event after post-setup bind mount")
+                .unwrap();
+            match batch {
+                FileWatchBatch::Paths(paths) => {
+                    let got: BTreeSet<String> = paths.into_iter().collect();
+                    let expected: BTreeSet<String> = [a_s, b_s, c_s].into_iter().collect();
+                    assert_eq!(
+                        got, expected,
+                        "after rearm re-read mountinfo, /a is included on subsequent events in /a/b/c"
+                    );
+                }
+                other => panic!("expected Paths batch after rearm re-read mountinfo, got {other:?}"),
+            }
+
+            drop(watch);
+            umount(&m);
+            std::fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
     fn classify_event_preserves_tilde_raw_path_and_forces_resync_on_rescan_or_error() {
         let mut index = WatchIndex::default();
         let abs = PathBuf::from("/home/me/work");
@@ -1511,6 +2046,7 @@ mod tests {
             is_dir: true,
             via_link: false,
             contains_symlink: false,
+            contains_aliased_mount: false,
             scanned_epoch: 0,
             dirty_epoch: 0,
         });
