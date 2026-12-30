@@ -3130,3 +3130,45 @@ async fn remote_focus_never_becomes_a_matching_local_assistant_on_restart_power_
         }
     }
 }
+
+/// Row 2755: assistant instructions stay consistent with Mail's `mail_draft` schema: pass the
+/// spoken name or spelled letters straight into `mail_draft` without checking contacts first,
+/// guarding sole near-match retries to sound/accent differences, asking ONE short question on
+/// multiple/missing matches, saying to whom it was sent, and staying within the assistant
+/// instruction size ceiling (<= 8829 bytes).
+#[test]
+fn row_2755_assistant_instructions_pass_spoken_name_straight_to_mail_draft() {
+    let instructions =
+        include_str!("../../../../base/src/provider/assistant_runtime_instructions.md");
+    assert!(
+        instructions.contains("mail_draft")
+            && instructions.contains("mail_send")
+            && instructions.contains("without checking contacts first"),
+        "assistant instructions must direct spoken names straight to mail_draft without checking contacts first"
+    );
+    assert!(
+        !instructions.contains("find the address with `mail_people`"),
+        "assistant instructions must not contradict mail_draft by telling the assistant to check mail_people first"
+    );
+    assert!(
+        instructions.contains("ONE short question")
+            && instructions.contains("have the name spelled"),
+        "assistant instructions must ask one short question on multiple/missing matches and offer spelling"
+    );
+    assert!(
+        instructions.contains("differs by sound or accent"),
+        "assistant instructions must restrict sole near-match retries to sound or accent differences"
+    );
+    assert!(
+        instructions.contains("say to whom you sent it"),
+        "assistant instructions must tell the assistant to say to whom it sent the email"
+    );
+    assert!(
+        !instructions.contains("so the person confirms with a single Send/Cancel card"),
+        "assistant instructions must not claim a Send/Cancel card when mail_send sends at once"
+    );
+    assert!(
+        instructions.contains("mention a card only then"),
+        "assistant instructions must mention a card only when mail_send returns one"
+    );
+}

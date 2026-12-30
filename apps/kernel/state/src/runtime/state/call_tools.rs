@@ -721,6 +721,10 @@ impl KernelRuntimeState {
     async fn saved_numbers_for(
         &self,
         said: &str,
+        operation: &'static str,
+        code_prefix: &str,
+        nothing_done: &str,
+        retry_verb: &str,
     ) -> Result<
         (
             Vec<crate::calls::NamedNumber>,
@@ -757,14 +761,14 @@ impl KernelRuntimeState {
             }
             tokio::time::sleep(CONTACTS_LOOK_AGAIN).await;
         }
-        let (code, why, found) = match last {
+        let (code_suffix, why, found) = match last {
             Some((BookMissing::NotLoadedYet, found)) => (
-                "call_contacts_not_loaded",
+                "contacts_not_loaded",
                 "The phone's contacts are not loaded yet.",
                 found,
             ),
             other => (
-                "call_contacts_unreadable",
+                "contacts_unreadable",
                 "The phone's contacts could not be read just now.",
                 other.map(|(_, found)| found).unwrap_or_default(),
             ),
@@ -773,12 +777,17 @@ impl KernelRuntimeState {
             "Try again, or ask the person for the number.".to_owned()
         } else {
             format!(
-                "So far \"{}\" fits only: {}. If the person means one of these, call with exactly those words; else try again.",
+                "So far \"{}\" fits only: {}. If the person means one of these, {retry_verb} with exactly those words; else try again.",
                 said.trim(),
                 told_apart(&found)
             )
         };
-        Err(refusal(code, format!("{why} Nothing was dialled. {next}")))
+        Err(DaemonError::RelayTransport {
+            operation,
+            code: format!("{code_prefix}_{code_suffix}"),
+            message: format!("{why} {nothing_done} {next}"),
+            retryable: false,
+        })
     }
 
     /// The number an agent's call goes to: the one it gave, or the one saved in Contacts at this moment for the
@@ -786,15 +795,60 @@ impl KernelRuntimeState {
     /// near matches), it dials at once with no confirmation card; when two fit, nobody fits, or an explicit
     /// spelled row is unfinished/non-exact, nothing is dialled and the agent learns what to ask the person.
     pub async fn number_to_dial(&self, said: &str) -> Result<String, DaemonError> {
+        self.resolve_contact_phone(
+            said,
+            "calls",
+            "call",
+            "Nothing was dialled.",
+            "call again",
+            true,
+        )
+        .await
+    }
+
+    /// The number an agent's text message goes to when the person gave a contact name instead of an E.164 number.
+    /// Requires an exact (or accent-folded) match for automatic sending; a single non-exact near match refuses
+    /// with the nearest saved contact name and "Nothing was sent." so SMS never silently texts the wrong person.
+    pub(crate) async fn number_to_text(&self, said: &str) -> Result<String, DaemonError> {
+        self.resolve_contact_phone(
+            said,
+            "messages",
+            "messages",
+            "Nothing was sent.",
+            "text again",
+            false,
+        )
+        .await
+    }
+
+    async fn resolve_contact_phone(
+        &self,
+        said: &str,
+        operation: &'static str,
+        code_prefix: &str,
+        nothing_done: &str,
+        retry_verb: &str,
+        allow_single_near_auto: bool,
+    ) -> Result<String, DaemonError> {
         if crate::calls::emergency::normalize_dial_number(said).is_ok() {
             return Ok(said.to_owned());
         }
-        let (mut found, mut near, contacts) = self.saved_numbers_for(said).await?;
+        let refuse_phone = |code: String, message: String| DaemonError::RelayTransport {
+            operation,
+            code,
+            message,
+            retryable: false,
+        };
+        let (mut found, mut near, contacts) = self
+            .saved_numbers_for(said, operation, code_prefix, nothing_done, retry_verb)
+            .await?;
+        let not_found_code = format!("{code_prefix}_contact_not_found");
+        let unclear_code = format!("{code_prefix}_contact_unclear");
         match found.len() {
-            0 if near.is_empty() => Err(refusal(
-                "call_contact_not_found",
+            0 if near.is_empty() => Err(refuse_phone(
+                not_found_code,
                 format!(
-                    "No saved contact with a phone number is called \"{}\". Nothing was dialled. Ask the person for the full name or the number.",
+                    "No saved contact with a phone number is called \"{}\". {nothing_done} Tell the person nobody matched and offer to have the name spelled, or ask for the number.",
                     said.trim()
                 ),
             )),
@@ -809,7 +863,11 @@ impl KernelRuntimeState {
                 let explicitly_spelled =
                     chariox_kernel_base::person_contacts::name_match::extract_spelled_query(said)
                         .is_some();
-                if !explicitly_spelled && distinct_contacts.len() == 1 && near.len() == 1 {
+                if allow_single_near_auto
+                    && !explicitly_spelled
+                    && distinct_contacts.len() == 1
+                    && near.len() == 1
+                {
                     return Ok(near.remove(0).number);
                 }
                 let (code, message) = if distinct_contacts.len() == 1 && near.len() == 1 {
@@ -821,9 +879,9 @@ impl KernelRuntimeState {
                         near[0].told_apart()
                     };
                     (
-                        "call_contact_not_found",
+                        not_found_code,
                         format!(
-                            "No exact saved contact for heard as \"{}\". Nearest saved contact: {}. Nothing was dialled. If this is who the person meant, call again with \"{}\"; otherwise ask the person.",
+                            "No exact saved contact for heard as \"{}\". Nearest saved contact: {}. {nothing_done} If this is the sole near match and spelling differs only by sound or accent, {retry_verb} with \"{}\"; otherwise ask the person one short question.",
                             said.trim(),
                             near[0].told_apart(),
                             call_with
@@ -831,30 +889,30 @@ impl KernelRuntimeState {
                     )
                 } else if distinct_contacts.len() == 1 {
                     (
-                        "call_contact_unclear",
+                        unclear_code,
                         format!(
-                            "More than one saved number fits \"{}\": {}. Nothing was dialled. Ask the person which one, then call with exactly those words.",
+                            "More than one saved number fits \"{}\": {}. {nothing_done} Ask the person one short question which one, then {retry_verb} with exactly those words.",
                             said.trim(),
                             told_apart(&near)
                         ),
                     )
                 } else {
                     (
-                        "call_contact_unclear",
+                        unclear_code,
                         format!(
-                            "More than one saved contact fits \"{}\": {}. Nothing was dialled. Ask the person which one, then call with that exact name.",
+                            "More than one saved contact fits \"{}\": {}. {nothing_done} Ask the person one short question which one, then {retry_verb} with that exact name.",
                             said.trim(),
                             told_apart(&near)
                         ),
                     )
                 };
-                Err(refusal(code, message))
+                Err(refuse_phone(code, message))
             }
             1 => Ok(found.remove(0).number),
-            _ => Err(refusal(
-                "call_contact_unclear",
+            _ => Err(refuse_phone(
+                unclear_code,
                 format!(
-                    "More than one saved number fits \"{}\": {}. Nothing was dialled. Ask the person which one, then call with exactly those words.",
+                    "More than one saved number fits \"{}\": {}. {nothing_done} Ask the person one short question which one, then {retry_verb} with exactly those words.",
                     said.trim(),
                     told_apart(&found)
                 ),
