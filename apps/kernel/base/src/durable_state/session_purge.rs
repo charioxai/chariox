@@ -23,8 +23,8 @@ use super::{
 };
 use crate::error::DaemonError;
 use crate::prompt_attachment_storage::ref_index::{
-    self, BackfillChunkProgress, OWNER_AGENT_INBOX, OWNER_AGENT_TASK, OWNER_CHECKPOINT_ENTITY,
-    OWNER_DURABLE_EVENT, OWNER_OWNER_CHECKPOINT,
+    self, BackfillChunkProgress, PendingAttachmentDelete, OWNER_AGENT_INBOX, OWNER_AGENT_TASK,
+    OWNER_CHECKPOINT_ENTITY, OWNER_DURABLE_EVENT, OWNER_OWNER_CHECKPOINT,
 };
 use crate::prompt_attachment_storage::{
     collect_managed_attachment_paths_from_json, ManagedAttachmentRoots,
@@ -754,7 +754,7 @@ impl DurableKernelStateStore {
     pub fn list_pending_managed_attachment_deletes(
         &self,
         limit: usize,
-    ) -> Result<Vec<PathBuf>, DaemonError> {
+    ) -> Result<Vec<PendingAttachmentDelete>, DaemonError> {
         let connection = self.lock_connection("durable_state.list_pending_attachment_deletes")?;
         ref_index::list_pending_delete_paths(&connection, limit).map_err(|error| {
             DaemonError::LocalTransport {
@@ -781,15 +781,15 @@ impl DurableKernelStateStore {
 
     pub fn clear_pending_managed_attachment_deletes(
         &self,
-        paths: &[PathBuf],
+        entries: &[PendingAttachmentDelete],
     ) -> Result<usize, DaemonError> {
-        if paths.is_empty() {
+        if entries.is_empty() {
             return Ok(0);
         }
-        let paths_owned = paths.to_vec();
+        let entries_owned = entries.to_vec();
         self.run_attachment_custom_write(
             "durable_state.clear_pending_attachment_deletes",
-            move |conn| ref_index::clear_pending_delete_paths(conn, &paths_owned),
+            move |conn| ref_index::clear_pending_delete_paths(conn, &entries_owned),
         )
     }
 
@@ -878,7 +878,21 @@ impl DurableKernelStateStore {
             (stage, cursor)
         };
 
-        type BackfillRefEntry = (String, Option<String>, Option<String>, BTreeSet<PathBuf>);
+        enum BackfillSourceKey {
+            DurableEvent(String),
+            OwnerCheckpoint(String, String, String),
+            CheckpointEntity(String, String),
+            AgentTask(String),
+            AgentInbox(i64),
+        }
+        struct BackfillRefEntry {
+            source_key: BackfillSourceKey,
+            owner_id: String,
+            session_id: Option<String>,
+            agent_id: Option<String>,
+            scanned_payload: String,
+            paths: BTreeSet<PathBuf>,
+        }
         type DurableEventBackfillRow = (i64, String, String, Option<String>, Option<String>);
         let roots = self.attachment_roots();
         enum ExtractedStage {
@@ -891,7 +905,7 @@ impl DurableKernelStateStore {
             Snapshots {
                 rows_scanned: usize,
                 next_cursor: i64,
-                snapshots: Vec<(i64, String)>,
+                snapshot_ids: Vec<i64>,
             },
         }
 
@@ -943,7 +957,14 @@ impl DurableKernelStateStore {
                                 subject_id.as_deref(),
                                 &json,
                             );
-                            entries.push((event_id, session_id, agent_id, paths));
+                            entries.push(BackfillRefEntry {
+                                source_key: BackfillSourceKey::DurableEvent(event_id.clone()),
+                                owner_id: event_id,
+                                session_id,
+                                agent_id,
+                                scanned_payload: json,
+                                paths,
+                            });
                         }
                     }
                 }
@@ -1007,12 +1028,18 @@ impl DurableKernelStateStore {
                                 Some(entity_id.as_str()),
                                 &json,
                             );
-                            entries.push((
-                                format!("{owner_id}:{entity_kind}:{entity_id}"),
+                            entries.push(BackfillRefEntry {
+                                owner_id: format!("{owner_id}:{entity_kind}:{entity_id}"),
+                                source_key: BackfillSourceKey::OwnerCheckpoint(
+                                    owner_id,
+                                    entity_kind,
+                                    entity_id,
+                                ),
                                 session_id,
                                 agent_id,
+                                scanned_payload: json,
                                 paths,
-                            ));
+                            });
                         }
                     }
                 }
@@ -1071,12 +1098,17 @@ impl DurableKernelStateStore {
                                 Some(entity_id.as_str()),
                                 &json,
                             );
-                            entries.push((
-                                format!("{entity_kind}:{entity_id}"),
+                            entries.push(BackfillRefEntry {
+                                owner_id: format!("{entity_kind}:{entity_id}"),
+                                source_key: BackfillSourceKey::CheckpointEntity(
+                                    entity_kind,
+                                    entity_id,
+                                ),
                                 session_id,
                                 agent_id,
+                                scanned_payload: json,
                                 paths,
-                            ));
+                            });
                         }
                     }
                 }
@@ -1123,14 +1155,14 @@ impl DurableKernelStateStore {
                 };
                 let rows_scanned = rows.len();
                 let next_cursor = rows.last().map(|r| r.0).unwrap_or(cursor);
-                let snapshots = rows
+                let snapshot_ids = rows
                     .into_iter()
-                    .filter_map(|(_rowid, sid, maybe_json)| maybe_json.map(|json| (sid, json)))
+                    .filter_map(|(_rowid, sid, maybe_json)| maybe_json.map(|_| sid))
                     .collect();
                 ExtractedStage::Snapshots {
                     rows_scanned,
                     next_cursor,
-                    snapshots,
+                    snapshot_ids,
                 }
             }
             4 => {
@@ -1179,12 +1211,14 @@ impl DurableKernelStateStore {
                         let mut paths = BTreeSet::new();
                         collect_managed_attachment_paths_from_json(&json, &roots, &mut paths);
                         if !paths.is_empty() {
-                            entries.push((
-                                task_id,
-                                (!room_id.is_empty()).then_some(room_id),
-                                (!agent_id.is_empty()).then_some(agent_id),
+                            entries.push(BackfillRefEntry {
+                                source_key: BackfillSourceKey::AgentTask(task_id.clone()),
+                                owner_id: task_id,
+                                session_id: (!room_id.is_empty()).then_some(room_id),
+                                agent_id: (!agent_id.is_empty()).then_some(agent_id),
+                                scanned_payload: json,
                                 paths,
-                            ));
+                            });
                         }
                     }
                 }
@@ -1241,12 +1275,14 @@ impl DurableKernelStateStore {
                         let mut paths = BTreeSet::new();
                         collect_managed_attachment_paths_from_json(&json, &roots, &mut paths);
                         if !paths.is_empty() {
-                            entries.push((
-                                seq.to_string(),
-                                (!room_id.is_empty()).then_some(room_id),
-                                (!agent_id.is_empty()).then_some(agent_id),
+                            entries.push(BackfillRefEntry {
+                                source_key: BackfillSourceKey::AgentInbox(seq),
+                                owner_id: seq.to_string(),
+                                session_id: (!room_id.is_empty()).then_some(room_id),
+                                agent_id: (!agent_id.is_empty()).then_some(agent_id),
+                                scanned_payload: json,
                                 paths,
-                            ));
+                            });
                         }
                     }
                 }
@@ -1264,7 +1300,7 @@ impl DurableKernelStateStore {
         self.run_attachment_custom_write(
             "durable_state.commit_attachment_backfill_chunk",
             move |conn| {
-                let tx = conn.transaction()?;
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 let (rows_scanned, next_cursor, refs_indexed) = match extracted {
                     ExtractedStage::Standard {
                         owner_kind,
@@ -1273,29 +1309,108 @@ impl DurableKernelStateStore {
                         entries,
                     } => {
                         let mut refs_indexed = 0usize;
-                        for (owner_id, session_id, agent_id, paths) in &entries {
-                            refs_indexed += ref_index::insert_refs_for_paths(
-                                &tx,
-                                owner_kind,
-                                owner_id,
-                                session_id.as_deref(),
-                                agent_id.as_deref(),
-                                paths,
-                            )?;
+                        for entry in &entries {
+                            // Re-verify row existence and freshness inside the write tx so a
+                            // Room delete or in-place scrub between read and commit cannot
+                            // insert phantom refs.
+                            let current_payload: Option<String> = match &entry.source_key {
+                                BackfillSourceKey::DurableEvent(event_id) => tx
+                                    .query_row(
+                                        "SELECT payload_json FROM durable_state_events
+                                         WHERE event_id = ?1",
+                                        [event_id.as_str()],
+                                        |row| row.get(0),
+                                    )
+                                    .optional()?,
+                                BackfillSourceKey::OwnerCheckpoint(
+                                    owner_id,
+                                    entity_kind,
+                                    entity_id,
+                                ) => tx
+                                    .query_row(
+                                        "SELECT payload_json
+                                         FROM durable_state_owner_checkpoint_entities
+                                         WHERE owner_id = ?1 AND entity_kind = ?2 AND entity_id = ?3",
+                                        params![
+                                            owner_id.as_str(),
+                                            entity_kind.as_str(),
+                                            entity_id.as_str()
+                                        ],
+                                        |row| row.get(0),
+                                    )
+                                    .optional()?,
+                                BackfillSourceKey::CheckpointEntity(entity_kind, entity_id) => tx
+                                    .query_row(
+                                        "SELECT payload_json
+                                         FROM durable_state_checkpoint_entities
+                                         WHERE entity_kind = ?1 AND entity_id = ?2",
+                                        params![entity_kind.as_str(), entity_id.as_str()],
+                                        |row| row.get(0),
+                                    )
+                                    .optional()?,
+                                BackfillSourceKey::AgentTask(task_id) => tx
+                                    .query_row(
+                                        "SELECT payload FROM agent_tasks WHERE task_id = ?1",
+                                        [task_id.as_str()],
+                                        |row| row.get(0),
+                                    )
+                                    .optional()?,
+                                BackfillSourceKey::AgentInbox(sequence) => tx
+                                    .query_row(
+                                        "SELECT payload FROM agent_inbox WHERE sequence = ?1",
+                                        [*sequence],
+                                        |row| row.get(0),
+                                    )
+                                    .optional()?,
+                            };
+                            let Some(current_payload) = current_payload else {
+                                continue;
+                            };
+                            if current_payload == entry.scanned_payload {
+                                refs_indexed += ref_index::insert_refs_for_paths(
+                                    &tx,
+                                    owner_kind,
+                                    &entry.owner_id,
+                                    entry.session_id.as_deref(),
+                                    entry.agent_id.as_deref(),
+                                    &entry.paths,
+                                )?;
+                            } else {
+                                refs_indexed += ref_index::replace_refs_from_json(
+                                    &tx,
+                                    owner_kind,
+                                    &entry.owner_id,
+                                    entry.session_id.as_deref(),
+                                    entry.agent_id.as_deref(),
+                                    &current_payload,
+                                    &roots,
+                                )?;
+                            }
                         }
                         (rows_scanned, next_cursor, refs_indexed)
                     }
                     ExtractedStage::Snapshots {
                         rows_scanned,
                         next_cursor,
-                        snapshots,
+                        snapshot_ids,
                     } => {
                         let mut refs_indexed = 0usize;
-                        for (snapshot_id, json) in &snapshots {
+                        for snapshot_id in &snapshot_ids {
+                            let current_json: Option<String> = tx
+                                .query_row(
+                                    "SELECT payload_json FROM durable_state_snapshots
+                                     WHERE snapshot_id = ?1",
+                                    [*snapshot_id],
+                                    |row| row.get(0),
+                                )
+                                .optional()?;
+                            let Some(current_json) = current_json else {
+                                continue;
+                            };
                             refs_indexed += ref_index::replace_snapshot_refs_from_json(
                                 &tx,
                                 *snapshot_id,
-                                json,
+                                &current_json,
                                 &roots,
                             )?;
                         }

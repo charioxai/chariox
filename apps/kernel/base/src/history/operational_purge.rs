@@ -11,12 +11,13 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use super::OperationalHistoryStore;
 use crate::error::DaemonError;
 use crate::prompt_attachment_storage::ref_index::{
-    self, BackfillChunkProgress, OWNER_ARCHIVE_OUTBOX, OWNER_HANDOFF_BRIEF, OWNER_HISTORY_EVENT,
+    self, BackfillChunkProgress, PendingAttachmentDelete, OWNER_ARCHIVE_OUTBOX,
+    OWNER_HANDOFF_BRIEF, OWNER_HISTORY_EVENT,
 };
 use crate::prompt_attachment_storage::{
     collect_managed_attachment_paths_from_json, collect_managed_attachment_paths_from_text,
@@ -419,7 +420,7 @@ impl OperationalHistoryStore {
     pub fn list_pending_managed_attachment_deletes(
         &self,
         limit: usize,
-    ) -> Result<Vec<PathBuf>, DaemonError> {
+    ) -> Result<Vec<PendingAttachmentDelete>, DaemonError> {
         let connection = self.lock_read_connection(None)?;
         ref_index::list_pending_delete_paths(&connection, limit).map_err(|error| {
             purge_error(
@@ -457,9 +458,9 @@ impl OperationalHistoryStore {
 
     pub fn clear_pending_managed_attachment_deletes(
         &self,
-        paths: &[PathBuf],
+        entries: &[PendingAttachmentDelete],
     ) -> Result<usize, DaemonError> {
-        if paths.is_empty() {
+        if entries.is_empty() {
             return Ok(0);
         }
         let connection = self.connection.lock().map_err(|error| {
@@ -469,7 +470,7 @@ impl OperationalHistoryStore {
                 error.to_string(),
             )
         })?;
-        ref_index::clear_pending_delete_paths(&connection, paths).map_err(|error| {
+        ref_index::clear_pending_delete_paths(&connection, entries).map_err(|error| {
             purge_error(
                 None,
                 "clear pending operational history attachment deletes",
@@ -572,29 +573,61 @@ impl OperationalHistoryStore {
                         let mut paths = BTreeSet::new();
                         collect_managed_attachment_paths_from_json(&json, &roots, &mut paths);
                         if !paths.is_empty() {
-                            extracted.push((event_id, session_id, agent_id, paths));
+                            extracted.push((event_id, session_id, agent_id, json, paths));
                         }
                     }
                 }
                 let mut connection = self.connection.lock().map_err(|error| {
                     purge_error(None, "lock history for backfill commit", error.to_string())
                 })?;
-                let tx = connection.transaction().map_err(|error| {
-                    purge_error(None, "begin history backfill commit", error.to_string())
-                })?;
-                let mut refs_indexed = 0usize;
-                for (event_id, session_id, agent_id, paths) in &extracted {
-                    refs_indexed += ref_index::insert_refs_for_paths(
-                        &tx,
-                        OWNER_HISTORY_EVENT,
-                        event_id,
-                        session_id.as_deref(),
-                        agent_id.as_deref(),
-                        paths,
-                    )
+                let tx = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|error| {
-                        purge_error(None, "insert backfilled history refs", error.to_string())
+                        purge_error(None, "begin history backfill commit", error.to_string())
                     })?;
+                let mut refs_indexed = 0usize;
+                for (event_id, session_id, agent_id, scanned_json, paths) in &extracted {
+                    // Re-verify row existence and freshness inside the write tx so a Room delete
+                    // or in-place replacement between read and commit cannot leave phantom refs.
+                    let current_json: Option<String> = tx
+                        .query_row(
+                            "SELECT event_json FROM history_events WHERE event_id = ?1",
+                            [event_id.as_str()],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(|error| {
+                            purge_error(None, "verify history backfill row", error.to_string())
+                        })?;
+                    let Some(current_json) = current_json else {
+                        continue;
+                    };
+                    if current_json == *scanned_json {
+                        refs_indexed += ref_index::insert_refs_for_paths(
+                            &tx,
+                            OWNER_HISTORY_EVENT,
+                            event_id,
+                            session_id.as_deref(),
+                            agent_id.as_deref(),
+                            paths,
+                        )
+                        .map_err(|error| {
+                            purge_error(None, "insert backfilled history refs", error.to_string())
+                        })?;
+                    } else {
+                        refs_indexed += ref_index::replace_refs_from_json(
+                            &tx,
+                            OWNER_HISTORY_EVENT,
+                            event_id,
+                            session_id.as_deref(),
+                            agent_id.as_deref(),
+                            &current_json,
+                            &roots,
+                        )
+                        .map_err(|error| {
+                            purge_error(None, "sync backfilled history refs", error.to_string())
+                        })?;
+                    }
                 }
                 ref_index::write_backfill_cursor(&tx, CURSOR_HISTORY_EVENTS, next_cursor).map_err(
                     |error| purge_error(None, "save history backfill cursor", error.to_string()),
@@ -661,29 +694,59 @@ impl OperationalHistoryStore {
                         if !paths.is_empty() {
                             let (session_id, agent_id) =
                                 ref_index::extract_scope_from_durable_json("", None, &json);
-                            extracted.push((event_id, session_id, agent_id, paths));
+                            extracted.push((event_id, session_id, agent_id, json, paths));
                         }
                     }
                 }
                 let mut connection = self.connection.lock().map_err(|error| {
                     purge_error(None, "lock outbox for backfill commit", error.to_string())
                 })?;
-                let tx = connection.transaction().map_err(|error| {
-                    purge_error(None, "begin outbox backfill commit", error.to_string())
-                })?;
-                let mut refs_indexed = 0usize;
-                for (event_id, session_id, agent_id, paths) in &extracted {
-                    refs_indexed += ref_index::insert_refs_for_paths(
-                        &tx,
-                        OWNER_ARCHIVE_OUTBOX,
-                        event_id,
-                        session_id.as_deref(),
-                        agent_id.as_deref(),
-                        paths,
-                    )
+                let tx = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|error| {
-                        purge_error(None, "insert backfilled outbox refs", error.to_string())
+                        purge_error(None, "begin outbox backfill commit", error.to_string())
                     })?;
+                let mut refs_indexed = 0usize;
+                for (event_id, session_id, agent_id, scanned_json, paths) in &extracted {
+                    let current_json: Option<String> = tx
+                        .query_row(
+                            "SELECT event_json FROM history_archive_outbox WHERE event_id = ?1",
+                            [event_id.as_str()],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(|error| {
+                            purge_error(None, "verify outbox backfill row", error.to_string())
+                        })?;
+                    let Some(current_json) = current_json else {
+                        continue;
+                    };
+                    if current_json == *scanned_json {
+                        refs_indexed += ref_index::insert_refs_for_paths(
+                            &tx,
+                            OWNER_ARCHIVE_OUTBOX,
+                            event_id,
+                            session_id.as_deref(),
+                            agent_id.as_deref(),
+                            paths,
+                        )
+                        .map_err(|error| {
+                            purge_error(None, "insert backfilled outbox refs", error.to_string())
+                        })?;
+                    } else {
+                        refs_indexed += ref_index::replace_refs_from_json(
+                            &tx,
+                            OWNER_ARCHIVE_OUTBOX,
+                            event_id,
+                            session_id.as_deref(),
+                            agent_id.as_deref(),
+                            &current_json,
+                            &roots,
+                        )
+                        .map_err(|error| {
+                            purge_error(None, "sync backfilled outbox refs", error.to_string())
+                        })?;
+                    }
                 }
                 ref_index::write_backfill_cursor(&tx, CURSOR_ARCHIVE_OUTBOX, next_cursor).map_err(
                     |error| purge_error(None, "save outbox backfill cursor", error.to_string()),
@@ -775,30 +838,61 @@ impl OperationalHistoryStore {
                         let mut paths = BTreeSet::new();
                         collect_managed_attachment_paths_from_text(&brief, &roots, &mut paths);
                         if !paths.is_empty() {
-                            extracted.push((session_id, agent_id, paths));
+                            extracted.push((session_id, agent_id, brief, paths));
                         }
                     }
                 }
                 let mut connection = self.connection.lock().map_err(|error| {
                     purge_error(None, "lock briefs for backfill commit", error.to_string())
                 })?;
-                let tx = connection.transaction().map_err(|error| {
-                    purge_error(None, "begin briefs backfill commit", error.to_string())
-                })?;
-                let mut refs_indexed = 0usize;
-                for (session_id, agent_id, paths) in &extracted {
-                    let owner_id = format!("{session_id}:{agent_id}");
-                    refs_indexed += ref_index::insert_refs_for_paths(
-                        &tx,
-                        OWNER_HANDOFF_BRIEF,
-                        &owner_id,
-                        Some(session_id.as_str()),
-                        Some(agent_id.as_str()),
-                        paths,
-                    )
+                let tx = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|error| {
-                        purge_error(None, "insert backfilled brief refs", error.to_string())
+                        purge_error(None, "begin briefs backfill commit", error.to_string())
                     })?;
+                let mut refs_indexed = 0usize;
+                for (session_id, agent_id, scanned_brief, paths) in &extracted {
+                    let current_brief: Option<String> = tx
+                        .query_row(
+                            "SELECT brief FROM history_agent_handoff_briefs
+                             WHERE session_id = ?1 AND agent_id = ?2",
+                            params![session_id.as_str(), agent_id.as_str()],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(|error| {
+                            purge_error(None, "verify brief backfill row", error.to_string())
+                        })?;
+                    let Some(current_brief) = current_brief else {
+                        continue;
+                    };
+                    let owner_id = format!("{session_id}:{agent_id}");
+                    if current_brief == *scanned_brief {
+                        refs_indexed += ref_index::insert_refs_for_paths(
+                            &tx,
+                            OWNER_HANDOFF_BRIEF,
+                            &owner_id,
+                            Some(session_id.as_str()),
+                            Some(agent_id.as_str()),
+                            paths,
+                        )
+                        .map_err(|error| {
+                            purge_error(None, "insert backfilled brief refs", error.to_string())
+                        })?;
+                    } else {
+                        refs_indexed += ref_index::replace_refs_from_text(
+                            &tx,
+                            OWNER_HANDOFF_BRIEF,
+                            &owner_id,
+                            Some(session_id.as_str()),
+                            Some(agent_id.as_str()),
+                            &current_brief,
+                            &roots,
+                        )
+                        .map_err(|error| {
+                            purge_error(None, "sync backfilled brief refs", error.to_string())
+                        })?;
+                    }
                 }
                 if let Some((last_session, last_agent)) = next_key {
                     ref_index::write_backfill_text_cursor(

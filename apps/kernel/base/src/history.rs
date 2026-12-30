@@ -1252,6 +1252,21 @@ impl OperationalHistoryStore {
             &self.public_history_projector,
         )
         .map_err(|error| operational_history_error("replace public history", error))?;
+        let roots = self.attachment_roots();
+        crate::prompt_attachment_storage::ref_index::replace_refs_from_json(
+            &transaction,
+            crate::prompt_attachment_storage::ref_index::OWNER_HISTORY_EVENT,
+            replacement.event_id.as_str(),
+            replacement.session_id.as_deref(),
+            replacement.agent_id.as_deref(),
+            &event_json,
+            &roots,
+        )
+        .map_err(|error| DaemonError::SessionHistoryFailed {
+            session_id: replacement.session_id.clone(),
+            operation: "index operational history replacement attachment refs",
+            message: error.to_string(),
+        })?;
         transaction
             .commit()
             .map_err(|error| operational_history_error("replace public history", error))?;

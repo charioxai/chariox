@@ -2401,7 +2401,14 @@ fn run_durable_writer_with(
                 continue;
             }
             DurableWriterRequest::StorageMaintenance(request) => {
-                storage_maintenance::execute(&mut connection, *request, &health);
+                let scoped_roots = attachment_roots_override
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                crate::prompt_attachment_storage::ref_index::with_attachment_roots_scope(
+                    scoped_roots.as_ref(),
+                    || storage_maintenance::execute(&mut connection, *request, &health),
+                );
                 continue;
             }
             DurableWriterRequest::WorkflowNotification(request) => {

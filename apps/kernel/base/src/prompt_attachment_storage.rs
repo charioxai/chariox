@@ -1066,9 +1066,11 @@ mod tests {
 
         // Helper matching the background reaper's indexed O(1) pending-delete pass.
         let reap_indexed = || -> usize {
+            let history_pending = history.list_pending_managed_attachment_deletes(64).unwrap();
+            let durable_pending = durable.list_pending_managed_attachment_deletes(64).unwrap();
             let mut pending = BTreeSet::new();
-            pending.extend(history.list_pending_managed_attachment_deletes(64).unwrap());
-            pending.extend(durable.list_pending_managed_attachment_deletes(64).unwrap());
+            pending.extend(history_pending.iter().map(|e| e.path.clone()));
+            pending.extend(durable_pending.iter().map(|e| e.path.clone()));
             let mut still_referenced = BTreeSet::new();
             for path in &pending {
                 if history.is_managed_attachment_referenced(path).unwrap()
@@ -1080,9 +1082,8 @@ mod tests {
             let removed =
                 remove_unreferenced_managed_attachment_files(&pending, &still_referenced, &roots)
                     .expect("remove unreferenced files");
-            let settled: Vec<PathBuf> = pending.into_iter().collect();
-            let _ = history.clear_pending_managed_attachment_deletes(&settled);
-            let _ = durable.clear_pending_managed_attachment_deletes(&settled);
+            let _ = history.clear_pending_managed_attachment_deletes(&history_pending);
+            let _ = durable.clear_pending_managed_attachment_deletes(&durable_pending);
             removed
         };
 
@@ -1453,7 +1454,7 @@ mod tests {
         let canonical = normalize_managed_attachment_path(file_path.to_str().unwrap(), &roots)
             .expect("normalize path");
         assert!(
-            pending.contains(&canonical),
+            pending.iter().any(|entry| entry.path == canonical),
             "pending delete must survive crash/restart: {pending:?}"
         );
         assert!(
@@ -1462,7 +1463,8 @@ mod tests {
                 .expect("check ref"),
             "deleted room ref must be gone after purge"
         );
-        let pending_set: BTreeSet<PathBuf> = pending.iter().cloned().collect();
+        let pending_set: BTreeSet<PathBuf> =
+            pending.iter().map(|entry| entry.path.clone()).collect();
         let removed =
             remove_unreferenced_managed_attachment_files(&pending_set, &BTreeSet::new(), &roots)
                 .expect("remove after restart");
@@ -1714,6 +1716,380 @@ mod tests {
         assert!(
             !ref_index::is_attachment_referenced(&op_conn, &canonical).unwrap(),
             "standard AFTER DELETE trigger must remove managed_attachment_refs even on v0.1.3 delete"
+        );
+    }
+
+    #[test]
+    fn backfill_concurrent_delete_and_snapshot_scrub_do_not_leave_phantom_refs() {
+        use rusqlite::Connection;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let dir = TestTempDir::new("row3100-backfill-race");
+        let state_inline_root = dir.path().join("state").join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let legacy_inline_root = dir.path().join("legacy").join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let roots =
+            ManagedAttachmentRoots::new(state_inline_root.clone(), legacy_inline_root, None);
+        let race_dir = state_inline_root.join("room-race").join("agent-race");
+        let keep_dir = state_inline_root.join("room-keep").join("agent-keep");
+        fs::create_dir_all(&race_dir).expect("create race dir");
+        fs::create_dir_all(&keep_dir).expect("create keep dir");
+        let race_file = race_dir.join("1-0-race.txt");
+        let keep_file = keep_dir.join("2-0-keep.txt");
+        fs::write(&race_file, "race").expect("write race");
+        fs::write(&keep_file, "keep").expect("write keep");
+        let canonical_race =
+            normalize_managed_attachment_path(race_file.to_str().unwrap(), &roots).unwrap();
+        let canonical_keep =
+            normalize_managed_attachment_path(keep_file.to_str().unwrap(), &roots).unwrap();
+
+        // Part A: OperationalHistoryStore backfill vs concurrent Room delete.
+        let op_path = dir.path().join("operational.db");
+        {
+            let history = OperationalHistoryStore::open(op_path.clone()).expect("init op schema");
+            drop(history);
+            let conn = Connection::open(&op_path).expect("raw op");
+            conn.execute_batch(
+                "DELETE FROM managed_attachment_refs;
+                 DELETE FROM managed_attachment_index_meta;",
+            )
+            .expect("reset op meta");
+            let race_json = serde_json::json!({
+                "event_id": "evt-race",
+                "sequence": 1,
+                "kind": "user_prompt",
+                "session_id": "room-race",
+                "agent_id": "agent-race",
+                "attachments": [{"url": format!("file://{}", race_file.display()), "mime": "text/plain"}]
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO history_events (event_id, sequence, timestamp_ms, kind, session_id, agent_id, event_json)
+                 VALUES ('evt-race', 1, 1700000000001, 'user_prompt', 'room-race', 'agent-race', ?1)",
+                [race_json],
+            )
+            .expect("insert pre-index op row");
+        }
+        let history = Arc::new(OperationalHistoryStore::open(op_path.clone()).expect("open op"));
+        history.set_attachment_roots_for_tests(roots.clone());
+        assert!(!history.is_managed_attachment_index_ready().unwrap());
+
+        // Hold BEGIN IMMEDIATE so backfill reads evt-race on its read connection, then blocks
+        // before committing until after evt-race has been deleted.
+        let raw_op = Connection::open(&op_path).expect("raw op lock");
+        raw_op
+            .busy_timeout(Duration::from_secs(5))
+            .expect("busy timeout");
+        raw_op
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("begin immediate op");
+        let history_bg = Arc::clone(&history);
+        let op_handle =
+            std::thread::spawn(move || history_bg.backfill_managed_attachment_refs_chunk(5));
+        std::thread::sleep(Duration::from_millis(60));
+        raw_op
+            .execute(
+                "DELETE FROM history_events WHERE session_id = 'room-race'",
+                [],
+            )
+            .expect("delete room-race mid-backfill");
+        raw_op.execute_batch("COMMIT;").expect("commit op delete");
+        op_handle
+            .join()
+            .expect("join op backfill")
+            .expect("op backfill ok");
+        assert!(
+            !history
+                .is_managed_attachment_referenced(&canonical_race)
+                .unwrap(),
+            "operational backfill must not insert phantom ref for a row deleted mid-chunk"
+        );
+
+        // Part B: DurableKernelStateStore backfill vs concurrent event delete and snapshot scrub.
+        let state_path = dir.path().join("state.db");
+        {
+            let durable = DurableKernelStateStore::open(state_path.clone()).expect("init state");
+            drop(durable);
+            let conn = Connection::open(&state_path).expect("raw state");
+            conn.execute_batch(
+                "DELETE FROM managed_attachment_refs;
+                 DELETE FROM managed_attachment_index_meta;",
+            )
+            .expect("reset state meta");
+            let evt_json = serde_json::json!({
+                "session_id": "room-race",
+                "agent_id": "agent-race",
+                "url": format!("file://{}", race_file.display()),
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO durable_state_events (event_id, kind, subject_id, timestamp_ms, payload_json)
+                 VALUES ('durable-race', 'prompt.submitted', 'room-race', 1700000000001, ?1)",
+                [evt_json],
+            )
+            .expect("insert pre-index durable event");
+            let snap_json = serde_json::json!({
+                "sessions": [
+                    {"id": "room-race", "url": format!("file://{}", race_file.display())},
+                    {"id": "room-keep", "url": format!("file://{}", keep_file.display())}
+                ]
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO durable_state_snapshots (snapshot_id, sequence, timestamp_ms, payload_json)
+                 VALUES (1, 1, 1700000000001, ?1)",
+                [snap_json],
+            )
+            .expect("insert pre-index snapshot");
+        }
+        let durable =
+            Arc::new(DurableKernelStateStore::open(state_path.clone()).expect("open state"));
+        durable.set_attachment_roots_for_tests(roots.clone());
+        assert!(!durable.is_managed_attachment_index_ready().unwrap());
+
+        // Stage 0 (durable_state_events): delete durable-race between read and commit.
+        let raw_state = Connection::open(&state_path).expect("raw state lock");
+        raw_state
+            .busy_timeout(Duration::from_secs(5))
+            .expect("busy timeout");
+        raw_state
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("begin immediate stage 0");
+        let durable_bg = Arc::clone(&durable);
+        let st0 = std::thread::spawn(move || durable_bg.backfill_managed_attachment_refs_chunk(5));
+        std::thread::sleep(Duration::from_millis(60));
+        raw_state
+            .execute(
+                "DELETE FROM durable_state_events WHERE event_id = 'durable-race'",
+                [],
+            )
+            .expect("delete durable-race mid-backfill");
+        raw_state.execute_batch("COMMIT;").expect("commit stage 0");
+        st0.join().expect("join stage 0").expect("stage 0 ok");
+
+        // Advance Stages 1 & 2 (empty checkpoint tables) to reach Stage 3 (snapshots).
+        durable
+            .backfill_managed_attachment_refs_chunk(5)
+            .expect("stage 1");
+        durable
+            .backfill_managed_attachment_refs_chunk(5)
+            .expect("stage 2");
+
+        // Stage 3 (durable_state_snapshots): scrub room-race from snapshot between read and commit.
+        raw_state
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("begin immediate stage 3");
+        let durable_bg2 = Arc::clone(&durable);
+        let st3 = std::thread::spawn(move || durable_bg2.backfill_managed_attachment_refs_chunk(5));
+        std::thread::sleep(Duration::from_millis(60));
+        let scrubbed_snap = serde_json::json!({
+            "sessions": [
+                {"id": "room-keep", "url": format!("file://{}", keep_file.display())}
+            ]
+        })
+        .to_string();
+        raw_state
+            .execute(
+                "UPDATE durable_state_snapshots SET payload_json = ?1 WHERE snapshot_id = 1",
+                [scrubbed_snap],
+            )
+            .expect("scrub snapshot mid-backfill");
+        raw_state.execute_batch("COMMIT;").expect("commit stage 3");
+        st3.join().expect("join stage 3").expect("stage 3 ok");
+
+        assert!(
+            !durable
+                .is_managed_attachment_referenced(&canonical_race)
+                .unwrap(),
+            "durable backfill must not insert phantom ref for deleted event or scrubbed snapshot"
+        );
+        assert!(
+            durable
+                .is_managed_attachment_referenced(&canonical_keep)
+                .unwrap(),
+            "surviving room-keep ref in scrubbed snapshot must still be indexed"
+        );
+    }
+
+    #[test]
+    fn pending_delete_aba_race_does_not_leak_shared_attachment_when_second_room_deletes_mid_reap() {
+        let dir = TestTempDir::new("row3100-pending-aba");
+        let state_inline_root = dir.path().join("state").join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let legacy_inline_root = dir.path().join("legacy").join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let roots =
+            ManagedAttachmentRoots::new(state_inline_root.clone(), legacy_inline_root, None);
+        let shared_dir = state_inline_root.join("room-a").join("agent-a");
+        fs::create_dir_all(&shared_dir).expect("create shared dir");
+        let shared_file = shared_dir.join("1-0-shared.txt");
+        fs::write(&shared_file, "shared aba").expect("write shared");
+        let canonical =
+            normalize_managed_attachment_path(shared_file.to_str().unwrap(), &roots).unwrap();
+
+        let history =
+            OperationalHistoryStore::open(dir.path().join("operational.db")).expect("open history");
+        history.set_attachment_roots_for_tests(roots.clone());
+        let att = PromptAttachment::new(
+            format!("file://{}", shared_file.display()),
+            "text/plain",
+            Some("shared.txt".into()),
+        );
+        let entry_a = SessionHistoryEntry::user_prompt_with_attachments(
+            "room-a",
+            "att-a",
+            "agent-a",
+            "prompt a",
+            std::slice::from_ref(&att),
+        );
+        let entry_b = SessionHistoryEntry::user_prompt_with_attachments(
+            "room-b",
+            "att-b",
+            "agent-b",
+            "prompt b",
+            &[att],
+        );
+        history
+            .append(&HistoryEvent::transcript(
+                1,
+                &entry_a,
+                HistoryEventTurnContext::default(),
+            ))
+            .expect("append a");
+        history
+            .append(&HistoryEvent::transcript(
+                2,
+                &entry_b,
+                HistoryEventTurnContext::default(),
+            ))
+            .expect("append b");
+
+        // 1. Room A deletes -> enqueues shared_file.
+        history
+            .purge_session_history("room-a", &["agent-a".into()])
+            .expect("purge room-a");
+        let snap_after_a = history
+            .list_pending_managed_attachment_deletes(64)
+            .expect("list after room-a");
+        assert_eq!(snap_after_a.len(), 1);
+        assert!(
+            history
+                .is_managed_attachment_referenced(&canonical)
+                .unwrap(),
+            "Room B still holds reference"
+        );
+
+        // 2. Mid-reap (before reaper clears snap_after_a), Room B also deletes!
+        history
+            .purge_session_history("room-b", &["agent-b".into()])
+            .expect("purge room-b");
+        assert!(
+            !history
+                .is_managed_attachment_referenced(&canonical)
+                .unwrap(),
+            "no room references shared_file now"
+        );
+
+        // 3. Reaper attempts to clear the stale snapshot from step 1.
+        history
+            .clear_pending_managed_attachment_deletes(&snap_after_a)
+            .expect("clear stale snapshot");
+
+        // Room B's newer pending delete must NOT have been wiped!
+        let remaining = history
+            .list_pending_managed_attachment_deletes(64)
+            .expect("list remaining");
+        assert!(
+            !remaining.is_empty(),
+            "stale clear must not wipe Room B's newer pending delete (ABA leak)"
+        );
+        // Clearing with the fresh snapshot succeeds.
+        history
+            .clear_pending_managed_attachment_deletes(&remaining)
+            .expect("clear fresh snapshot");
+        assert!(history
+            .list_pending_managed_attachment_deletes(64)
+            .expect("list after fresh clear")
+            .is_empty());
+    }
+
+    #[test]
+    fn replace_transcript_by_merge_key_updates_managed_attachment_refs() {
+        let dir = TestTempDir::new("row3100-replace-merge-key");
+        let state_inline_root = dir.path().join("state").join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let legacy_inline_root = dir.path().join("legacy").join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let roots =
+            ManagedAttachmentRoots::new(state_inline_root.clone(), legacy_inline_root, None);
+        let room_dir = state_inline_root.join("room-mk").join("agent-mk");
+        fs::create_dir_all(&room_dir).expect("create room dir");
+        let file_a = room_dir.join("1-0-old.txt");
+        let file_b = room_dir.join("2-0-new.txt");
+        fs::write(&file_a, "old").expect("write old");
+        fs::write(&file_b, "new").expect("write new");
+        let canonical_a =
+            normalize_managed_attachment_path(file_a.to_str().unwrap(), &roots).unwrap();
+        let canonical_b =
+            normalize_managed_attachment_path(file_b.to_str().unwrap(), &roots).unwrap();
+
+        let history =
+            OperationalHistoryStore::open(dir.path().join("operational.db")).expect("open history");
+        history.set_attachment_roots_for_tests(roots.clone());
+
+        let entry_old = SessionHistoryEntry::user_prompt_with_attachments(
+            "room-mk",
+            "att-mk",
+            "agent-mk",
+            "before replace",
+            &[PromptAttachment::new(
+                format!("file://{}", file_a.display()),
+                "text/plain",
+                Some("old.txt".into()),
+            )],
+        );
+        let mut initial =
+            HistoryEvent::transcript(1, &entry_old, HistoryEventTurnContext::default());
+        initial.metadata.insert(
+            "merge_key".to_string(),
+            serde_json::Value::String("mk-1".to_string()),
+        );
+        history.append(&initial).expect("append initial");
+        assert!(history
+            .is_managed_attachment_referenced(&canonical_a)
+            .unwrap());
+        assert!(!history
+            .is_managed_attachment_referenced(&canonical_b)
+            .unwrap());
+
+        let entry_new = SessionHistoryEntry::user_prompt_with_attachments(
+            "room-mk",
+            "att-mk",
+            "agent-mk",
+            "after replace",
+            &[PromptAttachment::new(
+                format!("file://{}", file_b.display()),
+                "text/plain",
+                Some("new.txt".into()),
+            )],
+        );
+        let replaced = history
+            .replace_transcript_by_merge_key(
+                "room-mk",
+                Some("agent-mk"),
+                "mk-1",
+                &entry_new,
+                HistoryEventTurnContext::default(),
+            )
+            .expect("replace by merge_key");
+        assert!(replaced.is_some(), "expected matching row to be replaced");
+        assert!(
+            !history
+                .is_managed_attachment_referenced(&canonical_a)
+                .unwrap(),
+            "old attachment ref must be removed after replace_transcript_by_merge_key"
+        );
+        assert!(
+            history
+                .is_managed_attachment_referenced(&canonical_b)
+                .unwrap(),
+            "new attachment ref must be indexed after replace_transcript_by_merge_key"
         );
     }
 }

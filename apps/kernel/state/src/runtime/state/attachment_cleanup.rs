@@ -11,7 +11,7 @@
 //! historical tables in small bounded chunks (releasing locks and yielding between chunks);
 //! pending deletes stay queued and pre-index files are never deleted until backfill finishes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,7 @@ use super::KernelRuntimeState;
 use crate::durable_state::DurableKernelStateStore;
 use crate::error::DaemonError;
 use crate::history::OperationalHistoryStore;
+use crate::prompt_attachment_storage::ref_index::PendingAttachmentDelete;
 use crate::prompt_attachment_storage::{
     normalize_managed_attachment_path, remove_unreferenced_managed_attachment_files,
 };
@@ -91,6 +92,18 @@ impl AttachmentCleanupCoordinator {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    fn restore_queued_sources(queued: &Mutex<Vec<PathBuf>>, sources: Vec<PathBuf>) {
+        if sources.is_empty() {
+            return;
+        }
+        let mut guard = queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut restored = sources;
+        restored.append(&mut *guard);
+        *guard = restored;
     }
 }
 
@@ -174,6 +187,7 @@ impl KernelRuntimeState {
 
 struct ReapBatchOutcome {
     processed: usize,
+    #[cfg(any(test, feature = "test-support"))]
     removed_files: usize,
     had_retryable_error: bool,
 }
@@ -202,12 +216,25 @@ fn reap_pending_batch(
     history: &OperationalHistoryStore,
     legacy_root: &std::path::Path,
 ) -> Result<ReapBatchOutcome, DaemonError> {
+    let durable_pending =
+        durable.list_pending_managed_attachment_deletes(PENDING_DELETE_BATCH_SIZE)?;
+    let history_pending =
+        history.list_pending_managed_attachment_deletes(PENDING_DELETE_BATCH_SIZE)?;
+    let mut durable_versions: BTreeMap<PathBuf, i64> = BTreeMap::new();
+    for entry in durable_pending {
+        durable_versions.insert(entry.path, entry.enqueued_at_ms);
+    }
+    let mut history_versions: BTreeMap<PathBuf, i64> = BTreeMap::new();
+    for entry in history_pending {
+        history_versions.insert(entry.path, entry.enqueued_at_ms);
+    }
     let mut pending = BTreeSet::new();
-    pending.extend(durable.list_pending_managed_attachment_deletes(PENDING_DELETE_BATCH_SIZE)?);
-    pending.extend(history.list_pending_managed_attachment_deletes(PENDING_DELETE_BATCH_SIZE)?);
+    pending.extend(durable_versions.keys().cloned());
+    pending.extend(history_versions.keys().cloned());
     if pending.is_empty() {
         return Ok(ReapBatchOutcome {
             processed: 0,
+            #[cfg(any(test, feature = "test-support"))]
             removed_files: 0,
             had_retryable_error: false,
         });
@@ -219,31 +246,57 @@ fn reap_pending_batch(
     let roots = durable.attachment_roots();
     let legacy_referenced = if legacy_root.exists() {
         crate::history::SessionHistoryStore::new(legacy_root.to_path_buf())
-            .and_then(|store| store.collect_remaining_managed_attachment_paths(&roots))
-            .unwrap_or_default()
+            .and_then(|store| store.collect_remaining_managed_attachment_paths(&roots))?
     } else {
         BTreeSet::new()
     };
 
-    let mut settled = Vec::with_capacity(pending.len());
+    let mut settled_durable: Vec<PendingAttachmentDelete> = Vec::new();
+    let mut settled_history: Vec<PendingAttachmentDelete> = Vec::new();
+    #[cfg(any(test, feature = "test-support"))]
     let mut removed_files = 0usize;
     let mut had_retryable_error = false;
     let empty_refs = BTreeSet::new();
 
+    let mut record_settled = |path: &PathBuf| {
+        if let Some(&enqueued_at_ms) = durable_versions.get(path) {
+            settled_durable.push(PendingAttachmentDelete {
+                path: path.clone(),
+                enqueued_at_ms,
+            });
+        }
+        if let Some(&enqueued_at_ms) = history_versions.get(path) {
+            settled_history.push(PendingAttachmentDelete {
+                path: path.clone(),
+                enqueued_at_ms,
+            });
+        }
+    };
+
     for path in &pending {
-        let referenced = durable.is_managed_attachment_referenced(path)?
+        let mut referenced = durable.is_managed_attachment_referenced(path)?
             || history.is_managed_attachment_referenced(path)?
             || legacy_referenced.contains(path);
+        if !referenced {
+            // Flush any history appends that arrived mid-batch and re-check both stores
+            // immediately before unlinking so a concurrent re-reference cannot lose the file.
+            history.flush_pending_appends_for_cleanup()?;
+            referenced = durable.is_managed_attachment_referenced(path)?
+                || history.is_managed_attachment_referenced(path)?;
+        }
         if referenced {
-            settled.push(path.clone());
+            record_settled(path);
             continue;
         }
         let mut single = BTreeSet::new();
         single.insert(path.clone());
         match remove_unreferenced_managed_attachment_files(&single, &empty_refs, &roots) {
-            Ok(removed) => {
-                removed_files += removed;
-                settled.push(path.clone());
+            Ok(_removed) => {
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    removed_files += _removed;
+                }
+                record_settled(path);
             }
             Err(failures) => {
                 had_retryable_error = true;
@@ -259,13 +312,16 @@ fn reap_pending_batch(
         }
     }
 
-    if !settled.is_empty() {
-        let _ = durable.clear_pending_managed_attachment_deletes(&settled);
-        let _ = history.clear_pending_managed_attachment_deletes(&settled);
+    if !settled_durable.is_empty() {
+        durable.clear_pending_managed_attachment_deletes(&settled_durable)?;
+    }
+    if !settled_history.is_empty() {
+        history.clear_pending_managed_attachment_deletes(&settled_history)?;
     }
 
     Ok(ReapBatchOutcome {
         processed: pending.len(),
+        #[cfg(any(test, feature = "test-support"))]
         removed_files,
         had_retryable_error,
     })
@@ -288,10 +344,29 @@ async fn run_attachment_cleanup_worker(
         let sources = AttachmentCleanupCoordinator::take_queued_sources(&queued_sources);
         if !sources.is_empty() {
             let durable_for_enqueue = durable.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = persist_queued_sources(&durable_for_enqueue, sources);
+            let sources_for_persist = sources.clone();
+            let persisted = tokio::task::spawn_blocking(move || {
+                persist_queued_sources(&durable_for_enqueue, sources_for_persist)
             })
             .await;
+            let persist_error = match persisted {
+                Ok(Ok(_)) => None,
+                Ok(Err(error)) => Some(error.to_string()),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(error) = persist_error {
+                AttachmentCleanupCoordinator::restore_queued_sources(&queued_sources, sources);
+                crate::logging::warn_with_fields(
+                    "kernel.attachment_cleanup",
+                    "failed to persist queued upload-cache attachment deletes; will retry",
+                    serde_json::json!({ "error": error }),
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(UNLINK_RETRY_BACKOFF) => {}
+                    _ = wake.notified() => {}
+                }
+                continue;
+            }
         }
 
         if shutdown.load(Ordering::Acquire) {
@@ -301,37 +376,135 @@ async fn run_attachment_cleanup_worker(
         // 2. Finish one-time chunked pre-index backfill with locks released and pauses between
         //    chunks. Pending deletes stay safely queued until BOTH stores are completely indexed.
         let mut backfill_step_ran = false;
-        let durable_ready = {
+        let durable_ready_res = {
             let d = durable.clone();
-            tokio::task::spawn_blocking(move || d.is_managed_attachment_index_ready())
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or(false)
+            tokio::task::spawn_blocking(move || d.is_managed_attachment_index_ready()).await
+        };
+        let durable_ready = match durable_ready_res {
+            Ok(Ok(ready)) => ready,
+            Ok(Err(error)) => {
+                crate::logging::warn_with_fields(
+                    "kernel.attachment_cleanup",
+                    "failed to check durable attachment index readiness; backing off",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(UNLINK_RETRY_BACKOFF) => {}
+                    _ = wake.notified() => {}
+                }
+                continue;
+            }
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "kernel.attachment_cleanup",
+                    "durable attachment readiness task panicked; backing off",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(UNLINK_RETRY_BACKOFF) => {}
+                    _ = wake.notified() => {}
+                }
+                continue;
+            }
         };
         if !durable_ready {
             let d = durable.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let step = tokio::task::spawn_blocking(move || {
                 d.backfill_managed_attachment_refs_chunk(BACKFILL_CHUNK_SIZE)
             })
             .await;
-            backfill_step_ran = true;
+            match step {
+                Ok(Ok(_)) => backfill_step_ran = true,
+                Ok(Err(error)) => {
+                    crate::logging::warn_with_fields(
+                        "kernel.attachment_cleanup",
+                        "durable attachment backfill chunk failed; backing off",
+                        serde_json::json!({ "error": error.to_string() }),
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(UNLINK_RETRY_BACKOFF) => {}
+                        _ = wake.notified() => {}
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    crate::logging::warn_with_fields(
+                        "kernel.attachment_cleanup",
+                        "durable attachment backfill task panicked; backing off",
+                        serde_json::json!({ "error": error.to_string() }),
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(UNLINK_RETRY_BACKOFF) => {}
+                        _ = wake.notified() => {}
+                    }
+                    continue;
+                }
+            }
         } else {
-            let history_ready = {
+            let history_ready_res = {
                 let h = history.clone();
-                tokio::task::spawn_blocking(move || h.is_managed_attachment_index_ready())
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or(false)
+                tokio::task::spawn_blocking(move || h.is_managed_attachment_index_ready()).await
+            };
+            let history_ready = match history_ready_res {
+                Ok(Ok(ready)) => ready,
+                Ok(Err(error)) => {
+                    crate::logging::warn_with_fields(
+                        "kernel.attachment_cleanup",
+                        "failed to check history attachment index readiness; backing off",
+                        serde_json::json!({ "error": error.to_string() }),
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(UNLINK_RETRY_BACKOFF) => {}
+                        _ = wake.notified() => {}
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    crate::logging::warn_with_fields(
+                        "kernel.attachment_cleanup",
+                        "history attachment readiness task panicked; backing off",
+                        serde_json::json!({ "error": error.to_string() }),
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(UNLINK_RETRY_BACKOFF) => {}
+                        _ = wake.notified() => {}
+                    }
+                    continue;
+                }
             };
             if !history_ready {
                 let h = history.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                let step = tokio::task::spawn_blocking(move || {
                     h.backfill_managed_attachment_refs_chunk(BACKFILL_CHUNK_SIZE)
                 })
                 .await;
-                backfill_step_ran = true;
+                match step {
+                    Ok(Ok(_)) => backfill_step_ran = true,
+                    Ok(Err(error)) => {
+                        crate::logging::warn_with_fields(
+                            "kernel.attachment_cleanup",
+                            "history attachment backfill chunk failed; backing off",
+                            serde_json::json!({ "error": error.to_string() }),
+                        );
+                        tokio::select! {
+                            _ = tokio::time::sleep(UNLINK_RETRY_BACKOFF) => {}
+                            _ = wake.notified() => {}
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        crate::logging::warn_with_fields(
+                            "kernel.attachment_cleanup",
+                            "history attachment backfill task panicked; backing off",
+                            serde_json::json!({ "error": error.to_string() }),
+                        );
+                        tokio::select! {
+                            _ = tokio::time::sleep(UNLINK_RETRY_BACKOFF) => {}
+                            _ = wake.notified() => {}
+                        }
+                        continue;
+                    }
+                }
             }
         }
 

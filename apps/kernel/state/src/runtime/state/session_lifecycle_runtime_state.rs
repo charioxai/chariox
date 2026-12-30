@@ -1475,8 +1475,7 @@ impl KernelRuntimeState {
             let mut total_removed = 0usize;
             let legacy_root = config.session_history_root();
             if legacy_root.exists() {
-                let attachment_roots =
-                    crate::prompt_attachment_storage::ManagedAttachmentRoots::current();
+                let attachment_roots = durable.attachment_roots();
                 match crate::history::SessionHistoryStore::new(legacy_root.clone()).and_then(
                     |store| {
                         store.collect_session_managed_attachment_paths(
@@ -1486,7 +1485,13 @@ impl KernelRuntimeState {
                     },
                 ) {
                     Ok(paths) if !paths.is_empty() => {
-                        let _ = durable.enqueue_pending_managed_attachment_deletes(&paths);
+                        if let Err(error) = durable.enqueue_pending_managed_attachment_deletes(&paths)
+                        {
+                            remaining.push(format!(
+                                "enqueue legacy session attachment cleanup ({}): {error}",
+                                legacy_root.display()
+                            ));
+                        }
                     }
                     Ok(_) => {}
                     Err(error) => remaining.push(format!(

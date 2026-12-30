@@ -516,8 +516,16 @@ pub fn replace_snapshot_refs_from_json(
     Ok(inserted)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PendingAttachmentDelete {
+    pub path: PathBuf,
+    pub enqueued_at_ms: i64,
+}
+
 /// Atomically copies every attachment path currently indexed for `session_id` or `agent_ids`
 /// into `pending_managed_attachment_deletes` BEFORE the session's rows are deleted.
+/// On conflict, monotonically bumps `enqueued_at_ms` so an in-flight reaper holding an older
+/// version cannot wipe this newer pending deletion (CAS clear prevents ABA leaks).
 pub fn enqueue_session_pending_deletes_in(
     tx: &Transaction<'_>,
     session_id: &str,
@@ -525,18 +533,22 @@ pub fn enqueue_session_pending_deletes_in(
     now_ms: u64,
 ) -> rusqlite::Result<usize> {
     let mut enqueued = tx.execute(
-        "INSERT OR IGNORE INTO pending_managed_attachment_deletes (attachment_path, enqueued_at_ms)
+        "INSERT INTO pending_managed_attachment_deletes (attachment_path, enqueued_at_ms)
          SELECT DISTINCT attachment_path, ?1
          FROM managed_attachment_refs
-         WHERE session_id = ?2",
+         WHERE session_id = ?2
+         ON CONFLICT(attachment_path) DO UPDATE
+         SET enqueued_at_ms = MAX(enqueued_at_ms + 1, excluded.enqueued_at_ms)",
         params![now_ms as i64, session_id],
     )?;
     for agent_id in agent_ids {
         enqueued += tx.execute(
-            "INSERT OR IGNORE INTO pending_managed_attachment_deletes (attachment_path, enqueued_at_ms)
+            "INSERT INTO pending_managed_attachment_deletes (attachment_path, enqueued_at_ms)
              SELECT DISTINCT attachment_path, ?1
              FROM managed_attachment_refs
-             WHERE agent_id = ?2",
+             WHERE agent_id = ?2
+             ON CONFLICT(attachment_path) DO UPDATE
+             SET enqueued_at_ms = MAX(enqueued_at_ms + 1, excluded.enqueued_at_ms)",
             params![now_ms as i64, agent_id.as_str()],
         )?;
     }
@@ -552,8 +564,10 @@ pub fn enqueue_pending_delete_paths(
         return Ok(0);
     }
     let mut stmt = connection.prepare_cached(
-        "INSERT OR IGNORE INTO pending_managed_attachment_deletes (attachment_path, enqueued_at_ms)
-         VALUES (?1, ?2)",
+        "INSERT INTO pending_managed_attachment_deletes (attachment_path, enqueued_at_ms)
+         VALUES (?1, ?2)
+         ON CONFLICT(attachment_path) DO UPDATE
+         SET enqueued_at_ms = MAX(enqueued_at_ms + 1, excluded.enqueued_at_ms)",
     )?;
     let mut enqueued = 0usize;
     for path in paths {
@@ -567,35 +581,41 @@ pub fn enqueue_pending_delete_paths(
 pub fn list_pending_delete_paths(
     connection: &Connection,
     limit: usize,
-) -> rusqlite::Result<Vec<PathBuf>> {
+) -> rusqlite::Result<Vec<PendingAttachmentDelete>> {
     let mut stmt = connection.prepare_cached(
-        "SELECT attachment_path
+        "SELECT attachment_path, enqueued_at_ms
          FROM pending_managed_attachment_deletes
          ORDER BY enqueued_at_ms ASC, attachment_path ASC
          LIMIT ?1",
     )?;
-    let rows = stmt.query_map([limit.clamp(1, 512) as i64], |row| row.get::<_, String>(0))?;
+    let rows = stmt.query_map([limit.clamp(1, 512) as i64], |row| {
+        Ok(PendingAttachmentDelete {
+            path: PathBuf::from(row.get::<_, String>(0)?),
+            enqueued_at_ms: row.get::<_, i64>(1)?,
+        })
+    })?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(PathBuf::from(row?));
+        out.push(row?);
     }
     Ok(out)
 }
 
 pub fn clear_pending_delete_paths(
     connection: &Connection,
-    paths: &[PathBuf],
+    entries: &[PendingAttachmentDelete],
 ) -> rusqlite::Result<usize> {
-    if paths.is_empty() {
+    if entries.is_empty() {
         return Ok(0);
     }
     let mut stmt = connection.prepare_cached(
-        "DELETE FROM pending_managed_attachment_deletes WHERE attachment_path = ?1",
+        "DELETE FROM pending_managed_attachment_deletes
+         WHERE attachment_path = ?1 AND enqueued_at_ms = ?2",
     )?;
     let mut removed = 0usize;
-    for path in paths {
-        if let Some(raw) = path.to_str() {
-            removed += stmt.execute([raw])?;
+    for entry in entries {
+        if let Some(raw) = entry.path.to_str() {
+            removed += stmt.execute(params![raw, entry.enqueued_at_ms])?;
         }
     }
     Ok(removed)
