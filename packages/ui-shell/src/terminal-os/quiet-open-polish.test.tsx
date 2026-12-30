@@ -1,0 +1,289 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import "./test-dom.js"
+import assert from "node:assert/strict"
+import test from "node:test"
+import { act } from "react"
+import { createRoot } from "react-dom/client"
+
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+import {
+  createDataStore,
+  deviceLockResource,
+  type ClientStorage,
+  type KernelId,
+  type Navigator,
+  type OutlineKernel,
+  type SliceRecord,
+} from "@chariox/terminal-domain"
+import { AgentPicker } from "./agents-panel/agent-picker.js"
+import { ActionNoticeProvider, DataProvider } from "./data/data-context.js"
+import LockSettingsPage from "./lock-settings.js"
+import { loaderDelayMs } from "./programs/files/delayed-loading-mark.js"
+import { SlicesWindow } from "./programs/slices-window.js"
+import { RoomTaskHistory } from "./room-task-history.js"
+import type { TaskHistoryRoom } from "./data/use-room-task-history.js"
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+const wait = (ms: number) => act(async () => { await new Promise(done => setTimeout(done, ms)) })
+
+const memoryStorage = (): ClientStorage => {
+  const map = new Map<string, string>()
+  return {
+    read: key => {
+      const raw = map.get(key.name)
+      return raw === undefined ? undefined : key.parse(raw)
+    },
+    write: (key, value) => {
+      map.set(key.name, key.serialize(value))
+      return { saved: true }
+    },
+  }
+}
+
+const k1 = "k1" as KernelId
+
+const outlineKernel: OutlineKernel = {
+  id: k1,
+  name: "Phone",
+  machineName: "Phone",
+  lastSeenAt: null,
+  connectivity: { state: "connected", protocol: 1051 },
+  connectivityLabel: "Connected",
+  machinePresence: "online",
+  availability: { machineUp: true, shown: true, listed: true },
+  roomList: { state: "ready" },
+  unreadAgentCount: 0,
+  projects: [],
+}
+
+test("LockSettingsPage stays quiet on fast open without flashing Checking lock status, Set PIN, or Off", async t => {
+  const store = createDataStore({ principal: "person", persistence: null })
+  const navigator = {
+    watchKernelResource: () => () => {},
+    requestKernel: async () => ({ VoiceStatus: { owner_voice_recorded: false } }),
+  } as unknown as Navigator
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <LockSettingsPage navigator={navigator} kernels={[outlineKernel]} storage={memoryStorage()} principal="person" />
+      </DataProvider>,
+    )
+  })
+
+  const meta = host.querySelector<HTMLElement>("[data-lock-status-row] .device-lock-settings-meta")
+  assert.ok(meta !== null)
+  assert.doesNotMatch(meta.textContent ?? "", /Checking lock status/, "fast open does not flash Checking lock status…")
+  assert.equal(meta.textContent, "\u00a0", "reserves single-line height before delay")
+  assert.ok(host.querySelector("[data-action='lock-set-pin']") === null, "never flashes Set PIN before lock state arrives")
+  const autoLock = host.querySelector<HTMLButtonElement>("[data-lock-auto-lock]")
+  assert.ok(autoLock !== null)
+  assert.equal(autoLock.querySelector(".nav-row-count")?.textContent, "", "Auto-lock stays blank instead of flashing Off")
+
+  await wait(loaderDelayMs + 40)
+  assert.match(meta.textContent ?? "", /Checking lock status…/, "slow read reveals Checking lock status… after loaderDelayMs")
+
+  await act(async () => {
+    store.put(deviceLockResource, k1, undefined, {
+      pin_configured: true,
+      locked: false,
+      chariox_locked: false,
+      shell_locked: false,
+      screen_blanked: false,
+      failed_attempts: 0,
+      enforced_for_client: true,
+      auto_lock_secs: 300,
+    })
+  })
+  assert.equal(meta.textContent, "PIN set · Auto-lock 5 minutes")
+  assert.ok(host.querySelector("[data-action='lock-change-pin']") !== null)
+  assert.ok(host.querySelector("[data-action='lock-clear-pin']") !== null)
+  assert.equal(autoLock.querySelector(".nav-row-count")?.textContent, "5 minutes")
+})
+
+test("SlicesWindow defers Loading slices and Loading logs flashes until loaderDelayMs", async t => {
+  const listGate = deferred<Record<string, unknown>>()
+  const logsGate = deferred<Record<string, unknown>>()
+  const slice: SliceRecord = {
+    id: "slice-1",
+    name: "dev-box",
+    backend: "local_docker",
+    os: "linux",
+    status: "running",
+    worker_kernel_ref: "local",
+  }
+  const navigator = {
+    kernels: { get: () => ({ order: [k1], byId: { [k1]: { id: k1, name: "Workstation" } } }), subscribe: () => () => {} },
+    requestKernel: async (_kernelId: KernelId, request: Record<string, unknown>) => {
+      if ("ListSlices" in request) return listGate.promise
+      if ("GetSlice" in request) return { Slice: { slice } }
+      if ("GetSliceLogs" in request) return logsGate.promise
+      return {}
+    },
+  } as unknown as Navigator
+
+  const store = createDataStore({ principal: "person", persistence: null })
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <ActionNoticeProvider notify={() => {}}>
+          <SlicesWindow navigator={navigator} kernelId={k1} title="Slices" current />
+        </ActionNoticeProvider>
+      </DataProvider>,
+    )
+  })
+
+  const summary = host.querySelector<HTMLElement>(".slices-summary")
+  assert.ok(summary !== null)
+  assert.doesNotMatch(summary.textContent ?? "", /Loading slices/, "fast open does not flash Loading slices…")
+  assert.equal(summary.textContent, "\u00a0", "summary reserves single-line height")
+
+  await wait(loaderDelayMs + 40)
+  assert.equal(summary.textContent, "Loading slices…", "slow load reveals Loading slices… after loaderDelayMs")
+
+  await act(async () => { listGate.resolve({ SlicesListed: { slices: [slice], starts: [] } }) })
+  await wait(15)
+  assert.equal(summary.textContent, "1 slice")
+
+  const inspectBtn = host.querySelector<HTMLButtonElement>("[data-slice-inspect='slice-1']")
+  assert.ok(inspectBtn !== null)
+  await act(async () => { inspectBtn.click() })
+
+  const logs = host.querySelector<HTMLElement>("[data-slice-logs]")
+  assert.ok(logs !== null)
+  assert.doesNotMatch(logs.textContent ?? "", /Loading logs/, "fast log inspection does not flash Loading logs…")
+
+  await wait(loaderDelayMs + 40)
+  assert.match(logs.textContent ?? "", /Loading logs…/, "slow log read reveals Loading logs… after loaderDelayMs")
+
+  await act(async () => {
+    logsGate.resolve({ SliceLogs: { slice, entries: [{ source: "stdout", text: "ready" }] } })
+  })
+  await wait(15)
+  assert.match(logs.textContent ?? "", /\[stdout\] ready/)
+})
+
+test("RoomTaskHistory defers Loading history flash until loaderDelayMs", async t => {
+  const gate = deferred<Record<string, unknown>>()
+  const navigator = {
+    requestKernel: async () => gate.promise,
+  } as unknown as Navigator
+  const room: TaskHistoryRoom = {
+    kernelId: k1,
+    roomId: "room-1",
+    knownSessionState: () => null,
+    state: { subscribe: () => () => {} },
+  }
+  const store = createDataStore({ principal: "person", persistence: null })
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <RoomTaskHistory navigator={navigator} room={room} agents={[{ id: "a1", name: "Helper" }]} />
+      </DataProvider>,
+    )
+  })
+
+  assert.doesNotMatch(host.textContent ?? "", /Loading history/, "fast open does not flash Loading history…")
+
+  await wait(loaderDelayMs + 40)
+  assert.match(host.textContent ?? "", /Loading history…/, "slow open reveals Loading history… after loaderDelayMs")
+
+  await act(async () => {
+    gate.resolve({
+      FinishedRoomWork: {
+        work: [{ work_id: "w1", agent_id: "a1", state: "completed", revision: 1, last_progress_at_ms: 1700000000000, reason: "Finished check" }],
+        next_before: null,
+      },
+    })
+  })
+  await wait(15)
+  assert.match(host.textContent ?? "", /Finished check/)
+})
+
+test("AgentPicker uses DelayedLoadingMark so fast permission lookup never flashes LoadingMark", async t => {
+  const permGate = deferred<Record<string, unknown>>()
+  const still = <T,>(value: T) => ({ get: () => value, subscribe: () => () => {} })
+  const navigator = {
+    requestKernel: async () => permGate.promise,
+    directoryPhase: still({ state: "ready" }),
+    kernels: still({
+      order: [k1],
+      byId: {
+        [k1]: {
+          id: k1, name: "Laptop", machineName: "Laptop", presence: "online", machinePresence: "online",
+          link: { state: "ready", protocol: 1051 }, connectivity: { state: "connected", protocol: 1051 },
+          heartbeatAt: null, lastSeenAt: null,
+        },
+      },
+    }),
+    rooms: still({ [k1]: { phase: { state: "ready" }, projects: [], rooms: [] } }),
+    agents: still({ [k1]: {} }),
+    assistants: still({ [k1]: [] }),
+    prompts: { pendingDeletes: still([]) },
+  } as unknown as Navigator
+
+  const store = createDataStore({ principal: "person", persistence: null })
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <AgentPicker
+          navigator={navigator}
+          kernelId={k1}
+          installationId="app-demo"
+          appName="Demo"
+          phone={false}
+          known={{ id: "a1", machineId: k1 }}
+          done={() => {}}
+        />
+      </DataProvider>,
+    )
+  })
+
+  assert.ok(host.querySelector("[data-loading-mark]") === null, "fast lookup does not flash LoadingMark")
+
+  await wait(loaderDelayMs + 40)
+  assert.ok(host.querySelector("[data-loading-mark]") !== null, "slow lookup reveals LoadingMark after loaderDelayMs")
+
+  await act(async () => { permGate.resolve({ AppAgentPermissions: { installation_id: "app-demo", permissions: [] } }) })
+  await wait(15)
+  assert.ok(host.querySelector("[data-loading-mark]") === null)
+})
