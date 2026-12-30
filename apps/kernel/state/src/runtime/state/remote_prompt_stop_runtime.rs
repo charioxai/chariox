@@ -332,6 +332,7 @@ impl KernelRuntimeState {
         room_id: &str,
         agent_id: &str,
         home_prompt_ids: &[String],
+        projection_sequence: Option<u64>,
     ) -> Result<bool, DaemonError> {
         if home_prompt_ids.is_empty() {
             return Ok(false);
@@ -342,7 +343,7 @@ impl KernelRuntimeState {
                 && run.agent_id == agent_id
                 && home_prompt_ids.contains(&run.home_prompt_id)
         })? {
-            self.discharge_worker_stop(run)?;
+            self.discharge_worker_stop_with_projection_ack(run, projection_sequence)?;
             noted = true;
         }
         Ok(noted)
@@ -427,7 +428,10 @@ impl KernelRuntimeState {
                         completion.home_prompt_id.as_deref() == Some(&run.home_prompt_id)
                     }) {
                         // Kept before it is acknowledged, for the case that the next answer is lost.
-                        self.discharge_worker_stop(run.clone())?;
+                        self.discharge_worker_stop_with_projection_ack(
+                            run.clone(),
+                            projection_sequence,
+                        )?;
                         answer = WorkerStopAnswer::Stopped;
                     }
                     if let Some(sequence) = projection_sequence {

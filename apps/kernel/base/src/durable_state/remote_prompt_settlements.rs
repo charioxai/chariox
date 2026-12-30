@@ -34,11 +34,6 @@ pub struct RemotePromptSettlement {
     pub diagnostic: Option<String>,
     #[serde(default)]
     pub kind: RemotePromptEndingKind,
-    /// Worker projection sequence that delivered this ending, so restart recovery after a crash
-    /// between `durable_state_store` and `operational_history_store` still acknowledges it before
-    /// the next turn runs. Absent in records written by older kernels.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub projection_sequence: Option<u64>,
 }
 
 /// How the leased turn ended, which decides the effects that follow it.
@@ -81,14 +76,7 @@ impl RemotePromptSettlement {
             failure,
             diagnostic,
             kind: RemotePromptEndingKind::TurnEnded,
-            projection_sequence: None,
         }
-    }
-
-    /// Records the worker projection sequence that delivered this ending.
-    pub fn with_projection_sequence(mut self, sequence: Option<u64>) -> Self {
-        self.projection_sequence = sequence;
-        self
     }
 
     /// The worker refused to start `prompt`, which ends as Cancelled with `failure`.
@@ -251,42 +239,5 @@ fn storage_error(error: rusqlite::Error) -> DaemonError {
     DaemonError::LocalTransport {
         operation: "durable_state.remote_prompt_settlements",
         message: error.to_string(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn v013_settlement_json_without_projection_sequence_decodes_cleanly() {
-        let prompt = PromptQueueItem::new(
-            "prompt-legacy",
-            "attachment-1",
-            "agent-1",
-            "hello",
-            crate::session::PromptStatus::Completed,
-        );
-        let record = RemotePromptSettlement::new(
-            "session-1",
-            "agent-1",
-            prompt,
-            Some("leased-1".to_string()),
-            "worker-run-1",
-            1234,
-            None,
-            None,
-            None,
-        );
-        let mut value = serde_json::to_value(&record).expect("settlement should serialize");
-        value
-            .as_object_mut()
-            .expect("settlement JSON object")
-            .remove("projection_sequence");
-        let decoded = RemotePromptSettlement::decode(&value.to_string())
-            .expect("v0.1.3 settlement JSON without projection_sequence must decode");
-        assert_eq!(decoded.projection_sequence, None);
-        assert_eq!(decoded.prompt.id(), "prompt-legacy");
-        assert_eq!(decoded.provider_run_id, "worker-run-1");
     }
 }

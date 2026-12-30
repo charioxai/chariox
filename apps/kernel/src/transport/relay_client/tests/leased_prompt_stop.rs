@@ -2870,3 +2870,372 @@ fn row3096_unaccepted_projection_does_not_acknowledge_unless_stopped_run_note_wr
         world.end().await;
     });
 }
+
+/// Review findings 1 & 3 (PR #4973):
+/// (A) When an unaccepted projection discharges a stopped-run obligation and the subsequent
+///     acknowledgement write fails transiently, the retry preserves `already_noted_stopped` and
+///     still persists the acknowledgement once the fault clears — while repeated redeliveries
+///     deduplicate to a single in-flight retry task.
+/// (B) When a crash falls between discharging the stopped-run obligation in `state.db` and
+///     persisting the acknowledgement in `operational.db`, setting `kernel_stopping` exits the
+///     retry loop cleanly and restart replay restores the monotonic acknowledgement from `state.db`.
+#[test]
+fn row3096_discharged_stop_preserves_ack_across_transient_failure_dedup_and_crash() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("row3096-stop-ack-retry-and-crash", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        let (binding, op_db_path) = {
+            let app = world.app.lock().await;
+            let binding = app
+                .agents()
+                .get_agent(&world.agent_id)
+                .expect("agent should exist")
+                .remote_execution()
+                .cloned()
+                .expect("agent should be leased");
+            (
+                binding,
+                app.operational_history_store().path().to_path_buf(),
+            )
+        };
+        let state = world.router.runtime_state();
+        let make_event = |prompt_id: &str| {
+            crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+                home_session_id: world.session_id.clone(),
+                home_agent_id: world.agent_id.clone(),
+                provider_run_id: "unmatched-worker-run".to_string(),
+                provider_run: None,
+                prompts: Vec::new(),
+                output_chunks: Vec::new(),
+                notices: Vec::new(),
+                completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
+                    model_usage: Vec::new(),
+                    background_notifications: Vec::new(),
+                    failure: None,
+                    message_id: format!("completion-{prompt_id}"),
+                    completed_at_ms: 1,
+                    home_prompt_id: Some(prompt_id.to_string()),
+                    provider_termination: None,
+                }],
+            }
+        };
+        let make_authority = || crate::runtime::relay_peer_authority::RemoteProjectionAuthority {
+            peer: crate::runtime::relay_peer_authority::test_peer_authority(
+                &binding.worker_kernel_id,
+            ),
+            expected_binding: Some(binding.clone()),
+            expected_prompt_id: None,
+            held_provider_run_id: None,
+        };
+
+        // Case A: unaccepted stop discharge + transient ack write failure + retry dedup.
+        state
+            .acknowledge_remote_projection(&binding, 0)
+            .expect("projection acknowledgement schema should initialize");
+        state
+            .open_worker_stop_obligation(
+                &world.session_id,
+                &world.agent_id,
+                &binding,
+                "stopped-prompt-retry",
+                "unmatched-worker-run",
+            )
+            .expect("worker stop obligation should open");
+        {
+            let conn = rusqlite::Connection::open(&op_db_path).expect("op db should open");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_stop_ack_insert BEFORE INSERT ON remote_projection_acknowledgements
+                 BEGIN SELECT RAISE(FAIL, 'injected ack insert failure'); END;
+                 CREATE TRIGGER fail_stop_ack_update BEFORE UPDATE ON remote_projection_acknowledgements
+                 BEGIN SELECT RAISE(FAIL, 'injected ack update failure'); END;",
+            )
+            .expect("ack fault triggers should install");
+        }
+        let first_err = state
+            .project_drained_remote_runtime_projection(
+                make_authority(),
+                make_event("stopped-prompt-retry"),
+                chariox_kernel_state::runtime::state::relay_peer_runtime_state::DrainedProjectionAcknowledgement {
+                    binding: binding.clone(),
+                    sequence: Some(11),
+                    note_stopped_completions: true,
+                },
+            )
+            .await;
+        assert!(first_err.is_err(), "ack write must fail under trigger");
+        {
+            let app = world.app.lock().await;
+            assert!(
+                !app.durable_state_store()
+                    .unstopped_worker_runs()
+                    .unwrap()
+                    .iter()
+                    .any(|run| run.home_prompt_id == "stopped-prompt-retry"),
+                "stop obligation was already discharged in state.db before ack failed"
+            );
+        }
+        assert_eq!(home_projection_acknowledgement(&world).await, 0);
+
+        // Redelivering while the fault persists must not spawn a duplicate retry task.
+        let _ = state
+            .project_drained_remote_runtime_projection(
+                make_authority(),
+                make_event("stopped-prompt-retry"),
+                chariox_kernel_state::runtime::state::relay_peer_runtime_state::DrainedProjectionAcknowledgement {
+                    binding: binding.clone(),
+                    sequence: Some(11),
+                    note_stopped_completions: true,
+                },
+            )
+            .await;
+        assert_eq!(
+            state
+                .owned
+                .remote_projection_ack_retries
+                .lock()
+                .unwrap()
+                .len(),
+            1,
+            "repeated redeliveries must coalesce to one in-flight retry task"
+        );
+
+        // Clear the fault without restarting: retry must still persist sequence 11 even though
+        // `note_completions_of_stopped_runs` already discharged the stop on the first try.
+        {
+            let conn = rusqlite::Connection::open(&op_db_path).expect("op db should open");
+            conn.execute_batch(
+                "DROP TRIGGER fail_stop_ack_insert; DROP TRIGGER fail_stop_ack_update;",
+            )
+            .expect("ack fault triggers should drop");
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if home_projection_acknowledgement(&world).await == 11
+                && state
+                    .owned
+                    .remote_projection_ack_retries
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "discharged stop retry must persist sequence 11 and clear retry guard"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Case B: cross-DB crash between stop discharge in state.db and ack in operational.db,
+        // plus clean retry exit on `kernel_stopping`.
+        state
+            .open_worker_stop_obligation(
+                &world.session_id,
+                &world.agent_id,
+                &binding,
+                "stopped-prompt-crash",
+                "unmatched-worker-run",
+            )
+            .expect("second worker stop obligation should open");
+        {
+            let conn = rusqlite::Connection::open(&op_db_path).expect("op db should open");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_stop_ack_insert BEFORE INSERT ON remote_projection_acknowledgements
+                 BEGIN SELECT RAISE(FAIL, 'injected ack insert failure'); END;
+                 CREATE TRIGGER fail_stop_ack_update BEFORE UPDATE ON remote_projection_acknowledgements
+                 BEGIN SELECT RAISE(FAIL, 'injected ack update failure'); END;",
+            )
+            .expect("ack fault triggers should reinstall");
+        }
+        let crash_err = state
+            .project_drained_remote_runtime_projection(
+                make_authority(),
+                make_event("stopped-prompt-crash"),
+                chariox_kernel_state::runtime::state::relay_peer_runtime_state::DrainedProjectionAcknowledgement {
+                    binding: binding.clone(),
+                    sequence: Some(15),
+                    note_stopped_completions: true,
+                },
+            )
+            .await;
+        assert!(crash_err.is_err());
+        assert_eq!(home_projection_acknowledgement(&world).await, 11);
+        assert!(state
+            .owned
+            .remote_projection_ack_retries
+            .lock()
+            .unwrap()
+            .contains(&(world.agent_id.clone(), 15)));
+
+        // Setting `kernel_stopping` must exit the retry loop cleanly and release its guard.
+        state
+            .owned
+            .kernel_stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if state
+                .owned
+                .remote_projection_ack_retries
+                .lock()
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < stop_deadline,
+                "ack retry task must exit when kernel_stopping is set"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        {
+            let conn = rusqlite::Connection::open(&op_db_path).expect("op db should open");
+            conn.execute_batch(
+                "DROP TRIGGER fail_stop_ack_insert; DROP TRIGGER fail_stop_ack_update;",
+            )
+            .expect("ack fault triggers should drop before restart");
+        }
+        drop(state);
+        let world = world.restart_home().await;
+        assert_eq!(
+            home_projection_acknowledgement(&world).await,
+            15,
+            "restart replay must restore monotonic projection ack persisted with stop discharge"
+        );
+        world.end().await;
+    });
+}
+
+/// Review finding 2 (PR #4973): when a retried projection acknowledgement succeeds and a
+/// secondary post-ack write (`record_background_answer_turn`) fails transiently inside
+/// `finish_applied_remote_runtime_projection`, promoted Turn 2 must still dispatch and never be
+/// dropped/stranded.
+#[test]
+fn row3096_retried_post_ack_error_still_dispatches_promoted_waiting_message() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("row3096-post-ack-error-no-strand", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        let first = world.message(STOPPED).await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        let waiting = world.message(WAITING).await;
+        let (binding, durable_db_path, op_db_path) = {
+            let app = world.app.lock().await;
+            let binding = app
+                .agents()
+                .get_agent(&world.agent_id)
+                .expect("agent should exist")
+                .remote_execution()
+                .cloned()
+                .expect("agent should be leased");
+            (
+                binding,
+                app.durable_state_store().path().to_path_buf(),
+                app.operational_history_store().path().to_path_buf(),
+            )
+        };
+        let worker_run_id = binding
+            .active_worker_provider_run_id
+            .clone()
+            .expect("first turn should have an active worker run");
+
+        // Block BOTH projection ack (forcing retry) AND background-notification event insert
+        // (forcing `record_background_answer_turn` to error inside the retried post-ack path).
+        {
+            let conn = rusqlite::Connection::open(&op_db_path).expect("op db should open");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_post_ack_insert BEFORE INSERT ON remote_projection_acknowledgements
+                 BEGIN SELECT RAISE(FAIL, 'injected ack failure'); END;",
+            )
+            .expect("ack trigger should install");
+        }
+        {
+            let conn = rusqlite::Connection::open(&durable_db_path).expect("state db should open");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_bg_notif_insert BEFORE INSERT ON durable_state_events
+                 WHEN NEW.kind = 'provider.prompt.background_notifications'
+                 BEGIN SELECT RAISE(FAIL, 'injected bg notification failure'); END;",
+            )
+            .expect("bg notification trigger should install");
+        }
+
+        let state = world.router.runtime_state();
+        let authority = crate::runtime::relay_peer_authority::RemoteProjectionAuthority {
+            peer: crate::runtime::relay_peer_authority::test_peer_authority(
+                &binding.worker_kernel_id,
+            ),
+            expected_binding: Some(binding.clone()),
+            expected_prompt_id: None,
+            held_provider_run_id: None,
+        };
+        let event = crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+            home_session_id: world.session_id.clone(),
+            home_agent_id: world.agent_id.clone(),
+            provider_run_id: worker_run_id.clone(),
+            provider_run: None,
+            prompts: Vec::new(),
+            output_chunks: Vec::new(),
+            notices: Vec::new(),
+            completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
+                model_usage: Vec::new(),
+                background_notifications: vec![crate::provider::ProviderBackgroundNotification {
+                    tool_use_id: Some("bg-tool-1".to_string()),
+                    task_id: None,
+                }],
+                failure: None,
+                message_id: "completion-first-with-bg".to_string(),
+                completed_at_ms: 1,
+                home_prompt_id: Some(first.clone()),
+                provider_termination: None,
+            }],
+        };
+
+        let result = state
+            .project_drained_remote_runtime_projection(
+                authority,
+                event,
+                chariox_kernel_state::runtime::state::relay_peer_runtime_state::DrainedProjectionAcknowledgement {
+                    binding: binding.clone(),
+                    sequence: Some(9),
+                    note_stopped_completions: true,
+                },
+            )
+            .await;
+        assert!(result.is_err(), "ack failure must defer post-ack to retry");
+        assert_eq!(home_projection_acknowledgement(&world).await, 0);
+        assert_eq!(
+            world.worker.lock().unwrap().submitted,
+            std::slice::from_ref(&first),
+            "promoted waiting message must not dispatch before ack succeeds"
+        );
+
+        // Allow the worker to accept the next prompt once dispatched, and clear ONLY the ack fault
+        // while keeping `fail_bg_notif_insert` active so `record_background_answer_turn` still fails.
+        world.worker.lock().unwrap().first_run_over = true;
+        {
+            let conn = rusqlite::Connection::open(&op_db_path).expect("op db should open");
+            conn.execute_batch("DROP TRIGGER fail_post_ack_insert;")
+                .expect("ack trigger should drop");
+        }
+
+        world.waiting_message_runs(&waiting).await;
+        assert_eq!(home_projection_acknowledgement(&world).await, 9);
+        {
+            let worker = world.worker.lock().unwrap();
+            assert_eq!(worker.submitted, [first, waiting]);
+            assert!(!worker.overlapped);
+        }
+        {
+            let conn = rusqlite::Connection::open(&durable_db_path).expect("state db should open");
+            conn.execute_batch("DROP TRIGGER fail_bg_notif_insert;")
+                .expect("bg notification trigger should drop");
+        }
+        world.end().await;
+    });
+}

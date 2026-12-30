@@ -726,6 +726,10 @@ pub struct KernelRuntimeOwnedState {
     pub remote_prompt_projection_drains:
         remote_prompt_claim_runtime::RemotePromptProjectionDrainClaimStore,
     pub remote_prompt_projection_serial: Arc<remote_prompt_claim_runtime::RemotePromptProjectionSerialStore>,
+    /// In-flight ack-retry tasks per `(agent_id, sequence)` so repeated drain redeliveries during
+    /// a store outage do not spawn unbounded duplicate retry loops.
+    pub remote_projection_ack_retries:
+        Arc<std::sync::Mutex<std::collections::BTreeSet<(String, u64)>>>,
     /// Rung on every Stop of a remote turn.
     pub remote_prompt_stopped: Arc<tokio::sync::Notify>,
     pub remote_prompt_recoveries: remote_prompt_claim_runtime::RemotePromptRecoveryClaimStore,
@@ -1861,6 +1865,7 @@ impl KernelRuntimeState {
                 kernel_presence_watch: Default::default(),
                 remote_prompt_projection_drains: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                 remote_prompt_projection_serial: Arc::default(),
+                remote_projection_ack_retries: Arc::default(),
                 remote_prompt_stopped: Arc::default(),
                 remote_prompt_recoveries: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                 remote_steer_receipt_reconciliations: Arc::new(std::sync::Mutex::new(

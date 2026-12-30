@@ -243,6 +243,12 @@ impl<'a> ReplayState<'a> {
         if replayed_event_count > 0 {
             self.refresh_restored_session_projections()?;
         }
+        if let Some(app) = self.app {
+            for (delivery_key, sequence) in durable_state.worker_stop_projection_acks()? {
+                app.operational_history_store()
+                    .save_remote_projection_acknowledgement(&delivery_key, sequence)?;
+            }
+        }
         let replay_ms = replay_started.elapsed().as_millis();
         diagnostics.log_summary();
 

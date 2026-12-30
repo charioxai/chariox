@@ -41,11 +41,19 @@ pub enum WorkerStopMutation {
     },
     Take(UnstoppedWorkerRun),
     Discharge(UnstoppedWorkerRun),
+    /// Discharges the stop obligation and atomically records the monotonic worker projection
+    /// sequence that proved completion, so restart replay restores the acknowledgement even
+    /// after a crash between `durable_state_store` and `operational_history_store`.
+    DischargeWithProjectionAck {
+        run: UnstoppedWorkerRun,
+        sequence: u64,
+    },
 }
 
 pub fn initialize(db: &Connection) -> Result<(), DaemonError> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS agent_worker_stop_obligations(lease_id TEXT NOT NULL,run_id TEXT NOT NULL,prompt_id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(lease_id,run_id,prompt_id));",
+        "CREATE TABLE IF NOT EXISTS agent_worker_stop_obligations(lease_id TEXT NOT NULL,run_id TEXT NOT NULL,prompt_id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(lease_id,run_id,prompt_id));
+         CREATE TABLE IF NOT EXISTS agent_worker_stop_projection_acks(delivery_key TEXT PRIMARY KEY,sequence INTEGER NOT NULL);",
     )
     .map_err(sql)
 }
@@ -78,6 +86,24 @@ pub fn apply(tx: &Transaction<'_>, mutation: WorkerStopMutation) -> Result<Outco
             )
             .map_err(sql)?;
         }
+        WorkerStopMutation::DischargeWithProjectionAck { run, sequence } => {
+            tx.execute(
+                "DELETE FROM agent_worker_stop_obligations WHERE lease_id=?1 AND run_id=?2 AND prompt_id=?3",
+                params![run.key().0, run.key().1, run.key().2],
+            )
+            .map_err(sql)?;
+            let delivery_key = format!(
+                "{}:{}",
+                run.binding.worker_kernel_id, run.binding.leased_agent_id
+            );
+            tx.execute(
+                "INSERT INTO agent_worker_stop_projection_acks(delivery_key, sequence)
+                 VALUES(?1, ?2)
+                 ON CONFLICT(delivery_key) DO UPDATE SET sequence = MAX(sequence, excluded.sequence)",
+                params![delivery_key, sequence as i64],
+            )
+            .map_err(sql)?;
+        }
     }
     Ok(Outcome::Saved)
 }
@@ -100,6 +126,21 @@ impl DurableKernelStateStore {
             .map_err(sql)?;
         let rows = q.query_map([], |r| r.get::<_, String>(0)).map_err(sql)?;
         rows.map(|r| decode(&r.map_err(sql)?)).collect()
+    }
+
+    pub fn worker_stop_projection_acks(&self) -> Result<Vec<(String, u64)>, DaemonError> {
+        let db = self.lock_connection("agent.worker_stop_projection_acks")?;
+        let mut q = db
+            .prepare("SELECT delivery_key, sequence FROM agent_worker_stop_projection_acks")
+            .map_err(sql)?;
+        let rows = q
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(sql)?;
+        rows.map(|row| {
+            let (key, sequence) = row.map_err(sql)?;
+            Ok((key, u64::try_from(sequence).unwrap_or(0)))
+        })
+        .collect()
     }
 }
 
@@ -178,5 +219,43 @@ mod tests {
         assert_eq!(f.store.unstopped_worker_runs().unwrap().len(), 2);
         apply(WorkerStopMutation::Discharge(run()));
         assert_eq!(f.store.unstopped_worker_runs().unwrap(), [later]);
+    }
+
+    #[test]
+    fn discharging_with_projection_ack_persists_monotonic_sequence() {
+        let f = Fixture::new();
+        let apply = |mutation| {
+            f.store
+                .agent_lifecycle(Operation::WorkerStop(mutation))
+                .unwrap()
+        };
+        apply(WorkerStopMutation::Open(run()));
+        apply(WorkerStopMutation::DischargeWithProjectionAck {
+            run: run(),
+            sequence: 12,
+        });
+        assert!(f.store.unstopped_worker_runs().unwrap().is_empty());
+        assert_eq!(
+            f.store.worker_stop_projection_acks().unwrap(),
+            [("worker:leased".to_string(), 12)]
+        );
+        // Older sequence never rewinds the stored acknowledgement.
+        apply(WorkerStopMutation::DischargeWithProjectionAck {
+            run: run(),
+            sequence: 5,
+        });
+        assert_eq!(
+            f.store.worker_stop_projection_acks().unwrap(),
+            [("worker:leased".to_string(), 12)]
+        );
+        // Newer sequence advances it monotonically.
+        apply(WorkerStopMutation::DischargeWithProjectionAck {
+            run: run(),
+            sequence: 19,
+        });
+        assert_eq!(
+            f.store.worker_stop_projection_acks().unwrap(),
+            [("worker:leased".to_string(), 19)]
+        );
     }
 }

@@ -1826,18 +1826,18 @@ impl KernelRuntimeState {
             return Ok(false);
         };
         if let Some(ack) = acknowledgement {
+            let mut noted_stopped = false;
             let ack_result: Result<(), DaemonError> = (|| {
                 // Stop ended this turn at home while the answer was on its way: discharge the stop
                 // obligation before acknowledging the projection sequence.
-                let noted_stopped = if ack.note_stopped_completions {
-                    self.note_completions_of_stopped_runs(
+                if ack.note_stopped_completions {
+                    noted_stopped = self.note_completions_of_stopped_runs(
                         &session_id,
                         &agent_id,
                         &completed_for_stopped_runs,
-                    )?
-                } else {
-                    false
-                };
+                        ack.sequence,
+                    )?;
+                }
                 // Persist the projection acknowledgement only AFTER the projection's words and turn
                 // ending (or a stopped-run note) were durably stored, and BEFORE harvesting,
                 // dispatching any queued successor, or finishing post-commit settlement work.
@@ -1849,8 +1849,10 @@ impl KernelRuntimeState {
                 Ok(())
             })();
             if let Err(error) = ack_result {
-                if outcome.accepted || ack.note_stopped_completions {
-                    let stopped_prompt_ids = if ack.note_stopped_completions {
+                let needs_stop_retry = noted_stopped
+                    || (ack.note_stopped_completions && !completed_for_stopped_runs.is_empty());
+                if outcome.accepted || needs_stop_retry {
+                    let stopped_prompt_ids = if ack.note_stopped_completions && !noted_stopped {
                         completed_for_stopped_runs
                     } else {
                         Vec::new()
@@ -1868,6 +1870,7 @@ impl KernelRuntimeState {
                     };
                     self.retry_applied_remote_runtime_projection_after_ack_failure(
                         stopped_prompt_ids,
+                        noted_stopped,
                         ack_target,
                         post_ack,
                     );
@@ -1907,6 +1910,21 @@ impl KernelRuntimeState {
             outcome,
             deferred_workflow_dispatches,
         } = post_ack;
+        let mut first_error: Option<DaemonError> = None;
+        let mut note_error = |label: &str, error: DaemonError| {
+            crate::logging::warn_with_fields(
+                "daemon.remote_prompt_dispatch",
+                label,
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "error": error.to_string(),
+                }),
+            );
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        };
         if let Some(leased_agent_id) = self
             .owned
             .agent_store
@@ -1925,39 +1943,57 @@ impl KernelRuntimeState {
                     .filter(|(prompt, _)| prompt == completion.completed.id())
                     .flat_map(|(_, notifications)| notifications.iter().cloned())
                     .collect::<Vec<_>>();
-                self.owned.record_background_answer_turn(
+                if let Err(error) = self.owned.record_background_answer_turn(
                     &session_id,
                     &agent_id,
                     &projected_run,
                     &completion.completed,
                     &notifications,
-                )?;
+                ) {
+                    note_error(
+                        "failed to record background answer turn after projection ack",
+                        error,
+                    );
+                }
             }
-            self.settle_held_tasks_after_projection(
-                &session_id,
-                &agent_id,
-                &crate::provider::projected_leased_provider_run_id(
-                    &leased_agent_id,
-                    &worker_provider_run_id,
-                ),
-                super::leased_background_hold::HeldProjection {
-                    worked,
-                    notification_ended: outcome.notification_ended,
-                    notification_failed: outcome.notification_failed.clone(),
-                    run_ended: outcome.held_run_ended,
-                },
-            )
-            .await?;
+            if let Err(error) = self
+                .settle_held_tasks_after_projection(
+                    &session_id,
+                    &agent_id,
+                    &crate::provider::projected_leased_provider_run_id(
+                        &leased_agent_id,
+                        &worker_provider_run_id,
+                    ),
+                    super::leased_background_hold::HeldProjection {
+                        worked,
+                        notification_ended: outcome.notification_ended,
+                        notification_failed: outcome.notification_failed.clone(),
+                        run_ended: outcome.held_run_ended,
+                    },
+                )
+                .await
+            {
+                note_error("failed to settle held tasks after projection ack", error);
+            }
         }
         if let Some(harvest) = outcome.completion_harvest {
             self.harvest_remote_completion_observations(harvest).await;
         }
+        // Always spawn promoted successor dispatches once the projection acknowledgement succeeded,
+        // even if secondary post-ack bookkeeping encountered a transient storage error.
         self.spawn_deferred_workflow_remote_prompt_dispatches(deferred_workflow_dispatches);
         for intent in outcome.remote_dispatches {
             self.spawn_remote_prompt_dispatch(intent.dispatch);
         }
         if outcome.failure.is_some() {
-            self.finish_remote_provider_failure(&session_id, &outcome.completions)?;
+            if let Err(error) =
+                self.finish_remote_provider_failure(&session_id, &outcome.completions)
+            {
+                note_error(
+                    "failed to finish remote provider failure after projection ack",
+                    error,
+                );
+            }
         }
         let leased_agent_id = self
             .owned
@@ -1966,7 +2002,14 @@ impl KernelRuntimeState {
             .ok()
             .and_then(|agent| agent.remote_execution().map(|r| r.leased_agent_id.clone()));
         for completion in outcome.completions {
-            self.inject_metaagent_turn_completion_event(&session_id, &agent_id, &completion)?;
+            if let Err(error) =
+                self.inject_metaagent_turn_completion_event(&session_id, &agent_id, &completion)
+            {
+                note_error(
+                    "failed to inject turn completion event after projection ack",
+                    error,
+                );
+            }
             if let Some(leased_agent_id) = leased_agent_id.as_deref() {
                 if let Err(error) = self
                     .settle_leased_agent_task(
@@ -1988,46 +2031,103 @@ impl KernelRuntimeState {
             }
         }
         if let Some((provider, account_profile, state)) = provider_auth_observation {
-            self.apply_remote_slice_provider_auth_observation(
+            if let Err(error) = self.apply_remote_slice_provider_auth_observation(
                 &agent_id,
                 &provider,
                 &account_profile,
                 state,
-            )?;
+            ) {
+                note_error(
+                    "failed to apply remote provider auth observation after projection ack",
+                    error,
+                );
+            }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     fn retry_applied_remote_runtime_projection_after_ack_failure(
         &self,
         stopped_prompt_ids: Vec<String>,
+        already_noted_stopped: bool,
         ack_target: Option<(crate::agent::RemoteAgentBinding, u64)>,
         post_ack: PostAckRemoteProjection,
     ) {
+        let retry_key = (
+            post_ack.agent_id.clone(),
+            ack_target.as_ref().map_or(0, |(_, sequence)| *sequence),
+        );
+        {
+            let mut active = self
+                .owned
+                .remote_projection_ack_retries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !active.insert(retry_key.clone()) {
+                return;
+            }
+        }
+        struct RetryGuard {
+            retries: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<(String, u64)>>>,
+            key: (String, u64),
+        }
+        impl Drop for RetryGuard {
+            fn drop(&mut self) {
+                self.retries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&self.key);
+            }
+        }
+        let guard = RetryGuard {
+            retries: self.owned.remote_projection_ack_retries.clone(),
+            key: retry_key,
+        };
         let state = self.clone();
         tokio::spawn(async move {
+            let _guard = guard;
             let mut attempt = 0_u32;
+            let mut already_noted_stopped = already_noted_stopped;
             let mut pending = Some(post_ack);
             loop {
+                if state
+                    .owned
+                    .kernel_stopping
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return;
+                }
                 attempt = attempt.saturating_add(1);
                 tokio::time::sleep(
                     super::remote_prompt_claim_runtime::remote_prompt_recovery_delay(attempt),
                 )
                 .await;
+                if state
+                    .owned
+                    .kernel_stopping
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return;
+                }
                 let Some(current) = pending.as_ref() else {
                     return;
                 };
                 let step = (|| -> Result<(), DaemonError> {
-                    let noted_stopped = if !stopped_prompt_ids.is_empty() {
-                        state.note_completions_of_stopped_runs(
+                    if !already_noted_stopped && !stopped_prompt_ids.is_empty() {
+                        let noted = state.note_completions_of_stopped_runs(
                             &current.session_id,
                             &current.agent_id,
                             &stopped_prompt_ids,
-                        )?
-                    } else {
-                        false
-                    };
-                    if current.outcome.accepted || noted_stopped {
+                            ack_target.as_ref().map(|(_, sequence)| *sequence),
+                        )?;
+                        if noted {
+                            already_noted_stopped = true;
+                        }
+                    }
+                    if current.outcome.accepted || already_noted_stopped {
                         if let Some((binding, sequence)) = &ack_target {
                             state.acknowledge_remote_projection(binding, *sequence)?;
                         }

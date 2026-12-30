@@ -225,9 +225,21 @@ impl KernelRuntimeState {
     }
 
     pub fn discharge_worker_stop(&self, run: UnstoppedWorkerRun) -> Result<(), DaemonError> {
+        self.discharge_worker_stop_with_projection_ack(run, None)
+    }
+
+    pub fn discharge_worker_stop_with_projection_ack(
+        &self,
+        run: UnstoppedWorkerRun,
+        projection_sequence: Option<u64>,
+    ) -> Result<(), DaemonError> {
+        let mutation = match projection_sequence {
+            Some(sequence) => WorkerStopMutation::DischargeWithProjectionAck { run, sequence },
+            None => WorkerStopMutation::Discharge(run),
+        };
         self.owned
             .durable_state_store
-            .agent_lifecycle(Operation::WorkerStop(WorkerStopMutation::Discharge(run)))
+            .agent_lifecycle(Operation::WorkerStop(mutation))
             .map(|_| ())
     }
 
