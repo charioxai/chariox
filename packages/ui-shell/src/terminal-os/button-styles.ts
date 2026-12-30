@@ -57,6 +57,9 @@ dialog.ds-modal[data-phone-kbd-open="true"] .secret-key-paste.button-secondary.b
   .terminal-os .secret-key-field > .ui-input.ui-input.ui-input.secret-key-input { flex: 1 0 100%; min-height: var(--touch-target); height: var(--touch-target); }
   .terminal-os .secret-key-icon-btn { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
   .terminal-os .secret-key-paste.button-secondary.button-secondary { min-height: var(--touch-target); height: var(--touch-target); min-width: calc(var(--px) * 84); padding-inline: var(--density-pad-inline); }
+  .terminal-os .button-inverted.button-inverted,
+  .terminal-os .button-danger.button-danger,
+  .terminal-os :is(.button-inverted, .button-danger).button-compact.button-compact { height: auto; min-height: var(--touch-target); }
 }
 .terminal-os .ui-input.ui-input.ui-input.ui-input-compact, .terminal-os .ui-select.ui-select.ui-select-compact { min-height: calc(var(--px) * 24); padding: calc(var(--px) * 2) calc(var(--px) * 7); }
 .terminal-os .ui-textarea.ui-textarea { min-height: calc(var(--px) * 68); resize: vertical; }

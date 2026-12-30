@@ -42,7 +42,7 @@ export const personCallBannerStyles = `
 .terminal-os .person-call-banner-badge { display: grid; place-items: center; width: calc(var(--px) * 26); height: calc(var(--px) * 26); border-radius: calc(var(--px) * 999); background: color-mix(in srgb, var(--status-idle) 18%, var(--paper)); color: var(--status-idle); flex: 0 0 auto; }
 .terminal-os .person-call-banner-badge > .icon { width: calc(var(--px) * 14); height: calc(var(--px) * 14); }
 .terminal-os .person-call-banner-copy { display: flex; align-items: center; gap: calc(var(--px) * 8); min-width: 0; flex-wrap: nowrap; }
-.terminal-os .person-call-banner-caller { display: block; color: var(--ink); font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.25; }
+.terminal-os .person-call-banner-caller { display: block; flex: 0 1 auto; min-width: 0; color: var(--ink); font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.25; }
 .terminal-os .person-call-banner-meta { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); min-width: 0; color: var(--muted); line-height: 1.25; }
 .terminal-os .person-call-banner-timer { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--ink); flex: 0 0 auto; }
 .terminal-os .person-call-banner-origin { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -86,7 +86,12 @@ export const personCallBannerStyles = `
 .terminal-os .person-call-banner-expanded-origin > .icon { width: calc(var(--px) * 14); height: calc(var(--px) * 14); color: var(--status-idle); flex: 0 0 auto; }
 .terminal-os .person-call-banner-collapse { display: inline-flex; align-items: center; gap: calc(var(--px) * 4); height: calc(var(--px) * 26); padding: 0 calc(var(--px) * 10); border: var(--rule); border-radius: calc(var(--density-radius) * 0.75); background: var(--paper); color: var(--ink); font: inherit; font-weight: 600; cursor: var(--cursor-pointer); }
 @media (max-width: 700px) {
-  .terminal-os .person-call-banner-actions > button { height: auto; min-height: var(--touch-target); }
+  .terminal-os .person-call-dock-layer > .person-call-banner { padding-inline: var(--density-gap); }
+  .terminal-os .person-call-banner-actions { width: 100%; min-width: 0; gap: calc(var(--px) * 4); }
+  .terminal-os .person-call-banner-actions > button,
+  .terminal-os .person-call-banner-actions > button.button-danger.button-danger { height: auto; min-height: var(--touch-target); min-width: var(--touch-target); padding: 0 calc(var(--px) * 6); gap: calc(var(--px) * 4); }
+  .terminal-os .person-call-banner-actions > .person-call-control[data-action="phone-hand-to-agent"] { flex: 1 1 auto; min-width: 0; overflow: hidden; }
+  .terminal-os .person-call-banner-actions > .person-call-control[data-action="phone-hand-to-agent"] > span { overflow: hidden; text-overflow: ellipsis; }
   .terminal-os .person-call-banner-collapse { height: auto; min-height: var(--touch-target); }
 }
 `
