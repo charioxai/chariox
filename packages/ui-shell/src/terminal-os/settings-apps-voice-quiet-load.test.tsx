@@ -7,9 +7,12 @@ import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import {
+  browserH264MinimumProtocolVersion,
   browserSignedInSitesMinimumProtocolVersion,
   createDataStore,
   decodeWindowResources,
+  type ClientStorage,
+  type KernelBrowserH264,
   type KernelDictation,
   type KernelId,
   type Navigator,
@@ -37,7 +40,7 @@ const selectedKernel = {
   name: "Workstation",
   machineName: "Workstation",
   shared: false,
-  connectivity: { state: "connected", protocol: Math.max(1051, browserSignedInSitesMinimumProtocolVersion) },
+  connectivity: { state: "connected", protocol: Math.max(1051, browserSignedInSitesMinimumProtocolVersion, browserH264MinimumProtocolVersion) },
   capabilities: { browser: true },
   apps: [],
 } as unknown as OutlineKernel
@@ -50,6 +53,7 @@ const neverNavigator = {
   kernels: { get: () => ({ order: [k1], byId: { [k1]: { id: k1, name: "Workstation", connectivity: { state: "connected", protocol: 1051 } } } }), subscribe: () => () => {} },
   onSkillsChanged: () => () => {},
   watchKernelResource: () => () => {},
+  browserH264: { read: () => new Promise(() => {}), write: async (_id, on) => on } satisfies KernelBrowserH264,
   requestKernel: () => new Promise(() => {}),
   openViewLink: () => ({
     kernelId: k1,
@@ -210,4 +214,181 @@ test("batch 6: .loading-mark keeps a transparent background while files-viewer-l
   const cover = fileViewerStyles.match(/\.terminal-os \[data-files-viewer\] \.files-viewer-loading\s*\{([^}]*)\}/)
   assert.ok(cover, "fileViewerStyles defines .files-viewer-loading")
   assert.match(cover[1]!, /\bbackground:\s*var\(--panel\)/, ".files-viewer-loading keeps var(--panel) so it covers loading media")
+})
+
+test("batch 6 (orch21 981732): Apps hides unknown Browser action & H.264 switch while keeping space, and Voice keeps Voice in Talk + Phone calls in place above Interrupt while speaking", async t => {
+  const data = createDataStore({ principal: "person-1", persistence: null })
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+
+  let resolveSites!: (reply: unknown) => void
+  const browserHost = {
+    open: () => ({
+      client: Promise.resolve({
+        send: () => new Promise(resolve => { resolveSites = resolve }),
+      }),
+      close: async () => {},
+    }),
+    restart: () => new Promise(() => {}),
+  } as unknown as RoomBrowserHost
+
+  let resolveH264!: (on: boolean) => void
+  let resolveTalkVoice!: (reply: unknown) => void
+  let resolveCalls!: (reply: unknown) => void
+  let resolveDictation!: (value: unknown) => void
+  let resolveVoice!: (value: unknown) => void
+
+  const nav = {
+    ...neverNavigator,
+    browserH264: {
+      read: () => new Promise<boolean>(resolve => { resolveH264 = resolve }),
+      write: async (_id: KernelId, on: boolean) => on,
+    } satisfies KernelBrowserH264,
+    requestKernel: (_id: KernelId, request: Record<string, unknown>) => {
+      if ("Voice" in request) {
+        const op = (request.Voice as { command?: { op?: string } }).command?.op
+        if (op === "status") return new Promise(resolve => { resolveTalkVoice = resolve })
+        if (op === "capabilities") {
+          return Promise.resolve({ Voice: { result: { event: "capabilities", providers: [{ id: "openai", display_name: "OpenAI", capabilities: ["duplex"], configured: true }] } } })
+        }
+      }
+      if ("GetCredentialVaultStatus" in request) {
+        return Promise.resolve({ CredentialVaultStatus: { status: { unlocked: true, path: "/vault", awaiting_passphrase: false } } })
+      }
+      return new Promise(() => {})
+    },
+    openViewLink: () => ({
+      kernelId: k1,
+      status: () => ({ state: "ready", protocol: 1090 }),
+      onStatus: () => () => {},
+      onEvent: () => () => {},
+      send: () => new Promise(resolve => { resolveCalls = resolve }),
+      close: async () => {},
+    }),
+  } as unknown as Navigator
+
+  const pendingDictation = {
+    status: () => new Promise(resolve => { resolveDictation = resolve }),
+    subscribe: () => () => {},
+  } as unknown as KernelDictation
+
+  const pendingVoice = {
+    status: () => new Promise(resolve => { resolveVoice = resolve }),
+    subscribe: () => () => {},
+  } as unknown as KernelVoice
+
+  const storageMap = new Map<string, string>()
+  const storage: ClientStorage = {
+    read: key => { const raw = storageMap.get(key.name); return raw === undefined ? undefined : key.parse(raw) },
+    write: (key, value) => { storageMap.set(key.name, key.serialize(value)); return { saved: true } },
+  }
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={data}>
+        <SelectedMachineContext.Provider value={{ kernel: selectedKernel, select: () => {} }}>
+          <div data-test-apps><AppsSettings kernels={[selectedKernel]} host={browserHost} navigator={nav} /></div>
+          <div data-test-voice>
+            <DictationSettings
+              dictation={pendingDictation}
+              voice={pendingVoice}
+              callNavigator={nav}
+              voiceNavigator={nav}
+              storage={storage}
+              principal="person-1"
+              vaults={emptyVaults}
+              kernels={[selectedKernel]}
+              focus={false}
+            />
+          </div>
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+
+  // 1. Apps Browser row: while state is unknown, no state word and no Restart/Start button, slot reserved.
+  const apps = host.querySelector("[data-test-apps]")!
+  assert.equal(apps.querySelector("[data-settings-app='browser'] [data-settings-app-state]")?.textContent, "")
+  assert.ok(apps.querySelector("[data-settings-app='browser'] [data-action='restart-browser']") === null, "must not offer Restart before Browser state is known")
+  const pendingAction = apps.querySelector<HTMLElement>("[data-settings-app='browser'] [data-settings-app-action-pending]")
+  assert.ok(pendingAction, "reserves Browser action button space while loading")
+  assert.equal(pendingAction.style.visibility, "hidden")
+
+  // 2. Apps H.264 switch: while value is unknown, no OFF checkbox is drawn, switch space reserved.
+  assert.ok(apps.querySelector("input[data-setting='browser-h264']") === null, "must not draw H.264 switch as OFF before value is known")
+  const pendingSwitch = apps.querySelector<HTMLElement>("[data-setting-pending='browser-h264']")
+  assert.ok(pendingSwitch, "reserves H.264 switch space while loading")
+  assert.equal(pendingSwitch.classList.contains("device-switch"), true)
+  assert.equal(pendingSwitch.style.visibility, "hidden")
+
+  // 3. Voice: Voice in Talk and Phone calls stand at their final slots above Interrupt while speaking from frame 0 with empty values.
+  const voice = host.querySelector("[data-test-voice]")!
+  const talkRow = voice.querySelector<HTMLButtonElement>("[data-talk-voice]")
+  assert.ok(talkRow, "Voice in Talk stands at its place while loading")
+  assert.equal(talkRow.querySelector(".nav-row-count")?.textContent, "", "Voice in Talk value stays empty while loading")
+  const callsSection = voice.querySelector<HTMLElement>("[data-voice-calls-settings]")
+  assert.ok(callsSection, "Phone calls section stands at its place while loading")
+  assert.equal(callsSection.querySelector("h3")?.textContent, "Phone calls")
+  assert.ok(callsSection.querySelector("[data-calls-modem-status='none']") === null, "must not flash No cellular modem while loading")
+  assert.ok(callsSection.querySelector("[data-calls-modem-status='loading']"), "reserves modem status row height while loading")
+  assert.equal(callsSection.querySelector("[data-calls-inbound-rule] .nav-row-count")?.textContent, "", "Inbound calls stays empty while loading")
+  assert.equal(callsSection.querySelector("[data-calls-quiet-hours-toggle] .nav-row-count")?.textContent, "", "Quiet hours stays empty instead of flashing Off")
+  assert.equal(callsSection.querySelector("[aria-label='Max call duration'] .nav-row-count")?.textContent, "", "Max call duration stays empty while loading")
+  assert.ok(callsSection.querySelector("[data-calls-list='allowlist']"), "Allowed numbers stands at its place while loading")
+  assert.ok(callsSection.querySelector("[data-calls-list='blocklist']"), "Blocked numbers stands at its place while loading")
+  const bargeIn = voice.querySelector("[data-voice-barge-in]")
+  assert.ok(bargeIn, "Interrupt while speaking stands below Phone calls from frame 0")
+  assert.ok(Boolean(callsSection.compareDocumentPosition(bargeIn) & window.Node.DOCUMENT_POSITION_FOLLOWING))
+
+  const voiceContainer = voice.querySelector("[data-dictation-settings]")!
+  const beforeVoiceChildren = [...voiceContainer.children].map(el => `${el.tagName}:${el.className}`)
+  const beforeCallsChildren = [...callsSection.children].map(el => `${el.tagName}:${el.className}`)
+
+  // Resolve all reads: Browser is stopped, H.264 is ON, Voice in Talk is Live with saved key, Phone calls has no modem.
+  await act(async () => {
+    resolveSites({ KernelBrowser: { result: { state: "stopped", sites: [] } } })
+    resolveH264(true)
+    resolveDictation({ configured: false, service: null, languages: [], languagesChosen: false, autoDetect: true, model: { state: "missing" }, modelSizeBytes: 0, keyState: "missing" })
+    resolveVoice({ configured: false, service: null, localSupported: true, model: { state: "missing" }, modelSizeBytes: 0, keyState: "missing" })
+    resolveTalkVoice({ Voice: { result: { event: "status", status: { configured: true, talk_live_voice: { mode: "auto", provider: "openai", voice: null } } } } })
+    resolveCalls({
+      Call: {
+        result: {
+          event: "status",
+          status: {
+            modem: { state: "no_modem" },
+            open_calls: [],
+            policy: {
+              inbound_mode: "reject_all",
+              allowed_numbers: [],
+              blocked_numbers: [],
+              max_call_duration_secs: 600,
+              quiet_hours: null,
+            },
+          },
+        },
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 25))
+  })
+
+  // Apps settled: Stopped / Start + H.264 ON.
+  assert.equal(apps.querySelector("[data-settings-app='browser'] [data-settings-app-state]")?.textContent, "Stopped")
+  assert.equal(apps.querySelector("[data-settings-app='browser'] [data-action='restart-browser']")?.textContent, "Start")
+  assert.ok(apps.querySelector("[data-settings-app='browser'] [data-settings-app-action-pending]") === null)
+  const h264Switch = apps.querySelector<HTMLInputElement>("input[data-setting='browser-h264']")
+  assert.ok(h264Switch)
+  assert.equal(h264Switch.checked, true)
+  assert.ok(apps.querySelector("[data-setting-pending='browser-h264']") === null)
+
+  // Voice settled: identical DOM structure above Interrupt while speaking (0 px shift) and populated values.
+  assert.deepEqual([...voiceContainer.children].map(el => `${el.tagName}:${el.className}`), beforeVoiceChildren)
+  assert.deepEqual([...callsSection.children].map(el => `${el.tagName}:${el.className}`), beforeCallsChildren)
+  assert.equal(talkRow.querySelector(".nav-row-count")?.textContent, "Live")
+  assert.ok(callsSection.querySelector("[data-calls-modem-status='none']"))
+  assert.equal(callsSection.querySelector("[data-calls-inbound-rule] .nav-row-count")?.textContent, "Reject all")
+  assert.equal(callsSection.querySelector("[data-calls-quiet-hours-toggle] .nav-row-count")?.textContent, "Off")
+  assert.equal(callsSection.querySelector("[aria-label='Max call duration'] .nav-row-count")?.textContent, "10 min")
 })

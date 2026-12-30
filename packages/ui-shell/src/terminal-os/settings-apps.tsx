@@ -207,7 +207,9 @@ const BrowserVideoSetting = memo(function BrowserVideoSetting({ kernel, service 
       <div className="notification-exit-switch device-switch-row">
         <label>
           <span className="settings-kernel-name">H.264 video</span>
-          <input type="checkbox" className="device-switch" role="switch" data-setting="browser-h264" aria-label={`H.264 video on ${kernel.name}`} checked={value ?? false} disabled={value === null} onChange={event => { void run(event.currentTarget.checked).catch(() => {}) }} />
+          {value === null
+            ? <span className="device-switch" data-setting-pending="browser-h264" aria-hidden="true" style={{ visibility: "hidden" }} />
+            : <input type="checkbox" className="device-switch" role="switch" data-setting="browser-h264" aria-label={`H.264 video on ${kernel.name}`} checked={value} onChange={event => { void run(event.currentTarget.checked).catch(() => {}) }} />}
         </label>
       </div>
       <p className="settings-accounts-note">OpenH264 Video Codec provided by Cisco Systems, Inc.</p>
@@ -280,6 +282,7 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
             const supportsSites = kernelSupportsBrowserSignedInSites(kernel)
             const sitesState = supportsSites ? byKernel.get(kernel.id) : undefined
             const sitesStatus = supportsSites && host ? (sitesState?.status ?? "loading") : sitesState?.status
+            const actionPending = state === undefined && sitesStatus === "loading"
             const action = browserAction(state, sitesStatus)
             return (
               <div key={`browser:${kernel.id}`}>
@@ -289,7 +292,9 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
                     <span className="settings-kernel-name">Browser</span>
                   </span>
                   <small className="nav-row-count" data-settings-app-state>{browserStateLabel(state, sitesStatus)}</small>
-                  <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="restart-browser" disabled={action.busy} aria-label={action.ariaLabel} onClick={() => { void runBrowserAction(kernel, action.mode).catch(() => {}) }}>{action.label}</button></ActionControl>
+                  {actionPending
+                    ? <span className="button-secondary settings-app-action" data-settings-app-action-pending aria-hidden="true" style={{ visibility: "hidden", pointerEvents: "none" }}>{"\u00a0"}</span>
+                    : <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="restart-browser" disabled={action.busy} aria-label={action.ariaLabel} onClick={() => { void runBrowserAction(kernel, action.mode).catch(() => {}) }}>{action.label}</button></ActionControl>}
                 </div>
                 {supportsSites ? (
                   <div className="settings-kernels" data-settings-browser-sites={kernel.id} aria-label="Signed-in sites">

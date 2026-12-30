@@ -46,7 +46,7 @@ export const LiveVoiceRow = memo(function LiveVoiceRow({
   readonly lastCallFailure?: string | null | undefined
 }) {
   const source = useMemo(() => ({ status: (id: KernelId) => readLiveVoice(navigator, id, scope) }), [navigator, scope])
-  const { status, setStatus, pause, refresh } = useSpeechStatus<LiveVoiceStatus & { readonly model?: never }>(source, kernelId, "voice.status")
+  const { status, unreadable, setStatus, pause, refresh } = useSpeechStatus<LiveVoiceStatus & { readonly model?: never }>(source, kernelId, "voice.status")
   const [predicted, setPredicted] = useState<Mode | null>(null)
   const alive = useRef(true)
   useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
@@ -69,7 +69,19 @@ export const LiveVoiceRow = memo(function LiveVoiceRow({
     failureDetails: () => ({ machineName, revertedTo: labelOf(saved.current?.choice?.mode) }),
   })
   const choice = status?.choice
-  if (!status || !choice) return null
+  if (unreadable || (status && !choice)) return null
+  if (!status || !choice) {
+    return (
+      <ChoiceRow
+        label={label}
+        value="__loading__"
+        placeholder=""
+        disabled={true}
+        options={options}
+        change={() => {}}
+      />
+    )
+  }
   const mode = predicted ?? choice.mode
   const locked = status.key === "locked", missing = status.key === "missing"
   const lastCall = status.key === "saved" ? (lastCallFailure ?? null) : null
