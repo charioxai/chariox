@@ -377,6 +377,17 @@ fn any_single_digit(w: &str) -> Option<u32> {
     fi_single_digit(w)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnPiece {
+    None,
+    ZeroLead,
+    Unit,
+    Teen,
+    Ten,
+    Hundred,
+    Thousand,
+}
+
 fn parse_en_words(words: &[&str]) -> Option<u32> {
     if words.is_empty() {
         return None;
@@ -393,39 +404,97 @@ fn parse_en_words(words: &[&str]) -> Option<u32> {
     let mut total = 0u32;
     let mut current = 0u32;
     let mut saw = false;
-    let mut last_was_scale = false;
+    let mut prev = EnPiece::None;
+    let mut saw_and = false;
     for (idx, &w) in flat.iter().enumerate() {
         if w == "and" {
-            // In English numbers "and" is only valid between a scale word ("hundred"/"thousand")
+            // In English numbers "and" is only valid once between a scale word ("hundred"/"thousand")
             // and a following smaller component, never trailing or joining separate clauses.
-            if last_was_scale && idx + 1 < flat.len() {
-                last_was_scale = false;
+            if matches!(prev, EnPiece::Hundred | EnPiece::Thousand)
+                && !saw_and
+                && idx + 1 < flat.len()
+            {
+                saw_and = true;
                 continue;
             }
             return None;
         }
         if let Some(v) = en_one(w) {
-            current = current.checked_add(v)?;
+            if v == 0 {
+                if prev != EnPiece::None {
+                    return None;
+                }
+                prev = EnPiece::ZeroLead;
+            } else if v <= 9 {
+                // Units 1..=9 only follow start, leading zero ("oh nine"), tens (20..=90),
+                // or a scale word ("hundred"/"thousand"); never another unit or teen ("five six").
+                if !matches!(
+                    prev,
+                    EnPiece::None
+                        | EnPiece::ZeroLead
+                        | EnPiece::Ten
+                        | EnPiece::Hundred
+                        | EnPiece::Thousand
+                ) {
+                    return None;
+                }
+                current = current.checked_add(v)?;
+                prev = EnPiece::Unit;
+            } else {
+                // Teens 10..=19 never add onto tens/units/teens ("twenty ten").
+                if !matches!(prev, EnPiece::None | EnPiece::Hundred | EnPiece::Thousand) {
+                    return None;
+                }
+                current = current.checked_add(v)?;
+                prev = EnPiece::Teen;
+            }
             saw = true;
-            last_was_scale = false;
+            saw_and = false;
         } else if let Some(v) = en_ten(w) {
+            // Tens 20..=90 never add onto another ten/unit/teen ("thirty twenty", "thirty thirty", "twenty twenty").
+            if !matches!(prev, EnPiece::None | EnPiece::Hundred | EnPiece::Thousand) {
+                return None;
+            }
             current = current.checked_add(v)?;
             saw = true;
-            last_was_scale = false;
+            prev = EnPiece::Ten;
+            saw_and = false;
         } else if w == "hundred" {
+            if matches!(prev, EnPiece::Hundred) || current >= 100 {
+                return None;
+            }
             current = current.max(1).checked_mul(100)?;
             saw = true;
-            last_was_scale = true;
+            prev = EnPiece::Hundred;
+            saw_and = false;
         } else if w == "thousand" {
+            if total > 0 || prev == EnPiece::Thousand {
+                return None;
+            }
             total = total.checked_add(current.max(1).checked_mul(1000)?)?;
             current = 0;
             saw = true;
-            last_was_scale = true;
+            prev = EnPiece::Thousand;
+            saw_and = false;
         } else {
             return None;
         }
     }
+    if saw_and {
+        return None;
+    }
     saw.then_some(total.checked_add(current)?)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EsPiece {
+    None,
+    Zero,
+    Unit,
+    TeenOrTwenty,
+    Ten,
+    Hundred,
+    Thousand,
 }
 
 fn parse_es_words(words: &[&str]) -> Option<u32> {
@@ -435,40 +504,73 @@ fn parse_es_words(words: &[&str]) -> Option<u32> {
     let mut total = 0u32;
     let mut current = 0u32;
     let mut saw = false;
-    let mut last_was_ten = false;
+    let mut prev = EsPiece::None;
+    let mut after_y = false;
     for (idx, &w) in words.iter().enumerate() {
         if w == "y" {
             // In Spanish numbers "y" only joins tens (30..90) with units (1..9),
             // never trailing or joining separate clauses ("cinco y guarda", "cinco y dos").
-            if last_was_ten
+            if prev == EsPiece::Ten
+                && !after_y
                 && idx + 1 < words.len()
                 && es_one(words[idx + 1]).is_some_and(|v| (1..=9).contains(&v))
             {
-                last_was_ten = false;
+                after_y = true;
                 continue;
             }
             return None;
         }
         if let Some(v) = es_one(w) {
-            current = current.checked_add(v)?;
+            if v == 0 {
+                if prev != EsPiece::None {
+                    return None;
+                }
+                prev = EsPiece::Zero;
+            } else if v <= 9 {
+                if after_y {
+                    after_y = false;
+                } else if !matches!(prev, EsPiece::None | EsPiece::Hundred | EsPiece::Thousand) {
+                    return None;
+                }
+                current = current.checked_add(v)?;
+                prev = EsPiece::Unit;
+            } else {
+                if after_y || !matches!(prev, EsPiece::None | EsPiece::Hundred | EsPiece::Thousand)
+                {
+                    return None;
+                }
+                current = current.checked_add(v)?;
+                prev = EsPiece::TeenOrTwenty;
+            }
             saw = true;
-            last_was_ten = false;
         } else if let Some(v) = es_ten(w) {
+            if after_y || !matches!(prev, EsPiece::None | EsPiece::Hundred | EsPiece::Thousand) {
+                return None;
+            }
             current = current.checked_add(v)?;
             saw = true;
-            last_was_ten = true;
+            prev = EsPiece::Ten;
         } else if let Some(v) = es_hundred(w) {
+            if after_y || !matches!(prev, EsPiece::None | EsPiece::Thousand) {
+                return None;
+            }
             current = current.checked_add(v)?;
             saw = true;
-            last_was_ten = false;
+            prev = EsPiece::Hundred;
         } else if w == "mil" {
+            if after_y || total > 0 || prev == EsPiece::Thousand {
+                return None;
+            }
             total = total.checked_add(current.max(1).checked_mul(1000)?)?;
             current = 0;
             saw = true;
-            last_was_ten = false;
+            prev = EsPiece::Thousand;
         } else {
             return None;
         }
+    }
+    if after_y {
+        return None;
     }
     saw.then_some(total.checked_add(current)?)
 }
@@ -532,6 +634,17 @@ const FI_PIECES: &[(&str, u32)] = &[
     ("sata", 100),
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FiPiece {
+    None,
+    Zero,
+    Unit,
+    Teen,
+    Ten,
+    Hundred,
+    Thousand,
+}
+
 fn parse_fi_words(words: &[&str]) -> Option<u32> {
     if words.is_empty() {
         return None;
@@ -541,15 +654,50 @@ fn parse_fi_words(words: &[&str]) -> Option<u32> {
     let mut total = 0u32;
     let mut current = 0u32;
     let mut saw = false;
+    let mut prev = FiPiece::None;
     while !rest.is_empty() {
         let mut matched = false;
         for &(tok, val) in FI_PIECES {
             if let Some(after) = rest.strip_prefix(tok) {
                 if val == 1000 {
+                    if total > 0 || prev == FiPiece::Thousand {
+                        return None;
+                    }
                     total = total.checked_add(current.max(1).checked_mul(1000)?)?;
                     current = 0;
-                } else {
+                    prev = FiPiece::Thousand;
+                } else if val >= 100 {
+                    if !matches!(prev, FiPiece::None | FiPiece::Thousand) {
+                        return None;
+                    }
                     current = current.checked_add(val)?;
+                    prev = FiPiece::Hundred;
+                } else if val >= 20 {
+                    if !matches!(prev, FiPiece::None | FiPiece::Hundred | FiPiece::Thousand) {
+                        return None;
+                    }
+                    current = current.checked_add(val)?;
+                    prev = FiPiece::Ten;
+                } else if val >= 10 {
+                    if !matches!(prev, FiPiece::None | FiPiece::Hundred | FiPiece::Thousand) {
+                        return None;
+                    }
+                    current = current.checked_add(val)?;
+                    prev = FiPiece::Teen;
+                } else if val >= 1 {
+                    if !matches!(
+                        prev,
+                        FiPiece::None | FiPiece::Ten | FiPiece::Hundred | FiPiece::Thousand
+                    ) {
+                        return None;
+                    }
+                    current = current.checked_add(val)?;
+                    prev = FiPiece::Unit;
+                } else {
+                    if prev != FiPiece::None {
+                        return None;
+                    }
+                    prev = FiPiece::Zero;
                 }
                 rest = after;
                 saw = true;
@@ -729,9 +877,52 @@ fn is_amount_or_count_unit(w: &str) -> bool {
             | "requests"
             | "metros"
             | "veces"
+            | "personas"
+            | "artículos"
+            | "articulos"
             | "kertaa"
             | "kappaletta"
+            | "ihmistä"
+            | "ihmista"
+            | "henkeä"
+            | "henkea"
     )
+}
+
+/// Returns true when the token immediately after a candidate clock minute shows that the minute
+/// word actually belongs to a following number/quantity ("hundred", "thousand", "million",
+/// "point", "percent", or a count/currency unit such as "people"/"items"/"euros").
+fn minute_belongs_to_following_number(parts: &[Part], after_idx: usize) -> bool {
+    let Some((_, w)) = next_word_lower_after(parts, after_idx) else {
+        return false;
+    };
+    is_amount_or_count_unit(w)
+        || matches!(
+            w,
+            "hundred"
+                | "thousand"
+                | "million"
+                | "billion"
+                | "point"
+                | "cien"
+                | "ciento"
+                | "cientos"
+                | "mil"
+                | "millón"
+                | "millon"
+                | "millones"
+                | "punto"
+                | "coma"
+                | "por"
+                | "sata"
+                | "sataa"
+                | "tuhat"
+                | "tuhatta"
+                | "miljoona"
+                | "miljoonaa"
+                | "piste"
+                | "pilkku"
+        )
 }
 
 fn next_word_lower_after(parts: &[Part], end_idx: usize) -> Option<(usize, &str)> {
@@ -832,11 +1023,11 @@ fn try_clock_time(parts: &[Part], start: usize, prev_cue: &str) -> Option<(Strin
         return Some(res);
     }
     // Spanish: "<hour 1 word> <minute 1..3 words>"
-    if let Some(res) = try_spoken_time_es(&ws) {
+    if let Some(res) = try_spoken_time_es(parts, &ws) {
         return Some(res);
     }
     // Finnish: "<hour 1..2 words> <minute 1..2 words>"
-    if let Some(res) = try_spoken_time_fi(&ws) {
+    if let Some(res) = try_spoken_time_fi(parts, &ws) {
         return Some(res);
     }
     None
@@ -891,6 +1082,15 @@ fn try_spoken_time_en(
             if m_words[0] == "and" {
                 continue;
             }
+            if mlen == 2
+                && !(en_ten(m_words[0]).is_some()
+                    && en_one(m_words[1]).is_some_and(|v| (1..=9).contains(&v)))
+            {
+                continue;
+            }
+            if minute_belongs_to_following_number(parts, rem[mlen - 1].0 + 1) {
+                continue;
+            }
             if let Some(mm) = parse_en_words(&m_words) {
                 if (10..=59).contains(&mm) {
                     return Some((format!("{hh:02}:{mm:02}"), rem[mlen - 1].0 + 1));
@@ -901,7 +1101,7 @@ fn try_spoken_time_en(
     None
 }
 
-fn try_spoken_time_es(ws: &[(usize, &str, &str)]) -> Option<(String, usize)> {
+fn try_spoken_time_es(parts: &[Part], ws: &[(usize, &str, &str)]) -> Option<(String, usize)> {
     let hh = parse_es_words(&[ws[0].2])?;
     if !(1..=23).contains(&hh) {
         return None;
@@ -926,6 +1126,9 @@ fn try_spoken_time_es(ws: &[(usize, &str, &str)]) -> Option<(String, usize)> {
         if m_words.last() == Some(&"y") {
             continue;
         }
+        if minute_belongs_to_following_number(parts, m_rem[mlen - 1].0 + 1) {
+            continue;
+        }
         if let Some(mm) = parse_es_words(&m_words) {
             if (10..=59).contains(&mm) {
                 return Some((format!("{hh:02}:{mm:02}"), m_rem[mlen - 1].0 + 1));
@@ -935,7 +1138,7 @@ fn try_spoken_time_es(ws: &[(usize, &str, &str)]) -> Option<(String, usize)> {
     None
 }
 
-fn try_spoken_time_fi(ws: &[(usize, &str, &str)]) -> Option<(String, usize)> {
+fn try_spoken_time_fi(parts: &[Part], ws: &[(usize, &str, &str)]) -> Option<(String, usize)> {
     for hlen in (1..=2.min(ws.len() - 1)).rev() {
         let h_words: Vec<&str> = ws[..hlen].iter().map(|x| x.2).collect();
         let Some(hh) = parse_fi_words(&h_words) else {
@@ -950,6 +1153,9 @@ fn try_spoken_time_fi(ws: &[(usize, &str, &str)]) -> Option<(String, usize)> {
         }
         for mlen in (1..=2.min(rem.len())).rev() {
             let m_words: Vec<&str> = rem[..mlen].iter().map(|x| x.2).collect();
+            if minute_belongs_to_following_number(parts, rem[mlen - 1].0 + 1) {
+                continue;
+            }
             if let Some(mm) = parse_fi_words(&m_words) {
                 if (10..=59).contains(&mm) {
                     return Some((format!("{hh:02}:{mm:02}"), rem[mlen - 1].0 + 1));

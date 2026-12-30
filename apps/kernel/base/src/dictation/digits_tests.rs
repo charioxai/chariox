@@ -363,6 +363,64 @@ fn decimal_fractions_leave_sentence_conjunctions_outside_and_amounts_are_not_clo
 }
 
 #[test]
+fn clock_minutes_and_sub_hundred_grammar_never_fuse_separate_numbers() {
+    // Clock time followed by a new number/scale must keep the minute clean and never steal
+    // a word belonging to the following number (EN, ES, FI).
+    assert_eq!(
+        spoken_text("Meet at fourteen thirty five hundred items."),
+        "Meet at 14:30 500 items."
+    );
+    assert_eq!(
+        spoken_text("Meet at fourteen thirty twenty five people came."),
+        "Meet at 14:30 twenty five people came."
+    );
+    assert_eq!(
+        spoken_text("Meet at fourteen twenty ten items."),
+        "Meet at 14:20 ten items."
+    );
+    assert_eq!(
+        spoken_text("Meet at fourteen thirty thirty items."),
+        "Meet at 14:30 thirty items."
+    );
+    // Ambiguous "<hour> <number> <unit>" ("at nine fifteen people"): leave words as spoken
+    // rather than guessing 09:15 vs 09:00 + 15 people.
+    assert_eq!(
+        spoken_text("Meet at nine fifteen people arrived."),
+        "Meet at nine fifteen people arrived."
+    );
+    assert_eq!(
+        spoken_text("Reunión a las nueve quince personas llegaron."),
+        "Reunión a las nueve quince personas llegaron."
+    );
+    assert_eq!(
+        spoken_text("Kokous kello yhdeksän viisitoista ihmistä tuli."),
+        "Kokous kello yhdeksän viisitoista ihmistä tuli."
+    );
+    // Adjacent non-combinable numbers never add up ("thirty twenty", "twenty ten", "thirty thirty", "five six").
+    assert_eq!(
+        spoken_text("Meet at fourteen thirty twenty."),
+        "Meet at 14:30 twenty."
+    );
+    assert_eq!(
+        spoken_text("Meet at fourteen five six."),
+        "Meet at fourteen five six."
+    );
+    assert_eq!(
+        spoken_text("Reunión a las catorce treinta veinte personas."),
+        "Reunión a las 14:30 veinte personas."
+    );
+    assert_eq!(
+        spoken_text("Kokous kello neljätoista kolmekymmentä kaksikymmentä."),
+        "Kokous kello 14:30 kaksikymmentä."
+    );
+    // Existing phrases stay as they are today.
+    assert_eq!(spoken_text("twenty twenty"), "twenty twenty");
+    assert_eq!(spoken_text("nineteen ninety nine"), "nineteen ninety nine");
+    assert_eq!(spoken_text("one hundred thirty five"), "135");
+    assert_eq!(spoken_text("thirty five"), "thirty five");
+}
+
+#[test]
 fn all_144_transcripts_have_zero_regressions_and_parakeet_improves_every_language() {
     assert_eq!(CORPUS_144_TRANSCRIPTS.len(), 144);
     let mut parakeet_saved = std::collections::HashMap::<&str, isize>::new();
