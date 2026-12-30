@@ -242,6 +242,123 @@ test("LockSettingsPage follows unknown-value rule across held, slow, failed (+ T
   assert.match(host.querySelector("[data-lock-now-row]")?.textContent ?? "", /Swipe up to unlock, or set a PIN above\./)
 })
 
+test("LockSettingsPage clears unavailable alert once live feed arrives and never lets a stale Try again overwrite newer feed state (l22after F1 & F2)", async t => {
+  const prevStorage = Object.getOwnPropertyDescriptor(window, "sessionStorage")
+  const sessionMap = new Map<string, string>([["chariox.kiosk", "1"]])
+  Object.defineProperty(window, "sessionStorage", {
+    configurable: true,
+    value: {
+      getItem: (key: string) => sessionMap.get(key) ?? null,
+      setItem: (key: string, value: string) => { sessionMap.set(key, value) },
+      removeItem: (key: string) => { sessionMap.delete(key) },
+    },
+  })
+  t.after(() => {
+    if (prevStorage) Object.defineProperty(window, "sessionStorage", prevStorage)
+  })
+
+  const lockState = (over: Record<string, unknown> = {}) => ({
+    pin_configured: true,
+    locked: false,
+    chariox_locked: false,
+    shell_locked: false,
+    screen_blanked: false,
+    failed_attempts: 0,
+    enforced_for_client: true,
+    auto_lock_secs: 60,
+    talk_while_locked: false,
+    hey_phone_while_locked: false,
+    ...over,
+  })
+  const phoneKernel: OutlineKernel = {
+    ...outlineKernel,
+    connectivity: { state: "connected", protocol: 1124 },
+  }
+
+  // Case F1: failed Try again -> feed delivers real state -> red "Lock status unavailable" alert must disappear.
+  {
+    const store = createDataStore({ principal: "person", persistence: null })
+    const gate = deferred<Record<string, unknown>>()
+    const navigator = {
+      watchKernelResource: () => () => {},
+      requestKernel: (_id: KernelId, req: Record<string, unknown>) =>
+        "Device" in req ? gate.promise : Promise.resolve({ VoiceStatus: { owner_voice_recorded: false } }),
+    } as unknown as Navigator
+    const host = document.createElement("div")
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    t.after(async () => { await act(async () => { root.unmount() }); host.remove() })
+
+    await act(async () => {
+      root.render(
+        <DataProvider store={store}>
+          <LockSettingsPage navigator={navigator} kernels={[phoneKernel]} storage={memoryStorage()} principal="person" />
+        </DataProvider>,
+      )
+    })
+    await wait(loaderDelayMs + 50)
+    const retrySlow = host.querySelector<HTMLButtonElement>("[data-action='lock-retry-status']")
+    assert.ok(retrySlow !== null, "slow initial load exposes Try again")
+    await act(async () => { retrySlow.click() })
+    await act(async () => { gate.reject(new Error("The machine did not answer in time")) })
+    await wait(15)
+    assert.ok(host.querySelector("[role='alert']") !== null, "failed Try again shows unavailable alert while unknown")
+
+    await act(async () => {
+      store.put(deviceLockResource, k1, undefined, lockState(), { revision: "r1" })
+    })
+    await wait(15)
+    assert.ok(host.querySelector("[role='alert']") === null, "alert must disappear once live feed brings known state")
+    assert.equal(host.querySelector("[data-lock-status-row] .device-lock-settings-meta")?.textContent, "PIN set · Auto-lock 1 minute")
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+
+  // Case F2: Try again in flight -> live feed brings newer locked=true -> stale Try again resolves locked=false -> newer locked=true MUST stay.
+  {
+    const store = createDataStore({ principal: "person", persistence: null })
+    const gate = deferred<Record<string, unknown>>()
+    const navigator = {
+      watchKernelResource: () => () => {},
+      requestKernel: (_id: KernelId, req: Record<string, unknown>) =>
+        "Device" in req ? gate.promise : Promise.resolve({ VoiceStatus: { owner_voice_recorded: false } }),
+    } as unknown as Navigator
+    const host = document.createElement("div")
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    t.after(async () => { await act(async () => { root.unmount() }); host.remove() })
+
+    await act(async () => {
+      root.render(
+        <DataProvider store={store}>
+          <LockSettingsPage navigator={navigator} kernels={[phoneKernel]} storage={memoryStorage()} principal="person" />
+        </DataProvider>,
+      )
+    })
+    await wait(loaderDelayMs + 50)
+    const retrySlow = host.querySelector<HTMLButtonElement>("[data-action='lock-retry-status']")
+    assert.ok(retrySlow !== null, "slow initial load exposes Try again")
+    await act(async () => { retrySlow.click() })
+
+    // Live feed delivers newer locked=true while Try again is still in flight
+    await act(async () => {
+      store.put(deviceLockResource, k1, undefined, lockState({ locked: true, chariox_locked: true }), { revision: "r2" })
+    })
+    await wait(15)
+    assert.equal(host.querySelector("[data-lock-status-row] .device-lock-settings-meta")?.textContent, "PIN set · Device is locked")
+
+    // Stale Try again answer arrives with locked=false — must NOT overwrite the newer feed state
+    await act(async () => { gate.resolve({ Device: { result: { op: "lock", lock: lockState({ locked: false, chariox_locked: false }) } } }) })
+    await wait(15)
+    const view = store.view(deviceLockResource, k1, undefined)
+    assert.equal(view.state, "data")
+    assert.equal(view.data.locked, true, "stale Try again answer must not overwrite newer locked=true feed state")
+    assert.equal(host.querySelector("[data-lock-status-row] .device-lock-settings-meta")?.textContent, "PIN set · Device is locked")
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+})
+
 test("SlicesWindow defers Loading slices and Loading logs flashes until loaderDelayMs", async t => {
   const listGate = deferred<Record<string, unknown>>()
   const logsGate = deferred<Record<string, unknown>>()

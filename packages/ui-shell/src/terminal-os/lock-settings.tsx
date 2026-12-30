@@ -207,7 +207,7 @@ export const LockSettingsPage = memo(function LockSettingsPage({
         />
       ) : null}
 
-      {lock.error ? (
+      {failedInitial ? (
         <div className="device-lock-settings-row" role="alert">
           <div className="device-lock-settings-copy">
             <span className="settings-kernel-name">Lock status unavailable</span>
