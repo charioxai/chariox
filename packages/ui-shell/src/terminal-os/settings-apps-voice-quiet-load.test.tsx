@@ -129,16 +129,20 @@ test("Settings -> Apps and Settings -> Voice keep fixed rows steady with empty v
     const voiceRow = voice.querySelector<HTMLButtonElement>("[data-voice-service]")
     assert.ok(dictationRow, `${phase}: Dictation row stays present at its final place while loading`)
     assert.ok(voiceRow, `${phase}: Speech output row stays present at its final place while loading`)
-    assert.equal(dictationRow.disabled, false, `${phase}: Dictation row can be opened at once`)
-    assert.equal(voiceRow.disabled, false, `${phase}: Speech output row can be opened at once`)
-    assert.equal(dictationRow.querySelector(".nav-row-count")?.textContent, "", `${phase}: Dictation unknown value stays empty`)
-    assert.equal(voiceRow.querySelector(".nav-row-count")?.textContent, "", `${phase}: Speech output unknown value stays empty`)
+    assert.equal(dictationRow.disabled, true, `${phase}: Dictation row waits while value is unknown`)
+    assert.equal(voiceRow.disabled, true, `${phase}: Speech output row waits while value is unknown`)
+    assert.equal(dictationRow.getAttribute("data-setting-loading"), "true", `${phase}: Dictation keeps loaded row background while loading`)
+    assert.equal(voiceRow.getAttribute("data-setting-loading"), "true", `${phase}: Speech output keeps loaded row background while loading`)
+    const expectedText = phase === "t=0" ? "" : "Loading…"
+    assert.equal(dictationRow.querySelector(".nav-row-count")?.textContent, expectedText, `${phase}: Dictation value matches phase`)
+    assert.equal(voiceRow.querySelector(".nav-row-count")?.textContent, expectedText, `${phase}: Speech output value matches phase`)
 
     const sitesSlot = apps.querySelector<HTMLElement>("[data-settings-browser-sites]")
     assert.ok(sitesSlot, `${phase}: signed-in sites slot stays present while loading`)
     const sitesChild = sitesSlot.firstElementChild
     assert.equal(sitesChild?.tagName, "SMALL", `${phase}: signed-in sites slot reserves single-line small.nav-row-count height`)
     assert.equal(sitesChild?.className, "nav-row-count", `${phase}: signed-in sites slot uses nav-row-count class`)
+    assert.equal(sitesChild?.textContent, phase === "t=0" ? "\u00a0" : "Loading…", `${phase}: signed-in sites slot stays blank at t=0 and shows calm Loading… when slow`)
   }
 
   assertPendingSteady("t=0")
@@ -338,9 +342,38 @@ test("batch 6 (orch21 981732): Apps hides unknown Browser action & H.264 switch 
   assert.equal(callsSection.querySelector("[aria-label='Max call duration'] .nav-row-count")?.textContent, "", "Max call duration stays empty while loading")
   assert.ok(callsSection.querySelector("[data-calls-list='allowlist']"), "Allowed numbers stands at its place while loading")
   assert.ok(callsSection.querySelector("[data-calls-list='blocklist']"), "Blocked numbers stands at its place while loading")
-  const bargeIn = voice.querySelector("[data-voice-barge-in]")
-  assert.ok(bargeIn, "Interrupt while speaking stands below Phone calls from frame 0")
-  assert.ok(Boolean(callsSection.compareDocumentPosition(bargeIn) & window.Node.DOCUMENT_POSITION_FOLLOWING))
+  const bargeInSlot = voice.querySelector<HTMLElement>("[data-setting-pending='voice-barge-in']")
+  assert.ok(voice.querySelector("input[data-voice-barge-in]") === null, "must not draw Interrupt while speaking switch as OFF before Voice loads")
+  assert.ok(bargeInSlot, "reserves Interrupt while speaking switch slot below Phone calls from frame 0")
+  assert.equal(bargeInSlot.style.visibility, "hidden")
+  assert.ok(Boolean(callsSection.compareDocumentPosition(bargeInSlot) & window.Node.DOCUMENT_POSITION_FOLLOWING))
+
+  // Every loading row keeps loaded background via data-setting-loading while waiting (disabled).
+  for (const selector of [
+    "[data-dictation-service]",
+    "[data-voice-service]",
+    "[data-talk-voice]",
+    "[data-calls-inbound-rule] button",
+    "[data-calls-quiet-hours-toggle]",
+    "[aria-label='Max call duration']",
+  ]) {
+    const button = voice.querySelector<HTMLButtonElement>(selector)
+    assert.ok(button, `loading button present: ${selector}`)
+    assert.equal(button.disabled, true, `loading button waits: ${selector}`)
+    assert.equal(button.getAttribute("data-setting-loading"), "true", `loading button keeps loaded background: ${selector}`)
+  }
+  assert.equal(callsSection.querySelector("[data-calls-quiet-hours-toggle]")?.getAttribute("aria-checked"), null, "Quiet hours must not report aria-checked=false before known")
+
+  // Wait past loaderDelayMs -> every slow loading row reveals calm "Loading…" without changing row count or inserting LoadingMark.
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, loaderDelayMs + 60)) })
+  assert.equal(apps.querySelector("[data-settings-app='browser'] [data-settings-app-state]")?.textContent, "Loading…")
+  assert.equal(apps.querySelector("[data-setting-loading-text='browser-h264']")?.textContent, "Loading…")
+  assert.equal(talkRow.querySelector(".nav-row-count")?.textContent, "Loading…")
+  assert.equal(callsSection.querySelector("[data-calls-modem-status='loading']")?.textContent, "Loading…")
+  assert.equal(callsSection.querySelector("[data-calls-inbound-rule] .nav-row-count")?.textContent, "Loading…")
+  assert.equal(callsSection.querySelector("[data-calls-quiet-hours-toggle] .nav-row-count")?.textContent, "Loading…")
+  assert.equal(callsSection.querySelector("[aria-label='Max call duration'] .nav-row-count")?.textContent, "Loading…")
+  assert.equal(voice.querySelector("[data-setting-loading-text='voice-barge-in']")?.textContent, "Loading…")
 
   const voiceContainer = voice.querySelector("[data-dictation-settings]")!
   const beforeVoiceChildren = [...voiceContainer.children].map(el => `${el.tagName}:${el.className}`)
@@ -391,4 +424,222 @@ test("batch 6 (orch21 981732): Apps hides unknown Browser action & H.264 switch 
   assert.equal(callsSection.querySelector("[data-calls-inbound-rule] .nav-row-count")?.textContent, "Reject all")
   assert.equal(callsSection.querySelector("[data-calls-quiet-hours-toggle] .nav-row-count")?.textContent, "Off")
   assert.equal(callsSection.querySelector("[aria-label='Max call duration'] .nav-row-count")?.textContent, "10 min")
+  const settledBargeIn = voice.querySelector<HTMLInputElement>("input[data-voice-barge-in]")
+  assert.ok(settledBargeIn, "Interrupt while speaking switch appears once Voice settles")
+  assert.equal(settledBargeIn.checked, false)
+  assert.ok(voice.querySelector("[data-setting-pending='voice-barge-in']") === null)
+})
+
+test("batch 6 (orch21 988093): Voice in Talk places missing-key and locked-Vault notes inside opened menu (0 row shift) and loading CSS keeps loaded row background", async t => {
+  const { buttonStyles } = await import("./button-styles.js")
+  const { materialSurfaces } = await import("./material-surface-styles.js")
+  const { prototypeStyles } = await import("./prototype-styles.js")
+  assert.match(buttonStyles, /\.nav-row:disabled:not\(\[data-setting-loading\]\)/, "nav-row:disabled must not wash out loading rows")
+  assert.match(materialSurfaces, /button:disabled:not\(\[data-setting-loading\]\)/, "settings-shell button:disabled must not paint a lighter band on loading rows")
+  assert.match(prototypeStyles, /:disabled:not\(\[data-setting-loading\]\)/, "loading inputs must keep loaded background")
+
+  const data = createDataStore({ principal: "person-1", persistence: null })
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+
+  let vaultUnlocked = true
+  let resolveTalk!: (reply: unknown) => void
+  let vaultOpened = 0
+  const makeNav = () => ({
+    ...neverNavigator,
+    requestKernel: (_id: KernelId, request: Record<string, unknown>) => {
+      if ("Voice" in request) {
+        const op = (request.Voice as { command?: { op?: string } }).command?.op
+        if (op === "status") return new Promise(resolve => { resolveTalk = resolve })
+        if (op === "capabilities") {
+          return Promise.resolve({ Voice: { result: { event: "capabilities", providers: [{ id: "openai", display_name: "OpenAI", capabilities: ["duplex"], configured: false }] } } })
+        }
+      }
+      if ("GetCredentialVaultStatus" in request) {
+        return Promise.resolve({ CredentialVaultStatus: { status: { unlocked: vaultUnlocked, path: "/vault", awaiting_passphrase: false } } })
+      }
+      return new Promise(() => {})
+    },
+  }) as unknown as Navigator
+
+  const dictation = {
+    status: async () => ({ configured: false, service: null, languages: [], languagesChosen: false, autoDetect: true, model: { state: "missing" }, modelSizeBytes: 0, keyState: "missing" }),
+  } as unknown as KernelDictation
+  const voice = {
+    status: async () => ({ configured: false, service: null, localSupported: true, model: { state: "missing" }, modelSizeBytes: 0, keyState: "missing" }),
+  } as unknown as KernelVoice
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={data}>
+        <SelectedMachineContext.Provider value={{ kernel: selectedKernel, select: () => {} }}>
+          <DictationSettings dictation={dictation} voice={voice} callNavigator={makeNav()} openVault={() => { vaultOpened++ }} vaults={emptyVaults} kernels={[selectedKernel]} focus={false} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+
+  const container = host.querySelector("[data-dictation-settings]")!
+  const beforeChildren = [...container.children].map(el => `${el.tagName}:${el.className}`)
+
+  // Case 1: missing API key -> row shows "Live (no API key)", NO paragraph inserted below row, sentence lives inside opened menu.
+  await act(async () => {
+    resolveTalk({ Voice: { result: { event: "status", status: { configured: true, talk_live_voice: { mode: "auto", provider: "openai", voice: null } } } } })
+    await new Promise(resolve => setTimeout(resolve, 25))
+  })
+  assert.deepEqual([...container.children].map(el => `${el.tagName}:${el.className}`), beforeChildren, "missing API key must not insert any note element under Voice in Talk (0 px shift)")
+  assert.ok(host.querySelector("[data-talk-voice-note]") === null, "note must not sit below Voice in Talk row")
+  const talkBtn = host.querySelector<HTMLButtonElement>("[data-talk-voice]")!
+  assert.equal(talkBtn.querySelector(".nav-row-count")?.textContent, "Live (no API key)")
+
+  await act(async () => { talkBtn.click() })
+  const openedNote = document.querySelector("[data-talk-voice-note]")
+  assert.ok(openedNote, "missing API key note appears inside opened Voice in Talk menu")
+  assert.match(openedNote.textContent ?? "", /Standard is used until your OpenAI API key is saved\./)
+  await act(async () => { talkBtn.click() })
+
+  // Case 2: locked Vault -> still 0 row insertion below Voice in Talk; unlock action lives inside opened menu and opens Vault.
+  vaultUnlocked = false
+  await act(async () => {
+    root.render(
+      <DataProvider store={data}>
+        <SelectedMachineContext.Provider value={{ kernel: selectedKernel, select: () => {} }}>
+          <DictationSettings key="locked" dictation={dictation} voice={voice} callNavigator={makeNav()} openVault={() => { vaultOpened++ }} vaults={emptyVaults} kernels={[selectedKernel]} focus={false} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+  await act(async () => {
+    resolveTalk({ Voice: { result: { event: "status", status: { configured: true, talk_live_voice: { mode: "auto", provider: "openai", voice: null } } } } })
+    await new Promise(resolve => setTimeout(resolve, 25))
+  })
+  assert.ok(host.querySelector("[data-talk-voice-note]") === null, "locked Vault note must not sit under Voice in Talk row")
+  assert.ok(host.querySelector("[data-action='unlock-talk-voice-vault']") === null, "Unlock Vault button must not sit under Voice in Talk row")
+  const lockedBtn = host.querySelector<HTMLButtonElement>("[data-talk-voice]")!
+  assert.equal(lockedBtn.querySelector(".nav-row-count")?.textContent, "Live (Vault locked)")
+  await act(async () => { lockedBtn.click() })
+  const unlockBtn = document.querySelector<HTMLButtonElement>("[data-action='unlock-talk-voice-vault']")
+  assert.ok(unlockBtn, "Unlock Vault button appears inside opened Voice in Talk menu")
+  await act(async () => { unlockBtn.click() })
+  assert.equal(vaultOpened, 1)
+})
+
+test("batch 6 (orch21 985710): Apps H.264, Dictation, Speech output, Voice in Talk, and Phone calls handle failed reads with Try again and recover cleanly", async t => {
+  const data = createDataStore({ principal: "person-1", persistence: null })
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+
+  let h264Fail = true
+  let dictationFail = true
+  let voiceFail = true
+  let talkFail = true
+  let callsFail = true
+
+  const nav = {
+    ...neverNavigator,
+    browserH264: {
+      read: async () => { if (h264Fail) throw new Error("offline"); return false },
+      write: async (_id: KernelId, on: boolean) => on,
+    } satisfies KernelBrowserH264,
+    requestKernel: async (_id: KernelId, request: Record<string, unknown>) => {
+      if ("Voice" in request) {
+        if (talkFail) throw new Error("offline")
+        const op = (request.Voice as { command?: { op?: string } }).command?.op
+        if (op === "status") return { Voice: { result: { event: "status", status: { configured: true, talk_live_voice: { mode: "off", provider: "openai", voice: null } } } } }
+        return { Voice: { result: { event: "capabilities", providers: [{ id: "openai", display_name: "OpenAI", capabilities: ["duplex"], configured: true }] } } }
+      }
+      return {}
+    },
+    openViewLink: () => ({
+      kernelId: k1,
+      status: () => ({ state: "ready", protocol: 1090 }),
+      onStatus: () => () => {},
+      onEvent: () => () => {},
+      send: async () => {
+        if (callsFail) throw new Error("offline")
+        return {
+          Call: {
+            result: {
+              event: "status",
+              status: {
+                modem: { state: "no_modem" },
+                open_calls: [],
+                policy: { inbound_mode: "ask_owner", allowed_numbers: [], blocked_numbers: [], max_call_duration_secs: 600, quiet_hours: null },
+              },
+            },
+          },
+        }
+      },
+      close: async () => {},
+    }),
+  } as unknown as Navigator
+
+  const dictation = {
+    status: async () => {
+      if (dictationFail) throw new Error("offline")
+      return { configured: true, service: "openai", languages: ["en"], languagesChosen: true, autoDetect: false, model: { state: "missing" }, modelSizeBytes: 0, keyState: "saved" }
+    },
+  } as unknown as KernelDictation
+
+  const voice = {
+    status: async () => {
+      if (voiceFail) throw new Error("offline")
+      return { configured: true, service: "openai", localSupported: true, model: { state: "missing" }, modelSizeBytes: 0, keyState: "saved" }
+    },
+  } as unknown as KernelVoice
+
+  const storageMap = new Map<string, string>()
+  const storage: ClientStorage = {
+    read: key => { const raw = storageMap.get(key.name); return raw === undefined ? undefined : key.parse(raw) },
+    write: (key, value) => { storageMap.set(key.name, key.serialize(value)); return { saved: true } },
+  }
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={data}>
+        <SelectedMachineContext.Provider value={{ kernel: selectedKernel, select: () => {} }}>
+          <div data-test-apps><AppsSettings kernels={[selectedKernel]} host={undefined} navigator={nav} /></div>
+          <div data-test-voice>
+            <DictationSettings dictation={dictation} voice={voice} callNavigator={nav} voiceNavigator={nav} storage={storage} principal="person-1" vaults={emptyVaults} kernels={[selectedKernel]} focus={false} />
+          </div>
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+    await new Promise(resolve => setTimeout(resolve, 40))
+  })
+
+  // Every failed setting shows a plain error with Try again and NEVER an unset value ("Off" / "Not set up").
+  assert.ok(host.querySelector("[data-setting-error='browser-h264']"), "H.264 shows error on read failure")
+  assert.ok(host.querySelector("input[data-setting='browser-h264']") === null, "H.264 never shows OFF switch on read failure")
+  assert.ok(host.querySelector("[data-dictation-load-error]"), "Dictation shows error on read failure")
+  assert.ok(host.querySelector("[data-voice-load-error]"), "Speech output shows error on read failure")
+  assert.ok(host.querySelector("[data-talk-voice-load-error]"), "Voice in Talk shows error on read failure")
+  assert.ok(host.querySelector("[data-calls-load-error]"), "Phone calls shows error on read failure")
+  assert.doesNotMatch(host.textContent ?? "", /Not set up/, "failed reads must never render unset value text")
+
+  // Recover via Try again on every row -> known values render cleanly.
+  h264Fail = false
+  dictationFail = false
+  voiceFail = false
+  talkFail = false
+  callsFail = false
+
+  await act(async () => {
+    host.querySelector<HTMLButtonElement>("[data-action='retry-browser-h264']")!.click()
+    host.querySelector<HTMLButtonElement>("[data-action='retry-dictation']")!.click()
+    host.querySelector<HTMLButtonElement>("[data-action='retry-voice']")!.click()
+    host.querySelector<HTMLButtonElement>("[data-action='retry-talk-voice']")!.click()
+    host.querySelector<HTMLButtonElement>("[data-action='calls-retry']")!.click()
+    await new Promise(resolve => setTimeout(resolve, 50))
+  })
+
+  assert.equal(host.querySelector<HTMLInputElement>("input[data-setting='browser-h264']")?.checked, false)
+  assert.equal(host.querySelector("[data-dictation-service] .nav-row-count")?.textContent, "OpenAI")
+  assert.equal(host.querySelector("[data-voice-service] .nav-row-count")?.textContent, "OpenAI")
+  assert.equal(host.querySelector("[data-talk-voice] .nav-row-count")?.textContent, "Standard")
+  assert.equal(host.querySelector("[data-calls-inbound-rule] .nav-row-count")?.textContent, "Ask me")
 })

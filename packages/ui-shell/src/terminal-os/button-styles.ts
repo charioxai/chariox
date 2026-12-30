@@ -75,7 +75,8 @@ dialog.ds-modal[data-phone-kbd-open="true"] .secret-key-paste.button-secondary.b
 .terminal-os .settings-inline-add .work-editor-field { margin: 0; min-width: 0; }
 .terminal-os .settings-inline-add :is(input,button) { min-height: var(--touch-target); }
 .terminal-os .choice-row-chevron { width: calc(var(--px) * 12); height: calc(var(--px) * 12); flex: none; color: var(--muted); }
-.terminal-os .nav-row:disabled { opacity: .45; cursor: var(--cursor-default); }
+.terminal-os .nav-row:disabled:not([data-setting-loading]) { opacity: .45; cursor: var(--cursor-default); }
+.terminal-os .nav-row[data-setting-loading]:disabled { cursor: var(--cursor-default); }
 .terminal-os .menu-status-note { margin: 0; padding: calc(var(--px) * 6) calc(var(--px) * 8); color: var(--muted); }
 .terminal-os .mini-avatar { display: inline-grid; place-items: center; width: calc(var(--px) * 20); height: calc(var(--px) * 20); flex: none; border-radius: 50%; background: var(--accent-soft); color: var(--accent); }
 .terminal-os .room-setup-row-actions { grid-column: 3 / -1; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: calc(var(--px) * 8); min-width: 0; }

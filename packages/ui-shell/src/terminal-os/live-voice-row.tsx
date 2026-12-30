@@ -4,7 +4,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
-import { ChoiceRow } from "./choice-row.js"
+import { ChoiceRow, useSlowSetting } from "./choice-row.js"
 import {
   readLiveVoice,
   saveLiveVoice,
@@ -69,14 +69,27 @@ export const LiveVoiceRow = memo(function LiveVoiceRow({
     failureDetails: () => ({ machineName, revertedTo: labelOf(saved.current?.choice?.mode) }),
   })
   const choice = status?.choice
-  if (unreadable || (status && !choice)) return null
+  const pending = !status && !unreadable
+  const slow = useSlowSetting(pending)
+  if (!status && unreadable) {
+    if (scope === "call") return null
+    return (
+      <div className="status-row settings-kernel settings-kernel-management-row" role="alert" data-talk-voice-load-error>
+        <span className="settings-kernel-name">{label}</span>
+        <small className="nav-row-count">Could not load voice in Talk.</small>
+        <button type="button" className="button-secondary settings-app-action" data-action="retry-talk-voice" onClick={refresh}>Try again</button>
+      </div>
+    )
+  }
+  if (status && !choice) return null
   if (!status || !choice) {
     return (
       <ChoiceRow
         label={label}
         value="__loading__"
-        placeholder=""
-        disabled={true}
+        placeholder={slow ? "Loading…" : ""}
+        pending={true}
+        disabled={false}
         options={options}
         change={() => {}}
       />
@@ -87,20 +100,30 @@ export const LiveVoiceRow = memo(function LiveVoiceRow({
   const lastCall = status.key === "saved" ? (lastCallFailure ?? null) : null
   const note = locked ? "Vault locked" : missing ? "no API key" : lastCall?.includes("no API credit") ? "no credit" : undefined
   const noteProps = noteAttr === "data-call-agent-voice-note" ? { "data-call-agent-voice-note": "" } : { "data-talk-voice-note": "" }
+  const renderNote = (inMenu: boolean, close?: () => void) => {
+    if (mode === "off") return null
+    const noteClass = inMenu ? "menu-status-note" : "call-agent-settings-note"
+    if (locked) {
+      return <>
+        <p className={noteClass} {...noteProps}>Standard is used until the Vault is unlocked.</p>
+        {openVault ? <button type="button" className={inMenu ? "nav-row nav-row-primary" : "button-secondary"} data-action={unlockAction} onClick={() => { close?.(); openVault() }}>{runtimeCardCopy.vault_unlock.phone_unlock}</button> : null}
+      </>
+    }
+    if (missing) return <p className={noteClass} {...noteProps}>Standard is used until your {status.service} API key is saved.</p>
+    if (lastCall) return <p className={noteClass} {...noteProps}>Last call: {lastCall}</p>
+    return null
+  }
   return <>
     <ChoiceRow
       label={label}
       value={mode}
       note={mode === "auto" ? note : undefined}
       disabled={false}
+      menuFooter={scope === "talk" ? close => renderNote(true, close) : undefined}
       options={options}
       change={next => { if (next !== mode) void choose.run({ ...choice, mode: next as Mode }) }}
     />
-    {mode === "off" ? null : locked ? <>
-      <p className="call-agent-settings-note" {...noteProps}>Standard is used until the Vault is unlocked.</p>
-      {openVault ? <button type="button" className="button-secondary" data-action={unlockAction} onClick={openVault}>{runtimeCardCopy.vault_unlock.phone_unlock}</button> : null}
-    </> : missing ? <p className="call-agent-settings-note" {...noteProps}>Standard is used until your {status.service} API key is saved.</p>
-      : lastCall ? <p className="call-agent-settings-note" {...noteProps}>Last call: {lastCall}</p> : null}
+    {scope === "talk" ? null : renderNote(false)}
   </>
 })
 

@@ -20,7 +20,7 @@ import {
   type QuietHours,
 } from "@chariox/terminal-domain/voice/kernel-calls"
 
-import { ChoiceRow } from "./choice-row.js"
+import { ChoiceRow, useSlowSetting } from "./choice-row.js"
 import { Icon } from "./icon.js"
 import { reportUiError } from "./ui-error.js"
 
@@ -70,6 +70,7 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
   const kernelId = kernel.id
   const [status, setStatus] = useState<CallStatus | null>(null)
   const [unreadable, setUnreadable] = useState(false)
+  const [retryCount, setRetryCount] = useState(0)
   const [busy, setBusy] = useState(false)
   const [quietStart, setQuietStart] = useState("22:00")
   const [quietEnd, setQuietEnd] = useState("07:00")
@@ -108,7 +109,7 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
       },
     )
     return () => { cancelled = true }
-  }, [calls, kernelId])
+  }, [calls, kernelId, retryCount])
 
   const [saveError, setSaveError] = useState<string | null>(null)
   const savePolicy = async (nextPolicy: CallPolicy): Promise<boolean> => {
@@ -133,7 +134,16 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
     }
   }
 
-  if (unreadable) return <div role="alert">Could not load phone settings. Check the machine connection and reopen Voice.</div>
+  const pending = !status && !unreadable
+  const slow = useSlowSetting(pending)
+  if (unreadable) {
+    return (
+      <div className="status-row settings-kernel settings-kernel-management-row" role="alert" data-calls-load-error>
+        <span>Could not load phone settings. Check the machine connection and reopen Voice.</span>
+        <ActionButton kind="secondary" data-action="calls-retry" onClick={() => setRetryCount(c => c + 1)}>Try again</ActionButton>
+      </div>
+    )
+  }
 
   const policy = status?.policy ?? null
   const modems = status?.modems ?? null
@@ -170,8 +180,8 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
       <h3 className="settings-window-section">Phone calls</h3>
 
       {modems === null ? (
-        <div className="inner-list-row nav-row nav-row-compact" data-calls-modem-status="loading" aria-hidden="true">
-          <span className="settings-kernel-name">{"\u00a0"}</span>
+        <div className="inner-list-row nav-row nav-row-compact" data-calls-modem-status="loading" aria-hidden={!slow}>
+          <span className="settings-kernel-name">{slow ? "Loading…" : "\u00a0"}</span>
         </div>
       ) : modems.length === 0 ? (
         <div className="inner-list-row nav-row nav-row-compact" role="status" data-calls-modem-status="none">
@@ -230,8 +240,9 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
         <ChoiceRow
           label="Inbound calls"
           value={policy ? policy.inbound_rule : "__loading__"}
-          placeholder=""
-          disabled={locked}
+          placeholder={slow ? "Loading…" : ""}
+          pending={!policy}
+          disabled={busy}
           options={INBOUND_RULE_OPTIONS}
           change={value => { if (policy) void savePolicy({ ...policy, inbound_rule: value as InboundRule }) }}
         />
@@ -239,9 +250,10 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
 
       <NavRowButton
         role="switch"
-        aria-checked={policy ? policy.quiet_hours !== null : false}
+        aria-checked={policy ? policy.quiet_hours !== null : undefined}
         className="inner-list-row nav-row-compact"
         data-calls-quiet-hours-toggle
+        data-setting-loading={!policy ? "true" : undefined}
         disabled={locked}
         onClick={() => {
           if (!policy) return
@@ -252,7 +264,7 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
         <span className="settings-kernel-name">Quiet hours</span>
         <small className="nav-row-count">
           {!policy
-            ? ""
+            ? (slow ? "Loading…" : "")
             : policy.quiet_hours
               ? `${formatQuietHoursClock(policy.quiet_hours.start_hour, policy.quiet_hours.start_minute)}–${formatQuietHoursClock(policy.quiet_hours.end_hour, policy.quiet_hours.end_minute)}`
               : "Off"}
@@ -295,8 +307,9 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
 
       <ChoiceRow label="Max call duration" value={policy ? String(policy.max_call_duration_secs) : "__loading__"}
         options={MAX_CALL_DURATION_OPTIONS}
-        placeholder={policy ? (policy.max_call_duration_secs % 60 === 0 ? `${policy.max_call_duration_secs / 60} min` : `${policy.max_call_duration_secs} s`) : ""}
-        disabled={locked} change={value => { if (policy) void savePolicy({ ...policy, max_call_duration_secs: Number(value) }) }} />
+        placeholder={policy ? (policy.max_call_duration_secs % 60 === 0 ? `${policy.max_call_duration_secs / 60} min` : `${policy.max_call_duration_secs} s`) : (slow ? "Loading…" : "")}
+        pending={!policy}
+        disabled={busy} change={value => { if (policy) void savePolicy({ ...policy, max_call_duration_secs: Number(value) }) }} />
 
       <NumberListEditor
         kind="allowlist"
@@ -304,6 +317,7 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
         placeholder="+14155552671"
         numbers={policy?.allowlist ?? EMPTY_NUMBERS}
         busy={locked}
+        pending={!policy}
         onAdd={async number => {
           if (!policy) return false
           if (policy.allowlist.includes(number)) return true
@@ -320,6 +334,7 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
         placeholder="+14155550199"
         numbers={policy?.blocklist ?? EMPTY_NUMBERS}
         busy={locked}
+        pending={!policy}
         onAdd={async number => {
           if (!policy) return false
           if (policy.blocklist.includes(number)) return true
@@ -333,12 +348,13 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
   )
 })
 
-const NumberListEditor = memo(function NumberListEditor({ kind, title, placeholder, numbers, busy, onAdd, onRemove }: {
+const NumberListEditor = memo(function NumberListEditor({ kind, title, placeholder, numbers, busy, pending = false, onAdd, onRemove }: {
   readonly kind: "allowlist" | "blocklist"
   readonly title: string
   readonly placeholder: string
   readonly numbers: readonly string[]
   readonly busy: boolean
+  readonly pending?: boolean
   readonly onAdd: (number: string) => Promise<boolean>
   readonly onRemove: (number: string) => void
 }) {
@@ -374,6 +390,7 @@ const NumberListEditor = memo(function NumberListEditor({ kind, title, placehold
             placeholder={formatDialNumber(placeholder)}
             value={draft}
             disabled={busy}
+            data-setting-loading={pending ? "true" : undefined}
             data-calls-input={kind}
             onChange={event => { setDraft(event.currentTarget.value); setError(null) }}
           />

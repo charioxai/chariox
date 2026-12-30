@@ -104,7 +104,7 @@ ${shell} :is(.phone-window,.call-layer,[data-phone-sheet]) .button-danger[data-s
   color: var(--call-action-label);
 }
 ${shell} .provider-menu .nav-row.danger { color: var(--glass-danger); }
-${shell} :is(.messages-window,.settings-shell,.sim-unlock-popup) button:disabled {
+${shell} :is(.messages-window,.settings-shell,.sim-unlock-popup) button:disabled:not([data-setting-loading]) {
   opacity: 1;
   background: var(--mist);
   color: var(--muted);

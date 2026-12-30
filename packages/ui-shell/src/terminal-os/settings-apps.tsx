@@ -14,6 +14,7 @@ import { useResource } from "./data/use-resource.js"
 import { DictationMenu } from "./dictation-menu.js"
 import { InstalledAppIcon } from "./dock.js"
 import { ActionControl } from "./action-control.js"
+import { useSlowSetting } from "./choice-row.js"
 import { Icon } from "./icon.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { useBrowserH264 } from "./data/use-browser-h264.js"
@@ -38,13 +39,15 @@ function appStateLabel(app: AppInstallationRecord, system: boolean): string {
 function browserStateLabel(
   state: BrowserRestartProgress | undefined,
   sitesStatus?: BrowserSitesState["status"],
+  slow?: boolean,
 ): string {
   if (state === "starting") return "Starting…"
   if (state === "started") return "Started"
   if (state === "restarting") return "Restarting…"
   if (state === "restarted") return "Restarted"
   if (sitesStatus === "stopped") return "Stopped"
-  if (sitesStatus === "loading") return ""
+  if (sitesStatus === "loading") return slow ? "Loading…" : ""
+  if (sitesStatus === "error") return ""
   return "Running"
 }
 
@@ -201,17 +204,30 @@ const KernelInstalledApps = memo(function KernelInstalledApps({ kernel, navigato
 
 /** Which video codec the machine's browser and screens may use. The kernel owns the choice, so every client shows the same one. */
 const BrowserVideoSetting = memo(function BrowserVideoSetting({ kernel, service }: { readonly kernel: OutlineKernel; readonly service: KernelBrowserH264 }) {
-  const { value, run } = useBrowserH264(service, kernel.id)
+  const { value, error, retry, run } = useBrowserH264(service, kernel.id)
+  const pending = value === null && !error
+  const slow = useSlowSetting(pending)
   return (
     <div data-settings-browser-video={kernel.id}>
-      <div className="notification-exit-switch device-switch-row">
-        <label>
+      {error ? (
+        <div className="status-row settings-kernel settings-kernel-management-row" role="alert" data-setting-error="browser-h264">
           <span className="settings-kernel-name">H.264 video</span>
-          {value === null
-            ? <span className="device-switch" data-setting-pending="browser-h264" aria-hidden="true" style={{ visibility: "hidden" }} />
-            : <input type="checkbox" className="device-switch" role="switch" data-setting="browser-h264" aria-label={`H.264 video on ${kernel.name}`} checked={value} onChange={event => { void run(event.currentTarget.checked).catch(() => {}) }} />}
-        </label>
-      </div>
+          <small className="nav-row-count">Could not load H.264 video setting.</small>
+          <button type="button" className="button-secondary settings-app-action" data-action="retry-browser-h264" onClick={retry}>Try again</button>
+        </div>
+      ) : (
+        <div className="notification-exit-switch device-switch-row">
+          <label>
+            <span className="settings-kernel-name">H.264 video</span>
+            {value === null
+              ? <>
+                {slow ? <small className="nav-row-count" data-setting-loading-text="browser-h264">Loading…</small> : null}
+                <span className="device-switch" data-setting-pending="browser-h264" aria-hidden="true" style={{ visibility: "hidden" }} />
+              </>
+              : <input type="checkbox" className="device-switch" role="switch" data-setting="browser-h264" aria-label={`H.264 video on ${kernel.name}`} checked={value} onChange={event => { void run(event.currentTarget.checked).catch(() => {}) }} />}
+          </label>
+        </div>
+      )}
       <p className="settings-accounts-note">OpenH264 Video Codec provided by Cisco Systems, Inc.</p>
       <p className="settings-accounts-note">Turning this off also stops hardware H.264, so video can use more of this machine’s processor.</p>
     </div>
@@ -234,6 +250,11 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
   const restartable = allRestartable.filter(kernel => kernel.id === selected?.id)
   const siteKernels = restartable.filter(kernelSupportsBrowserSignedInSites)
   const { byKernel, signingOut, refresh, signOut } = useBrowserSignedInSites(host, siteKernels.map(kernel => kernel.id), navigator)
+  const anySitesLoading = siteKernels.some(kernel => {
+    const sitesState = byKernel.get(kernel.id)
+    return !sitesState || sitesState.status === "loading"
+  })
+  const sitesSlow = useSlowSetting(anySitesLoading)
 
   useEffect(() => {
     const previous = prevSitesStatusRef.current
@@ -282,7 +303,7 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
             const supportsSites = kernelSupportsBrowserSignedInSites(kernel)
             const sitesState = supportsSites ? byKernel.get(kernel.id) : undefined
             const sitesStatus = supportsSites && host ? (sitesState?.status ?? "loading") : sitesState?.status
-            const actionPending = state === undefined && sitesStatus === "loading"
+            const actionPending = state === undefined && (sitesStatus === "loading" || sitesStatus === "error")
             const action = browserAction(state, sitesStatus)
             return (
               <div key={`browser:${kernel.id}`}>
@@ -291,14 +312,14 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
                   <span className="settings-app-identity">
                     <span className="settings-kernel-name">Browser</span>
                   </span>
-                  <small className="nav-row-count" data-settings-app-state>{browserStateLabel(state, sitesStatus)}</small>
+                  <small className="nav-row-count" data-settings-app-state>{browserStateLabel(state, sitesStatus, sitesSlow)}</small>
                   {actionPending
                     ? <span className="button-secondary settings-app-action" data-settings-app-action-pending aria-hidden="true" style={{ visibility: "hidden", pointerEvents: "none" }}>{"\u00a0"}</span>
                     : <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="restart-browser" disabled={action.busy} aria-label={action.ariaLabel} onClick={() => { void runBrowserAction(kernel, action.mode).catch(() => {}) }}>{action.label}</button></ActionControl>}
                 </div>
                 {supportsSites ? (
                   <div className="settings-kernels" data-settings-browser-sites={kernel.id} aria-label="Signed-in sites">
-                    {!sitesState || sitesState.status === "loading" ? <small className="nav-row-count" data-signed-in-sites-loading aria-hidden="true">{"\u00a0"}</small>
+                    {!sitesState || sitesState.status === "loading" ? <small className="nav-row-count" data-signed-in-sites-loading aria-hidden={!sitesSlow}>{sitesSlow ? "Loading…" : "\u00a0"}</small>
                       : sitesState.status === "stopped" ? <small className="nav-row-count" data-signed-in-sites-stopped>Start the browser to view signed-in sites.</small>
                       : sitesState.status === "error" ? (
                         <div className="status-row settings-kernel settings-kernel-management-row">

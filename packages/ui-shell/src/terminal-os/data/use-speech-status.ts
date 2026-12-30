@@ -14,6 +14,7 @@ export function useSpeechStatus<T extends { readonly model?: { readonly state: s
 ) {
   const [status, setStatus] = useState<T | null>(null)
   const [unreadable, setUnreadable] = useState(false)
+  const [unsupported, setUnsupported] = useState(false)
   const [revision, setRevision] = useState(0)
   const generation = useRef(0)
 
@@ -28,10 +29,14 @@ export function useSpeechStatus<T extends { readonly model?: { readonly state: s
         intervalMs = next.model?.state === "downloading" ? 500 : 1000
         setStatus(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next)
         setUnreadable(false)
+        setUnsupported(false)
       } catch (error) {
         if (current !== generation.current) return pollDone
+        const outdated = (error as { readonly failure?: unknown } | null)?.failure === "kernelOutdated"
         reportUiError(operation, error)
+        setUnsupported(outdated)
         setUnreadable(true)
+        if (outdated) return pollDone
         throw error
       }
     }, { get intervalMs() { return intervalMs } })
@@ -41,5 +46,5 @@ export function useSpeechStatus<T extends { readonly model?: { readonly state: s
   // Invalidate outstanding reads synchronously, before React paints a choice.
   const pause = () => { ++generation.current }
   const refresh = () => setRevision(value => value + 1)
-  return { status, unreadable, setStatus, pause, refresh }
+  return { status, unreadable, unsupported, setStatus, pause, refresh }
 }
