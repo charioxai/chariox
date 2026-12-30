@@ -133,12 +133,27 @@ impl KernelRuntimeState {
                             .dictation
                             .snapshot_local_uncommitted_tail(owner, upload_id)
                         {
-                            let filtered = crate::voice::owner_segment_filter::filter_pcm_for_owner(
-                                tail_pcm,
-                                owner_filter.as_deref(),
-                                crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits,
-                            )
-                            .await;
+                            let mode = if self
+                                .owned
+                                .dictation
+                                .is_upload_owner_matched(owner, upload_id, generation)
+                            {
+                                crate::voice::owner_segment_filter::OwnerFilterMode::DropStrangerOnly
+                            } else {
+                                crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits
+                            };
+                            let filtered =
+                                crate::voice::owner_segment_filter::filter_pcm_for_owner(
+                                    tail_pcm,
+                                    owner_filter.as_deref(),
+                                    mode,
+                                )
+                                .await;
+                            if filtered.owner_matched {
+                                self.owned
+                                    .dictation
+                                    .mark_upload_owner_matched(owner, upload_id, generation);
+                            }
                             if filtered.segments_dropped > 0 || filtered.foreground_trimmed {
                                 crate::logging::info_with_fields(
                                     "dictation.filter",
@@ -196,13 +211,30 @@ impl KernelRuntimeState {
                             .snapshot_local_pause_piece(owner, upload_id)
                         {
                             let pcm = if piece.cut_abs_bytes.is_some() {
-                                crate::voice::owner_segment_filter::filter_pcm_for_owner(
-                                    piece.piece_pcm,
-                                    owner_filter.as_deref(),
-                                    crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits,
-                                )
-                                .await
-                                .pcm
+                                let mode = if self.owned.dictation.is_upload_owner_matched(
+                                    owner,
+                                    upload_id,
+                                    piece.generation,
+                                ) {
+                                    crate::voice::owner_segment_filter::OwnerFilterMode::DropStrangerOnly
+                                } else {
+                                    crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits
+                                };
+                                let filtered =
+                                    crate::voice::owner_segment_filter::filter_pcm_for_owner(
+                                        piece.piece_pcm,
+                                        owner_filter.as_deref(),
+                                        mode,
+                                    )
+                                    .await;
+                                if filtered.owner_matched {
+                                    self.owned.dictation.mark_upload_owner_matched(
+                                        owner,
+                                        upload_id,
+                                        piece.generation,
+                                    );
+                                }
+                                filtered.pcm
                             } else {
                                 Vec::new()
                             };
@@ -1060,6 +1092,199 @@ mod row_2557_open_phone_mic_tests {
             "second piece after 35 s commit must decode ONLY the ~1 s new speech (no duplicated prior speech), got {} samples (first={})",
             samples[1],
             samples[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn part3a_committed_owner_piece_drops_following_stranger_tail_and_keeps_guest_only_working(
+    ) {
+        // Reviewer P2 (recording-wide owner detection across committed pieces):
+        // 1) Owner dictates 2 s + 1 s pause -> partial commits owner clause (marks owner_matched),
+        //    then 4 s loud stranger speaks and Stop runs -> stranger tail must be dropped and
+        //    never reach STT, returning the committed owner text intact.
+        // 2) Deliberate guest-only dictation (stranger commits a pause piece, then speaks a
+        //    second clause and presses Stop) must stay intact and decode both pieces.
+        let (_dir, state, stt_calls, seen, state_root) = build_open_phone_runtime();
+        let owner = "owner-p2-cross-piece";
+        owner_voice_fixture::put_model(&state_root);
+        let owner_voice = state
+            .owned
+            .calls
+            .owner_voice()
+            .expect("test modem provides owner_voice");
+        owner_voice
+            .record(owner, &owner_voice_fixture::speech(20, false))
+            .unwrap();
+
+        // Case 1: Owner 2 s + 1 s pause -> partial commit -> append 4 s loud stranger -> Stop.
+        let mut owner_clause = vec![0u8; 16_000 * 2 / 2]; // 0.5 s lead
+        owner_clause.extend_from_slice(&owner_voice_fixture::speech(2, false));
+        owner_clause.extend_from_slice(&vec![0u8; 16_000 * 2]); // 1.0 s pause
+        upload_pcm(&state, owner, "owner-then-stranger", &owner_clause).await;
+
+        let partial_cmd = DictationCommand::TranscribePartial {
+            upload_id: "owner-then-stranger".into(),
+            context: None,
+        };
+        let partial_req = KernelCommand::from_local_request(
+            "open-phone-p2-owner-partial",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: partial_cmd.clone(),
+            }),
+        );
+        let DictationResult::PartialTranscript {
+            text: committed_text,
+            ..
+        } = state
+            .dictation_request(&partial_req, owner, partial_cmd, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected partial transcript for committed owner clause");
+        };
+        assert!(!committed_text.is_empty(), "owner clause must commit");
+        assert_eq!(stt_calls.load(Ordering::SeqCst), 1);
+
+        // Append 4 s loud stranger + 0.5 s tail and press Stop.
+        let mut stranger_tail = owner_voice_fixture::speech(4, true);
+        stranger_tail.extend_from_slice(&vec![0u8; 16_000 * 2 / 2]);
+        {
+            use base64::Engine as _;
+            let mut off = owner_clause.len();
+            for chunk in stranger_tail.chunks(64 * 1024) {
+                let append_cmd = DictationCommand::AppendAudio {
+                    upload_id: "owner-then-stranger".into(),
+                    offset: off as u64,
+                    pcm_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
+                };
+                let append_req = KernelCommand::from_local_request(
+                    "open-phone-p2-stranger-append",
+                    None,
+                    None,
+                    &LocalDaemonRequest::Dictation(DictationRequest {
+                        command: append_cmd.clone(),
+                    }),
+                );
+                state
+                    .dictation_request(&append_req, owner, append_cmd, true)
+                    .await
+                    .unwrap();
+                off += chunk.len();
+            }
+        }
+        let stop_cmd = DictationCommand::Transcribe {
+            upload_id: "owner-then-stranger".into(),
+            context: None,
+        };
+        let stop_req = KernelCommand::from_local_request(
+            "open-phone-p2-owner-stop",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: stop_cmd.clone(),
+            }),
+        );
+        let DictationResult::Transcript {
+            text: final_text, ..
+        } = state
+            .dictation_request(&stop_req, owner, stop_cmd, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected final transcript");
+        };
+        assert_eq!(
+            final_text, committed_text,
+            "final transcript must keep committed owner text without stranger tail"
+        );
+        assert_eq!(
+            stt_calls.load(Ordering::SeqCst),
+            1,
+            "stranger tail after committed owner clause must be dropped before STT (seen={:?})",
+            seen.lock().unwrap()
+        );
+
+        // Case 2: Guest-only dictation (stranger 2 s + 1 s pause -> partial -> stranger 2 s -> Stop).
+        let mut guest_first = owner_voice_fixture::speech(2, true);
+        guest_first.extend_from_slice(&vec![0u8; 16_000 * 2]); // 1.0 s pause
+        upload_pcm(&state, owner, "guest-two-pieces", &guest_first).await;
+        let guest_partial_cmd = DictationCommand::TranscribePartial {
+            upload_id: "guest-two-pieces".into(),
+            context: None,
+        };
+        let guest_partial_req = KernelCommand::from_local_request(
+            "open-phone-p2-guest-partial",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: guest_partial_cmd.clone(),
+            }),
+        );
+        let DictationResult::PartialTranscript {
+            text: guest_p_text, ..
+        } = state
+            .dictation_request(&guest_partial_req, owner, guest_partial_cmd, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected guest partial transcript");
+        };
+        assert!(!guest_p_text.is_empty());
+        assert_eq!(stt_calls.load(Ordering::SeqCst), 2);
+
+        let guest_second = owner_voice_fixture::speech(2, true);
+        {
+            use base64::Engine as _;
+            let mut off = guest_first.len();
+            for chunk in guest_second.chunks(64 * 1024) {
+                let append_cmd = DictationCommand::AppendAudio {
+                    upload_id: "guest-two-pieces".into(),
+                    offset: off as u64,
+                    pcm_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
+                };
+                let append_req = KernelCommand::from_local_request(
+                    "open-phone-p2-guest-append",
+                    None,
+                    None,
+                    &LocalDaemonRequest::Dictation(DictationRequest {
+                        command: append_cmd.clone(),
+                    }),
+                );
+                state
+                    .dictation_request(&append_req, owner, append_cmd, true)
+                    .await
+                    .unwrap();
+                off += chunk.len();
+            }
+        }
+        let guest_stop_cmd = DictationCommand::Transcribe {
+            upload_id: "guest-two-pieces".into(),
+            context: None,
+        };
+        let guest_stop_req = KernelCommand::from_local_request(
+            "open-phone-p2-guest-stop",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: guest_stop_cmd.clone(),
+            }),
+        );
+        let DictationResult::Transcript {
+            text: guest_final, ..
+        } = state
+            .dictation_request(&guest_stop_req, owner, guest_stop_cmd, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected guest final transcript");
+        };
+        assert!(!guest_final.is_empty());
+        assert_eq!(
+            stt_calls.load(Ordering::SeqCst),
+            3,
+            "guest-only dictation across committed pause + Stop must keep both pieces"
         );
     }
 }

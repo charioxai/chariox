@@ -783,6 +783,20 @@ impl DictationService {
         Some((snap_gen, committed_start, tail))
     }
 
+    /// True if an earlier committed piece of `(owner, upload_id, generation)` matched the enrolled owner.
+    pub fn is_upload_owner_matched(&self, owner: &str, upload_id: &str, generation: u64) -> bool {
+        self.lock()
+            .partials
+            .owner_matched(owner, upload_id, generation)
+    }
+
+    /// Marks `(owner, upload_id, generation)` as having matched the enrolled owner voice.
+    pub fn mark_upload_owner_matched(&self, owner: &str, upload_id: &str, generation: u64) {
+        self.lock()
+            .partials
+            .mark_owner_matched(owner, upload_id, generation);
+    }
+
     pub fn status(&self, owner: &str) -> DictationStatus {
         let inner = self.lock();
         let used = self.model();
@@ -1498,6 +1512,17 @@ impl DictationService {
         };
         if piece_pcm.len() < MIN_SPEECH_BYTES {
             let mut inner = self.lock();
+            if let Some(cut_abs) = local_commit_end {
+                return Ok(inner.partials.record_committed_piece(
+                    owner,
+                    upload_id,
+                    generation,
+                    cut_abs,
+                    total_bytes,
+                    "",
+                    &language.label(),
+                ));
+            }
             let mut existing = inner.partials.latest(owner, upload_id, generation);
             if existing.language.is_empty() {
                 existing.language = language.label();

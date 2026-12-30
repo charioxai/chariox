@@ -172,6 +172,7 @@ struct PartialState {
     window_start_bytes: u64,
     committed_bytes: u64,
     committed_text: String,
+    owner_matched: bool,
     previous_text: String,
     stable_prefix: String,
     language: String,
@@ -445,6 +446,7 @@ impl StreamingPartialTracker {
                 window_start_bytes,
                 committed_bytes: 0,
                 committed_text: String::new(),
+                owner_matched: false,
                 previous_text: normalized.clone(),
                 stable_prefix: stable_prefix.clone(),
                 language: language.to_string(),
@@ -467,6 +469,59 @@ impl StreamingPartialTracker {
             .get(&(owner.to_string(), upload_id.to_string()))
             .filter(|entry| entry.generation == generation)
             .map_or(0, |entry| entry.committed_bytes)
+    }
+
+    /// Returns true when an earlier piece in `(owner, upload_id, generation)` matched the owner voice.
+    pub fn owner_matched(&mut self, owner: &str, upload_id: &str, generation: u64) -> bool {
+        self.evict_expired(Instant::now());
+        self.entries
+            .get(&(owner.to_string(), upload_id.to_string()))
+            .is_some_and(|entry| entry.generation == generation && entry.owner_matched)
+    }
+
+    /// Records that `(owner, upload_id, generation)` matched the enrolled owner voice so later
+    /// pieces and the final uncommitted tail continue dropping `AnotherVoice` segments.
+    pub fn mark_owner_matched(&mut self, owner: &str, upload_id: &str, generation: u64) {
+        let now = Instant::now();
+        self.evict_expired(now);
+        let key = (owner.to_string(), upload_id.to_string());
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if entry.generation == generation {
+                entry.owner_matched = true;
+                entry.touched = now;
+                return;
+            }
+            if generation < entry.generation {
+                return;
+            }
+            self.entries.remove(&key);
+        }
+        if self.entries.len() >= MAX_UPLOADS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, state)| state.touched)
+                .map(|(entry_key, _)| entry_key.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            key,
+            PartialState {
+                generation,
+                last_processed_bytes: 0,
+                window_start_bytes: 0,
+                committed_bytes: 0,
+                committed_text: String::new(),
+                owner_matched: true,
+                previous_text: String::new(),
+                stable_prefix: String::new(),
+                language: String::new(),
+                slow: false,
+                touched: now,
+            },
+        );
     }
 
     /// Advances the scan watermark when uncommitted audio has no `>= 450 ms` pause yet,
@@ -526,6 +581,7 @@ impl StreamingPartialTracker {
                 window_start_bytes: 0,
                 committed_bytes: 0,
                 committed_text: String::new(),
+                owner_matched: false,
                 previous_text: String::new(),
                 stable_prefix: String::new(),
                 language: fallback_language.to_string(),
@@ -617,6 +673,7 @@ impl StreamingPartialTracker {
                 window_start_bytes: 0,
                 committed_bytes: new_committed_bytes,
                 committed_text: piece.clone(),
+                owner_matched: false,
                 previous_text: piece.clone(),
                 stable_prefix: piece.clone(),
                 language: language.to_string(),
