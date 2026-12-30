@@ -78,7 +78,13 @@ def serve(directory, runtime, threads):
         stream = engine.create_stream()
         stream.accept_waveform(16000, np.frombuffer(audio, dtype="<f4"))
         engine.decode_stream(stream)
-        print(json.dumps(stream.result.text), flush=True)
+        res = stream.result
+        toks = getattr(res, "tokens", None) or []
+        tss = getattr(res, "timestamps", None) or []
+        print(
+            json.dumps({"text": res.text, "tokens": list(toks), "timestamps": list(tss)}),
+            flush=True,
+        )
         signal.alarm(0)
 
 

@@ -717,7 +717,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const initialAssistantAlias = useRef<string | null>(null)
   const partialAnchor = useRef<{ id: string; start: number; end: number } | null>(null)
   const dictationAnchor = useRef<{ id: string; start: number; end: number } | null>(null)
-  const dictatedSelection = useRef<{ id: string; cursor: number; focus?: boolean } | null>(null)
+  const dictatedSelection = useRef<{ id: string; cursor: number; end?: number; focus?: boolean } | null>(null)
+  const lastPartialRange = useRef<{ readonly id: string; readonly start: number; readonly cursor: number } | null>(null)
   // The first-assistant draft's alias (its assistant's draft, after the handoff) lasts while the composer shows it.
   if (initialAssistantAlias.current && id !== INITIAL_ASSISTANT_DRAFT_ID && id !== initialAssistantAlias.current) initialAssistantAlias.current = null
   const dictationTarget = initialAssistantAlias.current && id === initialAssistantAlias.current ? INITIAL_ASSISTANT_DRAFT_ID : id
@@ -1138,6 +1139,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     touchRecipient()
     if (partialAnchor.current || cancelPartialRef.current) {
       partialAnchor.current = null
+      lastPartialRange.current = null
       dictationBaseDraft.current = null
       cancelPartialRef.current?.()
     }
@@ -1292,7 +1294,28 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     partialAnchor.current = null
     dictationAnchor.current = null
     const inserted = insertDictatedWords(draft.text, anchor, words)
-    dictatedSelection.current = { id: key, cursor: inserted.cursor }
+    const prevRange = lastPartialRange.current?.id === key ? lastPartialRange.current : null
+    lastPartialRange.current = null
+    let nextStart = inserted.cursor
+    let nextEnd = inserted.cursor
+    if (prevRange) {
+      const prevStart = input.current.selectionStart
+      const prevEnd = input.current.selectionEnd
+      if (prevStart !== prevRange.cursor || prevEnd !== prevRange.cursor) {
+        const delta = inserted.cursor - prevRange.cursor
+        if (prevEnd <= prevRange.start) {
+          nextStart = prevStart
+          nextEnd = prevEnd
+        } else if (prevStart >= prevRange.cursor) {
+          nextStart = Math.max(0, Math.min(inserted.text.length, prevStart + delta))
+          nextEnd = Math.max(nextStart, Math.min(inserted.text.length, prevEnd + delta))
+        } else {
+          nextStart = Math.max(prevRange.start, Math.min(inserted.cursor, prevStart))
+          nextEnd = Math.max(nextStart, Math.min(inserted.cursor, prevEnd))
+        }
+      }
+    }
+    dictatedSelection.current = { id: key, cursor: nextStart, end: nextEnd }
     put(key, { ...draft, text: inserted.text })
     if (inserted.text.trim().length > 0) setDictatedDraftId(key)
     historyIndex.current = -1
@@ -2154,19 +2177,46 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   useLayoutEffect(() => {
     const element = input.current
     if (!element) return
+    const prevStart = element.selectionStart
+    const prevEnd = element.selectionEnd
+    const prev = lastPartialRange.current?.id === id ? lastPartialRange.current : null
+    const anchor = partialAnchor.current?.id === id ? partialAnchor.current : null
     if (element.value !== displayedText) element.value = displayedText
-    if (partialCursor !== null) {
-      if (!phone.active || element.ownerDocument.activeElement === element) element.setSelectionRange(partialCursor, partialCursor)
-      if (partialCursor === displayedText.length && element.scrollHeight > element.clientHeight) element.scrollTop = element.scrollHeight
+    if (partialCursor !== null && anchor) {
+      const userMovedCursor = prev !== null && (prevStart !== prev.cursor || prevEnd !== prev.cursor)
+      let nextStart = partialCursor
+      let nextEnd = partialCursor
+      if (userMovedCursor) {
+        const delta = partialCursor - prev.cursor
+        if (prevEnd <= prev.start) {
+          nextStart = prevStart
+          nextEnd = prevEnd
+        } else if (prevStart >= prev.cursor) {
+          nextStart = Math.max(0, Math.min(displayedText.length, prevStart + delta))
+          nextEnd = Math.max(nextStart, Math.min(displayedText.length, prevEnd + delta))
+        } else {
+          nextStart = Math.max(prev.start, Math.min(partialCursor, prevStart))
+          nextEnd = Math.max(nextStart, Math.min(partialCursor, prevEnd))
+        }
+      }
+      lastPartialRange.current = { id, start: anchor.start, cursor: partialCursor }
+      if (!phone.active || element.ownerDocument.activeElement === element) {
+        element.setSelectionRange(nextStart, nextEnd)
+      }
+      if (!userMovedCursor && partialCursor === displayedText.length && element.scrollHeight > element.clientHeight) {
+        element.scrollTop = element.scrollHeight
+      }
+    } else {
+      lastPartialRange.current = null
     }
-  }, [displayedText, partialCursor, phone.active])
+  }, [id, displayedText, partialCursor, phone.active])
   useLayoutEffect(() => {
     const selection = dictatedSelection.current
     dictatedSelection.current = null
     if (selection?.id === id && input.current) {
       if (selection.focus) input.current.focus()
       if (!phone.active || selection.focus || input.current.ownerDocument.activeElement === input.current) {
-        input.current.setSelectionRange(selection.cursor, selection.cursor)
+        input.current.setSelectionRange(selection.cursor, selection.end ?? selection.cursor)
       }
     }
   }, [id, current.text, revision, phone.active])

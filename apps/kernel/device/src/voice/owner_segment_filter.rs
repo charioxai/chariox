@@ -62,6 +62,8 @@ pub struct FilteredSpeech {
     pub segments_checked: usize,
     pub segments_dropped: usize,
     pub foreground_trimmed: bool,
+    /// True when at least one checked segment matched the enrolled owner (`VoiceMatch::Fits`).
+    pub owner_matched: bool,
 }
 
 fn frame_dbfs_list(pcm: &[u8]) -> Vec<f32> {
@@ -163,6 +165,7 @@ pub async fn filter_pcm_for_owner(
             segments_checked: 0,
             segments_dropped: 0,
             foreground_trimmed,
+            owner_matched: false,
         };
     };
 
@@ -174,6 +177,7 @@ pub async fn filter_pcm_for_owner(
             segments_checked: 0,
             segments_dropped: 0,
             foreground_trimmed: false,
+            owner_matched: false,
         };
     }
 
@@ -216,6 +220,7 @@ pub async fn filter_pcm_for_owner(
             segments_checked: 0,
             segments_dropped: 0,
             foreground_trimmed: false,
+            owner_matched: false,
         };
     }
 
@@ -280,6 +285,7 @@ pub async fn filter_pcm_for_owner(
             segments_checked,
             segments_dropped: 0,
             foreground_trimmed: false,
+            owner_matched: false,
         };
     }
 
@@ -305,6 +311,7 @@ pub async fn filter_pcm_for_owner(
             segments_checked,
             segments_dropped,
             foreground_trimmed: false,
+            owner_matched: any_fits,
         };
     }
 
@@ -322,6 +329,7 @@ pub async fn filter_pcm_for_owner(
         segments_checked,
         segments_dropped,
         foreground_trimmed,
+        owner_matched: any_fits,
     }
 }
 
