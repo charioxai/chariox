@@ -9,7 +9,18 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use super::audio::{MAX_UPLOADS, UPLOAD_TTL};
+use super::engine::TimedWord;
 use crate::local::DICTATION_SAMPLE_RATE_HZ;
+
+/// Maximum duration of a pause-bounded piece kept whole as left acoustic context for the
+/// next piece (`3.5 s` at 16 kHz mono s16le = `112,000` bytes). Clauses up to this length always
+/// re-decode from a clean silence pause boundary with zero mid-clause splicing.
+pub const MAX_WHOLE_PIECE_CONTEXT_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 35 / 10;
+
+/// Trailing audio overlap retained as acoustic context when a single continuous clause exceeds
+/// [`MAX_WHOLE_PIECE_CONTEXT_BYTES`] (`2.0 s` = `64,000` bytes), keeping per-upload context
+/// memory strictly O(1) (`<= 112 KB`) even on multi-minute recordings.
+pub const OVERLAP_CONTEXT_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 2;
 
 /// 0.5 s of 16 kHz mono signed 16-bit PCM (16,000 bytes) required before running
 /// another local partial Whisper pass.
@@ -165,14 +176,24 @@ pub struct PartialHypothesis {
     pub processed_bytes: u64,
 }
 
-/// Raw and formatted state carried across local pause-committed pieces for one upload generation.
+/// Confirmed and provisional state carried across local pause-bounded pieces for one upload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommittedLocalState {
     pub committed_bytes: u64,
-    pub frozen_text: String,
-    pub committed_raw_text: String,
+    pub confirmed_raw_text: String,
+    pub provisional_pcm: Vec<u8>,
+    pub provisional_pcm_sliced: bool,
+    pub provisional_raw_text: String,
     pub committed_text: String,
     pub language: String,
+}
+
+/// Snapshot of the current unconfirmed provisional audio context held before `committed_bytes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProvisionalContext {
+    pub committed_bytes: u64,
+    pub pcm: Vec<u8>,
+    pub sliced: bool,
 }
 
 /// Joins two non-empty transcript spans with a single ASCII space.
@@ -184,14 +205,145 @@ pub(crate) fn join_transcript_parts(left: &str, right: &str) -> String {
     }
 }
 
+/// Withholds a tentative sentence-final `.` at the end of an unconfirmed provisional piece while
+/// the person is still speaking (preserving `...`, `?`, `!`). Finalization on Stop restores it.
+pub(crate) fn strip_tentative_end_period(text: &str) -> String {
+    let trimmed = text.trim_end();
+    if trimmed.ends_with('.') && !trimmed.ends_with("...") {
+        trimmed[..trimmed.len() - 1].trim_end().to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Bounds retained provisional context PCM to O(1) memory: keeps the full piece when
+/// `<= MAX_WHOLE_PIECE_CONTEXT_BYTES` (3.5 s, clean pause boundary), otherwise retains only
+/// the trailing `OVERLAP_CONTEXT_BYTES` (2.0 s) and marks `sliced = true`.
+fn retain_provisional_pcm(pcm: &[u8]) -> (Vec<u8>, bool) {
+    if pcm.len() <= MAX_WHOLE_PIECE_CONTEXT_BYTES {
+        (pcm.to_vec(), false)
+    } else {
+        let start = (pcm.len() - OVERLAP_CONTEXT_BYTES) & !1;
+        (pcm[start..].to_vec(), true)
+    }
+}
+
+/// Merges a right-context re-decode (`overlap_text`) onto the previous provisional clause
+/// (`prev_raw`) when the previous clause exceeded `3.5 s` and only its trailing `2.0 s` was
+/// re-decoded, preserving early words intact while letting updated right-context wording/punctuation
+/// win cleanly with zero doubled words at the seam.
+pub(crate) fn stitch_context_tail(prev_raw: &str, overlap_text: &str) -> String {
+    let prev_words: Vec<&str> = prev_raw.split_whitespace().collect();
+    let win_words: Vec<&str> = overlap_text.split_whitespace().collect();
+    if prev_words.is_empty() {
+        return win_words.join(" ");
+    }
+    if win_words.is_empty() {
+        return prev_words.join(" ");
+    }
+    let pn: Vec<String> = prev_words
+        .iter()
+        .map(|w| normalize_match_token(w))
+        .collect();
+    let wn: Vec<String> = win_words.iter().map(|w| normalize_match_token(w)).collect();
+    let max_ov = pn.len().min(wn.len());
+    let mut best: Option<(usize, usize)> = None;
+    if max_ov >= 2 {
+        'search: for ov in (2..=max_ov).rev() {
+            let max_disc = if ov >= 3 {
+                (pn.len() - ov).min(12)
+            } else {
+                (pn.len() - ov).min(6)
+            };
+            for disc in 0..=max_disc {
+                let anc = pn.len() - ov - disc;
+                for ws in (0..=(wn.len() - ov)).rev() {
+                    if pn[anc..anc + ov] == wn[ws..ws + ov] {
+                        best = Some((anc, ws));
+                        break 'search;
+                    }
+                }
+            }
+        }
+    }
+    if best.is_none() && wn[0] == pn[pn.len() - 1] {
+        best = Some((pn.len() - 1, 0));
+    }
+    if let Some((anc, ws)) = best {
+        let mut out = Vec::with_capacity(anc + win_words.len() - ws);
+        out.extend_from_slice(&prev_words[..anc]);
+        out.extend_from_slice(&win_words[ws..]);
+        out.join(" ")
+    } else {
+        join_transcript_parts(prev_raw, overlap_text)
+    }
+}
+
+/// Splits a combined `[context + new_piece]` decode into `(confirmed_left, new_provisional_right)`.
+/// Uses exact word **start** timestamps when provided (`start_secs < cut_s`, so trailing periods
+/// emitted inside the silence gap never strand a word), falling back to prefix alignment for
+/// engines without word timestamps.
+fn split_context_decode(
+    ctx_bytes: usize,
+    prev_raw: &str,
+    heard_raw: &str,
+    heard_words: &[TimedWord],
+) -> (String, String) {
+    if !heard_words.is_empty() {
+        let cut_s = ctx_bytes as f32 / (DICTATION_SAMPLE_RATE_HZ as f32 * 2.0);
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for w in heard_words {
+            if w.start_secs < cut_s {
+                left.push(w.text.as_str());
+            } else {
+                right.push(w.text.as_str());
+            }
+        }
+        return (left.join(" "), right.join(" "));
+    }
+    let prev_words: Vec<&str> = prev_raw.split_whitespace().collect();
+    let win_words: Vec<&str> = heard_raw.split_whitespace().collect();
+    if prev_words.is_empty() || win_words.len() <= prev_words.len() {
+        return (String::new(), win_words.join(" "));
+    }
+    let pn: Vec<String> = prev_words
+        .iter()
+        .map(|w| normalize_match_token(w))
+        .collect();
+    let wn: Vec<String> = win_words.iter().map(|w| normalize_match_token(w)).collect();
+    if wn.starts_with(&pn) {
+        return (
+            win_words[..pn.len()].join(" "),
+            win_words[pn.len()..].join(" "),
+        );
+    }
+    // Tolerate a 1-word inflection/punctuation revision near the end of `prev_raw`.
+    if pn.len() >= 2 {
+        for ov in (2..=pn.len()).rev() {
+            for ws in 0..=(wn.len() - ov) {
+                if pn[..ov] == wn[ws..ws + ov] {
+                    let split = (ws + pn.len()).min(win_words.len());
+                    if split < win_words.len() {
+                        return (win_words[..split].join(" "), win_words[split..].join(" "));
+                    }
+                }
+            }
+        }
+    }
+    (String::new(), win_words.join(" "))
+}
+
 #[derive(Debug, Clone)]
 struct PartialState {
     generation: u64,
     last_processed_bytes: u64,
     window_start_bytes: u64,
     committed_bytes: u64,
-    frozen_text: String,
-    committed_raw_text: String,
+    confirmed_raw_text: String,
+    provisional_pcm: Vec<u8>,
+    provisional_pcm_sliced: bool,
+    provisional_raw_text: String,
     committed_text: String,
     owner_matched: bool,
     previous_text: String,
@@ -466,8 +618,10 @@ impl StreamingPartialTracker {
                 last_processed_bytes: total_bytes,
                 window_start_bytes,
                 committed_bytes: 0,
-                frozen_text: String::new(),
-                committed_raw_text: String::new(),
+                confirmed_raw_text: String::new(),
+                provisional_pcm: Vec::new(),
+                provisional_pcm_sliced: false,
+                provisional_raw_text: String::new(),
                 committed_text: String::new(),
                 owner_matched: false,
                 previous_text: normalized.clone(),
@@ -492,6 +646,31 @@ impl StreamingPartialTracker {
             .get(&(owner.to_string(), upload_id.to_string()))
             .filter(|entry| entry.generation == generation)
             .map_or(0, |entry| entry.committed_bytes)
+    }
+
+    /// Returns the current unconfirmed provisional audio context held before `committed_bytes`.
+    pub(crate) fn provisional_context(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        generation: u64,
+    ) -> ProvisionalContext {
+        self.evict_expired(Instant::now());
+        self.entries
+            .get(&(owner.to_string(), upload_id.to_string()))
+            .filter(|entry| entry.generation == generation)
+            .map_or(
+                ProvisionalContext {
+                    committed_bytes: 0,
+                    pcm: Vec::new(),
+                    sliced: false,
+                },
+                |entry| ProvisionalContext {
+                    committed_bytes: entry.committed_bytes,
+                    pcm: entry.provisional_pcm.clone(),
+                    sliced: entry.provisional_pcm_sliced,
+                },
+            )
     }
 
     /// Returns true when an earlier piece in `(owner, upload_id, generation)` matched the owner voice.
@@ -536,8 +715,10 @@ impl StreamingPartialTracker {
                 last_processed_bytes: 0,
                 window_start_bytes: 0,
                 committed_bytes: 0,
-                frozen_text: String::new(),
-                committed_raw_text: String::new(),
+                confirmed_raw_text: String::new(),
+                provisional_pcm: Vec::new(),
+                provisional_pcm_sliced: false,
+                provisional_raw_text: String::new(),
                 committed_text: String::new(),
                 owner_matched: true,
                 previous_text: String::new(),
@@ -605,8 +786,10 @@ impl StreamingPartialTracker {
                 last_processed_bytes: scanned_bytes,
                 window_start_bytes: 0,
                 committed_bytes: 0,
-                frozen_text: String::new(),
-                committed_raw_text: String::new(),
+                confirmed_raw_text: String::new(),
+                provisional_pcm: Vec::new(),
+                provisional_pcm_sliced: false,
+                provisional_raw_text: String::new(),
                 committed_text: String::new(),
                 owner_matched: false,
                 previous_text: String::new(),
@@ -624,22 +807,29 @@ impl StreamingPartialTracker {
         }
     }
 
-    /// Appends one decoded pause-terminated raw piece, formats fresh from cumulative raw words
-    /// since the last dropped-segment barrier, and advances `committed_bytes` so Stop decodes
-    /// only the uncommitted tail after it.
+    /// Records one pause-ended local piece decoded together with the previous provisional
+    /// audio context (`ctx_bytes`). Words whose start timestamp precedes `ctx_bytes` now have
+    /// context on both sides and become final (`confirmed_raw_text`); the newly ended piece stays
+    /// provisional (`provisional_pcm`/`provisional_raw_text`) with any tentative trailing `.`
+    /// withheld while still listening.
     ///
-    /// When `piece_dropped` is true (e.g., owner-voice filtering removed a non-owner piece),
-    /// any text committed before the dropped segment is frozen so owner words before and after
-    /// the dropped stranger piece both survive without fusing across the barrier.
+    /// When `piece_dropped` is true (owner-voice filter dropped a non-owner segment), only
+    /// `committed_bytes` advances past the dropped segment; the owner's previous `provisional_pcm`
+    /// and `provisional_raw_text` stay intact so owner speech before and after an interruption is
+    /// still heard together with context and without leaking stranger words.
     #[allow(clippy::too_many_arguments)]
-    pub fn record_committed_piece<F>(
+    pub fn record_context_piece<F>(
         &mut self,
         owner: &str,
         upload_id: &str,
         generation: u64,
         new_committed_bytes: u64,
         scanned_bytes: u64,
-        raw_piece: &str,
+        ctx_bytes: usize,
+        ctx_was_sliced: bool,
+        new_piece_pcm: &[u8],
+        raw_window_text: &str,
+        heard_words: &[TimedWord],
         piece_dropped: bool,
         language: &str,
         format_raw: F,
@@ -650,30 +840,79 @@ impl StreamingPartialTracker {
         let now = Instant::now();
         self.evict_expired(now);
         let key = (owner.to_string(), upload_id.to_string());
-        let raw = raw_piece.split_whitespace().collect::<Vec<_>>().join(" ");
+        let raw = raw_window_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
 
         if let Some(entry) = self.entries.get_mut(&key) {
             if generation < entry.generation {
                 return PartialHypothesis {
                     text: entry.committed_text.clone(),
-                    stable_prefix: entry.committed_text.clone(),
+                    stable_prefix: entry.stable_prefix.clone(),
                     language: entry.language.clone(),
                     processed_bytes: entry.committed_bytes,
                 };
             }
             if entry.generation == generation {
                 if new_committed_bytes > entry.committed_bytes {
-                    if piece_dropped {
-                        if !entry.committed_text.is_empty() {
-                            entry.frozen_text = entry.committed_text.clone();
-                            entry.committed_raw_text.clear();
+                    if !piece_dropped && !raw.is_empty() {
+                        if ctx_bytes > 0 {
+                            let (left, right) = split_context_decode(
+                                ctx_bytes,
+                                &entry.provisional_raw_text,
+                                &raw,
+                                heard_words,
+                            );
+                            if !left.is_empty() {
+                                let confirmed_chunk =
+                                    if ctx_was_sliced && !entry.provisional_raw_text.is_empty() {
+                                        stitch_context_tail(&entry.provisional_raw_text, &left)
+                                    } else {
+                                        left
+                                    };
+                                entry.confirmed_raw_text = join_transcript_parts(
+                                    &entry.confirmed_raw_text,
+                                    &confirmed_chunk,
+                                );
+                                let (kept_pcm, kept_sliced) = retain_provisional_pcm(new_piece_pcm);
+                                entry.provisional_pcm = kept_pcm;
+                                entry.provisional_pcm_sliced = kept_sliced;
+                                entry.provisional_raw_text = right;
+                            } else {
+                                // Phrase fused across the pause (e.g. "425" spanning pause):
+                                // keep the combined phrase provisional until the next pause or Stop.
+                                entry.provisional_raw_text =
+                                    if ctx_was_sliced && !entry.provisional_raw_text.is_empty() {
+                                        stitch_context_tail(&entry.provisional_raw_text, &raw)
+                                    } else {
+                                        raw
+                                    };
+                                let mut combined_pcm = Vec::with_capacity(
+                                    entry.provisional_pcm.len() + new_piece_pcm.len(),
+                                );
+                                combined_pcm.extend_from_slice(&entry.provisional_pcm);
+                                combined_pcm.extend_from_slice(new_piece_pcm);
+                                let (kept_pcm, kept_sliced) = retain_provisional_pcm(&combined_pcm);
+                                entry.provisional_pcm = kept_pcm;
+                                entry.provisional_pcm_sliced = kept_sliced;
+                            }
+                        } else {
+                            let (kept_pcm, kept_sliced) = retain_provisional_pcm(new_piece_pcm);
+                            entry.provisional_pcm = kept_pcm;
+                            entry.provisional_pcm_sliced = kept_sliced;
+                            entry.provisional_raw_text = raw;
                         }
-                    } else if !raw.is_empty() {
-                        entry.committed_raw_text =
-                            join_transcript_parts(&entry.committed_raw_text, &raw);
-                        let tail_formatted = format_raw(&entry.committed_raw_text);
-                        entry.committed_text =
-                            join_transcript_parts(&entry.frozen_text, &tail_formatted);
+                        let combined_raw = join_transcript_parts(
+                            &entry.confirmed_raw_text,
+                            &entry.provisional_raw_text,
+                        );
+                        let display_raw = strip_tentative_end_period(&combined_raw);
+                        entry.committed_text = if display_raw.is_empty() {
+                            String::new()
+                        } else {
+                            format_raw(&display_raw)
+                        };
                     }
                     entry.committed_bytes = new_committed_bytes;
                 }
@@ -689,7 +928,7 @@ impl StreamingPartialTracker {
                 entry.touched = now;
                 return PartialHypothesis {
                     text: entry.committed_text.clone(),
-                    stable_prefix: entry.committed_text.clone(),
+                    stable_prefix: entry.stable_prefix.clone(),
                     language: entry.language.clone(),
                     processed_bytes: entry.committed_bytes,
                 };
@@ -708,12 +947,19 @@ impl StreamingPartialTracker {
             }
         }
         let processed_bytes = scanned_bytes.max(new_committed_bytes);
-        let (committed_raw_text, formatted) = if piece_dropped || raw.is_empty() {
-            (String::new(), String::new())
-        } else {
-            let formatted = format_raw(&raw);
-            (raw, formatted)
-        };
+        let (provisional_pcm, provisional_pcm_sliced, provisional_raw_text, formatted) =
+            if piece_dropped || raw.is_empty() {
+                (Vec::new(), false, String::new(), String::new())
+            } else {
+                let (kept_pcm, kept_sliced) = retain_provisional_pcm(new_piece_pcm);
+                let display_raw = strip_tentative_end_period(&raw);
+                let formatted = if display_raw.is_empty() {
+                    String::new()
+                } else {
+                    format_raw(&display_raw)
+                };
+                (kept_pcm, kept_sliced, raw, formatted)
+            };
         self.entries.insert(
             key,
             PartialState {
@@ -721,8 +967,10 @@ impl StreamingPartialTracker {
                 last_processed_bytes: processed_bytes,
                 window_start_bytes: 0,
                 committed_bytes: new_committed_bytes,
-                frozen_text: String::new(),
-                committed_raw_text,
+                confirmed_raw_text: String::new(),
+                provisional_pcm,
+                provisional_pcm_sliced,
+                provisional_raw_text,
                 committed_text: formatted.clone(),
                 owner_matched: false,
                 previous_text: formatted.clone(),
@@ -740,8 +988,8 @@ impl StreamingPartialTracker {
         }
     }
 
-    /// Consumes and returns the committed local state for `generation` when final `Transcribe`
-    /// runs on Stop.
+    /// Consumes and returns the committed & provisional local state for `generation` when final
+    /// `Transcribe` runs on Stop.
     pub(crate) fn take_committed(
         &mut self,
         owner: &str,
@@ -754,8 +1002,10 @@ impl StreamingPartialTracker {
         if entry.generation == generation && entry.committed_bytes > 0 {
             Some(CommittedLocalState {
                 committed_bytes: entry.committed_bytes,
-                frozen_text: entry.frozen_text,
-                committed_raw_text: entry.committed_raw_text,
+                confirmed_raw_text: entry.confirmed_raw_text,
+                provisional_pcm: entry.provisional_pcm,
+                provisional_pcm_sliced: entry.provisional_pcm_sliced,
+                provisional_raw_text: entry.provisional_raw_text,
                 committed_text: entry.committed_text,
                 language: entry.language,
             })

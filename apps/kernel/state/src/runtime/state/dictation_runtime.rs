@@ -886,12 +886,13 @@ mod row_2557_open_phone_mic_tests {
     }
 
     #[tokio::test]
-    async fn part3a_dictation_request_preserves_pause_before_foreground_trimming_and_stop_decodes_tail_only(
+    async fn part3a_dictation_request_preserves_pause_before_foreground_trimming_and_stop_rehears_with_context(
     ) {
-        // Reviewer P2 #2: even without an enrolled voice print, filter_pcm_for_owner foreground
-        // trimming keeps only 300 ms of trailing silence. dictation_request must detect the
-        // >= 450 ms pause on raw PCM BEFORE filtering so the clause commits while speaking, and
-        // Stop filters/decodes only the uncommitted tail.
+        // Reviewer P2 #2 + pieces-with-context: even without an enrolled voice print,
+        // filter_pcm_for_owner foreground trimming keeps only 300 ms of trailing silence.
+        // dictation_request must detect the >= 450 ms pause on raw PCM BEFORE filtering so clause 1
+        // appears provisionally while speaking, and Stop hears the open tail TOGETHER with clause 1's
+        // bounded provisional context.
         let (_dir, state, stt_calls, seen, _state_root) = build_open_phone_runtime();
         let owner = "owner-p2-raw-pause";
         let mut clause1 = owner_voice_fixture::speech(1, false);
@@ -931,7 +932,7 @@ mod row_2557_open_phone_mic_tests {
         );
         assert_eq!(stt_calls.load(Ordering::SeqCst), 1);
 
-        // Append 1 s tail and call Transcribe (Stop) through dictation_request: must decode ONLY the tail.
+        // Append 1 s tail and call Transcribe (Stop): must hear [provisional clause 1 + 1 s tail] together.
         let tail = owner_voice_fixture::speech(1, false);
         {
             use base64::Engine as _;
@@ -976,14 +977,15 @@ mod row_2557_open_phone_mic_tests {
         };
         assert_eq!(stt_calls.load(Ordering::SeqCst), 2);
         assert!(
-            final_text.contains(' '),
-            "final transcript must join committed piece and Stop tail: {final_text:?}"
+            !final_text.is_empty(),
+            "final transcript must return the context-decoded utterance: {final_text:?}"
         );
         let samples = seen.lock().unwrap().clone();
         assert!(
-            samples[1] < 32_000,
-            "Stop through dictation_request must decode ONLY the ~1 s tail, got {} samples",
-            samples[1]
+            samples[1] > samples[0] && samples[1] < 64_000,
+            "Stop must decode [provisional clause 1 + ~1 s tail] together (bounded, > clause 1 alone), got {} vs {}",
+            samples[1],
+            samples[0]
         );
     }
 
@@ -1085,11 +1087,11 @@ mod row_2557_open_phone_mic_tests {
             "first piece must cover the ~35 s clause, got {} samples",
             samples[0]
         );
-        // Second piece is ~1 s new speech + ~0.55 s flanking pause halves + ~0.5 s prepare_local_samples
-        // silence padding (~33 k samples), nowhere near the >115 k samples a window-relative offset would duplicate.
+        // Second decode includes ONLY the bounded 2.0 s overlap context (32 k samples) + ~1 s new
+        // speech + padding (~65 k samples), nowhere near re-decoding the 35 s clause (>480 k samples).
         assert!(
-            samples[1] < 48_000 && samples[1] * 4 < samples[0],
-            "second piece after 35 s commit must decode ONLY the ~1 s new speech (no duplicated prior speech), got {} samples (first={})",
+            samples[1] >= 40_000 && samples[1] < 85_000 && samples[1] * 4 < samples[0],
+            "second decode after 35 s commit must carry bounded 2.0 s context + ~1 s new speech (no unbounded re-decode), got {} samples (first={})",
             samples[1],
             samples[0]
         );
@@ -1425,12 +1427,17 @@ mod row_2557_open_phone_mic_tests {
         assert_eq!(
             stt_calls.load(Ordering::SeqCst),
             2,
-            "owner piece 1 and owner piece 2 must both decode (seen={:?})",
+            "owner piece 1 and [owner piece 1 context + owner piece 2] must decode without stranger audio (seen={:?})",
             seen.lock().unwrap()
         );
+        let samples = seen.lock().unwrap().clone();
         assert!(
-            final_text.starts_with(&t1) && final_text.len() > t1.len(),
-            "final transcript must keep both owner pieces before and after dropped stranger: t1={t1:?} final={final_text:?}"
+            samples[1] > samples[0] + 24_000 && samples[1] < 96_000,
+            "Stop after dropped stranger must hear owner piece 1 context + owner piece 2 together without stranger audio: seen={samples:?}"
+        );
+        assert!(
+            !final_text.is_empty() && final_text != t1,
+            "final transcript must reflect both owner pieces before and after dropped stranger: t1={t1:?} final={final_text:?}"
         );
     }
 }
