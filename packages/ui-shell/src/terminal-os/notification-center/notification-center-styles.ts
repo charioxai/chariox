@@ -210,6 +210,15 @@ export const notificationCenterStyles = `
   .terminal-os .center-card-grid > .center-card > .center-card-foot {
     flex:0 0 auto;
   }
+  .terminal-os .center-card-grid > .center-card > button.center-card-title {
+    min-height:var(--touch-target);
+    box-sizing:border-box;
+  }
+  .terminal-os .center-view .center-card :is(.work-icon-action.work-choice, .button-danger),
+  .terminal-os .center-card-reply input {
+    min-height:var(--touch-target);
+    height:auto;
+  }
   .terminal-os .center-card-grid > .center-card > .center-card-message {
     flex:1 1 0;
     min-height:0;
