@@ -1426,6 +1426,15 @@ impl<'a> RemoteLeaseRuntime<'a> {
         authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
         event: crate::transport::relay_peer::RelayPeerEvent,
     ) -> Result<RemoteRuntimeProjectionOutcome, DaemonError> {
+        self.project_remote_runtime_projection_with_sequence(authority, event, None)
+    }
+
+    pub fn project_remote_runtime_projection_with_sequence(
+        &mut self,
+        authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
+        event: crate::transport::relay_peer::RelayPeerEvent,
+        projection_sequence: Option<u64>,
+    ) -> Result<RemoteRuntimeProjectionOutcome, DaemonError> {
         let crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
             home_session_id,
             home_agent_id,
@@ -1977,7 +1986,11 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     );
                     let completed = self
                         .app
-                        .prompt_owner_complete_active_prompt_only(session_id, agent_id)?;
+                        .prompt_owner_complete_active_prompt_only_with_projection_sequence(
+                            session_id,
+                            agent_id,
+                            projection_sequence,
+                        )?;
                     outcome.failure = task_failure;
                     if outcome.failure.is_some() {
                         let _ = self
@@ -2018,10 +2031,18 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     &active_prompt,
                 )?;
                 self.app
-                    .prompt_owner_finalize_active_prompt_cancellation(session_id, agent_id)?
+                    .prompt_owner_finalize_active_prompt_cancellation_with_projection_sequence(
+                        session_id,
+                        agent_id,
+                        projection_sequence,
+                    )?
             } else {
                 self.app
-                    .prompt_owner_complete_active_prompt_only(session_id, agent_id)?
+                    .prompt_owner_complete_active_prompt_only_with_projection_sequence(
+                        session_id,
+                        agent_id,
+                        projection_sequence,
+                    )?
             };
             // A matching worker completion settles the same flow-control turn
             // started by native prompt projection. Clear it before publishing

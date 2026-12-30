@@ -177,6 +177,17 @@ impl DaemonApp {
         session_id: &str,
         agent_id: &str,
     ) -> Result<PromptQueueItem, DaemonError> {
+        self.prompt_owner_complete_active_prompt_only_with_projection_sequence(
+            session_id, agent_id, None,
+        )
+    }
+
+    pub fn prompt_owner_complete_active_prompt_only_with_projection_sequence(
+        &mut self,
+        session_id: &str,
+        agent_id: &str,
+        projection_sequence: Option<u64>,
+    ) -> Result<PromptQueueItem, DaemonError> {
         let session = self.sessions.get_session(session_id)?;
         let completed = self
             .prompt_state_owner
@@ -184,7 +195,11 @@ impl DaemonApp {
             .ok_or_else(|| DaemonError::NoActivePrompt {
                 session_id: session_id.to_string(),
             })?;
-        self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
+        self.mirror_prompt_owner_agent_state_with_projection_sequence(
+            session_id,
+            agent_id,
+            projection_sequence,
+        )?;
         Ok(completed)
     }
 
@@ -243,6 +258,23 @@ impl DaemonApp {
         take: crate::runtime::prompt_state::TurnTake,
         turn_run_id: Option<&str>,
     ) -> Result<PromptQueueItem, DaemonError> {
+        self.prompt_owner_end_turn_with_projection_sequence(
+            session_id,
+            agent_id,
+            take,
+            turn_run_id,
+            None,
+        )
+    }
+
+    fn prompt_owner_end_turn_with_projection_sequence(
+        &mut self,
+        session_id: &str,
+        agent_id: &str,
+        take: crate::runtime::prompt_state::TurnTake,
+        turn_run_id: Option<&str>,
+        projection_sequence: Option<u64>,
+    ) -> Result<PromptQueueItem, DaemonError> {
         let session = self.sessions.get_session(session_id)?;
         // A stopped turn's run may have ended before the turn does, and the agent then has no
         // current run: the turn keeps the name of the run it ran on. A home finds its turn's end
@@ -273,7 +305,9 @@ impl DaemonApp {
         if !self.sessions.is_ephemeral_session(session_id) {
             crate::durable_prompt_state::append_prompt_state_payload(
                 &self.durable_state,
-                removal.payload(&session),
+                removal
+                    .payload(&session)
+                    .with_acknowledged_projection_sequence(projection_sequence),
             )?;
         }
         let (active_prompt, queued_prompts) = removal.parts();
@@ -420,6 +454,21 @@ impl DaemonApp {
         agent_id: &str,
     ) -> Result<PromptQueueItem, DaemonError> {
         self.prompt_owner_finalize_cancellation_of_run(session_id, agent_id, None)
+    }
+
+    pub fn prompt_owner_finalize_active_prompt_cancellation_with_projection_sequence(
+        &mut self,
+        session_id: &str,
+        agent_id: &str,
+        projection_sequence: Option<u64>,
+    ) -> Result<PromptQueueItem, DaemonError> {
+        self.prompt_owner_end_turn_with_projection_sequence(
+            session_id,
+            agent_id,
+            crate::runtime::prompt_state::TurnTake::Cancelling,
+            None,
+            projection_sequence,
+        )
     }
 
     /// `turn_run_id` is the run the stopped turn ran on, where the caller knows it.
@@ -575,6 +624,15 @@ impl DaemonApp {
         session_id: &str,
         agent_id: &str,
     ) -> Result<RuntimeSession, DaemonError> {
+        self.mirror_prompt_owner_agent_state_with_projection_sequence(session_id, agent_id, None)
+    }
+
+    fn mirror_prompt_owner_agent_state_with_projection_sequence(
+        &mut self,
+        session_id: &str,
+        agent_id: &str,
+        projection_sequence: Option<u64>,
+    ) -> Result<RuntimeSession, DaemonError> {
         let session = self.sessions.get_session(session_id)?;
         // A turn's removal reads and stores the queue under the same writes, so this append and
         // the removal's are each built from the owner's state when stored, in that order.
@@ -588,11 +646,12 @@ impl DaemonApp {
             queued_prompts,
         )?;
         if !self.sessions.is_ephemeral_session(session_id) {
-            crate::durable_prompt_state::append_durable_prompt_state_event(
+            crate::durable_prompt_state::append_durable_prompt_state_event_with_projection_sequence(
                 &self.durable_state,
                 &self.prompt_state_owner,
                 &session,
                 agent_id,
+                projection_sequence,
             )?;
         }
         drop(writes);

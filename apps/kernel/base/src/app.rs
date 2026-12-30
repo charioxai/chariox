@@ -184,7 +184,8 @@ pub use provider_processes::{
 pub use provider_run_read::ProviderRunReadService;
 pub use remote_lease::{
     DrainedLeasedProjection, HeldTurnRecovery, LeaseCallerBinding, PreparedLeasedProviderRun,
-    RemoteCompletionHarvest, RemoteLeaseRuntime, TURN_REPEAT_PREFIX,
+    RemoteCompletionHarvest, RemoteLeaseRuntime, RemoteRuntimeProjectionOutcome,
+    TURN_REPEAT_PREFIX,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use remote_lease::{

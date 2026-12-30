@@ -332,18 +332,20 @@ impl KernelRuntimeState {
         room_id: &str,
         agent_id: &str,
         home_prompt_ids: &[String],
-    ) -> Result<(), DaemonError> {
+    ) -> Result<bool, DaemonError> {
         if home_prompt_ids.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
+        let mut noted = false;
         for run in self.stops_not_over_where(|run| {
             run.room_id == room_id
                 && run.agent_id == agent_id
                 && home_prompt_ids.contains(&run.home_prompt_id)
         })? {
             self.discharge_worker_stop(run)?;
+            noted = true;
         }
-        Ok(())
+        Ok(noted)
     }
 
     /// Takes and drops what the worker still holds of a stopped turn that no longer runs there:

@@ -35,6 +35,11 @@ pub struct DurablePromptStateEventPayload {
     /// in this event's place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_run: Option<CommittedWorkerRun>,
+    /// Worker projection sequence committed with this prompt-state update, so restart replay
+    /// restores the monotonic acknowledgement after a crash between `durable_state_store` and
+    /// `operational_history_store`. Absent in events written by older kernels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged_projection_sequence: Option<u64>,
 }
 
 /// A turn taken off the Room and what its settlement publishes: its outcome (failed with
@@ -180,7 +185,13 @@ impl DurablePromptStateEventPayload {
             remote_settlement: None,
             agent_state: None,
             worker_run: None,
+            acknowledged_projection_sequence: None,
         }
+    }
+
+    pub fn with_acknowledged_projection_sequence(mut self, sequence: Option<u64>) -> Self {
+        self.acknowledged_projection_sequence = sequence;
+        self
     }
 
     /// The agent fields this event's commit left.
@@ -221,9 +232,22 @@ pub fn append_durable_prompt_state_event(
     session: &RuntimeSession,
     agent_id: &str,
 ) -> Result<(), DaemonError> {
+    append_durable_prompt_state_event_with_projection_sequence(
+        store, prompts, session, agent_id, None,
+    )
+}
+
+pub fn append_durable_prompt_state_event_with_projection_sequence(
+    store: &DurableKernelStateStore,
+    prompts: &crate::runtime::prompt_state::PromptStateOwner,
+    session: &RuntimeSession,
+    agent_id: &str,
+    projection_sequence: Option<u64>,
+) -> Result<(), DaemonError> {
     append_prompt_state_payload(
         store,
-        DurablePromptStateEventPayload::capture(session, agent_id, prompts),
+        DurablePromptStateEventPayload::capture(session, agent_id, prompts)
+            .with_acknowledged_projection_sequence(projection_sequence),
     )
 }
 
@@ -309,6 +333,30 @@ pub fn append_prompt_state_payload(
 mod tests {
     use super::*;
     use crate::session::{DurablePromptDeliveryPhase, PromptStatus};
+
+    #[test]
+    fn v013_prompt_state_json_without_acknowledged_projection_sequence_decodes_cleanly() {
+        let session = RuntimeSession::new(
+            "session-1",
+            crate::session::ProjectId::test(),
+            None,
+            "workspace-1",
+            "worktree-1",
+            "machine-1",
+            "daemon-1",
+        );
+        let payload = DurablePromptStateEventPayload::capture_from_session(&session, "agent-1");
+        let mut value = serde_json::to_value(&payload).expect("prompt state should serialize");
+        value
+            .as_object_mut()
+            .expect("prompt state JSON object")
+            .remove("acknowledged_projection_sequence");
+        let decoded = DurablePromptStateEventPayload::decode(&value.to_string()).expect(
+            "v0.1.3 prompt state JSON without acknowledged_projection_sequence must decode",
+        );
+        assert_eq!(decoded.acknowledged_projection_sequence, None);
+        assert_eq!(decoded.agent_id, "agent-1");
+    }
 
     #[test]
     fn durable_prompt_event_round_trips_private_delivery_state() {

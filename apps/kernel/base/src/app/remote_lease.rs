@@ -36,7 +36,7 @@ mod relay_context;
 mod skill_sync;
 mod turn_capacity;
 
-pub use projection::RemoteCompletionHarvest;
+pub use projection::{RemoteCompletionHarvest, RemoteRuntimeProjectionOutcome};
 pub use projection_delivery::{DrainedLeasedProjection, LeasedProjectionDelivery};
 pub use prompt_lifecycle::PreparedLeasedProviderRun;
 pub use turn_capacity::{HeldTurnRecovery, LeasedTurnWaitingForCapacity};

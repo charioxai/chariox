@@ -491,6 +491,23 @@ impl KernelRuntimeState {
         settlement: &RemotePromptSettlement,
     ) -> Result<(), DaemonError> {
         let owned = &self.owned;
+        // If a crash or transient write error fell between committing this settlement in
+        // `durable_state_store` and saving the projection acknowledgement in
+        // `operational_history_store`, restore the monotonic acknowledgement before finishing
+        // settlement or starting any successor/repeat.
+        if let (Some(sequence), Some(leased_agent_id)) = (
+            settlement.projection_sequence,
+            settlement.leased_agent_id.as_deref(),
+        ) {
+            if let Ok(agent) = owned.agent_store.get_agent(&settlement.agent_id) {
+                if let Some(binding) = agent
+                    .remote_execution()
+                    .filter(|binding| binding.leased_agent_id == leased_agent_id)
+                {
+                    self.acknowledge_remote_projection(binding, sequence)?;
+                }
+            }
+        }
         // Without operational history nothing durable tells whether the commit's own run
         // recorded the history; that run always does, so only a recorded history is resumed.
         owned.record_remote_prompt_ending_steps(

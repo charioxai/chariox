@@ -535,6 +535,23 @@ impl<'a> ReplayState<'a> {
                         .apply_committed_agent_fields(&prompt_state.agent_id, &committed)?;
                     self.refresh_restored_agent_session_projection(&prompt_state.session_id)?;
                 }
+                if let Some(sequence) = prompt_state.acknowledged_projection_sequence {
+                    if let Some(app) = self.app {
+                        if let Ok(agent) = self.agents.get_agent(&prompt_state.agent_id) {
+                            if let Some(binding) = agent.remote_execution() {
+                                let delivery_key = format!(
+                                    "{}:{}",
+                                    binding.worker_kernel_id, binding.leased_agent_id
+                                );
+                                app.operational_history_store()
+                                    .save_remote_projection_acknowledgement(
+                                        &delivery_key,
+                                        sequence,
+                                    )?;
+                            }
+                        }
+                    }
+                }
                 self.sessions.note_session_activity(
                     &prompt_state.session_id,
                     prompt_state.last_activity_at_ms,

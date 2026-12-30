@@ -2202,3 +2202,671 @@ fn the_waiting_message_does_not_wait_for_the_file_changes_of_an_ended_turn() {
         world.end().await;
     });
 }
+
+async fn home_history_occurrences(world: &StopWorld, needle: &str) -> usize {
+    world
+        .app
+        .lock()
+        .await
+        .operational_history_store()
+        .load_session_history_entries(&world.session_id, Some(&world.agent_id))
+        .expect("the home's history should be readable")
+        .iter()
+        .filter(|entry| entry.text.contains(needle))
+        .count()
+}
+
+async fn home_projection_acknowledgement(world: &StopWorld) -> u64 {
+    let binding = world
+        .app
+        .lock()
+        .await
+        .agents()
+        .get_agent(&world.agent_id)
+        .expect("agent should exist")
+        .remote_execution()
+        .cloned()
+        .expect("agent should be leased");
+    world
+        .router
+        .runtime_state()
+        .remote_projection_acknowledgement(&binding)
+        .expect("projection acknowledgement should load")
+}
+
+/// Row 3096 forced order 1: rest of the first turn IS read and committed before the home stops
+/// while its repeat is queued. The home must already have persisted the projection acknowledgement
+/// before restart, and after restart `repeat` must not overlap or replay `first`'s last words.
+#[test]
+fn row3096_forced_rest_read_before_stop_acknowledges_before_restart() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("row3096-forced-read-before-stop", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        world
+            .router
+            .runtime_state()
+            .delay_leased_turn_repeats_for_test(600_000);
+        let first = world.message("work interrupted after rest is read").await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        {
+            let mut worker = world.worker.lock().unwrap();
+            worker.provider_went_quiet = true;
+            worker.first_run_over = true;
+            worker.rest = true;
+        }
+        let repeat = format!("repeat:{first}");
+        let started = Instant::now();
+        loop {
+            let waits = world
+                .app
+                .lock()
+                .await
+                .prompt_owner_peek_next_queued_prompt(&world.session_id, &world.agent_id)
+                .expect("the home's queue should be readable");
+            if waits.is_some_and(|prompt| prompt.id() == repeat) {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the home plans no repeat"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            world.worker.lock().unwrap().rest_sent,
+            "rest of first turn must already have been sent before stop"
+        );
+        assert_eq!(
+            home_projection_acknowledgement(&world).await,
+            1,
+            "projection acknowledgement must already be persisted once words and turn end are stored"
+        );
+
+        let world = world.restart_home().await;
+        let state = world.router.runtime_state();
+        let _recovery = world
+            .home
+            .run(async move { state.spawn_durable_restart_recovery() })
+            .await;
+        world.waiting_message_runs(&repeat).await;
+        world.sweep().await;
+        {
+            let worker = world.worker.lock().unwrap();
+            assert_eq!(worker.submitted, [first.clone(), repeat.clone()]);
+            assert!(!worker.overlapped);
+        }
+        assert_eq!(world.active().await, Some(repeat));
+        assert_eq!(
+            home_history_occurrences(&world, "late answer of the stopped turn").await,
+            1,
+            "first turn's last words must appear once in home history"
+        );
+        world.end().await;
+    });
+}
+
+/// Row 3096 forced order 2: rest of the first turn is NOT read before the home stops (`worker.away`
+/// prevents any drain before restart). After restart, the home must fetch and acknowledge `rest`
+/// before `repeat` starts, preserving the first turn's last words with zero overlap.
+#[test]
+fn row3096_forced_rest_not_read_before_stop_fetches_rest_and_acknowledges_before_repeat() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("row3096-forced-unread-before-stop", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        let first = world.message("work interrupted before rest is read").await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        {
+            let mut worker = world.worker.lock().unwrap();
+            worker.away = true;
+            worker.provider_went_quiet = true;
+            worker.first_run_over = true;
+            worker.rest = true;
+        }
+        assert!(
+            !world.worker.lock().unwrap().rest_sent,
+            "rest of first turn must not be read before stop"
+        );
+        assert_eq!(
+            home_projection_acknowledgement(&world).await,
+            0,
+            "acknowledgement must stay 0 before rest is read and stored"
+        );
+
+        let repeat = format!("repeat:{first}");
+        let world = world.restart_home().await;
+        world.worker.lock().unwrap().away = false;
+        let state = world.router.runtime_state();
+        let _recovery = world
+            .home
+            .run(async move { state.spawn_durable_restart_recovery() })
+            .await;
+        world.waiting_message_runs(&repeat).await;
+        world.sweep().await;
+        {
+            let worker = world.worker.lock().unwrap();
+            assert!(
+                worker.rest_sent,
+                "restarted home must fetch rest of first turn"
+            );
+            assert_eq!(worker.submitted, [first.clone(), repeat.clone()]);
+            assert!(!worker.overlapped);
+        }
+        assert_eq!(home_projection_acknowledgement(&world).await, 1);
+        assert_eq!(
+            home_history_occurrences(&world, "late answer of the stopped turn").await,
+            1,
+            "first turn's last words must be preserved once in home history"
+        );
+        world.end().await;
+    });
+}
+
+/// Row 3096 cross-DB crash: simulates a crash strictly AFTER `durable_state_store` commits the
+/// prompt-state ending (with `acknowledged_projection_sequence`) and BEFORE
+/// `operational_history_store` persists the projection acknowledgement. Restart replay must
+/// restore the acknowledgement before starting `repeat`, so `repeat` never overlaps or replays
+/// `first`'s last words.
+#[test]
+fn row3096_forced_cross_db_crash_between_durable_commit_and_projection_ack() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("row3096-forced-cross-db-crash", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        world
+            .router
+            .runtime_state()
+            .delay_leased_turn_repeats_for_test(600_000);
+        let first = world
+            .message("work interrupted between the two stores")
+            .await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        {
+            let mut worker = world.worker.lock().unwrap();
+            worker.provider_went_quiet = true;
+            worker.first_run_over = true;
+            worker.rest = true;
+        }
+        let repeat = format!("repeat:{first}");
+        let started = Instant::now();
+        loop {
+            let waits = world
+                .app
+                .lock()
+                .await
+                .prompt_owner_peek_next_queued_prompt(&world.session_id, &world.agent_id)
+                .expect("the home's queue should be readable");
+            if waits.is_some_and(|prompt| prompt.id() == repeat) {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the home plans no repeat"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        // Simulate crash strictly between durable_state_store commit and operational_history_store
+        // acknowledgement by deleting the acknowledgement row before restarting.
+        {
+            let app = world.app.lock().await;
+            let op_db_path = app.operational_history_store().path().to_path_buf();
+            let conn = rusqlite::Connection::open(&op_db_path)
+                .expect("operational history db should open");
+            let _ = conn.execute("DELETE FROM remote_projection_acknowledgements", []);
+        }
+        assert_eq!(
+            home_projection_acknowledgement(&world).await,
+            0,
+            "operational history acknowledgement must be 0 to simulate cross-DB crash"
+        );
+
+        let world = world.restart_home().await;
+        let state = world.router.runtime_state();
+        let _recovery = world
+            .home
+            .run(async move { state.spawn_durable_restart_recovery() })
+            .await;
+        world.waiting_message_runs(&repeat).await;
+        world.sweep().await;
+        {
+            let worker = world.worker.lock().unwrap();
+            assert_eq!(worker.submitted, [first.clone(), repeat.clone()]);
+            assert!(!worker.overlapped);
+        }
+        assert_eq!(home_projection_acknowledgement(&world).await, 1);
+        assert_eq!(
+            home_history_occurrences(&world, "late answer of the stopped turn").await,
+            1,
+            "first turn's last words must appear once, never replayed under repeat"
+        );
+        world.end().await;
+    });
+}
+
+/// Queued successor after a normal end on a reused provider run (`one_run`): if the home restarts
+/// while `harvest_remote_completion_observations` is still waiting on `ObserveLeasedGitAfter`,
+/// the projection acknowledgement must already be persisted so the queued successor never drains
+/// with `acknowledged = 0` and never gets the first turn's last words replayed under it.
+#[test]
+fn row3096_forced_queued_successor_after_normal_end_acknowledges_before_harvest_restart() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("row3096-forced-queued-successor", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        {
+            let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+                "the-one-run",
+                "worker-session".to_string(),
+                Some(LEASED_AGENT.to_string()),
+                "managed-dev-stub".to_string(),
+            );
+            run.mark_running();
+            let mut worker = world.worker.lock().unwrap();
+            worker.one_run = Some(run);
+            worker.keeps_file_changes = true;
+        }
+        let first = world.message(STOPPED).await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        let waiting = world.message(WAITING).await;
+        world.worker.lock().unwrap().end_first_turn_of_one_run();
+        world
+            .until(
+                "the home asks which files the turn changed",
+                Duration::from_secs(20),
+                |worker| worker.file_changes_asked,
+            )
+            .await;
+        assert_eq!(
+            home_projection_acknowledgement(&world).await,
+            1,
+            "projection acknowledgement must be persisted before harvest_remote_completion_observations"
+        );
+
+        let world = world.restart_home().await;
+        world.worker.lock().unwrap().keeps_file_changes = false;
+        let state = world.router.runtime_state();
+        let _recovery = world
+            .home
+            .run(async move { state.spawn_durable_restart_recovery() })
+            .await;
+        world.waiting_message_runs(&waiting).await;
+        world.sweep().await;
+        {
+            let worker = world.worker.lock().unwrap();
+            assert_eq!(worker.submitted, [first, waiting]);
+            assert!(!worker.overlapped);
+        }
+        assert_eq!(
+            home_history_occurrences(&world, "late answer of the stopped turn").await,
+            1,
+            "first turn's last words must not replay under the queued successor"
+        );
+        world.end().await;
+    });
+}
+
+/// If storing the projection acknowledgement fails after a completion committed, the ending must
+/// retry automatically and a queued waiting message must NOT start until the acknowledgement is
+/// stored — never before it, never forgotten until a restart.
+#[test]
+fn row3096_forced_projection_ack_write_failure_retries_and_starts_waiting_only_after_ack() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("row3096-ack-write-failure-retry", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        {
+            let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+                "the-one-run",
+                "worker-session".to_string(),
+                Some(LEASED_AGENT.to_string()),
+                "managed-dev-stub".to_string(),
+            );
+            run.mark_running();
+            let mut worker = world.worker.lock().unwrap();
+            worker.one_run = Some(run);
+        }
+        let first = world.message("work whose ack fails once").await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        let waiting = world.message("waiting behind failed ack").await;
+
+        let op_db_path = {
+            let app = world.app.lock().await;
+            app.operational_history_store().path().to_path_buf()
+        };
+        {
+            let conn = rusqlite::Connection::open(&op_db_path)
+                .expect("operational history db should open");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_projection_ack_insert BEFORE INSERT ON remote_projection_acknowledgements
+                 BEGIN SELECT RAISE(FAIL, 'injected projection ack failure'); END;
+                 CREATE TRIGGER fail_projection_ack_update BEFORE UPDATE ON remote_projection_acknowledgements
+                 BEGIN SELECT RAISE(FAIL, 'injected projection ack failure'); END;",
+            )
+            .expect("projection ack fault triggers should install");
+        }
+
+        world.worker.lock().unwrap().end_first_turn_of_one_run();
+
+        // Wait until the first turn's ending is durably committed while the ack trigger is active.
+        let commit_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if world.active().await.as_deref() != Some(first.as_str()) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < commit_deadline,
+                "first turn's ending should commit while ack write fails"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Wait past the first retry backoff (500 ms) while the fault is still active: the waiting
+        // message must NOT start before the receipt is stored.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(
+            home_projection_acknowledgement(&world).await,
+            0,
+            "projection acknowledgement must still be 0 while fault is active"
+        );
+        {
+            let worker = world.worker.lock().unwrap();
+            assert_eq!(
+                worker.submitted,
+                std::slice::from_ref(&first),
+                "waiting message must never start before the projection receipt is stored"
+            );
+        }
+
+        // Clear the fault without restarting the kernel: the retry must store the receipt and
+        // start the waiting message.
+        {
+            let conn = rusqlite::Connection::open(&op_db_path)
+                .expect("operational history db should open");
+            conn.execute_batch(
+                "DROP TRIGGER fail_projection_ack_insert;
+                 DROP TRIGGER fail_projection_ack_update;",
+            )
+            .expect("projection ack fault triggers should drop");
+        }
+
+        world.waiting_message_runs(&waiting).await;
+        assert!(
+            home_projection_acknowledgement(&world).await >= 1,
+            "projection acknowledgement must be persisted before waiting message ran"
+        );
+        {
+            let worker = world.worker.lock().unwrap();
+            assert_eq!(worker.submitted, [first, waiting]);
+            assert!(!worker.overlapped);
+        }
+        assert_eq!(
+            home_history_occurrences(&world, "late answer of the stopped turn").await,
+            1,
+            "first turn's last words must appear once"
+        );
+        world.end().await;
+    });
+}
+
+/// If discharging the stopped-run note fails after a completion committed, the receipt must not be
+/// stored yet and the waiting message must not start; once the write succeeds on retry, the stop
+/// note is discharged, the receipt is stored, and the waiting message starts.
+#[test]
+fn row3096_forced_stopped_run_note_write_failure_retries_and_starts_waiting_only_after_ack() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("row3096-stop-note-write-failure-retry", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        {
+            let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+                "the-one-run",
+                "worker-session".to_string(),
+                Some(LEASED_AGENT.to_string()),
+                "managed-dev-stub".to_string(),
+            );
+            run.mark_running();
+            let mut worker = world.worker.lock().unwrap();
+            worker.one_run = Some(run);
+        }
+        let first = world.message("work whose stop note fails once").await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        let waiting = world.message("waiting behind failed stop note").await;
+
+        let (binding, durable_db_path) = {
+            let app = world.app.lock().await;
+            let binding = app
+                .agents()
+                .get_agent(&world.agent_id)
+                .expect("agent should exist")
+                .remote_execution()
+                .cloned()
+                .expect("agent should be leased");
+            (binding, app.durable_state_store().path().to_path_buf())
+        };
+        let worker_run_id = binding
+            .active_worker_provider_run_id
+            .clone()
+            .expect("first turn should have an active worker run");
+        world
+            .router
+            .runtime_state()
+            .open_worker_stop_obligation(
+                &world.session_id,
+                &world.agent_id,
+                &binding,
+                &first,
+                &worker_run_id,
+            )
+            .expect("worker stop obligation should open");
+        {
+            let conn =
+                rusqlite::Connection::open(&durable_db_path).expect("durable state db should open");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_stop_obligation_discharge BEFORE DELETE ON agent_worker_stop_obligations
+                 BEGIN SELECT RAISE(FAIL, 'injected stop discharge failure'); END;",
+            )
+            .expect("stop discharge fault trigger should install");
+        }
+
+        world.worker.lock().unwrap().end_first_turn_of_one_run();
+
+        let commit_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if world.active().await.as_deref() != Some(first.as_str()) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < commit_deadline,
+                "first turn's ending should commit while stop discharge fails"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(
+            home_projection_acknowledgement(&world).await,
+            0,
+            "projection acknowledgement must not be stored while stop-note discharge fails"
+        );
+        {
+            let app = world.app.lock().await;
+            assert!(
+                app.durable_state_store()
+                    .unstopped_worker_runs()
+                    .unwrap()
+                    .iter()
+                    .any(|run| run.home_prompt_id == first),
+                "worker stop obligation must remain open while discharge fails"
+            );
+        }
+        {
+            let worker = world.worker.lock().unwrap();
+            assert_eq!(
+                worker.submitted,
+                std::slice::from_ref(&first),
+                "waiting message must never start while stop-note discharge fails"
+            );
+        }
+
+        // Remove the fault without restarting: retry discharges the stop note, stores the receipt,
+        // and starts the waiting message.
+        {
+            let conn =
+                rusqlite::Connection::open(&durable_db_path).expect("durable state db should open");
+            conn.execute_batch("DROP TRIGGER fail_stop_obligation_discharge;")
+                .expect("stop discharge fault trigger should drop");
+        }
+
+        world.waiting_message_runs(&waiting).await;
+        let finish_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let open_stop = {
+                let app = world.app.lock().await;
+                app.durable_state_store()
+                    .unstopped_worker_runs()
+                    .unwrap()
+                    .iter()
+                    .any(|run| run.home_prompt_id == first)
+            };
+            if !open_stop {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < finish_deadline,
+                "retried ending must discharge stop obligation"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(home_projection_acknowledgement(&world).await >= 1);
+        {
+            let worker = world.worker.lock().unwrap();
+            assert_eq!(worker.submitted, [first, waiting]);
+            assert!(!worker.overlapped);
+        }
+        world.end().await;
+    });
+}
+
+/// An unaccepted projection (`!outcome.accepted`) must NOT store a projection receipt when nothing
+/// was stored, unless `note_completions_of_stopped_runs` actually discharged a stopped-run note.
+#[test]
+fn row3096_unaccepted_projection_does_not_acknowledge_unless_stopped_run_note_written() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("row3096-unaccepted-no-ack", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        let binding = {
+            let app = world.app.lock().await;
+            app.agents()
+                .get_agent(&world.agent_id)
+                .expect("agent should exist")
+                .remote_execution()
+                .cloned()
+                .expect("agent should be leased")
+        };
+        let state = world.router.runtime_state();
+        let make_event = || crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+            home_session_id: world.session_id.clone(),
+            home_agent_id: world.agent_id.clone(),
+            provider_run_id: "unmatched-worker-run".to_string(),
+            provider_run: None,
+            prompts: Vec::new(),
+            output_chunks: Vec::new(),
+            notices: Vec::new(),
+            completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
+                model_usage: Vec::new(),
+                background_notifications: Vec::new(),
+                failure: None,
+                message_id: "stopped-turn-completion".to_string(),
+                completed_at_ms: 1,
+                home_prompt_id: Some("stopped-prompt-1".to_string()),
+                provider_termination: None,
+            }],
+        };
+        let make_authority = || crate::runtime::relay_peer_authority::RemoteProjectionAuthority {
+            peer: crate::runtime::relay_peer_authority::test_peer_authority(
+                &binding.worker_kernel_id,
+            ),
+            expected_binding: Some(binding.clone()),
+            expected_prompt_id: None,
+            held_provider_run_id: None,
+        };
+
+        // Case A: agent is idle and has NO open stop obligation -> outcome is not accepted and no
+        // stopped-run note is written -> receipt MUST NOT be stored.
+        let applied = state
+            .project_drained_remote_runtime_projection(
+                make_authority(),
+                make_event(),
+                chariox_kernel_state::runtime::state::relay_peer_runtime_state::DrainedProjectionAcknowledgement {
+                    binding: binding.clone(),
+                    sequence: Some(7),
+                    note_stopped_completions: true,
+                },
+            )
+            .await
+            .expect("unaccepted projection should return cleanly");
+        assert!(applied);
+        assert_eq!(
+            home_projection_acknowledgement(&world).await,
+            0,
+            "unaccepted projection with no stopped-run note must not store a receipt"
+        );
+
+        // Case B: agent is still idle (`!outcome.accepted`), but an open stop obligation matches
+        // the completion -> stopped-run note IS discharged -> receipt IS stored.
+        state
+            .open_worker_stop_obligation(
+                &world.session_id,
+                &world.agent_id,
+                &binding,
+                "stopped-prompt-1",
+                "unmatched-worker-run",
+            )
+            .expect("worker stop obligation should open");
+        let applied = state
+            .project_drained_remote_runtime_projection(
+                make_authority(),
+                make_event(),
+                chariox_kernel_state::runtime::state::relay_peer_runtime_state::DrainedProjectionAcknowledgement {
+                    binding: binding.clone(),
+                    sequence: Some(7),
+                    note_stopped_completions: true,
+                },
+            )
+            .await
+            .expect("stopped-run note projection should return cleanly");
+        assert!(applied);
+        {
+            let app = world.app.lock().await;
+            assert!(
+                !app.durable_state_store()
+                    .unstopped_worker_runs()
+                    .unwrap()
+                    .iter()
+                    .any(|run| run.home_prompt_id == "stopped-prompt-1"),
+                "stopped-run obligation must be discharged"
+            );
+        }
+        assert_eq!(
+            home_projection_acknowledgement(&world).await,
+            7,
+            "receipt must be stored once the stopped-run note was written"
+        );
+        world.end().await;
+    });
+}

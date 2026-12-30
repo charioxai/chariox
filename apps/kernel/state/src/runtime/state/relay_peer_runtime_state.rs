@@ -76,6 +76,27 @@ pub fn leased_turn_still_running(error: &DaemonError) -> bool {
     )
 }
 
+pub struct DrainedProjectionAcknowledgement {
+    pub binding: crate::agent::RemoteAgentBinding,
+    pub sequence: Option<u64>,
+    pub note_stopped_completions: bool,
+}
+
+struct PostAckRemoteProjection {
+    session_id: String,
+    agent_id: String,
+    worker_provider_run_id: String,
+    worked: bool,
+    background_notifications: Vec<(String, Vec<crate::provider::ProviderBackgroundNotification>)>,
+    provider_auth_observation: Option<(
+        String,
+        String,
+        crate::slice_provider_auth::SliceProviderAuthState,
+    )>,
+    outcome: crate::app::RemoteRuntimeProjectionOutcome,
+    deferred_workflow_dispatches: Vec<crate::app::KernelRemotePromptDispatch>,
+}
+
 impl KernelRuntimeState {
     pub async fn update_relay_leased_prompt_admission_receipt(
         &self,
@@ -1709,7 +1730,7 @@ impl KernelRuntimeState {
         authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
         event: crate::transport::relay_peer::RelayPeerEvent,
     ) -> Result<(), DaemonError> {
-        self.apply_remote_runtime_projection(authority, event, None)
+        self.apply_remote_runtime_projection(authority, event, None, None)
             .await
             .map(drop)
     }
@@ -1722,10 +1743,16 @@ impl KernelRuntimeState {
         &self,
         authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
         event: crate::transport::relay_peer::RelayPeerEvent,
+        acknowledgement: DrainedProjectionAcknowledgement,
     ) -> Result<bool, DaemonError> {
         let stopping = std::sync::Arc::clone(&self.owned.kernel_stopping);
-        self.apply_remote_runtime_projection(authority, event, Some(stopping))
-            .await
+        self.apply_remote_runtime_projection(
+            authority,
+            event,
+            Some(stopping),
+            Some(acknowledgement),
+        )
+        .await
     }
 
     pub async fn apply_remote_runtime_projection(
@@ -1733,6 +1760,7 @@ impl KernelRuntimeState {
         authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
         event: crate::transport::relay_peer::RelayPeerEvent,
         kernel_stopping: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        acknowledgement: Option<DrainedProjectionAcknowledgement>,
     ) -> Result<bool, DaemonError> {
         let crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
             home_session_id,
@@ -1765,9 +1793,14 @@ impl KernelRuntimeState {
         });
         let session_id = home_session_id.clone();
         let agent_id = home_agent_id.clone();
+        let completed_for_stopped_runs: Vec<String> = completions
+            .iter()
+            .filter_map(|completion| completion.home_prompt_id.clone())
+            .collect();
         let worked = output_chunks
             .iter()
             .any(|chunk| crate::app::is_work_of_a_turn(&chunk.kind, &chunk.bytes));
+        let projection_sequence = acknowledgement.as_ref().and_then(|ack| ack.sequence);
         let outcome = self
             .with_app_side_effect_blocking(move |app| {
                 // Read under the app lock the stop's cleanup takes, so the turns are still there.
@@ -1776,17 +1809,104 @@ impl KernelRuntimeState {
                 {
                     return Ok(None);
                 }
-                RemoteLeaseRuntime::new(app)
-                    .project_remote_runtime_projection(authority, event)
-                    .map(Some)
+                let outcome = RemoteLeaseRuntime::new(app)
+                    .project_remote_runtime_projection_with_sequence(
+                        authority,
+                        event,
+                        projection_sequence,
+                    )?;
+                // Hold any workflow remote dispatches promoted by this projection until the
+                // projection acknowledgement is persisted.
+                let deferred_workflow_dispatches =
+                    app.take_deferred_workflow_remote_prompt_dispatches();
+                Ok(Some((outcome, deferred_workflow_dispatches)))
             })
             .await?;
-        let Some(outcome) = outcome else {
+        let Some((outcome, deferred_workflow_dispatches)) = outcome else {
             return Ok(false);
         };
+        if let Some(ack) = acknowledgement {
+            let ack_result: Result<(), DaemonError> = (|| {
+                // Stop ended this turn at home while the answer was on its way: discharge the stop
+                // obligation before acknowledging the projection sequence.
+                let noted_stopped = if ack.note_stopped_completions {
+                    self.note_completions_of_stopped_runs(
+                        &session_id,
+                        &agent_id,
+                        &completed_for_stopped_runs,
+                    )?
+                } else {
+                    false
+                };
+                // Persist the projection acknowledgement only AFTER the projection's words and turn
+                // ending (or a stopped-run note) were durably stored, and BEFORE harvesting,
+                // dispatching any queued successor, or finishing post-commit settlement work.
+                if outcome.accepted || noted_stopped {
+                    if let Some(sequence) = ack.sequence {
+                        self.acknowledge_remote_projection(&ack.binding, sequence)?;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = ack_result {
+                if outcome.accepted || ack.note_stopped_completions {
+                    let stopped_prompt_ids = if ack.note_stopped_completions {
+                        completed_for_stopped_runs
+                    } else {
+                        Vec::new()
+                    };
+                    let ack_target = ack.sequence.map(|sequence| (ack.binding, sequence));
+                    let post_ack = PostAckRemoteProjection {
+                        session_id,
+                        agent_id,
+                        worker_provider_run_id,
+                        worked,
+                        background_notifications,
+                        provider_auth_observation,
+                        outcome,
+                        deferred_workflow_dispatches,
+                    };
+                    self.retry_applied_remote_runtime_projection_after_ack_failure(
+                        stopped_prompt_ids,
+                        ack_target,
+                        post_ack,
+                    );
+                }
+                return Err(error);
+            }
+        }
         if !outcome.accepted {
+            self.spawn_deferred_workflow_remote_prompt_dispatches(deferred_workflow_dispatches);
             return Ok(true);
         }
+        self.finish_applied_remote_runtime_projection(PostAckRemoteProjection {
+            session_id,
+            agent_id,
+            worker_provider_run_id,
+            worked,
+            background_notifications,
+            provider_auth_observation,
+            outcome,
+            deferred_workflow_dispatches,
+        })
+        .await?;
+        Ok(true)
+    }
+
+    async fn finish_applied_remote_runtime_projection(
+        &self,
+        post_ack: PostAckRemoteProjection,
+    ) -> Result<(), DaemonError> {
+        let PostAckRemoteProjection {
+            session_id,
+            agent_id,
+            worker_provider_run_id,
+            worked,
+            background_notifications,
+            provider_auth_observation,
+            outcome,
+            deferred_workflow_dispatches,
+        } = post_ack;
         if let Some(leased_agent_id) = self
             .owned
             .agent_store
@@ -1832,6 +1952,7 @@ impl KernelRuntimeState {
         if let Some(harvest) = outcome.completion_harvest {
             self.harvest_remote_completion_observations(harvest).await;
         }
+        self.spawn_deferred_workflow_remote_prompt_dispatches(deferred_workflow_dispatches);
         for intent in outcome.remote_dispatches {
             self.spawn_remote_prompt_dispatch(intent.dispatch);
         }
@@ -1874,7 +1995,96 @@ impl KernelRuntimeState {
                 state,
             )?;
         }
-        Ok(true)
+        Ok(())
+    }
+
+    fn retry_applied_remote_runtime_projection_after_ack_failure(
+        &self,
+        stopped_prompt_ids: Vec<String>,
+        ack_target: Option<(crate::agent::RemoteAgentBinding, u64)>,
+        post_ack: PostAckRemoteProjection,
+    ) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut attempt = 0_u32;
+            let mut pending = Some(post_ack);
+            loop {
+                attempt = attempt.saturating_add(1);
+                tokio::time::sleep(
+                    super::remote_prompt_claim_runtime::remote_prompt_recovery_delay(attempt),
+                )
+                .await;
+                let Some(current) = pending.as_ref() else {
+                    return;
+                };
+                let step = (|| -> Result<(), DaemonError> {
+                    let noted_stopped = if !stopped_prompt_ids.is_empty() {
+                        state.note_completions_of_stopped_runs(
+                            &current.session_id,
+                            &current.agent_id,
+                            &stopped_prompt_ids,
+                        )?
+                    } else {
+                        false
+                    };
+                    if current.outcome.accepted || noted_stopped {
+                        if let Some((binding, sequence)) = &ack_target {
+                            state.acknowledge_remote_projection(binding, *sequence)?;
+                        }
+                    }
+                    Ok(())
+                })();
+                match step {
+                    Ok(()) => {
+                        let Some(post_ack) = pending.take() else {
+                            return;
+                        };
+                        let session_id = post_ack.session_id.clone();
+                        let agent_id = post_ack.agent_id.clone();
+                        let had_dispatches = !post_ack.outcome.remote_dispatches.is_empty()
+                            || !post_ack.deferred_workflow_dispatches.is_empty();
+                        if post_ack.outcome.accepted {
+                            if let Err(error) = state
+                                .finish_applied_remote_runtime_projection(post_ack)
+                                .await
+                            {
+                                crate::logging::warn_with_fields(
+                                    "daemon.remote_prompt_dispatch",
+                                    "retried projection post-ack completion failed",
+                                    serde_json::json!({
+                                        "session_id": session_id,
+                                        "agent_id": agent_id,
+                                        "error": error.to_string(),
+                                    }),
+                                );
+                            }
+                            if !had_dispatches {
+                                let _ =
+                                    state.resume_idle_agent_trigger_queue(&session_id, &agent_id);
+                            }
+                        } else {
+                            state.spawn_deferred_workflow_remote_prompt_dispatches(
+                                post_ack.deferred_workflow_dispatches,
+                            );
+                        }
+                        return;
+                    }
+                    Err(error) if attempt == 1 || attempt.is_multiple_of(12) => {
+                        crate::logging::warn_with_fields(
+                            "daemon.remote_prompt_dispatch",
+                            "a leased turn's committed ending could not acknowledge yet; retrying",
+                            serde_json::json!({
+                                "session_id": current.session_id,
+                                "agent_id": current.agent_id,
+                                "attempt": attempt,
+                                "error": error.to_string(),
+                            }),
+                        );
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
     }
 
     pub fn apply_remote_slice_provider_auth_observation(
