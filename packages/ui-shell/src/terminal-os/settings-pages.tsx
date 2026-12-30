@@ -13,7 +13,7 @@ import { DictationSettings } from "./dictation-settings.js"
 import { sortedSettingsSubsections, type SettingsSlotContext } from "./extensions.js"
 import { Icon } from "./icon.js"
 import { KernelRows } from "./kernel-choices.js"
-import { loadSlicesWindow, openedSurface } from "./lazy-surfaces.js"
+import { openedSurface } from "./lazy-surfaces.js"
 import { LoadingMark } from "./loading-mark.js"
 import { KernelRestartButton } from "./kernel-restart-button.js"
 import type { KernelSetup, SetupKernel } from "./kernel-setup.js"
@@ -44,7 +44,7 @@ const NotificationsSettingsPage = notificationsSettingsSurface.Surface
 export function preloadSettingsSubPages(): void {
   void lockSettingsSurface.load().catch(() => { /* preload retried when Lock screen opens */ })
   void notificationsSettingsSurface.load().catch(() => { /* preload retried when Notifications opens */ })
-  void loadSlicesWindow().catch(() => { /* preload retried when Slices opens */ })
+  void import("./programs/slices-window.js").catch(() => { /* preload retried when Slices opens */ })
 }
 const { Surface: CallAgentSettings } = openedSurface("call-agent-settings.load", () => import("./programs/phone/call-agent-settings.js"), (module, props: CallAgentProps) => <module.CallAgentSettings {...props} />, () => <ChunkLoadFailed message="Call settings did not load." />)
 type PhoneSignInsProps = ComponentProps<typeof import("./phone-sign-ins.js")["PhoneSignIns"]>

@@ -69,12 +69,15 @@ test("Settings preloads settings-pages and lazy sub-pages (Notifications, Lock s
   const winSrc = readFileSync(new URL("../../src/terminal-os/settings-window.tsx", import.meta.url), "utf8")
   const pagesSrc = readFileSync(new URL("../../src/terminal-os/settings-pages.tsx", import.meta.url), "utf8")
   const accountsSrc = readFileSync(new URL("../../src/terminal-os/settings-accounts.tsx", import.meta.url), "utf8")
+  const lazySrc = readFileSync(new URL("../../src/terminal-os/lazy-surfaces.tsx", import.meta.url), "utf8")
   assert.match(winSrc, /loadSettingsPages\(\)/, "SettingsWindow preloads settings-pages on mount")
   assert.match(pagesSrc, /export function preloadSettingsSubPages/, "settings-pages exposes preloadSettingsSubPages")
   assert.match(pagesSrc, /lockSettingsSurface\.load\(\)/, "preloadSettingsSubPages warms Lock screen chunk")
   assert.match(pagesSrc, /notificationsSettingsSurface\.load\(\)/, "preloadSettingsSubPages warms Notifications chunk")
-  assert.match(pagesSrc, /loadSlicesWindow\(\)/, "preloadSettingsSubPages warms Slices chunk")
-  assert.match(accountsSrc, /if \(waiting\) return <DelayedLoadingMark \/>/, "Settings Accounts holds empty provider headers behind DelayedLoadingMark while waiting")
+  assert.match(pagesSrc, /import\("\.\/programs\/slices-window\.js"\)/, "preloadSettingsSubPages warms Slices chunk lazily")
+  assert.doesNotMatch(lazySrc, /loadSlicesWindow/, "lazy-surfaces does not add loadSlicesWindow to the first package")
+  assert.match(accountsSrc, /waiting \? <div className="settings-account settings-account-placeholder"/, "Settings Accounts keeps provider headings and placeholder rows while waiting (WT-12)")
+  assert.doesNotMatch(accountsSrc, /if \(waiting\) return <DelayedLoadingMark/, "Settings Accounts does not replace provider headings with DelayedLoadingMark")
 })
 
 test("Notification Center interaction cards use var(--touch-target) across <=700px", () => {

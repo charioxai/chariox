@@ -7,7 +7,6 @@ import { useCompact } from "./use-compact.js"
 // when the section reopens or the kernel changes and the kernel's answer replaces it in place.
 import { memo, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { AccountMenu } from "./lazy-surfaces.js"
-import { DelayedLoadingMark } from "./programs/files/delayed-loading-mark.js"
 import { reportBackgroundReadError, reportUiError } from "./ui-error.js"
 
 import {
@@ -192,7 +191,6 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
         </button>
       ))}
   </>
-  if (waiting) return <DelayedLoadingMark />
   return (
     <>
       {groups.map(provider => {
