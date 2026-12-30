@@ -920,6 +920,7 @@ mod tests {
             .parent()
             .expect("events file should have a root")
             .to_path_buf();
+        let armed = root.join("armed");
         let jump = root.join("jump");
         let saw_jump = root.join("saw-jump");
         let preload = root.join("clock.cjs");
@@ -927,9 +928,18 @@ mod tests {
             &preload,
             format!(
                 "const fs = require('node:fs'); const now = Date.now; \
-                 let jumpedChecks = 0, noted = false; \
+                 let postEventCalls = 0, jumpedChecks = 0, noted = false; \
                  Date.now = () => {{ \
-                   if (!fs.existsSync({:?})) return now(); \
+                   let eventWritten = false; \
+                   try {{ eventWritten = fs.statSync({:?}).size > 0; }} catch {{}} \
+                   if (eventWritten) {{ \
+                     postEventCalls += 1; \
+                     if (postEventCalls === 1) {{ \
+                       fs.writeFileSync({:?}, '1'); \
+                       return now(); \
+                     }} \
+                   }} \
+                   if (!eventWritten || !fs.existsSync({:?})) return now(); \
                    jumpedChecks += 1; \
                    if (jumpedChecks >= 2 && !noted) {{ \
                      noted = true; \
@@ -937,6 +947,8 @@ mod tests {
                    }} \
                    return now() + 86400000; \
                  }};",
+                native.events_file.to_string_lossy(),
+                armed.to_string_lossy(),
                 jump.to_string_lossy(),
                 saw_jump.to_string_lossy(),
             ),
@@ -993,6 +1005,14 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
+        let arm_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !armed.exists() {
+            assert!(
+                std::time::Instant::now() < arm_deadline,
+                "the hook never reached its permission wait"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         fs::write(&jump, "").expect("clock jump should write");
         (native, child, request_id, saw_jump)
     }

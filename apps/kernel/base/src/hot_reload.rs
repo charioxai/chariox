@@ -1770,6 +1770,18 @@ impl PreparedForTests {
             .handover
             .inherited_fds()
     }
+
+    /// The shell PIDs of the handed-over terminals.
+    pub fn terminal_pids(&self) -> Vec<u32> {
+        lock(&PREPARED)
+            .as_ref()
+            .expect("a prepared swap")
+            .handover
+            .terminals
+            .iter()
+            .map(TerminalHandover::pid)
+            .collect()
+    }
 }
 
 /// The next program, started in process from the handover this swap prepared: the leases,

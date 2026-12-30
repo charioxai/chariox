@@ -267,23 +267,24 @@ fn restore(
     service.restore_job(handover, buffer).unwrap();
 }
 
-/// After a reload the job's leader exits, and a member of its group still
-/// holds its output: here (no run of its own) nothing ended the member. The
-/// job's output still ends after the grace and names it.
+/// Order (a): the job's leader ends before the process-resource watch ever
+/// looks at its processes (here the leader exited with SIGKILL before
+/// restore, since `ProcessDomain::watch` starts its sampler thread before
+/// `restore_job` returns). Without a run of its own nothing ends the group
+/// member, so the job still ends with its own outcome after the grace and
+/// names the member.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_reloaded_job_ends_although_a_member_of_its_group_holds_its_output() {
     let directory = super::queue_tests::TempDir::new();
     let service = RoomExecService::default();
-    let (leader, member) = reloaded(
+    let (_leader, member) = reloaded(
         &service,
         directory.path(),
         "reloaded-member",
-        "sleep 300 & echo $!; wait",
-        false,
+        "sleep 300 & echo $!; kill -9 $$",
+        true,
     );
-    // SAFETY: the positive PID of the test's own child; never a group.
-    unsafe { libc::kill(leader as i32, libc::SIGKILL) };
     let ended = stopped(&service, "reloaded-member").await;
     // SAFETY: the positive PID the test's own command printed; never a group.
     unsafe { libc::kill(member as i32, libc::SIGKILL) };
@@ -297,6 +298,67 @@ async fn a_reloaded_job_ends_although_a_member_of_its_group_holds_its_output() {
         "the holder must be named: {stderr}"
     );
     service.close("room", "reloaded-member").unwrap();
+}
+
+/// Order (b): after a reload, the process-resource watch has observed the
+/// group member before the leader ends. When the leader ends, dropping the
+/// adopted `ProcessDomain` terminates the observed member with the run, so
+/// the job ends at once with its own outcome and names no holder.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_reloaded_job_ends_its_observed_group_member_and_finishes_at_once() {
+    let directory = super::queue_tests::TempDir::new();
+    let service = RoomExecService::default();
+    let (leader, member) = reloaded(
+        &service,
+        directory.path(),
+        "reloaded-member-seen",
+        "sleep 300 & echo $!; wait",
+        false,
+    );
+    let seen_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !crate::runtime::process_resources::samples_for_key("reload-reloaded-member-seen")
+        .iter()
+        .any(|sample| sample.pid == member)
+    {
+        assert!(
+            std::time::Instant::now() < seen_deadline,
+            "the process-resource watch never observed group member {member}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // SAFETY: the positive PID of the test's own child; never a group.
+    unsafe { libc::kill(leader as i32, libc::SIGKILL) };
+    let ended = stopped(&service, "reloaded-member-seen").await;
+    let member_gone_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut member_gone = false;
+    while std::time::Instant::now() < member_gone_deadline {
+        let gone = match std::fs::read_to_string(format!("/proc/{member}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat
+                .rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with("Z ")),
+        };
+        if gone {
+            member_gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // SAFETY: fallback cleanup of the positive PID the test's own command printed.
+    unsafe { libc::kill(member as i32, libc::SIGKILL) };
+    let (stderr, outcome) =
+        ended.expect("the reloaded job must end with its observed group member");
+    assert_eq!(outcome, ExecOutcome::Signaled { signal: 9 });
+    assert!(
+        member_gone,
+        "the observed group member {member} must end with the run"
+    );
+    assert!(
+        !stderr.contains("held open by"),
+        "an ended member must not be named as holding output open: {stderr}"
+    );
+    service.close("room", "reloaded-member-seen").unwrap();
 }
 
 /// A pipe no child of another test inherits (close-on-exec): a child spawned

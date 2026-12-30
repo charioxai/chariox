@@ -789,7 +789,7 @@ async fn a_hot_reload_keeps_the_stopped_kernel_and_its_terminals_until_exec() {
     let service = service(root.path());
     open(&service, root.path());
     let prepared = crate::hot_reload::PreparedForTests::with_terminals(&service);
-    let shell = unsafe { libc::tcgetpgrp(prepared.inherited_fds()[0]) };
+    let shell = prepared.terminal_pids()[0] as libc::pid_t;
     assert!(shell > 1, "the terminal has no shell");
     let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // The kernel's run returns before main's `finish` replaces the program.
