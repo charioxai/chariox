@@ -6,8 +6,10 @@
 // attributes travel instead of a computed-style dump. Page code never sees
 // this object; raw mutation records, URLs and unsanitized values stay here.
 import { nativeFontRequirements, nativeAbsentFonts } from './kernel-browser-mirror2-fonts.mjs';
-// `imageSetSpans` is in scope for both functions there, as it is in this module.
-export const mirror2ObserverExpression = () => `(imageSetSpans => (${installMirror2.toString()})(${sanitizeMirrorCss.toString()},${nativeFontRequirements.toString()},${nativeAbsentFonts.toString()},${densityMediaBlocks.toString()}))(${imageSetSpans.toString()})`;
+// Single same-document fragment-ID character class shared with `packages/ui-shell/src/kernel/browser-mirror2-security.ts` (parity test enforced).
+export const MIRROR2_FRAGMENT_BODY = '[\\p{L}\\p{N}_:.-]';
+// `imageSetSpans` and `MIRROR2_FRAGMENT_BODY` are in scope for both functions there, as they are in this module.
+export const mirror2ObserverExpression = () => `((imageSetSpans, MIRROR2_FRAGMENT_BODY) => (${installMirror2.toString()})(${sanitizeMirrorCss.toString()},${nativeFontRequirements.toString()},${nativeAbsentFonts.toString()},${densityMediaBlocks.toString()}))(${imageSetSpans.toString()},${JSON.stringify(MIRROR2_FRAGMENT_BODY)})`;
 
 // Extract `@media` blocks that test device-pixel-ratio/resolution and contain mirrored `url("mr:r...")`
 // image references, stripping `@font-face` and non-URL rules. Shared verbatim between kernel cross-origin
@@ -419,11 +421,12 @@ export function sanitizeMirrorCss(text, base, resource) {
     };
   };
   const urls = /url\(/i.test(out), fontFaces = urls ? fontFaceBlocks(out).map(({ start, end, body }) => [start, end, fontFaceDescriptor(body)]) : [];
+  const fragReq = urls ? new RegExp(`^#${MIRROR2_FRAGMENT_BODY}+$`, 'u') : null;
   const unescape = value => value.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|([\s\S]))/g, (_, hex, char) => hex ? String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff) || 0xfffd) : char);
   if (urls) out = out.replace(/url\(\s*(?:"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'|((?:[^)\s"'\\]|\\[0-9a-fA-F]{1,6}\s?|\\[^\n])*))\s*\)/gi, (_, double, single, bare, at) => {
     const value = unescape(double ?? single ?? bare ?? '');
     if (!value) return 'none';
-    if (value.startsWith('#')) return `url("#${value.slice(1).replace(/[^\w-]/g, '')}")`;
+    if (value.startsWith('#')) return !/javascript:/i.test(value) && fragReq.test(value) ? `url("#${value.slice(1)}")` : 'none';
     const fontFace = fontFaces.find(([start, end]) => at >= start && at < end);
     const key = fontFace ? resource(value, base, 'font', fontFace[2]) : resource(value, base, 'image');
     return key ? `url("mr:${key}")` : 'none';
@@ -524,7 +527,7 @@ export function sanitizeMirrorCss(text, base, resource) {
   }
   // Residual spellings the rewrites cannot parse (an unterminated url( inside a
   // string, a bare @import) are neutralized; the client refuses any that remain.
-  if (/url\s*\(|@import/i.test(out)) out = out.replace(/url(\s*)\((?!"(?:mr:r[0-9]{1,9}|#[\w-]*)"\))/gi, 'urlx$1(').replace(/@import/gi, '@x-import');
+  if (/url\s*\(|@import/i.test(out)) out = out.replace(new RegExp(`url(\\s*)\\((?!"(?:mr:r[0-9]{1,9}|#${MIRROR2_FRAGMENT_BODY}*)"\\))`, 'giu'), 'urlx$1(').replace(/@import/gi, '@x-import');
   return out;
 }
 
@@ -599,6 +602,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const RENDERED = new Set('class id style title lang dir hidden tabindex role alt for placeholder width height colspan rowspan span type value checked selected disabled readonly multiple open start reversed size rows cols wrap label popover inert contenteditable slot part exportparts href align valign bgcolor border cellpadding cellspacing color face nowrap hspace vspace clear noshade frame rules text link vlink alink compact abbr scope summary datetime cite min max low high optimum media headers'.split(' '));
     const INPUT_TYPES = new Set('text search email url number tel checkbox radio range button submit reset date time datetime-local month week color hidden file image'.split(' '));
     const denied = lower => DENY_ATTR.has(lower) || lower.startsWith('on') || !RENDERED.has(lower) && !lower.startsWith('aria-') && /csrf|xsrf|token|nonce|secret|passw/.test(lower);
+    const fragReq = new RegExp(`^#${MIRROR2_FRAGMENT_BODY}+$`, 'u');
+    const fragOpt = new RegExp(`^#${MIRROR2_FRAGMENT_BODY}*$`, 'u');
+    const attrFragUrl = new RegExp(`^\\s*url\\(\\s*(?:"(#${MIRROR2_FRAGMENT_BODY}+)"|'(#${MIRROR2_FRAGMENT_BODY}+)'|(#${MIRROR2_FRAGMENT_BODY}+))\\s*\\)\\s*$`, 'u');
+    const isFragment = (value, allowEmpty = false) => typeof value === 'string' && !/javascript:/i.test(value) && (allowEmpty ? fragOpt : fragReq).test(value);
+    const isAttrFragmentUrl = value => typeof value === 'string' && !/javascript:/i.test(value) && attrFragUrl.test(value);
     // Owner rule (MP-11, 2026-10-09/11): mask only the fields the kernel filled from the Vault, only while
     // they are plain text fields (a password field shows dots; its value never leaves) and only while they
     // hold the fill (fills). No page-text, attribute or CSS value scanning.
@@ -1781,15 +1789,15 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (lower === 'value' && html && node.localName === 'input' && (node.type === 'password' || node.type === 'hidden')) continue;
         // Presentation attributes may reference paint servers by fragment only; `class` is a selector token list
         // (never fetched by the browser) and commonly carries Tailwind arbitrary `url(...)` utility classes.
-        if (lower !== 'class' && /url\s*\(/i.test(value) && !/^\s*url\(\s*["']?#[\w-]+["']?\s*\)\s*$/.test(value)) continue;
+        if (lower !== 'class' && /url\s*\(/i.test(value) && !isAttrFragmentUrl(value)) continue;
         if (/javascript:/i.test(value)) continue;
         attrs[name] = value;
       }
       const href = node.getAttribute('href') ?? node.getAttribute('xlink:href');
       if (href !== null) {
-        if (!html && href.startsWith('#') && /^#[\w-]*$/.test(href)) attrs.href = href;
+        if (!html && isFragment(href, true)) attrs.href = href;
         // An external sprite (protocol 501): the fragment travels; the file is a sanitized resource (`res`).
-        else if (!html && node.localName === 'use' && spriteKey(node) && /^#[\w-]+$/.test(href.slice(href.indexOf('#')))) attrs.href = href.slice(href.indexOf('#'));
+        else if (!html && node.localName === 'use' && spriteKey(node) && isFragment(href.slice(href.indexOf('#')))) attrs.href = href.slice(href.indexOf('#'));
         // `#` keeps :link and never navigates. Protocol 629: a link the kernel saw visited from this origin is sent as
         // `""` instead, which the viewer draws :visited (its own document's URL).
         else if (html && ['a', 'area'].includes(node.localName)) attrs.href = visitedLinks?.has(node.href) ? '' : '#';
@@ -4593,9 +4601,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         for (const { name, value } of from.attributes) {
           const lower = name.toLowerCase();
           if (lower === 'xmlns' || (!/^[a-zA-Z_][-a-zA-Z0-9_.]*$/.test(name) && lower !== 'xlink:href') || value.length > 65536 || lower.startsWith('on') || /javascript:/i.test(value)) continue;
-          if (lower === 'href' || lower === 'xlink:href') { if (/^#[\w-]+$/.test(value)) to.setAttribute('href', value); continue; }
+          if (lower === 'href' || lower === 'xlink:href') { if (isFragment(value)) to.setAttribute('href', value); continue; }
           if (lower === 'style') { to.setAttribute('style', sanitizeMirrorCss(value, location.href, () => null)); continue; }
-          if (DENY_ATTR.has(lower) || /url\s*\(/i.test(value) && !/^\s*url\(\s*["']?#[\w-]+["']?\s*\)\s*$/.test(value)) continue;
+          if (DENY_ATTR.has(lower) || /url\s*\(/i.test(value) && !isAttrFragmentUrl(value)) continue;
           to.setAttribute(name, value);
         }
       };

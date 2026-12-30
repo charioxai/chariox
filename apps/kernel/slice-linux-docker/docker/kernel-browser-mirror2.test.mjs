@@ -5950,7 +5950,7 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
 
 test('Row 1320: font stacks re-scan timer keeps armed long poll parked when absent fonts are unchanged and wakes when absent fonts change', async () => {
   const vm = await import('node:vm');
-  const { installMirror2 } = await import('./kernel-browser-mirror2-observer.mjs');
+  const { installMirror2, MIRROR2_FRAGMENT_BODY } = await import('./kernel-browser-mirror2-observer.mjs');
   const observers = [], timers = [];
   let now = 1000;
   let currentAbsent = [];
@@ -5994,6 +5994,7 @@ test('Row 1320: font stacks re-scan timer keeps armed long poll parked when abse
     clearTimeout: id => { const t = timers.find(x => x.id === id); if (t) t.cleared = true; },
   };
   win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  win.MIRROR2_FRAGMENT_BODY = MIRROR2_FRAGMENT_BODY;
   const runObserver = `(${installMirror2.toString()})(css => css, () => [], () => __getAbsent(), () => [])`;
   win.__getAbsent = () => [...currentAbsent];
   vm.runInNewContext(runObserver, win);
@@ -8489,7 +8490,7 @@ test('stale pipelined credits after byte_budget fallback wait for mirror_close i
 
 test('v7 review r2 P2-2: reprioritize() skips non-element root document walk after readyState loading->interactive transition', async () => {
   const vm = await import('node:vm');
-  const { installMirror2 } = await import('./kernel-browser-mirror2-observer.mjs');
+  const { installMirror2, MIRROR2_FRAGMENT_BODY } = await import('./kernel-browser-mirror2-observer.mjs');
   class FakeMutationObserver { observe() {} disconnect() {} }
   class FakePerformanceObserver { observe() {} disconnect() {} }
   const docListeners = new Map();
@@ -8555,6 +8556,7 @@ test('v7 review r2 P2-2: reprioritize() skips non-element root document walk aft
     setTimeout: () => 1, clearTimeout() {},
   };
   win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  win.MIRROR2_FRAGMENT_BODY = MIRROR2_FRAGMENT_BODY;
   const runObserver = `(${installMirror2.toString()})(css => css, () => [], () => [], () => [])`;
   vm.runInNewContext(runObserver, win);
   const obs = win.__charioxMirror2.get('s-r2-p2-2');
