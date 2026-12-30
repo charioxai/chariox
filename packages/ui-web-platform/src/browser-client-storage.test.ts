@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { loadSettingsSection, saveSettingsSection, shellStateStorageKey } from "@chariox/terminal-os-model"
-import { clientStorageChoiceKey, holdUnsentPrompt, readPromptDraft, readUnacceptedPrompt, releaseUnsentPrompt, savePromptDraft } from "@chariox/terminal-domain"
+import { clientStorageChoiceKey, holdUnsentPrompt, recoverUnsentPrompts, readPromptDraft, readUnacceptedPrompt, releaseUnsentPrompt, savePromptDraft } from "@chariox/terminal-domain"
 
 import { browserClientStorage } from "./browser-client-storage.js"
 
@@ -228,4 +228,36 @@ test("row 2991: replacing an inherited draft cannot consume the idle page's copy
   assert.deepEqual(read(next).split("\n\n").sort(), ["first unsent", "independent text"])
   assert.ok(savePromptDraft(next, "person", "agent", { text: "rewritten", attachments: [] }).saved)
   assert.equal(read(page()), "rewritten")
+})
+
+test("row 2991: accepting a send after a second page read its hold clears every copy, also after restart", () => {
+  const local = memoryStorage(), firstTab = memoryStorage(), secondTab = memoryStorage()
+  const page = (tab = memoryStorage()) => browserClientStorage(() => local, () => tab)
+  const a = page(firstTab), b = page(secondTab)
+  const entry = { draftId: "target", sendId: "outgoing", draft: { text: "accepted", attachments: [] } }
+  assert.ok(holdUnsentPrompt(a, "person", entry).saved)
+  assert.equal(readPromptDraft(b, "person", "target").text, "")
+  assert.ok(savePromptDraft(b, "person", "target", { text: "keep me", attachments: [] }).saved)
+  assert.ok(savePromptDraft(a, "person", "target", { text: "still typing", attachments: [] }).saved)
+  assert.ok(releaseUnsentPrompt(a, "person", entry.sendId).saved)
+  assert.deepEqual(readUnacceptedPrompt(page(), "person", "target").text.split("\n\n").sort(), ["keep me", "still typing"])
+  const rebooted = page(secondTab)
+  assert.deepEqual(recoverUnsentPrompts(rebooted, "person"), [])
+  assert.equal(readPromptDraft(rebooted, "person", "target").text, "keep me")
+  assert.equal(readPromptDraft(page(firstTab), "person", "target").text, "still typing")
+})
+
+test("row 2991: settlement from a different page leaves the other send and both pages' later edits intact", () => {
+  const local = memoryStorage(), page = () => browserClientStorage(() => local, memoryStorage)
+  const a = page(), b = page()
+  const entry = (text: string) => ({ draftId: "target", sendId: text, draft: { text, attachments: [] } })
+  readPromptDraft(b, "person", "target")
+  assert.ok(holdUnsentPrompt(a, "person", entry("first")).saved)
+  assert.ok(holdUnsentPrompt(b, "person", entry("second")).saved)
+  assert.ok(savePromptDraft(a, "person", "target", entry("new one").draft).saved)
+  assert.ok(savePromptDraft(b, "person", "target", entry("new two").draft).saved)
+  assert.ok(releaseUnsentPrompt(b, "person", "first").saved)
+  assert.deepEqual(readUnacceptedPrompt(page(), "person", "target").text.split("\n\n").sort(), ["new one", "new two", "second"])
+  assert.equal(readPromptDraft(a, "person", "target").text, "new one")
+  assert.equal(readPromptDraft(b, "person", "target").text, "new two")
 })
