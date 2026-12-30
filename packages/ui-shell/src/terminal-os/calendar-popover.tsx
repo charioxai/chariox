@@ -6,6 +6,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "rea
 import { createPortal } from "react-dom"
 import { clockTime } from "@chariox/terminal-domain"
 import { Icon } from "./icon.js"
+import { loaderDelayMs } from "./programs/files/delayed-loading-mark.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
@@ -103,6 +104,13 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
   }, [year, month])
   const [retry, setRetry] = useState(0)
   const [result, setResult] = useState<{ start: number; events: readonly CalendarEvent[] | null }>()
+  const [lateLoad, setLateLoad] = useState(false)
+  const loadingEvents = result?.start !== startMs
+  useEffect(() => {
+    if (!loadingEvents) { setLateLoad(false); return }
+    const timer = setTimeout(() => setLateLoad(true), loaderDelayMs)
+    return () => clearTimeout(timer)
+  }, [loadingEvents, startMs])
   useEffect(() => {
     let active = true
     setResult(undefined)
@@ -151,7 +159,7 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
               <NavRowButton className="nav-row-compact" onClick={() => setPicked(null)}>Today</NavRowButton>
             </div>}
           </div>
-          {result?.start !== startMs ? <div className="agent-option-row">Loading events…</div>
+          {loadingEvents ? (lateLoad ? <div className="agent-option-row">Loading events…</div> : null)
             : result.events ? <Agenda events={result.events} date={date} />
             : <div className="nav-row-primary">Events unavailable
               <NavRowButton className="nav-row-compact" onClick={() => setRetry(value => value + 1)}>Try again</NavRowButton>

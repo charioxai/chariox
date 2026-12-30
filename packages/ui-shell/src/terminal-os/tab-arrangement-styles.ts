@@ -51,4 +51,7 @@ export const tabArrangementStyles = `
 .terminal-os .arrangement-tray .arrangement-window { height: calc(var(--density-row) * 2 - var(--density-pad-block) / 2); }
 .terminal-os .arrangement-tray-empty { align-self: center; color: var(--muted); }
 .terminal-os .arrangement-footer { display: flex; justify-content: flex-end; gap: calc(var(--density-pad-block) * 1.5); padding: var(--density-pad-inline); border-top: var(--rule); background: var(--chrome); }
+@media (max-width: 700px) {
+  .terminal-os .tab-arrangement-popover :is(.arrangement-preset, button) { height: auto; min-height: var(--touch-target); }
+}
 `
