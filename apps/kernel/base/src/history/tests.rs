@@ -1743,3 +1743,62 @@ fn row2615_room_history_keeps_first_message_after_growth_and_reopen() {
     assert!(entries.first().unwrap().text.starts_with("message 1 "));
     assert_eq!(entries.len(), 24);
 }
+
+#[test]
+fn row2615_older_page_seeks_to_the_cursor_without_visiting_newer_turns() {
+    let config = DaemonConfig::for_tests();
+    let store = OperationalHistoryStore::open(config.operational_history_path()).unwrap();
+    let prompt = SessionHistoryEntry::user_prompt("room", "attachment", "agent", "question");
+    let reply = SessionHistoryEntry::provider_output(
+        "room",
+        "run",
+        Some("agent"),
+        TerminalOutputKind::ProviderOutput,
+        None,
+        "answer",
+    );
+    let batch = (0..2100)
+        .flat_map(|_| {
+            [
+                (&prompt, HistoryEventTurnContext::default()),
+                (&reply, HistoryEventTurnContext::default()),
+            ]
+        })
+        .collect();
+    store.append_transcripts(batch).unwrap();
+
+    // Count SQLite work on every reader, since consecutive requests rotate through the pool.
+    let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for reader in store.read_connections.iter() {
+        let steps = Arc::clone(&steps);
+        reader
+            .lock()
+            .unwrap()
+            .progress_handler(
+                1,
+                Some(move || {
+                    steps.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+    }
+    let page = |depth: u64| {
+        let before = 2 * (2100 - depth) + 1;
+        steps.store(0, Ordering::Relaxed);
+        let rows = store
+            .load_latest_user_prompt_events("room", "agent", Some(before), 4)
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.first().unwrap().sequence, before - 8);
+        assert_eq!(rows.last().unwrap().sequence, before - 2);
+        steps.load(Ordering::Relaxed)
+    };
+    let shallow = page(40);
+    let deep = page(2000);
+    assert!(shallow > 0);
+    assert_eq!(
+        deep, shallow,
+        "cursor lookup work must be independent of depth"
+    );
+}

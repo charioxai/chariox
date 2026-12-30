@@ -16,6 +16,7 @@ use crate::provider::{
 };
 use crate::session::PromptOrigin;
 
+pub mod budget;
 pub mod delta;
 pub mod peek;
 pub mod prefetch;
@@ -66,7 +67,7 @@ pub async fn execute_scoped_session_history_outline_request(
             .clamp(1, MAX_LATEST_PROMPT_COUNT);
         let mut agents = Vec::new();
         for agent_id in agent_ids {
-            let mut agent = load_scoped_agent_outline(
+            let agent = load_scoped_agent_outline(
                 &operational_history,
                 &request.session_id,
                 &agent_id,
@@ -74,11 +75,31 @@ pub async fn execute_scoped_session_history_outline_request(
                 request.cursor.as_ref().map(|cursor| cursor.before_sequence),
                 agent_imports.get(&agent_id),
             )?;
-            if request.cursor.is_none() {
-                if let Some(cursors) = &request.after_sequence {
+            agents.push(agent);
+        }
+        let mut notices = if request.cursor.is_none() {
+            load_turnless_room_notices(&operational_history, &request.session_id)?
+        } else {
+            Vec::new()
+        };
+        // Fit the outline itself under the reply budget before computing delta cursors
+        // or prefetching blobs, so delta bases match the trimmed wire shape and
+        // prefetch only uses whatever headroom remains.
+        let envelope_reserve = agents.len().saturating_mul(256);
+        budget::fit_outline_to_budget(
+            &mut agents,
+            &mut notices,
+            budget::OUTLINE_REPLY_BUDGET_BYTES.saturating_sub(envelope_reserve),
+            None,
+            false,
+        )?;
+        if request.cursor.is_none() {
+            if let Some(cursors) = &request.after_sequence {
+                for agent in &mut agents {
+                    let agent_id = agent.agent_id.clone();
                     delta::apply(
                         &request.session_id,
-                        &mut agent,
+                        agent,
                         if request.include_prefetched_content {
                             None
                         } else {
@@ -87,21 +108,18 @@ pub async fn execute_scoped_session_history_outline_request(
                     )?;
                 }
             }
-            agents.push(agent);
         }
         if request.include_prefetched_content {
+            let used_bytes = budget::outline_response_byte_len(&agents, &notices)?;
+            let prefetch_budget = budget::OUTLINE_REPLY_BUDGET_BYTES.saturating_sub(used_bytes);
             prefetch::prefetch_outline_blobs(
                 &operational_history,
                 &request.session_id,
                 &mut agents,
                 &agent_imports,
+                prefetch_budget,
             )?;
         }
-        let notices = if request.cursor.is_none() {
-            load_turnless_room_notices(&operational_history, &request.session_id)?
-        } else {
-            Vec::new()
-        };
         Ok(LocalDaemonResponse::SessionHistoryOutline { agents, notices })
     })
     .await
@@ -305,10 +323,22 @@ fn load_scoped_agent_outline(
             next_cursor: None,
         });
     }
+    let is_split_continuation = match before_sequence {
+        Some(before) => operational_history
+            .load_first_agent_event_from(session_id, agent_id, before)?
+            .is_some_and(|event| {
+                event_belongs_to_external_import(agent_import, &event)
+                    && !event_starts_visible_outline_turn(&event)
+            }),
+        None => false,
+    };
     let mut turns = Vec::new();
     let mut seen_turn_ids = BTreeSet::new();
     for (index, prompt) in prompts.iter().enumerate() {
-        let has_newer_prompt = prompts.get(index + 1).is_some() || before_sequence.is_some();
+        let is_newest_prompt = index + 1 == prompts.len();
+        let turn_is_split_continuation = is_newest_prompt && is_split_continuation;
+        let has_newer_prompt =
+            !is_newest_prompt || (before_sequence.is_some() && !is_split_continuation);
         let sequence_end = prompts
             .get(index + 1)
             .map(|event| event.sequence.saturating_sub(1))
@@ -387,6 +417,7 @@ fn load_scoped_agent_outline(
             &lifecycle_events,
             suppress_external_observed,
             has_newer_prompt,
+            turn_is_split_continuation,
         ) {
             ensure_unique_outline_turn_id(&mut turn, &mut seen_turn_ids);
             turns.push(turn);
@@ -859,22 +890,42 @@ fn outline_inline_entry_groups<'a>(
         .collect()
 }
 
+fn event_starts_visible_outline_turn(event: &HistoryEvent) -> bool {
+    event.kind == HistoryEventKind::UserPrompt
+        && !projection::is_steering_prompt_event(event)
+        && !event.is_completion_check_turn()
+        && (!event.is_internal_prompt_echo()
+            || event
+                .prompt_id
+                .as_deref()
+                .is_some_and(crate::session::is_agent_inbox_prompt_id)
+            || event
+                .prompt_id
+                .as_deref()
+                .is_some_and(crate::session::is_usage_resume_prompt_id))
+        && !external_observed_tool_call_prompt(event)
+        && !external_recovery_envelope_prompt(event)
+}
+
 #[cfg(test)]
 fn outline_turn_from_events(
     prompt: &HistoryEvent,
     events: Vec<HistoryEvent>,
     has_newer_prompt: bool,
 ) -> Option<SessionHistoryOutlineTurn> {
-    outline_turn_from_events_with_lifecycle(prompt, &events, false, has_newer_prompt)
+    outline_turn_from_events_with_lifecycle(prompt, &events, false, has_newer_prompt, false)
 }
 
 /// `lifecycle_events` settle the turn; a Chariox prompt's turn shows them without what an
 /// external observer recorded of the same reply (`suppress_external_observed`).
+/// When `is_split_continuation` is true, newer rows of the same turn were already returned
+/// in an earlier page, so no intermediate `ProviderOutput` in this piece is promoted to `summary`.
 fn outline_turn_from_events_with_lifecycle(
     prompt: &HistoryEvent,
     lifecycle_events: &[HistoryEvent],
     suppress_external_observed: bool,
     has_newer_prompt: bool,
+    is_split_continuation: bool,
 ) -> Option<SessionHistoryOutlineTurn> {
     let events = lifecycle_events
         .iter()
@@ -932,12 +983,15 @@ fn outline_turn_from_events_with_lifecycle(
         outline_turn_completed_at_ms(prompt, lifecycle_events, prompt_origin, has_newer_prompt);
     let lifecycle = outline_turn_lifecycle(completed_at_ms, lifecycle_events);
     let outcome = outline_turn_outcome(lifecycle, lifecycle_events);
-    let summary_index = events
-        .iter()
-        .rposition(|event| event.kind == HistoryEventKind::ProviderOutput && has_content(event));
-    let summary_events = summary_index
-        .map(|index| trailing_provider_output_group(&events, index))
-        .unwrap_or_default();
+    let summary_events = if is_split_continuation {
+        Vec::new()
+    } else {
+        events
+            .iter()
+            .rposition(|event| event.kind == HistoryEventKind::ProviderOutput && has_content(event))
+            .map(|index| trailing_provider_output_group(&events, index))
+            .unwrap_or_default()
+    };
     let summary_sequences = summary_events
         .iter()
         .map(|event| event.sequence)

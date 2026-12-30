@@ -74,7 +74,8 @@ impl CommandRouter {
         else {
             unreachable!()
         };
-        let agent_ids = initial_view_agent_ids(selected, request.preferred_agent_id.as_deref());
+        let preferred_agent_id = request.preferred_agent_id.clone();
+        let agent_ids = initial_view_agent_ids(selected, preferred_agent_id.as_deref());
         let mut history = match self
             .session_view_component(
                 command,
@@ -114,6 +115,28 @@ impl CommandRouter {
                     .any(|agent| agent.id() == outline.agent_id)
             });
         }
+        // Fit the combined `SessionViewAttached` payload (attachment + state + history)
+        // under the relay reply ceiling so Rooms with several agents or a long state
+        // still open cleanly without raising the relay ceiling.
+        let view_budget =
+            chariox_kernel_state::runtime::history_requests::session_outline::budget::ATTACH_VIEW_REPLY_BUDGET_BYTES;
+        let state_and_attachment_bytes =
+            chariox_kernel_state::runtime::history_requests::session_outline::budget::json_byte_len(
+                &attachment,
+            )?
+            .saturating_add(
+                chariox_kernel_state::runtime::history_requests::session_outline::budget::json_byte_len(
+                    &state,
+                )?,
+            )
+            .saturating_add(128);
+        let history_budget = view_budget.saturating_sub(state_and_attachment_bytes);
+        chariox_kernel_state::runtime::history_requests::session_outline::budget::fit_outline_response_to_budget(
+            &mut history,
+            history_budget,
+            preferred_agent_id.as_deref(),
+            true,
+        )?;
         // If delivery fails, the client cannot watch or detach the attachment.
         // Start its lease before handing the reply to the transport.
         self.renew_terminal_attachment_lease(

@@ -56,7 +56,7 @@ fn event_projects_as_outline_blob(event: &HistoryEvent) -> bool {
     )
 }
 
-fn is_steering_prompt_event(event: &HistoryEvent) -> bool {
+pub(super) fn is_steering_prompt_event(event: &HistoryEvent) -> bool {
     event.kind == HistoryEventKind::UserPrompt
         && event
             .metadata

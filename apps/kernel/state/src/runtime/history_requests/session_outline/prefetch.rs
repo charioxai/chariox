@@ -2,17 +2,23 @@
 use super::*;
 use crate::local::SessionHistoryOutlineBlob;
 
-const MAX_PREFETCH_BYTES: usize = 1024 * 1024;
+const PREFETCH_AGENT_FRAMING_BYTES: usize = 32;
 
 pub fn prefetch_outline_blobs(
     store: &OperationalHistoryStore,
     session_id: &str,
     agents: &mut [SessionHistoryOutlineAgent],
     imports: &BTreeMap<String, ExternalProviderImportMetadata>,
+    max_bytes: usize,
 ) -> Result<(), DaemonError> {
-    let mut remaining_bytes = MAX_PREFETCH_BYTES;
+    let mut remaining_bytes =
+        max_bytes.saturating_sub(agents.len().saturating_mul(PREFETCH_AGENT_FRAMING_BYTES));
     for agent in agents {
-        let blobs = selected_blobs(agent);
+        let blobs = if remaining_bytes == 0 {
+            Vec::new()
+        } else {
+            selected_blobs(agent, remaining_bytes)
+        };
         let mut pages = Vec::new();
         // One indexed read per agent, using the outline's exact ranges.
         if let (Some(start), Some(end)) = (
@@ -48,12 +54,7 @@ pub fn prefetch_outline_blobs(
                         entries,
                     ),
                 };
-                let size = serde_json::to_vec(&page)
-                    .map_err(|error| DaemonError::LocalTransport {
-                        operation: "encode prefetched history blob",
-                        message: error.to_string(),
-                    })?
-                    .len();
+                let size = budget::json_byte_len(&page)?.saturating_add(1);
                 if size <= remaining_bytes {
                     remaining_bytes -= size;
                     pages.push(page);
@@ -66,10 +67,23 @@ pub fn prefetch_outline_blobs(
     Ok(())
 }
 
-fn selected_blobs(agent: &SessionHistoryOutlineAgent) -> Vec<&SessionHistoryOutlineBlob> {
+fn selected_blobs(
+    agent: &SessionHistoryOutlineAgent,
+    mut remaining_bytes: usize,
+) -> Vec<&SessionHistoryOutlineBlob> {
     let mut selected = Vec::new();
     let mut ids = BTreeSet::new();
     for (index, turn) in agent.turns.iter().rev().enumerate() {
+        // A character needs at least one byte on the wire. The read spans
+        // the selected turns, so crossing a turn with an oversized answer
+        // would still load it even if we omitted that answer from the reply.
+        if turn
+            .blobs
+            .iter()
+            .any(|blob| blob.total_chars > remaining_bytes)
+        {
+            break;
+        }
         for blob in &turn.blobs {
             let latest_detail = index == 0
                 && (blob.kind != crate::history::SessionHistoryEntryKind::UserPrompt
@@ -79,6 +93,10 @@ fn selected_blobs(agent: &SessionHistoryOutlineAgent) -> Vec<&SessionHistoryOutl
                 || blob.steering)
                 && ids.insert(&blob.blob_id)
             {
+                let Some(left) = remaining_bytes.checked_sub(blob.total_chars) else {
+                    return selected;
+                };
+                remaining_bytes = left;
                 selected.push(blob);
                 if selected.len() == MAX_BLOB_CONTENTS_PER_REQUEST {
                     return selected;
