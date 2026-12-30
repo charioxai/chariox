@@ -3,7 +3,7 @@
 //! client or an agent only names the two ends. The kernel's own state and Vault are never part
 //! of it.
 mod watch;
-pub use watch::{FileWatch, FileWatchBatch, MAX_FILE_WATCH_PATHS};
+pub use watch::{FileWatch, MAX_FILE_WATCH_PATHS};
 mod jobs;
 mod place;
 mod records;

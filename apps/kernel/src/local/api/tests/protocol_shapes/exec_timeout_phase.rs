@@ -9,7 +9,7 @@ fn exec_timeout_phase_protocol_shape() {
     let bytes = include_bytes!("exec-timeout-phase-1041.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "77da73547b2302e60b0c99d6727ee393ac52f2abb6b985056de9c909d60b1f44"
+        "86ad0929b29caef3f07f1baff730112b4d7f92110561906a45d296d655119751"
     );
     let fixture: Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

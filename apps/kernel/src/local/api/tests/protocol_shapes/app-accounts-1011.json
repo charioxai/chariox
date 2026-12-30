@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1146,
+  "local_protocol": 1124,
   "requests": [
     {
       "GrantAppAccount": {

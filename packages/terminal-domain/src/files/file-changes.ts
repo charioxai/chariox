@@ -72,54 +72,22 @@ export class FileChanges {
         if (this.paths.size > 0) this.scheduleRetry()
         return
       }
-      const change = event as unknown as {
-        event: string
-        resource?: string
-        revision?: string
-        body?: { snapshot?: { data?: { resync?: boolean; paths?: unknown; error?: string | null } } }
-      }
+      const change = event as unknown as { event: string; resource?: string; revision?: string; body?: { snapshot?: { data?: { error?: string | null } } } }
       if (change.event !== "kernel_resource_changed" || change.resource !== "file_changes") return
-      const data = change.body?.snapshot?.data
-      if (data?.error) {
+      if (change.body?.snapshot?.data?.error) {
         if (!this.nativeWatchErrorLogged) {
           this.nativeWatchErrorLogged = true
-          console.warn("Files native watch ended", data.error)
+          console.warn("Files native watch ended", change.body.snapshot.data.error)
         }
         this.scheduleRetry()
       } else {
         this.nativeWatchErrorLogged = false
         this.failures = 0
       }
-      // The initial event of a registration (sequence 0) always resyncs every watched path.
-      const isInitial = Boolean(change.revision?.endsWith(":0"))
-      const rawPaths = data?.resync === false && !data.error && !isInitial && Array.isArray(data.paths)
-        ? data.paths.filter((item): item is string => typeof item === "string" && item.length > 0)
-        : null
-      const scopedPaths = rawPaths && rawPaths.length > 0 ? new Set(rawPaths) : null
-      if (scopedPaths) {
-        for (const path of scopedPaths) {
-          const callbacks = this.paths.get(path)
-          if (callbacks) for (const changed of [...callbacks]) changed()
-        }
-      } else {
-        for (const callbacks of this.paths.values()) for (const changed of [...callbacks]) changed()
-      }
+      for (const callbacks of this.paths.values()) for (const changed of [...callbacks]) changed()
       if (!this.substituted.size) return
       // The initial event of a registration (sequence 0) reports no change: the registration itself looked for what came back before its watch.
-      if (isInitial) return
-      if (scopedPaths) {
-        let touchesSubstituted = false
-        for (const sub of this.substituted) {
-          let at: string | null = sub
-          while (at !== null && this.substituted.has(at)) at = parentOf(at)
-          if (at !== null && scopedPaths.has(at)) {
-            touchesSubstituted = true
-            const callbacks = this.paths.get(sub)
-            if (callbacks) for (const changed of [...callbacks]) changed()
-          }
-        }
-        if (!touchesSubstituted) return
-      }
+      if (change.revision?.endsWith(":0")) return
       this.changed()
     })
   }

@@ -1,5 +1,5 @@
 {
-  "local": 1146,
+  "local": 1124,
   "relayPeer": 486,
   "requests": [
     {
@@ -44,28 +44,6 @@
         "snapshot": {
           "data": {
             "resync": true,
-            "error": null
-          }
-        }
-      }
-    },
-    {
-      "event": "kernel_resource_changed",
-      "resource": "file_changes",
-      "params": {
-        "paths": [
-          "/home/me",
-          "/home/me/note.txt"
-        ]
-      },
-      "revision": "epoch:2",
-      "body": {
-        "snapshot": {
-          "data": {
-            "resync": false,
-            "paths": [
-              "/home/me"
-            ],
             "error": null
           }
         }
