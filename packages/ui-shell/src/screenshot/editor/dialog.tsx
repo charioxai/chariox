@@ -211,7 +211,7 @@ export async function openScreenshotEditor(input: ScreenshotVersion, check: () =
     const sheet = document.createElement("style"); sheet.dataset.screenshotEditorStyles = "true"; sheet.textContent = screenshotEditorStyles; document.head.append(sheet)
   }
   const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null
-  const host = document.querySelector(".terminal-os") ?? document.body
+  const host = document.querySelector("[data-terminal-os]") ?? document.querySelector(".terminal-os") ?? document.body
   const element = document.createElement("div"); element.dataset.screenshotEditorRoot = "true"; element.dataset.screenshotOverlay = "true"; host.append(element)
   const root = createRoot(element)
   return new Promise(resolve => {

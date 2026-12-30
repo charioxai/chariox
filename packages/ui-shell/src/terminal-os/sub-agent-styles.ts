@@ -7,6 +7,11 @@ export const subAgentStyles = `
 .terminal-os [data-sub-agents-card] .project-tree-item,
 .terminal-os [data-sub-agents-card] .project-tree-row,
 .terminal-os [data-sub-agents-card] .sub-agent-footer { border-top: 0; border-bottom: 0; }
+.terminal-os [data-sub-agents-card] .sub-agent-entry { border-radius: var(--density-radius); }
+.terminal-os [data-sub-agents-card] .sub-agent-entry:hover,
+.terminal-os [data-sub-agents-card] .sub-agent-entry:focus-within { background: var(--surface-hover); }
+.terminal-os [data-sub-agents-card] .sub-agent-entry > .project-tree-row.nav-row:hover,
+.terminal-os [data-sub-agents-card] .sub-agent-entry > .project-tree-row.nav-row:focus-within { background: transparent; }
 .terminal-os [data-sub-agents-card] .project-tree-row .tree-name { color: var(--ink); opacity: 1; }
 .terminal-os [data-sub-agents-card] .project-tree-row[data-dimmed] .tree-name,
 .terminal-os [data-sub-agents-card] .project-tree-row[data-dimmed] .project-session-count { opacity: 1; }

@@ -7,7 +7,7 @@ export const screenshotEditorStyles = `.ds-modal.screenshot-editor[data-size="lg
 .screenshot-editor .ds-modal-footer { display: flex; align-items: center; gap: var(--density-gap); }
 .screenshot-editor .ds-modal-footer span { margin-right: auto; color: var(--muted); }
 .screenshot-editor-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); padding-bottom: var(--ap-gap); }
-.screenshot-editor-stage { flex: 1; min-height: 0; overflow: auto; display: grid; place-items: center; background: var(--panel); }
+.screenshot-editor-stage { flex: 1; min-height: 0; overflow: auto; display: grid; place-items: center; padding: calc(var(--px) * 4); box-sizing: border-box; background: var(--panel); }
 .screenshot-editor-view-only { color: var(--muted); font-size: var(--ui-text-small); }
 .screenshot-editor-stage[data-view-only] > img { display: block; max-width: 100%; max-height: calc(100dvh - (var(--px) * 210)); width: auto; height: auto; }
 .screenshot-editor-stage[data-actual-size="true"] { display: block; place-items: start; }

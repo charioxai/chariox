@@ -40,7 +40,11 @@ test("phone Shortcut Help search input and key-binding buttons meet 44px touch t
   )
 })
 
-test("phone Pane Find input, Confirm Dialog checkbox row, and Floating Undo Toast button meet 44px touch targets", () => {
+test("phone Pane Find input, header limit, Confirm Dialog checkbox row, and Floating Undo Toast button meet 44px touch targets", () => {
+  assert.match(
+    phoneShellStyles,
+    /\.shell\s+\.agent-head\.finding\s*\{[^}]*height:\s*auto;\s*max-height:\s*none;/,
+  )
   assert.match(
     phoneShellStyles,
     /\.agent-head\s+\.command-search\.pane-find\s*\{[^}]*height:\s*auto;\s*min-height:\s*var\(--touch-target\);/,
@@ -61,7 +65,7 @@ test("phone Pane Find input, Confirm Dialog checkbox row, and Floating Undo Toas
 
 test("Screenshot Editor inherits terminal-os look, uses border-box sizing and 44px phone controls, and Workflow Trigger buttons reach 44px on phone", () => {
   const dialogSource = readFileSync(screenshotEditorDialogSource, "utf8")
-  assert.match(dialogSource, /document\.querySelector\("\.terminal-os"\)\s*\?\?\s*document\.body/)
+  assert.match(dialogSource, /document\.querySelector\("\[data-terminal-os\]"\)\s*\?\?\s*document\.querySelector\("\.terminal-os"\)\s*\?\?\s*document\.body/)
   assert.match(
     screenshotEditorStyles,
     /\.ds-modal\.screenshot-editor\[data-size="lg"\]\s*\{[^}]*box-sizing:\s*border-box;/,
@@ -91,7 +95,19 @@ test("phone Sub-Agents stripe and tree card controls meet 44px touch targets", (
   )
   assert.match(
     phoneWorkSheetStyles,
-    /\[data-sub-agents-card\]\s+:is\(\.project-tree-open,\s*\.prompt-setting\)\s*\{[^}]*height:\s*auto;\s*min-height:\s*var\(--touch-target\);/,
+    /\[data-sub-agents-card\]\s+\.project-tree-open\s*\{[^}]*height:\s*auto;\s*min-height:\s*var\(--touch-target\);/,
+  )
+  assert.doesNotMatch(
+    phoneWorkSheetStyles,
+    /\[data-sub-agents-card\][^\n]*\.prompt-setting/,
+  )
+  assert.match(
+    subAgentStyles,
+    /\[data-sub-agents-card\]\s+\.sub-agent-entry:hover,\s*\.terminal-os\s+\[data-sub-agents-card\]\s+\.sub-agent-entry:focus-within\s*\{\s*background:\s*var\(--surface-hover\);/,
+  )
+  assert.match(
+    screenshotEditorStyles,
+    /\.screenshot-editor-stage\s*\{[^}]*padding:\s*calc\(var\(--px\) \* 4\);\s*box-sizing:\s*border-box;/,
   )
   assert.match(
     phoneWorkSheetStyles,
