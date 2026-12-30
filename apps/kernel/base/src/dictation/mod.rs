@@ -879,24 +879,46 @@ impl DictationService {
                 false,
             ));
         }
-        let (raw_pcm, language) = {
+        let (raw_pcm, language, committed_prefix) = {
             let mut inner = self.lock();
-            inner.partials.clear(owner, upload_id);
+            let (generation, pcm) = inner
+                .uploads
+                .take_with_generation(owner, upload_id)
+                .map_err(audio_refusal)?;
+            let committed = inner.partials.take_committed(owner, upload_id, generation);
             (
-                inner
-                    .uploads
-                    .take(owner, upload_id)
-                    .map_err(audio_refusal)?,
+                pcm,
                 languages::RecognitionLanguages::of(inner.settings.recognition.get(owner)),
+                committed,
             )
         };
         let filtered = pcm_override.is_some();
-        let pcm = pcm_override.unwrap_or(raw_pcm);
+        let (committed_text, committed_lang, pcm) =
+            if provider == DictationProvider::Local && pcm_override.is_none() {
+                if let Some((committed_bytes, text, lang)) = committed_prefix {
+                    let offset = (committed_bytes as usize).min(raw_pcm.len()) & !1;
+                    (text, lang, raw_pcm[offset..].to_vec())
+                } else {
+                    (String::new(), String::new(), raw_pcm)
+                }
+            } else {
+                (
+                    String::new(),
+                    String::new(),
+                    pcm_override.unwrap_or(raw_pcm),
+                )
+            };
         let started = std::time::Instant::now();
         let pcm_bytes = pcm.len();
         let duration_ms = (pcm_bytes as u64 * 1000) / (DICTATION_SAMPLE_RATE_HZ as u64 * 2);
         let rms_dbfs = (pcm16_rms_dbfs(&pcm) * 10.0).round() / 10.0;
         if pcm.len() < MIN_SPEECH_BYTES {
+            let final_text = committed_text.trim().to_owned();
+            let final_lang = if committed_lang.is_empty() {
+                language.label()
+            } else {
+                committed_lang
+            };
             log_dictation_outcome(
                 provider_label(provider),
                 None,
@@ -904,16 +926,18 @@ impl DictationService {
                 duration_ms,
                 rms_dbfs,
                 started.elapsed().as_millis() as u64,
-                true,
-                Some(if filtered {
-                    "filtered_empty"
+                final_text.is_empty(),
+                if !final_text.is_empty() {
+                    None
+                } else if filtered {
+                    Some("filtered_empty")
                 } else {
-                    "too_short"
-                }),
+                    Some("too_short")
+                },
             );
             return Ok(DictationResult::Transcript {
-                text: String::new(),
-                language: language.label(),
+                text: final_text,
+                language: final_lang,
             });
         }
         let _permit = self.transcribing.acquire().await.map_err(|_| {
@@ -1008,10 +1032,20 @@ impl DictationService {
         };
         let outcome = match attempt {
             Ok(Ok(heard)) => {
-                let text = if used_local {
+                let tail_text = if used_local {
                     spoken_text(&heard.text)
                 } else {
                     heard.text
+                };
+                let text = match (committed_text.trim(), tail_text.trim()) {
+                    ("", tail) => tail.to_owned(),
+                    (prefix, "") => prefix.to_owned(),
+                    (prefix, tail) => format!("{prefix} {tail}"),
+                };
+                let out_lang = if heard.language.is_empty() && !committed_lang.is_empty() {
+                    committed_lang
+                } else {
+                    heard.language
                 };
                 log_dictation_outcome(
                     actual_provider,
@@ -1025,7 +1059,7 @@ impl DictationService {
                 );
                 Ok(DictationResult::Transcript {
                     text,
-                    language: heard.language,
+                    language: out_lang,
                 })
             }
             Ok(Err(error)) => {
@@ -1209,7 +1243,7 @@ impl DictationService {
                 ));
             }
         };
-        let (generation, total_bytes, window_pcm, language) = {
+        let (generation, total_bytes, committed_start_bytes, window_pcm, language) = {
             let mut inner = self.lock();
             let (current_gen, current_total_bytes) = inner
                 .uploads
@@ -1217,6 +1251,13 @@ impl DictationService {
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
             let language =
                 languages::RecognitionLanguages::of(inner.settings.recognition.get(owner));
+            let committed_start = if provider == DictationProvider::Local {
+                inner
+                    .partials
+                    .committed_bytes(owner, upload_id, current_gen)
+            } else {
+                0
+            };
             if let Some(window) = partial_override {
                 if current_gen != window.generation {
                     return Err(audio_refusal(AudioError::Unknown));
@@ -1233,7 +1274,24 @@ impl DictationService {
                     }
                     return Ok(hypothesis);
                 }
-                (window.generation, window.total_bytes, window.pcm, language)
+                let slice_pcm = if provider == DictationProvider::Local && committed_start > 0 {
+                    let window_origin = window.total_bytes.saturating_sub(window.pcm.len() as u64);
+                    let rel = committed_start.saturating_sub(window_origin) as usize & !1;
+                    if rel < window.pcm.len() {
+                        window.pcm[rel..].to_vec()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    window.pcm
+                };
+                (
+                    window.generation,
+                    window.total_bytes,
+                    committed_start,
+                    slice_pcm,
+                    language,
+                )
             } else {
                 if let Some(mut hypothesis) = inner.partials.cached_if_fresh_with_delta(
                     owner,
@@ -1247,14 +1305,50 @@ impl DictationService {
                     }
                     return Ok(hypothesis);
                 }
-                let (snap_gen, snap_total, raw_window_pcm) = inner
-                    .uploads
-                    .snapshot_window(owner, upload_id, PARTIAL_WINDOW_BYTES)
-                    .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
-                (snap_gen, snap_total as u64, raw_window_pcm, language)
+                if provider == DictationProvider::Local {
+                    let (snap_gen, snap_total, uncommitted_pcm) = inner
+                        .uploads
+                        .snapshot_from_offset(owner, upload_id, committed_start as usize)
+                        .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
+                    (
+                        snap_gen,
+                        snap_total as u64,
+                        committed_start,
+                        uncommitted_pcm,
+                        language,
+                    )
+                } else {
+                    let (snap_gen, snap_total, raw_window_pcm) = inner
+                        .uploads
+                        .snapshot_window(owner, upload_id, PARTIAL_WINDOW_BYTES)
+                        .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
+                    (snap_gen, snap_total as u64, 0, raw_window_pcm, language)
+                }
             }
         };
-        if window_pcm.len() < MIN_SPEECH_BYTES {
+        // Local streaming cuts ONLY at a real >= 450 ms silence pause (never by clock or mid-word).
+        // When no pause has happened yet, return already-committed text with zero model decode.
+        let (piece_pcm, local_commit_end) = if provider == DictationProvider::Local {
+            match audio::find_pause_commit_cut(&window_pcm) {
+                Some(cut_rel) if cut_rel >= MIN_SPEECH_BYTES => (
+                    window_pcm[..cut_rel].to_vec(),
+                    Some(committed_start_bytes + cut_rel as u64),
+                ),
+                _ => {
+                    let mut inner = self.lock();
+                    return Ok(inner.partials.mark_scanned(
+                        owner,
+                        upload_id,
+                        generation,
+                        total_bytes,
+                        &language.label(),
+                    ));
+                }
+            }
+        } else {
+            (window_pcm, None)
+        };
+        if piece_pcm.len() < MIN_SPEECH_BYTES {
             let mut inner = self.lock();
             let mut existing = inner.partials.latest(owner, upload_id, generation);
             if existing.language.is_empty() {
@@ -1272,7 +1366,7 @@ impl DictationService {
         let local_fallback = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let local_fallback_inner = local_fallback.clone();
         let started = std::time::Instant::now();
-        let window_bytes = window_pcm.len();
+        let window_bytes = piece_pcm.len();
         let service = self.clone();
         let model_language = language.clone();
         let attempt = tokio::task::spawn_blocking(move || {
@@ -1280,7 +1374,7 @@ impl DictationService {
                 match service.services.transcribe_partial_with_hints(
                     provider,
                     &key,
-                    &window_pcm,
+                    &piece_pcm,
                     &model_language,
                     &hints,
                 ) {
@@ -1301,14 +1395,14 @@ impl DictationService {
                     Err(remote_err) => return Err(remote_err),
                 }
             }
-            if !engine::has_local_speech_pcm(&window_pcm) {
+            if !engine::has_local_speech_pcm(&piece_pcm) {
                 return Ok(Transcription {
                     text: String::new(),
                     language: model_language.label(),
                 });
             }
-            let samples = prepare_local_samples(&window_pcm, false);
             let model = service.model();
+            let samples = prepare_local_samples(&piece_pcm, !model.is_parakeet());
             model
                 .engine
                 .transcribe_with_hints(&model.path(&service.dir), &samples, &model_language, &hints)
@@ -1345,6 +1439,21 @@ impl DictationService {
             .meta(owner, upload_id)
             .is_some_and(|(current_gen, _)| current_gen == generation)
         {
+            if let Some(new_committed_bytes) = local_commit_end {
+                let hypothesis = inner.partials.record_committed_piece(
+                    owner,
+                    upload_id,
+                    generation,
+                    new_committed_bytes,
+                    total_bytes,
+                    &cleaned,
+                    &heard.language,
+                );
+                if is_slow {
+                    inner.partials.mark_slow(owner, upload_id, generation);
+                }
+                return Ok(hypothesis);
+            }
             if cleaned.is_empty() {
                 let mut existing = inner.partials.latest(owner, upload_id, generation);
                 if !existing.text.is_empty() {

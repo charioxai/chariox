@@ -1415,7 +1415,9 @@ async fn row3142_local_dictation_never_prewarms_or_streams_partials_to_openai_wi
         .set_vault_secret(&talk_key, "synthetic-talk-openai-key")
         .unwrap();
 
-    let one_sec = pcm_tone(1000, 4000);
+    // 1 s of speech followed by a 500 ms pause so local pause-committed partial decodes once.
+    let mut one_sec = pcm_tone(1000, 4000);
+    one_sec.extend(std::iter::repeat_n(0u8, 16_000));
     service
         .handle_with_vault(
             OWNER,

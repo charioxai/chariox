@@ -170,6 +170,8 @@ struct PartialState {
     generation: u64,
     last_processed_bytes: u64,
     window_start_bytes: u64,
+    committed_bytes: u64,
+    committed_text: String,
     previous_text: String,
     stable_prefix: String,
     language: String,
@@ -279,7 +281,11 @@ impl StreamingPartialTracker {
                     text: entry.previous_text.clone(),
                     stable_prefix: entry.stable_prefix.clone(),
                     language: entry.language.clone(),
-                    processed_bytes: entry.last_processed_bytes,
+                    processed_bytes: if entry.committed_bytes > 0 {
+                        entry.committed_bytes
+                    } else {
+                        entry.last_processed_bytes
+                    },
                 });
             }
             return None;
@@ -317,7 +323,11 @@ impl StreamingPartialTracker {
                     text: entry.previous_text.clone(),
                     stable_prefix: entry.stable_prefix.clone(),
                     language: entry.language.clone(),
-                    processed_bytes: entry.last_processed_bytes,
+                    processed_bytes: if entry.committed_bytes > 0 {
+                        entry.committed_bytes
+                    } else {
+                        entry.last_processed_bytes
+                    },
                 };
             }
             if entry.generation < generation {
@@ -433,6 +443,8 @@ impl StreamingPartialTracker {
                 generation,
                 last_processed_bytes: total_bytes,
                 window_start_bytes,
+                committed_bytes: 0,
+                committed_text: String::new(),
                 previous_text: normalized.clone(),
                 stable_prefix: stable_prefix.clone(),
                 language: language.to_string(),
@@ -445,6 +457,196 @@ impl StreamingPartialTracker {
             stable_prefix,
             language: language.to_string(),
             processed_bytes: total_bytes,
+        }
+    }
+
+    /// Returns the committed byte watermark for `(owner, upload_id, generation)` (0 if none).
+    pub fn committed_bytes(&mut self, owner: &str, upload_id: &str, generation: u64) -> u64 {
+        self.evict_expired(Instant::now());
+        self.entries
+            .get(&(owner.to_string(), upload_id.to_string()))
+            .filter(|entry| entry.generation == generation)
+            .map_or(0, |entry| entry.committed_bytes)
+    }
+
+    /// Advances the scan watermark when uncommitted audio has no `>= 450 ms` pause yet,
+    /// returning the already-committed text without running a redundant decode.
+    pub fn mark_scanned(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        generation: u64,
+        scanned_bytes: u64,
+        fallback_language: &str,
+    ) -> PartialHypothesis {
+        let now = Instant::now();
+        self.evict_expired(now);
+        let key = (owner.to_string(), upload_id.to_string());
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if entry.generation == generation {
+                entry.last_processed_bytes = entry.last_processed_bytes.max(scanned_bytes);
+                entry.touched = now;
+                let lang = if entry.language.is_empty() {
+                    fallback_language.to_string()
+                } else {
+                    entry.language.clone()
+                };
+                return PartialHypothesis {
+                    text: entry.committed_text.clone(),
+                    stable_prefix: entry.committed_text.clone(),
+                    language: lang,
+                    processed_bytes: entry.committed_bytes,
+                };
+            }
+            if generation < entry.generation {
+                return PartialHypothesis {
+                    text: entry.committed_text.clone(),
+                    stable_prefix: entry.committed_text.clone(),
+                    language: entry.language.clone(),
+                    processed_bytes: entry.committed_bytes,
+                };
+            }
+            self.entries.remove(&key);
+        }
+        if self.entries.len() >= MAX_UPLOADS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, state)| state.touched)
+                .map(|(entry_key, _)| entry_key.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            key,
+            PartialState {
+                generation,
+                last_processed_bytes: scanned_bytes,
+                window_start_bytes: 0,
+                committed_bytes: 0,
+                committed_text: String::new(),
+                previous_text: String::new(),
+                stable_prefix: String::new(),
+                language: fallback_language.to_string(),
+                slow: false,
+                touched: now,
+            },
+        );
+        PartialHypothesis {
+            text: String::new(),
+            stable_prefix: String::new(),
+            language: fallback_language.to_string(),
+            processed_bytes: 0,
+        }
+    }
+
+    /// Appends one decoded pause-terminated piece and advances `committed_bytes` so Stop
+    /// decodes only the uncommitted tail after it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_committed_piece(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        generation: u64,
+        new_committed_bytes: u64,
+        scanned_bytes: u64,
+        piece_text: &str,
+        language: &str,
+    ) -> PartialHypothesis {
+        let now = Instant::now();
+        self.evict_expired(now);
+        let key = (owner.to_string(), upload_id.to_string());
+        let piece = piece_text.split_whitespace().collect::<Vec<_>>().join(" ");
+
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if generation < entry.generation {
+                return PartialHypothesis {
+                    text: entry.committed_text.clone(),
+                    stable_prefix: entry.committed_text.clone(),
+                    language: entry.language.clone(),
+                    processed_bytes: entry.committed_bytes,
+                };
+            }
+            if entry.generation == generation {
+                if new_committed_bytes > entry.committed_bytes {
+                    if !piece.is_empty() {
+                        if !entry.committed_text.is_empty() {
+                            entry.committed_text.push(' ');
+                        }
+                        entry.committed_text.push_str(&piece);
+                    }
+                    entry.committed_bytes = new_committed_bytes;
+                }
+                entry.last_processed_bytes = entry
+                    .last_processed_bytes
+                    .max(scanned_bytes)
+                    .max(new_committed_bytes);
+                entry.previous_text = entry.committed_text.clone();
+                entry.stable_prefix = entry.committed_text.clone();
+                if !language.is_empty() {
+                    entry.language = language.to_string();
+                }
+                entry.touched = now;
+                return PartialHypothesis {
+                    text: entry.committed_text.clone(),
+                    stable_prefix: entry.committed_text.clone(),
+                    language: entry.language.clone(),
+                    processed_bytes: entry.committed_bytes,
+                };
+            }
+            self.entries.remove(&key);
+        }
+
+        if self.entries.len() >= MAX_UPLOADS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, state)| state.touched)
+                .map(|(entry_key, _)| entry_key.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        let processed_bytes = scanned_bytes.max(new_committed_bytes);
+        self.entries.insert(
+            key,
+            PartialState {
+                generation,
+                last_processed_bytes: processed_bytes,
+                window_start_bytes: 0,
+                committed_bytes: new_committed_bytes,
+                committed_text: piece.clone(),
+                previous_text: piece.clone(),
+                stable_prefix: piece.clone(),
+                language: language.to_string(),
+                slow: false,
+                touched: now,
+            },
+        );
+        PartialHypothesis {
+            text: piece.clone(),
+            stable_prefix: piece,
+            language: language.to_string(),
+            processed_bytes: new_committed_bytes,
+        }
+    }
+
+    /// Consumes and returns `(committed_bytes, committed_text, language)` for `generation`
+    /// when final `Transcribe` runs on Stop.
+    pub fn take_committed(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        generation: u64,
+    ) -> Option<(u64, String, String)> {
+        let entry = self
+            .entries
+            .remove(&(owner.to_string(), upload_id.to_string()))?;
+        if entry.generation == generation && entry.committed_bytes > 0 {
+            Some((entry.committed_bytes, entry.committed_text, entry.language))
+        } else {
+            None
         }
     }
 
