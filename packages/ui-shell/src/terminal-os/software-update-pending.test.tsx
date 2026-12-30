@@ -129,3 +129,65 @@ test("SoftwareUpdate still reports when an offline machine has never reported up
 
   assert.equal(host.querySelector("[data-update-empty]")?.textContent, "No machine reports its updates yet.")
 })
+
+test("SoftwareUpdate stops waiting and shows empty copy when a connected machine's update read rejects", async t => {
+  const kernelId = "k-fail" as KernelId
+  let rejectUpdates!: (error: Error) => void
+  let calls = 0
+  const firstRead = new Promise<never>((_resolve, reject) => { rejectUpdates = reject })
+
+  const link: KernelLink = {
+    kernelId,
+    status: () => ({ state: "ready", protocol: 1051 }),
+    onStatus: () => () => {},
+    onEvent: () => () => {},
+    watchRoomList: async () => {},
+    watchResources: async () => [],
+    watchSession: async () => {},
+    unwatchSession: async () => {},
+    close: async () => {},
+    send: async <T,>(req: KernelRequest): Promise<T> => {
+      if ("ListComponentUpdates" in req) {
+        calls += 1
+        if (calls === 1) return (await firstRead) as T
+        throw new Error("updates read refused")
+      }
+      return {} as T
+    },
+  }
+  const navigator = { openViewLink: () => link } as unknown as Navigator
+  const outline: readonly OutlineKernel[] = [{
+    id: kernelId,
+    name: "box-fail",
+    machineName: "box-fail",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1051 },
+  } as unknown as OutlineKernel]
+
+  const data = createDataStore({ principal: "person-1", persistence: null })
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={data}>
+        <Harness navigator={navigator} outline={outline} selected={outline[0]!} />
+      </DataProvider>,
+    )
+  })
+
+  assert.equal(host.querySelector("[data-update-empty]"), null, "stays quiet while first read is in flight")
+
+  await act(async () => {
+    rejectUpdates(new Error("updates read refused"))
+    await new Promise(resolve => setTimeout(resolve, 20))
+  })
+
+  assert.equal(
+    host.querySelector("[data-update-empty]")?.textContent,
+    "No machine reports its updates yet.",
+    "must not stay on the loading mark forever when ListComponentUpdates rejects",
+  )
+})

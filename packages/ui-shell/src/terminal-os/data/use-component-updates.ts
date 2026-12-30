@@ -88,6 +88,7 @@ export function useComponentUpdates(navigator: Navigator, outline: readonly Outl
     [own],
   )
   const asked = askedIds.join("\n")
+  const [failedKernels, setFailedKernels] = useState<ReadonlySet<KernelId>>(() => new Set())
   // One reader per asked kernel for as long as it is asked: a kernel that connects starts its own, and the others keep theirs.
   const readers = useRef(new Map<KernelId, { readonly reader: ComponentUpdatesReader; readonly link: KernelLink }>())
   useEffect(() => {
@@ -97,13 +98,30 @@ export function useComponentUpdates(navigator: Navigator, outline: readonly Outl
   useEffect(() => {
     const wanted = new Set(asked.split("\n").filter(Boolean) as KernelId[])
     for (const [kernelId, { reader, link }] of readers.current) if (!wanted.has(kernelId)) { reader.stop(); void link.close(); readers.current.delete(kernelId) }
+    setFailedKernels(current => {
+      let changed = false
+      for (const kernelId of current) if (!wanted.has(kernelId)) changed = true
+      if (!changed) return current
+      return new Set([...current].filter(kernelId => wanted.has(kernelId)))
+    })
     for (const kernelId of wanted) {
       if (readers.current.has(kernelId)) continue
       const link = navigator.openViewLink(kernelId)
       readers.current.set(kernelId, { link, reader: startComponentUpdatesReader({
         link, schedule, retryDelaysMs: kernelLinkRetryDelaysMs,
-        apply: entries => store.put(componentUpdatesResource, kernelId, undefined, entries),
-        failed: error => reportBackgroundReadError("software-update.read", error),
+        apply: entries => {
+          setFailedKernels(current => {
+            if (!current.has(kernelId)) return current
+            const next = new Set(current)
+            next.delete(kernelId)
+            return next
+          })
+          store.put(componentUpdatesResource, kernelId, undefined, entries)
+        },
+        failed: error => {
+          setFailedKernels(current => current.has(kernelId) ? current : new Set([...current, kernelId]))
+          reportBackgroundReadError("software-update.read", error)
+        },
       }) })
     }
   }, [navigator, store, asked])
@@ -158,10 +176,11 @@ export function useComponentUpdates(navigator: Navigator, outline: readonly Outl
   }, [own, kernelMachineMap, askedIds, reportedKernels, reported])
 
   const pendingForMachine = useCallback((machineId: string | null): boolean => {
-    if (!machineId) return askedIds.some(kernelId => !reportedKernels.has(kernelId))
+    const isPending = (kernelId: KernelId) => !reportedKernels.has(kernelId) && !failedKernels.has(kernelId)
+    if (!machineId) return askedIds.some(isPending)
     const machineKernels = own.filter(kernel => kernelMachineMap.get(kernel.id) === machineId)
-    return machineKernels.some(kernel => askedIds.includes(kernel.id) && !reportedKernels.has(kernel.id))
-  }, [own, kernelMachineMap, askedIds, reportedKernels])
+    return machineKernels.some(kernel => askedIds.includes(kernel.id) && isPending(kernel.id))
+  }, [own, kernelMachineMap, askedIds, reportedKernels, failedKernels])
 
   const countForKernel = useCallback((kernelId: KernelId | null): number => {
     if (kernelId === null) return view.count
