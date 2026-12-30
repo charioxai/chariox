@@ -4,7 +4,7 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
-import { holdUnsentPrompt, readUnacceptedPrompt, releaseUnsentPrompt, savePromptDraft } from "@chariox/terminal-domain"
+import { holdUnsentPrompt, readPromptDraft, readUnacceptedPrompt, recoverUnsentPrompts, releaseUnsentPrompt, savePromptDraft } from "@chariox/terminal-domain"
 import { memoryStorage, mount } from "./shell-test-support.js"
 
 for (const compact of [false, true]) {
@@ -138,4 +138,61 @@ test("row 2991: pagehide before the storage event cannot reinstate the phone's e
     view.dispatchEvent(new view.Event("pagehide"))
   })
   assert.equal(readUnacceptedPrompt(storage, person, target).text, "")
+})
+
+test("row 2991: sending in a window opened from the Room leaves the parent's own words on screen only", async t => {
+  const storage = memoryStorage()
+  const shell = await mount(t, { storage, beforeStart: ({ doc }) => Object.assign(doc.defaultView!, { BroadcastChannel: globalThis.BroadcastChannel }) })
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: null }))
+  await shell.openRoom()
+  const view = shell.doc.defaultView!
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await act(async () => {
+    field.focus()
+    field.value = draft.text
+    field.dispatchEvent(new view.Event("input", { bubbles: true }))
+    field.blur()
+  })
+  let url = ""
+  view.open = target => { url = String(target); return { closed: false, focus() {}, close() {} } as unknown as Window }
+  await shell.click('[data-window-id] [aria-label="Open window in another browser tab"]')
+  assert.ok(new URL(url).searchParams.has("popout"))
+  const child = readPromptDraft(storage, person, target)
+  assert.equal(child.text, draft.text)
+  assert.ok(holdUnsentPrompt(storage, person, { sendId: "child", draftId: target, draft: child }).saved)
+  assert.ok(releaseUnsentPrompt(storage, person, "child").saved)
+  await act(async () => shell.kernel.emit({ event: "room_list_rows_changed" }))
+  assert.equal(field.value, draft.text)
+  await act(async () => { view.dispatchEvent(new view.Event("pagehide")) })
+  assert.equal(readUnacceptedPrompt(storage, person, target).text, "")
+})
+
+test("row 2991: a second page editing during Send recovers only the later edit", () => {
+  const storage = memoryStorage()
+  assert.ok(holdUnsentPrompt(storage, person, { sendId: "pending", draftId: target, draft }).saved)
+  assert.equal(readPromptDraft(storage, person, target).text, "")
+  assert.ok(savePromptDraft(storage, person, target, { text: "later edit", attachments: [] }).saved)
+  assert.ok(releaseUnsentPrompt(storage, person, "pending").saved)
+  assert.deepEqual(recoverUnsentPrompts(storage, person), [])
+  assert.equal(readUnacceptedPrompt(storage, person, target).text, "later edit")
+})
+
+test("row 2991: the phone's next keystroke after a clear is the latest edit", async t => {
+  const { storage, field, view, changed } = await openDraft(t, true)
+  const type = (text: string) => {
+    field.value = text
+    field.dispatchEvent(new view.Event("input", { bubbles: true }))
+  }
+  await act(async () => { field.focus(); type("still editing") })
+  assert.ok(savePromptDraft(storage, person, target, { text: "", attachments: [] }).saved)
+  await changed()
+  await act(async () => { type("still editing!"); field.blur() })
+  assert.equal(readPromptDraft(storage, person, target).text, "still editing!")
+})
+
+test("row 2991: clicking Send on an untouched draft cannot race a clear from another page", async t => {
+  const { shell, storage } = await openDraft(t)
+  assert.ok(savePromptDraft(storage, person, target, { text: "", attachments: [] }).saved)
+  await shell.click('[data-action="send-prompt"]')
+  assert.equal(shell.kernel.requests.some(request => "SubmitPrompt" in request), false)
 })
