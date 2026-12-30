@@ -5,6 +5,7 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
 import test from "node:test"
+import type { Page } from "playwright-core"
 import { act } from "react"
 import type { KernelId } from "@chariox/terminal-domain"
 import { appears } from "./appears-test-support.js"
@@ -66,6 +67,7 @@ const fill = ({ pills, titles }: { pills: string, titles: string[] }) => {
   for (const title of titles) {
     const tab = strip.firstElementChild!.cloneNode(true) as HTMLElement
     tab.querySelector<HTMLElement>(".system-window-label")!.textContent = title
+    tab.querySelector("[data-width-of]")?.setAttribute("data-width-of", title)
     strip.append(tab)
   }
 }
@@ -120,4 +122,110 @@ test("row 3084: the machine's name takes only the room the window titles leave o
     }
   }
   assert.ok(cutSomewhere, "a full bar does shorten the name")
+})
+
+/** What one painted frame showed, and the state the bar was in when it was painted. */
+type Frame = { state: string, chip: number, titles: number[] }
+
+/** Records every frame as it is painted: a size observer made after the bar's own runs after it, between layout and paint. */
+const film = () => {
+  const view = window as unknown as { frames_: Frame[], errors_: string[] }
+  view.frames_ = []
+  view.errors_ = []
+  window.addEventListener("error", event => view.errors_.push(event.message))
+  const probe = document.body.appendChild(document.createElement("div"))
+  probe.style.cssText = "position: fixed; left: 0; bottom: 0; height: 1px; width: 1px"
+  new ResizeObserver(() => {
+    const chip = document.querySelector<HTMLElement>(".system-bar > .machine-chip")!
+    const titles = [...document.querySelectorAll<HTMLElement>(".system-bar .system-window-label")]
+    const round = (value: number) => Math.round(value * 10) / 10
+    view.frames_.push({
+      state: [window.innerWidth, titles.length, chip.querySelector(".machine-name-base")!.textContent].join("|"),
+      chip: round(chip.getBoundingClientRect().width), titles: titles.map(title => round(title.getBoundingClientRect().width)),
+    })
+  }).observe(probe)
+  let wide = false
+  const tick = () => { probe.style.width = (wide = !wide) ? "2px" : "1px"; requestAnimationFrame(tick) }
+  requestAnimationFrame(tick)
+}
+
+/** Sets how many windows the bar holds, and the machine's name. Self-contained, as the page runs it from its source. */
+const arrange = ({ windows, name }: { windows?: number, name?: string }) => {
+  const strip = document.querySelector<HTMLElement>(".system-bar .system-window-strip")!
+  const titles = ["Settings", "New workflow", "Notification center"]
+  while (windows !== undefined && strip.children.length > windows) strip.lastElementChild!.remove()
+  while (windows !== undefined && strip.children.length < windows) {
+    const tab = strip.firstElementChild!.cloneNode(true) as HTMLElement, title = titles[strip.children.length - 1]!
+    tab.querySelector<HTMLElement>(".system-window-label")!.textContent = title
+    tab.querySelector("[data-width-of]")?.setAttribute("data-width-of", title)
+    strip.append(tab)
+  }
+  if (name !== undefined) document.querySelector(".system-bar > .machine-chip .machine-name-base")!.textContent = name
+}
+
+/** `arrange` from inside an animation frame, as the shell's own updates can come. */
+const change = (to: Parameters<typeof arrange>[0]) => `requestAnimationFrame(() => (${arrange})(${JSON.stringify(to)}))`
+
+test("row 3084: no painted frame shows the bar out of step, on resize, on opening and closing windows, on a new name and on load", async t => {
+  if (!chromePath) {
+    if (requireBrowser) assert.fail("Chrome/Chromium binary is required when REQUIRE_BROWSER_TESTS=1 or CI=true")
+    t.skip("no Chrome binary found")
+    return
+  }
+  const { chromium } = await import("playwright-core")
+  const browser = await chromium.launch({ headless: true, executablePath: chromePath, args: ["--no-sandbox", "--disable-dev-shm-usage", "--mute-audio"] })
+  t.after(() => browser.close())
+  const html = await deskPage(t)
+  const name = "chariox-production-worker-eu-west-01"
+  // The bar is set up and filmed by a script of the page itself, before its first paint.
+  const start = `<script>(${arrange})({ windows: 4 }); (${observeMachineNameRoom})(document.querySelector(".system-bar")); (${film})()</script>`
+  const frames: Frame[] = [], errors: string[] = []
+  const collect = async (tab: Page) => {
+    const seen = await tab.evaluate(() => { const view = window as unknown as { frames_: Frame[], errors_: string[] }; return { frames: view.frames_.splice(0), errors: view.errors_.splice(0) } })
+    frames.push(...seen.frames)
+    errors.push(...seen.errors)
+  }
+  const open = async (width: number) => {
+    const tab = await browser.newPage({ viewport: { width, height: 700 } })
+    await tab.setContent(html.replace("</body>", () => `${start}</body>`))
+    await tab.evaluate(settle)
+    return tab
+  }
+  const tab = await open(1250)
+  // A stepped resize 1250 -> 1000 -> 1250, and on into the very full bar.
+  for (const width of [1200, 1180, 1150, 1100, 1050, 1000, 1050, 1100, 1150, 1200, 1250, 900, 750, 701, 900, 1100]) {
+    await tab.setViewportSize({ width, height: 700 })
+    await tab.evaluate(settle)
+  }
+  // Fast closing and opening, then a short and a long name.
+  for (const windows of [3, 4, 3, 4, 1, 4]) { await tab.evaluate(change({ windows })); await tab.evaluate(settle) }
+  for (const next of ["box-01", name, "box-01", name]) { await tab.evaluate(change({ name: next })); await tab.evaluate(settle) }
+  await collect(tab)
+  await tab.close()
+  // Loading again, wide and narrow.
+  for (const width of [1440, 1100, 750]) {
+    const again = await open(width)
+    await collect(again)
+    await again.close()
+  }
+  const states = new Map<string, Frame[]>()
+  for (const frame of frames) states.set(frame.state, [...states.get(frame.state) ?? [], frame])
+  assert.ok(states.size >= 12 && frames.length > states.size * 2, `the bar was filmed: ${frames.length} frames of ${states.size} states`)
+  const main = await browser.newPage({ viewport: { width: 1250, height: 700 } })
+  await main.setContent(html)
+  const wrong: string[] = []
+  for (const [state, seen] of states) {
+    const [width, windows, shown] = state.split("|") as [string, string, string]
+    await main.setViewportSize({ width: Number(width), height: 700 })
+    await main.evaluate(arrange, { windows: Number(windows), name: shown })
+    await main.evaluate(settle)
+    const onMain = await main.evaluate(measure)
+    const settled = seen.at(-1)!
+    for (const frame of seen) {
+      if (JSON.stringify(frame) !== JSON.stringify(settled)) wrong.push(`jump in ${state}: ${JSON.stringify(frame)} before ${JSON.stringify(settled)}`)
+      else if (frame.titles.some((title, index) => title < onMain.titles[index]! - 0.5)) wrong.push(`title shorter than on main in ${state}: ${frame.titles} < ${onMain.titles}`)
+    }
+  }
+  assert.deepEqual([...new Set(wrong)].slice(0, 8), [], `${wrong.length} of ${frames.length} painted frames are out of step`)
+  assert.deepEqual(errors, [], "no observer loop error")
 })
