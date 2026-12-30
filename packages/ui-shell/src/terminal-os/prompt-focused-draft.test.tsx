@@ -114,3 +114,28 @@ test("row 2991: a phone closes after the other page cleared the draft, without s
   await act(async () => { view.dispatchEvent(new view.Event("pagehide")) })
   assert.equal(readUnacceptedPrompt(storage, person, target).text, "")
 })
+
+test("row 2991: a second Send cannot race the storage event from a popup", async t => {
+  const { shell, storage, field, view } = await openDraft(t)
+  await act(async () => field.focus())
+  const entry = { sendId: "popup", draftId: target, draft }
+  assert.ok(holdUnsentPrompt(storage, person, entry).saved)
+  assert.ok(releaseUnsentPrompt(storage, person, entry.sendId).saved)
+  await act(async () => {
+    field.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true }))
+  })
+  assert.equal(shell.kernel.requests.some(request => "SubmitPrompt" in request), false)
+  assert.equal(field.value, "")
+})
+
+test("row 2991: pagehide before the storage event cannot reinstate the phone's earlier edit", async t => {
+  const { storage, field, view } = await openDraft(t, true)
+  await act(async () => {
+    field.focus()
+    field.value = "phone edit"
+    field.dispatchEvent(new view.Event("input", { bubbles: true }))
+    assert.ok(savePromptDraft(storage, person, target, { text: "", attachments: [] }).saved)
+    view.dispatchEvent(new view.Event("pagehide"))
+  })
+  assert.equal(readUnacceptedPrompt(storage, person, target).text, "")
+})
