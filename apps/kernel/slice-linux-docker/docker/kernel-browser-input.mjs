@@ -687,7 +687,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           const params = { type: "mouseWheel", x: input.x * viewScale, y: input.y * viewScale, deltaX: input.delta_x, deltaY: input.delta_y };
           if (!asyncScroll || (typeof asyncScroll === 'function' && !asyncScroll())) {
             await sendInput("Input.dispatchMouseEvent", params, clearLastClick);
-            if (settleScroll) await settleCurrentScroll();
+            if (settleScroll && !resolved) await settleCurrentScroll();
             return;
           }
           // MP-08/MP-10: the document fence and dispatch stay serialized; the

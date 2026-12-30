@@ -1337,3 +1337,22 @@ test('row 2990: settleScroll awaits frame-quiet scroll settlement after wheel an
     error => error?.code === 'browser_action_cancelled',
   );
 });
+
+test('row 2990: mirror-resolved human wheel scroll never awaits settle even if settleScroll is true, while direct agent scroll still settles', async () => {
+  const { browser, sent } = fixture();
+  await inputHostTab(
+    browser,
+    tab,
+    { kind: 'mirror', subscription_id: 'sub-1', sequence: 1, action: { kind: 'scroll', x: 10, y: 20, delta_x: 0, delta_y: 120 } },
+    {
+      settleScroll: true,
+      resolveMirror: async () => ({ input: { kind: 'scroll', x: 10, y: 20, delta_x: 0, delta_y: 120 } }),
+    },
+  );
+  assert.equal(sent.filter(c => c.method === 'Input.dispatchMouseEvent' && c.params?.type === 'mouseWheel').length, 1, 'mirror wheel still dispatches mouseWheel');
+  assert.equal(sent.filter(c => c.method === 'Runtime.evaluate').length, 0, 'mirror-resolved wheel must never wait on settleCurrentScroll');
+
+  sent.length = 0;
+  await inputHostTab(browser, tab, { kind: 'scroll', x: 10, y: 20, delta_x: 0, delta_y: 120 }, { settleScroll: true });
+  assert.equal(sent.filter(c => c.method === 'Runtime.evaluate').length, 1, 'direct agent scroll still awaits settleCurrentScroll');
+});
