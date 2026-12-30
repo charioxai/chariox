@@ -27,22 +27,33 @@ export function historyBlobReader(link: Pick<KernelLink, "send">, sessionId: str
         batch.push(read); bytes += read.estimatedBytes
       }
       if (batch.length) batches.push(batch)
-      return batches.map(async batch => {
+      const sendBatch = async (currentBatch: Read[]): Promise<void> => {
         try {
-          const ids = batch.map(read => read.blobId)
-          const response = await link.send<Record<string, unknown>>(batch.length === 1
+          const ids = currentBatch.map(read => read.blobId)
+          const response = await link.send<Record<string, unknown>>(currentBatch.length === 1
             ? getSessionHistoryBlobContentRequest(sessionId, agentId, ids[0]!)
             : getSessionHistoryBlobContentsRequest(sessionId, agentId, ids))
           const payload = response.SessionHistoryBlobContents as { readonly blobs?: unknown } | undefined
           const pages = payload?.blobs
-          const blobs = batch.length === 1 ? [parseSessionHistoryBlobContentResponse(response, ids[0]!)]
-            : Array.isArray(pages) && pages.length === batch.length
-              ? batch.map(read => parseSessionHistoryBlobContentResponse({ SessionHistoryBlobContent: pages.find((blob: SessionHistoryBlobContent) => blob?.blob_id === read.blobId) }, read.blobId))
+          const blobs = currentBatch.length === 1 ? [parseSessionHistoryBlobContentResponse(response, ids[0]!)]
+            : Array.isArray(pages) && pages.length === currentBatch.length
+              ? currentBatch.map(read => parseSessionHistoryBlobContentResponse({ SessionHistoryBlobContent: pages.find((blob: SessionHistoryBlobContent) => blob?.blob_id === read.blobId) }, read.blobId))
               : null
           if (!blobs) throw new Error("The machine returned incomplete history outputs.")
-          batch.forEach((read, i) => read.resolve(blobs[i]!))
-        } catch (error) { batch.forEach(read => read.reject(error)) }
-      })
+          currentBatch.forEach((read, i) => read.resolve(blobs[i]!))
+        } catch (error) {
+          if (currentBatch.length > 1) {
+            const { isReplyTooLargeError } = await import("./history-outline-fit.js")
+            if (isReplyTooLargeError(error)) {
+              const mid = Math.ceil(currentBatch.length / 2)
+              await Promise.all([sendBatch(currentBatch.slice(0, mid)), sendBatch(currentBatch.slice(mid))])
+              return
+            }
+          }
+          currentBatch.forEach(read => read.reject(error))
+        }
+      }
+      return batches.map(sendBatch)
     }))
   }
   return (agentId: string, blob: SessionHistoryOutlineBlob) => new Promise<SessionHistoryBlobContent>((resolve, reject) => {
