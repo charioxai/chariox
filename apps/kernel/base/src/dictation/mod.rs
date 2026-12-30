@@ -1000,41 +1000,95 @@ impl DictationService {
             )
         };
         let filtered = pcm_override.is_some();
-        let (committed_text, committed_lang, pcm) = match (provider, pcm_override) {
-            (
-                DictationProvider::Local,
-                Some(FinalPcmOverride::Tail {
-                    generation: snap_gen,
-                    committed_bytes: snap_committed,
-                    pcm: filtered_tail,
-                }),
-            ) => match committed_prefix {
-                Some((committed_bytes, text, lang))
-                    if snap_gen == upload_generation && snap_committed == committed_bytes =>
-                {
-                    (text, lang, filtered_tail)
+        let (frozen_text, committed_raw_text, committed_text, committed_lang, pcm) =
+            match (provider, pcm_override) {
+                (
+                    DictationProvider::Local,
+                    Some(FinalPcmOverride::Tail {
+                        generation: snap_gen,
+                        committed_bytes: snap_committed,
+                        pcm: filtered_tail,
+                    }),
+                ) => match committed_prefix {
+                    Some(state)
+                        if snap_gen == upload_generation
+                            && snap_committed == state.committed_bytes =>
+                    {
+                        (
+                            state.frozen_text,
+                            state.committed_raw_text,
+                            state.committed_text,
+                            state.language,
+                            filtered_tail,
+                        )
+                    }
+                    Some(state) => {
+                        let offset = (state.committed_bytes as usize).min(raw_pcm.len()) & !1;
+                        (
+                            state.frozen_text,
+                            state.committed_raw_text,
+                            state.committed_text,
+                            state.language,
+                            raw_pcm[offset..].to_vec(),
+                        )
+                    }
+                    None if snap_gen == upload_generation && snap_committed == 0 => (
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        filtered_tail,
+                    ),
+                    None => (
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        raw_pcm,
+                    ),
+                },
+                (DictationProvider::Local, None) => {
+                    if let Some(state) = committed_prefix {
+                        let offset = (state.committed_bytes as usize).min(raw_pcm.len()) & !1;
+                        (
+                            state.frozen_text,
+                            state.committed_raw_text,
+                            state.committed_text,
+                            state.language,
+                            raw_pcm[offset..].to_vec(),
+                        )
+                    } else {
+                        (
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            raw_pcm,
+                        )
+                    }
                 }
-                Some((committed_bytes, text, lang)) => {
-                    let offset = (committed_bytes as usize).min(raw_pcm.len()) & !1;
-                    (text, lang, raw_pcm[offset..].to_vec())
-                }
-                None if snap_gen == upload_generation && snap_committed == 0 => {
-                    (String::new(), String::new(), filtered_tail)
-                }
-                None => (String::new(), String::new(), raw_pcm),
-            },
-            (DictationProvider::Local, None) => {
-                if let Some((committed_bytes, text, lang)) = committed_prefix {
-                    let offset = (committed_bytes as usize).min(raw_pcm.len()) & !1;
-                    (text, lang, raw_pcm[offset..].to_vec())
-                } else {
-                    (String::new(), String::new(), raw_pcm)
-                }
-            }
-            (_, Some(FinalPcmOverride::Full(pcm))) => (String::new(), String::new(), pcm),
-            (_, Some(FinalPcmOverride::Tail { pcm, .. })) => (String::new(), String::new(), pcm),
-            (_, None) => (String::new(), String::new(), raw_pcm),
-        };
+                (_, Some(FinalPcmOverride::Full(pcm))) => (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    pcm,
+                ),
+                (_, Some(FinalPcmOverride::Tail { pcm, .. })) => (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    pcm,
+                ),
+                (_, None) => (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    raw_pcm,
+                ),
+            };
         let started = std::time::Instant::now();
         let pcm_bytes = pcm.len();
         let duration_ms = (pcm_bytes as u64 * 1000) / (DICTATION_SAMPLE_RATE_HZ as u64 * 2);
@@ -1083,6 +1137,7 @@ impl DictationService {
         }
         let service = self.clone();
         let owner_owned = owner.to_owned();
+        let hints_for_format = hints.clone();
         let local_attempted_inner = local_attempted.clone();
         let fallback_reason_inner = fallback_reason_slot.clone();
         let attempt = tokio::task::spawn_blocking(move || {
@@ -1159,15 +1214,17 @@ impl DictationService {
         };
         let outcome = match attempt {
             Ok(Ok(heard)) => {
-                let tail_text = if used_local {
-                    spoken_text(&heard.text)
+                let text = if used_local {
+                    let combined_raw =
+                        streaming::join_transcript_parts(&committed_raw_text, &heard.text);
+                    let formatted_tail = if combined_raw.is_empty() {
+                        String::new()
+                    } else {
+                        format_local_transcript(&combined_raw, &hints_for_format)
+                    };
+                    streaming::join_transcript_parts(&frozen_text, &formatted_tail)
                 } else {
-                    heard.text
-                };
-                let text = match (committed_text.trim(), tail_text.trim()) {
-                    ("", tail) => tail.to_owned(),
-                    (prefix, "") => prefix.to_owned(),
-                    (prefix, tail) => format!("{prefix} {tail}"),
+                    streaming::join_transcript_parts(&committed_text, &heard.text)
                 };
                 let out_lang = if heard.language.is_empty() && !committed_lang.is_empty() {
                     committed_lang
@@ -1465,8 +1522,8 @@ impl DictationService {
             match precomputed_cut_abs {
                 Some(Some(cut_abs)) if cut_abs > committed_start_bytes => {
                     if window_pcm.len() < MIN_SPEECH_BYTES {
-                        // Owner-voice filter dropped this non-owner piece: advance the commit
-                        // watermark past it so it is never re-scanned or re-decoded later.
+                        // Owner-voice filter dropped this non-owner piece: freeze earlier owner
+                        // text and advance the commit watermark past the dropped segment.
                         let mut inner = self.lock();
                         return Ok(inner.partials.record_committed_piece(
                             owner,
@@ -1475,7 +1532,9 @@ impl DictationService {
                             cut_abs,
                             total_bytes,
                             "",
+                            true,
                             &language.label(),
+                            |raw| format_local_transcript(raw, &hints),
                         ));
                     }
                     (window_pcm, Some(cut_abs))
@@ -1520,7 +1579,9 @@ impl DictationService {
                     cut_abs,
                     total_bytes,
                     "",
+                    true,
                     &language.label(),
+                    |raw| format_local_transcript(raw, &hints),
                 ));
             }
             let mut existing = inner.partials.latest(owner, upload_id, generation);
@@ -1541,6 +1602,7 @@ impl DictationService {
         let started = std::time::Instant::now();
         let window_bytes = piece_pcm.len();
         let service = self.clone();
+        let hints_for_format = hints.clone();
         let model_language = language.clone();
         let attempt = tokio::task::spawn_blocking(move || {
             if let Some(key) = remote_key {
@@ -1595,11 +1657,6 @@ impl DictationService {
                 true,
             )
         })??;
-        let cleaned = if used_local {
-            spoken_text(&heard.text)
-        } else {
-            heard.text
-        };
         let mut inner = self.lock();
         let is_slow =
             provider == DictationProvider::Local && elapsed >= inner.partial_slow_threshold;
@@ -1619,14 +1676,21 @@ impl DictationService {
                     generation,
                     new_committed_bytes,
                     total_bytes,
-                    &cleaned,
+                    &heard.text,
+                    false,
                     &heard.language,
+                    |raw| format_local_transcript(raw, &hints_for_format),
                 );
                 if is_slow {
                     inner.partials.mark_slow(owner, upload_id, generation);
                 }
                 return Ok(hypothesis);
             }
+            let cleaned = if used_local {
+                format_local_transcript(&heard.text, &hints_for_format)
+            } else {
+                heard.text
+            };
             if cleaned.is_empty() {
                 let mut existing = inner.partials.latest(owner, upload_id, generation);
                 if !existing.text.is_empty() {
@@ -1649,6 +1713,11 @@ impl DictationService {
             }
             Ok(hypothesis)
         } else {
+            let cleaned = if used_local {
+                format_local_transcript(&heard.text, &hints_for_format)
+            } else {
+                heard.text
+            };
             Ok(PartialHypothesis {
                 text: cleaned,
                 stable_prefix: String::new(),
@@ -1825,6 +1894,13 @@ fn read_key(
         })?
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(missing)
+}
+
+/// Single entry point for local post-decode text formatting over cumulative raw words.
+/// Downstream local text steps (`#5007` digits, `#5009` local name rescue) hook in here and
+/// nowhere else; callers always pass raw words rather than previously formatted output.
+pub(crate) fn format_local_transcript(raw: &str, _hints: &[String]) -> String {
+    spoken_text(raw)
 }
 
 /// Drops whisper's non-speech annotations such as `[BLANK_AUDIO]` and `(music)`.

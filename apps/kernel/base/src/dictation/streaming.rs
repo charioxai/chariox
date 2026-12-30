@@ -165,12 +165,33 @@ pub struct PartialHypothesis {
     pub processed_bytes: u64,
 }
 
+/// Raw and formatted state carried across local pause-committed pieces for one upload generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommittedLocalState {
+    pub committed_bytes: u64,
+    pub frozen_text: String,
+    pub committed_raw_text: String,
+    pub committed_text: String,
+    pub language: String,
+}
+
+/// Joins two non-empty transcript spans with a single ASCII space.
+pub(crate) fn join_transcript_parts(left: &str, right: &str) -> String {
+    match (left.trim(), right.trim()) {
+        ("", right) => right.to_owned(),
+        (left, "") => left.to_owned(),
+        (left, right) => format!("{left} {right}"),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PartialState {
     generation: u64,
     last_processed_bytes: u64,
     window_start_bytes: u64,
     committed_bytes: u64,
+    frozen_text: String,
+    committed_raw_text: String,
     committed_text: String,
     owner_matched: bool,
     previous_text: String,
@@ -445,6 +466,8 @@ impl StreamingPartialTracker {
                 last_processed_bytes: total_bytes,
                 window_start_bytes,
                 committed_bytes: 0,
+                frozen_text: String::new(),
+                committed_raw_text: String::new(),
                 committed_text: String::new(),
                 owner_matched: false,
                 previous_text: normalized.clone(),
@@ -513,6 +536,8 @@ impl StreamingPartialTracker {
                 last_processed_bytes: 0,
                 window_start_bytes: 0,
                 committed_bytes: 0,
+                frozen_text: String::new(),
+                committed_raw_text: String::new(),
                 committed_text: String::new(),
                 owner_matched: true,
                 previous_text: String::new(),
@@ -580,6 +605,8 @@ impl StreamingPartialTracker {
                 last_processed_bytes: scanned_bytes,
                 window_start_bytes: 0,
                 committed_bytes: 0,
+                frozen_text: String::new(),
+                committed_raw_text: String::new(),
                 committed_text: String::new(),
                 owner_matched: false,
                 previous_text: String::new(),
@@ -597,23 +624,33 @@ impl StreamingPartialTracker {
         }
     }
 
-    /// Appends one decoded pause-terminated piece and advances `committed_bytes` so Stop
-    /// decodes only the uncommitted tail after it.
+    /// Appends one decoded pause-terminated raw piece, formats fresh from cumulative raw words
+    /// since the last dropped-segment barrier, and advances `committed_bytes` so Stop decodes
+    /// only the uncommitted tail after it.
+    ///
+    /// When `piece_dropped` is true (e.g., owner-voice filtering removed a non-owner piece),
+    /// any text committed before the dropped segment is frozen so owner words before and after
+    /// the dropped stranger piece both survive without fusing across the barrier.
     #[allow(clippy::too_many_arguments)]
-    pub fn record_committed_piece(
+    pub fn record_committed_piece<F>(
         &mut self,
         owner: &str,
         upload_id: &str,
         generation: u64,
         new_committed_bytes: u64,
         scanned_bytes: u64,
-        piece_text: &str,
+        raw_piece: &str,
+        piece_dropped: bool,
         language: &str,
-    ) -> PartialHypothesis {
+        format_raw: F,
+    ) -> PartialHypothesis
+    where
+        F: FnOnce(&str) -> String,
+    {
         let now = Instant::now();
         self.evict_expired(now);
         let key = (owner.to_string(), upload_id.to_string());
-        let piece = piece_text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let raw = raw_piece.split_whitespace().collect::<Vec<_>>().join(" ");
 
         if let Some(entry) = self.entries.get_mut(&key) {
             if generation < entry.generation {
@@ -626,11 +663,17 @@ impl StreamingPartialTracker {
             }
             if entry.generation == generation {
                 if new_committed_bytes > entry.committed_bytes {
-                    if !piece.is_empty() {
+                    if piece_dropped {
                         if !entry.committed_text.is_empty() {
-                            entry.committed_text.push(' ');
+                            entry.frozen_text = entry.committed_text.clone();
+                            entry.committed_raw_text.clear();
                         }
-                        entry.committed_text.push_str(&piece);
+                    } else if !raw.is_empty() {
+                        entry.committed_raw_text =
+                            join_transcript_parts(&entry.committed_raw_text, &raw);
+                        let tail_formatted = format_raw(&entry.committed_raw_text);
+                        entry.committed_text =
+                            join_transcript_parts(&entry.frozen_text, &tail_formatted);
                     }
                     entry.committed_bytes = new_committed_bytes;
                 }
@@ -665,6 +708,12 @@ impl StreamingPartialTracker {
             }
         }
         let processed_bytes = scanned_bytes.max(new_committed_bytes);
+        let (committed_raw_text, formatted) = if piece_dropped || raw.is_empty() {
+            (String::new(), String::new())
+        } else {
+            let formatted = format_raw(&raw);
+            (raw, formatted)
+        };
         self.entries.insert(
             key,
             PartialState {
@@ -672,36 +721,44 @@ impl StreamingPartialTracker {
                 last_processed_bytes: processed_bytes,
                 window_start_bytes: 0,
                 committed_bytes: new_committed_bytes,
-                committed_text: piece.clone(),
+                frozen_text: String::new(),
+                committed_raw_text,
+                committed_text: formatted.clone(),
                 owner_matched: false,
-                previous_text: piece.clone(),
-                stable_prefix: piece.clone(),
+                previous_text: formatted.clone(),
+                stable_prefix: formatted.clone(),
                 language: language.to_string(),
                 slow: false,
                 touched: now,
             },
         );
         PartialHypothesis {
-            text: piece.clone(),
-            stable_prefix: piece,
+            text: formatted.clone(),
+            stable_prefix: formatted,
             language: language.to_string(),
             processed_bytes: new_committed_bytes,
         }
     }
 
-    /// Consumes and returns `(committed_bytes, committed_text, language)` for `generation`
-    /// when final `Transcribe` runs on Stop.
-    pub fn take_committed(
+    /// Consumes and returns the committed local state for `generation` when final `Transcribe`
+    /// runs on Stop.
+    pub(crate) fn take_committed(
         &mut self,
         owner: &str,
         upload_id: &str,
         generation: u64,
-    ) -> Option<(u64, String, String)> {
+    ) -> Option<CommittedLocalState> {
         let entry = self
             .entries
             .remove(&(owner.to_string(), upload_id.to_string()))?;
         if entry.generation == generation && entry.committed_bytes > 0 {
-            Some((entry.committed_bytes, entry.committed_text, entry.language))
+            Some(CommittedLocalState {
+                committed_bytes: entry.committed_bytes,
+                frozen_text: entry.frozen_text,
+                committed_raw_text: entry.committed_raw_text,
+                committed_text: entry.committed_text,
+                language: entry.language,
+            })
         } else {
             None
         }

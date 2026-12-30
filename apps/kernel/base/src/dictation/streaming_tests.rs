@@ -2714,3 +2714,126 @@ fn part3a_finds_pause_after_long_continuous_clause() {
         pcm.len()
     );
 }
+
+#[test]
+fn part3a_committed_raw_text_reformats_fresh_from_raw_and_freezes_across_dropped_stranger_barrier()
+{
+    // Simulates downstream post-processing (e.g. digits/name rescue):
+    // - "Four hundred" alone formats to "400"
+    // - "Four hundred twenty five." formats to "425." ONLY when given raw words (not "400 twenty five.")
+    let mut format_inputs = Vec::<String>::new();
+    let mut simulate_formatter = |raw: &str| -> String {
+        format_inputs.push(raw.to_owned());
+        match raw {
+            "Four hundred" => "400".to_owned(),
+            "Four hundred twenty five." => "425.".to_owned(),
+            other => other.to_owned(),
+        }
+    };
+
+    // Normal 2-piece recording: piece 2 must receive full raw words, never previously formatted "400".
+    let mut tracker = StreamingPartialTracker::new();
+    let p1 = tracker.record_committed_piece(
+        OWNER,
+        "raw-fresh",
+        1,
+        32_000,
+        32_000,
+        "Four hundred",
+        false,
+        "en",
+        &mut simulate_formatter,
+    );
+    assert_eq!(p1.text, "400");
+    let p2 = tracker.record_committed_piece(
+        OWNER,
+        "raw-fresh",
+        1,
+        64_000,
+        64_000,
+        "twenty five.",
+        false,
+        "en",
+        &mut simulate_formatter,
+    );
+    assert_eq!(p2.text, "425.");
+    assert_eq!(
+        format_inputs,
+        vec!["Four hundred", "Four hundred twenty five."],
+        "formatter must always receive cumulative raw words, never previously formatted text"
+    );
+
+    // Owner piece -> dropped stranger piece -> Owner piece:
+    // dropped piece freezes earlier formatted text so both owner pieces survive without fusing across the barrier.
+    let mut barrier_inputs = Vec::<String>::new();
+    let mut barrier_formatter = |raw: &str| -> String {
+        barrier_inputs.push(raw.to_owned());
+        match raw {
+            "Four hundred" => "400".to_owned(),
+            "Four hundred twenty five." => "425.".to_owned(),
+            other => other.to_owned(),
+        }
+    };
+    let b1 = tracker.record_committed_piece(
+        OWNER,
+        "dropped-barrier",
+        1,
+        32_000,
+        32_000,
+        "Four hundred",
+        false,
+        "en",
+        &mut barrier_formatter,
+    );
+    assert_eq!(b1.text, "400");
+    let b_drop = tracker.record_committed_piece(
+        OWNER,
+        "dropped-barrier",
+        1,
+        64_000,
+        64_000,
+        "",
+        true,
+        "en",
+        &mut barrier_formatter,
+    );
+    assert_eq!(b_drop.text, "400");
+    let b2 = tracker.record_committed_piece(
+        OWNER,
+        "dropped-barrier",
+        1,
+        96_000,
+        96_000,
+        "twenty five.",
+        false,
+        "en",
+        &mut barrier_formatter,
+    );
+    assert_eq!(
+        b2.text, "400 twenty five.",
+        "owner words before and after a dropped stranger piece must both survive without fusing"
+    );
+    assert_eq!(
+        barrier_inputs,
+        vec!["Four hundred", "twenty five."],
+        "formatter after a dropped barrier must see only post-barrier raw words"
+    );
+}
+
+#[test]
+fn part3a_format_local_transcript_is_idempotent() {
+    let samples = [
+        "  Hello   [BLANK_AUDIO]  world.  ",
+        "Check (music) two, three, four.",
+        "I need four hundred. Twenty five people came.",
+        "That is a good point to do later.",
+    ];
+    for raw in samples {
+        let once = super::format_local_transcript(raw, &[]);
+        let twice = super::format_local_transcript(&once, &[]);
+        assert_eq!(
+            once, twice,
+            "format_local_transcript must be idempotent for {raw:?}"
+        );
+    }
+}

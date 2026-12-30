@@ -1535,3 +1535,141 @@ test("part3a: compact phone viewport streams live PCM past 2.5 s instead of stop
   const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
   assert.equal(field.value, "long phone dictation past two point five seconds")
 })
+
+test("part3a: revised partial text replaces its own dictated span instead of appending", async t => {
+  let push: ((pcm: Uint8Array) => void) | null = null
+  const recorder: DictationRecorder = {
+    async begin() { throw new Error("expected live dictation") },
+    async beginLive(onPcm, _onLevel, events) {
+      push = onPcm
+      events?.onAudioPiece?.()
+      return { stop: async () => {}, abort() {} }
+    },
+  }
+  const shell = await mount(t, { compact: false, dictation: recorder })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  shell.kernel.dictation.partialTexts = ["400", "425"]
+  shell.kernel.dictation.text = "425"
+
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await act(async () => {
+    field.focus()
+    field.value = "Total:"
+    field.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+    field.setSelectionRange(field.value.length, field.value.length)
+  })
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+  await act(async () => { push!(speech) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(field.value, "Total: 400")
+
+  await act(async () => { push!(speech) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(field.value, "Total: 425", "revised partial must replace its own dictated span, never append")
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 35)) })
+  assert.equal(field.value, "Total: 425")
+})
+
+test("part3a: revised partial text never moves a cursor or selection the person placed elsewhere", async t => {
+  let push: ((pcm: Uint8Array) => void) | null = null
+  const recorder: DictationRecorder = {
+    async begin() { throw new Error("expected live dictation") },
+    async beginLive(onPcm, _onLevel, events) {
+      push = onPcm
+      events?.onAudioPiece?.()
+      return { stop: async () => {}, abort() {} }
+    },
+  }
+  const shell = await mount(t, { compact: false, dictation: recorder })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  shell.kernel.dictation.partialTexts = ["400", "425", "425 units"]
+  shell.kernel.dictation.text = "425 units"
+
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await act(async () => {
+    field.focus()
+    field.value = "Draft note:"
+    field.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+    field.setSelectionRange(field.value.length, field.value.length)
+  })
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+  await act(async () => { push!(speech) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(field.value, "Draft note: 400")
+
+  // Person moves cursor before the dictated span; revised partial "400" -> "425" must keep cursor at 5.
+  field.setSelectionRange(5, 5)
+  await act(async () => { push!(speech) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(field.value, "Draft note: 425")
+  assert.equal(field.selectionStart, 5, "partial update must not jump user-placed cursor")
+  assert.equal(field.selectionEnd, 5, "partial update must not jump user-placed cursor end")
+
+  // Person selects "Draft" [0..5]; next partial and Stop must preserve [0..5].
+  field.setSelectionRange(0, 5)
+  await act(async () => { push!(speech) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(field.value, "Draft note: 425 units")
+  assert.equal(field.selectionStart, 0, "partial update must preserve user selection start")
+  assert.equal(field.selectionEnd, 5, "partial update must preserve user selection end")
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 35)) })
+  assert.equal(field.value, "Draft note: 425 units")
+  assert.equal(field.selectionStart, 0, "Stop commit must preserve user selection start")
+  assert.equal(field.selectionEnd, 5, "Stop commit must preserve user selection end")
+})
+
+test("part3a: typing or correcting while partial text is shown cancels dictation and is never overwritten", async t => {
+  let push: ((pcm: Uint8Array) => void) | null = null
+  let aborted = 0
+  const recorder: DictationRecorder = {
+    async begin() { throw new Error("expected live dictation") },
+    async beginLive(onPcm, _onLevel, events) {
+      push = onPcm
+      events?.onAudioPiece?.()
+      return { stop: async () => {}, abort() { aborted += 1 } }
+    },
+  }
+  const shell = await mount(t, { compact: false, dictation: recorder })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  shell.kernel.dictation.partialTexts = ["400", "425"]
+  shell.kernel.dictation.text = "425"
+
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await act(async () => {
+    field.focus()
+    field.value = "Total:"
+    field.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+    field.setSelectionRange(field.value.length, field.value.length)
+  })
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+  await act(async () => { push!(speech) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(field.value, "Total: 400")
+
+  // Person corrects "400" -> "450" while dictation is active.
+  await act(async () => {
+    field.value = "Total: 450"
+    field.setSelectionRange(10, 10)
+    field.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+  })
+  assert.equal(aborted, 1, "typing/correcting must cancel active dictation")
+  assert.equal(pressed(shell), "false")
+
+  // Late audio / partial must never overwrite what the person typed.
+  await act(async () => { push!(speech) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.equal(field.value, "Total: 450", "late partial must not overwrite user correction")
+})

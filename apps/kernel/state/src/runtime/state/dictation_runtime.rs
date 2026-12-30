@@ -1287,4 +1287,150 @@ mod row_2557_open_phone_mic_tests {
             "guest-only dictation across committed pause + Stop must keep both pieces"
         );
     }
+
+    #[tokio::test]
+    async fn part3a_owner_words_before_and_after_dropped_stranger_piece_both_survive() {
+        // Owner speaks piece 1 -> pause -> stranger speaks piece 2 -> pause (dropped!) ->
+        // owner speaks piece 3 -> Stop: both owner pieces must reach STT and survive in order,
+        // while the stranger piece between them is dropped and never reaches STT.
+        let (_dir, state, stt_calls, seen, state_root) = build_open_phone_runtime();
+        let owner = "owner-p2-sandwich";
+        owner_voice_fixture::put_model(&state_root);
+        let owner_voice = state
+            .owned
+            .calls
+            .owner_voice()
+            .expect("test modem provides owner_voice");
+        owner_voice
+            .record(owner, &owner_voice_fixture::speech(20, false))
+            .unwrap();
+
+        let mut offset = 0usize;
+        async fn append_pcm_from(
+            state: &KernelRuntimeState,
+            owner: &str,
+            upload_id: &str,
+            off: &mut usize,
+            pcm: &[u8],
+        ) {
+            use base64::Engine as _;
+            for (i, chunk) in pcm.chunks(64 * 1024).enumerate() {
+                let chunk_off = *off as u64;
+                let cmd = DictationCommand::AppendAudio {
+                    upload_id: upload_id.to_owned(),
+                    offset: chunk_off,
+                    pcm_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
+                };
+                let req = KernelCommand::from_local_request(
+                    &format!("sandwich-append-{chunk_off}-{i}"),
+                    None,
+                    None,
+                    &LocalDaemonRequest::Dictation(DictationRequest {
+                        command: cmd.clone(),
+                    }),
+                );
+                state
+                    .dictation_request(&req, owner, cmd, true)
+                    .await
+                    .unwrap();
+                *off += chunk.len();
+            }
+        }
+
+        // 1) Owner piece 1 (2 s speech + 1 s pause) -> partial commits piece 1.
+        let mut p1 = vec![0u8; 16_000]; // 0.5 s lead
+        p1.extend_from_slice(&owner_voice_fixture::speech(2, false));
+        p1.extend_from_slice(&vec![0u8; 16_000 * 2]); // 1.0 s pause
+        append_pcm_from(&state, owner, "owner-sandwich", &mut offset, &p1).await;
+        let partial1_cmd = DictationCommand::TranscribePartial {
+            upload_id: "owner-sandwich".into(),
+            context: None,
+        };
+        let partial1_req = KernelCommand::from_local_request(
+            "sandwich-p1",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: partial1_cmd.clone(),
+            }),
+        );
+        let DictationResult::PartialTranscript { text: t1, .. } = state
+            .dictation_request(&partial1_req, owner, partial1_cmd, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected partial 1");
+        };
+        assert!(!t1.is_empty());
+        assert_eq!(stt_calls.load(Ordering::SeqCst), 1);
+
+        // 2) Loud stranger piece (2 s speech + 1 s pause) -> partial drops it (zero extra STT).
+        let mut stranger = owner_voice_fixture::speech(2, true);
+        stranger.extend_from_slice(&vec![0u8; 16_000 * 2]); // 1.0 s pause
+        append_pcm_from(&state, owner, "owner-sandwich", &mut offset, &stranger).await;
+        let partial2_cmd = DictationCommand::TranscribePartial {
+            upload_id: "owner-sandwich".into(),
+            context: None,
+        };
+        let partial2_req = KernelCommand::from_local_request(
+            "sandwich-p2",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: partial2_cmd.clone(),
+            }),
+        );
+        let DictationResult::PartialTranscript { text: t2, .. } = state
+            .dictation_request(&partial2_req, owner, partial2_cmd, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected partial 2");
+        };
+        assert_eq!(
+            t2, t1,
+            "dropped stranger piece must leave owner text unchanged"
+        );
+        assert_eq!(
+            stt_calls.load(Ordering::SeqCst),
+            1,
+            "dropped stranger piece between owner pieces must never reach STT (seen={:?})",
+            seen.lock().unwrap()
+        );
+
+        // 3) Owner piece 2 (2 s speech) -> Stop decodes piece 2 and returns both owner pieces.
+        let p3 = owner_voice_fixture::speech(2, false);
+        append_pcm_from(&state, owner, "owner-sandwich", &mut offset, &p3).await;
+        let stop_cmd = DictationCommand::Transcribe {
+            upload_id: "owner-sandwich".into(),
+            context: None,
+        };
+        let stop_req = KernelCommand::from_local_request(
+            "sandwich-stop",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: stop_cmd.clone(),
+            }),
+        );
+        let DictationResult::Transcript {
+            text: final_text, ..
+        } = state
+            .dictation_request(&stop_req, owner, stop_cmd, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected final transcript");
+        };
+        assert_eq!(
+            stt_calls.load(Ordering::SeqCst),
+            2,
+            "owner piece 1 and owner piece 2 must both decode (seen={:?})",
+            seen.lock().unwrap()
+        );
+        assert!(
+            final_text.starts_with(&t1) && final_text.len() > t1.len(),
+            "final transcript must keep both owner pieces before and after dropped stranger: t1={t1:?} final={final_text:?}"
+        );
+    }
 }
