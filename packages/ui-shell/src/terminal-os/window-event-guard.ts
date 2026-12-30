@@ -10,6 +10,7 @@ const bubblePassive = { capture: false, passive: true } as const
 type Tracker = {
   count: number
   active: string | null
+  event: Event | null
   timer: ReturnType<typeof setTimeout> | null
   readonly onCapture: (event: Event) => void
   readonly onBubble: () => void
@@ -35,6 +36,7 @@ export function acquireWindowEventGuard(win: Window | null | undefined): () => v
   if (!tracker) {
     const clear = () => {
       created.active = null
+      created.event = null
       if (created.timer !== null) {
         clearTimeout(created.timer)
         created.timer = null
@@ -43,17 +45,22 @@ export function acquireWindowEventGuard(win: Window | null | undefined): () => v
     const created: Tracker = {
       count: 0,
       active: null,
+      event: null,
       timer: null,
       onCapture: event => {
         created.active = windowNameFromTarget(event.target)
-        // Clear in a macrotask (not microtask): browsers run microtasks between capture and downstream listeners on native clicks.
+        created.event = created.active ? event : null
+        // event.eventPhase is 1..3 strictly during active dispatch (even across native microtask checkpoints) and resets to 0 on exit; timer only releases the GC reference after stopPropagation().
         if (created.timer !== null) clearTimeout(created.timer)
         created.timer = created.active ? setTimeout(clear, 0) : null
       },
       onBubble: clear,
       onError: event => {
         const name = created.active
-        if (!name) return
+        if (!name || !created.event || created.event.eventPhase === 0) {
+          clear()
+          return
+        }
         event.preventDefault()
         clear()
         logWindowError(name, event.error ?? new Error("Window event error"))
@@ -71,6 +78,8 @@ export function acquireWindowEventGuard(win: Window | null | undefined): () => v
   const current = tracker
   return () => {
     if (--current.count <= 0) {
+      current.active = null
+      current.event = null
       if (current.timer !== null) {
         clearTimeout(current.timer)
         current.timer = null

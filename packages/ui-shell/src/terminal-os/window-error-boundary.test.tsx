@@ -716,7 +716,7 @@ test("window isolation: catcher still isolates render errors and logs via fallba
   }
 })
 
-test("window isolation: event guard keeps window ownership across browser microtask checkpoints during propagation and clears after the dispatch task for stopped events", async t => {
+test("window isolation: event guard contains errors only while a window event is actively dispatching and never claims already-queued timers after stopPropagation", async t => {
   const logged = captureConsoleErrors(t)
   const host = document.createElement("div")
   host.setAttribute("data-window-name", "Messages")
@@ -725,30 +725,44 @@ test("window isolation: event guard keeps window ownership across browser microt
   document.body.append(host)
   const stopGuard = acquireWindowEventGuard(window)
 
-  // Stop propagation on the target so bubble does not clear active early, and verify microtask checkpoint does not clear it.
-  const stopProp = (event: Event) => { event.stopPropagation() }
-  btn.addEventListener("click", stopProp)
-
-  try {
-    btn.dispatchEvent(new window.MouseEvent("click", { bubbles: true }))
-    // Simulate the HTML spec microtask checkpoint between capture and downstream listener in native browser dispatch.
-    await Promise.resolve()
-
+  let inDispatchPrevented = false
+  const onTargetClick = (event: Event) => {
+    event.stopPropagation()
     const errEvt = new window.ErrorEvent("error", { error: new Error("SECRET_NATIVE_CLICK_ERR"), cancelable: true })
     window.dispatchEvent(errEvt)
-    assert.equal(errEvt.defaultPrevented, true, "error during native event dispatch after microtask checkpoint must still be contained")
-    assert.ok(logged.some(line => line.includes("window.Messages")), "must log window name after microtask checkpoint")
+    inDispatchPrevented = errEvt.defaultPrevented
+  }
+  btn.addEventListener("click", onTargetClick)
+
+  try {
+    // 1. Error thrown while the stopped-propagation click is actively dispatching (eventPhase !== 0) is contained and logged without content.
+    btn.dispatchEvent(new window.MouseEvent("click", { bubbles: true }))
+    assert.equal(inDispatchPrevented, true, "error during active window event dispatch must be contained")
+    assert.ok(logged.some(line => line.includes("window.Messages")), "must log window name for in-dispatch error")
     assert.equal(logged.some(line => line.includes("SECRET_NATIVE_CLICK_ERR")), false, "must never log error message content")
 
-    // After a stopped event's dispatch task finishes (macrotask), ownership must clear so unrelated errors are not attributed to the window.
+    // 2. An already-queued timer of another window/shell (FIFO ahead of clear's setTimeout) must NOT be claimed after a stopPropagation() click finishes.
     logged.length = 0
+    btn.removeEventListener("click", onTargetClick)
+    const stopOnly = (event: Event) => { event.stopPropagation() }
+    btn.addEventListener("click", stopOnly)
+    let timerEvtPrevented: boolean | null = null
+    const timerDone = new Promise<void>(resolve => {
+      setTimeout(() => {
+        const timerErr = new window.ErrorEvent("error", { error: new Error("WINDOW_B_TIMER_ERR"), cancelable: true })
+        window.dispatchEvent(timerErr)
+        timerEvtPrevented = timerErr.defaultPrevented
+        resolve()
+      }, 0)
+    })
+    // Dispatch stopPropagation click synchronously AFTER queueing Window B's timer (so Window B's timer runs BEFORE clear's setTimeout).
     btn.dispatchEvent(new window.MouseEvent("click", { bubbles: true }))
-    await new Promise(resolve => setTimeout(resolve, 0))
-    const unrelatedEvt = new window.ErrorEvent("error", { error: new Error("UNRELATED_SHELL_ERR"), cancelable: true })
-    window.dispatchEvent(unrelatedEvt)
-    assert.equal(unrelatedEvt.defaultPrevented, false, "unrelated error after dispatch task must not be claimed by stopped window event")
+    await timerDone
+    btn.removeEventListener("click", stopOnly)
+    assert.equal(timerEvtPrevented, false, "already-queued timer error after stopPropagation click must not be swallowed")
+    assert.equal(logged.some(line => line.includes("window.Messages")), false, "already-queued timer error must not be attributed to Messages")
   } finally {
-    btn.removeEventListener("click", stopProp)
+    btn.removeEventListener("click", onTargetClick)
     stopGuard()
     host.remove()
   }
