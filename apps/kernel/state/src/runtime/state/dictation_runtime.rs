@@ -460,7 +460,9 @@ mod row_2557_open_phone_mic_tests {
         std::path::PathBuf,
     );
 
-    fn build_open_phone_runtime() -> OpenPhoneRuntimeFixture {
+    fn build_open_phone_runtime_with_engine(
+        engine: Arc<dyn SpeechEngine>,
+    ) -> (TestTempDir, KernelRuntimeState, std::path::PathBuf) {
         let dir = TestTempDir::new("row2557-open-phone-mic");
         let path = dir.path().to_path_buf();
         let mut config = DaemonConfig::for_tests().with_session_history_root(path.join("history"));
@@ -473,8 +475,6 @@ mod row_2557_open_phone_mic_tests {
             Some(path.join("artifact-index.sqlite").display().to_string());
         let state_root = config.private_runtime_state_root();
         let mut app = DaemonApp::bootstrap(config).unwrap();
-        let stt_calls = Arc::new(AtomicUsize::new(0));
-        let seen_samples = Arc::new(std::sync::Mutex::new(Vec::new()));
         let model_dir = path.join("dictation");
         std::fs::create_dir_all(&model_dir).unwrap();
         std::fs::write(model_dir.join("model.bin"), b"fake-model-bytes").unwrap();
@@ -487,10 +487,7 @@ mod row_2557_open_phone_mic_tests {
                 sha256: "0".repeat(64),
                 size_bytes: 16,
             },
-            Arc::new(RecordingEngine {
-                calls: Arc::clone(&stt_calls),
-                seen_samples: Arc::clone(&seen_samples),
-            }),
+            engine,
         );
         let config_proj = app.config_projection_store();
         let sessions = app.session_state_store();
@@ -535,6 +532,17 @@ mod row_2557_open_phone_mic_tests {
             meta,
             workspace,
         );
+        (dir, state, state_root)
+    }
+
+    fn build_open_phone_runtime() -> OpenPhoneRuntimeFixture {
+        let stt_calls = Arc::new(AtomicUsize::new(0));
+        let seen_samples = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (dir, state, state_root) =
+            build_open_phone_runtime_with_engine(Arc::new(RecordingEngine {
+                calls: Arc::clone(&stt_calls),
+                seen_samples: Arc::clone(&seen_samples),
+            }));
         (dir, state, stt_calls, seen_samples, state_root)
     }
 
@@ -1439,5 +1447,654 @@ mod row_2557_open_phone_mic_tests {
             !final_text.is_empty() && final_text != t1,
             "final transcript must reflect both owner pieces before and after dropped stranger: t1={t1:?} final={final_text:?}"
         );
+    }
+
+    struct ScriptedUntimedEngine {
+        responses: std::sync::Mutex<std::collections::VecDeque<String>>,
+        seen_samples: Arc<std::sync::Mutex<Vec<usize>>>,
+        stranger_seen: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl ScriptedUntimedEngine {
+        fn new(
+            responses: &[&str],
+        ) -> (
+            Arc<Self>,
+            Arc<std::sync::Mutex<Vec<usize>>>,
+            Arc<std::sync::atomic::AtomicBool>,
+        ) {
+            let seen_samples = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let stranger_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let engine = Arc::new(Self {
+                responses: std::sync::Mutex::new(
+                    responses.iter().map(|s| (*s).to_owned()).collect(),
+                ),
+                seen_samples: Arc::clone(&seen_samples),
+                stranger_seen: Arc::clone(&stranger_seen),
+            });
+            (engine, seen_samples, stranger_seen)
+        }
+    }
+
+    impl SpeechEngine for ScriptedUntimedEngine {
+        fn transcribe(
+            &self,
+            _model: &Path,
+            samples: &[f32],
+            languages: &RecognitionLanguages,
+        ) -> Result<Transcription, String> {
+            self.seen_samples.lock().unwrap().push(samples.len());
+            // owner_voice_fixture: owner peak is 0.3, loud stranger peak is 0.9.
+            let has_stranger = samples.iter().any(|s| s.abs() > 0.55);
+            if has_stranger {
+                self.stranger_seen.store(true, Ordering::SeqCst);
+            }
+            let mut text = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| "unexpected-extra-call".into());
+            if has_stranger {
+                text.push_str(" STRANGER_LEAKED");
+            }
+            Ok(Transcription {
+                text,
+                language: languages.label(),
+            })
+        }
+
+        fn release(&self) {}
+    }
+
+    async fn append_pcm_from_offset(
+        state: &KernelRuntimeState,
+        owner: &str,
+        upload_id: &str,
+        off: &mut usize,
+        pcm: &[u8],
+        from_device_screen: bool,
+    ) {
+        use base64::Engine as _;
+        for (i, chunk) in pcm.chunks(64 * 1024).enumerate() {
+            let chunk_off = *off as u64;
+            let cmd = DictationCommand::AppendAudio {
+                upload_id: upload_id.to_owned(),
+                offset: chunk_off,
+                pcm_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
+            };
+            let req = KernelCommand::from_local_request(
+                format!("append-{upload_id}-{chunk_off}-{i}"),
+                None,
+                None,
+                &LocalDaemonRequest::Dictation(DictationRequest {
+                    command: cmd.clone(),
+                }),
+            );
+            state
+                .dictation_request(&req, owner, cmd, from_device_screen)
+                .await
+                .unwrap();
+            *off += chunk.len();
+        }
+    }
+
+    #[tokio::test]
+    async fn part3a_untimed_filter_on_owner_stranger_owner_unfound_seam_during_partials_never_leaks_stranger(
+    ) {
+        // Untimed engine, "only my voice" filter ON:
+        // owner piece 0 (2 s) -> owner piece 1 (4 s, confirms piece 0, slices provisional to 2 s) ->
+        // loud stranger (2 s, dropped!) -> owner piece 2 (4 s, overlap not found -> seam_uncertain) -> Stop.
+        // Stop re-hears from the last sure pause using ONLY the filtered owner audio; stranger audio
+        // must NEVER reach STT and must appear nowhere, while every owner word appears once.
+        let (engine_on, seen_on, stranger_seen_on) = ScriptedUntimedEngine::new(&[
+            "First sure sentence.",
+            "First sure sentence. Second owner clause alpha beta.",
+            "alpa betta third owner clause gamma delta.",
+            "Second owner clause alpha beta. Third owner clause gamma delta.",
+        ]);
+        let (_dir_on, state_on, root_on) = build_open_phone_runtime_with_engine(engine_on);
+        let owner = "owner-filter-partial-uncertain";
+        owner_voice_fixture::put_model(&root_on);
+        state_on
+            .owned
+            .calls
+            .owner_voice()
+            .unwrap()
+            .record(owner, &owner_voice_fixture::speech(20, false))
+            .unwrap();
+
+        let mut off = 0usize;
+        let mut p0 = vec![0u8; 16_000];
+        p0.extend_from_slice(&owner_voice_fixture::speech(2, false));
+        p0.extend_from_slice(&vec![0u8; 32_000]);
+        append_pcm_from_offset(&state_on, owner, "uncertain-on", &mut off, &p0, true).await;
+        let p_cmd = DictationCommand::TranscribePartial {
+            upload_id: "uncertain-on".into(),
+            context: None,
+        };
+        let p_req = |id: &str| {
+            KernelCommand::from_local_request(
+                id,
+                None,
+                None,
+                &LocalDaemonRequest::Dictation(DictationRequest {
+                    command: p_cmd.clone(),
+                }),
+            )
+        };
+        let _ = state_on
+            .dictation_request(&p_req("u-p0"), owner, p_cmd.clone(), true)
+            .await
+            .unwrap();
+
+        let mut p1 = owner_voice_fixture::speech(4, false);
+        p1.extend_from_slice(&vec![0u8; 32_000]);
+        append_pcm_from_offset(&state_on, owner, "uncertain-on", &mut off, &p1, true).await;
+        let DictationResult::PartialTranscript { text: t1, .. } = state_on
+            .dictation_request(&p_req("u-p1"), owner, p_cmd.clone(), true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected partial 1");
+        };
+        assert_eq!(seen_on.lock().unwrap().len(), 2);
+
+        let mut stranger = owner_voice_fixture::speech(2, true);
+        stranger.extend_from_slice(&vec![0u8; 32_000]);
+        append_pcm_from_offset(&state_on, owner, "uncertain-on", &mut off, &stranger, true).await;
+        let DictationResult::PartialTranscript { text: t_drop, .. } = state_on
+            .dictation_request(&p_req("u-drop"), owner, p_cmd.clone(), true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected dropped partial");
+        };
+        assert_eq!(t_drop, t1);
+        assert_eq!(seen_on.lock().unwrap().len(), 2);
+
+        let mut p2 = owner_voice_fixture::speech(4, false);
+        p2.extend_from_slice(&vec![0u8; 32_000]);
+        append_pcm_from_offset(&state_on, owner, "uncertain-on", &mut off, &p2, true).await;
+        let _ = state_on
+            .dictation_request(&p_req("u-p2"), owner, p_cmd.clone(), true)
+            .await
+            .unwrap();
+        assert_eq!(seen_on.lock().unwrap().len(), 3);
+
+        let stop_cmd = DictationCommand::Transcribe {
+            upload_id: "uncertain-on".into(),
+            context: None,
+        };
+        let stop_req = KernelCommand::from_local_request(
+            "u-stop",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: stop_cmd.clone(),
+            }),
+        );
+        let DictationResult::Transcript { text: final_on, .. } = state_on
+            .dictation_request(&stop_req, owner, stop_cmd, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected final transcript");
+        };
+        assert!(
+            !stranger_seen_on.load(Ordering::SeqCst),
+            "stranger audio must NEVER reach STT when Stop re-hears an uncertain seam"
+        );
+        assert!(
+            !final_on.contains("STRANGER_LEAKED"),
+            "stranger words must appear nowhere: {final_on:?}"
+        );
+        assert_eq!(
+            final_on,
+            "First sure sentence. Second owner clause alpha beta. Third owner clause gamma delta."
+        );
+        assert_eq!(seen_on.lock().unwrap().len(), 4);
+
+        // Same flow with voice filter OFF (from_device_screen = false, owner speech only).
+        let (engine_off, seen_off, _) = ScriptedUntimedEngine::new(&[
+            "First sure sentence.",
+            "First sure sentence. Second owner clause alpha beta.",
+            "alpa betta third owner clause gamma delta.",
+            "Second owner clause alpha beta. Third owner clause gamma delta.",
+        ]);
+        let (_dir_off, state_off, _root_off) = build_open_phone_runtime_with_engine(engine_off);
+        let mut off_f = 0usize;
+        let p_cmd_off = DictationCommand::TranscribePartial {
+            upload_id: "uncertain-off".into(),
+            context: None,
+        };
+        let p_req_off = |id: &str| {
+            KernelCommand::from_local_request(
+                id,
+                None,
+                None,
+                &LocalDaemonRequest::Dictation(DictationRequest {
+                    command: p_cmd_off.clone(),
+                }),
+            )
+        };
+        append_pcm_from_offset(&state_off, owner, "uncertain-off", &mut off_f, &p0, false).await;
+        let _ = state_off
+            .dictation_request(&p_req_off("f-p0"), owner, p_cmd_off.clone(), false)
+            .await
+            .unwrap();
+        append_pcm_from_offset(&state_off, owner, "uncertain-off", &mut off_f, &p1, false).await;
+        let _ = state_off
+            .dictation_request(&p_req_off("f-p1"), owner, p_cmd_off.clone(), false)
+            .await
+            .unwrap();
+        append_pcm_from_offset(&state_off, owner, "uncertain-off", &mut off_f, &p2, false).await;
+        let _ = state_off
+            .dictation_request(&p_req_off("f-p2"), owner, p_cmd_off.clone(), false)
+            .await
+            .unwrap();
+        let stop_cmd_off = DictationCommand::Transcribe {
+            upload_id: "uncertain-off".into(),
+            context: None,
+        };
+        let stop_req_off = KernelCommand::from_local_request(
+            "f-stop",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: stop_cmd_off.clone(),
+            }),
+        );
+        let DictationResult::Transcript {
+            text: final_off, ..
+        } = state_off
+            .dictation_request(&stop_req_off, owner, stop_cmd_off, false)
+            .await
+            .unwrap()
+        else {
+            panic!("expected final transcript (filter off)");
+        };
+        assert_eq!(final_off, final_on);
+        assert_eq!(seen_off.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn part3a_untimed_filter_on_owner_stranger_owner_unfound_seam_only_at_stop_never_leaks_stranger(
+    ) {
+        // Untimed engine, "only my voice" filter ON:
+        // owner piece 1 (4 s > 3.5 s, sliced to 2 s provisional) -> loud stranger (2 s, dropped!) ->
+        // owner piece 2 tail (2 s, no pause) -> Stop: first Stop decode misses overlap, triggering
+        // Stop-only heal from last sure pause. Neither Stop decode may include stranger audio.
+        let (engine_on, seen_on, stranger_seen_on) = ScriptedUntimedEngine::new(&[
+            "First long owner clause alpha beta.",
+            "alpa betta second owner clause gamma delta.",
+            "First long owner clause alpha beta. Second owner clause gamma delta.",
+        ]);
+        let (_dir_on, state_on, root_on) = build_open_phone_runtime_with_engine(engine_on);
+        let owner = "owner-filter-stop-only-heal";
+        owner_voice_fixture::put_model(&root_on);
+        state_on
+            .owned
+            .calls
+            .owner_voice()
+            .unwrap()
+            .record(owner, &owner_voice_fixture::speech(20, false))
+            .unwrap();
+
+        let mut off = 0usize;
+        let mut p1 = vec![0u8; 16_000];
+        p1.extend_from_slice(&owner_voice_fixture::speech(4, false));
+        p1.extend_from_slice(&vec![0u8; 32_000]);
+        append_pcm_from_offset(&state_on, owner, "stop-heal-on", &mut off, &p1, true).await;
+        let p_cmd = DictationCommand::TranscribePartial {
+            upload_id: "stop-heal-on".into(),
+            context: None,
+        };
+        let p_req = |id: &str| {
+            KernelCommand::from_local_request(
+                id,
+                None,
+                None,
+                &LocalDaemonRequest::Dictation(DictationRequest {
+                    command: p_cmd.clone(),
+                }),
+            )
+        };
+        let DictationResult::PartialTranscript { text: t1, .. } = state_on
+            .dictation_request(&p_req("sh-p1"), owner, p_cmd.clone(), true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected partial 1");
+        };
+        assert_eq!(seen_on.lock().unwrap().len(), 1);
+
+        let mut stranger = owner_voice_fixture::speech(2, true);
+        stranger.extend_from_slice(&vec![0u8; 32_000]);
+        append_pcm_from_offset(&state_on, owner, "stop-heal-on", &mut off, &stranger, true).await;
+        let DictationResult::PartialTranscript { text: t_drop, .. } = state_on
+            .dictation_request(&p_req("sh-drop"), owner, p_cmd.clone(), true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected dropped partial");
+        };
+        assert_eq!(t_drop, t1);
+        assert_eq!(seen_on.lock().unwrap().len(), 1);
+
+        // Owner piece 2 tail with no trailing pause -> Stop triggers overlap miss + heal.
+        let p2_tail = owner_voice_fixture::speech(2, false);
+        append_pcm_from_offset(&state_on, owner, "stop-heal-on", &mut off, &p2_tail, true).await;
+        let stop_cmd = DictationCommand::Transcribe {
+            upload_id: "stop-heal-on".into(),
+            context: None,
+        };
+        let stop_req = KernelCommand::from_local_request(
+            "sh-stop",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: stop_cmd.clone(),
+            }),
+        );
+        let DictationResult::Transcript { text: final_on, .. } = state_on
+            .dictation_request(&stop_req, owner, stop_cmd, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected final transcript");
+        };
+        assert!(
+            !stranger_seen_on.load(Ordering::SeqCst),
+            "stranger audio must NEVER reach STT during Stop-only untimed heal"
+        );
+        assert!(
+            !final_on.contains("STRANGER_LEAKED"),
+            "stranger words must appear nowhere: {final_on:?}"
+        );
+        assert_eq!(
+            final_on,
+            "First long owner clause alpha beta. Second owner clause gamma delta."
+        );
+        assert_eq!(seen_on.lock().unwrap().len(), 3);
+
+        // Same flow with voice filter OFF (from_device_screen = false, owner speech only).
+        let (engine_off, seen_off, _) = ScriptedUntimedEngine::new(&[
+            "First long owner clause alpha beta.",
+            "alpa betta second owner clause gamma delta.",
+            "First long owner clause alpha beta. Second owner clause gamma delta.",
+        ]);
+        let (_dir_off, state_off, _root_off) = build_open_phone_runtime_with_engine(engine_off);
+        let mut off_f = 0usize;
+        let p_cmd_off = DictationCommand::TranscribePartial {
+            upload_id: "stop-heal-off".into(),
+            context: None,
+        };
+        let p_req_off = KernelCommand::from_local_request(
+            "sh-off-p1",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: p_cmd_off.clone(),
+            }),
+        );
+        append_pcm_from_offset(&state_off, owner, "stop-heal-off", &mut off_f, &p1, false).await;
+        let _ = state_off
+            .dictation_request(&p_req_off, owner, p_cmd_off, false)
+            .await
+            .unwrap();
+        append_pcm_from_offset(
+            &state_off,
+            owner,
+            "stop-heal-off",
+            &mut off_f,
+            &p2_tail,
+            false,
+        )
+        .await;
+        let stop_cmd_off = DictationCommand::Transcribe {
+            upload_id: "stop-heal-off".into(),
+            context: None,
+        };
+        let stop_req_off = KernelCommand::from_local_request(
+            "sh-off-stop",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: stop_cmd_off.clone(),
+            }),
+        );
+        let DictationResult::Transcript {
+            text: final_off, ..
+        } = state_off
+            .dictation_request(&stop_req_off, owner, stop_cmd_off, false)
+            .await
+            .unwrap()
+        else {
+            panic!("expected final transcript (filter off)");
+        };
+        assert_eq!(final_off, final_on);
+        assert_eq!(seen_off.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn part3a_stale_filtered_tail_snapshot_never_falls_back_to_unfiltered_raw_pcm() {
+        use crate::dictation::DictationPcmOverride;
+        use crate::local::DictationProvider;
+
+        // Case A1: committed partial exists + loud stranger appended; a stale FinalTail snapshot
+        // (mismatched committed_bytes) must fail cleanly instead of decoding unfiltered raw_pcm.
+        let (engine, seen, stranger_seen) = ScriptedUntimedEngine::new(&[
+            "Owner first clause.",
+            "Owner first clause. Owner second clause.",
+        ]);
+        let (_dir, state, root) = build_open_phone_runtime_with_engine(engine);
+        let owner = "owner-stale-snap";
+        owner_voice_fixture::put_model(&root);
+        state
+            .owned
+            .calls
+            .owner_voice()
+            .unwrap()
+            .record(owner, &owner_voice_fixture::speech(20, false))
+            .unwrap();
+
+        let mut off = 0usize;
+        let mut p1 = vec![0u8; 16_000];
+        p1.extend_from_slice(&owner_voice_fixture::speech(2, false));
+        p1.extend_from_slice(&vec![0u8; 32_000]);
+        append_pcm_from_offset(&state, owner, "stale-committed", &mut off, &p1, true).await;
+        let p_cmd = DictationCommand::TranscribePartial {
+            upload_id: "stale-committed".into(),
+            context: None,
+        };
+        let p_req = KernelCommand::from_local_request(
+            "stale-p1",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: p_cmd.clone(),
+            }),
+        );
+        let _ = state
+            .dictation_request(&p_req, owner, p_cmd, true)
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let stranger_tail = owner_voice_fixture::speech(2, true);
+        append_pcm_from_offset(
+            &state,
+            owner,
+            "stale-committed",
+            &mut off,
+            &stranger_tail,
+            true,
+        )
+        .await;
+        let (snap_gen, snap_committed, _) = state
+            .owned
+            .dictation
+            .snapshot_local_uncommitted_tail(owner, "stale-committed")
+            .unwrap();
+        let err = state
+            .owned
+            .dictation
+            .handle_with_provider_hints_and_pcm(
+                owner,
+                DictationCommand::Transcribe {
+                    upload_id: "stale-committed".into(),
+                    context: None,
+                },
+                None,
+                DictationProvider::Local,
+                true,
+                Vec::new(),
+                Some(DictationPcmOverride::FinalTail {
+                    generation: snap_gen,
+                    committed_bytes: snap_committed + 64,
+                    pcm: Vec::new(),
+                }),
+            )
+            .await
+            .expect_err("stale FinalTail snapshot must be refused rather than decoding raw_pcm");
+        assert!(
+            matches!(err, DaemonError::RelayTransport { ref code, .. } if code == "dictation_audio_changed"),
+            "expected dictation_audio_changed, got {err:?}"
+        );
+        assert!(
+            !stranger_seen.load(Ordering::SeqCst),
+            "stale FinalTail snapshot must NEVER feed unfiltered raw_pcm to STT"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // Case A2: no committed partial (committed_prefix == None) + wrong generation in FinalTail
+        // must also be refused instead of decoding unfiltered raw_pcm.
+        let mut off2 = 0usize;
+        let stranger_only = owner_voice_fixture::speech(2, true);
+        append_pcm_from_offset(&state, owner, "stale-none", &mut off2, &stranger_only, true).await;
+        let err2 = state
+            .owned
+            .dictation
+            .handle_with_provider_hints_and_pcm(
+                owner,
+                DictationCommand::Transcribe {
+                    upload_id: "stale-none".into(),
+                    context: None,
+                },
+                None,
+                DictationProvider::Local,
+                true,
+                Vec::new(),
+                Some(DictationPcmOverride::FinalTail {
+                    generation: 999_999,
+                    committed_bytes: 0,
+                    pcm: Vec::new(),
+                }),
+            )
+            .await
+            .expect_err("mismatched generation FinalTail must be refused");
+        assert!(
+            matches!(err2, DaemonError::RelayTransport { ref code, .. } if code == "dictation_audio_changed"),
+            "expected dictation_audio_changed, got {err2:?}"
+        );
+        assert!(!stranger_seen.load(Ordering::SeqCst));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // Case B: snapshot_local_uncommitted_tail freezes committed_bytes while Stop awaits
+        // owner-voice filtering so a racing TranscribePartial cannot invalidate the Stop snapshot.
+        let (engine_race, seen_race, stranger_seen_race) = ScriptedUntimedEngine::new(&[
+            "Owner first clause.",
+            "Owner first clause. Owner second clause.",
+        ]);
+        let (_dir_race, state_race, root_race) = build_open_phone_runtime_with_engine(engine_race);
+        owner_voice_fixture::put_model(&root_race);
+        state_race
+            .owned
+            .calls
+            .owner_voice()
+            .unwrap()
+            .record(owner, &owner_voice_fixture::speech(20, false))
+            .unwrap();
+        let mut off3 = 0usize;
+        append_pcm_from_offset(&state_race, owner, "race-freeze", &mut off3, &p1, true).await;
+        let race_p_cmd = DictationCommand::TranscribePartial {
+            upload_id: "race-freeze".into(),
+            context: None,
+        };
+        let race_p_req = |id: &str| {
+            KernelCommand::from_local_request(
+                id,
+                None,
+                None,
+                &LocalDaemonRequest::Dictation(DictationRequest {
+                    command: race_p_cmd.clone(),
+                }),
+            )
+        };
+        let _ = state_race
+            .dictation_request(&race_p_req("rf-p1"), owner, race_p_cmd.clone(), true)
+            .await
+            .unwrap();
+        assert_eq!(seen_race.lock().unwrap().len(), 1);
+
+        let mut p2_owner = owner_voice_fixture::speech(2, false);
+        p2_owner.extend_from_slice(&vec![0u8; 32_000]);
+        append_pcm_from_offset(
+            &state_race,
+            owner,
+            "race-freeze",
+            &mut off3,
+            &p2_owner,
+            true,
+        )
+        .await;
+
+        // Stop begins and snapshots the uncommitted tail before filtering.
+        let (race_gen, race_committed, race_tail) = state_race
+            .owned
+            .dictation
+            .snapshot_local_uncommitted_tail(owner, "race-freeze")
+            .unwrap();
+        // A racing TranscribePartial arrives while Stop is filtering: committed_bytes must stay frozen!
+        let _ = state_race
+            .dictation_request(&race_p_req("rf-race"), owner, race_p_cmd, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen_race.lock().unwrap().len(),
+            1,
+            "racing partial after Stop snapshot must not run another decode or advance committed_bytes"
+        );
+        // Stop completes with its filtered FinalTail snapshot and succeeds cleanly.
+        let DictationResult::Transcript {
+            text: final_race, ..
+        } = state_race
+            .owned
+            .dictation
+            .handle_with_provider_hints_and_pcm(
+                owner,
+                DictationCommand::Transcribe {
+                    upload_id: "race-freeze".into(),
+                    context: None,
+                },
+                None,
+                DictationProvider::Local,
+                true,
+                Vec::new(),
+                Some(DictationPcmOverride::FinalTail {
+                    generation: race_gen,
+                    committed_bytes: race_committed,
+                    pcm: race_tail,
+                }),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected final transcript after frozen Stop snapshot");
+        };
+        assert_eq!(final_race, "Owner first clause. Owner second clause.");
+        assert!(!stranger_seen_race.load(Ordering::SeqCst));
+        assert_eq!(seen_race.lock().unwrap().len(), 2);
     }
 }

@@ -3353,3 +3353,59 @@ async fn part3a_untimed_engine_two_unfound_overlaps_rehears_from_last_sure_pause
         "with no earlier sure pause, Stop decodes 0..end (same span as main, never slower)"
     );
 }
+
+#[test]
+fn part3a_stitch_context_tail_never_drops_words_on_repeated_similar_sentences() {
+    // 1) Two similar sentences with non-contiguous shared words ("we", "logs", "when"):
+    //    must NOT drop words via ordered_subsequence_anchor.
+    let (merged_subseq, found_subseq) = super::streaming::stitch_context_tail_checked(
+        "We open old logs when errors happen.",
+        "We close new logs when warnings start.",
+    );
+    assert!(
+        !found_subseq,
+        "non-contiguous shared words across two similar sentences must not count as an overlap seam"
+    );
+    assert_eq!(
+        merged_subseq,
+        "We open old logs when errors happen. We close new logs when warnings start."
+    );
+
+    // 2) Two similar sentences sharing a 3-word opener with different middle/tail words:
+    //    must NOT reach deep into prev_raw and drop "first file now.".
+    let (merged_prefix, found_prefix) = super::streaming::stitch_context_tail_checked(
+        "I want the first file now.",
+        "I want the second file later.",
+    );
+    assert!(
+        !found_prefix,
+        "similar sentence opener >2 words before end of prev_raw must not swallow earlier words"
+    );
+    assert_eq!(
+        merged_prefix,
+        "I want the first file now. I want the second file later."
+    );
+
+    // 3) Genuine overlap at the start of overlap_text where the same phrase repeats later:
+    //    must anchor at the EARLIEST occurrence (ws = 0), never skipping to the later repeat.
+    let (merged_repeat, found_repeat) = super::streaming::stitch_context_tail_checked(
+        "We need to check the build.",
+        "check the build. Then we check the build again tomorrow.",
+    );
+    assert!(found_repeat);
+    assert_eq!(
+        merged_repeat,
+        "We need to check the build. Then we check the build again tomorrow."
+    );
+
+    // 4) Genuine 2.0 s overlap with a 2-word tail revision ("four hundred." -> "425") still stitches.
+    let (merged_num, found_num) = super::streaming::stitch_context_tail_checked(
+        "Before we finalize the checklist we need four hundred.",
+        "we need 425 items delivered.",
+    );
+    assert!(found_num);
+    assert_eq!(
+        merged_num,
+        "Before we finalize the checklist we need 425 items delivered."
+    );
+}

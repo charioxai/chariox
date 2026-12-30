@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::audio::{MAX_UPLOADS, UPLOAD_TTL};
 use super::engine::TimedWord;
-use crate::local::DICTATION_SAMPLE_RATE_HZ;
+use crate::local::{DICTATION_MAX_AUDIO_BYTES, DICTATION_SAMPLE_RATE_HZ};
 
 /// Maximum duration of a pause-bounded piece kept whole as left acoustic context for the
 /// next piece (`3.5 s` at 16 kHz mono s16le = `112,000` bytes). Clauses up to this length always
@@ -180,9 +180,9 @@ pub struct PartialHypothesis {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommittedLocalState {
     pub committed_bytes: u64,
-    pub confirmed_bytes: u64,
     pub seam_uncertain: bool,
     pub confirmed_raw_text: String,
+    pub unconfirmed_pcm: Vec<u8>,
     pub provisional_pcm: Vec<u8>,
     pub provisional_pcm_sliced: bool,
     pub provisional_raw_text: String,
@@ -230,6 +230,21 @@ fn retain_provisional_pcm(pcm: &[u8]) -> (Vec<u8>, bool) {
     }
 }
 
+/// Replaces the retained unconfirmed filtered audio buffer with a newly accepted piece,
+/// capped to [`DICTATION_MAX_AUDIO_BYTES`] on a 16-bit PCM sample boundary.
+fn reset_unconfirmed_pcm(piece: &[u8]) -> Vec<u8> {
+    let take = piece.len().min(DICTATION_MAX_AUDIO_BYTES) & !1;
+    piece[..take].to_vec()
+}
+
+/// Appends a newly accepted filtered piece onto the retained unconfirmed audio buffer
+/// (never including pieces dropped by the owner-voice filter), capped to [`DICTATION_MAX_AUDIO_BYTES`].
+fn append_unconfirmed_pcm(dst: &mut Vec<u8>, piece: &[u8]) {
+    let remaining = DICTATION_MAX_AUDIO_BYTES.saturating_sub(dst.len()) & !1;
+    let take = piece.len().min(remaining) & !1;
+    dst.extend_from_slice(&piece[..take]);
+}
+
 /// Merges a right-context re-decode (`overlap_text`) onto the previous provisional clause
 /// (`prev_raw`) when the previous clause exceeded `3.5 s` and only its trailing `2.0 s` was
 /// re-decoded, preserving early words intact while letting updated right-context wording/punctuation
@@ -238,8 +253,9 @@ pub(crate) fn stitch_context_tail(prev_raw: &str, overlap_text: &str) -> String 
     stitch_context_tail_checked(prev_raw, overlap_text).0
 }
 
-/// Same as [`stitch_context_tail`], also reporting whether an overlap seam was actually found
-/// (`false` when both inputs are non-empty and share no contiguous or ordered-subsequence overlap).
+/// Same as [`stitch_context_tail`], also reporting whether a contiguous seam overlap was actually
+/// found (`false` when both inputs are non-empty and share no contiguous overlap right at the
+/// 2.0 s seam, so repeated similar sentences never lose words).
 pub(crate) fn stitch_context_tail_checked(prev_raw: &str, overlap_text: &str) -> (String, bool) {
     let prev_words: Vec<&str> = prev_raw.split_whitespace().collect();
     let win_words: Vec<&str> = overlap_text.split_whitespace().collect();
@@ -258,14 +274,11 @@ pub(crate) fn stitch_context_tail_checked(prev_raw: &str, overlap_text: &str) ->
     let mut best: Option<(usize, usize)> = None;
     if max_ov >= 2 {
         'search: for ov in (2..=max_ov).rev() {
-            let max_disc = if ov >= 3 {
-                (pn.len() - ov).min(12)
-            } else {
-                (pn.len() - ov).min(6)
-            };
+            let max_disc = (pn.len() - ov).min(2);
+            let max_ws = (wn.len() - ov).min(2);
             for disc in 0..=max_disc {
                 let anc = pn.len() - ov - disc;
-                for ws in (0..=(wn.len() - ov)).rev() {
+                for ws in 0..=max_ws {
                     if pn[anc..anc + ov] == wn[ws..ws + ov] {
                         best = Some((anc, ws));
                         break 'search;
@@ -281,14 +294,6 @@ pub(crate) fn stitch_context_tail_checked(prev_raw: &str, overlap_text: &str) ->
         let mut out = Vec::with_capacity(anc + win_words.len() - ws);
         out.extend_from_slice(&prev_words[..anc]);
         out.extend_from_slice(&win_words[ws..]);
-        return (out.join(" "), true);
-    }
-    let tail_start = pn.len().saturating_sub(16);
-    if let Some((rel_prev_end, win_end)) = ordered_subsequence_anchor(&pn[tail_start..], &wn) {
-        let prev_keep = tail_start + rel_prev_end;
-        let mut out = Vec::with_capacity(prev_keep + win_words.len().saturating_sub(win_end));
-        out.extend_from_slice(&prev_words[..prev_keep]);
-        out.extend_from_slice(&win_words[win_end..]);
         return (out.join(" "), true);
     }
     (join_transcript_parts(prev_raw, overlap_text), false)
@@ -336,14 +341,11 @@ fn split_context_decode(
         let mut overlap: Option<(usize, usize)> = None;
         if max_ov >= 2 {
             'search: for ov in (2..=max_ov).rev() {
-                let max_disc = if ov >= 3 {
-                    (pn.len() - ov).min(12)
-                } else {
-                    (pn.len() - ov).min(6)
-                };
+                let max_disc = (pn.len() - ov).min(2);
+                let max_ws = (wn.len() - ov).min(2);
                 for disc in 0..=max_disc {
                     let anc = pn.len() - ov - disc;
-                    for ws in 0..=(wn.len() - ov) {
+                    for ws in 0..=max_ws {
                         if pn[anc..anc + ov] == wn[ws..ws + ov] {
                             overlap = Some((ws, ov));
                             break 'search;
@@ -354,12 +356,6 @@ fn split_context_decode(
         }
         if overlap.is_none() && pn.last().is_some_and(|last| wn.first() == Some(last)) {
             overlap = Some((0, 1));
-        }
-        if overlap.is_none() {
-            let tail_start = pn.len().saturating_sub(16);
-            if let Some((_, win_end)) = ordered_subsequence_anchor(&pn[tail_start..], &wn) {
-                overlap = Some((0, win_end));
-            }
         }
         if let Some((ws, ov)) = overlap {
             let split = ws + ov;
@@ -407,9 +403,10 @@ struct PartialState {
     last_processed_bytes: u64,
     window_start_bytes: u64,
     committed_bytes: u64,
-    confirmed_bytes: u64,
     seam_uncertain: bool,
+    stopping: bool,
     confirmed_raw_text: String,
+    unconfirmed_pcm: Vec<u8>,
     provisional_pcm: Vec<u8>,
     provisional_pcm_sliced: bool,
     provisional_raw_text: String,
@@ -687,9 +684,10 @@ impl StreamingPartialTracker {
                 last_processed_bytes: total_bytes,
                 window_start_bytes,
                 committed_bytes: 0,
-                confirmed_bytes: 0,
                 seam_uncertain: false,
+                stopping: false,
                 confirmed_raw_text: String::new(),
+                unconfirmed_pcm: Vec::new(),
                 provisional_pcm: Vec::new(),
                 provisional_pcm_sliced: false,
                 provisional_raw_text: String::new(),
@@ -786,9 +784,10 @@ impl StreamingPartialTracker {
                 last_processed_bytes: 0,
                 window_start_bytes: 0,
                 committed_bytes: 0,
-                confirmed_bytes: 0,
                 seam_uncertain: false,
+                stopping: false,
                 confirmed_raw_text: String::new(),
+                unconfirmed_pcm: Vec::new(),
                 provisional_pcm: Vec::new(),
                 provisional_pcm_sliced: false,
                 provisional_raw_text: String::new(),
@@ -801,6 +800,67 @@ impl StreamingPartialTracker {
                 touched: now,
             },
         );
+    }
+
+    /// Freezes `committed_bytes` for `(owner, upload_id, generation)` once Stop begins filtering
+    /// the uncommitted tail, so a racing `TranscribePartial` cannot advance `committed_bytes`
+    /// while Stop is awaiting owner-voice filtering.
+    pub fn mark_stopping(&mut self, owner: &str, upload_id: &str, generation: u64) {
+        let now = Instant::now();
+        self.evict_expired(now);
+        let key = (owner.to_string(), upload_id.to_string());
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if entry.generation == generation {
+                entry.stopping = true;
+                entry.touched = now;
+                return;
+            }
+            if generation < entry.generation {
+                return;
+            }
+            self.entries.remove(&key);
+        }
+        if self.entries.len() >= MAX_UPLOADS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, state)| state.touched)
+                .map(|(entry_key, _)| entry_key.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            key,
+            PartialState {
+                generation,
+                last_processed_bytes: 0,
+                window_start_bytes: 0,
+                committed_bytes: 0,
+                seam_uncertain: false,
+                stopping: true,
+                confirmed_raw_text: String::new(),
+                unconfirmed_pcm: Vec::new(),
+                provisional_pcm: Vec::new(),
+                provisional_pcm_sliced: false,
+                provisional_raw_text: String::new(),
+                committed_text: String::new(),
+                owner_matched: false,
+                previous_text: String::new(),
+                stable_prefix: String::new(),
+                language: String::new(),
+                slow: false,
+                touched: now,
+            },
+        );
+    }
+
+    /// Returns true when Stop has snapshotted the uncommitted tail for `(owner, upload_id, generation)`.
+    pub fn is_stopping(&mut self, owner: &str, upload_id: &str, generation: u64) -> bool {
+        self.evict_expired(Instant::now());
+        self.entries
+            .get(&(owner.to_string(), upload_id.to_string()))
+            .is_some_and(|entry| entry.generation == generation && entry.stopping)
     }
 
     /// Advances the scan watermark when uncommitted audio has no `>= 450 ms` pause yet,
@@ -818,7 +878,9 @@ impl StreamingPartialTracker {
         let key = (owner.to_string(), upload_id.to_string());
         if let Some(entry) = self.entries.get_mut(&key) {
             if entry.generation == generation {
-                entry.last_processed_bytes = entry.last_processed_bytes.max(scanned_bytes);
+                if !entry.stopping {
+                    entry.last_processed_bytes = entry.last_processed_bytes.max(scanned_bytes);
+                }
                 entry.touched = now;
                 let lang = if entry.language.is_empty() {
                     fallback_language.to_string()
@@ -859,9 +921,10 @@ impl StreamingPartialTracker {
                 last_processed_bytes: scanned_bytes,
                 window_start_bytes: 0,
                 committed_bytes: 0,
-                confirmed_bytes: 0,
                 seam_uncertain: false,
+                stopping: false,
                 confirmed_raw_text: String::new(),
+                unconfirmed_pcm: Vec::new(),
                 provisional_pcm: Vec::new(),
                 provisional_pcm_sliced: false,
                 provisional_raw_text: String::new(),
@@ -930,6 +993,15 @@ impl StreamingPartialTracker {
                 };
             }
             if entry.generation == generation {
+                if entry.stopping {
+                    entry.touched = now;
+                    return PartialHypothesis {
+                        text: entry.committed_text.clone(),
+                        stable_prefix: entry.stable_prefix.clone(),
+                        language: entry.language.clone(),
+                        processed_bytes: entry.committed_bytes,
+                    };
+                }
                 if new_committed_bytes > entry.committed_bytes {
                     if !piece_dropped && !raw.is_empty() {
                         if ctx_bytes > 0 {
@@ -942,9 +1014,11 @@ impl StreamingPartialTracker {
                             );
                             if !seam_found || entry.seam_uncertain {
                                 // Seam could not be located (or an earlier seam is already marked
-                                // uncertain): keep confirmed_raw_text and confirmed_bytes pinned
-                                // at the last sure pause so Stop re-hears cleanly from there.
+                                // uncertain): keep confirmed_raw_text pinned at the last sure pause
+                                // and accumulate ONLY accepted (filtered) pieces in unconfirmed_pcm
+                                // so Stop re-hears cleanly without ever resurrecting dropped pieces.
                                 entry.seam_uncertain = true;
+                                append_unconfirmed_pcm(&mut entry.unconfirmed_pcm, new_piece_pcm);
                                 entry.provisional_raw_text =
                                     if ctx_was_sliced && !entry.provisional_raw_text.is_empty() {
                                         stitch_context_tail(&entry.provisional_raw_text, &raw)
@@ -965,7 +1039,7 @@ impl StreamingPartialTracker {
                                     &entry.confirmed_raw_text,
                                     &confirmed_chunk,
                                 );
-                                entry.confirmed_bytes = entry.committed_bytes;
+                                entry.unconfirmed_pcm = reset_unconfirmed_pcm(new_piece_pcm);
                                 let (kept_pcm, kept_sliced) = retain_provisional_pcm(new_piece_pcm);
                                 entry.provisional_pcm = kept_pcm;
                                 entry.provisional_pcm_sliced = kept_sliced;
@@ -973,6 +1047,7 @@ impl StreamingPartialTracker {
                             } else {
                                 // Phrase fused across the pause (e.g. "425" spanning pause):
                                 // keep the combined phrase provisional until the next pause or Stop.
+                                append_unconfirmed_pcm(&mut entry.unconfirmed_pcm, new_piece_pcm);
                                 entry.provisional_raw_text =
                                     if ctx_was_sliced && !entry.provisional_raw_text.is_empty() {
                                         stitch_context_tail(&entry.provisional_raw_text, &raw)
@@ -989,6 +1064,7 @@ impl StreamingPartialTracker {
                                 entry.provisional_pcm_sliced = kept_sliced;
                             }
                         } else {
+                            entry.unconfirmed_pcm = reset_unconfirmed_pcm(new_piece_pcm);
                             let (kept_pcm, kept_sliced) = retain_provisional_pcm(new_piece_pcm);
                             entry.provisional_pcm = kept_pcm;
                             entry.provisional_pcm_sliced = kept_sliced;
@@ -1042,19 +1118,25 @@ impl StreamingPartialTracker {
             }
         }
         let processed_bytes = scanned_bytes.max(new_committed_bytes);
-        let (provisional_pcm, provisional_pcm_sliced, provisional_raw_text, formatted) =
-            if piece_dropped || raw.is_empty() {
-                (Vec::new(), false, String::new(), String::new())
+        let (
+            unconfirmed_pcm,
+            provisional_pcm,
+            provisional_pcm_sliced,
+            provisional_raw_text,
+            formatted,
+        ) = if piece_dropped || raw.is_empty() {
+            (Vec::new(), Vec::new(), false, String::new(), String::new())
+        } else {
+            let unconfirmed_pcm = reset_unconfirmed_pcm(new_piece_pcm);
+            let (kept_pcm, kept_sliced) = retain_provisional_pcm(new_piece_pcm);
+            let display_raw = strip_tentative_end_period(&raw);
+            let formatted = if display_raw.is_empty() {
+                String::new()
             } else {
-                let (kept_pcm, kept_sliced) = retain_provisional_pcm(new_piece_pcm);
-                let display_raw = strip_tentative_end_period(&raw);
-                let formatted = if display_raw.is_empty() {
-                    String::new()
-                } else {
-                    format_raw(&display_raw)
-                };
-                (kept_pcm, kept_sliced, raw, formatted)
+                format_raw(&display_raw)
             };
+            (unconfirmed_pcm, kept_pcm, kept_sliced, raw, formatted)
+        };
         self.entries.insert(
             key,
             PartialState {
@@ -1062,9 +1144,10 @@ impl StreamingPartialTracker {
                 last_processed_bytes: processed_bytes,
                 window_start_bytes: 0,
                 committed_bytes: new_committed_bytes,
-                confirmed_bytes: 0,
                 seam_uncertain: false,
+                stopping: false,
                 confirmed_raw_text: String::new(),
+                unconfirmed_pcm,
                 provisional_pcm,
                 provisional_pcm_sliced,
                 provisional_raw_text,
@@ -1099,9 +1182,9 @@ impl StreamingPartialTracker {
         if entry.generation == generation && entry.committed_bytes > 0 {
             Some(CommittedLocalState {
                 committed_bytes: entry.committed_bytes,
-                confirmed_bytes: entry.confirmed_bytes,
                 seam_uncertain: entry.seam_uncertain,
                 confirmed_raw_text: entry.confirmed_raw_text,
+                unconfirmed_pcm: entry.unconfirmed_pcm,
                 provisional_pcm: entry.provisional_pcm,
                 provisional_pcm_sliced: entry.provisional_pcm_sliced,
                 provisional_raw_text: entry.provisional_raw_text,

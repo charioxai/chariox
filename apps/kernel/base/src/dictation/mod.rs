@@ -742,7 +742,15 @@ impl DictationService {
         upload_id: &str,
     ) -> Option<LocalPausePiece> {
         let mut inner = self.lock();
-        let (generation, _) = inner.uploads.meta(owner, upload_id)?;
+        let (generation, total_bytes) = inner.uploads.meta(owner, upload_id)?;
+        if inner.partials.is_stopping(owner, upload_id, generation) {
+            return Some(LocalPausePiece {
+                generation,
+                total_bytes: total_bytes as u64,
+                cut_abs_bytes: None,
+                piece_pcm: Vec::new(),
+            });
+        }
         let committed_start = inner.partials.committed_bytes(owner, upload_id, generation);
         let (snap_gen, snap_total, uncommitted) =
             inner
@@ -768,6 +776,8 @@ impl DictationService {
 
     /// Snapshots only the raw uncommitted tail (from `committed_bytes`) for local `Transcribe`
     /// so device-screen owner-voice filtering runs only on the tail rather than the whole upload.
+    /// Marks the upload as stopping so racing partials cannot advance `committed_bytes` while
+    /// Stop awaits owner-voice filtering.
     pub fn snapshot_local_uncommitted_tail(
         &self,
         owner: &str,
@@ -775,6 +785,7 @@ impl DictationService {
     ) -> Option<(u64, u64, Vec<u8>)> {
         let mut inner = self.lock();
         let (generation, _) = inner.uploads.meta(owner, upload_id)?;
+        inner.partials.mark_stopping(owner, upload_id, generation);
         let committed_start = inner.partials.committed_bytes(owner, upload_id, generation);
         let (snap_gen, _, tail) =
             inner
@@ -1002,7 +1013,7 @@ impl DictationService {
         let filtered = pcm_override.is_some();
         let (
             confirmed_raw_text,
-            confirmed_bytes,
+            unconfirmed_pcm,
             provisional_pcm,
             provisional_pcm_sliced,
             provisional_raw_text,
@@ -1018,49 +1029,40 @@ impl DictationService {
                     pcm: filtered_tail,
                 }),
             ) => match committed_prefix {
-                Some(state) if state.seam_uncertain => {
-                    let offset = (state.confirmed_bytes as usize).min(raw_pcm.len()) & !1;
-                    (
-                        state.confirmed_raw_text,
-                        state.confirmed_bytes,
-                        Vec::new(),
-                        false,
-                        String::new(),
-                        state.committed_text,
-                        state.language,
-                        raw_pcm[offset..].to_vec(),
-                    )
-                }
                 Some(state)
                     if snap_gen == upload_generation && snap_committed == state.committed_bytes =>
                 {
-                    (
-                        state.confirmed_raw_text,
-                        state.confirmed_bytes,
-                        state.provisional_pcm,
-                        state.provisional_pcm_sliced,
-                        state.provisional_raw_text,
-                        state.committed_text,
-                        state.language,
-                        filtered_tail,
-                    )
-                }
-                Some(state) => {
-                    let offset = (state.committed_bytes as usize).min(raw_pcm.len()) & !1;
-                    (
-                        state.confirmed_raw_text,
-                        state.confirmed_bytes,
-                        state.provisional_pcm,
-                        state.provisional_pcm_sliced,
-                        state.provisional_raw_text,
-                        state.committed_text,
-                        state.language,
-                        raw_pcm[offset..].to_vec(),
-                    )
+                    if state.seam_uncertain {
+                        let mut combined =
+                            Vec::with_capacity(state.unconfirmed_pcm.len() + filtered_tail.len());
+                        combined.extend_from_slice(&state.unconfirmed_pcm);
+                        combined.extend_from_slice(&filtered_tail);
+                        (
+                            state.confirmed_raw_text,
+                            Vec::new(),
+                            Vec::new(),
+                            false,
+                            String::new(),
+                            state.committed_text,
+                            state.language,
+                            combined,
+                        )
+                    } else {
+                        (
+                            state.confirmed_raw_text,
+                            state.unconfirmed_pcm,
+                            state.provisional_pcm,
+                            state.provisional_pcm_sliced,
+                            state.provisional_raw_text,
+                            state.committed_text,
+                            state.language,
+                            filtered_tail,
+                        )
+                    }
                 }
                 None if snap_gen == upload_generation && snap_committed == 0 => (
                     String::new(),
-                    0,
+                    Vec::new(),
                     Vec::new(),
                     false,
                     String::new(),
@@ -1068,48 +1070,49 @@ impl DictationService {
                     String::new(),
                     filtered_tail,
                 ),
-                None => (
-                    String::new(),
-                    0,
-                    Vec::new(),
-                    false,
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    raw_pcm.clone(),
-                ),
+                _ => {
+                    return Err(refuse(
+                        "dictation_audio_changed",
+                        "The recording changed while finalizing. Try again.",
+                        true,
+                    ));
+                }
             },
             (DictationProvider::Local, None) => {
                 if let Some(state) = committed_prefix {
+                    let offset = (state.committed_bytes as usize).min(raw_pcm.len()) & !1;
+                    let tail = raw_pcm[offset..].to_vec();
                     if state.seam_uncertain {
-                        let offset = (state.confirmed_bytes as usize).min(raw_pcm.len()) & !1;
+                        let mut combined =
+                            Vec::with_capacity(state.unconfirmed_pcm.len() + tail.len());
+                        combined.extend_from_slice(&state.unconfirmed_pcm);
+                        combined.extend_from_slice(&tail);
                         (
                             state.confirmed_raw_text,
-                            state.confirmed_bytes,
+                            Vec::new(),
                             Vec::new(),
                             false,
                             String::new(),
                             state.committed_text,
                             state.language,
-                            raw_pcm[offset..].to_vec(),
+                            combined,
                         )
                     } else {
-                        let offset = (state.committed_bytes as usize).min(raw_pcm.len()) & !1;
                         (
                             state.confirmed_raw_text,
-                            state.confirmed_bytes,
+                            state.unconfirmed_pcm,
                             state.provisional_pcm,
                             state.provisional_pcm_sliced,
                             state.provisional_raw_text,
                             state.committed_text,
                             state.language,
-                            raw_pcm[offset..].to_vec(),
+                            tail,
                         )
                     }
                 } else {
                     (
                         String::new(),
-                        0,
+                        Vec::new(),
                         Vec::new(),
                         false,
                         String::new(),
@@ -1121,7 +1124,7 @@ impl DictationService {
             }
             (_, Some(FinalPcmOverride::Full(pcm))) => (
                 String::new(),
-                0,
+                Vec::new(),
                 Vec::new(),
                 false,
                 String::new(),
@@ -1131,7 +1134,7 @@ impl DictationService {
             ),
             (_, Some(FinalPcmOverride::Tail { pcm, .. })) => (
                 String::new(),
-                0,
+                Vec::new(),
                 Vec::new(),
                 false,
                 String::new(),
@@ -1141,7 +1144,7 @@ impl DictationService {
             ),
             (_, None) => (
                 String::new(),
-                0,
+                Vec::new(),
                 Vec::new(),
                 false,
                 String::new(),
@@ -1217,6 +1220,18 @@ impl DictationService {
         // provisional audio context so boundary words, numbers, and final punctuation have full
         // context on both sides.
         let stop_ctx_used = provider == DictationProvider::Local && !provisional_pcm.is_empty();
+        let heal_pcm_from_confirmed = if stop_ctx_used
+            && provisional_pcm_sliced
+            && !provisional_raw_text.is_empty()
+            && !unconfirmed_pcm.is_empty()
+        {
+            let mut combined = Vec::with_capacity(unconfirmed_pcm.len() + pcm.len());
+            combined.extend_from_slice(&unconfirmed_pcm);
+            combined.extend_from_slice(&pcm);
+            Some(combined)
+        } else {
+            None
+        };
         let decode_pcm = if provider == DictationProvider::Local {
             if stop_ctx_used {
                 let mut combined = Vec::with_capacity(provisional_pcm.len() + pcm.len());
@@ -1235,13 +1250,6 @@ impl DictationService {
         let local_attempted_inner = local_attempted.clone();
         let fallback_reason_inner = fallback_reason_slot.clone();
         let provisional_raw_for_heal = provisional_raw_text.clone();
-        let heal_pcm_from_confirmed =
-            if stop_ctx_used && provisional_pcm_sliced && !provisional_raw_text.is_empty() {
-                let offset = (confirmed_bytes as usize).min(raw_pcm.len()) & !1;
-                Some(raw_pcm[offset..].to_vec())
-            } else {
-                None
-            };
         let attempt = tokio::task::spawn_blocking(move || {
             if provider == DictationProvider::Local {
                 let model = service.model();
@@ -1598,6 +1606,13 @@ impl DictationService {
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
             let language =
                 languages::RecognitionLanguages::of(inner.settings.recognition.get(owner));
+            if inner.partials.is_stopping(owner, upload_id, current_gen) {
+                let mut hypothesis = inner.partials.latest(owner, upload_id, current_gen);
+                if hypothesis.language.is_empty() {
+                    hypothesis.language = language.label();
+                }
+                return Ok(hypothesis);
+            }
             let prov_ctx = if provider == DictationProvider::Local {
                 inner
                     .partials
