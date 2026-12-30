@@ -1405,3 +1405,66 @@ fn non_last_turn_nodes_still_receive_turn_index_prompt_block() {
     assert!(!prompt
         .contains("This is the last allowed turn for this node in the current workflow run."));
 }
+
+#[test]
+fn row_2881_failed_blocked_workflow_retry_records_error_notice() {
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+    let (holding_session, holding_agent_id, worktree) =
+        create_scheduler_session_and_agent(&mut app, "client-r2881-holder");
+    let (holding_wf_id, holding_node_id) = create_workflow_node(
+        &mut app,
+        holding_session.id(),
+        "wf-r2881-holder",
+        &holding_agent_id,
+    );
+    let _holding_run = invoke_workflow_node(
+        &mut app,
+        holding_session.id(),
+        &holding_wf_id,
+        &holding_node_id,
+    );
+
+    // Same worktree: the second workflow blocks on the first workflow's write claim.
+    let (blocked_session, blocked_agent_id) =
+        create_scheduler_session_and_agent_in(&mut app, "client-r2881-blocked", &worktree);
+    let (blocked_wf_id, blocked_node_id) = create_workflow_node(
+        &mut app,
+        blocked_session.id(),
+        "wf-r2881-blocked",
+        &blocked_agent_id,
+    );
+    let blocked_run = invoke_workflow_node(
+        &mut app,
+        blocked_session.id(),
+        &blocked_wf_id,
+        &blocked_node_id,
+    );
+    let blocked = app
+        .sessions()
+        .resolve_workflow_run_ref(blocked_session.id(), blocked_run.id())
+        .expect("blocked workflow should resolve");
+    assert_eq!(
+        blocked.node_runs()[0].status(),
+        WorkflowNodeRunStatus::BlockedOnWorkspaceClaim
+    );
+
+    // Removing the target agent forces retry_prepared_workflow_node_prompt to return an error.
+    crate::app::KernelSessionService::new(&mut app)
+        .destroy_agent(&blocked_agent_id)
+        .expect("target agent should be removed");
+    let _ = super::retry_blocked_workflow_claims(&mut app);
+
+    let notices = app.terminal_stream_store().notice_records();
+    let retry_notice = notices
+        .iter()
+        .find(|record| {
+            record.session_id == blocked_session.id()
+                && record.message.contains("could not retry blocked node")
+        })
+        .expect("failed blocked-workflow retry must record a runtime notice");
+    assert_eq!(
+        retry_notice.notice_kind,
+        crate::history::RuntimeNoticeKind::Error,
+        "failed blocked-workflow retry must be logged as RuntimeNoticeKind::Error, not Internal"
+    );
+}

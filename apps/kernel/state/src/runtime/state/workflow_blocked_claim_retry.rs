@@ -269,7 +269,7 @@ impl KernelRuntimeOwnedState {
         retry: &BlockedWorkflowClaimRetry,
         error: DaemonError,
     ) {
-        self.record_internal_notice(
+        self.record_error_notice(
             &retry.session_id,
             None,
             self.attachment_store

@@ -1678,7 +1678,7 @@ fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_
                     let (_assistant, assistant_token, sitter_token) =
                         ensure_assistant_and_sitter(&home, &app, &router).await;
 
-                    let (room_id, guest_agent_token) = {
+                    let (room_id, sitter_id, guest_agent_token) = {
                         let mut app = app.lock().await;
                         let room_id = app
                             .sessions()
@@ -1686,6 +1686,14 @@ fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_
                             .into_iter()
                             .find(|session| session.assistant().is_none())
                             .expect("sitter room")
+                            .id()
+                            .to_string();
+                        let sitter_id = app
+                            .agents()
+                            .get_session_agents(&room_id)
+                            .into_iter()
+                            .next()
+                            .expect("sitter agent")
                             .id()
                             .to_string();
                         let (_, invite) = app
@@ -1696,7 +1704,7 @@ fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_
                                 crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
                                 None,
                                 Some(1),
-                                crate::session::CollaborationLevel::Private,
+                                crate::session::CollaborationLevel::Full,
                             )
                             .unwrap();
                         app.sessions_mut()
@@ -1707,6 +1715,8 @@ fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_
                                 1,
                             )
                             .unwrap();
+                        let session = app.sessions().get_session(&room_id).unwrap();
+                        app.update_session_projection(session);
                         let mut guest_agent_req =
                             crate::agent::CreateAgentRequest::new(room_id.clone(), "dev-stub");
                         guest_agent_req.alias = Some("guest-agent".to_string());
@@ -1724,7 +1734,7 @@ fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_
                         .runtime_mcp_auth_token()
                         .unwrap()
                         .to_string();
-                        (room_id, guest_agent_token)
+                        (room_id, sitter_id, guest_agent_token)
                     };
 
                     let bearer_secret = "tok-bearer-secret-998877665544332211";
@@ -1794,14 +1804,61 @@ fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_
                         );
                     }
 
-                    // 2. Ordinary Room agent stays refused.
-                    let sitter_refused =
+                    // 2. Ordinary owner Room agent also exports a redacted debug bundle (row 2782)
+                    //    with the exact same redaction and zero added secrets.
+                    let sitter_exported =
+                        kernel_request(&router, &sitter_token, export_json.clone())
+                            .await
+                            .expect("ordinary owner Room agent must be able to export a debug bundle");
+                    let sitter_logs_path = sitter_exported["DebugBundleExported"]["logs_path"]
+                        .as_str()
+                        .expect("sitter logs_path");
+                    let sitter_logs_body = std::fs::read_to_string(sitter_logs_path).unwrap();
+                    assert!(
+                        sitter_logs_body.contains("hello-debug-line"),
+                        "expected session log line in ordinary agent bundle: {sitter_logs_body}"
+                    );
+                    for leaked in [
+                        bearer_secret,
+                        api_key_secret,
+                        room_vault_secret,
+                        browser_vault_secret,
+                    ] {
+                        assert!(
+                            !sitter_logs_body.contains(leaked),
+                            "ordinary agent debug bundle must not contain key/token/Vault value `{leaked}`: {sitter_logs_body}"
+                        );
+                    }
+
+                    // 2b. Guest check in front: once a guest writes in the ordinary owner agent's
+                    //     active turn (admitted by `launch_test_provider` when `room_agent_tools`
+                    //     is enabled), debug bundle export is refused.
+                    router
+                        .runtime_state()
+                        .note_someone_writes(
+                            &room_id,
+                            &sitter_id,
+                            Ok((crate::session::PromptWriter::Guest, None)),
+                        )
+                        .expect("sitter already has an active turn to mark guest-written");
+                    let sitter_session = router
+                        .runtime_state()
+                        .session_snapshot(&room_id)
+                        .await
+                        .unwrap();
+                    assert!(
+                        router
+                            .runtime_state()
+                            .a_guest_wrote_in_the_turn(&sitter_session, &sitter_id),
+                        "sitter turn must be marked guest-written before export attempt"
+                    );
+                    let guest_turn_refused =
                         kernel_request(&router, &sitter_token, export_json.clone())
                             .await
                             .unwrap_err();
                     assert!(
-                        sitter_refused.contains("Only the person"),
-                        "ordinary Room agent must stay refused: {sitter_refused}"
+                        guest_turn_refused.contains("Only the person"),
+                        "owner agent acting on a guest-written turn must be refused: {guest_turn_refused}"
                     );
 
                     // 3. Guest (invited guest terminal, uninvited guest terminal, and guest Room
