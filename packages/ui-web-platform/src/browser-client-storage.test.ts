@@ -198,3 +198,34 @@ test("row 2991: after closing, show equal and earlier versions once, keeping the
   assert.equal(read(page()), "alphaw")
   assert.equal(readUnacceptedPrompt(pages[0]!, "person", "agent").text, "alphaw")
 })
+
+test("row 2991: replacing an inherited draft cannot consume the idle page's copy", async t => {
+  const local = memoryStorage(), firstTab = memoryStorage(), secondTab = memoryStorage()
+  const held = new Set<string>()
+  const locks = {
+    request(name: string, options: LockOptions, run: (lock: unknown) => void) {
+      if (options.mode === "shared") held.add(name)
+      else run(held.has(name) ? null : {})
+      return Promise.resolve()
+    },
+  }
+  const original = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", { value: { navigator: { locks } }, configurable: true })
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "window", original)
+    else Reflect.deleteProperty(globalThis, "window")
+  })
+  const page = (tab = memoryStorage()) => browserClientStorage(() => local, () => tab)
+  const a = page(firstTab), b = page(secondTab)
+  const read = (client: typeof a) => readPromptDraft(client, "person", "agent").text
+  assert.ok(savePromptDraft(a, "person", "agent", { text: "first unsent", attachments: [] }).saved)
+  assert.equal(read(b), "first unsent")
+  assert.ok(savePromptDraft(b, "person", "agent", { text: "independent text", attachments: [] }).saved)
+  assert.equal(read(page(firstTab)), "first unsent")
+  assert.equal(read(page(secondTab)), "independent text")
+  held.clear()
+  const next = page()
+  assert.deepEqual(read(next).split("\n\n").sort(), ["first unsent", "independent text"])
+  assert.ok(savePromptDraft(next, "person", "agent", { text: "rewritten", attachments: [] }).saved)
+  assert.equal(read(page()), "rewritten")
+})
