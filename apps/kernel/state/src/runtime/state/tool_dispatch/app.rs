@@ -127,21 +127,24 @@ impl KernelRuntimeState {
     }
 
     /// Row 3147: the single kernel guard deciding whether `agent` is the person's own local
-    /// Assistant acting directly for the person — never a visitor, never on or designated for a
-    /// phone call, never in a shared/collaborator Room, never in a guest-written turn, never a
-    /// sub-agent, and never running on another machine — so it uses this machine's installed Apps
-    /// without a Room-agent grant.
+    /// Assistant acting directly for the person — never a visitor, never during a running phone
+    /// call with another person, never in a shared/collaborator Room, never in a guest-written
+    /// turn, never a sub-agent, and never running on another machine — so it uses this machine's
+    /// installed Apps without a Room-agent grant.
+    ///
+    /// Being merely chosen for calls (`is_call_agent`) is not a refusal, and Live Talk between
+    /// the person and their own Assistant (`voice_conversations`, not `calls.agent_calls`) is
+    /// not refused.
     pub fn assistant_uses_person_apps(&self, agent: &crate::agent::AgentInstance) -> bool {
         if !self.owned.is_assistant_agent(agent)
             || !self.acts_for_kernel_owner(agent.owner_user_id())
             || agent.answers_visitor()
             || agent.remote_execution().is_some()
             || self.slice_kernel_id().is_some()
-            || self.is_call_agent(agent.session_id(), agent.id())
             || self
                 .owned
                 .calls
-                .agent_call_of(agent.session_id(), agent.id())
+                .active_agent_call_of(agent.session_id(), agent.id())
                 .is_some()
         {
             return false;
@@ -160,7 +163,9 @@ impl KernelRuntimeState {
             .owned
             .prompt_state_owner
             .active_prompt_for_agent(&session, agent.id())
-            .is_some_and(|prompt| prompt.a_guest_wrote())
+            .is_some_and(|prompt| {
+                prompt.a_guest_wrote() || self.owned.calls.is_call_turn(prompt.id())
+            })
     }
 
     pub fn agent_can_use_app(

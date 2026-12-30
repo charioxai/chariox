@@ -43,6 +43,10 @@ impl AssistantAppRig {
         }
     }
     fn new() -> Self {
+        Self::new_with_config(|_| {})
+    }
+
+    fn new_with_config(configure: impl FnOnce(&mut DaemonConfig)) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -59,6 +63,7 @@ impl AssistantAppRig {
             let mut config = DaemonConfig::for_tests();
             config.signed_out_owner_user_id = Some(OWNER.into());
             config.user_config.state.path = Some(root.join("state.db").to_string_lossy().into());
+            configure(&mut config);
             let mut app = DaemonApp::bootstrap(config).unwrap();
             let store = app.durable_state_store();
             let catalog = crate::durable_state::app_state::fixture_tool_catalog(&store);
@@ -203,6 +208,111 @@ impl AssistantAppRig {
             .unwrap()
     }
 
+    fn open_person_app_view(&self) -> String {
+        let (view, _) = self
+            .runtime
+            .block_on(
+                self.router
+                    .runtime_state
+                    .open_user_app_view(OWNER, "installed", None),
+            )
+            .unwrap()
+            .unwrap();
+        view.view_id
+    }
+
+    /// Row 1176: every Assistant keeps main's open-view right (`uses_app`, `bound_user_view`,
+    /// `invoke_person_view_as_assistant`, and `app_view_runtime::invoke_app_view_tool`).
+    fn assert_open_view_right_as_on_main(
+        &self,
+        label: &str,
+        agent: &crate::agent::AgentInstance,
+        view_id: &str,
+    ) {
+        assert!(
+            self.router.runtime_state.uses_app(agent, "installed"),
+            "{label}: row-1176 uses_app must remain true as on main"
+        );
+        let lease =
+            self.runtime
+                .block_on(self.router.runtime_state.invoke_person_view_as_assistant(
+                    &self.assistant_run_id,
+                    agent,
+                    view_id,
+                    "chariox.lease",
+                    serde_json::json!({}),
+                ));
+        assert!(
+            lease.is_ok(),
+            "{label}: row-1176 bound_user_view / invoke_person_view_as_assistant must succeed as on main: {lease:?}"
+        );
+        let ctx = self
+            .runtime
+            .block_on(self.router.runtime_state.bound_user_view(agent, view_id))
+            .unwrap()
+            .expect("bound_user_view must resolve open view as on main");
+        let mut tracked = self
+            .router
+            .runtime_state
+            .app_control()
+            .views()
+            .detached_call();
+        let called = self
+            .runtime
+            .block_on(self.router.runtime_state.invoke_app_view_tool(
+                crate::runtime::state::app_view_runtime::ViewCaller::Agent(agent),
+                &ctx.binding,
+                "echo",
+                serde_json::json!({"text": format!("view-{label}")}),
+                &mut tracked,
+            ));
+        assert!(
+            called.is_ok(),
+            "{label}: row-1176 app_view_runtime::invoke_app_view_tool must succeed as on main: {called:?}"
+        );
+    }
+
+    fn assert_implicit_app_access(
+        &self,
+        label: &str,
+        agent: &crate::agent::AgentInstance,
+        token: &str,
+    ) {
+        assert!(
+            self.router
+                .runtime_state
+                .agent_can_use_app(agent, "installed"),
+            "{label}: agent_can_use_app must be true without an explicit App grant"
+        );
+        let (specs, granted) = self
+            .runtime
+            .block_on(
+                self.router
+                    .runtime_tool_catalog_for_auth_token_async(token.to_owned()),
+            )
+            .unwrap();
+        assert!(
+            specs.iter().any(|spec| spec.name == self.tool_name),
+            "{label}: installed App tool must appear in catalog"
+        );
+        assert!(
+            !granted.contains(&self.tool_name),
+            "{label}: installed App tool must stay lazy (not in upfront granted set)"
+        );
+        let call = self
+            .runtime
+            .block_on(self.router.dispatch_authenticated_runtime_tool_call(
+                token,
+                &self.tool_name,
+                serde_json::json!({"text": format!("ok-{label}")}),
+            ))
+            .unwrap();
+        assert!(
+            call.ok,
+            "{label}: installed App tool call must succeed: {call:?}"
+        );
+    }
+
     fn assert_no_implicit_app_access(
         &self,
         label: &str,
@@ -210,8 +320,11 @@ impl AssistantAppRig {
         token: &str,
     ) {
         assert!(
-            !self.router.runtime_state.uses_app(agent, "installed"),
-            "{label}: uses_app must be false without an explicit App grant"
+            !self
+                .router
+                .runtime_state
+                .agent_can_use_app(agent, "installed"),
+            "{label}: agent_can_use_app must be false without an explicit App grant"
         );
         let (specs, granted) = self
             .runtime
@@ -288,39 +401,7 @@ fn row_3147_guards_block_visitor_call_collaborator_guest_turn_subagent_and_remot
         rig.assert_no_implicit_app_access("visitor assistant", &visitor, &visitor_token);
     }
 
-    // 2. Designated phone-call agent gets nothing more than today.
-    {
-        let rig = AssistantAppRig::new();
-        let policy = crate::calls::CallPolicy {
-            call_agent: Some(crate::calls::CallAgentChoice {
-                provider: "dev-stub".into(),
-                model: "default".into(),
-                account_id: None,
-                system_prompt_additions: None,
-            }),
-            ..crate::calls::CallPolicy::default()
-        };
-        rig.router
-            .runtime_state
-            .owned
-            .calls
-            .update_policy_and_call_agent(
-                policy,
-                Some(crate::calls::CallAgentRef {
-                    session_id: rig.session_id.clone(),
-                    agent_id: rig.assistant_id.clone(),
-                }),
-            )
-            .unwrap();
-        let call_assistant = rig.assistant_agent();
-        rig.assert_no_implicit_app_access(
-            "designated call agent",
-            &call_assistant,
-            &rig.assistant_token,
-        );
-    }
-
-    // 3. Assistant Room with another person (collaborator) gets nothing more than today.
+    // 2. Assistant Room with another person (collaborator) gets no implicit installed Apps.
     {
         let rig = AssistantAppRig::new();
         {
@@ -413,7 +494,7 @@ fn row_3147_guards_block_visitor_call_collaborator_guest_turn_subagent_and_remot
         assert!(
             !rig.router
                 .runtime_state
-                .uses_app(&remote_assistant, "installed"),
+                .agent_can_use_app(&remote_assistant, "installed"),
             "remote-machine assistant must not implicitly use home machine's installed Apps"
         );
         let manifest = rig
@@ -681,4 +762,178 @@ fn row_3147_assistant_uses_installed_apps_without_grant_keeps_upfront_lean_honor
 
     // Keep compiler happy about run_id field used for sanity check.
     assert!(!rig.assistant_run_id.is_empty());
+}
+
+/// Row 3147 + Row 1176 parity for call-chosen Assistants:
+/// (a) chosen for calls with no call running -> finds and uses installed Apps;
+/// (b) same Assistant acts in the person's open App view as on main;
+/// (c) same Assistant during a live phone call with another person -> no installed Apps without a
+///     grant, while its open-view right stays as on main;
+/// (d) after the call ends -> installed Apps return immediately without a restart.
+#[test]
+fn row_3147_call_chosen_assistant_uses_apps_idle_blocks_in_call_restores_after_and_keeps_open_view()
+{
+    let rig = AssistantAppRig::new();
+    let policy = crate::calls::CallPolicy {
+        call_agent: Some(crate::calls::CallAgentChoice {
+            provider: "dev-stub".into(),
+            model: "default".into(),
+            account_id: None,
+            system_prompt_additions: None,
+        }),
+        ..crate::calls::CallPolicy::default()
+    };
+    rig.router
+        .runtime_state
+        .owned
+        .calls
+        .update_policy_and_call_agent(
+            policy,
+            Some(crate::calls::CallAgentRef {
+                session_id: rig.session_id.clone(),
+                agent_id: rig.assistant_id.clone(),
+            }),
+        )
+        .unwrap();
+    let view_id = rig.open_person_app_view();
+    let assistant = rig.assistant_agent();
+    assert_eq!(
+        rig.router
+            .runtime_state
+            .owned
+            .calls
+            .call_agent_ref()
+            .as_ref()
+            .map(|r| (r.session_id.as_str(), r.agent_id.as_str())),
+        Some((rig.session_id.as_str(), rig.assistant_id.as_str())),
+        "assistant must be chosen for calls"
+    );
+
+    // (a) Chosen for calls, no call running: finds and uses installed Apps without a grant.
+    rig.assert_implicit_app_access("chosen-for-calls idle", &assistant, &rig.assistant_token);
+
+    // (b) Same Assistant acts in the person's open App view as on main.
+    rig.assert_open_view_right_as_on_main("chosen-for-calls idle", &assistant, &view_id);
+
+    // Start a simulated incoming phone call from another person (invented 555 number, no real call).
+    rig.runtime.block_on(
+        rig.router
+            .runtime_state
+            .reconcile_calls(crate::calls::watcher::ModemSignal::Modems),
+    );
+    let (modem, _) = rig.router.runtime_state.owned.calls.test_parts();
+    modem.simulate_incoming_call("0", "+15550199").unwrap();
+    rig.runtime.block_on(
+        rig.router
+            .runtime_state
+            .reconcile_calls(crate::calls::watcher::ModemSignal::Calls),
+    );
+    let call_id = rig
+        .router
+        .runtime_state
+        .owned
+        .calls
+        .open_calls()
+        .into_iter()
+        .find(|call| call.number.as_deref() == Some("+15550199"))
+        .expect("simulated incoming call must be ringing")
+        .call_id;
+    let (_, conversation) = rig
+        .runtime
+        .block_on(rig.router.runtime_state.owned.calls.answer_by_agent(
+            &call_id,
+            crate::calls::AgentBinding {
+                owner_id: OWNER.into(),
+                session_id: rig.session_id.clone(),
+                agent_id: rig.assistant_id.clone(),
+                instruction: "Screen the call.".into(),
+                opening: None,
+                live_voice: crate::voice_capabilities::LiveVoiceSettings::default(),
+                context: crate::calls::context::CallContext::default(),
+                system_prompt_additions: None,
+            },
+            crate::local::CallActor::Person {
+                client: "test-client".into(),
+            },
+        ))
+        .expect("simulated call answered by call assistant");
+    assert!(
+        rig.router
+            .runtime_state
+            .owned
+            .calls
+            .active_agent_call_of(&rig.session_id, &rig.assistant_id)
+            .is_some(),
+        "live phone call must be active"
+    );
+
+    // (c) During the live call with another person: no installed Apps without a grant,
+    // while its open-view right remains as on main.
+    rig.assert_no_implicit_app_access("during live phone call", &assistant, &rig.assistant_token);
+    rig.assert_open_view_right_as_on_main("during live phone call", &assistant, &view_id);
+
+    // (d) After the call ends, installed Apps are available again immediately without a restart.
+    conversation.end(crate::calls::agent_call::ConversationEnd::CallEnded);
+    assert!(
+        rig.router
+            .runtime_state
+            .owned
+            .calls
+            .active_agent_call_of(&rig.session_id, &rig.assistant_id)
+            .is_none(),
+        "ended call must no longer be active"
+    );
+    rig.assert_implicit_app_access("after phone call ends", &assistant, &rig.assistant_token);
+    rig.assert_open_view_right_as_on_main("after phone call ends", &assistant, &view_id);
+}
+
+/// Row 1176 parity (e): an Assistant on a slice and an Assistant in a Room with another member
+/// do not gain implicit installed Apps without a grant, and both keep main's open-view right.
+#[test]
+fn row_3147_slice_and_collaborator_room_assistants_keep_main_open_view_right() {
+    // Collaborator Room: no implicit installed Apps, open-view right stays as on main.
+    {
+        let rig = AssistantAppRig::new();
+        {
+            let app = rig.runtime.block_on(rig.app_state.lock());
+            let mut session = app.sessions().get_session(&rig.session_id).unwrap();
+            session.add_member("bob", Some(OWNER.into()), CollaborationLevel::Full);
+            app.sessions_mut().restore_session(session.clone());
+            app.session_state_projection_store().update(session);
+        }
+        let view_id = rig.open_person_app_view();
+        let shared_assistant = rig.assistant_agent();
+        rig.assert_no_implicit_app_access(
+            "collaborator room",
+            &shared_assistant,
+            &rig.assistant_token,
+        );
+        rig.assert_open_view_right_as_on_main("collaborator room", &shared_assistant, &view_id);
+    }
+
+    // Slice worker: no implicit installed Apps, open-view right stays as on main.
+    {
+        let rig = AssistantAppRig::new_with_config(|config| {
+            config.host_machine_id = "slice:test-slice-1".into();
+        });
+        assert!(
+            rig.router.runtime_state.slice_kernel_id().is_some(),
+            "test kernel must identify as a slice"
+        );
+        let view_id = rig.open_person_app_view();
+        let slice_assistant = rig.assistant_agent();
+        assert!(
+            !rig.router
+                .runtime_state
+                .assistant_uses_person_apps(&slice_assistant),
+            "slice assistant must not gain implicit installed Apps"
+        );
+        assert!(
+            !rig.router
+                .runtime_state
+                .agent_can_use_app(&slice_assistant, "installed"),
+            "slice assistant must not pass agent_can_use_app without an explicit grant"
+        );
+        rig.assert_open_view_right_as_on_main("slice assistant", &slice_assistant, &view_id);
+    }
 }

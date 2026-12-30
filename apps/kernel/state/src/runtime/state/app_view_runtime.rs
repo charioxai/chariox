@@ -100,7 +100,7 @@ impl KernelRuntimeState {
         // person's view with the person's App permissions, past the agent gates (row 1176).
         let granted_agent = caller
             .agent()
-            .filter(|agent| !self.assistant_uses_person_apps(agent));
+            .filter(|agent| !self.owned.is_assistant_agent(agent));
         let authority = crate::runtime::app_view_authority::AppViewAuthority::new(
             self.owned.agent_store.clone(),
             granted_agent,

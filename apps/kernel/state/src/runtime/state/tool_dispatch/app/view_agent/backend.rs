@@ -108,7 +108,7 @@ impl KernelRuntimeState {
         )>,
         ViewError,
     > {
-        if !self.uses_app(agent, installation) {
+        if !self.agent_can_use_app(agent, installation) {
             return Ok(None);
         }
         let store = self.owned.durable_state_store.clone();

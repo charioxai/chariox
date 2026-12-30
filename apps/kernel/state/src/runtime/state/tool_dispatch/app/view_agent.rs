@@ -427,10 +427,11 @@ impl KernelRuntimeState {
         )
     }
 
-    /// Row 1176 / Row 3147: whether `agent` uses the App `installation`: its own App grant, or,
-    /// for an eligible local Assistant acting directly for the person, the person's installed Apps.
+    /// Row 1176: whether `agent` uses the App `installation`: its own App grant, or, for an
+    /// assistant, the person's App permissions (it acts as the person).
     pub fn uses_app(&self, agent: &crate::agent::AgentInstance, installation: &str) -> bool {
-        self.agent_can_use_app(agent, installation)
+        agent.has_extension_grant(ExtensionKind::App, installation)
+            || self.owned.is_assistant_agent(agent)
     }
 
     /// Row 1176: an assistant calls an action in the person's open App view `view_id` (from
@@ -609,7 +610,7 @@ impl KernelRuntimeState {
         if let Some(context) = self.bound_user_view(agent, requested).await? {
             return Ok(context);
         }
-        if !self.uses_app(agent, requested) {
+        if !self.agent_can_use_app(agent, requested) {
             return Err(failure(
                 "unknown_view",
                 "no such view is available in this Room; list them with chariox.app_view_catalog",
@@ -663,9 +664,9 @@ impl KernelRuntimeState {
                         "The App view binding changed; reopen it before using App actions",
                     ));
                 }
-                // An eligible local assistant holds no App grant: it acts in the person's view with
-                // the person's App permissions, so no grant of its own is retained (rows 1176, 3147).
-                let assistant = self.assistant_uses_person_apps(agent);
+                // An assistant holds no App grant: it acts in the person's view with the person's
+                // App permissions, so no grant of its own is retained (row 1176).
+                let assistant = self.owned.is_assistant_agent(agent);
                 let authority = AppViewAuthority::new(
                     self.owned.agent_store.clone(),
                     (!assistant).then_some(agent),
