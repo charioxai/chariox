@@ -81,6 +81,7 @@ export const phoneWorkSheetStyles = `
   .terminal-os .new-room-popup[data-phone-sheet] .new-room-retry { min-height: var(--touch-target); min-width: var(--touch-target); display: inline-flex; align-items: center; justify-content: center; }
   .terminal-os [data-phone-sheet] :is(.nav-row,.agent-option-choice,.work-icon-action,.work-editor-actions button,.work-editor-delete,.work-editor-save,[data-work-detail] .work-actions button) { min-height: var(--touch-target); height: auto; white-space: normal; overflow-wrap: anywhere; }
   .terminal-os .nav-row-trailing-action { min-width: var(--touch-target); min-height: var(--touch-target); width: var(--touch-target); height: var(--touch-target); }
+  .terminal-os :is(.voice-calls-active-row, [data-calls-number] > .nav-row, .room-hidden-row > .nav-row-primary, .room-view-closable > .nav-row-primary, .status-row.settings-account-body, .nav-row-action.settings-kernel > :is(.status-row, .agent-option-choice)) { padding-inline-end: calc(var(--touch-target) + var(--density-pad-inline) * 2); }
   .terminal-os [data-phone-sheet] [data-work-detail] .work-icon-action { min-width: var(--touch-target); }
   .terminal-os [data-phone-sheet] [data-work-detail] [data-action="edit-queued-prompt"] { width: auto; justify-items: start; }
   .terminal-os [data-phone-sheet] [data-work-detail] .work-actions .button-ghost.button-compact { min-width: var(--touch-target); justify-content: flex-start; padding-inline: 0 var(--density-pad-inline); border-inline-start-width: 0; }

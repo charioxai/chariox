@@ -149,7 +149,6 @@ const SettingsSectionPage = memo(function SettingsSectionPage({
   readonly voiceKernel: OutlineKernel | null
   readonly archived: ReturnType<typeof useArchivedRooms>
 }) {
-  useEffect(() => { preloadSettingsSubPages() }, [])
   if (section === "appearance") return <AppearancePage services={services} onCustomize={onCustomize} phone={phone} PhoneBack={PhoneBack} />
   if (section === "notification-settings") return <NotificationsSettingsPage navigator={programs.navigator} kernels={kernels} storage={services.storage} principal={services.principal} />
   if (section === "machines") return <Machines services={services} navigator={programs.navigator} phone={phone} updateKernelId={updateRequest?.kernelId ?? null} onOpenLock={onOpenLock} />

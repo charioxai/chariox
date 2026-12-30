@@ -2280,7 +2280,7 @@ test("row 2212: placing a call when the machine connection drops shows plain gui
   assert.equal(host.querySelector("[data-phone-error] .phone-error-text")?.textContent, "No SIM card inserted.")
 })
 
-test("PhoneWindow Recents never flashes 'No recent calls.' while initial history() is in flight", async t => {
+test("PhoneWindow Recents shows LoadingMark while initial history() is unanswered and never flashes 'No recent calls.'", async t => {
   const client = new FakePhoneClient()
   let resolveHistory!: (calls: readonly CallSnapshot[]) => void
   client.history = () => new Promise<readonly CallSnapshot[]>(resolve => { resolveHistory = resolve })
@@ -2288,10 +2288,13 @@ test("PhoneWindow Recents never flashes 'No recent calls.' while initial history
   const { host, click } = await mountPhone(t, client, 52_000, store)
   await click("[data-phone-tab='recents']")
 
-  assert.equal(
-    host.querySelector("[data-phone-recents-empty]"),
-    null,
+  assert.ok(
+    host.querySelector("[data-phone-recents-empty]") === null,
     "Recents must not flash 'No recent calls.' before initial history() resolves",
+  )
+  assert.ok(
+    host.querySelector("[data-phone-recents] [data-loading-mark]") !== null,
+    "Recents must draw LoadingMark while initial history() has not answered",
   )
 
   await act(async () => {
@@ -2303,4 +2306,61 @@ test("PhoneWindow Recents never flashes 'No recent calls.' while initial history
     "No recent calls.",
     "Once history() resolves empty, 'No recent calls.' appears normally",
   )
+  assert.ok(
+    host.querySelector("[data-phone-recents] [data-loading-mark]") === null,
+    "LoadingMark clears once history() resolves",
+  )
+})
+
+test("PhoneWindow Recents on rejected history() shows retryable error instead of 'No recent calls.', survives banner dismiss, and ignores stale Try again replies", async t => {
+  const client = new FakePhoneClient()
+  let mode: "fail" | "defer" = "fail"
+  const pending: Array<(calls: readonly CallSnapshot[]) => void> = []
+  client.history = () => {
+    if (mode === "fail") return Promise.reject(new Error("kernel offline"))
+    return new Promise<readonly CallSnapshot[]>(resolve => { pending.push(resolve) })
+  }
+  const store = createDataStore({ principal: "person", persistence: null })
+  const { host, click } = await mountPhone(t, client, 52_000, store)
+  await click("[data-phone-tab='recents']")
+  await settle()
+
+  assert.ok(host.querySelector("[data-phone-recents-empty]") === null, "failed history() must never claim 'No recent calls.'")
+  assert.ok(host.querySelector("[data-phone-recents-error]") !== null, "failed history() must explain that recent calls could not be loaded")
+  assert.ok(host.querySelector("[data-action='phone-recents-retry']") !== null, "failed history() must offer Try again")
+
+  // Dismissing the top banner must still keep the failed-list state (never falling back to 'No recent calls.').
+  if (host.querySelector("[data-action='dismiss-phone-error']")) {
+    await click("[data-action='dismiss-phone-error']")
+    await settle()
+  }
+  assert.ok(host.querySelector("[data-phone-recents-empty]") === null, "dismissing banner must not reveal false 'No recent calls.'")
+  assert.ok(host.querySelector("[data-phone-recents-error]") !== null, "retryable list error remains after dismissing top banner")
+
+  // Clicking Try again starts read #1 (slow); a newer resync starts read #2 which finishes first with a real call;
+  // slow read #1 arriving afterwards with [] must NOT overwrite read #2's list.
+  mode = "defer"
+  await click("[data-action='phone-recents-retry']")
+  await settle()
+  assert.ok(host.querySelector("[data-phone-recents] [data-loading-mark]") !== null, "retrying returns Recents to LoadingMark while waiting")
+  assert.equal(pending.length, 1, "Try again started history read #1")
+
+  await act(async () => {
+    client.emit({ kind: "resync" })
+    await new Promise(resolve => setTimeout(resolve, 20))
+  })
+  assert.equal(pending.length, 2, "resync started history read #2")
+
+  await act(async () => {
+    pending[1]!([sampleHistory[0]!])
+    await new Promise(resolve => setTimeout(resolve, 20))
+  })
+  assert.ok(host.querySelector("[data-call-log-entry='h-1']") !== null, "newer read #2 renders Anna Becker")
+
+  await act(async () => {
+    pending[0]!([])
+    await new Promise(resolve => setTimeout(resolve, 20))
+  })
+  assert.ok(host.querySelector("[data-call-log-entry='h-1']") !== null, "stale slower read #1 must not wipe newer read #2")
+  assert.ok(host.querySelector("[data-phone-recents-empty]") === null, "stale empty reply must not show 'No recent calls.'")
 })

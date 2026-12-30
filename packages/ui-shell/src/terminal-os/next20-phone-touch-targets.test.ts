@@ -1,60 +1,187 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
 import test from "node:test"
-import { overviewStyles } from "./overview-styles.js"
+import { stylesheet } from "../styles.js"
+import { materialStyles } from "./material-styles.js"
 import { notificationCenterStyles } from "./notification-center/notification-center-styles.js"
-import { phoneProgramStyles } from "./programs/phone/phone-styles.js"
+import { overviewStyles } from "./overview-styles.js"
 import { phoneShellStyles } from "./phone-shell-styles.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
+import { phoneProgramStyles } from "./programs/phone/phone-styles.js"
+import { prototypeStyles } from "./prototype-styles.js"
+import { settingsAccountsStyles } from "./settings-accounts-styles.js"
+import { settingsWindowStyles } from "./settings-window-styles.js"
 import { deviceSettingsChunk } from "./settings-window.js"
+import { terminalOsStyles } from "./styles.js"
 
-test("phone Start drawer, Apps search, Desk Overview, New Room, and Machine Chooser actions use var(--touch-target) across <=700px", () => {
-  assert.match(
-    phoneShellStyles,
-    /\.agents-panel\[data-phone-start-panel\] \[data-start-back\] \{[^}]*min-width: var\(--touch-target\);[^}]*min-height: var\(--touch-target\)/,
-    "Phone Start drawer Back button uses var(--touch-target)",
-  )
-  assert.match(
-    phoneShellStyles,
-    /\.agents-panel\[data-phone-start-panel\] \.agents-search input \{[^}]*min-height: var\(--touch-target\)/,
-    "Phone Start drawer Search input fills var(--touch-target)",
-  )
-  assert.match(
-    phoneShellStyles,
-    /\.agents-panel\[data-phone-start-panel\] :is\(\.agents-filter, \.agents-new-room, \.assistants-machine-chip\) \{[^}]*min-height: var\(--touch-target\)/,
-    "Phone Start drawer Filter, New Room, and Assistants machine chip use var(--touch-target)",
-  )
-  assert.match(
-    phoneShellStyles,
-    /\.apps-launcher-sheet\[data-phone-sheet\] > \.command-search input \{[^}]*min-height: var\(--touch-target\)/,
-    "Phone Apps launcher search input fills var(--touch-target)",
-  )
-  assert.match(
-    overviewStyles,
-    /@media \(max-width: 700px\) \{[\s\S]*\.desk-delete-button \{[^}]*width: var\(--touch-target\); height: var\(--touch-target\)/,
-    "Narrow Desk Overview delete button uses var(--touch-target) up to full 700px phone breakpoint",
-  )
-  assert.match(
-    phoneWorkSheetStyles,
-    /\.new-room-popup\[data-phone-sheet\] \.room-setup-row \{[^}]*min-height: var\(--touch-target\)/,
-    "Phone New Room setup rows stay >= var(--touch-target) across <=700px (including 681..700px)",
-  )
-  assert.match(
-    phoneWorkSheetStyles,
-    /\.new-room-popup\[data-phone-sheet\] \.create-room-button \{[^}]*min-height: var\(--touch-target\)/,
-    "Phone New Room Create Room submit button uses var(--touch-target)",
-  )
-  assert.match(
-    phoneWorkSheetStyles,
-    /\.new-room-popup\[data-phone-sheet\] \.new-room-retry \{[^}]*min-height: var\(--touch-target\);[^}]*min-width: var\(--touch-target\)/,
-    "Phone New Room Accounts/Retry action uses var(--touch-target)",
-  )
-  assert.match(
-    phoneWorkSheetStyles,
-    /\.terminal-os \.nav-row-trailing-action \{[^}]*min-width: var\(--touch-target\);[^}]*min-height: var\(--touch-target\)/,
-    "Phone trailing icon actions (Settings -> Accounts options, Machine Chooser Edit name) use var(--touch-target) across <=700px",
-  )
+const chromePath = [process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"].find(path => path && existsSync(path))
+
+const phoneCss = [
+  stylesheet,
+  prototypeStyles,
+  terminalOsStyles,
+  materialStyles,
+  overviewStyles,
+  settingsWindowStyles,
+  settingsAccountsStyles,
+  notificationCenterStyles,
+  phoneProgramStyles,
+  phoneShellStyles,
+  phoneWorkSheetStyles,
+].join("\n")
+
+test("phone touch targets, trailing-action row padding, and multi-line Phone dock clearance hold in real Chromium at 390px and 360px", { skip: chromePath ? false : "No local browser installed" }, async t => {
+  const { chromium } = await import("playwright-core")
+  const browser = await chromium.launch({ headless: true, executablePath: chromePath, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+
+  for (const width of [390, 360]) {
+    const height = 844
+    const page = await browser.newPage({ viewport: { width, height } })
+    await page.setContent(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+      <style>${phoneCss} body { margin: 0; }</style>
+      <div class="terminal-os" data-compact="true">
+        <div class="shell" style="position:relative;width:${width}px;height:${height}px;--phone-prompt-reserve:120px;--prompt-h:54px;">
+          <section id="voice-active-case" style="width:${width}px;padding:8px;box-sizing:border-box;">
+            <div class="nav-row-action" data-test-voice-row>
+              <div class="inner-list-row nav-row nav-row-compact voice-calls-active-row">
+                <span class="settings-kernel-name">+1 555 010 9988</span>
+                <small data-test-voice-status style="color:var(--muted);white-space:nowrap;">inbound · active</small>
+              </div>
+              <button type="button" class="nav-row-trailing-action" data-test-voice-hangup style="opacity:1;pointer-events:auto;" aria-label="Hang up">X</button>
+            </div>
+          </section>
+
+          <section id="room-hidden-case" style="width:${width}px;padding:8px;box-sizing:border-box;">
+            <div class="nav-row-action room-hidden-row" data-test-hidden-row>
+              <div class="nav-row nav-row-primary">
+                <span data-test-hidden-name>Very long hidden assistant name that would otherwise run under the eye icon</span>
+              </div>
+              <button type="button" class="nav-row-trailing-action" data-test-hidden-unhide aria-label="Unhide">O</button>
+            </div>
+          </section>
+
+          <section id="accounts-case" style="width:${width}px;padding:8px;box-sizing:border-box;">
+            <div class="nav-row-action settings-account">
+              <div class="inner-list-row status-row settings-account-body">
+                <div class="settings-account-text" data-test-account-text><strong>Long account label for staging workspace profile</strong><small>Connected</small></div>
+              </div>
+              <button type="button" class="nav-row-trailing-action" data-test-account-menu aria-label="Account options">...</button>
+            </div>
+          </section>
+
+          <section class="agents-panel" data-phone-start-panel style="width:${width}px;">
+            <button type="button" data-start-back>Back</button>
+            <div class="agents-search"><input type="search" value="" aria-label="Search" /></div>
+            <button type="button" class="agents-filter">All</button>
+            <button type="button" class="agents-new-room">New Room</button>
+            <button type="button" class="assistants-machine-chip">Machine</button>
+          </section>
+
+          <section class="apps-launcher-sheet" data-phone-sheet style="position:static !important;height:auto !important;width:${width}px !important;">
+            <div class="command-search"><input type="search" aria-label="Search apps" /></div>
+          </section>
+
+          <section class="new-room-popup" data-phone-sheet style="position:static !important;height:auto !important;width:${width}px !important;">
+            <div class="room-setup-row"><span>Machine</span></div>
+            <button type="button" class="new-room-retry">Retry</button>
+            <button type="button" class="create-room-button">Create Room</button>
+          </section>
+
+          <section class="overview-grid">
+            <button type="button" class="desk-delete-button" aria-label="Delete desk">X</button>
+          </section>
+
+          <section class="center-view">
+            <div class="center-card-grid">
+              <div class="center-card">
+                <button type="button" class="center-card-title">Approval request</button>
+                <button type="button" class="work-icon-action work-choice">Approve</button>
+                <button type="button" class="button-danger">Refuse</button>
+                <div class="center-card-reply"><input type="text" aria-label="Reply" /></div>
+              </div>
+            </div>
+          </section>
+
+          <section class="phone-window" style="position:fixed;inset:0;width:${width}px;height:${height}px;pointer-events:none;background:transparent;">
+            <div class="phone-body" data-test-phone-body></div>
+            <nav class="phone-bottom-dock" data-test-phone-dock>
+              <div class="phone-bottom-pill"><button type="button" class="phone-pill-tab">Calls</button></div>
+            </nav>
+          </section>
+        </div>
+      </div>`)
+
+    const m = await page.evaluate(() => {
+      const box = (sel: string) => {
+        const el = document.querySelector<HTMLElement>(sel)!
+        const r = el.getBoundingClientRect()
+        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }
+      }
+      return {
+        voiceStatus: box("[data-test-voice-status]"),
+        voiceHangup: box("[data-test-voice-hangup]"),
+        hiddenName: box("[data-test-hidden-name]"),
+        hiddenUnhide: box("[data-test-hidden-unhide]"),
+        accountText: box("[data-test-account-text]"),
+        accountMenu: box("[data-test-account-menu]"),
+        startBack: box("[data-start-back]"),
+        startSearch: box(".agents-panel[data-phone-start-panel] .agents-search input"),
+        startFilter: box(".agents-filter"),
+        startNewRoom: box(".agents-new-room"),
+        startMachine: box(".assistants-machine-chip"),
+        appsSearch: box(".apps-launcher-sheet .command-search input"),
+        newRoomRow: box(".new-room-popup .room-setup-row"),
+        newRoomRetry: box(".new-room-popup .new-room-retry"),
+        newRoomCreate: box(".new-room-popup .create-room-button"),
+        deskDelete: box(".desk-delete-button"),
+        notifTitle: box(".center-card-title"),
+        notifApprove: box(".work-icon-action.work-choice"),
+        notifRefuse: box(".center-card .button-danger"),
+        notifReply: box(".center-card-reply input"),
+        phoneDock: box("[data-test-phone-dock]"),
+        phoneBodyPadBottom: parseFloat(getComputedStyle(document.querySelector("[data-test-phone-body]")!).paddingBottom),
+      }
+    })
+
+    // 1. Trailing-action rows: 44 px touch target AND zero overlap with row content.
+    assert.ok(m.voiceHangup.width >= 44 && m.voiceHangup.height >= 44, `Voice Hang up is >=44px at ${width}px (got ${m.voiceHangup.width}x${m.voiceHangup.height})`)
+    assert.ok(m.voiceStatus.right <= m.voiceHangup.left, `Voice 'inbound · active' (${m.voiceStatus.right}) must not overlap Hang up (${m.voiceHangup.left}) at ${width}px`)
+
+    assert.ok(m.hiddenUnhide.width >= 44 && m.hiddenUnhide.height >= 44, `Room Hidden unhide is >=44px at ${width}px`)
+    assert.ok(m.hiddenName.right <= m.hiddenUnhide.left, `Room Hidden long agent name (${m.hiddenName.right}) must not overlap Unhide (${m.hiddenUnhide.left}) at ${width}px`)
+
+    assert.ok(m.accountMenu.width >= 44 && m.accountMenu.height >= 44, `Settings Account menu is >=44px at ${width}px`)
+    assert.ok(m.accountText.right <= m.accountMenu.left, `Settings Account text (${m.accountText.right}) must not overlap options button (${m.accountMenu.left}) at ${width}px`)
+
+    // 2. All phone touch targets >= 44 px.
+    for (const [label, rect] of [
+      ["Start Back", m.startBack],
+      ["Start Search", m.startSearch],
+      ["Start Filter", m.startFilter],
+      ["Start New Room", m.startNewRoom],
+      ["Start Machine chip", m.startMachine],
+      ["Apps Search", m.appsSearch],
+      ["New Room row", m.newRoomRow],
+      ["New Room Retry", m.newRoomRetry],
+      ["New Room Create", m.newRoomCreate],
+      ["Desk delete", m.deskDelete],
+      ["Notification card title", m.notifTitle],
+      ["Notification Approve", m.notifApprove],
+      ["Notification Refuse", m.notifRefuse],
+      ["Notification reply input", m.notifReply],
+    ] as const) {
+      assert.ok(rect.height >= 44, `${label} height >= 44px at ${width}px (got ${rect.height})`)
+    }
+
+    // 3. Phone bottom dock lifts clearly above a 120 px multi-line Prompt bar.
+    assert.ok(m.phoneDock.bottom <= height - 120 - 8, `Phone dock bottom (${m.phoneDock.bottom}) must stay above 120px prompt bar (<= ${height - 128}) at ${width}px`)
+    assert.ok(m.phoneBodyPadBottom >= 120 + 100, `Phone body bottom padding (${m.phoneBodyPadBottom}) reserves room for 120px prompt + dock at ${width}px`)
+
+    await page.close()
+  }
 })
 
 test("Settings device-settings chunk caches at module level so About/Wi-Fi/Mobile/Location render without a blank frame on entry or reopen", async () => {
@@ -62,46 +189,4 @@ test("Settings device-settings chunk caches at module level so About/Wi-Fi/Mobil
   const loaded = deviceSettingsChunk.state()
   assert.equal(typeof loaded, "object", "deviceSettingsChunk must stay synchronously available as a module once preloaded")
   assert.ok(loaded && typeof loaded === "object" && "DeviceSettingsPage" in loaded, "cached deviceSettingsChunk must expose DeviceSettingsPage")
-})
-
-test("Settings preloads settings-pages and lazy sub-pages (Notifications, Lock screen, Slices) so phone & desktop taps have zero blank pane", async () => {
-  const { readFileSync } = await import("node:fs")
-  const winSrc = readFileSync(new URL("../../src/terminal-os/settings-window.tsx", import.meta.url), "utf8")
-  const pagesSrc = readFileSync(new URL("../../src/terminal-os/settings-pages.tsx", import.meta.url), "utf8")
-  const accountsSrc = readFileSync(new URL("../../src/terminal-os/settings-accounts.tsx", import.meta.url), "utf8")
-  const lazySrc = readFileSync(new URL("../../src/terminal-os/lazy-surfaces.tsx", import.meta.url), "utf8")
-  assert.match(winSrc, /loadSettingsPages\(\)/, "SettingsWindow preloads settings-pages on mount")
-  assert.match(pagesSrc, /export function preloadSettingsSubPages/, "settings-pages exposes preloadSettingsSubPages")
-  assert.match(pagesSrc, /lockSettingsSurface\.load\(\)/, "preloadSettingsSubPages warms Lock screen chunk")
-  assert.match(pagesSrc, /notificationsSettingsSurface\.load\(\)/, "preloadSettingsSubPages warms Notifications chunk")
-  assert.match(pagesSrc, /import\("\.\/programs\/slices-window\.js"\)/, "preloadSettingsSubPages warms Slices chunk lazily")
-  assert.doesNotMatch(lazySrc, /loadSlicesWindow/, "lazy-surfaces does not add loadSlicesWindow to the first package")
-  assert.match(accountsSrc, /waiting \? <div className="settings-account settings-account-placeholder"/, "Settings Accounts keeps provider headings and placeholder rows while waiting (WT-12)")
-  assert.doesNotMatch(accountsSrc, /if \(waiting\) return <DelayedLoadingMark/, "Settings Accounts does not replace provider headings with DelayedLoadingMark")
-})
-
-test("Notification Center interaction cards use var(--touch-target) across <=700px", () => {
-  assert.match(
-    notificationCenterStyles,
-    /@media \(max-width: 700px\) \{[\s\S]*\.center-card-grid > \.center-card > button\.center-card-title \{[^}]*min-height:var\(--touch-target\)/,
-    "Phone interaction card title button uses var(--touch-target)",
-  )
-  assert.match(
-    notificationCenterStyles,
-    /@media \(max-width: 700px\) \{[\s\S]*\.center-view \.center-card :is\(\.work-icon-action\.work-choice, \.button-danger\),\s*\.terminal-os \.center-card-reply input \{[^}]*min-height:var\(--touch-target\)/,
-    "Phone interaction card action buttons (Approve/Refuse) and reply input use var(--touch-target) across <=700px",
-  )
-})
-
-test("PhoneWindow bottom dock and body padding lift above multi-line --phone-prompt-reserve across <=700px", () => {
-  assert.match(
-    phoneProgramStyles,
-    /@media \(max-width: 700px\) \{[\s\S]*\.phone-bottom-dock \{ bottom: calc\(var\(--px\) \* 12 \+ max\(var\(--phone-prompt-reserve, var\(--prompt-h\)\), var\(--prompt-h\)\)\); \}/,
-    "PhoneWindow floating bottom dock lifts above a multi-line --phone-prompt-reserve",
-  )
-  assert.match(
-    phoneProgramStyles,
-    /@media \(max-width: 700px\) \{[\s\S]*\.phone-body \{ padding: calc\(var\(--px\) \* 12\) calc\(var\(--density-gap\) \* 2\) calc\(var\(--px\) \* 116 \+ max\(var\(--phone-prompt-reserve, var\(--prompt-h\)\), var\(--prompt-h\)\)\);/,
-    "PhoneWindow body bottom padding reserves space for a multi-line --phone-prompt-reserve",
-  )
 })

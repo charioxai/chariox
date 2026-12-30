@@ -6,6 +6,7 @@ import { memo, useState } from "react"
 import { describeCallEndCause, type CallSnapshot, type CallTranscriptLine, type PhoneContact } from "@chariox/terminal-domain"
 import { formatCallDuration, formatDialNumber, matchContactForNumber } from "@chariox/terminal-domain/phone"
 import { Icon } from "../../icon.js"
+import { LoadingMark } from "../../loading-mark.js"
 import { formatRecentTimestamp } from "../../recent-timestamp.js"
 import { CallTranscript } from "./call-transcript.js"
 import { CallVoiceFallbackBanner } from "./call-voice-fallback-banner.js"
@@ -35,7 +36,9 @@ export const PhoneRecents = memo(function PhoneRecents({
   contacts,
   filter,
   busy,
-  loaded = true,
+  loaded,
+  failed,
+  onRetry,
   onInfo,
   nowMs,
   onFilterChange,
@@ -45,7 +48,9 @@ export const PhoneRecents = memo(function PhoneRecents({
   readonly contacts: readonly PhoneContact[]
   readonly filter: RecentsFilter
   readonly busy: boolean
-  readonly loaded?: boolean
+  readonly loaded: boolean
+  readonly failed: boolean
+  readonly onRetry: () => void
   readonly onInfo: (entry: CallSnapshot) => void
   readonly nowMs?: number
   readonly onFilterChange: (filter: RecentsFilter) => void
@@ -86,7 +91,14 @@ export const PhoneRecents = memo(function PhoneRecents({
           <p className="phone-empty" data-phone-recents-empty>
             {filter === "missed" ? "No missed calls." : "No recent calls."}
           </p>
-        ) : null
+        ) : failed ? (
+          <div className="phone-empty" role="alert" data-phone-recents-error>
+            <p>Couldn’t load recent calls.</p>
+            <ActionButton kind="secondary" data-action="phone-recents-retry" onClick={onRetry}>Try again</ActionButton>
+          </div>
+        ) : (
+          <LoadingMark />
+        )
       ) : (
         <div className="phone-list" role="list" aria-label="Recent calls">
           {shown.map(call => {

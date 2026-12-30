@@ -188,7 +188,7 @@ const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, k
         <div data-calls-active style={{ display: "grid", gap: "var(--density-pad-block)" }}>
           {activeCalls.map(call => (
             <div key={call.call_id} className="nav-row-action">
-              <div className="inner-list-row nav-row nav-row-compact" style={{ paddingRight: "calc(var(--density-pad-inline) * 4)" }}>
+              <div className="inner-list-row nav-row nav-row-compact voice-calls-active-row">
                 <span className="settings-kernel-name">{call.number ?? "Unknown caller"}</span>
                 <small style={{ color: "var(--muted)", whiteSpace: "nowrap" }}>{call.direction} · {call.state}</small>
               </div>

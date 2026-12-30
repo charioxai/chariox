@@ -78,6 +78,7 @@ export const settingsWindowStyles = `
 .terminal-os .settings-account-input :is(.ui-input, .ui-select) { flex: 1 1 auto; }
 .terminal-os .settings-kernel .kernel-choice-name { display: grid; gap: calc(var(--density-pad-block) / 2); min-width: 0; flex: 1; text-align: left; }
 .terminal-os .settings-kernel > .agent-option-choice { flex: 1; min-width: 0; }
+.terminal-os .voice-calls-active-row, .terminal-os [data-calls-number] > .nav-row { padding-inline-end: calc(var(--density-pad-inline) * 4); }
 .terminal-os .settings-window-title { margin: 0; color: var(--ink); font-weight: 600; }
 .terminal-os .settings-shell .inner-panel-tabs { align-content: start; grid-auto-rows: max-content; overflow-y: auto; }
 .terminal-os .settings-shell .inner-panel-tabs .settings-window-rule { margin: var(--density-gap) var(--density-pad-block); }
