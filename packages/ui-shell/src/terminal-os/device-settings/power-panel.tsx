@@ -1,12 +1,28 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Battery (GNOME Mobile structure in Chariox patterns, row 1041).
-import { memo } from "react"
+import { memo, useEffect, useState } from "react"
 import type { PowerState } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 
 import { usePowerArea } from "../data/use-device-settings.js"
+import { loaderDelayMs } from "../programs/files/delayed-loading-mark.js"
 import { SettingsRow } from "../settings-row.js"
+
+const DelayedPowerWait = memo(function DelayedPowerWait({ busy, onRetry }: { readonly busy: boolean; readonly onRetry: () => void }) {
+  const [late, setLate] = useState(false)
+  useEffect(() => {
+    const timer = setTimeout(() => setLate(true), loaderDelayMs)
+    return () => clearTimeout(timer)
+  }, [])
+  if (!late) return null
+  return (
+    <SettingsRow
+      label="Loading battery state…"
+      action={<button type="button" className="button-secondary" data-action="power-refresh" disabled={busy} onClick={onRetry}>Try again</button>}
+    />
+  )
+})
 
 function formatDuration(seconds: number): string {
   if (seconds < 60) return "less than a minute"
@@ -73,20 +89,18 @@ export const PowerPanel = memo(function PowerPanel({ navigator, kernelId }: { re
     <div className="settings-window" data-device-panel="power">
       <h2 className="settings-window-title" data-owner-view-row>Battery</h2>
       {!state ? (
-        <SettingsRow
-          label="Loading battery state…"
-          action={<button type="button" className="button-secondary" data-action="power-refresh" disabled={power.busy} onClick={() => { void power.refresh() }}>Try again</button>}
-        />
+        <DelayedPowerWait busy={power.busy} onRetry={() => { void power.refresh() }} />
       ) : (
         <div className="settings-kernels" aria-label="Battery status">
           {warning ? <SettingsRow data-readout label={warning} data-power-warning={state.warning} /> : null}
-          {state.battery_saving === undefined ? null : <SettingsRow
-            label="Battery saving"
-            className="settings-row-wraps"
-            detail="Simpler movement on the screen, so the battery lasts longer. Goes off by itself at 80% while charging."
-            action={<input type="checkbox" className="device-switch" role="switch" aria-label="Battery saving" checked={state.battery_saving} disabled={power.busy}
-              onChange={event => { void power.setBatterySaving(event.target.checked) }} />}
-          />}
+          {state.battery_saving === undefined ? null : <label className="status-row settings-kernel settings-row-wraps" data-settings-row="Battery saving">
+            <span className="kernel-choice-name">
+              <span>Battery saving</span>
+              <small>Simpler movement on the screen, so the battery lasts longer. Goes off by itself at 80% while charging.</small>
+            </span>
+            <input type="checkbox" className="device-switch" role="switch" aria-label="Battery saving" checked={state.battery_saving} disabled={power.busy}
+              onChange={event => { void power.setBatterySaving(event.target.checked) }} />
+          </label>}
           <SettingsRow data-readout label="Charge" value={`${state.battery_percent}%`} />
           <SettingsRow data-readout label="State" className="settings-row-wraps" value={batteryStateLabel(state)} />
           {reason ? <small className="nav-row-count device-settings-note" role="status" data-power-not-charging-reason={reason.code}>{reason.text}</small> : null}
