@@ -12,7 +12,38 @@ import vm from 'node:vm';
 import { mirror2ObserverExpression } from './kernel-browser-mirror2-observer.mjs';
 import * as mirrorMod from './kernel-browser-mirror2.mjs';
 import { Mirror2Regions } from './kernel-browser-mirror2-regions.mjs';
-const { Mirror2 } = mirrorMod;
+import { encodePng } from './kernel-browser-pixels.mjs';
+const { Mirror2, MAX_NEAR_VIDEO_STILLS } = mirrorMod;
+
+async function loadValidateMirror2Packet() {
+  try {
+    return (await import('../../../../packages/ui-shell/src/kernel/browser-mirror2-security.ts')).validateMirror2Packet;
+  } catch {
+    return (await import('../../../../packages/ui-shell/dist/kernel/browser-mirror2-security.js')).validateMirror2Packet;
+  }
+}
+
+function makeDeltaPacket(tiles, sequence = 2) {
+  return {
+    wire: 2,
+    subscription_id: 'sub-1',
+    tab_id: 't1',
+    generation: 1,
+    document_id: 'd1',
+    sequence,
+    base_sequence: sequence - 1,
+    reset: false,
+    css_width: 1298,
+    css_height: 634,
+    device_scale_factor: 1,
+    scroll: [0, 7200],
+    focused: null,
+    selection: null,
+    ops: [],
+    resources: [],
+    tiles,
+  };
+}
 
 function makeObserverHarness(videosSpec, innerWidth = 1338, innerHeight = 575) {
   class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
@@ -245,8 +276,20 @@ test('Row 2842: Mirror2.tiles() pre-captures bounded near-viewport videos and ke
   assert.equal(stream.videoStills.has('n1'), false, 'oldest off-screen video n1 must be evicted');
   assert.equal(stream.realStills.has('n1'), false, 'evicted n1 must clear realStills so scroll-back recaptures');
   assert.equal(stream.tileHashes.has('n1'), false, 'evicted n1 must clear tileHashes so paused scroll-back recaptures');
+  const validateMirror2Packet = await loadValidateMirror2Packet();
   const clearEviction = evictTiles.find(t => t.node_id === 'n1');
-  assert.ok(clearEviction && clearEviction.width === 0 && clearEviction.data_base64.startsWith('iVBORw0KGgo'), 'kernel must emit CLEAR_STILL for evicted off-screen video n1');
+  assert.ok(clearEviction && clearEviction.width > 0 && clearEviction.height > 0 && clearEviction.data_base64.startsWith('iVBORw0KGgo'), 'kernel must emit positive-dimension CLEAR_STILL for evicted off-screen video n1');
+  const prevRecords = new Map([
+    ['n1', { id: 'n1', parent: 'n100', kind: 'tile', tag: 'video', size: [1338, 580] }],
+    ['n2', { id: 'n2', parent: 'n100', kind: 'tile', tag: 'video', size: [1338, 580] }],
+    ['n3', { id: 'n3', parent: 'n100', kind: 'tile', tag: 'video', size: [1338, 580] }],
+    ['n4', { id: 'n4', parent: 'n100', kind: 'tile', tag: 'video', size: [1338, 580] }],
+    ['n5', { id: 'n5', parent: 'n100', kind: 'tile', tag: 'video', size: [1338, 580] }],
+  ]);
+  assert.doesNotThrow(
+    () => validateMirror2Packet(makeDeltaPacket(evictTiles), prevRecords),
+    'eviction packet with CLEAR_STILL tile must pass viewer validateMirror2Packet',
+  );
 
   // Scroll back to n1 at 95% viewport (> 60% overBudget) with identical paused frame data -> MUST re-capture!
   evaluatedBoxes = [
@@ -308,4 +351,146 @@ test('Row 2842: stream.videoReadyGen resets across document navigation so Doc 2 
   const nextDoc2 = Number.isInteger(doc2Source?.video_ready_gen) ? doc2Source.video_ready_gen : 0;
   const changed = nextDoc2 > 0 && nextDoc2 !== (stream.videoReadyGen ?? 0);
   assert.equal(changed, true, 'Doc 2 video_ready_gen=1 after reset must wake tilesPending');
+});
+
+test('Row 3098 contract: every Mirror2.tiles() emission site (eviction, clear-still, elementPixels, nearVideo, screenshot crop) passes validateMirror2Packet across 0-sized boxes, removed/non-tile nodes, and >256 tiles', async () => {
+  const validateMirror2Packet = await loadValidateMirror2Packet();
+  const tinyPng = encodePng(40, 40, Buffer.alloc(40 * 40 * 4, 255));
+  const host = {
+    pageSize: () => ({ width: 1298, height: 634 }),
+    scales: new Map([['t1', 1]]),
+    displays: new Map(),
+    timing: () => {},
+    screenshot: async () => ({ data_base64: tinyPng }),
+  };
+  const mirror = new Mirror2({ host, service: { streams: new Map() } });
+  mirror.regions = new Mirror2Regions(mirror);
+  mirror.frames = { opaqueBoxes: async () => [] };
+
+  let boxes = [];
+  let elementPixelReply = () => null;
+  mirror.evaluate = async (_world, expr) => {
+    if (expr.includes('.opaqueBoxes(')) return boxes;
+    if (expr.includes('.coveredBy(')) return {};
+    if (expr.includes('.videoLayers(')) return [];
+    const m = /\.elementPixels\("([^"]+)",(\d+),(\d+)\)/.exec(expr);
+    if (m) return elementPixelReply(m[1]);
+    return null;
+  };
+
+  const world = { ref: '__obs', connection: { send: async () => ({}) }, sessionId: 's1' };
+  const tab = { tab_id: 't1', document_id: 'd1' };
+
+  // Case 1: All 4 emission sites in one pass with 0-wide/0-high boxes, removed node, non-tile node, and valid tiles.
+  const previous1 = new Map([
+    ['n10', { id: 'n10', parent: 'n1', kind: 'tile', tag: 'canvas', size: [40, 40] }],
+    ['n11', { id: 'n11', parent: 'n1', kind: 'tile', tag: 'canvas', size: [0, 40] }],
+    ['n12', { id: 'n12', parent: 'n1', kind: 'tile', tag: 'canvas', size: [40, 0] }],
+    ['n13', { id: 'n13', parent: 'n1', kind: 'tile', tag: 'video', size: [40, 40] }],
+    ['n14', { id: 'n14', parent: 'n1', kind: 'tile', tag: 'video', size: [40, 40] }],
+    ['n15', { id: 'n15', parent: 'n1', kind: 'element', tag: 'div' }],
+    ['n16', { id: 'n16', parent: 'n1', kind: 'tile', tag: 'canvas', size: [40, 40] }],
+    ['n17', { id: 'n17', parent: 'n1', kind: 'tile', tag: 'video', size: [40, 40] }],
+    ['n18', { id: 'n18', parent: 'n1', kind: 'tile', tag: 'video', size: [40, 40] }],
+    ['n20', { id: 'n20', parent: 'n1', kind: 'tile', tag: 'video', size: [40, 40] }],
+    ['n21', { id: 'n21', parent: 'n1', kind: 'element', tag: 'div' }],
+    ['n22', { id: 'n22', parent: 'n1', kind: 'tile', tag: 'video', size: [40, 40] }],
+    ['n23', { id: 'n23', parent: 'n1', kind: 'tile', tag: 'video', size: [40, 40] }],
+    ['n24', { id: 'n24', parent: 'n1', kind: 'tile', tag: 'video', size: [40, 40] }],
+    ['n25', { id: 'n25', parent: 'n1', kind: 'tile', tag: 'video', size: [40, 40] }],
+  ]);
+  const regionRecords1 = new Map([...previous1.entries()].map(([k, v]) => [k, { kind: v.kind }]));
+  const stream1 = {
+    id: 'm1', tilesAt: 0, movedAt: 0, tileKeys: '', tilesPending: false,
+    scrollTilesPending: false, frames: new Map(), frameSlots: new Map(),
+    tileHashes: new Map([['n20', 'h20'], ['n21', 'h21'], ['n29', 'h29']]),
+    realStills: new Set(['n20', 'n21', 'n29']),
+    opaqueStills: new Set(['n20', 'n21', 'n29']),
+    // n20 valid tile victim, n21 changed to element, n29 removed from regionRecords
+    videoStills: new Set(['n20', 'n21', 'n29', 'n22', 'n23', 'n24', 'n25']),
+    regionRecords: regionRecords1,
+  };
+  boxes = [
+    // Site 3483 (own.clear distorted): valid box, 0-wide box with ink, 0-high box with ink
+    { id: 'n10', box: [0, 0, 40, 40], view: [1298, 634], distorted: 'transform' },
+    { id: 'n11', box: [0, 0, 0, 40], ink: [0, 0, 40, 40], view: [1298, 634], distorted: 'transform' },
+    { id: 'n12', box: [0, 0, 40, 0], ink: [0, 0, 40, 40], view: [1298, 634], distorted: 'transform' },
+    // Site 3484 (elementPixels visible): valid, 0-wide elementPixels reply, non-tile kind:element, removed node n99
+    { id: 'n13', box: [0, 0, 40, 40], view: [1298, 634], video: true },
+    { id: 'n14', box: [0, 0, 40, 40], view: [1298, 634], video: true },
+    { id: 'n15', box: [0, 0, 40, 40], view: [1298, 634] },
+    { id: 'n99', box: [0, 0, 40, 40], view: [1298, 634] },
+    // Site 3587 (screenshot crop shots): valid canvas (own=null -> shots) + non-tile n15 already skipped
+    { id: 'n16', box: [0, 0, 40, 40], view: [1298, 634] },
+    // Site 3496 (pendingNear): valid near video n17 + 0-height elementPixels reply on n18
+    { id: 'n17', box: [0, 700, 40, 40], view: [1298, 634], video: true, nearVideo: true },
+    { id: 'n18', box: [0, 720, 40, 40], view: [1298, 634], video: true, nearVideo: true },
+  ];
+  elementPixelReply = id => {
+    if (id === 'n10' || id === 'n11' || id === 'n12') return { clear: true, flat: true };
+    if (id === 'n13' || id === 'n15' || id === 'n99' || id === 'n17') return { x: 0, y: 0, width: 40, height: 40, data_base64: 'AAAA', opaque: true };
+    if (id === 'n14') return { x: 0, y: 0, width: 0, height: 40, data_base64: 'AAAA', opaque: true };
+    if (id === 'n18') return { x: 0, y: 0, width: 40, height: 0, data_base64: 'AAAA', opaque: true };
+    return null; // n16 falls through to screenshot crop (site 3587)
+  };
+
+  const tiles1 = await mirror.tiles(world, tab, stream1, false, true, false, true);
+  assert.doesNotThrow(
+    () => validateMirror2Packet(makeDeltaPacket(tiles1, 2), previous1),
+    'all 4 emission sites must produce a packet accepted by viewer validateMirror2Packet',
+  );
+  const emittedIds1 = new Set(tiles1.map(t => t.node_id));
+  assert.equal(emittedIds1.has('n10'), true, 'valid distorted clear still emitted');
+  assert.equal(emittedIds1.has('n11'), false, '0-wide distorted clear still must not emit');
+  assert.equal(emittedIds1.has('n12'), false, '0-high distorted clear still must not emit');
+  assert.equal(emittedIds1.has('n13'), true, 'valid visible elementPixels emitted');
+  assert.equal(emittedIds1.has('n14'), false, '0-wide elementPixels reply must not emit');
+  assert.equal(emittedIds1.has('n15'), false, 'non-tile element must not emit');
+  assert.equal(emittedIds1.has('n99'), false, 'removed element not in regionRecords must not emit');
+  assert.equal(emittedIds1.has('n16'), true, 'valid screenshot crop tile emitted');
+  assert.equal(emittedIds1.has('n17'), true, 'valid near-video elementPixels emitted');
+  assert.equal(emittedIds1.has('n18'), false, '0-high near-video elementPixels must not emit');
+  assert.equal(emittedIds1.has('n20'), true, 'valid evicted off-screen video emits 1x1 CLEAR_STILL');
+  assert.equal(emittedIds1.has('n21'), false, 'non-tile evicted victim must not emit CLEAR_STILL');
+  assert.equal(emittedIds1.has('n29'), false, 'removed evicted victim must not emit CLEAR_STILL');
+  assert.equal(stream1.videoStills.has('n21'), false, 'non-tile victim still cleaned from videoStills');
+  assert.equal(stream1.videoStills.has('n29'), false, 'removed victim still cleaned from videoStills');
+
+  // Case 2: > 256 tiles at once (266 off-screen video evictions) -> capped at 256 per packet, remainder deferred to next packet, BOTH pass validateMirror2Packet!
+  const previous2 = new Map();
+  const regionRecords2 = new Map();
+  const videoStills2 = new Set();
+  for (let i = 1; i <= 270; i++) {
+    const id = `n${i}`;
+    previous2.set(id, { id, parent: 'n9999', kind: 'tile', tag: 'video', size: [40, 40] });
+    regionRecords2.set(id, { kind: 'tile' });
+    videoStills2.add(id);
+  }
+  const stream2 = {
+    id: 'm2', tilesAt: 0, movedAt: 0, tileKeys: '', tilesPending: false,
+    scrollTilesPending: false, frames: new Map(), frameSlots: new Map(),
+    tileHashes: new Map(), realStills: new Set(), opaqueStills: new Set(),
+    videoStills: videoStills2,
+    regionRecords: regionRecords2,
+  };
+  boxes = [{ id: 'n270', box: [0, 0, 40, 40], view: [1298, 634], video: true }];
+  elementPixelReply = () => ({ x: 0, y: 0, width: 40, height: 40, data_base64: 'AAAA', opaque: true });
+
+  const batch1 = await mirror.tiles(world, tab, stream2, false, true, false, true);
+  assert.ok(batch1.length <= 256, `packet tiles must stay <= 256, got ${batch1.length}`);
+  assert.equal(stream2.tilesPending, true, 'overflow evictions must schedule next packet via tilesPending');
+  assert.doesNotThrow(
+    () => validateMirror2Packet(makeDeltaPacket(batch1, 2), previous2),
+    'capped 256-tile first batch must pass validateMirror2Packet',
+  );
+
+  stream2.tilesAt = 0;
+  const batch2 = await mirror.tiles(world, tab, stream2, false, true, false, true);
+  assert.ok(batch2.length > 0 && batch2.length <= 256, `second batch must flush remaining evictions within <= 256, got ${batch2.length}`);
+  assert.doesNotThrow(
+    () => validateMirror2Packet(makeDeltaPacket(batch2, 3), previous2),
+    'second eviction batch must pass validateMirror2Packet',
+  );
+  // 1 visible (n270) + MAX_NEAR_VIDEO_STILLS (4) off-screen left tracked
+  assert.equal(stream2.videoStills.size, 1 + MAX_NEAR_VIDEO_STILLS);
 });

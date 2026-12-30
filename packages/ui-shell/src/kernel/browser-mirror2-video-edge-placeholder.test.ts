@@ -8,7 +8,7 @@
 //    or when a position:fixed viewport region scrolls away from its capture scroll offset.
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { BrowserMirror2Renderer } from './browser-mirror2.js'
+import { BrowserMirror2Renderer, validateMirror2Packet } from './browser-mirror2.js'
 import { keepRegionSurfaceLayout, openMirror2RegionSurface } from './browser-mirror2-region-surface.js'
 import type { Mirror2RegionSlot } from './browser-mirror2-regions.js'
 import type { Mirror2Packet, Mirror2Record } from './browser-mirror2-types.js'
@@ -415,19 +415,39 @@ test('Row 2842: pre-captured video start picture stays visible across region att
     assert.equal(visEl.dataset.mirrorRegionMode, 'video', 'mode flips to video only after first frame draws')
     surface.close(false)
 
-    // 2. Kernel-driven eviction (CLEAR_STILL via tile()) revokes the old video blob immediately, clears background-image,
-    //    and allows a revisited still to paint cleanly again.
-    const offRec = { id: 'v-off', parent: 'body', kind: 'tile', tag: 'video', size: [400, 300] } as Mirror2Record
+    // 2. Kernel-driven eviction (CLEAR_STILL via tile()) passes real validateMirror2Packet (1x1, never 0x0),
+    //    revokes the old video blob immediately, clears background-image, and allows a revisited still to paint cleanly again.
+    const offRec = { id: 'n2', parent: 'n1', kind: 'tile', tag: 'video', size: [400, 300] } as Mirror2Record
     const offEl = renderer.create(offRec, h.doc) as any
     h.body.append(offEl)
-    renderer.showTile({ node_id: 'v-off', x: 0, y: 0, width: 400, height: 300, data_base64: 'AAAA' }, offEl, 'blob:off-1')
+    renderer.showTile({ node_id: 'n2', x: 0, y: 0, width: 400, height: 300, data_base64: 'AAAA' }, offEl, 'blob:off-1')
     assert.ok(offEl.style.getPropertyValue('background-image').includes('blob:off-1'))
 
-    renderer.tile({ node_id: 'v-off', x: 0, y: 0, width: 0, height: 0, data_base64: CLEAR_STILL })
+    const prevRecords = new Map<string, Mirror2Record>([
+      ['n1', { id: 'n1', parent: null, kind: 'document' }],
+      ['n2', offRec],
+    ])
+    const baseEvictPacket = {
+      wire: 2, subscription_id: 'sub-1', tab_id: 'tab-1', generation: 1, document_id: 'doc-1',
+      sequence: 2, base_sequence: 1, reset: false, css_width: 1298, css_height: 634,
+      device_scale_factor: 1, scroll: [0, 7200], focused: null, selection: null,
+      ops: [], resources: [],
+    } as const
+    assert.throws(
+      () => validateMirror2Packet({ ...baseEvictPacket, tiles: [{ node_id: 'n2', x: 0, y: 0, width: 0, height: 0, data_base64: CLEAR_STILL }] } as any, prevRecords),
+      /invalid mirror tile/,
+      'viewer validateMirror2Packet must still reject 0x0 CLEAR_STILL tiles',
+    )
+    const validEvictTile = { node_id: 'n2', x: 0, y: 0, width: 1, height: 1, data_base64: CLEAR_STILL }
+    assert.doesNotThrow(
+      () => validateMirror2Packet({ ...baseEvictPacket, tiles: [validEvictTile] } as any, prevRecords),
+      '1x1 CLEAR_STILL eviction tile must pass validateMirror2Packet',
+    )
+    renderer.tile(validEvictTile)
     assert.deepEqual(revoked, ['blob:off-1'], 'kernel CLEAR_STILL eviction must revoke evicted video blob immediately')
     assert.equal(offEl.style.getPropertyValue('background-image'), '', 'evicted video still must clear background-image')
 
-    renderer.showTile({ node_id: 'v-off', x: 0, y: 0, width: 400, height: 300, data_base64: 'AAAA' }, offEl, 'blob:off-revisit')
+    renderer.showTile({ node_id: 'n2', x: 0, y: 0, width: 400, height: 300, data_base64: 'AAAA' }, offEl, 'blob:off-revisit')
     assert.ok(offEl.style.getPropertyValue('background-image').includes('blob:off-revisit'), 'revisited video still must paint cleanly after prior eviction')
   } finally {
     URL.revokeObjectURL = origRevoke

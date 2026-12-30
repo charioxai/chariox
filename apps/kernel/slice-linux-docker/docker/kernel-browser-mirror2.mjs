@@ -200,6 +200,8 @@ const MAX_WAIT_MS = 10_000, RESOURCE_PACKET_BYTES = 256 * 1024, RESOURCE_BYTES =
 // Stills (base64 PNG) in one packet; with its resources and body the packet stays under one relay reply (MAX_REPLY_BYTES,
 // 1 MiB): a larger reply is refused on every retry and the viewer stays on its old frame (vimeo, browserfidelity r3).
 const STILL_PACKET_BYTES = 512 * 1024;
+// Mirror2 viewer tile packet bounds (must match packages/ui-shell/src/kernel/browser-mirror2-security.ts).
+const MAX_PACKET_TILES = 256, MAX_TILE_BYTES = 8 * 1024 * 1024, VALID_TILE_NODE_ID = /^n[1-9][0-9]{0,15}$/;
 // Protocol 489: resource bytes travel in slices (base64 characters, a multiple
 // of 4) of at most a packet budget; during recent input keep resource slices under
 // BULK_PACKET_BYTES (24 KB) so clicks/keys never queue behind a large image slice.
@@ -2096,7 +2098,12 @@ export class Mirror2 {
     const dueStill = !reset && !sized && !fallback && !this.recentInput(stream) && this.tilesDue(stream);
     const still = reset || sized || inputStill || scrollStill || videoReadyStill || dueStill || (quietDom && !this.recentInput(stream) && !this.scrollingTiles(stream));
     assertLiveStream();
-    if (!fallback && !leavingSource) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill || videoReadyStill);
+    if (!fallback && !leavingSource) {
+      const freshKinds = new Map();
+      for (const r of reset ? (source?.nodes ?? []) : []) if (r?.id) freshKinds.set(r.id, r.kind);
+      for (const op of source?.ops ?? []) if (op?.op === 'children') for (const r of op.nodes ?? []) if (r?.id) freshKinds.set(r.id, r.kind);
+      tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill || videoReadyStill, freshKinds);
+    }
     mark('tiles');
     if (await this.host.browser.appTabs?.flushDrafts(tab.target_id)) await this.host.sampleLane(tab).run('sample', () => this.host.save());
     // The page session's navigation events arrive in order with the replies above: a cached document equal to the
@@ -2162,6 +2169,21 @@ export class Mirror2 {
       if (wheelOps.length) packet.ops = [...(packet.ops ?? []), ...wheelOps];
     }
     this.regions.record(stream, packet);
+    if (packet.tiles?.length && stream.regionRecords) {
+      const liveTiles = [];
+      for (const tile of packet.tiles) {
+        if (VALID_TILE_NODE_ID.test(tile.node_id) && stream.regionRecords.get(tile.node_id)?.kind === 'tile') {
+          liveTiles.push(tile);
+        } else {
+          stream.videoStills?.delete(tile.node_id);
+          stream.tileHashes?.delete(tile.node_id);
+          stream.realStills?.delete(tile.node_id);
+          stream.opaqueStills?.delete(tile.node_id);
+        }
+      }
+      if (liveTiles.length) packet.tiles = liveTiles;
+      else delete packet.tiles;
+    }
     if (!reset && attrChangedIds.length) this.regions?.noteAttrNodes?.(stream, attrChangedIds, sequence);
     if (reset) stream.sheetRefs = new Set(stream.knownSheets ?? []);
     dedupeMirrorSheets(packet, stream.sheetRefs ??= new Set());
@@ -3083,7 +3105,7 @@ export class Mirror2 {
     return result && typeof result === 'object' ? result : { missing: 'shape' };
   }
   async opaqueBoxes(world, stream) { return [...(await this.evaluate(world, `${world.ref}.opaqueBoxes()`)).filter(b => !b.foreign || !stream.frames.has(b.id)), ...await this.frames.opaqueBoxes(stream, world)]; }
-  async tiles(world, tab, stream, reset, still, none = false, force = false) {
+  async tiles(world, tab, stream, reset, still, none = false, force = false, freshKinds = null) {
     // No opaque region in the page and no attached frame: nothing to place or capture. A DOM echo does not wait
     // for an evaluation in the page's next task (MP-08 click path, 8-12 ms behind a busy source page).
     if (none && !stream.frames.size) { stream.tileKeys = ''; stream.tilesPending = false; stream.hasOpaque = false; stream.scrollTilesPending = false; return []; }
@@ -3106,7 +3128,8 @@ export class Mirror2 {
     // A lease captures the browser's native window: a headless browser (always on macOS) has none, so the still stays.
     const viewport = this.host.pageSize(tab.tab_id);
     const clearScrollTiles = () => { if (stream.movedAt === scrollMark) stream.scrollTilesPending = false; };
-    if (!boxes.length && !nearVideos.length) { if (reset || force || (still && this.scrollTilesDue(stream))) clearScrollTiles(); return []; }
+    const hasPendingVideoEvictions = !reset && (stream.videoStills?.size ?? 0) > MAX_NEAR_VIDEO_STILLS;
+    if (!boxes.length && !nearVideos.length && !hasPendingVideoEvictions) { if (reset || force || (still && this.scrollTilesDue(stream))) clearScrollTiles(); return []; }
     if (!still) return [];
     clearScrollTiles();
     const tileCaptureAt = Date.now();
@@ -3126,6 +3149,17 @@ export class Mirror2 {
     if (reset || !stream.videoStills) stream.videoStills = new Set();
     const visibleIds = new Set(boxes.map(b => b.id));
     const currentNearIds = new Set(nearVideos.map(b => b.id));
+    const isKnownTile = id => {
+      if (typeof id !== 'string' || !id) return false;
+      if (freshKinds?.has(id)) return VALID_TILE_NODE_ID.test(id) && freshKinds.get(id) === 'tile';
+      if (!reset && stream.regionRecords) return VALID_TILE_NODE_ID.test(id) && stream.regionRecords.get(id)?.kind === 'tile';
+      return true;
+    };
+    const validTilePayload = tile =>
+      tile && Number.isFinite(tile.x) && Number.isFinite(tile.y)
+      && Number.isFinite(tile.width) && Number.isFinite(tile.height)
+      && tile.width > 0 && tile.height > 0
+      && typeof tile.data_base64 === 'string' && tile.data_base64.length <= MAX_TILE_BYTES;
     const trackVideoStill = id => {
       stream.videoStills.delete(id);
       stream.videoStills.add(id);
@@ -3144,11 +3178,23 @@ export class Mirror2 {
           }
         }
         if (!victim) break;
+        if (!isKnownTile(victim)) {
+          stream.videoStills.delete(victim);
+          stream.tileHashes.delete(victim);
+          stream.realStills.delete(victim);
+          stream.opaqueStills.delete(victim);
+          offscreenCount--;
+          continue;
+        }
+        if (out.length >= MAX_PACKET_TILES) {
+          stream.tilesPending = true;
+          break;
+        }
         stream.videoStills.delete(victim);
         stream.tileHashes.delete(victim);
         stream.realStills.delete(victim);
         stream.opaqueStills.delete(victim);
-        out.push({ node_id: victim, x: 0, y: 0, width: 0, height: 0, data_base64: CLEAR_STILL });
+        out.push({ node_id: victim, x: 0, y: 0, width: 1, height: 1, data_base64: CLEAR_STILL });
         offscreenCount--;
       }
     };
@@ -3168,14 +3214,25 @@ export class Mirror2 {
     const pendingNear = nearVideos
       .filter(b => !b.foreign && !slotOf(b.id) && !stream.realStills.has(b.id) && !this.hasPresentedRegion(stream, b.id))
       .slice(0, MAX_NEAR_VIDEO_STILLS);
-    if (!boxes.length && !pendingNear.length) return [];
+    if (!boxes.length && !pendingNear.length && !hasPendingVideoEvictions) return [];
     const scale = this.host.scales.get(tab.tab_id) ?? 1, out = [], shots = [];
     // A still that does not fit what is left of the packet's budget, even at the lowest density, follows at the next refresh.
     // T3: each region's own pixels may take an even share of what is left, so the first of two stills over one box (subvysion:
     // a hidden video under the canvas that paints it) cannot leave the one on top at a lower density; a share it leaves unused
     // goes to the regions after it.
     let budget = STILL_PACKET_BYTES;
-    const send = (id, { opaque, ...tile }) => { const digest = createHash('sha256').update(`${tile.x},${tile.y},${tile.width},${tile.height},${tile.data_base64}`).digest('hex'); if (stream.tileHashes.get(id) === digest) return false; stream.tileHashes.set(id, digest); budget -= tile.data_base64.length; out.push({ node_id: id, ...tile }); if (opaque === true) stream.opaqueStills.add(id); else stream.opaqueStills.delete(id); if (tile.data_base64 === CLEAR_STILL) stream.realStills.delete(id); else stream.realStills.add(id); return true; };
+    const send = (id, { opaque, ...tile }) => {
+      if (!isKnownTile(id) || !validTilePayload(tile)) return false;
+      const digest = createHash('sha256').update(`${tile.x},${tile.y},${tile.width},${tile.height},${tile.data_base64}`).digest('hex');
+      if (stream.tileHashes.get(id) === digest) return false;
+      if (out.length >= MAX_PACKET_TILES) { stream.tilesPending = true; return false; }
+      stream.tileHashes.set(id, digest);
+      budget -= tile.data_base64.length;
+      out.push({ node_id: id, ...tile });
+      if (opaque === true) stream.opaqueStills.add(id); else stream.opaqueStills.delete(id);
+      if (tile.data_base64 === CLEAR_STILL) stream.realStills.delete(id); else stream.realStills.add(id);
+      return true;
+    };
     // T3: a region an opaque still covers from above (coveredBy) is never seen: the regions on top take the budget first, and a
     // covered one is skipped while its cover's still in the viewer was proven opaque (opaqueStills); otherwise it is captured.
     const main = boxes.filter(b => !b.foreign && !slotOf(b.id)).map(b => b.id);
