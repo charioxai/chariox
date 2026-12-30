@@ -726,3 +726,65 @@ test("Row 2680 A2: cancelled, failed, and vanished transfer jobs end own-change 
     stopA(); stopB(); registry.close()
   }
 })
+
+test("Row 2680 A2: stale in-flight refreshTransfers does not prematurely end own-change hold for a transfer started mid-poll", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  const kA = new FakeKernel()
+  kA.put("/home/me/src/a.bin", "1")
+  const linkA = makeLink(k1)
+  let releaseList!: (value: Record<string, unknown>) => void
+  let listCalls = 0
+  const runningJob = {
+    job_id: "job-mid-poll", state: "copying",
+    source: { kernel: null, path: "/home/me/src/a.bin" }, destination: "/home/me/dst/a.bin",
+    delete_source: true, bytes_done: 0, bytes_total: 100, files_done: 0, files_total: 1, skipped: 0,
+    current: null, sha256: null, error: null, started_ms: 200, finished_ms: null,
+  }
+  const sendTo = (_id: KernelId, req: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    if ("ListFileTransfers" in req) {
+      listCalls += 1
+      if (listCalls === 1) return new Promise(resolve => { releaseList = resolve })
+      return Promise.resolve({ FileTransfers: { jobs: [{ ...runningJob, state: "done", finished_ms: 900 }] } })
+    }
+    if ("StartFileTransfer" in req) return Promise.resolve({ FileTransfer: { job: runningJob } })
+    return kA.send(req as never)
+  }
+  const registry = new FilesRegistry(
+    { kernels: createStore(noKernels), requestKernel: sendTo as never, openFileWatchLink: () => linkA.link },
+    { pollMs: 5_000, visible: () => true },
+  )
+  const files = registry.forKernel(k1)
+  const stop = files.watchFolder("/home/me/src")
+  try {
+    await settle()
+    // Start a refreshTransfers poll BEFORE startTransfer; keep it in flight.
+    const stalePoll = files.refreshTransfers()
+    // Start a running transfer while that poll is in flight.
+    await files.startTransfer({ sourceKernel: k1, sourcePath: "/home/me/src/a.bin", folder: "/home/me/dst", conflict: "fail", move: true })
+    // Now the stale poll returns [] (it ran before startTransfer!).
+    releaseList({ FileTransfers: { jobs: [] } })
+    await stalePoll
+    // Move past 0.5 s: transfer is still running, so own-change hold MUST still be open!
+    t.mock.timers.tick(700)
+    kA.requests.length = 0
+    linkA.emit(changeEvent(1))
+    await settle()
+    t.mock.timers.tick(50)
+    linkA.emit(changeEvent(2))
+    await settle()
+    assert.equal(listCount(kA), 2, "stale refreshTransfers did not drop own-change hold for mid-poll transfer")
+
+    // Once a subsequent poll reports done, own-change ends and gathering resumes after 0.5 s.
+    await files.refreshTransfers()
+    t.mock.timers.tick(600)
+    kA.requests.length = 0
+    linkA.emit(changeEvent(3))
+    await settle()
+    t.mock.timers.tick(50)
+    linkA.emit(changeEvent(4))
+    await settle()
+    assert.equal(listCount(kA), 1, "gathering resumes once mid-poll transfer finishes")
+  } finally {
+    stop(); registry.close()
+  }
+})

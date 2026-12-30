@@ -434,8 +434,9 @@ export class KernelFilesModel implements KernelFiles {
       const listed = parseTransfers(this.kernelId, response)
       // A transfer started or canceled while the list was on its way is newer than the list.
       this.transfers.update(current => changes === this.transferChanges ? listed : [...listed.map(job => current.find(known => known.jobId === job.jobId && !transferRunning(known)) ?? job), ...current.filter(known => !listed.some(job => job.jobId === known.jobId))].sort(newestFirst))
+      const current = this.transfers.get()
       for (const [jobId, endOwnChange] of [...this.ownTransfers]) {
-        const seen = listed.find(job => job.jobId === jobId)
+        const seen = current.find(job => job.jobId === jobId)
         if (!seen || !transferRunning(seen)) {
           this.ownTransfers.delete(jobId)
           endOwnChange()
