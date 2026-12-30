@@ -994,16 +994,20 @@ impl KernelRuntimeOwnedState {
                     active_turn,
                 );
                 let (sequence, replaced_in_place, kept_in_prompt) =
-                    match self.keep_background_tool_in_its_turn(&entry, &context) {
-                        BackgroundToolHistoryDisposition::Append => (
-                            Some(self.operational_history_store.reserve_sequence()),
-                            false,
-                            None,
-                        ),
-                        BackgroundToolHistoryDisposition::ReplacedInPlace(kept) => {
-                            (None, true, Some(kept))
+                    if !self.operational_history_store.capture_enabled() {
+                        (None, false, None)
+                    } else {
+                        match self.keep_background_tool_in_its_turn(&entry, &context) {
+                            BackgroundToolHistoryDisposition::Append => (
+                                Some(self.operational_history_store.reserve_sequence()),
+                                false,
+                                None,
+                            ),
+                            BackgroundToolHistoryDisposition::ReplacedInPlace(kept) => {
+                                (None, true, Some(kept))
+                            }
+                            BackgroundToolHistoryDisposition::Refused => (None, false, None),
                         }
-                        BackgroundToolHistoryDisposition::Refused => (None, false, None),
                     };
                 Some(PreparedHistoryEntry {
                     position,

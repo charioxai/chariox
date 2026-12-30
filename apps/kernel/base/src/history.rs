@@ -902,7 +902,6 @@ impl OperationalHistoryStore {
         let committed_revision = Arc::<AtomicU64>::default();
         let worker_revision = Arc::clone(&committed_revision);
         let next_sequence = Arc::new(AtomicU64::new(max_sequence + 1));
-        let worker_next_sequence = Arc::clone(&next_sequence);
         let writer_worker = thread::Builder::new()
             .name("chariox-history-writer".to_string())
             // MP-08 / MP-10 / MP-11: joined messages are re-projected here.
@@ -914,7 +913,6 @@ impl OperationalHistoryStore {
                     worker_health,
                     worker_projector,
                     worker_revision,
-                    worker_next_sequence,
                 )
             })
             .map_err(|error| DaemonError::SessionHistoryFailed {
@@ -1428,33 +1426,17 @@ impl OperationalHistoryStore {
         if events.is_empty() || !self.capture_enabled() {
             return Ok(());
         }
-        let release_tail = || {
-            release_uncommitted_tail_sequences(
-                &self.next_sequence,
-                events.iter().map(|event| event.sequence),
-            );
-        };
-        let _public_guard = match self.lock_public_history() {
-            Ok(guard) => guard,
-            Err(error) => {
-                release_tail();
-                return Err(error);
-            }
-        };
+        let _public_guard = self.lock_public_history()?;
         let mut encoded_events = Vec::with_capacity(events.len());
         let mut estimated_append_bytes = 0_u64;
         for event in events {
-            let event_json = match serde_json::to_string(event) {
-                Ok(json) => json,
-                Err(error) => {
-                    release_tail();
-                    return Err(DaemonError::SessionHistoryFailed {
-                        session_id: event.session_id.clone(),
-                        operation: "encode operational history event",
-                        message: error.to_string(),
-                    });
+            let event_json = serde_json::to_string(event).map_err(|error| {
+                DaemonError::SessionHistoryFailed {
+                    session_id: event.session_id.clone(),
+                    operation: "encode operational history event",
+                    message: error.to_string(),
                 }
-            };
+            })?;
             let metadata_text = searchable_metadata(event);
             estimated_append_bytes = estimated_append_bytes.saturating_add(
                 estimate_history_event_storage_bytes(&event_json, &metadata_text),
@@ -1467,20 +1449,11 @@ impl OperationalHistoryStore {
                 merge_key,
             });
         }
-        let response = match self.enqueue_history_records(encoded_events) {
-            Ok(response) => response,
-            Err(error) => {
-                release_tail();
-                return Err(error);
-            }
-        };
+        let response = self.enqueue_history_records(encoded_events)?;
         // Enqueue while provenance is fenced, then release before the writer ACK
         // so concurrent producers retain the existing grouped-write behavior.
         drop(_public_guard);
-        if let Err(error) = self.await_history_write(response) {
-            release_tail();
-            return Err(error);
-        }
+        self.await_history_write(response)?;
         self.checkpoint_after_append(estimated_append_bytes)
     }
 
@@ -1533,35 +1506,12 @@ fn history_writer_error(message: String) -> DaemonError {
     }
 }
 
-fn release_uncommitted_tail_sequences(
-    next_sequence: &AtomicU64,
-    sequences: impl IntoIterator<Item = u64>,
-) {
-    let mut iter = sequences.into_iter();
-    let Some(first) = iter.next() else {
-        return;
-    };
-    let mut last = first;
-    for sequence in iter {
-        if sequence != last.saturating_add(1) {
-            return;
-        }
-        last = sequence;
-    }
-    let Some(expected_next) = last.checked_add(1) else {
-        return;
-    };
-    let _ =
-        next_sequence.compare_exchange(expected_next, first, Ordering::AcqRel, Ordering::Relaxed);
-}
-
 fn run_operational_history_writer(
     mut connection: Connection,
     receiver: Receiver<OperationalHistoryWriteRequest>,
     health: Arc<OperationalHistoryWriterHealth>,
     projector: Arc<public_history::ProjectorSlot>,
     committed_revision: Arc<AtomicU64>,
-    next_sequence: Arc<AtomicU64>,
 ) {
     while let Ok(first) = receiver.recv() {
         let batch = collect_ready_history_batch(first, || receiver.try_recv().ok());
@@ -1571,7 +1521,6 @@ fn run_operational_history_writer(
             &health,
             &projector,
             &committed_revision,
-            &next_sequence,
         );
     }
 }
@@ -1596,7 +1545,6 @@ fn commit_operational_history_batch(
     health: &OperationalHistoryWriterHealth,
     projector: &public_history::ProjectorSlot,
     committed_revision: &AtomicU64,
-    next_sequence: &AtomicU64,
 ) {
     let result = retry_while_busy(OPERATIONAL_HISTORY_BUSY_RETRY, &health.closing, || {
         // A flush only waits for the writes before it; it needs no lock of its own.
@@ -1681,12 +1629,6 @@ fn commit_operational_history_batch(
             }
         }
         Err(error) => {
-            for request in batch.iter().rev() {
-                release_uncommitted_tail_sequences(
-                    next_sequence,
-                    request.records.iter().map(|record| record.event.sequence),
-                );
-            }
             send_operational_history_batch_error(batch, error.to_string());
         }
     }

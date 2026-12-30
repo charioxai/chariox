@@ -1775,10 +1775,10 @@ fn row2735_first_prompt_of_provider_tool_uses_merge_key_index() {
 }
 
 #[test]
-fn row2735_refused_append_releases_uncommitted_tail_sequences() {
-    let dir = crate::test_temp_dir::TestTempDir::new("row2735-refused-append");
+fn row2735_capture_disabled_never_reserves_or_advances_sequence() {
+    let dir = crate::test_temp_dir::TestTempDir::new("row2735-capture-disabled");
     let path = dir.path().join("history.db");
-    let store = OperationalHistoryStore::open(path.clone()).unwrap();
+    let store = OperationalHistoryStore::open(path).unwrap();
 
     let first = store
         .append_transcript(
@@ -1788,7 +1788,7 @@ fn row2735_refused_append_releases_uncommitted_tail_sequences() {
         .unwrap();
     assert_eq!(first.sequence, 1);
 
-    // Disabled capture must not burn a sequence number.
+    // Disabled capture must not burn a sequence number across any store entry point.
     store.set_capture_enabled(false);
     let skipped = store
         .append_transcript(
@@ -1797,31 +1797,38 @@ fn row2735_refused_append_releases_uncommitted_tail_sequences() {
         )
         .unwrap();
     assert_eq!(skipped.sequence, 0);
-    store.set_capture_enabled(true);
-
-    // Refused single and batch appends must roll back uncommitted tail sequences.
-    let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER row2735_refuse_insert BEFORE INSERT ON history_events \
-         BEGIN SELECT RAISE(ABORT, 'refused for test'); END;",
-    )
-    .unwrap();
-    assert!(store
-        .append_transcript(
-            &SessionHistoryEntry::user_prompt("room", "att", "agent", "refused-one"),
+    let batch_entry = SessionHistoryEntry::user_prompt("room", "att", "agent", "skipped-batch");
+    let skipped_batch = store
+        .append_transcripts(vec![(&batch_entry, HistoryEventTurnContext::default())])
+        .unwrap();
+    assert_eq!(skipped_batch.len(), 1);
+    assert_eq!(skipped_batch[0].sequence, 0);
+    let skipped_op = store
+        .append_operational_event(
+            HistoryEventKind::Notice,
+            Some(HistoryEventRole::System),
+            Some("skipped-notice".into()),
+            std::collections::BTreeMap::new(),
             HistoryEventTurnContext::default(),
         )
-        .is_err());
-    let e1 = SessionHistoryEntry::user_prompt("room", "att", "agent", "refused-batch-1");
-    let e2 = SessionHistoryEntry::user_prompt("room", "att", "agent", "refused-batch-2");
-    assert!(store
-        .append_transcripts(vec![
-            (&e1, HistoryEventTurnContext::default()),
-            (&e2, HistoryEventTurnContext::default()),
-        ])
-        .is_err());
-    db.execute_batch("DROP TRIGGER row2735_refuse_insert;")
         .unwrap();
+    assert_eq!(skipped_op.sequence, 0);
+    let skipped_git = crate::git_observer::append_observations(
+        &store,
+        vec![crate::transport::relay_peer::RemoteGitObservation {
+            kind: HistoryEventKind::GitCommitDetected,
+            content: Some("skipped-git".into()),
+            metadata: std::collections::BTreeMap::new(),
+            context: HistoryEventTurnContext::default(),
+            candidate_agent_ids: Vec::new(),
+            candidate_prompt_ids: Vec::new(),
+            candidate_turn_ids: Vec::new(),
+            attribution_confidence: None,
+        }],
+    )
+    .unwrap();
+    assert!(skipped_git.is_empty());
+    store.set_capture_enabled(true);
 
     let second = store
         .append_transcript(
@@ -1831,15 +1838,151 @@ fn row2735_refused_append_releases_uncommitted_tail_sequences() {
         .unwrap();
     assert_eq!(
         second.sequence, 2,
-        "first successful append after skipped and refused writes must take sequence 2"
+        "disabled capture must not advance next_sequence"
     );
-    let sequences = store
+}
+
+#[test]
+fn row2735_two_writers_with_failing_batch_between_keep_strictly_rising_unique_sequences() {
+    let dir = crate::test_temp_dir::TestTempDir::new("row2735-two-writers-failing-batch");
+    let path = dir.path().join("history.db");
+    let store = OperationalHistoryStore::open(path.clone()).unwrap();
+
+    // Writer A commits sequence 1.
+    let writer_a = store
+        .append_transcript(
+            &SessionHistoryEntry::user_prompt("room", "att", "agent-a", "writer-a"),
+            HistoryEventTurnContext::default(),
+        )
+        .unwrap();
+    assert_eq!(writer_a.sequence, 1);
+
+    // A failing batch in between leaves an honest gap and NEVER rewinds or doubles a number.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER row2735_refuse_fail_marker BEFORE INSERT ON history_events \
+         WHEN NEW.content LIKE 'FAIL_BATCH:%' \
+         BEGIN SELECT RAISE(ABORT, 'simulated batch refusal'); END;",
+    )
+    .unwrap();
+
+    let fail_1 = SessionHistoryEntry::user_prompt("room", "att", "agent-f", "FAIL_BATCH:1");
+    let fail_2 = SessionHistoryEntry::user_prompt("room", "att", "agent-f", "FAIL_BATCH:2");
+    assert!(store
+        .append_transcripts(vec![
+            (&fail_1, HistoryEventTurnContext::default()),
+            (&fail_2, HistoryEventTurnContext::default()),
+        ])
+        .is_err());
+
+    // Writer B commits after the failed batch: sequence must be strictly above the failed ones.
+    let writer_b = store
+        .append_transcript(
+            &SessionHistoryEntry::user_prompt("room", "att", "agent-b", "writer-b"),
+            HistoryEventTurnContext::default(),
+        )
+        .unwrap();
+    assert!(
+        writer_b.sequence > writer_a.sequence + 1,
+        "failed batch sequences must never be given back: writer_a={}, writer_b={}",
+        writer_a.sequence,
+        writer_b.sequence
+    );
+
+    // Concurrent writers racing alongside failing batches must produce strictly rising,
+    // unique sequences in SQLite with zero duplicates.
+    let store_ok_1 = store.clone();
+    let store_fail = store.clone();
+    let store_ok_2 = store.clone();
+    let t1 = std::thread::spawn(move || {
+        let mut seqs = Vec::new();
+        for idx in 0..16 {
+            if let Ok(event) = store_ok_1.append_transcript(
+                &SessionHistoryEntry::user_prompt(
+                    "room",
+                    "att",
+                    "agent-1",
+                    format!("ok-writer-1-{idx}"),
+                ),
+                HistoryEventTurnContext::default(),
+            ) {
+                seqs.push(event.sequence);
+            }
+        }
+        seqs
+    });
+    let t_fail = std::thread::spawn(move || {
+        for idx in 0..16 {
+            let e1 = SessionHistoryEntry::user_prompt(
+                "room",
+                "att",
+                "agent-fail",
+                format!("FAIL_BATCH:c1-{idx}"),
+            );
+            let e2 = SessionHistoryEntry::user_prompt(
+                "room",
+                "att",
+                "agent-fail",
+                format!("FAIL_BATCH:c2-{idx}"),
+            );
+            let _ = store_fail.append_transcripts(vec![
+                (&e1, HistoryEventTurnContext::default()),
+                (&e2, HistoryEventTurnContext::default()),
+            ]);
+        }
+    });
+    let t2 = std::thread::spawn(move || {
+        let mut seqs = Vec::new();
+        for idx in 0..16 {
+            if let Ok(event) = store_ok_2.append_transcript(
+                &SessionHistoryEntry::user_prompt(
+                    "room",
+                    "att",
+                    "agent-2",
+                    format!("ok-writer-2-{idx}"),
+                ),
+                HistoryEventTurnContext::default(),
+            ) {
+                seqs.push(event.sequence);
+            }
+        }
+        seqs
+    });
+
+    let seqs_1 = t1.join().unwrap();
+    t_fail.join().unwrap();
+    let seqs_2 = t2.join().unwrap();
+    // Each writer's own committed sequences are strictly rising.
+    for window in seqs_1.windows(2) {
+        assert!(
+            window[0] < window[1],
+            "writer 1 not strictly rising: {seqs_1:?}"
+        );
+    }
+    for window in seqs_2.windows(2) {
+        assert!(
+            window[0] < window[1],
+            "writer 2 not strictly rising: {seqs_2:?}"
+        );
+    }
+
+    // Stored rows in SQLite must have strictly rising, never-duplicated sequence numbers.
+    let stored_sequences: Vec<u64> = store
         .query_events(HistoryEventQuery::default())
         .unwrap()
         .into_iter()
         .map(|event| event.sequence)
-        .collect::<Vec<_>>();
-    assert_eq!(sequences, vec![1, 2]);
+        .collect();
+    assert!(
+        stored_sequences.len() >= 2,
+        "expected committed events, got {stored_sequences:?}"
+    );
+    for window in stored_sequences.windows(2) {
+        assert!(
+            window[0] < window[1],
+            "history_events sequences must be strictly rising and never equal: {stored_sequences:?}"
+        );
+    }
 }
 
 #[test]

@@ -978,8 +978,54 @@ async fn row2735_refused_history_write_does_not_skip_the_next_history_sequence()
         max_before
     );
 
-    // Case B: refused INSERT on a normal append must release its sequence so the next
-    // successful append takes `max_before + 1` with zero gap.
+    // Case B: disabled capture must neither reserve a sequence nor stamp a phantom sequence.
+    turn.runtime
+        .owned
+        .operational_history_store
+        .set_capture_enabled(false);
+    let mut skipped_tool = lifecycle("claude_foreground_completed");
+    skipped_tool["id"] = serde_json::json!("toolu_capture_disabled");
+    let prepared_disabled = turn.runtime.owned.prepare_history_entries(
+        &turn.session,
+        vec![crate::history::SessionHistoryEntry::provider_output(
+            &turn.session,
+            &turn.run,
+            Some(&turn.agent),
+            TerminalOutputKind::ProviderTool,
+            Some("toolu_capture_disabled".into()),
+            skipped_tool.to_string(),
+        )],
+    );
+    assert_eq!(prepared_disabled.len(), 1);
+    assert_eq!(
+        prepared_disabled[0].sequence, None,
+        "prepare_history_entries must not reserve or emit a sequence when capture is disabled"
+    );
+    turn.runtime
+        .owned
+        .operational_history_store
+        .set_capture_enabled(true);
+
+    // The very next accepted write after the refused in-place update and disabled capture
+    // must still take `max_before + 1` with zero gap.
+    let mut after_update_refusal = lifecycle("claude_foreground_completed");
+    after_update_refusal["id"] = serde_json::json!("toolu_after_update_refusal");
+    turn.apply(vec![tool_chunk(&after_update_refusal)]).await;
+    let after_update_row = turn
+        .stored_events_of("toolu_after_update_refusal")
+        .await
+        .pop()
+        .unwrap();
+    assert_eq!(
+        after_update_row.sequence,
+        max_before + 1,
+        "refused in-place update and disabled capture must not skip the next sequence"
+    );
+    let max_after_update_recovery = turn
+        .assert_contiguous_sequences("after recovery from refused update")
+        .await;
+
+    // Case C: a refused INSERT leaves an honest gap and NEVER gives back or doubles a sequence.
     db.execute_batch(
         "CREATE TRIGGER row2735_refuse_insert BEFORE INSERT ON history_events \
          BEGIN SELECT RAISE(ABORT, 'simulated refused insert'); END;",
@@ -999,6 +1045,10 @@ async fn row2735_refused_history_write_does_not_skip_the_next_history_sequence()
         .runtime
         .owned
         .prepare_history_entries(&turn.session, refused_entries);
+    let refused_seq = prepared[0]
+        .sequence
+        .expect("enabled append reserves a sequence");
+    assert_eq!(refused_seq, max_after_update_recovery + 1);
     let err = turn
         .runtime
         .owned
@@ -1011,7 +1061,7 @@ async fn row2735_refused_history_write_does_not_skip_the_next_history_sequence()
     db.execute_batch("DROP TRIGGER row2735_refuse_insert;")
         .unwrap();
 
-    // Now writes succeed again: the very next entry must take `max_before + 1`.
+    // Subsequent accepted entry gets a strictly higher sequence (never reusing `refused_seq`).
     let mut accepted_tool = lifecycle("claude_foreground_completed");
     accepted_tool["id"] = serde_json::json!("toolu_after_refusal");
     turn.apply(vec![tool_chunk(&accepted_tool)]).await;
@@ -1022,11 +1072,9 @@ async fn row2735_refused_history_write_does_not_skip_the_next_history_sequence()
         .unwrap();
     assert_eq!(
         accepted_row.sequence,
-        max_before + 1,
-        "next entry after refused writes must take the very next sequence"
+        refused_seq + 1,
+        "a failed append leaves an honest gap and never reuses a sequence number"
     );
-    turn.assert_contiguous_sequences("after recovery from refused writes")
-        .await;
 }
 
 #[tokio::test]
