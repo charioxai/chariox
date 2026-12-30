@@ -2234,6 +2234,21 @@ async fn home_projection_acknowledgement(world: &StopWorld) -> u64 {
         .expect("projection acknowledgement should load")
 }
 
+async fn home_operational_projection_acknowledgement(world: &StopWorld) -> u64 {
+    let app = world.app.lock().await;
+    let binding = app
+        .agents()
+        .get_agent(&world.agent_id)
+        .expect("agent should exist")
+        .remote_execution()
+        .cloned()
+        .expect("agent should be leased");
+    let delivery_key = format!("{}:{}", binding.worker_kernel_id, binding.leased_agent_id);
+    app.operational_history_store()
+        .load_remote_projection_acknowledgement(&delivery_key)
+        .expect("operational projection acknowledgement should load")
+}
+
 /// Row 3096 forced order 1: rest of the first turn IS read and committed before the home stops
 /// while its repeat is queued. The home must already have persisted the projection acknowledgement
 /// before restart, and after restart `repeat` must not overlap or replay `first`'s last words.
@@ -2976,7 +2991,12 @@ fn row3096_discharged_stop_preserves_ack_across_transient_failure_dedup_and_cras
                 "stop obligation was already discharged in state.db before ack failed"
             );
         }
-        assert_eq!(home_projection_acknowledgement(&world).await, 0);
+        assert_eq!(home_operational_projection_acknowledgement(&world).await, 0);
+        assert_eq!(
+            home_projection_acknowledgement(&world).await,
+            11,
+            "state.db stop-ack floor must immediately protect live drains"
+        );
 
         // Redelivering while the fault persists must not spawn a duplicate retry task.
         let _ = state
@@ -2991,18 +3011,13 @@ fn row3096_discharged_stop_preserves_ack_across_transient_failure_dedup_and_cras
             )
             .await;
         assert_eq!(
-            state
-                .owned
-                .remote_projection_ack_retries
-                .lock()
-                .unwrap()
-                .len(),
+            state.owned.remote_projection_ack_retries.len(),
             1,
             "repeated redeliveries must coalesce to one in-flight retry task"
         );
 
-        // Clear the fault without restarting: retry must still persist sequence 11 even though
-        // `note_completions_of_stopped_runs` already discharged the stop on the first try.
+        // Clear the fault without restarting: retry must still persist sequence 11 into
+        // operational.db even though `note_completions_of_stopped_runs` already discharged the stop.
         {
             let conn = rusqlite::Connection::open(&op_db_path).expect("op db should open");
             conn.execute_batch(
@@ -3012,19 +3027,14 @@ fn row3096_discharged_stop_preserves_ack_across_transient_failure_dedup_and_cras
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            if home_projection_acknowledgement(&world).await == 11
-                && state
-                    .owned
-                    .remote_projection_ack_retries
-                    .lock()
-                    .unwrap()
-                    .is_empty()
+            if home_operational_projection_acknowledgement(&world).await == 11
+                && state.owned.remote_projection_ack_retries.is_empty()
             {
                 break;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "discharged stop retry must persist sequence 11 and clear retry guard"
+                "discharged stop retry must persist sequence 11 into operational.db and clear retry guard"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -3062,13 +3072,15 @@ fn row3096_discharged_stop_preserves_ack_across_transient_failure_dedup_and_cras
             )
             .await;
         assert!(crash_err.is_err());
-        assert_eq!(home_projection_acknowledgement(&world).await, 11);
+        assert_eq!(
+            home_operational_projection_acknowledgement(&world).await,
+            11
+        );
+        assert_eq!(home_projection_acknowledgement(&world).await, 15);
         assert!(state
             .owned
             .remote_projection_ack_retries
-            .lock()
-            .unwrap()
-            .contains(&(world.agent_id.clone(), 15)));
+            .contains_sequenced(&world.agent_id, 15));
 
         // Setting `kernel_stopping` must exit the retry loop cleanly and release its guard.
         state
@@ -3077,13 +3089,7 @@ fn row3096_discharged_stop_preserves_ack_across_transient_failure_dedup_and_cras
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if state
-                .owned
-                .remote_projection_ack_retries
-                .lock()
-                .unwrap()
-                .is_empty()
-            {
+            if state.owned.remote_projection_ack_retries.is_empty() {
                 break;
             }
             assert!(
@@ -3101,6 +3107,11 @@ fn row3096_discharged_stop_preserves_ack_across_transient_failure_dedup_and_cras
         }
         drop(state);
         let world = world.restart_home().await;
+        assert_eq!(
+            home_operational_projection_acknowledgement(&world).await,
+            15,
+            "restart replay must restore monotonic projection ack into operational.db"
+        );
         assert_eq!(
             home_projection_acknowledgement(&world).await,
             15,
@@ -3235,6 +3246,485 @@ fn row3096_retried_post_ack_error_still_dispatches_promoted_waiting_message() {
             let conn = rusqlite::Connection::open(&durable_db_path).expect("state db should open");
             conn.execute_batch("DROP TRIGGER fail_bg_notif_insert;")
                 .expect("bg notification trigger should drop");
+        }
+        world.end().await;
+    });
+}
+
+/// l221 Finding 1 (RED on 327c6243eb1):
+/// Neither a notification completion (`notification-complete:...`), a mismatched worker run/lease,
+/// nor a completion for a turn that is still active (unsettled) at home may discharge a stop
+/// obligation or advance the projection acknowledgement.
+#[test]
+fn row3096_notification_and_unsettled_turn_never_discharge_stop_or_ack() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("row3096-no-premature-stop-discharge", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        let binding = {
+            let app = world.app.lock().await;
+            app.agents()
+                .get_agent(&world.agent_id)
+                .expect("agent should exist")
+                .remote_execution()
+                .cloned()
+                .expect("agent should be leased")
+        };
+        let state = world.router.runtime_state();
+        let make_authority = |expected_prompt_id: Option<String>| {
+            crate::runtime::relay_peer_authority::RemoteProjectionAuthority {
+                peer: crate::runtime::relay_peer_authority::test_peer_authority(
+                    &binding.worker_kernel_id,
+                ),
+                expected_binding: Some(binding.clone()),
+                expected_prompt_id,
+                held_provider_run_id: None,
+            }
+        };
+
+        // 1a. Unsettled active turn at home with an open stop obligation: an unaccepted projection
+        //     carrying that prompt's completion must NOT discharge the stop or persist ack.
+        //     Run this first while no other fake stop obligations block prompt dispatch.
+        let active_prompt = world.message("still active at home").await;
+        wait_for_home_remote_prompt_receipt(
+            &world.app,
+            &world.session_id,
+            &world.agent_id,
+            &active_prompt,
+        )
+        .await;
+        let active_binding = {
+            let app = world.app.lock().await;
+            app.agents()
+                .get_agent(&world.agent_id)
+                .expect("agent should exist")
+                .remote_execution()
+                .cloned()
+                .expect("agent should be leased")
+        };
+        let active_run_id = active_binding
+            .active_worker_provider_run_id
+            .clone()
+            .expect("active turn should have worker run id");
+        state
+            .open_worker_stop_obligation(
+                &world.session_id,
+                &world.agent_id,
+                &active_binding,
+                &active_prompt,
+                &active_run_id,
+            )
+            .expect("stop obligation for unsettled turn should open");
+        let unsettled_event =
+            crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+                home_session_id: world.session_id.clone(),
+                home_agent_id: world.agent_id.clone(),
+                provider_run_id: active_run_id.clone(),
+                provider_run: None,
+                prompts: Vec::new(),
+                output_chunks: Vec::new(),
+                notices: Vec::new(),
+                completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
+                    model_usage: Vec::new(),
+                    background_notifications: Vec::new(),
+                    failure: None,
+                    message_id: "completion-unsettled".to_string(),
+                    completed_at_ms: 3,
+                    home_prompt_id: Some(active_prompt.clone()),
+                    provider_termination: None,
+                }],
+            };
+        state
+            .project_drained_remote_runtime_projection(
+                make_authority(Some("different-expected-prompt".to_string())),
+                unsettled_event,
+                chariox_kernel_state::runtime::state::relay_peer_runtime_state::DrainedProjectionAcknowledgement {
+                    binding: active_binding.clone(),
+                    sequence: Some(23),
+                    note_stopped_completions: true,
+                },
+            )
+            .await
+            .expect("unaccepted projection for unsettled turn should return cleanly");
+        assert_eq!(
+            home_projection_acknowledgement(&world).await,
+            0,
+            "unsettled active turn must not persist projection ack"
+        );
+        assert_eq!(
+            state
+                .remote_projection_acknowledgement(&active_binding)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            world.owed_stops(),
+            1,
+            "unsettled active turn must keep its stop obligation open"
+        );
+
+        // 1b. Notification completion carrying a stopped prompt's home_prompt_id must NOT
+        //     discharge the stop obligation or persist projection ack.
+        state
+            .open_worker_stop_obligation(
+                &world.session_id,
+                &world.agent_id,
+                &binding,
+                "stopped-prompt-notif",
+                "worker-run-stopped",
+            )
+            .expect("stop obligation should open");
+        let notif_event = crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+            home_session_id: world.session_id.clone(),
+            home_agent_id: world.agent_id.clone(),
+            provider_run_id: "worker-run-stopped".to_string(),
+            provider_run: None,
+            prompts: Vec::new(),
+            output_chunks: Vec::new(),
+            notices: Vec::new(),
+            completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
+                model_usage: Vec::new(),
+                background_notifications: Vec::new(),
+                failure: None,
+                message_id: format!(
+                    "{}bg-1",
+                    crate::transport::relay_peer::LEASED_NOTIFICATION_COMPLETION_PREFIX
+                ),
+                completed_at_ms: 1,
+                home_prompt_id: Some("stopped-prompt-notif".to_string()),
+                provider_termination: None,
+            }],
+        };
+        state
+            .project_drained_remote_runtime_projection(
+                make_authority(None),
+                notif_event,
+                chariox_kernel_state::runtime::state::relay_peer_runtime_state::DrainedProjectionAcknowledgement {
+                    binding: binding.clone(),
+                    sequence: Some(21),
+                    note_stopped_completions: true,
+                },
+            )
+            .await
+            .expect("notification projection should return cleanly");
+        assert_eq!(home_projection_acknowledgement(&world).await, 0);
+        assert_eq!(
+            state.remote_projection_acknowledgement(&binding).unwrap(),
+            0
+        );
+        assert_eq!(
+            world.owed_stops(),
+            2,
+            "notification completion must not discharge stop"
+        );
+
+        // 1c. Mismatched worker_provider_run_id must NOT discharge the stop obligation or ack.
+        let wrong_run_event =
+            crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+                home_session_id: world.session_id.clone(),
+                home_agent_id: world.agent_id.clone(),
+                provider_run_id: "different-worker-run".to_string(),
+                provider_run: None,
+                prompts: Vec::new(),
+                output_chunks: Vec::new(),
+                notices: Vec::new(),
+                completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
+                    model_usage: Vec::new(),
+                    background_notifications: Vec::new(),
+                    failure: None,
+                    message_id: "completion-wrong-run".to_string(),
+                    completed_at_ms: 2,
+                    home_prompt_id: Some("stopped-prompt-notif".to_string()),
+                    provider_termination: None,
+                }],
+            };
+        state
+            .project_drained_remote_runtime_projection(
+                make_authority(None),
+                wrong_run_event,
+                chariox_kernel_state::runtime::state::relay_peer_runtime_state::DrainedProjectionAcknowledgement {
+                    binding: binding.clone(),
+                    sequence: Some(22),
+                    note_stopped_completions: true,
+                },
+            )
+            .await
+            .expect("wrong-run projection should return cleanly");
+        assert_eq!(home_projection_acknowledgement(&world).await, 0);
+        assert_eq!(
+            world.owed_stops(),
+            2,
+            "wrong worker run must not discharge stop"
+        );
+        world.end().await;
+    });
+}
+
+/// l221 Finding 2 (RED on 327c6243eb1):
+/// Attempt 1 fails on `state.db` (`already_noted_stopped = false`) and parks a retry for
+/// `(agent_id, 31)`; before that retry wakes, redelivery of sequence 31 discharges the stop in
+/// `state.db` (`noted_stopped = true`) and fails on `operational.db`. The active retry must merge
+/// `already_noted_stopped = true` instead of dropping it, and persist sequence 31 once
+/// `operational.db` recovers without a restart.
+#[test]
+fn row3096_two_store_redelivery_race_merges_noted_stopped_into_active_retry() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("row3096-two-store-retry-merge", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        let (binding, durable_db_path, op_db_path) = {
+            let app = world.app.lock().await;
+            let binding = app
+                .agents()
+                .get_agent(&world.agent_id)
+                .expect("agent should exist")
+                .remote_execution()
+                .cloned()
+                .expect("agent should be leased");
+            (
+                binding,
+                app.durable_state_store().path().to_path_buf(),
+                app.operational_history_store().path().to_path_buf(),
+            )
+        };
+        let state = world.router.runtime_state();
+        state
+            .acknowledge_remote_projection(&binding, 0)
+            .expect("projection ack schema should initialize");
+        state
+            .open_worker_stop_obligation(
+                &world.session_id,
+                &world.agent_id,
+                &binding,
+                "stopped-prompt-race",
+                "worker-run-race",
+            )
+            .expect("stop obligation should open");
+        let make_event = || crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+            home_session_id: world.session_id.clone(),
+            home_agent_id: world.agent_id.clone(),
+            provider_run_id: "worker-run-race".to_string(),
+            provider_run: None,
+            prompts: Vec::new(),
+            output_chunks: Vec::new(),
+            notices: Vec::new(),
+            completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
+                model_usage: Vec::new(),
+                background_notifications: Vec::new(),
+                failure: None,
+                message_id: "completion-race".to_string(),
+                completed_at_ms: 1,
+                home_prompt_id: Some("stopped-prompt-race".to_string()),
+                provider_termination: None,
+            }],
+        };
+        let make_authority = || crate::runtime::relay_peer_authority::RemoteProjectionAuthority {
+            peer: crate::runtime::relay_peer_authority::test_peer_authority(
+                &binding.worker_kernel_id,
+            ),
+            expected_binding: Some(binding.clone()),
+            expected_prompt_id: None,
+            held_provider_run_id: None,
+        };
+
+        // Step 1: fail stop discharge in state.db so retry #1 registers with already_noted_stopped=false.
+        {
+            let conn = rusqlite::Connection::open(&durable_db_path).expect("state db should open");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_race_stop_del BEFORE DELETE ON agent_worker_stop_obligations
+                 BEGIN SELECT RAISE(FAIL, 'injected state.db delete failure'); END;",
+            )
+            .expect("state trigger should install");
+        }
+        let err1 = state
+            .project_drained_remote_runtime_projection(
+                make_authority(),
+                make_event(),
+                chariox_kernel_state::runtime::state::relay_peer_runtime_state::DrainedProjectionAcknowledgement {
+                    binding: binding.clone(),
+                    sequence: Some(31),
+                    note_stopped_completions: true,
+                },
+            )
+            .await;
+        assert!(err1.is_err());
+        assert_eq!(state.owned.remote_projection_ack_retries.len(), 1);
+        assert_eq!(world.owed_stops(), 1);
+
+        // Step 2: state.db recovers while operational.db fails; redelivery discharges stop
+        //         (noted_stopped = true) and fails on operational.db before retry #1 wakes.
+        {
+            let conn = rusqlite::Connection::open(&durable_db_path).expect("state db should open");
+            conn.execute_batch("DROP TRIGGER fail_race_stop_del;")
+                .expect("state trigger should drop");
+        }
+        {
+            let conn = rusqlite::Connection::open(&op_db_path).expect("op db should open");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_race_ack_upd BEFORE UPDATE ON remote_projection_acknowledgements
+                 BEGIN SELECT RAISE(FAIL, 'injected op.db update failure'); END;",
+            )
+            .expect("op trigger should install");
+        }
+        let err2 = state
+            .project_drained_remote_runtime_projection(
+                make_authority(),
+                make_event(),
+                chariox_kernel_state::runtime::state::relay_peer_runtime_state::DrainedProjectionAcknowledgement {
+                    binding: binding.clone(),
+                    sequence: Some(31),
+                    note_stopped_completions: true,
+                },
+            )
+            .await;
+        assert!(err2.is_err());
+        assert_eq!(
+            world.owed_stops(),
+            0,
+            "redelivery discharged stop in state.db"
+        );
+        assert_eq!(
+            state.owned.remote_projection_ack_retries.len(),
+            1,
+            "redelivery must merge into the existing retry entry"
+        );
+        assert_eq!(home_operational_projection_acknowledgement(&world).await, 0);
+        assert_eq!(
+            home_projection_acknowledgement(&world).await,
+            31,
+            "state.db floor reflects discharged stop immediately"
+        );
+
+        // Step 3: operational.db recovers without restart -> merged retry must persist 31.
+        {
+            let conn = rusqlite::Connection::open(&op_db_path).expect("op db should open");
+            conn.execute_batch("DROP TRIGGER fail_race_ack_upd;")
+                .expect("op trigger should drop");
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if home_operational_projection_acknowledgement(&world).await == 31
+                && state.owned.remote_projection_ack_retries.is_empty()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "merged retry must persist sequence 31 into operational.db"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        world.end().await;
+    });
+}
+
+/// l221 Finding 3 (RED on 327c6243eb1):
+/// When `take_rest_of_stopped_run` discharges a stop obligation in `state.db` and the subsequent
+/// `acknowledge_remote_projection` fails transiently in `operational.db` without a restart:
+/// - `remote_projection_acknowledgement` immediately reflects the `state.db` stop-ack floor so no
+///   live drain or resend uses a stale sequence; and
+/// - the shared retry task repairs `operational.db` itself once the transient fault clears.
+#[test]
+fn row3096_take_rest_live_ack_failure_repairs_without_restart_and_raises_floor() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("row3096-take-rest-live-ack-repair", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        let first = world.message(STOPPED).await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        world.worker.lock().unwrap().away = true;
+        world.stop_turn(&first).await;
+        assert_eq!(world.owed_stops(), 1);
+
+        let (binding, run, op_db_path) = {
+            let app = world.app.lock().await;
+            let binding = app
+                .agents()
+                .get_agent(&world.agent_id)
+                .expect("agent should exist")
+                .remote_execution()
+                .cloned()
+                .expect("agent should be leased");
+            let run = app
+                .durable_state_store()
+                .unstopped_worker_runs()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.home_prompt_id == first)
+                .expect("stop obligation should exist");
+            (
+                binding,
+                run,
+                app.operational_history_store().path().to_path_buf(),
+            )
+        };
+
+        let state = world.router.runtime_state();
+        state
+            .acknowledge_remote_projection(&binding, 0)
+            .expect("projection ack schema should initialize");
+        {
+            let conn = rusqlite::Connection::open(&op_db_path).expect("op db should open");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_take_rest_ack_upd BEFORE UPDATE ON remote_projection_acknowledgements
+                 BEGIN SELECT RAISE(FAIL, 'injected take_rest op.db failure'); END;",
+            )
+            .expect("op trigger should install");
+        }
+        {
+            let mut worker = world.worker.lock().unwrap();
+            worker.rest = true;
+            worker.first_run_over = true;
+            worker.away = false;
+        }
+        let result = state
+            .take_rest_of_stopped_run(
+                &run,
+                chariox_kernel_state::runtime::state::remote_prompt_stop_runtime::AskedWorker {
+                    answer: chariox_kernel_state::runtime::state::remote_prompt_stop_runtime::WorkerStopAnswer::Stopped,
+                    worker_provider_run_id: Some(run.worker_provider_run_id.clone()),
+                },
+                None,
+            )
+            .await;
+        assert!(
+            result.is_err(),
+            "take_rest must return operational.db error"
+        );
+        assert_eq!(world.owed_stops(), 0, "stop was discharged in state.db");
+        assert_eq!(
+            home_operational_projection_acknowledgement(&world).await,
+            0,
+            "operational.db still has stale 0 while trigger is active"
+        );
+        assert!(
+            state.remote_projection_acknowledgement(&binding).unwrap() >= 1,
+            "state.db floor must immediately protect live drains while operational.db is stale"
+        );
+        assert_eq!(state.owned.remote_projection_ack_retries.len(), 1);
+
+        // Clear fault without restart: retry repairs operational.db itself.
+        {
+            let conn = rusqlite::Connection::open(&op_db_path).expect("op db should open");
+            conn.execute_batch("DROP TRIGGER fail_take_rest_ack_upd;")
+                .expect("op trigger should drop");
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if home_operational_projection_acknowledgement(&world).await >= 1
+                && state.owned.remote_projection_ack_retries.is_empty()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "take_rest ack retry must repair operational.db without restart"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         world.end().await;
     });

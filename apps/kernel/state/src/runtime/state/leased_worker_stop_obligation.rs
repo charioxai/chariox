@@ -246,7 +246,7 @@ impl KernelRuntimeState {
     /// The home turn the worker run belonged to is no longer active: the
     /// obligation is stored before the home settles it, and a crash in between
     /// leaves a turn that is still being recovered.
-    fn home_turn_is_settled(&self, run: &UnstoppedWorkerRun) -> bool {
+    pub(crate) fn home_turn_is_settled(&self, run: &UnstoppedWorkerRun) -> bool {
         let Ok(session) = self.owned.session_store.get_session(&run.room_id) else {
             return true;
         };

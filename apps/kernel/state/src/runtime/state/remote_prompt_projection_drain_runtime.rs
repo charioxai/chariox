@@ -996,9 +996,16 @@ impl KernelRuntimeState {
         &self,
         binding: &crate::agent::RemoteAgentBinding,
     ) -> Result<u64, DaemonError> {
-        self.owned
+        let delivery_key = remote_projection_delivery_key(binding);
+        let operational_sequence = self
+            .owned
             .operational_history_store
-            .load_remote_projection_acknowledgement(&remote_projection_delivery_key(binding))
+            .load_remote_projection_acknowledgement(&delivery_key)?;
+        let stop_floor = self
+            .owned
+            .durable_state_store
+            .worker_stop_projection_ack(&delivery_key)?;
+        Ok(operational_sequence.max(stop_floor))
     }
 
     pub fn acknowledge_remote_projection(

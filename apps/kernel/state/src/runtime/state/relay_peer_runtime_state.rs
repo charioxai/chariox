@@ -97,6 +97,221 @@ struct PostAckRemoteProjection {
     deferred_workflow_dispatches: Vec<crate::app::KernelRemotePromptDispatch>,
 }
 
+type DispatchDedupKey = (String, String, String);
+
+fn dispatch_dedup_key(dispatch: &crate::app::KernelRemotePromptDispatch) -> DispatchDedupKey {
+    (
+        dispatch.session_id.clone(),
+        dispatch.agent_id.clone(),
+        dispatch.prompt_id.clone(),
+    )
+}
+
+fn deduplicate_post_ack_dispatches(
+    post_ack: &mut PostAckRemoteProjection,
+    already_spawned: &std::collections::BTreeSet<DispatchDedupKey>,
+) {
+    let mut seen_workflow = already_spawned.clone();
+    post_ack
+        .deferred_workflow_dispatches
+        .retain(|dispatch| seen_workflow.insert(dispatch_dedup_key(dispatch)));
+    let mut seen_remote = already_spawned.clone();
+    post_ack
+        .outcome
+        .remote_dispatches
+        .retain(|intent| seen_remote.insert(dispatch_dedup_key(&intent.dispatch)));
+}
+
+fn merge_post_ack_dispatches(
+    target: &mut PostAckRemoteProjection,
+    incoming_workflow: Vec<crate::app::KernelRemotePromptDispatch>,
+    incoming_remote: Vec<crate::app::KernelRemotePromptDispatchIntent>,
+    already_spawned: &std::collections::BTreeSet<DispatchDedupKey>,
+) {
+    let mut seen_workflow: std::collections::BTreeSet<DispatchDedupKey> = target
+        .deferred_workflow_dispatches
+        .iter()
+        .map(dispatch_dedup_key)
+        .chain(already_spawned.iter().cloned())
+        .collect();
+    for dispatch in incoming_workflow {
+        if seen_workflow.insert(dispatch_dedup_key(&dispatch)) {
+            target.deferred_workflow_dispatches.push(dispatch);
+        }
+    }
+    let mut seen_remote: std::collections::BTreeSet<DispatchDedupKey> = target
+        .outcome
+        .remote_dispatches
+        .iter()
+        .map(|intent| dispatch_dedup_key(&intent.dispatch))
+        .chain(already_spawned.iter().cloned())
+        .collect();
+    for intent in incoming_remote {
+        if seen_remote.insert(dispatch_dedup_key(&intent.dispatch)) {
+            target.outcome.remote_dispatches.push(intent);
+        }
+    }
+}
+
+fn merge_post_ack_projection(
+    slot: &mut Option<PostAckRemoteProjection>,
+    mut incoming: PostAckRemoteProjection,
+    already_spawned: &std::collections::BTreeSet<DispatchDedupKey>,
+) {
+    deduplicate_post_ack_dispatches(&mut incoming, already_spawned);
+    match slot {
+        None => {
+            *slot = Some(incoming);
+        }
+        Some(existing) => {
+            // Never overwrite an earlier accepted post_ack with a later unaccepted or empty one;
+            // only upgrade unaccepted -> accepted while keeping all unique dispatches.
+            if !existing.outcome.accepted && incoming.outcome.accepted {
+                let existing_workflow = std::mem::take(&mut existing.deferred_workflow_dispatches);
+                let existing_remote = std::mem::take(&mut existing.outcome.remote_dispatches);
+                *existing = incoming;
+                merge_post_ack_dispatches(
+                    existing,
+                    existing_workflow,
+                    existing_remote,
+                    already_spawned,
+                );
+            } else {
+                merge_post_ack_dispatches(
+                    existing,
+                    incoming.deferred_workflow_dispatches,
+                    incoming.outcome.remote_dispatches,
+                    already_spawned,
+                );
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RemoteProjectionRetryKey {
+    Sequenced { agent_id: String, sequence: u64 },
+    Unsequenced { agent_id: String, nonce: u64 },
+}
+
+#[derive(Clone)]
+struct PendingStopCompletionCheck {
+    execution_lease_id: String,
+    worker_provider_run_id: String,
+    completions: Vec<crate::transport::relay_peer::RelayProjectedCompletion>,
+}
+
+struct PendingRemoteProjectionRetry {
+    session_id: String,
+    agent_id: String,
+    already_noted_stopped: bool,
+    stop_checks: Vec<PendingStopCompletionCheck>,
+    ack_target: Option<(crate::agent::RemoteAgentBinding, u64)>,
+    post_ack: Option<PostAckRemoteProjection>,
+    spawned_dispatches: std::collections::BTreeSet<DispatchDedupKey>,
+}
+
+#[derive(Default)]
+pub struct RemoteProjectionAckRetryStore {
+    entries: std::sync::Mutex<
+        std::collections::BTreeMap<RemoteProjectionRetryKey, PendingRemoteProjectionRetry>,
+    >,
+    next_unsequenced_nonce: std::sync::atomic::AtomicU64,
+}
+
+impl RemoteProjectionAckRetryStore {
+    pub fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn contains_sequenced(&self, agent_id: &str, sequence: u64) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&RemoteProjectionRetryKey::Sequenced {
+                agent_id: agent_id.to_string(),
+                sequence,
+            })
+    }
+
+    fn enqueue_or_merge(
+        &self,
+        mut incoming: PendingRemoteProjectionRetry,
+    ) -> Option<RemoteProjectionRetryKey> {
+        let key = match incoming.ack_target.as_ref() {
+            Some((_, sequence)) => RemoteProjectionRetryKey::Sequenced {
+                agent_id: incoming.agent_id.clone(),
+                sequence: *sequence,
+            },
+            None => RemoteProjectionRetryKey::Unsequenced {
+                agent_id: incoming.agent_id.clone(),
+                nonce: self
+                    .next_unsequenced_nonce
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            },
+        };
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = entries.get_mut(&key) {
+            existing.already_noted_stopped |= incoming.already_noted_stopped;
+            if !existing.already_noted_stopped {
+                existing.stop_checks.extend(incoming.stop_checks);
+            } else {
+                existing.stop_checks.clear();
+            }
+            if existing.ack_target.is_none() {
+                existing.ack_target = incoming.ack_target;
+            }
+            if let Some(post_ack) = incoming.post_ack {
+                merge_post_ack_projection(
+                    &mut existing.post_ack,
+                    post_ack,
+                    &existing.spawned_dispatches,
+                );
+            }
+            return None;
+        }
+        if let Some(post_ack) = incoming.post_ack.as_mut() {
+            deduplicate_post_ack_dispatches(post_ack, &incoming.spawned_dispatches);
+        }
+        entries.insert(key.clone(), incoming);
+        Some(key)
+    }
+
+    fn remove(&self, key: &RemoteProjectionRetryKey) {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key);
+    }
+
+    /// Atomically checks under the single map lock whether any newly merged work arrived while
+    /// post-ack ran; removes the entry only when empty so no redelivery can slip in between.
+    fn finish_or_keep_for_merged_work(&self, key: &RemoteProjectionRetryKey) -> bool {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let has_more = entries
+            .get(key)
+            .is_some_and(|entry| entry.post_ack.is_some() || !entry.stop_checks.is_empty());
+        if has_more {
+            return false;
+        }
+        entries.remove(key);
+        true
+    }
+}
+
 impl KernelRuntimeState {
     pub async fn update_relay_leased_prompt_admission_receipt(
         &self,
@@ -1793,10 +2008,7 @@ impl KernelRuntimeState {
         });
         let session_id = home_session_id.clone();
         let agent_id = home_agent_id.clone();
-        let completed_for_stopped_runs: Vec<String> = completions
-            .iter()
-            .filter_map(|completion| completion.home_prompt_id.clone())
-            .collect();
+        let completions_for_stopped_runs = completions.clone();
         let worked = output_chunks
             .iter()
             .any(|chunk| crate::app::is_work_of_a_turn(&chunk.kind, &chunk.bytes));
@@ -1834,7 +2046,9 @@ impl KernelRuntimeState {
                     noted_stopped = self.note_completions_of_stopped_runs(
                         &session_id,
                         &agent_id,
-                        &completed_for_stopped_runs,
+                        &ack.binding.execution_lease_id,
+                        &worker_provider_run_id,
+                        &completions_for_stopped_runs,
                         ack.sequence,
                     )?;
                 }
@@ -1850,10 +2064,17 @@ impl KernelRuntimeState {
             })();
             if let Err(error) = ack_result {
                 let needs_stop_retry = noted_stopped
-                    || (ack.note_stopped_completions && !completed_for_stopped_runs.is_empty());
+                    || (ack.note_stopped_completions && !completions_for_stopped_runs.is_empty());
                 if outcome.accepted || needs_stop_retry {
-                    let stopped_prompt_ids = if ack.note_stopped_completions && !noted_stopped {
-                        completed_for_stopped_runs
+                    let stop_checks = if ack.note_stopped_completions
+                        && !noted_stopped
+                        && !completions_for_stopped_runs.is_empty()
+                    {
+                        vec![PendingStopCompletionCheck {
+                            execution_lease_id: ack.binding.execution_lease_id.clone(),
+                            worker_provider_run_id: worker_provider_run_id.clone(),
+                            completions: completions_for_stopped_runs,
+                        }]
                     } else {
                         Vec::new()
                     };
@@ -1869,7 +2090,7 @@ impl KernelRuntimeState {
                         deferred_workflow_dispatches,
                     };
                     self.retry_applied_remote_runtime_projection_after_ack_failure(
-                        stopped_prompt_ids,
+                        stop_checks,
                         noted_stopped,
                         ack_target,
                         post_ack,
@@ -2049,49 +2270,77 @@ impl KernelRuntimeState {
         }
     }
 
+    pub(crate) fn retry_discharged_stop_projection_ack(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        binding: crate::agent::RemoteAgentBinding,
+        sequence: u64,
+    ) {
+        let pending = PendingRemoteProjectionRetry {
+            session_id: session_id.to_string(),
+            agent_id: agent_id.to_string(),
+            already_noted_stopped: true,
+            stop_checks: Vec::new(),
+            ack_target: Some((binding, sequence)),
+            post_ack: None,
+            spawned_dispatches: std::collections::BTreeSet::new(),
+        };
+        self.enqueue_remote_projection_ack_retry(pending);
+    }
+
     fn retry_applied_remote_runtime_projection_after_ack_failure(
         &self,
-        stopped_prompt_ids: Vec<String>,
+        stop_checks: Vec<PendingStopCompletionCheck>,
         already_noted_stopped: bool,
         ack_target: Option<(crate::agent::RemoteAgentBinding, u64)>,
         post_ack: PostAckRemoteProjection,
     ) {
-        let retry_key = (
-            post_ack.agent_id.clone(),
-            ack_target.as_ref().map_or(0, |(_, sequence)| *sequence),
-        );
-        {
-            let mut active = self
-                .owned
-                .remote_projection_ack_retries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !active.insert(retry_key.clone()) {
-                return;
-            }
-        }
+        let pending = PendingRemoteProjectionRetry {
+            session_id: post_ack.session_id.clone(),
+            agent_id: post_ack.agent_id.clone(),
+            already_noted_stopped,
+            stop_checks,
+            ack_target,
+            post_ack: Some(post_ack),
+            spawned_dispatches: std::collections::BTreeSet::new(),
+        };
+        self.enqueue_remote_projection_ack_retry(pending);
+    }
+
+    fn enqueue_remote_projection_ack_retry(&self, pending: PendingRemoteProjectionRetry) {
+        let Some(key) = self
+            .owned
+            .remote_projection_ack_retries
+            .enqueue_or_merge(pending)
+        else {
+            return;
+        };
         struct RetryGuard {
-            retries: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<(String, u64)>>>,
-            key: (String, u64),
+            store: std::sync::Arc<RemoteProjectionAckRetryStore>,
+            key: RemoteProjectionRetryKey,
+            armed: bool,
+        }
+        impl RetryGuard {
+            fn disarm(&mut self) {
+                self.armed = false;
+            }
         }
         impl Drop for RetryGuard {
             fn drop(&mut self) {
-                self.retries
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&self.key);
+                if self.armed {
+                    self.store.remove(&self.key);
+                }
             }
         }
-        let guard = RetryGuard {
-            retries: self.owned.remote_projection_ack_retries.clone(),
-            key: retry_key,
+        let mut guard = RetryGuard {
+            store: self.owned.remote_projection_ack_retries.clone(),
+            key: key.clone(),
+            armed: true,
         };
         let state = self.clone();
         tokio::spawn(async move {
-            let _guard = guard;
             let mut attempt = 0_u32;
-            let mut already_noted_stopped = already_noted_stopped;
-            let mut pending = Some(post_ack);
             loop {
                 if state
                     .owned
@@ -2112,22 +2361,65 @@ impl KernelRuntimeState {
                 {
                     return;
                 }
-                let Some(current) = pending.as_ref() else {
-                    return;
+                let snapshot = {
+                    let entries = state
+                        .owned
+                        .remote_projection_ack_retries
+                        .entries
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let Some(entry) = entries.get(&key) else {
+                        guard.disarm();
+                        return;
+                    };
+                    (
+                        entry.session_id.clone(),
+                        entry.agent_id.clone(),
+                        entry.already_noted_stopped,
+                        entry.stop_checks.clone(),
+                        entry.ack_target.clone(),
+                        entry
+                            .post_ack
+                            .as_ref()
+                            .is_some_and(|post_ack| post_ack.outcome.accepted),
+                    )
                 };
+                let (
+                    session_id,
+                    agent_id,
+                    mut already_noted_stopped,
+                    stop_checks,
+                    ack_target,
+                    has_accepted_post_ack,
+                ) = snapshot;
                 let step = (|| -> Result<(), DaemonError> {
-                    if !already_noted_stopped && !stopped_prompt_ids.is_empty() {
-                        let noted = state.note_completions_of_stopped_runs(
-                            &current.session_id,
-                            &current.agent_id,
-                            &stopped_prompt_ids,
-                            ack_target.as_ref().map(|(_, sequence)| *sequence),
-                        )?;
-                        if noted {
-                            already_noted_stopped = true;
+                    if !already_noted_stopped {
+                        for check in &stop_checks {
+                            let noted = state.note_completions_of_stopped_runs(
+                                &session_id,
+                                &agent_id,
+                                &check.execution_lease_id,
+                                &check.worker_provider_run_id,
+                                &check.completions,
+                                ack_target.as_ref().map(|(_, sequence)| *sequence),
+                            )?;
+                            if noted {
+                                already_noted_stopped = true;
+                                let mut entries = state
+                                    .owned
+                                    .remote_projection_ack_retries
+                                    .entries
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if let Some(entry) = entries.get_mut(&key) {
+                                    entry.already_noted_stopped = true;
+                                    entry.stop_checks.clear();
+                                }
+                                break;
+                            }
                         }
                     }
-                    if current.outcome.accepted || already_noted_stopped {
+                    if has_accepted_post_ack || already_noted_stopped {
                         if let Some((binding, sequence)) = &ack_target {
                             state.acknowledge_remote_projection(binding, *sequence)?;
                         }
@@ -2136,46 +2428,80 @@ impl KernelRuntimeState {
                 })();
                 match step {
                     Ok(()) => {
-                        let Some(post_ack) = pending.take() else {
-                            return;
+                        let taken = {
+                            let mut entries = state
+                                .owned
+                                .remote_projection_ack_retries
+                                .entries
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let Some(entry) = entries.get_mut(&key) else {
+                                guard.disarm();
+                                return;
+                            };
+                            entry.stop_checks.clear();
+                            let post_ack = entry.post_ack.take();
+                            if let Some(post_ack) = post_ack.as_ref() {
+                                for dispatch in &post_ack.deferred_workflow_dispatches {
+                                    entry
+                                        .spawned_dispatches
+                                        .insert(dispatch_dedup_key(dispatch));
+                                }
+                                for intent in &post_ack.outcome.remote_dispatches {
+                                    entry
+                                        .spawned_dispatches
+                                        .insert(dispatch_dedup_key(&intent.dispatch));
+                                }
+                            }
+                            post_ack
                         };
-                        let session_id = post_ack.session_id.clone();
-                        let agent_id = post_ack.agent_id.clone();
-                        let had_dispatches = !post_ack.outcome.remote_dispatches.is_empty()
-                            || !post_ack.deferred_workflow_dispatches.is_empty();
-                        if post_ack.outcome.accepted {
-                            if let Err(error) = state
-                                .finish_applied_remote_runtime_projection(post_ack)
-                                .await
-                            {
-                                crate::logging::warn_with_fields(
-                                    "daemon.remote_prompt_dispatch",
-                                    "retried projection post-ack completion failed",
-                                    serde_json::json!({
-                                        "session_id": session_id,
-                                        "agent_id": agent_id,
-                                        "error": error.to_string(),
-                                    }),
+                        if let Some(post_ack) = taken {
+                            let session_id = post_ack.session_id.clone();
+                            let agent_id = post_ack.agent_id.clone();
+                            let had_dispatches = !post_ack.outcome.remote_dispatches.is_empty()
+                                || !post_ack.deferred_workflow_dispatches.is_empty();
+                            if post_ack.outcome.accepted {
+                                if let Err(error) = state
+                                    .finish_applied_remote_runtime_projection(post_ack)
+                                    .await
+                                {
+                                    crate::logging::warn_with_fields(
+                                        "daemon.remote_prompt_dispatch",
+                                        "retried projection post-ack completion failed",
+                                        serde_json::json!({
+                                            "session_id": session_id,
+                                            "agent_id": agent_id,
+                                            "error": error.to_string(),
+                                        }),
+                                    );
+                                }
+                                if !had_dispatches {
+                                    let _ = state
+                                        .resume_idle_agent_trigger_queue(&session_id, &agent_id);
+                                }
+                            } else {
+                                state.spawn_deferred_workflow_remote_prompt_dispatches(
+                                    post_ack.deferred_workflow_dispatches,
                                 );
                             }
-                            if !had_dispatches {
-                                let _ =
-                                    state.resume_idle_agent_trigger_queue(&session_id, &agent_id);
-                            }
-                        } else {
-                            state.spawn_deferred_workflow_remote_prompt_dispatches(
-                                post_ack.deferred_workflow_dispatches,
-                            );
                         }
-                        return;
+                        if state
+                            .owned
+                            .remote_projection_ack_retries
+                            .finish_or_keep_for_merged_work(&key)
+                        {
+                            guard.disarm();
+                            return;
+                        }
+                        attempt = 0;
                     }
                     Err(error) if attempt == 1 || attempt.is_multiple_of(12) => {
                         crate::logging::warn_with_fields(
                             "daemon.remote_prompt_dispatch",
                             "a leased turn's committed ending could not acknowledge yet; retrying",
                             serde_json::json!({
-                                "session_id": current.session_id,
-                                "agent_id": current.agent_id,
+                                "session_id": session_id,
+                                "agent_id": agent_id,
                                 "attempt": attempt,
                                 "error": error.to_string(),
                             }),
@@ -2315,6 +2641,208 @@ pub mod provider_auth_observation_tests {
         assert!(!provider_diagnostic_is_auth_failure(
             "Provider prompt dispatch failed: Unsupported parameter reasoning.summary"
         ));
+    }
+
+    #[test]
+    fn row3096_retry_store_merges_state_dedups_dispatches_and_removes_atomically() {
+        use super::{
+            PendingRemoteProjectionRetry, PostAckRemoteProjection, RemoteProjectionAckRetryStore,
+            RemoteProjectionRetryKey,
+        };
+
+        let store = RemoteProjectionAckRetryStore::default();
+        let binding = crate::agent::RemoteAgentBinding {
+            worker_kernel_id: "worker".into(),
+            worker_machine_id: "machine".into(),
+            execution_lease_id: "lease-1".into(),
+            leased_agent_id: "leased-1".into(),
+            active_worker_provider_run_id: Some("run-1".into()),
+            relay_url: None,
+            relay_token: None,
+            relay_peer_protocol_version: None,
+            worker_worktree_id: None,
+        };
+        let make_dispatch = |prompt_id: &str| crate::app::KernelRemotePromptDispatch {
+            session_id: "room-1".into(),
+            agent_id: "agent-1".into(),
+            prompt_id: prompt_id.into(),
+            worker_kernel_id: "worker".into(),
+            leased_agent_id: "leased-1".into(),
+            relay_url: None,
+            relay_token: None,
+            source_attachment_id: "att-1".into(),
+            prompt: "hi".into(),
+            hidden_system_context: String::new(),
+            attachments: Vec::new(),
+            workspace_live_sync_mode: None,
+            prompt_origin: crate::session::PromptOrigin::Chariox,
+            external_provider: None,
+            external_provider_session_id: None,
+            external_provider_turn_id: None,
+            workflow_context: None,
+        };
+        let make_post_ack = |accepted: bool, prompt_ids: &[&str]| PostAckRemoteProjection {
+            session_id: "room-1".into(),
+            agent_id: "agent-1".into(),
+            worker_provider_run_id: "run-1".into(),
+            worked: false,
+            background_notifications: Vec::new(),
+            provider_auth_observation: None,
+            outcome: crate::app::RemoteRuntimeProjectionOutcome {
+                accepted,
+                remote_dispatches: prompt_ids
+                    .iter()
+                    .map(|prompt_id| crate::app::KernelRemotePromptDispatchIntent {
+                        dispatch: make_dispatch(prompt_id),
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            deferred_workflow_dispatches: prompt_ids
+                .iter()
+                .map(|prompt_id| make_dispatch(prompt_id))
+                .collect(),
+        };
+
+        // 1. Sequenced merge upgrades unaccepted -> accepted, preserves already_noted_stopped,
+        //    never overwrites accepted with an empty/unaccepted redelivery, and deduplicates dispatches.
+        let key = store
+            .enqueue_or_merge(PendingRemoteProjectionRetry {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+                already_noted_stopped: false,
+                stop_checks: Vec::new(),
+                ack_target: Some((binding.clone(), 11)),
+                post_ack: Some(make_post_ack(false, &["p-2"])),
+                spawned_dispatches: Default::default(),
+            })
+            .expect("first sequenced enqueue creates key");
+        assert_eq!(
+            key,
+            RemoteProjectionRetryKey::Sequenced {
+                agent_id: "agent-1".into(),
+                sequence: 11,
+            }
+        );
+        assert!(store
+            .enqueue_or_merge(PendingRemoteProjectionRetry {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+                already_noted_stopped: true,
+                stop_checks: Vec::new(),
+                ack_target: Some((binding.clone(), 11)),
+                post_ack: Some(make_post_ack(true, &["p-2", "p-3"])),
+                spawned_dispatches: Default::default(),
+            })
+            .is_none());
+        // Later empty accepted or unaccepted redelivery must not wipe out p-2/p-3 or duplicate them.
+        assert!(store
+            .enqueue_or_merge(PendingRemoteProjectionRetry {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+                already_noted_stopped: false,
+                stop_checks: Vec::new(),
+                ack_target: Some((binding.clone(), 11)),
+                post_ack: Some(make_post_ack(true, &["p-2"])),
+                spawned_dispatches: Default::default(),
+            })
+            .is_none());
+        {
+            let entries = store.entries.lock().unwrap();
+            let entry = entries.get(&key).unwrap();
+            assert!(entry.already_noted_stopped);
+            let post_ack = entry.post_ack.as_ref().unwrap();
+            assert!(post_ack.outcome.accepted);
+            let remote_ids: Vec<&str> = post_ack
+                .outcome
+                .remote_dispatches
+                .iter()
+                .map(|i| i.dispatch.prompt_id.as_str())
+                .collect();
+            let workflow_ids: Vec<&str> = post_ack
+                .deferred_workflow_dispatches
+                .iter()
+                .map(|d| d.prompt_id.as_str())
+                .collect();
+            assert_eq!(remote_ids, ["p-2", "p-3"]);
+            assert_eq!(workflow_ids, ["p-2", "p-3"]);
+        }
+
+        // 2. Atomic check-and-remove keeps entry if new work merged while finishing, and filters
+        //    already-spawned dispatches; removes only when empty.
+        {
+            let mut entries = store.entries.lock().unwrap();
+            let entry = entries.get_mut(&key).unwrap();
+            let taken = entry.post_ack.take().unwrap();
+            for intent in &taken.outcome.remote_dispatches {
+                entry
+                    .spawned_dispatches
+                    .insert(super::dispatch_dedup_key(&intent.dispatch));
+            }
+        }
+        // Merge duplicate p-2 and new p-4 while worker is finishing:
+        assert!(store
+            .enqueue_or_merge(PendingRemoteProjectionRetry {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+                already_noted_stopped: false,
+                stop_checks: Vec::new(),
+                ack_target: Some((binding.clone(), 11)),
+                post_ack: Some(make_post_ack(true, &["p-2", "p-4"])),
+                spawned_dispatches: Default::default(),
+            })
+            .is_none());
+        assert!(
+            !store.finish_or_keep_for_merged_work(&key),
+            "must keep entry when new work merged before atomic check-and-remove"
+        );
+        {
+            let mut entries = store.entries.lock().unwrap();
+            let entry = entries.get_mut(&key).unwrap();
+            let post_ack = entry.post_ack.take().unwrap();
+            let remote_ids: Vec<&str> = post_ack
+                .outcome
+                .remote_dispatches
+                .iter()
+                .map(|i| i.dispatch.prompt_id.as_str())
+                .collect();
+            assert_eq!(
+                remote_ids,
+                ["p-4"],
+                "already-spawned p-2 must never run a second time"
+            );
+        }
+        assert!(
+            store.finish_or_keep_for_merged_work(&key),
+            "entry removes atomically once drained"
+        );
+        assert!(store.is_empty());
+
+        // 3. Distinct unsequenced (sequence: None) projections get distinct keys and never collide.
+        let u1 = store
+            .enqueue_or_merge(PendingRemoteProjectionRetry {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+                already_noted_stopped: false,
+                stop_checks: Vec::new(),
+                ack_target: None,
+                post_ack: Some(make_post_ack(true, &["u-1"])),
+                spawned_dispatches: Default::default(),
+            })
+            .expect("first unsequenced key");
+        let u2 = store
+            .enqueue_or_merge(PendingRemoteProjectionRetry {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+                already_noted_stopped: false,
+                stop_checks: Vec::new(),
+                ack_target: None,
+                post_ack: Some(make_post_ack(true, &["u-2"])),
+                spawned_dispatches: Default::default(),
+            })
+            .expect("second unsequenced key must not collide with first");
+        assert_ne!(u1, u2);
+        assert_eq!(store.len(), 2);
     }
 }
 

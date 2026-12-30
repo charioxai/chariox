@@ -325,23 +325,57 @@ impl KernelRuntimeState {
         }
     }
 
+    /// The single predicate deciding whether a worker projection's completions prove that an open
+    /// stopped-run obligation has really ended: the turn is already settled at home, the lease and
+    /// worker run match, and a non-notification completion names that exact home prompt.
+    pub(crate) fn stopped_run_ended_by_completions(
+        &self,
+        run: &UnstoppedWorkerRun,
+        execution_lease_id: &str,
+        worker_provider_run_id: &str,
+        completions: &[crate::transport::relay_peer::RelayProjectedCompletion],
+    ) -> bool {
+        if !self.home_turn_is_settled(run) {
+            return false;
+        }
+        if run.binding.execution_lease_id != execution_lease_id {
+            return false;
+        }
+        if !run.worker_provider_run_id.is_empty()
+            && run.worker_provider_run_id != worker_provider_run_id
+        {
+            return false;
+        }
+        completions.iter().any(|completion| {
+            !completion.is_notification_end()
+                && completion.home_prompt_id.as_deref() == Some(run.home_prompt_id.as_str())
+        })
+    }
+
     /// The worker sends a turn's completion once: whichever request fetched it, it proves that a
     /// stopped turn is over.
     pub fn note_completions_of_stopped_runs(
         &self,
         room_id: &str,
         agent_id: &str,
-        home_prompt_ids: &[String],
+        execution_lease_id: &str,
+        worker_provider_run_id: &str,
+        completions: &[crate::transport::relay_peer::RelayProjectedCompletion],
         projection_sequence: Option<u64>,
     ) -> Result<bool, DaemonError> {
-        if home_prompt_ids.is_empty() {
+        if completions.is_empty() {
             return Ok(false);
         }
         let mut noted = false;
         for run in self.stops_not_over_where(|run| {
             run.room_id == room_id
                 && run.agent_id == agent_id
-                && home_prompt_ids.contains(&run.home_prompt_id)
+                && self.stopped_run_ended_by_completions(
+                    run,
+                    execution_lease_id,
+                    worker_provider_run_id,
+                    completions,
+                )
         })? {
             self.discharge_worker_stop_with_projection_ack(run, projection_sequence)?;
             noted = true;
@@ -424,18 +458,35 @@ impl KernelRuntimeState {
                             ),
                         )?;
                     }
-                    if completions.iter().any(|completion| {
-                        completion.home_prompt_id.as_deref() == Some(&run.home_prompt_id)
-                    }) {
+                    let mut discharged = false;
+                    if self.stopped_run_ended_by_completions(
+                        run,
+                        &run.binding.execution_lease_id,
+                        &worker_provider_run_id,
+                        &completions,
+                    ) {
                         // Kept before it is acknowledged, for the case that the next answer is lost.
                         self.discharge_worker_stop_with_projection_ack(
                             run.clone(),
                             projection_sequence,
                         )?;
+                        discharged = true;
                         answer = WorkerStopAnswer::Stopped;
                     }
                     if let Some(sequence) = projection_sequence {
-                        self.acknowledge_remote_projection(&run.binding, sequence)?;
+                        if let Err(error) =
+                            self.acknowledge_remote_projection(&run.binding, sequence)
+                        {
+                            if discharged {
+                                self.retry_discharged_stop_projection_ack(
+                                    &run.room_id,
+                                    &run.agent_id,
+                                    run.binding.clone(),
+                                    sequence,
+                                );
+                            }
+                            return Err(error);
+                        }
                     }
                     // A worker that keeps the run answers with its state when nothing is left.
                     if output_chunks.is_empty() && notices.is_empty() && prompts.is_empty() {

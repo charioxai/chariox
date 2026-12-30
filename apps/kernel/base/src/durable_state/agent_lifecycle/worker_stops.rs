@@ -142,6 +142,20 @@ impl DurableKernelStateStore {
         })
         .collect()
     }
+
+    pub fn worker_stop_projection_ack(&self, delivery_key: &str) -> Result<u64, DaemonError> {
+        let db = self.lock_connection("agent.worker_stop_projection_ack")?;
+        let sequence = db
+            .query_row(
+                "SELECT sequence FROM agent_worker_stop_projection_acks WHERE delivery_key=?1",
+                params![delivery_key],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(sql)?
+            .unwrap_or(0);
+        Ok(u64::try_from(sequence).unwrap_or(0))
+    }
 }
 
 #[cfg(test)]
@@ -256,6 +270,16 @@ mod tests {
         assert_eq!(
             f.store.worker_stop_projection_acks().unwrap(),
             [("worker:leased".to_string(), 19)]
+        );
+        assert_eq!(
+            f.store.worker_stop_projection_ack("worker:leased").unwrap(),
+            19
+        );
+        assert_eq!(
+            f.store
+                .worker_stop_projection_ack("worker:missing")
+                .unwrap(),
+            0
         );
     }
 }

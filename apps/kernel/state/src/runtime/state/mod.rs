@@ -726,10 +726,10 @@ pub struct KernelRuntimeOwnedState {
     pub remote_prompt_projection_drains:
         remote_prompt_claim_runtime::RemotePromptProjectionDrainClaimStore,
     pub remote_prompt_projection_serial: Arc<remote_prompt_claim_runtime::RemotePromptProjectionSerialStore>,
-    /// In-flight ack-retry tasks per `(agent_id, sequence)` so repeated drain redeliveries during
-    /// a store outage do not spawn unbounded duplicate retry loops.
+    /// In-flight ack-retry state per `(agent_id, sequence)` (or unique nonce when unsequenced)
+    /// under one lock so redeliveries merge cleanly without spawning duplicate retry loops.
     pub remote_projection_ack_retries:
-        Arc<std::sync::Mutex<std::collections::BTreeSet<(String, u64)>>>,
+        Arc<relay_peer_runtime_state::RemoteProjectionAckRetryStore>,
     /// Rung on every Stop of a remote turn.
     pub remote_prompt_stopped: Arc<tokio::sync::Notify>,
     pub remote_prompt_recoveries: remote_prompt_claim_runtime::RemotePromptRecoveryClaimStore,
