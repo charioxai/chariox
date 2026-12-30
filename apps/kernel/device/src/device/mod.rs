@@ -101,7 +101,7 @@ pub fn modem_was_silent(error: &DaemonError) -> bool {
 
 pub use event_kinds::{BatteryQuestion, DeviceCondition, DeviceEvent, DeviceSignal};
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-pub use lock::TalkStopSource;
+pub use lock::{TalkDisplayToken, TalkStopSource};
 pub use pairing::{PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT};
 pub use panel::{Followed, PanelWatch};
 use panel::{Panels, Tell};
@@ -350,6 +350,14 @@ impl BusPool {
     }
 }
 
+pub struct FinishingTalkGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for FinishingTalkGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub struct DeviceServices {
     environment: DeviceEnvironment,
     buses: Arc<BusPool>,
@@ -362,6 +370,7 @@ pub struct DeviceServices {
     location: location::Controller,
     panels: Panels,
     battery_low: std::sync::atomic::AtomicBool,
+    finishing_talks: Arc<std::sync::atomic::AtomicUsize>,
     radio_lock: tokio::sync::Mutex<()>,
     notification_lock: tokio::sync::Mutex<()>,
     battery_saving: battery_saving::BatterySaving,
@@ -404,6 +413,7 @@ impl DeviceServices {
             location: location::Controller::default(),
             panels: Panels::new(),
             battery_low: Default::default(),
+            finishing_talks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
             battery_saving: Default::default(),
@@ -432,6 +442,7 @@ impl DeviceServices {
             location: location::Controller::default(),
             panels: Panels::new(),
             battery_low: Default::default(),
+            finishing_talks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
             battery_saving: Default::default(),
@@ -464,6 +475,7 @@ impl DeviceServices {
             location: location::Controller::default(),
             panels: Panels::new(),
             battery_low: Default::default(),
+            finishing_talks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
             battery_saving: Default::default(),
@@ -795,6 +807,30 @@ impl DeviceServices {
         )
     }
 
+    /// Publishes the kernel's authoritative Talk state (`chariox-kiosk-talk-state`) beside
+    /// `chariox-kiosk-wake-talk` so `kiosk_screen.py` ends Talk only on Power or kernel state.
+    pub fn report_kiosk_talk_state(&self, active: bool, talk_pressed_ms: Option<u64>) -> bool {
+        crate::device_interface::KioskScreenFile::write_talk_state(
+            self.environment.runtime_dir.as_deref(),
+            active,
+            talk_pressed_ms,
+        )
+    }
+
+    /// Atomically checks that `owner` still holds Talk display ownership and writes
+    /// `chariox-kiosk-talk-state` under the same lock, preventing a stale owner from ending a
+    /// newer turn's talk state.
+    pub fn report_kiosk_talk_state_for(
+        &self,
+        owner: lock::TalkDisplayToken,
+        active: bool,
+        talk_pressed_ms: Option<u64>,
+    ) -> bool {
+        self.lock.with_talk_owner(owner, || {
+            self.report_kiosk_talk_state(active, talk_pressed_ms)
+        })
+    }
+
     pub fn cancel_pin_wait(&self) {
         self.lock.cancel_pin_wait();
     }
@@ -837,6 +873,32 @@ impl DeviceServices {
         self.lock.talk()
     }
 
+    pub fn claim_talk_display(&self) -> lock::TalkDisplayToken {
+        self.lock.claim_talk_display()
+    }
+
+    pub fn owns_talk_display(&self, owner: lock::TalkDisplayToken) -> bool {
+        self.lock.owns_talk_display(owner)
+    }
+
+    pub fn show_talk_for(
+        &self,
+        owner: lock::TalkDisplayToken,
+        talk: Option<crate::local::LockTalk>,
+    ) {
+        if self.lock.set_talk_for(owner, talk) {
+            self.panels.tell_at_once(Followed::Area(DeviceArea::Lock));
+        }
+    }
+
+    pub fn clear_talk_for(&self, owner: lock::TalkDisplayToken) -> bool {
+        let cleared = self.lock.set_talk_for(owner, None);
+        if cleared {
+            self.panels.tell_at_once(Followed::Area(DeviceArea::Lock));
+        }
+        cleared
+    }
+
     pub fn show_talk(&self, talk: Option<crate::local::LockTalk>) {
         if self.lock.set_talk(talk) {
             self.panels.tell_at_once(Followed::Area(DeviceArea::Lock));
@@ -850,6 +912,14 @@ impl DeviceServices {
 
     pub fn talk_to(&self) -> Option<crate::local::LockTalkAgent> {
         self.lock.talk_to()
+    }
+
+    pub fn talk_in_progress(&self) -> bool {
+        self.lock.talk_in_progress()
+    }
+
+    pub async fn lock_from_auto_timer(&self) -> bool {
+        self.lock.lock_from_auto_timer().await
     }
 
     pub fn talks_while_locked(&self) -> bool {
@@ -913,8 +983,25 @@ impl DeviceServices {
             .store(low, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Marks one background talk finish as in flight so `speech_rest` keeps the speech model
+    /// loaded even when no talk card is on screen (`cal1` 1014670 #7).
+    pub fn begin_finishing_talk(&self) -> FinishingTalkGuard {
+        self.finishing_talks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        FinishingTalkGuard(Arc::clone(&self.finishing_talks))
+    }
+
+    pub fn finishing_talks(&self) -> usize {
+        self.finishing_talks
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Whether a model for speech may stay loaded. `on_call`: somebody talks in a call.
     pub fn speech_rest(&self, on_call: bool) -> crate::speech_rest::Rest {
+        let finishing_now = self.finishing_talks() > 0;
+        if finishing_now {
+            return crate::speech_rest::Rest::InUse;
+        }
         let talks_while_locked = self.talks_while_locked() || self.hey_phone_while_locked();
         if !talks_while_locked {
             return crate::speech_rest::Rest::Soon;

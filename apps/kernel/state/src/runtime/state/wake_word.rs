@@ -7,18 +7,21 @@
 //! and the local wake-word model is present. Hands verified wake triggers straight into the
 //! existing lock-screen dictation and spoken-answer pipeline with zero words lost.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncRead;
 
-use super::press_to_talk::{listening_result_reason, log_talk_end, FinishableAudio};
+use super::press_to_talk::{
+    listening_result_reason, log_talk_end, should_ignore_listening_stop, stop_source_to_end_reason,
+    FinishableAudio,
+};
 use super::KernelRuntimeState;
 use crate::calls::caller_voice::CallerVoiceCheck;
 use crate::device::{DeviceServices, TalkStopSource};
 use crate::local::{LockTalk, LockTalkState};
-use crate::voice::press_to_talk::record_pinned;
+use crate::voice::press_to_talk::{record_pinned, ListenMode};
 use crate::voice::wake_word::{
     failed_listen_spoken_for_language, refused_voice_spoken_for_language, wait_for_wake, BoxFuture,
     KwsModelPaths, PreRollAudio, PrefixedVoiceCheck, ProcessKwsWorkerFactory, WakeOutcome,
@@ -61,7 +64,11 @@ impl WakeSourceMonitor for DeviceWakeSourceMonitor {
 
 impl KernelRuntimeState {
     /// Background wake-word loop run alongside `listen_to_presses`.
-    pub(super) async fn listen_for_hey_phone(&self, mic_owner: &tokio::sync::Mutex<()>) {
+    pub(super) async fn listen_for_hey_phone(
+        &self,
+        mic_owner: &tokio::sync::Mutex<()>,
+        finish_tx: &super::press_to_talk::TalkFinishSender,
+    ) {
         let device = self.device_services_arc();
         let mut hey_phone = device.subscribe_hey_phone_changes();
         let mut locked = device.subscribe_lock_changes();
@@ -199,9 +206,8 @@ impl KernelRuntimeState {
             };
 
             if !device.is_locked() || self.owned.calls.call_open() || press_active {
-                if !device.is_locked() {
-                    device.show_talk(None);
-                }
+                // Event 980122 (a): "Hey phone" never claims or clears the Talk display here;
+                // it only clears a talk that it claimed and showed itself after waking.
                 let has_print = owner_voice
                     .as_ref()
                     .is_some_and(|voice| voice.has_print(&owner));
@@ -394,7 +400,7 @@ impl KernelRuntimeState {
                 PostWakeHandoff::Proceed => {}
                 PostWakeHandoff::Stopped => {
                     let _ = *talk_stops.borrow_and_update();
-                    device.show_talk(None);
+                    // "Hey phone" has not claimed or shown Talk yet, so never clear display here.
                     drop(recorder);
                     drop(mic_guard);
                     continue;
@@ -408,20 +414,30 @@ impl KernelRuntimeState {
 
             // The page can change focus while the wake listener waits.
             let agent = self.talk_focus(&owner);
-            let name = self.prepare_talk(&agent);
+            let name = self.prepare_talk(&agent).to_owned();
+            // Claim monotonic Talk display ownership ONLY now that "Hey phone" has actually woken
+            // and is about to show Listening; any subsequent manual press claims a newer token so
+            // this turn can never clear or overwrite a double-press Talk.
+            let talk_owner = device.claim_talk_display();
+            device.report_kiosk_talk_state_for(talk_owner, true, None);
             // Light the physical panel the same way double press does and show the listening page
             // immediately while staying locked.
             device.wake_talk_screen();
-            device.show_talk(Some(LockTalk {
-                agent: name.to_owned(),
-                ..LockTalk::new(LockTalkState::Listening)
-            }));
+            device.show_talk_for(
+                talk_owner,
+                Some(LockTalk {
+                    agent: name.to_owned(),
+                    ..LockTalk::new(LockTalkState::Listening)
+                }),
+            );
             let _read_aloud_pause = self.voice_conversations().suspend_read_aloud(&owner);
-            let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
-            let mut finish_tx = Some(finish_tx);
-            let mut finished_by_button = false;
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let mut stop_tx = Some(stop_tx);
+            let mut finished_source: Option<TalkStopSource> = None;
+            let external_end_reason = Arc::new(StdMutex::new(None));
+            let unlocked_during_listen = Arc::new(AtomicBool::new(false));
             let listen_started = Instant::now();
-            let stream = FinishableAudio::new(PreRollAudio::new(pre_roll, recorder), finish_rx);
+            let stream = FinishableAudio::new(PreRollAudio::new(pre_roll, recorder), stop_rx);
             // Re-verify the whole spoken sentence ("Hey phone" + request, up to 5 s) at the
             // stricter MICROPHONE threshold (z >= 3.0) in parallel with STT before sending
             // anything to the agent. Fail closed if the owner voice print disappeared.
@@ -429,6 +445,8 @@ impl KernelRuntimeState {
                 .as_ref()
                 .and_then(|v| v.check_for_microphone(&owner))
             else {
+                device.clear_talk_for(talk_owner);
+                device.report_kiosk_talk_state_for(talk_owner, false, None);
                 drop(mic_guard);
                 continue;
             };
@@ -436,12 +454,16 @@ impl KernelRuntimeState {
                 Some(Arc::new(PrefixedVoiceCheck::new(trigger_pcm, inner))
                     as Arc<dyn CallerVoiceCheck>);
             let listen = self.listen_on_lock_screen_from(
-                name,
+                &name,
                 stream,
                 sentence_voice,
                 room_noise_floor_dbfs,
+                ListenMode::AutoEnd,
+                Some(Arc::clone(&external_end_reason)),
+                talk_owner,
             );
             tokio::pin!(listen);
+            let unlocked_flag = Arc::clone(&unlocked_during_listen);
             let talk_result = loop {
                 match run_post_wake(
                     &mut listen,
@@ -449,17 +471,18 @@ impl KernelRuntimeState {
                     &mut presses,
                     &mut talk_stops,
                     &mut locked,
-                    true,
-                    || device.show_talk(None),
+                    false,
+                    || {
+                        // Row 3150: unlocking while listening keeps the session and words alive.
+                        unlocked_flag.store(true, Ordering::SeqCst);
+                    },
                 )
                 .await
                 {
                     PostWakeOutcome::Finished(heard) => {
-                        let reason = if finished_by_button {
-                            "button"
-                        } else {
-                            listening_result_reason(heard.state)
-                        };
+                        let reason = finished_source
+                            .map(TalkStopSource::as_str)
+                            .unwrap_or_else(|| listening_result_reason(heard.state));
                         log_talk_end("listening", "hey_phone", reason, listen_started.elapsed());
                         break Some(heard);
                     }
@@ -474,16 +497,26 @@ impl KernelRuntimeState {
                     }
                     PostWakeOutcome::CallOpened => {
                         log_talk_end("listening", "hey_phone", "call", listen_started.elapsed());
-                        device.show_talk(None);
+                        device.clear_talk_for(talk_owner);
+                        device.report_kiosk_talk_state_for(talk_owner, false, None);
                         break None;
                     }
-                    PostWakeOutcome::Stopped(TalkStopSource::Button) if !finished_by_button => {
-                        finished_by_button = true;
-                        if let Some(tx) = finish_tx.take() {
-                            let _ = tx.send(());
+                    PostWakeOutcome::Stopped(
+                        source @ (TalkStopSource::Button | TalkStopSource::Power),
+                    ) => {
+                        if should_ignore_listening_stop(source, listen_started.elapsed()) {
+                            continue;
+                        }
+                        if finished_source.is_none() {
+                            finished_source = Some(source);
+                            if let Ok(mut slot) = external_end_reason.lock() {
+                                *slot = Some(stop_source_to_end_reason(source));
+                            }
+                            if let Some(tx) = stop_tx.take() {
+                                let _ = tx.send(());
+                            }
                         }
                     }
-                    PostWakeOutcome::Stopped(TalkStopSource::Button) => {}
                     PostWakeOutcome::Stopped(source) => {
                         log_talk_end(
                             "listening",
@@ -491,35 +524,62 @@ impl KernelRuntimeState {
                             source.as_str(),
                             listen_started.elapsed(),
                         );
-                        device.show_talk(None);
+                        device.clear_talk_for(talk_owner);
+                        device.report_kiosk_talk_state_for(talk_owner, false, None);
                         break None;
                     }
                     PostWakeOutcome::Unlocked => {
-                        log_talk_end("listening", "hey_phone", "unlock", listen_started.elapsed());
-                        device.show_talk(None);
-                        break None;
+                        unlocked_during_listen.store(true, Ordering::SeqCst);
                     }
-                    PostWakeOutcome::ChannelClosed => return,
+                    PostWakeOutcome::ChannelClosed => {
+                        log_talk_end("listening", "hey_phone", "closed", listen_started.elapsed());
+                        device.clear_talk_for(talk_owner);
+                        device.report_kiosk_talk_state_for(talk_owner, false, None);
+                        return;
+                    }
                 }
             };
             // Release microphone ownership as soon as dictation ends or is cancelled.
             drop(mic_guard);
 
             if let Some(heard) = talk_result {
-                if presses.borrow().is_some() {
-                    continue;
-                }
                 if heard.state == LockTalkState::Heard {
+                    let deliver_locked =
+                        device.is_locked() && !unlocked_during_listen.load(Ordering::SeqCst);
+                    if presses.borrow().is_some() {
+                        // cal1 1022357 small #1: words already finished while a manual press
+                        // arrived -> enqueue into the shared FIFO queue without drawing or speaking.
+                        self.enqueue_background_ready(
+                            finish_tx,
+                            &owner,
+                            agent,
+                            &name,
+                            heard,
+                            deliver_locked,
+                        );
+                        device.report_kiosk_talk_state_for(talk_owner, false, None);
+                        continue;
+                    }
                     let reading_started = Instant::now();
                     let mut clear_on_unlock = device.subscribe_lock_changes();
                     match run_post_wake(
-                        self.answer_spoken(&owner, &agent, heard.words, true),
+                        self.finish_and_answer_ready(
+                            finish_tx,
+                            &owner,
+                            agent,
+                            &name,
+                            heard,
+                            deliver_locked,
+                            talk_owner,
+                        ),
                         self.call_opens(),
                         &mut presses,
                         &mut talk_stops,
                         &mut clear_on_unlock,
                         false,
-                        || device.show_talk(None),
+                        || {
+                            device.clear_talk_for(talk_owner);
+                        },
                     )
                     .await
                     {
@@ -531,8 +591,9 @@ impl KernelRuntimeState {
                                 reading_started.elapsed(),
                             );
                             if !device.is_locked() {
-                                device.show_talk(None);
+                                device.clear_talk_for(talk_owner);
                             }
+                            device.report_kiosk_talk_state_for(talk_owner, false, None);
                         }
                         PostWakeOutcome::Stopped(source) => {
                             log_talk_end(
@@ -541,15 +602,29 @@ impl KernelRuntimeState {
                                 source.as_str(),
                                 reading_started.elapsed(),
                             );
-                            device.show_talk(None);
+                            device.clear_talk_for(talk_owner);
+                            device.report_kiosk_talk_state_for(talk_owner, false, None);
                         }
                         PostWakeOutcome::CallOpened => {
                             log_talk_end("reading", "hey_phone", "call", reading_started.elapsed());
-                            device.show_talk(None);
+                            device.clear_talk_for(talk_owner);
+                            device.report_kiosk_talk_state_for(talk_owner, false, None);
                         }
                         PostWakeOutcome::ManualPress | PostWakeOutcome::Unlocked => {}
-                        PostWakeOutcome::ChannelClosed => return,
+                        PostWakeOutcome::ChannelClosed => {
+                            log_talk_end(
+                                "reading",
+                                "hey_phone",
+                                "closed",
+                                reading_started.elapsed(),
+                            );
+                            device.clear_talk_for(talk_owner);
+                            device.report_kiosk_talk_state_for(talk_owner, false, None);
+                            return;
+                        }
                     }
+                } else if presses.borrow().is_some() {
+                    continue;
                 } else if heard.state == LockTalkState::AnotherVoice {
                     // Whole-sentence check refused the speaker: show and speak strictly inside
                     // `run_post_wake` so Stop, a ring, or a new Talk press cancels immediately
@@ -560,28 +635,36 @@ impl KernelRuntimeState {
                     match run_post_wake(
                         self.speak_locked_status_aloud(
                             &owner,
-                            name,
+                            &name,
                             &heard.words,
                             LockTalkState::AnotherVoice,
                             notice,
+                            talk_owner,
                         ),
                         self.call_opens(),
                         &mut presses,
                         &mut talk_stops,
                         &mut clear_on_unlock,
                         true,
-                        || device.show_talk(None),
+                        || {
+                            device.clear_talk_for(talk_owner);
+                        },
                     )
                     .await
                     {
                         PostWakeOutcome::Stopped(_)
                         | PostWakeOutcome::Unlocked
                         | PostWakeOutcome::CallOpened => {
-                            device.show_talk(None);
+                            device.clear_talk_for(talk_owner);
                         }
                         PostWakeOutcome::Finished(()) | PostWakeOutcome::ManualPress => {}
-                        PostWakeOutcome::ChannelClosed => return,
+                        PostWakeOutcome::ChannelClosed => {
+                            device.clear_talk_for(talk_owner);
+                            device.report_kiosk_talk_state_for(talk_owner, false, None);
+                            return;
+                        }
                     }
+                    device.report_kiosk_talk_state_for(talk_owner, false, None);
                 } else if heard.state == LockTalkState::Failed {
                     let lang = self.owned.voice.owner_language(&owner);
                     let notice = failed_listen_spoken_for_language(&lang);
@@ -589,34 +672,58 @@ impl KernelRuntimeState {
                     match run_post_wake(
                         self.speak_locked_status_aloud(
                             &owner,
-                            name,
+                            &name,
                             &heard.words,
                             LockTalkState::Failed,
                             notice,
+                            talk_owner,
                         ),
                         self.call_opens(),
                         &mut presses,
                         &mut talk_stops,
                         &mut clear_on_unlock,
                         true,
-                        || device.show_talk(None),
+                        || {
+                            device.clear_talk_for(talk_owner);
+                        },
                     )
                     .await
                     {
                         PostWakeOutcome::Stopped(_)
                         | PostWakeOutcome::Unlocked
                         | PostWakeOutcome::CallOpened => {
-                            device.show_talk(None);
+                            device.clear_talk_for(talk_owner);
                         }
                         PostWakeOutcome::Finished(()) | PostWakeOutcome::ManualPress => {}
-                        PostWakeOutcome::ChannelClosed => return,
+                        PostWakeOutcome::ChannelClosed => {
+                            device.clear_talk_for(talk_owner);
+                            device.report_kiosk_talk_state_for(talk_owner, false, None);
+                            return;
+                        }
                     }
-                } else if device.is_locked() {
-                    device.show_talk(Some(heard));
+                    device.report_kiosk_talk_state_for(talk_owner, false, None);
+                } else {
+                    finish_hey_phone_non_heard(&device, talk_owner, heard);
                 }
             }
         }
     }
+}
+
+/// Finishes a `"Hey phone"` non-heard outcome (`NothingHeard` / `NoMicrophone` / `NoSpeechModel`):
+/// keeps the status on a locked screen, or clears `Listening` on an unlocked screen (`cal1` #2)
+/// so auto-lock and the open UI resume normally.
+fn finish_hey_phone_non_heard(
+    device: &DeviceServices,
+    talk_owner: crate::device::TalkDisplayToken,
+    heard: LockTalk,
+) {
+    if device.is_locked() {
+        device.show_talk_for(talk_owner, Some(heard));
+    } else {
+        device.clear_talk_for(talk_owner);
+    }
+    device.report_kiosk_talk_state_for(talk_owner, false, None);
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -938,6 +1045,229 @@ mod tests {
             press_tx.send_replace(Some(9_999));
             assert_eq!(task.await.unwrap(), PostWakeOutcome::ManualPress);
             assert_eq!(display_overwritten.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// Event 980122 / 981010: with "Hey phone" ON and the phone OPEN (unlocked), running the real
+    /// `listen_for_hey_phone` background loop alongside an active unlocked double-press talk must
+    /// NEVER clear `device.talk()` on `presses.changed()` or across 60+ s of `PAUSE_RECHECK` ticks.
+    #[tokio::test(start_paused = true)]
+    async fn row_3150_hey_phone_loop_never_clears_unlocked_double_press_talk() {
+        use crate::config::DaemonConfig;
+        use crate::local::{DeviceCommand, LockCommand, LockTalk, LockTalkState};
+        use crate::runtime::state::KernelRuntimeState;
+        use crate::test_support::TestTempDir;
+        use crate::voice::wake_word::KWS_ZH_EN_3M_FILES;
+        use crate::DaemonApp;
+
+        let dir = TestTempDir::new("row3150-hey-phone-unlocked-noclear");
+        let path = dir.path().to_path_buf();
+        let mut config = DaemonConfig::for_tests().with_session_history_root(path.join("history"));
+        config.user_config.state.path = Some(path.join("kernel.sqlite").display().to_string());
+        config.user_config.history.operational.path =
+            Some(path.join("operational.sqlite").display().to_string());
+        config.user_config.artifacts.operational.root =
+            Some(path.join("artifacts").display().to_string());
+        config.user_config.artifacts.operational.index_path =
+            Some(path.join("artifact-index.sqlite").display().to_string());
+        let state_root = config.private_runtime_state_root();
+
+        // Populate exact sparse KWS + owner-voice files so `listen_for_hey_phone` reaches its
+        // unlocked/paused loop instead of parking on `ModelMissing`.
+        std::fs::create_dir_all(state_root.join("dictation/sherpa-onnx-2.0.4-cp313")).unwrap();
+        let kws_dir = state_root.join("dictation/wake-word");
+        std::fs::create_dir_all(&kws_dir).unwrap();
+        for file in KWS_ZH_EN_3M_FILES {
+            let f = std::fs::File::create(kws_dir.join(file.name)).unwrap();
+            f.set_len(file.size_bytes).unwrap();
+        }
+        crate::calls::owner_voice_fixture::put_model(&state_root);
+
+        let app = DaemonApp::bootstrap(config).unwrap();
+        let config_proj = app.config_projection_store();
+        let sessions = app.session_state_store();
+        let agents = app.agents().clone();
+        let attachments = app.attachments().clone();
+        let providers = app.providers().clone();
+        let tracking = app.provider_process_tracking_store();
+        let slices = app.slices();
+        let projection = app.session_state_projection_store();
+        let runs = app.provider_run_projection_store();
+        let history = app.operational_history_store();
+        let durable = app.durable_state_store();
+        let prompts = app.prompt_state_owner();
+        let turns = app.active_turn_store();
+        let activity = app.prompt_activity_store();
+        let claims = app.prompt_workspace_claim_store();
+        let outputs = app.structured_output_record_store();
+        let terminal = app.terminal_stream_store();
+        let workflow = app.workflow_design_event_store();
+        let meta = app.metaagent_event_store();
+        let workspace = app.workspace_coordinator();
+        let state = Arc::new(KernelRuntimeState::new_with_owned_state(
+            Arc::new(tokio::sync::Mutex::new(app)),
+            config_proj,
+            sessions,
+            agents,
+            attachments,
+            providers,
+            tracking,
+            slices,
+            projection,
+            runs,
+            history,
+            durable,
+            prompts,
+            turns,
+            activity,
+            claims,
+            outputs,
+            terminal,
+            workflow,
+            meta,
+            workspace,
+        ));
+
+        let device = state.device_services_arc();
+        assert!(!device.is_locked(), "phone starts unlocked");
+        assert!(
+            crate::voice::wake_word::KwsModelPaths::discover(&state_root).is_some(),
+            "test fixture must make KwsModelPaths::discover succeed in {state_root:?}"
+        );
+        if let Some(ov) = state.owned.calls.owner_voice() {
+            let owner = state.kernel_owner_user_id();
+            ov.record(
+                &owner,
+                &crate::calls::owner_voice_fixture::speech(20, false),
+            )
+            .expect("enroll test owner voice print");
+            assert!(ov.model_ready() && ov.has_print(&owner));
+        }
+        let _ = device
+            .handle(DeviceCommand::Lock(LockCommand::SetHeyPhoneWhileLocked {
+                on: true,
+            }))
+            .await
+            .expect("enable Hey phone");
+        assert!(device.hey_phone_while_locked());
+
+        let mic_owner = Arc::new(tokio::sync::Mutex::new(()));
+        let (finish_tx, _finish_rx) = tokio::sync::mpsc::unbounded_channel();
+        let loop_state = Arc::clone(&state);
+        let loop_mic = Arc::clone(&mic_owner);
+        let task = tokio::spawn(async move {
+            loop_state.listen_for_hey_phone(&loop_mic, &finish_tx).await;
+        });
+
+        // Let the loop reach its unlocked PAUSE_RECHECK wait and prove it actually entered the
+        // Ready unlocked loop (NOT ModelMissing / downloading).
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(std::time::Duration::from_millis(50)).await;
+        }
+        let status = match device
+            .handle(DeviceCommand::Lock(LockCommand::Status))
+            .await
+            .expect("lock status")
+        {
+            crate::local::DeviceResult::Lock { lock } => lock.hey_phone_status,
+            other => panic!("unexpected lock status: {other:?}"),
+        };
+        assert!(
+            status.as_deref().is_some_and(|s| s.starts_with("Ready")),
+            "listen_for_hey_phone must enter the Ready unlocked branch, got status={status:?}"
+        );
+
+        // Simulate an unlocked double press showing `Listening` on screen.
+        let shown = LockTalk {
+            agent: "Assistant".to_owned(),
+            words: "Check my calendar".to_owned(),
+            ..LockTalk::new(LockTalkState::Listening)
+        };
+        device.show_talk(Some(shown.clone()));
+        let _ = device
+            .handle(DeviceCommand::Lock(LockCommand::Talk { on: true }))
+            .await
+            .expect("trigger talk press");
+
+        // Advance past presses.changed() AND 30+ PAUSE_RECHECK intervals (62 s): `device.talk()`
+        // must stay `Some(Listening)` at every check, NEVER cleared to `None` by `listen_for_hey_phone`.
+        for step in 0..31 {
+            tokio::time::advance(std::time::Duration::from_secs(2)).await;
+            tokio::task::yield_now().await;
+            let current = device.talk();
+            assert_eq!(
+                current.as_ref().map(|t| t.state),
+                Some(LockTalkState::Listening),
+                "listen_for_hey_phone cleared unlocked double-press talk at step {step} ({} s): {current:?}",
+                (step + 1) * 2
+            );
+        }
+
+        task.abort();
+    }
+
+    /// ROW3150_FINISH_SHAPE.md test g (cal1 #2): "Hey phone" wakes while locked, phone is unlocked
+    /// during listening, and listening ends with NothingHeard/NoMicrophone/NoSpeechModel -> open
+    /// phone must clear `Listening` and allow auto-lock again.
+    #[tokio::test]
+    async fn r3150_shape_g_hey_phone_unlock_then_silence_clears_listening() {
+        use crate::local::{DevicePin, LockTalk, LockTalkState};
+
+        let dir = crate::test_support::TestTempDir::new("chariox-r3150-shape-g");
+        let device = Arc::new(crate::device::DeviceServices::new(
+            crate::device::DeviceEnvironment::without_buses(dir.path()),
+        ));
+        device
+            .handle(crate::local::DeviceCommand::Lock(
+                crate::local::LockCommand::SetPin {
+                    current_pin: None,
+                    new_pin: DevicePin::new("1234"),
+                },
+            ))
+            .await
+            .unwrap();
+        device
+            .handle(crate::local::DeviceCommand::Lock(
+                crate::local::LockCommand::Lock,
+            ))
+            .await
+            .unwrap();
+        assert!(device.is_locked());
+
+        let talk_owner = device.claim_talk_display();
+        device.show_talk_for(talk_owner, Some(LockTalk::new(LockTalkState::Listening)));
+        assert!(device.talk().is_some());
+
+        // User unlocks while "Hey phone" is still listening.
+        device
+            .handle(crate::local::DeviceCommand::Lock(
+                crate::local::LockCommand::Unlock {
+                    pin: DevicePin::new("1234"),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!device.is_locked());
+        // Simulate Listening continuing on the open screen after unlock, then ending with silence.
+        device.show_talk_for(talk_owner, Some(LockTalk::new(LockTalkState::Listening)));
+        assert!(device.talk_in_progress());
+
+        for terminal in [
+            LockTalkState::NothingHeard,
+            LockTalkState::NoMicrophone,
+            LockTalkState::NoSpeechModel,
+        ] {
+            device.show_talk_for(talk_owner, Some(LockTalk::new(LockTalkState::Listening)));
+            super::finish_hey_phone_non_heard(&device, talk_owner, LockTalk::new(terminal));
+            assert!(
+                device.talk().is_none(),
+                "unlocked {terminal:?} must clear Listening card"
+            );
+            assert!(
+                !device.talk_in_progress(),
+                "unlocked {terminal:?} must clear talk_in_progress so auto-lock works"
+            );
         }
     }
 }

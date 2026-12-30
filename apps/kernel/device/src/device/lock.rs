@@ -68,6 +68,8 @@ struct LockRuntime {
     screen_use: ScreenUse,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     call_active: bool,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    talk_in_progress: bool,
     /// Whether the machine has a panel, a device pack's screen or a desktop login. `None` until the kernel has looked.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     own_screen: Option<bool>,
@@ -100,6 +102,7 @@ impl LockRuntime {
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn unused(&self) -> bool {
         !self.call_active
+            && !self.talk_in_progress
             && (self.screen_blanked
                 || matches!(self.screen_use, ScreenUse::Idle { .. } | ScreenUse::Unknown))
     }
@@ -131,6 +134,27 @@ impl TalkStopSource {
     }
 }
 
+/// Monotonic ownership token for the lock/unlocked Talk display slot.
+/// Only the owner whose token is currently active may update or clear `talk`, so "Hey phone" can
+/// never clear a Talk shown by double press or a tap (no timers, no stale flags).
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TalkDisplayToken(u64);
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+fn is_talk_in_progress(talk: Option<&crate::local::LockTalk>) -> bool {
+    talk.is_some_and(|talk| {
+        matches!(
+            talk.state,
+            crate::local::LockTalkState::Listening
+                | crate::local::LockTalkState::Understanding
+                | crate::local::LockTalkState::Heard
+                | crate::local::LockTalkState::Thinking
+                | crate::local::LockTalkState::Answering
+        )
+    })
+}
+
 struct LockInner {
     state_path: PathBuf,
     spoken_turns: super::spoken_turns::SpokenTurns,
@@ -151,7 +175,9 @@ struct LockInner {
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     talk_stop_event: tokio::sync::watch::Sender<(u64, TalkStopSource)>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    talk: Mutex<Option<crate::local::LockTalk>>,
+    talk: Mutex<(u64, Option<crate::local::LockTalk>)>,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    next_talk_owner: std::sync::atomic::AtomicU64,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     last_talk_ended_at: Mutex<Option<std::time::Instant>>,
 }
@@ -182,6 +208,8 @@ impl LockController {
                 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
                 call_active: false,
                 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+                talk_in_progress: false,
+                #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
                 own_screen: None,
                 failed_attempts: 0,
                 locked_until_ms: None,
@@ -202,7 +230,9 @@ impl LockController {
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             talk_stop_event: tokio::sync::watch::channel((0u64, TalkStopSource::Button)).0,
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-            talk: Mutex::new(None),
+            talk: Mutex::new((0, None)),
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            next_talk_owner: std::sync::atomic::AtomicU64::new(1),
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             last_talk_ended_at: Mutex::new(None),
         }))
@@ -306,17 +336,8 @@ impl LockController {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    fn talk_in_progress(&self) -> bool {
-        self.talk().is_some_and(|talk| {
-            matches!(
-                talk.state,
-                crate::local::LockTalkState::Listening
-                    | crate::local::LockTalkState::Understanding
-                    | crate::local::LockTalkState::Heard
-                    | crate::local::LockTalkState::Thinking
-                    | crate::local::LockTalkState::Answering
-            )
-        })
+    pub fn talk_in_progress(&self) -> bool {
+        is_talk_in_progress(self.talk().as_ref())
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -396,7 +417,86 @@ impl LockController {
             .talk
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .1
             .clone()
+    }
+
+    /// Claims monotonic ownership of the Talk display slot; any earlier owner's updates or clears
+    /// immediately become structural no-ops.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn claim_talk_display(&self) -> TalkDisplayToken {
+        let id = self
+            .0
+            .next_talk_owner
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut known = self
+            .0
+            .talk
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        known.0 = id;
+        TalkDisplayToken(id)
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn owns_talk_display(&self, owner: TalkDisplayToken) -> bool {
+        self.0
+            .talk
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .0
+            == owner.0
+    }
+
+    /// Runs `action` while holding the Talk display ownership lock ONLY if `owner` is still the
+    /// active display owner, so checking ownership and writing external kiosk state happen in one
+    /// atomic step without racing a newer claim.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn with_talk_owner(&self, owner: TalkDisplayToken, action: impl FnOnce() -> bool) -> bool {
+        let known = self
+            .0
+            .talk
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if known.0 != owner.0 {
+            return false;
+        }
+        action()
+    }
+
+    /// Updates or clears the Talk display ONLY if `owner` is still the active display owner.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn set_talk_for(
+        &self,
+        owner: TalkDisplayToken,
+        talk: Option<crate::local::LockTalk>,
+    ) -> bool {
+        let mut known = self
+            .0
+            .talk
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if known.0 != owner.0 {
+            return false;
+        }
+        let ended = known.1.is_some() && talk.is_none();
+        let changed = known.1 != talk;
+        known.1 = talk;
+        // Update `runtime.talk_in_progress` while still holding `self.0.talk` so concurrent
+        // `set_talk_for` callers serialize strictly and can never invert the flag (`cal1` small #3).
+        {
+            let mut runtime = self.lock_runtime();
+            runtime.talk_in_progress = is_talk_in_progress(known.1.as_ref());
+        }
+        drop(known);
+        if ended {
+            *self
+                .0
+                .last_talk_ended_at
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(std::time::Instant::now());
+        }
+        changed
     }
 
     /// The agent focused on this device's own screen.
@@ -412,14 +512,31 @@ impl LockController {
     /// Returns whether the lock screen has something new to show.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub fn set_talk(&self, talk: Option<crate::local::LockTalk>) -> bool {
+        let owner = self.claim_talk_display();
+        self.set_talk_for(owner, talk)
+    }
+
+    /// Clears a lock-screen Talk card on unlock without stealing `talk_owner` from an active
+    /// `Listening` session (Row 3150: unlocking while listening keeps the session and words alive).
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn clear_talk_on_unlock(&self) {
         let mut known = self
             .0
             .talk
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let ended = known.is_some() && talk.is_none();
-        let changed = *known != talk;
-        *known = talk;
+        if known
+            .1
+            .as_ref()
+            .is_some_and(|talk| talk.state == crate::local::LockTalkState::Listening)
+        {
+            return;
+        }
+        let ended = known.1.take().is_some();
+        {
+            let mut runtime = self.lock_runtime();
+            runtime.talk_in_progress = is_talk_in_progress(known.1.as_ref());
+        }
         drop(known);
         if ended {
             *self
@@ -428,7 +545,6 @@ impl LockController {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = Some(std::time::Instant::now());
         }
-        changed
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -573,7 +689,7 @@ impl LockController {
         drop(guard);
         #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
         if changed && !self.is_locked() {
-            self.set_talk(None);
+            self.clear_talk_on_unlock();
         }
         if changed {
             self.notify_state_change();
@@ -648,6 +764,9 @@ impl LockController {
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub async fn lock_from_auto_timer(&self) -> bool {
+        if self.talk_in_progress() {
+            return false;
+        }
         {
             let mut guard = self.lock_runtime();
             if !guard.unused() || guard.persisted.chariox_locked {
@@ -808,7 +927,7 @@ impl LockController {
                 if changed {
                     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
                     if !shell_locked {
-                        self.set_talk(None);
+                        self.clear_talk_on_unlock();
                     }
                     self.persist().await?;
                     self.notify_state_change();
@@ -892,7 +1011,7 @@ impl LockController {
                 }
                 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
                 if !self.is_locked() {
-                    self.set_talk(None);
+                    self.clear_talk_on_unlock();
                 }
                 self.persist().await?;
                 self.notify_state_change();
@@ -2356,5 +2475,88 @@ mod row_1409_talk_stop_tests {
         assert_eq!(*presses.borrow(), Some(200));
         assert!(lock.clear_talk_press_if(200));
         assert_eq!(*presses.borrow(), None);
+    }
+
+    #[tokio::test]
+    async fn row_3150_auto_lock_never_locks_while_talk_is_listening_or_answering() {
+        let dir = TestTempDir::new("chariox-row3150-no-autolock-talk");
+        let lock = LockController::new(dir.path().join("lock.json"));
+        lock.set_own_screen_for_test();
+        assert!(!lock.is_locked());
+
+        for state in [
+            LockTalkState::Listening,
+            LockTalkState::Understanding,
+            LockTalkState::Thinking,
+            LockTalkState::Answering,
+        ] {
+            lock.set_talk(Some(LockTalk::new(state)));
+            assert!(
+                !lock.lock_from_auto_timer().await,
+                "auto-lock timer must never lock the phone while talk state is {state:?}"
+            );
+            assert!(!lock.is_locked());
+        }
+
+        // Once talk finishes and clears, auto-lock works again as before.
+        lock.set_talk(None);
+        assert!(
+            lock.lock_from_auto_timer().await,
+            "auto-lock must resume once talk has ended"
+        );
+        assert!(lock.is_locked());
+    }
+
+    #[test]
+    fn row_3150_talk_display_token_prevents_other_owner_from_clearing() {
+        let dir = TestTempDir::new("chariox-row3150-talk-owner");
+        let lock = LockController::new(dir.path().join("lock.json"));
+
+        // Owner A ("Hey phone") claims display and shows Listening.
+        let hey_phone_owner = lock.claim_talk_display();
+        assert!(lock.set_talk_for(
+            hey_phone_owner,
+            Some(LockTalk::new(LockTalkState::Listening))
+        ));
+        assert_eq!(lock.talk().map(|t| t.state), Some(LockTalkState::Listening));
+
+        // Owner B (double press) takes over display.
+        let press_owner = lock.claim_talk_display();
+        assert!(!lock.owns_talk_display(hey_phone_owner));
+        assert!(lock.owns_talk_display(press_owner));
+        assert!(lock.set_talk_for(
+            press_owner,
+            Some(LockTalk {
+                words: "Check calendar".to_owned(),
+                ..LockTalk::new(LockTalkState::Listening)
+            })
+        ));
+
+        // Stale clear or overwrite from Owner A ("Hey phone") is a structural no-op.
+        assert!(!lock.set_talk_for(hey_phone_owner, None));
+        assert!(!lock.set_talk_for(hey_phone_owner, Some(LockTalk::new(LockTalkState::Failed))));
+        assert_eq!(
+            lock.talk().as_ref().map(|t| t.words.as_str()),
+            Some("Check calendar")
+        );
+
+        // Only Owner B can clear its own talk.
+        assert!(lock.set_talk_for(press_owner, None));
+        assert!(lock.talk().is_none());
+
+        // Atomic check-and-write under the same lock (`with_talk_owner`, orch21 Point 4):
+        // stale owner's callback never runs; active owner's callback runs while holding the lock.
+        let mut stale_ran = false;
+        assert!(!lock.with_talk_owner(hey_phone_owner, || {
+            stale_ran = true;
+            true
+        }));
+        assert!(!stale_ran);
+        let mut active_ran = false;
+        assert!(lock.with_talk_owner(press_owner, || {
+            active_ran = true;
+            true
+        }));
+        assert!(active_ran);
     }
 }

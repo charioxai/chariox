@@ -2411,6 +2411,15 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
             <span className="prompt-unlocked-talk-status" role="status" data-unlocked-talk-status>
               {stoppingUnlockedTalk ? (unlockedTalk.talk.state === "listening" ? "Understanding…" : "Stopping…") : unlockedTalkLabel(unlockedTalk.talk.state)}
             </span>
+            {unlockedTalk.talk.words?.trim() ? (
+              <span
+                className="prompt-unlocked-talk-words"
+                data-unlocked-talk-words
+                ref={el => { if (el) el.scrollLeft = el.scrollWidth }}
+              >
+                {unlockedTalk.talk.words}
+              </span>
+            ) : null}
             {unlockedTalk.talk.state === "listening" ? <DictationWaveform phase="listening" levels={unlockedTalkWaveLevels} /> : null}
           </div>
         ) : dictationLivePhase ? <DictationWaveform phase={dictationLivePhase} levels={dictation.levels} levelFeed={dictation.levelFeed} /> : null}

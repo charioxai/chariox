@@ -307,7 +307,7 @@ function LockTalkPanel({ talk, time, asked, onPhone, onStop }: {
         <p className="device-lock-talk-words" data-lock-talk-answer aria-live="polite">{notice ? "" : talk.answer}</p>
       </div>
       <small className="device-lock-talk-hint">
-        {answers ? onPhone ? "Press the power button or tap to stop." : "Tap to stop." : !listening ? null : onPhone ? "Tap the microphone when done. Press the power button to cancel." : "Tap the microphone when done."}
+        {answers ? onPhone ? "Press the power button or tap to stop." : "Tap to stop." : !listening ? null : onPhone ? "Press the power button or tap when done." : "Tap the microphone when done."}
       </small>
     </div>
   )
