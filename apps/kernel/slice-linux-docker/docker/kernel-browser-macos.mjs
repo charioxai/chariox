@@ -33,6 +33,7 @@ const DARWIN_USER_TEMP_PATTERN = /^(?:\/private)?\/var\/folders\/[^/]+\/[^/]+\/T
 const CLEANUP_HELPER_FLAG = "--type=code-sign-clone-cleanup";
 const CLEANUP_SUFFIX_PATTERN = /--unique-temp-dir-suffix=([A-Za-z0-9._-]{6})(?:\s|$)/;
 const PS_LINE_PATTERN = /^\s*(\d+)\s+(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})(?:\s+(.*))?$/;
+const SECURITY_AGENT_COMM_PATTERN = /(?:^|\/)SecurityAgent$/;
 
 const DEFAULT_MIN_AGE_MS = 10 * 60_000;
 const LIVE_START_BEFORE_MS = 60_000;
@@ -285,4 +286,32 @@ export async function pruneOrphanedCodeSignClones({
   } finally {
     clearTimeout(timer);
   }
+}
+
+// Row 2647: detect an active macOS Keychain authorization prompt (SecurityAgent) when CDP
+// times out on a live browser, without touching TCC-gated APIs or running on non-macOS hosts.
+export async function isKeychainPromptWaiting({
+  platform = process.platform,
+  environment = process.env,
+  timeoutMs = 1500,
+  runCommand = defaultRunCommand,
+} = {}) {
+  if (platform !== "darwin") return false;
+  const safeTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 5000) : 1500;
+  try {
+    const result = await runCommand("/bin/ps", ["-axo", "comm="], {
+      env: { ...environment, LC_ALL: "C" },
+      timeout: safeTimeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    const stdout = typeof result?.stdout === "string" ? result.stdout : "";
+    return stdout.split(/\r?\n/).some(line => SECURITY_AGENT_COMM_PATTERN.test(line.trim()));
+  } catch {
+    return false;
+  }
+}
+
+export function macosKeychainWaitingMessage(machineName) {
+  const who = typeof machineName === "string" && machineName.trim() ? machineName.trim() : "That Mac";
+  return `${who} is showing a keychain question on its own screen. Answer it there and this page opens by itself.`;
 }

@@ -86,6 +86,7 @@ const causes: ReadonlyMap<string, string> = new Map([
   ["browser_subscription_limit", "too many views are open on this browser"],
   ["browser_action_timeout", "the browser took too long to answer"],
   ["browser_wait_timeout", "the browser took too long to answer"],
+  ["browser_macos_keychain_waiting", "a keychain question is waiting for an answer on the machine's screen"],
   ["display_starting", "the tab strip is still starting"],
   ["band_first_frame_timeout", "the page took too long to paint"],
   ["browser_view_retired", "the page view was closed"],
@@ -165,6 +166,17 @@ function knownCause(reason: string): string | null {
   }
   return null
 }
+
+// Row 2647: on macOS, a waiting SecurityAgent keychain question blocks Chrome's replies until answered on the Mac's own screen.
+const macosKeychainWaitingSuffix = "is showing a keychain question on its own screen. Answer it there and this page opens by itself."
+export const macosKeychainWaitingNotice = (machineName?: string | null): string => {
+  const clean = typeof machineName === "string" ? machineName.trim() : ""
+  return `${clean || "That Mac"} ${macosKeychainWaitingSuffix}`
+}
+export const browserMacosKeychainNotice = (reason: string, machineName?: string | null): string | null =>
+  hostTokens(reason).includes("browser_macos_keychain_waiting") ? macosKeychainWaitingNotice(machineName) : null
+export const isMacosKeychainNotice = (message: string | null | undefined): boolean =>
+  typeof message === "string" && message.endsWith(macosKeychainWaitingSuffix)
 
 // Reasons that stay until someone changes the machine: the first open says them at once instead of waiting for a browser that cannot come.
 export const browserCannotStart = (reason: string): string | null => {
