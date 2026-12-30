@@ -1459,3 +1459,78 @@ async fn row3142_local_dictation_never_prewarms_or_streams_partials_to_openai_wi
 
     let _ = crate::secret::lock_chariox_encrypted_vault(&vault_path);
 }
+
+#[tokio::test]
+async fn row3142_load_resets_unexplicit_remote_service_to_local_and_keeps_explicit_choice() {
+    let spec = || ModelSpec {
+        id: "r3142-load".into(),
+        file_name: "model.bin".into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: 4,
+    };
+    let engine = || {
+        Arc::new(CountingLocalEngine {
+            warm_calls: AtomicUsize::new(0),
+            transcribe_calls: AtomicUsize::new(0),
+        })
+    };
+
+    // 1. service=openai with service_explicit=false and a ready local model resets to Local (configured=true).
+    let dir_false = TestTempDir::new("chariox-r3142-load-false");
+    std::fs::write(spec().path(dir_false.path()), b"tiny").unwrap();
+    std::fs::write(
+        dir_false.path().join("settings.json"),
+        r#"{"configured":true,"service":"openai","service_explicit":false,"recognition":{}}"#,
+    )
+    .unwrap();
+    let svc_false = DictationService::with_parts(dir_false.path().to_path_buf(), spec(), engine());
+    let status_false = svc_false.status(OWNER);
+    assert_eq!(status_false.service, DictationProvider::Local);
+    assert!(status_false.configured);
+    assert_eq!(status_false.model, DictationModelState::Ready);
+
+    // 2. service=openai with service_explicit missing and NO local model resets to Local (configured=false,
+    //    so the page offers the local model as today; never a silent way to a service).
+    let dir_missing = TestTempDir::new("chariox-r3142-load-missing");
+    std::fs::write(
+        dir_missing.path().join("settings.json"),
+        r#"{"configured":true,"service":"openai","recognition":{}}"#,
+    )
+    .unwrap();
+    let svc_missing =
+        DictationService::with_parts(dir_missing.path().to_path_buf(), spec(), engine());
+    let status_missing = svc_missing.status(OWNER);
+    assert_eq!(status_missing.service, DictationProvider::Local);
+    assert!(!status_missing.configured);
+    assert_eq!(status_missing.model, DictationModelState::NotDownloaded);
+
+    // 3. service=openai with service_explicit=true (chosen by the person) stays OpenAI on load.
+    let dir_true = TestTempDir::new("chariox-r3142-load-true");
+    std::fs::write(
+        dir_true.path().join("settings.json"),
+        r#"{"configured":true,"service":"openai","service_explicit":true,"recognition":{}}"#,
+    )
+    .unwrap();
+    let svc_true = DictationService::with_parts(dir_true.path().to_path_buf(), spec(), engine());
+    let status_true = svc_true.status(OWNER);
+    assert_eq!(status_true.service, DictationProvider::Openai);
+    assert!(status_true.configured);
+
+    // 4. Choosing OpenAI via SetService persists service_explicit=true and survives restart.
+    let dir_set = TestTempDir::new("chariox-r3142-load-set");
+    let svc_set = DictationService::with_parts(dir_set.path().to_path_buf(), spec(), engine());
+    svc_set
+        .handle(
+            OWNER,
+            DictationCommand::SetService {
+                service: DictationProvider::Openai,
+            },
+        )
+        .await
+        .unwrap();
+    let svc_reloaded = DictationService::with_parts(dir_set.path().to_path_buf(), spec(), engine());
+    let status_reloaded = svc_reloaded.status(OWNER);
+    assert_eq!(status_reloaded.service, DictationProvider::Openai);
+    assert!(status_reloaded.configured);
+}
