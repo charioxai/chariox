@@ -45,8 +45,13 @@ test("phone Start drawer, Apps search, Desk Overview, New Room, and Machine Choo
   )
   assert.match(
     phoneWorkSheetStyles,
-    /\[data-phone-sheet\] \.nav-row-trailing-action \{[^}]*min-width: var\(--touch-target\);[^}]*min-height: var\(--touch-target\)/,
-    "Phone sheet trailing icon actions (e.g. Edit machine name) use var(--touch-target)",
+    /\.new-room-popup\[data-phone-sheet\] \.new-room-retry \{[^}]*min-height: var\(--touch-target\);[^}]*min-width: var\(--touch-target\)/,
+    "Phone New Room Accounts/Retry action uses var(--touch-target)",
+  )
+  assert.match(
+    phoneWorkSheetStyles,
+    /\.terminal-os \.nav-row-trailing-action \{[^}]*min-width: var\(--touch-target\);[^}]*min-height: var\(--touch-target\)/,
+    "Phone trailing icon actions (Settings -> Accounts options, Machine Chooser Edit name) use var(--touch-target) across <=700px",
   )
 })
 
@@ -55,4 +60,17 @@ test("Settings device-settings chunk caches at module level so About/Wi-Fi/Mobil
   const loaded = deviceSettingsChunk.state()
   assert.equal(typeof loaded, "object", "deviceSettingsChunk must stay synchronously available as a module once preloaded")
   assert.ok(loaded && typeof loaded === "object" && "DeviceSettingsPage" in loaded, "cached deviceSettingsChunk must expose DeviceSettingsPage")
+})
+
+test("Settings preloads settings-pages and lazy sub-pages (Notifications, Lock screen, Slices) so phone & desktop taps have zero blank pane", async () => {
+  const { readFileSync } = await import("node:fs")
+  const winSrc = readFileSync(new URL("../../src/terminal-os/settings-window.tsx", import.meta.url), "utf8")
+  const pagesSrc = readFileSync(new URL("../../src/terminal-os/settings-pages.tsx", import.meta.url), "utf8")
+  const accountsSrc = readFileSync(new URL("../../src/terminal-os/settings-accounts.tsx", import.meta.url), "utf8")
+  assert.match(winSrc, /loadSettingsPages\(\)/, "SettingsWindow preloads settings-pages on mount")
+  assert.match(pagesSrc, /export function preloadSettingsSubPages/, "settings-pages exposes preloadSettingsSubPages")
+  assert.match(pagesSrc, /lockSettingsSurface\.load\(\)/, "preloadSettingsSubPages warms Lock screen chunk")
+  assert.match(pagesSrc, /notificationsSettingsSurface\.load\(\)/, "preloadSettingsSubPages warms Notifications chunk")
+  assert.match(pagesSrc, /loadSlicesWindow\(\)/, "preloadSettingsSubPages warms Slices chunk")
+  assert.match(accountsSrc, /useAtomicReady\(!waiting, kernel\.id\)/, "Settings Accounts holds empty provider headers behind useAtomicReady")
 })
