@@ -1178,7 +1178,8 @@ test("Rows 2314 + 2973: managed release build embeds CHARIOX_RELEASE_VERSION in 
   assert.ok(buildLine, trace.join("\n"))
   assert.match(buildLine, /--build-arg CHARIOX_RELEASE_VERSION=0\.1\.3\b/)
   const attestation = JSON.parse(await readFile(join(okFixture.output, "build-attestation.json"), "utf8"))
-  assert.equal(attestation.releaseVersion, "0.1.3")
+  // The kernel and verify-rootfs read exactly these fields and refuse any other.
+  assert.deepEqual(Object.keys(attestation), ["schemaVersion", "sourceCommit", "sourceTree", "target", "artifacts"])
 
   for (const [scenario, pattern] of [
     ["kernel-version-missing", /unexpected file set/],

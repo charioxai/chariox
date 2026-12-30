@@ -992,7 +992,6 @@ export async function runManagedKernelReleaseBuild(options, {
       sourceCommit: commit,
       sourceTree: tree,
       target: options.target,
-      releaseVersion: kernelReleaseVersion,
       artifacts: [
         { name: "chariox-kernel", sha256: await sha256File(join(pending, "chariox-kernel")) },
         { name: "chariox-managed-bootstrap", sha256: await sha256File(join(pending, "chariox-managed-bootstrap")) },
