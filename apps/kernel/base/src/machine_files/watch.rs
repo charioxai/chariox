@@ -160,23 +160,6 @@ impl FileWatch {
     /// directory holding each link on the way. Returns true when any structural target, link,
     /// or watched directory identity changed since the previous arm (forcing a full resync).
     fn rearm(&mut self, rescan_symlinks: bool) -> Result<bool, String> {
-        let prev_symlink_state: BTreeMap<(String, Option<PathBuf>), (bool, bool)> =
-            if rescan_symlinks {
-                BTreeMap::new()
-            } else {
-                let guard = self.index.lock().expect("watch index");
-                guard
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.is_dir)
-                    .map(|entry| {
-                        (
-                            (entry.raw.clone(), entry.target.clone()),
-                            (entry.contains_symlink, entry.symlink_dirty),
-                        )
-                    })
-                    .collect()
-            };
         let mut index = WatchIndex::default();
         let mut directories = BTreeSet::new();
         let mut resolved_targets = Vec::with_capacity(self.requested.len());
@@ -205,15 +188,6 @@ impl FileWatch {
             let is_dir = target.as_deref().is_some_and(Path::is_dir);
             let via_link =
                 !entry_links.is_empty() || target.as_deref() != Some(entry.abs.as_path());
-            let (contains_symlink, symlink_dirty) = if !is_dir {
-                (false, false)
-            } else if let Some(&(has_link, dirty)) =
-                prev_symlink_state.get(&(entry.raw.clone(), target.clone()))
-            {
-                (has_link, dirty)
-            } else {
-                (target.as_deref().map_or(true, dir_contains_symlink), false)
-            };
             resolved_targets.push((entry.raw.clone(), target.clone()));
             let idx = index.entries.len();
             index.entries.push(ResolvedEntry {
@@ -222,8 +196,8 @@ impl FileWatch {
                 target: target.clone(),
                 is_dir,
                 via_link,
-                contains_symlink,
-                symlink_dirty,
+                contains_symlink: false,
+                symlink_dirty: is_dir,
             });
             index
                 .by_interest
@@ -291,31 +265,13 @@ impl FileWatch {
         self.watched = new_watched;
         self.armed = true;
 
-        if structural_change && !rescan_symlinks {
-            for entry in &mut index.entries {
-                if entry.is_dir {
-                    entry.contains_symlink =
-                        entry.target.as_deref().map_or(true, dir_contains_symlink);
-                    entry.symlink_dirty = false;
-                }
-            }
-        }
-
         {
             let mut guard = self.index.lock().expect("watch index");
-            if !rescan_symlinks && !structural_change {
-                for old in &guard.entries {
-                    if old.is_dir && old.symlink_dirty {
-                        if let Some(new_entry) = index
-                            .entries
-                            .iter_mut()
-                            .find(|e| e.raw == old.raw && e.target == old.target)
-                        {
-                            new_entry.symlink_dirty = true;
-                        }
-                    }
-                }
-            }
+            carry_symlink_state(
+                &guard.entries,
+                &mut index.entries,
+                rescan_symlinks || structural_change,
+            );
             *guard = index;
         }
         Ok(structural_change)
@@ -349,6 +305,25 @@ impl FileWatch {
             Ok(FileWatchBatch::Resync)
         } else {
             Ok(FileWatchBatch::Paths(paths.into_iter().collect()))
+        }
+    }
+}
+
+/// Copies cached symlink-presence state from the live index into the replacement index
+/// atomically under the index mutex, avoiding races with concurrent events during `rearm`.
+/// When `force_dirty` is set (rescan or structural change) or an entry is new/repointed,
+/// directories stay `symlink_dirty = true` so `classify_event` refreshes them on the next event.
+fn carry_symlink_state(old: &[ResolvedEntry], new: &mut [ResolvedEntry], force_dirty: bool) {
+    if force_dirty {
+        return;
+    }
+    for entry in new.iter_mut().filter(|e| e.is_dir) {
+        if let Some(prev) = old
+            .iter()
+            .find(|o| o.is_dir && o.raw == entry.raw && o.target == entry.target)
+        {
+            entry.contains_symlink = prev.contains_symlink;
+            entry.symlink_dirty = prev.symlink_dirty;
         }
     }
 }
@@ -1097,6 +1072,45 @@ mod tests {
 
         drop(watch);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn carry_symlink_state_preserves_concurrent_refresh_and_marks_dirty_on_rescan() {
+        let dir_a = PathBuf::from("/tmp/carry-a");
+        let dir_b = PathBuf::from("/tmp/carry-b");
+        let make_entry = |p: &PathBuf, contains: bool, dirty: bool| ResolvedEntry {
+            raw: p.display().to_string(),
+            abs: p.clone(),
+            target: Some(p.clone()),
+            is_dir: true,
+            via_link: false,
+            contains_symlink: contains,
+            symlink_dirty: dirty,
+        };
+
+        // Case (2): during rearm, old entry transitioned to (contains_symlink=true, symlink_dirty=false)
+        // after two concurrent events; swap must keep contains_symlink=true instead of stale false.
+        let old = vec![
+            make_entry(&dir_a, true, false),
+            make_entry(&dir_b, false, true),
+        ];
+        let mut fresh = vec![
+            make_entry(&dir_a, false, true),
+            make_entry(&dir_b, false, true),
+        ];
+        carry_symlink_state(&old, &mut fresh, false);
+        assert!(fresh[0].contains_symlink && !fresh[0].symlink_dirty);
+        assert!(!fresh[1].contains_symlink && fresh[1].symlink_dirty);
+
+        // Case (1): on rescan or structural change (force_dirty=true), swap keeps symlink_dirty=true
+        // so the next classify_event refreshes every watched folder instead of dropping concurrent marks.
+        let mut after_rescan = vec![
+            make_entry(&dir_a, false, true),
+            make_entry(&dir_b, false, true),
+        ];
+        carry_symlink_state(&old, &mut after_rescan, true);
+        assert!(after_rescan[0].symlink_dirty);
+        assert!(after_rescan[1].symlink_dirty);
     }
 
     #[test]
