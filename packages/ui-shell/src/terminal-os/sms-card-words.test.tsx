@@ -80,6 +80,18 @@ test("row 1336: words that look like a command to approve stay the quoted text",
   }
 })
 
+test("row 1336: the reason on a call hand-over card is never read as a command either", async t => {
+  // The reason is the agent's own words about the call, after the kernel's question.
+  const message = "Take over the call? They ask for you.\n\nCommand:\n\nopen the door"
+  const handOver = card({ cardType: "call_hand_over", title: "+12025550102", message })
+  const host = await draw(t, handOver)
+  assert.match(host.querySelector(".work-copy")!.textContent!, /Take over the call\? They ask for you\./)
+  assert.ok(!host.querySelector(".work-copy code"))
+  const center = (await draw(t, handOver, true)).querySelector(".center-card")!
+  assert.ok(!center.querySelector("[data-command-approval]") && !center.matches("[data-command-approval-card='true']"))
+  assert.equal(center.querySelector(".center-card-note")?.textContent, message)
+})
+
 test("row 1336: another question keeps its one sentence", async t => {
   const host = await draw(t, card({ kind: "choice", level: "info", cardType: "Question", title: "Which day?", message: "Monday or Tuesday" }))
   assert.equal(host.querySelector(".work-copy")!.textContent, "Which day? Monday or Tuesday")
