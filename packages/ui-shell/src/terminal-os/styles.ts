@@ -184,7 +184,7 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os [data-interaction-detail] .card-quote { margin-bottom: var(--density-gap); }
 /* A long message is read whole by scrolling the cards; the buttons stay in view. */
 .terminal-os .agent-work-item[data-card-quote] { overflow: clip; }
-.terminal-os .agent-work-item[data-card-quote] > .work-actions { position: sticky; bottom: 0; z-index: 2; background: inherit; }
+.terminal-os .agent-work-item[data-card-quote] > .work-actions { position: sticky; bottom: 0; z-index: 2; background: linear-gradient(color-mix(in srgb, var(--accent) 5%, var(--panel)), color-mix(in srgb, var(--accent) 5%, var(--panel))) var(--paper); }
 @media (max-width: 680px) { .terminal-os [data-interaction-detail] .interaction-message { margin: 0; padding: calc(var(--density-gap) * 1.5); max-height: 28vh; } .terminal-os [data-interaction-detail] .work-editor-field { margin-bottom: 0; } }
 .terminal-os .work-editor-field select { width: 100%; height: calc(var(--density-row) + var(--density-gap)); border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); border-radius: var(--density-radius); padding: var(--density-pad-block) calc(var(--density-gap) * 3) var(--density-pad-block) var(--density-pad-inline); background: var(--panel); color: var(--ink); font: inherit; }
 .terminal-os .work-editor-field select:focus-visible { border-color: var(--accent); outline: calc(var(--density-pad-block) / 2) solid var(--accent); outline-offset: calc(var(--density-pad-block) / -4); }
