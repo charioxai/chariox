@@ -32,7 +32,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   }
   .terminal-os .phone-status-bar path { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
   .terminal-os .phone-vault-request { display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: var(--density-pad-block) var(--density-pad-inline); background: var(--chrome); color: var(--ink); }
-  .terminal-os .phone-vault-request button.button-inverted { min-height: var(--touch-target); flex: none; }
+  .terminal-os .phone-vault-request button.button-inverted, .terminal-os .chunk-load-failed button.button-inverted { min-height: var(--touch-target); flex: none; }
   /* Make the area below the bar the containing block for fixed panels, menus and their sticky controls. */
   .terminal-os[data-phone-status-bar="true"] > .shell,
   .terminal-os > .phone-status-bar + .shell { contain: layout; flex: 1; min-height: 0; height: auto; }

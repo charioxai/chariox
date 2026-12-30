@@ -9,6 +9,7 @@ import { Icon } from "./icon.js"
 import { phoneFloatingStyles } from "./phone-floating-styles.js"
 import { followPromptBar } from "./phone-prompt-space.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
+import { WindowErrorBoundary, WindowSlot, WindowTeardownGuard, useWindowEventGuard } from "./window-error-boundary.js"
 
 warmHeadStyle("phone-floating", phoneFloatingStyles)
 
@@ -72,7 +73,9 @@ const PhoneFloatingWindow = memo(function PhoneFloatingWindow({ name, storage, c
   const [mode, setMode] = useState<FloatingMode>("mini")
   const tab = mode !== "mini" && mode !== "full"
   const full = mode === "full"
+  const windowKindName = name === "assistant" ? "Assistant" : "This window"
   const panel = useRef<HTMLElement>(null)
+  useWindowEventGuard(panel)
   const drag = useRef<{ id: number; x: number; y: number; t: number } | null>(null)
   const moved = useRef(false)
   const reveal = useRef(openSequence)
@@ -198,9 +201,9 @@ const PhoneFloatingWindow = memo(function PhoneFloatingWindow({ name, storage, c
           </ToolbarButton>
         </>}
       </header>
-      <div className={"floating-content " + contentClassName} key={contentKey} data-pane-size={mode === "mini" ? "mini" : undefined} hidden={tab}>{children(!tab)}</div>
+      <WindowErrorBoundary name={windowKindName} className={"floating-content " + contentClassName} key={contentKey} data-pane-size={mode === "mini" ? "mini" : undefined} hidden={tab} render={() => children(!tab)} />
     </section>
-    {aside?.(controls)}
+    {aside ? <WindowTeardownGuard name={windowKindName} resetKey={innerOpen}><WindowSlot render={() => aside(controls)} /></WindowTeardownGuard> : null}
   </>
 })
 

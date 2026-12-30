@@ -7,6 +7,7 @@ import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Icon } from "./icon.js"
 import { phoneAssistantStyles } from "./phone-assistant-styles.js"
 import PhoneFloatingWindow, { type FloatingControls } from "./phone-floating-window.js"
+import { WindowTeardownGuard } from "./window-error-boundary.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
@@ -74,7 +75,7 @@ const PhoneAssistantWindow = memo(function PhoneAssistantWindow({ assistants, se
     ensureHeadStyle(switchButton.current?.ownerDocument, "phone-assistant", phoneAssistantStyles)
   }, [present])
 
-  if (!assistant) return null
+  if (!assistant) return <WindowTeardownGuard name="Assistant" resetKey={openSequence} />
 
   const label = assistant.name + ", " + stateLabel[assistant.status]
   const switcher = ({ tab, full, setMode, setDock }: FloatingControls) => {
@@ -99,15 +100,17 @@ const PhoneAssistantWindow = memo(function PhoneAssistantWindow({ assistants, se
   }
 
   return (
-    <PhoneFloatingWindow name="assistant" storage={storage} className="phone-assistant" label={label} openSequence={openSequence} parkSequence={parkSequence} onClose={onClose}
-      labels={{ close: "Close assistant", maximize: "Maximize assistant", shrink: "Shrink assistant", show: "Show assistant" }}
-      title={switcher}
-      aside={({ full, dock }) => anchor && <SwitchMenu anchor={anchor} hide={hideMenu} opensUp={!full && dock === "bottom"}
-        assistants={assistants} selectedId={selectedId} onSelect={onSelect} />}
-      dismissInner={() => { if (!anchor) return false; hideMenu(); return true }} innerOpen={!!anchor}
-      contentClassName="assistant-thread" contentKey={selectedId}>
-      {children}
-    </PhoneFloatingWindow>
+    <WindowTeardownGuard name="Assistant" resetKey={openSequence}>
+      <PhoneFloatingWindow name="assistant" storage={storage} className="phone-assistant" label={label} openSequence={openSequence} parkSequence={parkSequence} onClose={onClose}
+        labels={{ close: "Close assistant", maximize: "Maximize assistant", shrink: "Shrink assistant", show: "Show assistant" }}
+        title={switcher}
+        aside={({ full, dock }) => anchor && <SwitchMenu anchor={anchor} hide={hideMenu} opensUp={!full && dock === "bottom"}
+          assistants={assistants} selectedId={selectedId} onSelect={onSelect} />}
+        dismissInner={() => { if (!anchor) return false; hideMenu(); return true }} innerOpen={!!anchor}
+        contentClassName="assistant-thread" contentKey={selectedId}>
+        {children}
+      </PhoneFloatingWindow>
+    </WindowTeardownGuard>
   )
 })
 
