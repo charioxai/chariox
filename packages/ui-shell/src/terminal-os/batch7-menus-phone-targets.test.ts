@@ -14,8 +14,8 @@ test("phone Notification Source search and Agent Trigger fields meet 44px touch 
   )
   assert.match(
     notificationMenuStyles,
-    /@media \(max-width: 700px\)\s*\{[\s\S]*\.agent-trigger-menu\s+:is\(input:not\(\[type=checkbox\]\),\s*select,\s*summary,\s*button\)\s*\{[^}]*min-height:\s*var\(--touch-target\);/,
-    "Agent trigger inputs, selects, summary, and buttons must reach var(--touch-target) on phone",
+    /@media \(max-width: 700px\)\s*\{[\s\S]*\.agent-trigger-menu\s+:is\(input:not\(\[type=checkbox\]\),\s*select,\s*summary,\s*button\),\s*\.terminal-os\s+\.agent-trigger-menu\s+\.ui-input\.ui-input\.ui-input\s*\{[^}]*height:\s*auto;\s*min-height:\s*var\(--touch-target\);/,
+    "Agent trigger inputs (including .ui-input.ui-input.ui-input), selects, summary, and buttons must reach var(--touch-target) on phone",
   )
 })
 
