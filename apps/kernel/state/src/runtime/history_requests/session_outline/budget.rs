@@ -26,9 +26,6 @@ pub const OUTLINE_REPLY_BUDGET_BYTES: usize = 768 * 1024;
 /// (which bundles `attachment`, `state`, and `history` in one reply).
 pub const ATTACH_VIEW_REPLY_BUDGET_BYTES: usize = 900 * 1024;
 
-/// Per-agent floor when sharing a multi-agent outline budget across split turns.
-const MIN_SPLIT_AGENT_TARGET_BYTES: usize = 16 * 1024;
-
 /// Maximum summary length retained when a single blob still exceeds the turn budget
 /// after stripping its preview.
 const COMPACT_FALLBACK_SUMMARY_CHARS: usize = 256;
@@ -145,21 +142,22 @@ pub fn fit_outline_to_budget(
     // Pass 2a: on live refreshes, trim each oversized agent's joining turn (`turns[0]`) down to
     // its newest tail while keeping the live newest turn (`turns[1]`) intact.
     if preserve_joining_turn {
-        split_oversized_turns_at_len(agents, notices, budget_bytes, 2)?;
-        if outline_response_byte_len(agents, notices)? <= budget_bytes {
-            return Ok(true);
-        }
-        // Pass 2b: only if even minimal joining-turn tails still exceed the budget (i.e. the
-        // newest turn itself exceeds the ceiling) drop the joining turn so Pass 2 can split it.
-        drop_oldest_turns_down_to(agents, notices, budget_bytes, preferred_agent_id, 1)?;
+        split_oversized_turns(agents, notices, budget_bytes, SplitMode::JoiningTurnOnly)?;
         if outline_response_byte_len(agents, notices)? <= budget_bytes {
             return Ok(true);
         }
     }
 
-    // Pass 2: split any single turn that still pushes the reply over budget into its
-    // newest piece, setting an intra-turn `next_cursor` so `pageOlder` fetches the rest.
-    split_oversized_turns_at_len(agents, notices, budget_bytes, 1)?;
+    // Pass 2b / Pass 2: shrink one largest splittable agent at a time. When a 2-turn live-refresh
+    // agent is still the largest over-budget agent, trim its joining turn first if possible, else
+    // drop ONLY that agent's joining turn and immediately split its newest turn before touching
+    // any smaller agent.
+    split_oversized_turns(
+        agents,
+        notices,
+        budget_bytes,
+        SplitMode::AllowDropJoiningAndSplit,
+    )?;
 
     // Pass 3: extreme tight-budget fallback (e.g. `AttachSessionView` when `SessionState`
     // alone consumes almost the entire ceiling). Clear room notices first, then omit
@@ -240,36 +238,93 @@ fn drop_oldest_turns_down_to(
         let Some((index, _, _)) = best else {
             return Ok(());
         };
-        let agent = &mut agents[index];
-        agent.turns.remove(0);
-        let oldest_prompt_seq = agent.turns[0].user_prompt.entry_index as u64;
-        agent.next_cursor = Some(SessionHistoryOutlineCursor {
-            before_sequence: oldest_prompt_seq,
-        });
-        agent.notices.clear();
-        agent.delta_cursor = None;
-        agent.turn_deltas = None;
+        drop_oldest_turn(&mut agents[index]);
     }
 }
 
-fn split_oversized_turns_at_len(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitMode {
+    JoiningTurnOnly,
+    AllowDropJoiningAndSplit,
+}
+
+fn drop_oldest_turn(agent: &mut SessionHistoryOutlineAgent) {
+    agent.turns.remove(0);
+    let oldest_prompt_seq = agent.turns[0].user_prompt.entry_index as u64;
+    agent.next_cursor = Some(SessionHistoryOutlineCursor {
+        before_sequence: oldest_prompt_seq,
+    });
+    agent.notices.clear();
+    agent.delta_cursor = None;
+    agent.turn_deltas = None;
+}
+
+fn water_filled_fair_share(
+    budget_bytes: usize,
+    envelope_bytes: usize,
+    agent_sizes: &[usize],
+    fixed_indices: &BTreeSet<usize>,
+) -> usize {
+    let mut fixed_bytes = envelope_bytes;
+    let mut active: Vec<usize> = Vec::with_capacity(agent_sizes.len());
+    for (index, &size) in agent_sizes.iter().enumerate() {
+        if fixed_indices.contains(&index) {
+            fixed_bytes = fixed_bytes.saturating_add(size);
+        } else {
+            active.push(size);
+        }
+    }
+    loop {
+        if active.is_empty() {
+            return 0;
+        }
+        let share = budget_bytes.saturating_sub(fixed_bytes) / active.len();
+        let mut next_active = Vec::with_capacity(active.len());
+        let mut absorbed = false;
+        for size in active {
+            if size <= share {
+                fixed_bytes = fixed_bytes.saturating_add(size);
+                absorbed = true;
+            } else {
+                next_active.push(size);
+            }
+        }
+        active = next_active;
+        if !absorbed {
+            return share;
+        }
+    }
+}
+
+fn split_oversized_turns(
     agents: &mut [SessionHistoryOutlineAgent],
     notices: &[SessionHistoryPageEntry],
     budget_bytes: usize,
-    required_turn_len: usize,
+    mode: SplitMode,
 ) -> Result<(), DaemonError> {
     let mut unsplittable = BTreeSet::new();
+    let empty_fixed = BTreeSet::new();
     loop {
         let total_bytes = outline_response_byte_len(agents, notices)?;
         if total_bytes <= budget_bytes {
             return Ok(());
         }
+        let mut agent_sizes = Vec::with_capacity(agents.len());
+        let mut sum_agent_bytes = 0usize;
         let mut best: Option<(usize, usize)> = None;
         for (index, agent) in agents.iter().enumerate() {
-            if agent.turns.len() != required_turn_len || unsplittable.contains(&index) {
+            let bytes = json_byte_len(agent)?;
+            agent_sizes.push(bytes);
+            sum_agent_bytes = sum_agent_bytes.saturating_add(bytes);
+            let eligible = match mode {
+                SplitMode::JoiningTurnOnly => agent.turns.len() == 2,
+                SplitMode::AllowDropJoiningAndSplit => {
+                    agent.turns.len() == 1 || agent.turns.len() == 2
+                }
+            };
+            if !eligible || unsplittable.contains(&index) {
                 continue;
             }
-            let bytes = json_byte_len(agent)?;
             if best.is_none_or(|(_, best_bytes)| bytes > best_bytes) {
                 best = Some((index, bytes));
             }
@@ -277,16 +332,43 @@ fn split_oversized_turns_at_len(
         let Some((index, agent_bytes)) = best else {
             return Ok(());
         };
+        let envelope_bytes = total_bytes.saturating_sub(sum_agent_bytes);
         let other_bytes = total_bytes.saturating_sub(agent_bytes);
-        let fair_share = (budget_bytes / agents.len().max(1))
-            .max(MIN_SPLIT_AGENT_TARGET_BYTES)
-            .min(budget_bytes);
+        // In JoiningTurnOnly, agents skipped because their newest turn alone is oversized will
+        // still be split in AllowDropJoiningAndSplit, so do not treat them as fixed costs here.
+        let fair_share = match mode {
+            SplitMode::JoiningTurnOnly => {
+                water_filled_fair_share(budget_bytes, envelope_bytes, &agent_sizes, &empty_fixed)
+            }
+            SplitMode::AllowDropJoiningAndSplit => {
+                let mut fixed = unsplittable.clone();
+                for (i, agent) in agents.iter().enumerate() {
+                    if agent.turns.is_empty() || agent.turns.len() > 2 {
+                        fixed.insert(i);
+                    }
+                }
+                water_filled_fair_share(budget_bytes, envelope_bytes, &agent_sizes, &fixed)
+            }
+        };
         let target_bytes = if other_bytes >= budget_bytes {
             fair_share
         } else {
             budget_bytes.saturating_sub(other_bytes)
         };
-        let shrunk = split_oldest_turn_to_budget(&mut agents[index], target_bytes)?;
+        let agent = &mut agents[index];
+        let shrunk = match mode {
+            SplitMode::JoiningTurnOnly => split_oldest_turn_to_budget(agent, target_bytes)?,
+            SplitMode::AllowDropJoiningAndSplit => {
+                let before = json_byte_len(agent)?;
+                let mut changed = split_oldest_turn_to_budget(agent, target_bytes)?;
+                if agent.turns.len() == 2 && json_byte_len(agent)? > target_bytes {
+                    drop_oldest_turn(agent);
+                    split_oldest_turn_to_budget(agent, target_bytes)?;
+                    changed = true;
+                }
+                changed && json_byte_len(agent)? < before
+            }
+        };
         if !shrunk {
             unsplittable.insert(index);
         }

@@ -853,3 +853,102 @@ async fn row3127_live_refresh_multi_agent_medium_long_turns_keep_joining_turn_fo
         );
     }
 }
+
+/// Reading of row 3127: `busy` agents hold a newest turn of `steps` tool calls after a small one;
+/// agent-next has a finished turn of 300 calls and has just been sent its next prompt.
+async fn l22p2_joining_turn_of_next_agent(label: &str, busy: usize, steps: usize) -> Vec<String> {
+    let (_dir, store) = temp_store(label);
+    let padding = "m".repeat(420);
+    let mut seq = 1u64;
+    let mut ids = Vec::new();
+    let mut turn = |agent: &str, name: &str, steps: usize| {
+        let id = format!("{agent}-{name}");
+        let mut batch = vec![prompt_event(agent, &id, seq, name)];
+        seq += 1;
+        for step in 0..steps {
+            batch.push(tool_event(
+                agent,
+                &id,
+                seq,
+                &format!("{id}-{step:04}"),
+                "completed",
+                &padding,
+            ));
+            seq += 1;
+        }
+        batch.push(output_event(agent, &id, seq, &format!("{id}-end"), "ok"));
+        seq += 1;
+        store.append_many(&batch).expect("append turn");
+    };
+    for index in 0..busy {
+        let agent = format!("agent-{index:02}");
+        turn(&agent, "before", 1);
+        turn(&agent, "running", steps);
+        ids.push(agent);
+    }
+    turn("agent-next", "finished", 300);
+    turn("agent-next", "next", 0);
+    ids.push("agent-next".to_string());
+    let response = execute_session_history_outline_request(
+        store.clone(),
+        GetSessionHistoryOutlineRequest {
+            session_id: "session-1".to_string(),
+            agent_ids: Some(ids),
+            latest_prompt_count: Some(2),
+            cursor: None,
+            after_sequence: Some(BTreeMap::new()),
+            include_prefetched_content: true,
+        },
+    )
+    .await
+    .expect("refresh succeeds");
+    let bytes = serialized_len(&response);
+    println!("{label}: {bytes} bytes");
+    assert!(
+        bytes <= RELAY_CEILING_BYTES,
+        "{label}: reply {bytes} B exceeded relay ceiling {RELAY_CEILING_BYTES}"
+    );
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = response else {
+        panic!("expected outline");
+    };
+    agents
+        .iter()
+        .find(|agent| agent.agent_id == "agent-next")
+        .expect("agent-next")
+        .turns
+        .iter()
+        .map(|turn| turn.turn_id.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn l22p2_next_prompt_beside_one_very_long_running_turn_keeps_joining_turn() {
+    assert_eq!(
+        l22p2_joining_turn_of_next_agent("l22p2-one", 1, 1_400).await,
+        ["agent-next-finished", "agent-next-next"]
+    );
+}
+
+#[tokio::test]
+async fn l22p2_next_prompt_in_a_room_of_forty_agents_keeps_joining_turn() {
+    assert_eq!(
+        l22p2_joining_turn_of_next_agent("l22p2-forty", 40, 45).await,
+        ["agent-next-finished", "agent-next-next"]
+    );
+}
+
+#[tokio::test]
+async fn l22p2_control_two_small_agents_keep_joining_turn() {
+    assert_eq!(
+        l22p2_joining_turn_of_next_agent("l22p2-control", 2, 45).await,
+        ["agent-next-finished", "agent-next-next"]
+    );
+}
+
+#[tokio::test]
+async fn row3127_next_prompt_in_a_room_of_sixty_agents_keeps_joining_turn_under_budget() {
+    assert_eq!(
+        l22p2_joining_turn_of_next_agent("r3127-sixty", 60, 45).await,
+        ["agent-next-finished", "agent-next-next"]
+    );
+}
