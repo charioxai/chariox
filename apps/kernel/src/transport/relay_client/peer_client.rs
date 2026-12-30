@@ -285,7 +285,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
     state: &Arc<RwLock<RelayClientState>>,
     target: ClientTarget,
     target_public_key: &str,
-    mut request: RelayPeerRequest,
+    request: RelayPeerRequest,
     response_timeout: impl Into<Option<Duration>> + Send,
     authorize: impl Fn() -> Result<(), DaemonError> + Send + Sync,
 ) -> Result<RelayPeerResponseWaiter, DaemonError> {
@@ -310,6 +310,55 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
             message: "peer target must include daemon id or alias".into(),
         });
     };
+    if request.has_app_confirmation_time_ranges() {
+        let known_peer_protocol = state
+            .read()
+            .await
+            .peer_protocol_version(&expected_kernel_id);
+        if known_peer_protocol.is_none() && state.read().await.outgoing_tx.is_some() {
+            let probe = RelayPeerRequest::Ping {
+                value: format!("peer-ver:{:016x}", rand::random::<u64>()),
+            };
+            if let Ok(waiter) = enqueue_peer_request_to_resolved_kernel_via_relay_authorized(
+                config,
+                state,
+                target.clone(),
+                expected_kernel_id.clone(),
+                target_public_key,
+                probe,
+                Some(Duration::from_secs(5)),
+                &authorize,
+            )
+            .await
+            {
+                let _ = waiter.await_response().await;
+            }
+        }
+    }
+    enqueue_peer_request_to_resolved_kernel_via_relay_authorized(
+        config,
+        state,
+        target,
+        expected_kernel_id,
+        target_public_key,
+        request,
+        response_timeout,
+        &authorize,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enqueue_peer_request_to_resolved_kernel_via_relay_authorized(
+    config: &crate::config::DaemonConfig,
+    state: &Arc<RwLock<RelayClientState>>,
+    target: ClientTarget,
+    expected_kernel_id: String,
+    target_public_key: &str,
+    mut request: RelayPeerRequest,
+    response_timeout: Option<Duration>,
+    authorize: &(dyn Fn() -> Result<(), DaemonError> + Send + Sync),
+) -> Result<RelayPeerResponseWaiter, DaemonError> {
     let cleanup_resource =
         cleanup_request_resource(&request).map(|(code, id)| (code, id.to_string()));
     let expected_public_key = target_public_key.to_string();
@@ -344,6 +393,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
         authorize()?;
         // Sealed only now, so waiting for the state is charged to a forwarded decision.
         request.rebase_decision_budget();
+        request.prepare_for_peer_protocol(guard.peer_protocol_version(&expected_kernel_id));
         let plaintext =
             crate::transport::relay_peer::seal_peer_plaintext(&request).map_err(|error| {
                 DaemonError::LocalTransport {
@@ -682,6 +732,12 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
             &decrypted.plaintext,
         ) {
             Ok(response) => {
+                if let Some(version) = response.peer_protocol_version() {
+                    state
+                        .write()
+                        .await
+                        .record_peer_protocol_version(expected_kernel_id.clone(), version);
+                }
                 trace.log_completed("success", None, Some(&envelope.from_daemon_id));
                 Ok(response)
             }
@@ -1245,6 +1301,9 @@ async fn send_peer_request_via_temporary_connection_authorized_inner(
         return Err(error);
     }
     request.rebase_decision_budget();
+    // Temporary connections carry no cached peer protocol version, so strip newer optional
+    // fields that older peers reject via `deny_unknown_fields`, keeping the plain `value` fallback.
+    request.prepare_for_peer_protocol(None);
     let plaintext =
         crate::transport::relay_peer::seal_peer_plaintext(&request).map_err(|error| {
             DaemonError::LocalTransport {

@@ -299,7 +299,11 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// Peer 482 (local 1106, row 2174): `RelayPeerEvent::LeasedRuntimeProjection` adds `notice_kinds` beside the
 /// unchanged texts in `notices`, so leased worker `Error`/`Status` kinds survive projection.
 /// Peer 486 (local 1124, row 2942): spoken::SpokenEvent over authenticated relay events.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 486;
+/// Peer 496 (local 1142, row 3111): `AppConfirmationPreviewRow.time_range` carries structured
+/// start/end epoch ms and `all_day` beside the plain-text `value` fallback; stripped for peers < 496.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 496;
+/// First peer protocol version that accepts `AppConfirmationPreviewRow.time_range`.
+pub const APP_CONFIRMATION_TIME_RANGE_PEER_PROTOCOL_VERSION: u32 = 496;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -1803,6 +1807,54 @@ impl RelayPeerRequest {
             interaction.rebase_decision_budget();
         }
     }
+
+    pub fn has_app_confirmation_time_ranges(&self) -> bool {
+        matches!(
+            self,
+            Self::ForwardNativeTurnInteraction { interaction, .. }
+                if interaction.has_app_confirmation_time_ranges()
+        )
+    }
+
+    /// Strips fields unknown to older relay peers (`deny_unknown_fields`), preserving the
+    /// readable plain-text `value` fallback on every preview row.
+    pub fn prepare_for_peer_protocol(&mut self, peer_protocol: Option<u32>) {
+        if peer_protocol.unwrap_or(0) >= APP_CONFIRMATION_TIME_RANGE_PEER_PROTOCOL_VERSION {
+            return;
+        }
+        if let Self::ForwardNativeTurnInteraction { interaction, .. } = self {
+            interaction.strip_app_confirmation_time_ranges();
+        }
+    }
+}
+
+impl RelayPeerResponse {
+    /// Returns the peer's advertised relay peer protocol version when carried by this reply.
+    pub fn peer_protocol_version(&self) -> Option<u32> {
+        match self {
+            Self::Pong {
+                relay_peer_protocol_version,
+                ..
+            } => *relay_peer_protocol_version,
+            Self::ExecutionLeaseCreated {
+                relay_peer_protocol_version,
+                ..
+            }
+            | Self::ManagedSliceRelayTokenInstalled {
+                relay_peer_protocol_version,
+                ..
+            }
+            | Self::ManagedSliceRelayTokenActivated {
+                relay_peer_protocol_version,
+                ..
+            }
+            | Self::ManagedSliceRelayTokenRefreshed {
+                relay_peer_protocol_version,
+                ..
+            } if *relay_peer_protocol_version > 0 => Some(*relay_peer_protocol_version),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2687,7 +2739,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "bb9537e41e6ac27052ff31e84453714db82d37c2c40da5cb640f1cebedc8d047",
+            "13ce95e691e739898db0ae3baa90265b0cdd76cf38b07b9041748e3c789cbc42",
         );
     }
 

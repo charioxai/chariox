@@ -86,6 +86,7 @@ pub struct RelayClientState {
     pub(super) next_peer_request_id: u64,
     pinned_peer_public_keys: BTreeMap<String, String>,
     peer_public_keys: BTreeMap<String, String>,
+    peer_protocol_versions: BTreeMap<String, u32>,
     pub(super) display_tunnels: BTreeMap<String, RelayDisplayTunnelTarget>,
     pub(super) pending_display_tunnel_registrations:
         BTreeMap<String, oneshot::Sender<Option<RelayError>>>,
@@ -275,6 +276,19 @@ impl RelayClientState {
     ) {
         self.peer_public_keys
             .insert(target_ref.into(), public_key.into());
+    }
+
+    pub(crate) fn peer_protocol_version(&self, kernel_id: &str) -> Option<u32> {
+        self.peer_protocol_versions.get(kernel_id).copied()
+    }
+
+    pub(crate) fn record_peer_protocol_version(
+        &mut self,
+        kernel_id: impl Into<String>,
+        version: u32,
+    ) {
+        self.peer_protocol_versions
+            .insert(kernel_id.into(), version);
     }
 
     pub(crate) fn claim_peer_public_key(&mut self, target_ref: &str, public_key: &str) -> bool {

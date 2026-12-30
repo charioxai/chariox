@@ -165,7 +165,7 @@ test('a guest list too large to review cannot issue a partial confirmation', asy
   assert.equal(writes.length, 0);
 });
 
-test('meeting confirmation previews write When in local day and hour, never raw ISO UTC', () => {
+test('meeting confirmation previews carry structured timeRange and explicit UTC fallback, never raw ISO', () => {
   const run = (tz, locale, start, end, allDay = false) =>
     JSON.parse(
       execFileSync(
@@ -218,8 +218,8 @@ test('meeting confirmation previews write When in local day and hour, never raw 
             }).rows;
             await app.lifecycle.shutdown();
             process.stdout.write(JSON.stringify({
-              inviteWhen: inviteRows.find((r) => r.label === 'When')?.value,
-              respondWhen: respondRows.find((r) => r.label === 'When')?.value,
+              inviteWhen: inviteRows.find((r) => r.label === 'When'),
+              respondWhen: respondRows.find((r) => r.label === 'When'),
             }));
           `,
         ],
@@ -227,17 +227,21 @@ test('meeting confirmation previews write When in local day and hour, never raw 
       ),
     );
 
-  const sameDay = run('Europe/Madrid', 'en_US.UTF-8', Date.UTC(2026, 11, 29, 8, 0, 0), Date.UTC(2026, 11, 29, 9, 0, 0));
-  assert.doesNotMatch(sameDay.inviteWhen, /T\d{2}:\d{2}|Z\b|\bUTC\b/);
-  assert.equal(sameDay.inviteWhen, 'Dec 29, 09:00 – 10:00');
-  assert.equal(sameDay.respondWhen, 'Dec 29, 09:00 – 10:00');
+  const s1 = Date.UTC(2026, 11, 29, 8, 0, 0), e1 = Date.UTC(2026, 11, 29, 9, 0, 0);
+  const sameDay = run('Europe/Madrid', 'en_US.UTF-8', s1, e1);
+  assert.doesNotMatch(sameDay.inviteWhen.value, /T\d{2}:\d{2}|Z\b/);
+  assert.equal(sameDay.inviteWhen.value, 'Dec 29, 08:00 – 09:00 UTC');
+  assert.deepEqual(sameDay.inviteWhen.timeRange, { startMs: s1, endMs: e1 });
+  assert.equal(sameDay.respondWhen.value, 'Dec 29, 08:00 – 09:00 UTC');
+  assert.deepEqual(sameDay.respondWhen.timeRange, { startMs: s1, endMs: e1 });
 
-  const madridDe = run('Europe/Madrid', 'de_DE.UTF-8', Date.UTC(2026, 11, 29, 8, 0, 0), Date.UTC(2026, 11, 29, 9, 0, 0));
-  assert.match(madridDe.inviteWhen, /^29\. Dez\.?,? 09:00 – 10:00$/);
+  const s2 = Date.UTC(2026, 11, 29, 23, 30, 0), e2 = Date.UTC(2026, 11, 30, 0, 30, 0);
+  const crossDay = run('Europe/Madrid', 'en_US.UTF-8', s2, e2);
+  assert.equal(crossDay.inviteWhen.value, 'Dec 29, 23:30 – Dec 30, 00:30 UTC');
+  assert.deepEqual(crossDay.inviteWhen.timeRange, { startMs: s2, endMs: e2 });
 
-  const crossDay = run('Europe/Madrid', 'en_US.UTF-8', Date.UTC(2026, 11, 29, 22, 30, 0), Date.UTC(2026, 11, 29, 23, 30, 0));
-  assert.equal(crossDay.inviteWhen, 'Dec 29, 23:30 – Dec 30, 00:30');
-
-  const allDay = run('America/New_York', 'en_US.UTF-8', Date.UTC(2026, 11, 29), Date.UTC(2026, 11, 30), true);
-  assert.equal(allDay.inviteWhen, 'Dec 29');
+  const d1 = Date.UTC(2026, 11, 29), d2 = Date.UTC(2026, 11, 30);
+  const allDay = run('America/New_York', 'en_US.UTF-8', d1, d2, true);
+  assert.equal(allDay.inviteWhen.value, 'Dec 29');
+  assert.deepEqual(allDay.inviteWhen.timeRange, { startMs: d1, endMs: d2, allDay: true });
 });

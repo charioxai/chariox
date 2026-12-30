@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::local::{AppConfirmationFrame, AppConfirmationPreviewRow};
+use crate::local::{AppConfirmationFrame, AppConfirmationPreviewRow, AppConfirmationTimeRange};
 use crate::runtime::client_app_view_vault::{ClientAppViewVaultRegistry, VaultMaskScopeKey};
 use crate::session::{
     RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle,
@@ -141,6 +141,67 @@ pub fn validate_confirmation_preview_for_installation(
     )
 }
 
+/// Maximum epoch millisecond supported by JavaScript `Date` (matches App runtime range checks).
+const TIME_RANGE_MAX_MS: i64 = 8_640_000_000_000_000;
+const DAY_MS: i64 = 86_400_000;
+
+fn validate_preview_time_range(
+    raw: &Value,
+    row_index: usize,
+) -> Result<AppConfirmationTimeRange, InvalidPreview> {
+    let Some(obj) = raw.as_object() else {
+        return Err(InvalidPreview(format!(
+            "confirmationView row {row_index} 'timeRange' must be an object with 'startMs' and 'endMs'"
+        )));
+    };
+    if !obj
+        .keys()
+        .all(|k| matches!(k.as_str(), "startMs" | "endMs" | "allDay"))
+    {
+        return Err(InvalidPreview(format!(
+            "confirmationView row {row_index} 'timeRange' must contain only 'startMs', 'endMs', and optional 'allDay'"
+        )));
+    }
+    let Some(start_ms) = obj.get("startMs").and_then(Value::as_i64) else {
+        return Err(InvalidPreview(format!(
+            "confirmationView row {row_index} 'timeRange.startMs' must be an integer timestamp"
+        )));
+    };
+    let Some(end_ms) = obj.get("endMs").and_then(Value::as_i64) else {
+        return Err(InvalidPreview(format!(
+            "confirmationView row {row_index} 'timeRange.endMs' must be an integer timestamp"
+        )));
+    };
+    if !(0..=TIME_RANGE_MAX_MS).contains(&start_ms) || !(0..=TIME_RANGE_MAX_MS).contains(&end_ms) {
+        return Err(InvalidPreview(format!(
+            "confirmationView row {row_index} 'timeRange' timestamps are out of range"
+        )));
+    }
+    if end_ms <= start_ms {
+        return Err(InvalidPreview(format!(
+            "confirmationView row {row_index} 'timeRange' endMs must be after startMs"
+        )));
+    }
+    let all_day = match obj.get("allDay") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(|| {
+            InvalidPreview(format!(
+                "confirmationView row {row_index} 'timeRange.allDay' must be a boolean"
+            ))
+        })?,
+    };
+    if all_day && (start_ms % DAY_MS != 0 || end_ms % DAY_MS != 0) {
+        return Err(InvalidPreview(format!(
+            "confirmationView row {row_index} allDay 'timeRange' requires whole UTC days"
+        )));
+    }
+    Ok(AppConfirmationTimeRange {
+        start_ms,
+        end_ms,
+        all_day,
+    })
+}
+
 fn validate_confirmation_preview_with_target(
     raw_preview: &Value,
     mask_target: VaultMaskTarget<'_>,
@@ -174,9 +235,14 @@ fn validate_confirmation_preview_with_target(
                 "confirmationView row {idx} must be an object with 'label' and 'value'"
             )));
         };
-        if row_obj.len() != 2 || !row_obj.contains_key("label") || !row_obj.contains_key("value") {
+        if !row_obj.contains_key("label")
+            || !row_obj.contains_key("value")
+            || !row_obj
+                .keys()
+                .all(|k| matches!(k.as_str(), "label" | "value" | "timeRange"))
+        {
             return Err(InvalidPreview(format!(
-                "confirmationView row {idx} must contain only 'label' and 'value'"
+                "confirmationView row {idx} must contain only 'label', 'value', and optional 'timeRange'"
             )));
         }
         let label = sanitize_preview_cell(
@@ -193,7 +259,15 @@ fn validate_confirmation_preview_with_target(
             PREVIEW_MAX_VALUE_CHARS,
             mask_target,
         )?;
-        rows.push(AppConfirmationPreviewRow { label, value });
+        let time_range = match row_obj.get("timeRange") {
+            None | Some(Value::Null) => None,
+            Some(raw_range) => Some(validate_preview_time_range(raw_range, idx)?),
+        };
+        rows.push(AppConfirmationPreviewRow {
+            label,
+            value,
+            time_range,
+        });
     }
     Ok(rows)
 }
@@ -483,6 +557,7 @@ mod tests {
         AppConfirmationPreviewRow {
             label: label.into(),
             value: value.into(),
+            time_range: None,
         }
     }
 
@@ -710,5 +785,72 @@ mod tests {
         mail.group_name = "Set up accounts".into();
         mail.preview = Some(vec![row("Address", "alice@example.com")]);
         assert_eq!(card(mail).title(), Some("Mail: Set up accounts?"));
+    }
+
+    #[test]
+    fn preview_validation_accepts_valid_time_range_and_refuses_nonsense() {
+        let start_ms: i64 = 1_798_531_200_000; // 2026-12-29T08:00:00Z
+        let end_ms: i64 = start_ms + 3_600_000;
+        let timed = validate_confirmation_preview(
+            &json!({
+                "rows": [{
+                    "label": "When",
+                    "value": "Dec 29, 08:00 – 09:00 UTC",
+                    "timeRange": { "startMs": start_ms, "endMs": end_ms }
+                }]
+            }),
+            None,
+            None,
+        )
+        .expect("valid timed timeRange should pass");
+        assert_eq!(
+            timed[0].time_range,
+            Some(AppConfirmationTimeRange {
+                start_ms,
+                end_ms,
+                all_day: false,
+            })
+        );
+        assert_eq!(timed[0].value, "Dec 29, 08:00 – 09:00 UTC");
+
+        let day_start: i64 = 1_798_502_400_000; // 2026-12-29T00:00:00Z
+        let day_end: i64 = day_start + 86_400_000;
+        let all_day = validate_confirmation_preview(
+            &json!({
+                "rows": [{
+                    "label": "When",
+                    "value": "Dec 29",
+                    "timeRange": { "startMs": day_start, "endMs": day_end, "allDay": true }
+                }]
+            }),
+            None,
+            None,
+        )
+        .expect("valid allDay timeRange should pass");
+        assert_eq!(
+            all_day[0].time_range,
+            Some(AppConfirmationTimeRange {
+                start_ms: day_start,
+                end_ms: day_end,
+                all_day: true,
+            })
+        );
+
+        // Nonsense timeRanges and missing/empty fallback value must be refused plainly.
+        for bad in [
+            json!({"rows": [{"label": "When", "value": "", "timeRange": {"startMs": start_ms, "endMs": end_ms}}]}),
+            json!({"rows": [{"label": "When", "timeRange": {"startMs": start_ms, "endMs": end_ms}}]}),
+            json!({"rows": [{"label": "When", "value": "x", "timeRange": {"startMs": start_ms, "endMs": start_ms}}]}),
+            json!({"rows": [{"label": "When", "value": "x", "timeRange": {"startMs": end_ms, "endMs": start_ms}}]}),
+            json!({"rows": [{"label": "When", "value": "x", "timeRange": {"startMs": -1, "endMs": end_ms}}]}),
+            json!({"rows": [{"label": "When", "value": "x", "timeRange": {"startMs": start_ms, "endMs": end_ms, "allDay": true}}]}),
+            json!({"rows": [{"label": "When", "value": "x", "timeRange": {"startMs": start_ms, "endMs": end_ms, "allDay": "yes"}}]}),
+            json!({"rows": [{"label": "When", "value": "x", "timeRange": {"startMs": start_ms, "endMs": end_ms, "extra": 1}}]}),
+        ] {
+            assert!(
+                validate_confirmation_preview(&bad, None, None).is_err(),
+                "must reject invalid preview: {bad}"
+            );
+        }
     }
 }

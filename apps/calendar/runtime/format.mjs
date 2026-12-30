@@ -55,3 +55,35 @@ export function formatEventRange(event, referenceMs = Date.now()) {
   }
   return `${start} – ${formatDayAndClock(event.endMs, referenceMs)}`;
 }
+
+// Unambiguous fallback string with explicit zone ("Dec 30, 08:00 – 09:00 UTC") for confirmation
+// preview rows on older clients/peers without `timeRange`; screens with `timeRange` ignore it.
+export function formatEventRangeUtc(event, referenceMs = Date.now()) {
+  if (event.allDay) {
+    const lastDayMs = event.endMs - 86400000;
+    const fmtDay = (ms) =>
+      new Intl.DateTimeFormat('en-US', {
+        ...(sameYear(ms, referenceMs, 'UTC') ? {} : { year: 'numeric' }),
+        month: 'short',
+        day: 'numeric',
+        timeZone: 'UTC',
+      }).format(ms);
+    if (lastDayMs <= event.startMs) return fmtDay(event.startMs);
+    return `${fmtDay(event.startMs)} – ${fmtDay(lastDayMs)}`;
+  }
+  const fmtStart = (ms) =>
+    new Intl.DateTimeFormat('en-US', {
+      ...(sameYear(ms, referenceMs, 'UTC') ? {} : { year: 'numeric' }),
+      month: 'short',
+      day: 'numeric',
+      ...clockParts,
+      timeZone: 'UTC',
+    }).format(ms);
+  const fmtClock = (ms) =>
+    new Intl.DateTimeFormat('en-US', { ...clockParts, timeZone: 'UTC' }).format(ms);
+  const start = fmtStart(event.startMs);
+  if (dateKey(event.startMs, 'UTC') === dateKey(event.endMs, 'UTC')) {
+    return `${start} – ${fmtClock(event.endMs)} UTC`;
+  }
+  return `${start} – ${fmtStart(event.endMs)} UTC`;
+}

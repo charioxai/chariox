@@ -815,6 +815,23 @@ impl RuntimeInteraction {
         self.app_confirmation = Some(frame);
         self
     }
+    pub fn has_app_confirmation_time_ranges(&self) -> bool {
+        self.app_confirmation
+            .as_ref()
+            .and_then(|frame| frame.preview.as_ref())
+            .is_some_and(|rows| rows.iter().any(|row| row.time_range.is_some()))
+    }
+    pub fn strip_app_confirmation_time_ranges(&mut self) {
+        if let Some(rows) = self
+            .app_confirmation
+            .as_mut()
+            .and_then(|frame| frame.preview.as_mut())
+        {
+            for row in rows {
+                row.time_range = None;
+            }
+        }
+    }
     pub fn call(&self) -> Option<&crate::local::CallCard> {
         self.call.as_deref()
     }

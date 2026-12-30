@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { formatEventRange } from './format.mjs';
+import { formatEventRangeUtc } from './format.mjs';
 import { occurrences } from './series.mjs';
 import { Store } from './store.mjs';
 import { writeRemote } from './write.mjs';
@@ -189,8 +189,6 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
         Action: actions[suffix],
         Calendar: [calendar.account, calendar.name].filter(Boolean).join(' · '),
         Event: e.title,
-        When: formatEventRange(e, now()),
-        Response: action === 'respond' && e.response,
       };
       const rows = [];
       function addFields(values) {
@@ -203,6 +201,14 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
         }
       }
       addFields(fields);
+      if (rows.length < 12) {
+        rows.push({
+          label: 'When',
+          value: formatEventRangeUtc(e, now()),
+          timeRange: { startMs: e.startMs, endMs: e.endMs, ...(e.allDay ? { allDay: true } : {}) },
+        });
+      }
+      addFields({ Response: action === 'respond' && e.response });
       if (action === 'respond' && e.organizer) addRecipients(rows, 'Organizer', [e.organizer]);
       if (action === 'edit') {
         addRecipients(

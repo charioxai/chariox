@@ -97,3 +97,70 @@ fn app_confirmation_shapes_are_pinned() {
         "547957182d38611e93910ff50840f03f15eb834096ec166d7511dba9fd3afe43"
     );
 }
+
+#[test]
+fn app_confirmation_preview_time_range_shape_is_pinned() {
+    const { assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1142) };
+    const { assert!(crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION >= 496) };
+
+    let timed = crate::local::AppConfirmationPreviewRow {
+        label: "When".into(),
+        value: "Dec 29, 08:00 – 09:00 UTC".into(),
+        time_range: Some(crate::local::AppConfirmationTimeRange {
+            start_ms: 1_798_531_200_000,
+            end_ms: 1_798_534_800_000,
+            all_day: false,
+        }),
+    };
+    assert_eq!(
+        serde_json::to_value(&timed).unwrap(),
+        serde_json::json!({
+            "label": "When",
+            "value": "Dec 29, 08:00 – 09:00 UTC",
+            "time_range": { "start_ms": 1_798_531_200_000_i64, "end_ms": 1_798_534_800_000_i64 }
+        })
+    );
+
+    let all_day = crate::local::AppConfirmationPreviewRow {
+        label: "When".into(),
+        value: "Dec 29".into(),
+        time_range: Some(crate::local::AppConfirmationTimeRange {
+            start_ms: 1_798_502_400_000,
+            end_ms: 1_798_588_800_000,
+            all_day: true,
+        }),
+    };
+    assert_eq!(
+        serde_json::to_value(&all_day).unwrap(),
+        serde_json::json!({
+            "label": "When",
+            "value": "Dec 29",
+            "time_range": {
+                "start_ms": 1_798_502_400_000_i64,
+                "end_ms": 1_798_588_800_000_i64,
+                "all_day": true
+            }
+        })
+    );
+
+    let plain = crate::local::AppConfirmationPreviewRow {
+        label: "To".into(),
+        value: "guest@example.invalid".into(),
+        time_range: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&plain).unwrap(),
+        serde_json::json!({ "label": "To", "value": "guest@example.invalid" })
+    );
+
+    for bad in [
+        serde_json::json!({
+            "label": "When",
+            "value": "x",
+            "time_range": { "start_ms": 1, "end_ms": 2, "extra": true }
+        }),
+        serde_json::json!({ "label": "When", "value": "x", "extra": 1 }),
+    ] {
+        assert!(serde_json::from_value::<crate::local::AppConfirmationPreviewRow>(bad).is_err());
+    }
+}
