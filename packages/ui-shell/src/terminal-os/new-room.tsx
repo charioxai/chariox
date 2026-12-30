@@ -339,26 +339,32 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
                 if (sliceRepairing || !kernel) return
                 setSliceRepairing(true)
                 setSliceRepairError(null)
-                void navigator.requestKernel(kernel as KernelId, repairMachineSlicesRequest()).then(reply => {
-                  const rec = typeof reply === "object" && reply !== null ? reply as Record<string, unknown> : null
-                  const err = rec && typeof rec.Error === "object" && rec.Error !== null ? rec.Error as Record<string, unknown> : null
-                  if (typeof err?.message === "string" && err.message.trim()) {
-                    throw new Error(err.message.trim())
+                void (async () => {
+                  let succeeded = false
+                  try {
+                    const reply = await navigator.requestKernel(kernel as KernelId, repairMachineSlicesRequest())
+                    const rec = typeof reply === "object" && reply !== null ? reply as Record<string, unknown> : null
+                    const err = rec && typeof rec.Error === "object" && rec.Error !== null ? rec.Error as Record<string, unknown> : null
+                    if (typeof err?.message === "string" && err.message.trim()) {
+                      throw new Error(err.message.trim())
+                    }
+                    const repaired = rec && typeof rec.MachineSlicesRepaired === "object" && rec.MachineSlicesRepaired !== null ? rec.MachineSlicesRepaired as Record<string, unknown> : null
+                    if (!repaired || repaired.status !== "repaired") {
+                      throw new Error("Slices could not be set up on this machine yet.")
+                    }
+                    succeeded = true
+                  } catch (error) {
+                    if (!mountedRef.current) return
+                    const msg = error instanceof Error ? error.message.trim() : String(error)
+                    setSliceRepairError(msg || "Slices could not be set up on this machine yet.")
+                  } finally {
+                    if (mountedRef.current) setSliceRepairing(false)
                   }
-                  const repaired = rec && typeof rec.MachineSlicesRepaired === "object" && rec.MachineSlicesRepaired !== null ? rec.MachineSlicesRepaired as Record<string, unknown> : null
-                  if (!repaired || repaired.status !== "repaired") {
-                    throw new Error("Slices could not be set up on this machine yet.")
+                  if (succeeded && mountedRef.current) {
+                    setSliceRepairCleared(true)
+                    create()
                   }
-                  if (!mountedRef.current) return
-                  setSliceRepairing(false)
-                  setSliceRepairCleared(true)
-                  create()
-                }, error => {
-                  if (!mountedRef.current) return
-                  const msg = error instanceof Error ? error.message.trim() : String(error)
-                  setSliceRepairError(msg || "Slices could not be set up on this machine yet.")
-                  setSliceRepairing(false)
-                })
+                })()
               }}
             >
               {sliceRepairing ? "Repairing…" : "Repair"}

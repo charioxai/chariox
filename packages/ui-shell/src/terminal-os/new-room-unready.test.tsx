@@ -251,3 +251,38 @@ test("row 3136: New Room admission-lock retry shows one Repair button, sends Rep
   assert.deepEqual(requests[0]!.request, { RepairMachineSlices: {} })
   assert.deepEqual(begun, ["k1"], "room creation continues automatically after repair succeeds")
 })
+
+test("row 3136: New Room Repair catches Error responses, clears Repairing state, and shows the inline refusal", async t => {
+  const readyLaunch = makeLaunch({
+    catalog: {
+      ...makeLaunch().catalog!,
+      accounts: [account("claude", "claude-1", "claude-1", true, "authenticated")],
+    },
+  })
+  const begun: KernelId[] = []
+  await mountNewRoom(t, readyLaunch, undefined, {
+    restored: {
+      kernel: "k1" as KernelId,
+      picks: { project: "existing:p1", worktree: "existing:/w1", provider: "claude-p", model: "claude-haiku-5-5", slice: "new-headless" },
+      alias: "my-room",
+      agentName: "helper",
+      sliceRepairNeeded: true,
+    },
+    requestKernel: async () => ({
+      Error: { message: "The Vault is locked. Unlock the Vault to use its saved machine sign-in, then try again." },
+    }),
+    onBegin: kernel => { begun.push(kernel) },
+  })
+
+  const repairBtn = document.querySelector<HTMLButtonElement>('.new-room-popup [data-slice-action="repair"]')!
+  await act(async () => {
+    repairBtn.click()
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+
+  const status = document.querySelector<HTMLElement>('.new-room-popup [data-new-room-status="slice-repair"]')!
+  assert.match(status.textContent ?? "", /The Vault is locked\./, "inline refusal must render on Error response")
+  assert.equal(repairBtn.disabled, false, "Repair button must re-enable after Error response")
+  assert.equal(repairBtn.textContent, "Repair", "Repair label must clear from Repairing…")
+  assert.deepEqual(begun, [], "room creation must not continue on refusal")
+})
