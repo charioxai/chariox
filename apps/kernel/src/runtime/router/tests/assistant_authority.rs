@@ -1912,6 +1912,111 @@ fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_
         .unwrap_or_else(|error| std::panic::resume_unwind(error));
 }
 
+/// An export that waits for another one still scrubs a browser profile that came meanwhile.
+#[test]
+fn waiting_debug_bundle_export_scrubs_a_browser_profile_added_while_it_waited() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let home = crate::test_support::TestWorktree::new("waiting_debug_bundle");
+                    let log_dir = home.path().join("logs");
+                    std::fs::create_dir_all(&log_dir).unwrap();
+                    std::env::set_var("CHARIOX_LOG_DIR", &log_dir);
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let created = owner(
+                        &router,
+                        serde_json::json!({"CreateSession": {
+                            "workspace_id": home.path(), "worktree_id": home.path(),
+                        }}),
+                    )
+                    .await
+                    .unwrap();
+                    let created = serde_json::to_value(created).unwrap();
+                    let room_id = created["SessionCreated"]["session"]["id"]
+                        .as_str()
+                        .expect("Room id")
+                        .to_string();
+                    let secret = "plainlatebrowservalue66778899";
+                    std::fs::write(
+                        log_dir.join("daemon-test.ndjson"),
+                        format!(
+                            "{}\n",
+                            serde_json::json!({
+                                "timestamp_ms": 1_700_000_000_000u64,
+                                "session_id": room_id,
+                                "message": format!("late-profile-line typed={secret}"),
+                            })
+                        ),
+                    )
+                    .unwrap();
+
+                    let (running, first_runs) = tokio::sync::oneshot::channel();
+                    let (release, released) = std::sync::mpsc::channel::<()>();
+                    let first = tokio::spawn(crate::runtime::debug_bundle_control::in_export_turn(
+                        move || {
+                            running.send(()).expect("test waits");
+                            Ok(released
+                                .recv_timeout(std::time::Duration::from_secs(20))
+                                .is_ok())
+                        },
+                    ));
+                    first_runs.await.expect("the first export should run");
+
+                    let waiting = owner(
+                        &router,
+                        serde_json::json!({"ExportDebugBundle": {
+                            "session_id": room_id, "bundle_label": "late", "limit": 50,
+                        }}),
+                    );
+                    let meanwhile = async {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        let host = &router.runtime_state().owned.kernel_browser_host;
+                        let scope =
+                            crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key(
+                                "late-user",
+                            );
+                        std::fs::create_dir_all(host.root.join(&scope)).unwrap();
+                        router
+                            .runtime_state()
+                            .owned
+                            .kernel_browser_secret_observations
+                            .register(&scope, secret)
+                            .unwrap();
+                        release.send(()).expect("the first export still runs");
+                    };
+                    let (exported, ()) = tokio::join!(waiting, meanwhile);
+                    assert!(first.await.unwrap().unwrap(), "the second export waited");
+
+                    let exported = serde_json::to_value(exported.unwrap()).unwrap();
+                    let logs = std::fs::read_to_string(
+                        exported["DebugBundleExported"]["logs_path"]
+                            .as_str()
+                            .expect("logs_path"),
+                    )
+                    .unwrap();
+                    assert!(logs.contains("late-profile-line"), "{logs}");
+                    assert!(
+                        !logs.contains(secret),
+                        "a value of the new browser profile leaked: {logs}"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
+
 #[test]
 fn assistant_grants_app_to_owner_agent_while_sitter_guest_and_external_stay_refused() {
     crate::test_support::isolated_env_test!();
