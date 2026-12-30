@@ -2412,8 +2412,9 @@ fn pattern_host(pattern: &str) -> String {
     normalize_tcp_host(raw)
 }
 
-/// Registrable domain (eTLD+1) for DNS hostnames; returns `None` for IP literals,
-/// `localhost`, single-label names, or bare public suffixes so those stay exact-only.
+/// Registrable domain (eTLD+1) for DNS hostnames using the full Public Suffix List
+/// (both ICANN and private suffixes); returns `None` for IP literals, `localhost`,
+/// single-label names, or bare public suffixes so those stay exact-only.
 pub fn registrable_domain(host: &str) -> Option<String> {
     let normalized = normalize_tcp_host(host);
     if normalized.is_empty()
@@ -2422,62 +2423,23 @@ pub fn registrable_domain(host: &str) -> Option<String> {
     {
         return None;
     }
-    let labels: Vec<&str> = normalized.split('.').collect();
-    if labels.len() < 2 || labels.iter().any(|label| label.is_empty()) {
+    let ascii = match url::Host::parse(&normalized).ok()? {
+        url::Host::Domain(domain) => domain,
+        url::Host::Ipv4(_) | url::Host::Ipv6(_) => return None,
+    };
+    if ascii.is_empty()
+        || ascii == "localhost"
+        || !ascii.contains('.')
+        || ascii.split('.').any(str::is_empty)
+    {
         return None;
     }
-    let last2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    const TWO_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
-        "ac.uk",
-        "co.il",
-        "co.in",
-        "co.jp",
-        "co.kr",
-        "co.nz",
-        "co.uk",
-        "co.za",
-        "com.ar",
-        "com.au",
-        "com.br",
-        "com.cn",
-        "com.es",
-        "com.hk",
-        "com.mx",
-        "com.pl",
-        "com.sg",
-        "com.tr",
-        "com.tw",
-        "com.ua",
-        "edu.au",
-        "edu.cn",
-        "gov.au",
-        "gov.uk",
-        "ne.jp",
-        "net.au",
-        "nom.es",
-        "or.jp",
-        "org.au",
-        "org.uk",
-        // Multi-tenant hosting domains: distinct subdomains belong to different tenants.
-        "amazonaws.com",
-        "appspot.com",
-        "azurewebsites.net",
-        "cloudfront.net",
-        "firebaseapp.com",
-        "github.io",
-        "herokuapp.com",
-        "netlify.app",
-        "pages.dev",
-        "vercel.app",
-        "web.app",
-    ];
-    if TWO_LABEL_PUBLIC_SUFFIXES.contains(&last2.as_str()) {
-        if labels.len() < 3 {
-            return None;
-        }
-        Some(format!("{}.{last2}", labels[labels.len() - 3]))
+    let domain = psl::domain(ascii.as_bytes())?;
+    let registrable = std::str::from_utf8(domain.as_bytes()).ok()?;
+    if registrable.contains('.') {
+        Some(registrable.to_owned())
     } else {
-        Some(last2)
+        None
     }
 }
 

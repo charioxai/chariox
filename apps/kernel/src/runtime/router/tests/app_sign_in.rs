@@ -1262,6 +1262,114 @@ async fn row_3134_mail_manual_account_binds_owner_vault_entry_without_second_que
         .expect_err("foreign site must be refused on automatic bind");
     assert_eq!(foreign_refused.code, "ACCOUNT_UNAVAILABLE");
 
+    // Existing account with valid credential A must NOT substitute A when an explicit credential B
+    // fails (missing, duplicate name, or wrong host). Each error must name which entry failed and why.
+    let standin_before = machine
+        .store
+        .app_account(OWNER, &mail_id, "standin-mail")
+        .unwrap()
+        .expect("standin-mail binding must exist before explicit failure checks");
+    let explicit_missing = state
+        .mail_manual_account(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "standin-mail",
+                "credential": "missing-explicit-credential",
+                "endpoints": [
+                    { "host": "127.0.0.1", "port": 993, "starttls": false },
+                    { "host": "127.0.0.1", "port": 465, "starttls": false }
+                ]
+            }),
+        )
+        .await
+        .expect_err("missing explicit credential must not fall back to previous binding");
+    assert_eq!(explicit_missing.code, "ACCOUNT_UNAVAILABLE");
+    assert!(
+        explicit_missing
+            .message
+            .contains("missing-explicit-credential"),
+        "missing error should name the requested credential: {}",
+        explicit_missing.message
+    );
+    let explicit_wrong_host = state
+        .mail_manual_account(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "standin-mail",
+                "credential": site_id,
+                "endpoints": [
+                    { "host": "127.0.0.1", "port": 993, "starttls": false },
+                    { "host": "127.0.0.1", "port": 465, "starttls": false }
+                ]
+            }),
+        )
+        .await
+        .expect_err("wrong-host explicit credential must not fall back to previous binding");
+    assert_eq!(explicit_wrong_host.code, "ACCOUNT_UNAVAILABLE");
+    assert!(
+        explicit_wrong_host.message.contains(&site_id)
+            && explicit_wrong_host.message.contains("127.0.0.1"),
+        "wrong-host error should name credential and host: {}",
+        explicit_wrong_host.message
+    );
+    for idx in 1..=2 {
+        let dup_req = LocalDaemonRequest::OwnerVault(OwnerVaultRequest::Create {
+            name: "dup-mail-pass".into(),
+            kind: "Password".into(),
+            use_binding: VaultUseBinding {
+                target: VaultUseTarget::site("https://127.0.0.1").unwrap(),
+                extra_targets: vec![],
+                value_kind: VaultValueKind::Secret,
+            },
+            value: VaultPassphrase::new(format!("dup-pass-{idx}")),
+        });
+        let mut dup_cmd = KernelCommand::from_local_request(
+            format!("mail-dup-vault-create-{idx}"),
+            None,
+            None,
+            &dup_req,
+        );
+        dup_cmd.caller.connection_class = Some(KernelConnectionClass::Terminal);
+        machine.router.dispatch(dup_cmd, dup_req).await.unwrap();
+    }
+    let explicit_duplicate = state
+        .mail_manual_account(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "standin-mail",
+                "credential": "dup-mail-pass",
+                "endpoints": [
+                    { "host": "127.0.0.1", "port": 993, "starttls": false },
+                    { "host": "127.0.0.1", "port": 465, "starttls": false }
+                ]
+            }),
+        )
+        .await
+        .expect_err("duplicate-name explicit credential must not fall back to previous binding");
+    assert_eq!(explicit_duplicate.code, "ACCOUNT_UNAVAILABLE");
+    assert!(
+        explicit_duplicate.message.contains("dup-mail-pass")
+            && explicit_duplicate.message.contains("More than one"),
+        "duplicate error should name the ambiguous credential and why: {}",
+        explicit_duplicate.message
+    );
+    let standin_after = machine
+        .store
+        .app_account(OWNER, &mail_id, "standin-mail")
+        .unwrap()
+        .expect("existing binding remains intact after refused explicit change");
+    assert_eq!(
+        standin_after.vault_binding_id,
+        standin_before.vault_binding_id
+    );
+    assert_eq!(
+        standin_after.vault_credential_id,
+        standin_before.vault_credential_id
+    );
+
     let owner_picked = state
         .mail_save_app_password(
             OWNER.into(),

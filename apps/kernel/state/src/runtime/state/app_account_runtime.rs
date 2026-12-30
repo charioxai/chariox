@@ -557,12 +557,12 @@ impl KernelRuntimeState {
                 "Enter incoming (IMAP) and outgoing (SMTP) servers.",
             ));
         }
-        let vault_ref = credential
+        let explicit_credential = credential
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or(account.as_str())
-            .to_owned();
+            .filter(|value| !value.is_empty());
+        let has_explicit_credential = explicit_credential.is_some();
+        let vault_ref = explicit_credential.unwrap_or(account.as_str()).to_owned();
         let store = self.owned.durable_state_store.clone();
         let vault = self
             .home_runtime_secret_service()
@@ -610,13 +610,17 @@ impl KernelRuntimeState {
             let resolved = match vault.resolve_app_tcp_account(&vault_ref, &all_endpoints) {
                 Ok(entry) => entry,
                 Err(first_error) => {
-                    // When re-saving an existing manual account whose Vault entry was bound
-                    // under a different canonical id, keep validating that existing entry.
-                    let existing = store
-                        .app_account(&owner, &installation, &account)
-                        .ok()
-                        .flatten()
-                        .filter(|grant| grant.auth_kind == AccountAuthKind::Secret);
+                    // Only reuse an existing manual account's bound Vault entry when the caller
+                    // did not explicitly name a credential; explicit selections must fail closed.
+                    let existing = if has_explicit_credential {
+                        None
+                    } else {
+                        store
+                            .app_account(&owner, &installation, &account)
+                            .ok()
+                            .flatten()
+                            .filter(|grant| grant.auth_kind == AccountAuthKind::Secret)
+                    };
                     match existing.and_then(|grant| {
                         vault
                             .validate_app_tcp_account(&grant.vault_credential_id, &all_endpoints)

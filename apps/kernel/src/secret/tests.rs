@@ -1995,8 +1995,22 @@ fn row_3134_resolve_and_validate_owner_vault_password_for_mail_tcp_endpoints() {
     tenant_entry.id = "owner-77777777777777777777777777777777".to_string();
     tenant_entry.description = Some("tenant-mail".to_string());
     tenant_entry.allowed_hosts = vec!["https://alice.github.io".to_string()];
+    let mut id_entry = site_entry.clone();
+    id_entry.id = "owner-88888888888888888888888888888888".to_string();
+    id_entry.description = Some("id-mail".to_string());
+    id_entry.allowed_hosts = vec!["https://alice.co.id".to_string()];
+    let mut s3_entry = site_entry.clone();
+    s3_entry.id = "owner-99999999999999999999999999999999".to_string();
+    s3_entry.description = Some("s3-mail".to_string());
+    s3_entry.allowed_hosts = vec!["https://alice.s3.amazonaws.com".to_string()];
     let domain_service = RuntimeSecretService::with_vault_store(
-        vec![site_entry.clone(), uk_entry.clone(), tenant_entry.clone()],
+        vec![
+            site_entry.clone(),
+            uk_entry.clone(),
+            tenant_entry.clone(),
+            id_entry.clone(),
+            s3_entry.clone(),
+        ],
         "mail-test",
         Arc::new(MemoryVaultStore::default()),
     );
@@ -2038,4 +2052,35 @@ fn row_3134_resolve_and_validate_owner_vault_password_for_mail_tcp_endpoints() {
             .is_err(),
         "distinct tenant under github.io must be refused"
     );
+    assert_eq!(
+        domain_service
+            .resolve_app_tcp_account("id-mail", &[("imap.alice.co.id".to_string(), 993)])
+            .expect("same registrant under co.id must match")
+            .id,
+        id_entry.id
+    );
+    assert!(
+        domain_service
+            .resolve_app_tcp_account("id-mail", &[("bob.co.id".to_string(), 993)])
+            .is_err(),
+        "distinct registrant under co.id must be refused"
+    );
+    assert_eq!(
+        domain_service
+            .resolve_app_tcp_account(
+                "s3-mail",
+                &[("imap.alice.s3.amazonaws.com".to_string(), 993)]
+            )
+            .expect("same registrant under private suffix s3.amazonaws.com must match")
+            .id,
+        s3_entry.id
+    );
+    assert!(
+        domain_service
+            .resolve_app_tcp_account("s3-mail", &[("bob.s3.amazonaws.com".to_string(), 993)])
+            .is_err(),
+        "distinct tenant under private suffix s3.amazonaws.com must be refused"
+    );
+    assert_eq!(crate::secret::registrable_domain("co.id"), None);
+    assert_eq!(crate::secret::registrable_domain("s3.amazonaws.com"), None);
 }

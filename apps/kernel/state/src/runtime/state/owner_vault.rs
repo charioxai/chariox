@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11: owner controls on the canonical Vault registry.
 use super::vault_command::{
     append_extra_target_permissions, entry_with_added_use, entry_with_removed_use, service_host,
