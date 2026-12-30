@@ -16,27 +16,15 @@ const CHUNK_FETCH_FAILURE = /Failed to fetch dynamically imported module|Importi
 const CHUNK_RETRY_DELAYS_MS = [300, 700] as const
 
 const chunkFailureListeners = new Set<() => void>()
-const trackedForegroundLoads = new WeakSet<Promise<unknown>>()
-let activeForegroundChunks = 0
-const foregroundIdleWaiters: (() => void)[] = []
+let foregroundLoads: Promise<unknown> = Promise.resolve()
 
 function trackForegroundLoad(loading: Promise<unknown>): void {
-  if (trackedForegroundLoads.has(loading)) return
-  trackedForegroundLoads.add(loading)
-  activeForegroundChunks += 1
-  const done = () => {
-    activeForegroundChunks = Math.max(0, activeForegroundChunks - 1)
-    if (activeForegroundChunks === 0) {
-      for (const wake of foregroundIdleWaiters.splice(0)) wake()
-    }
-  }
-  void loading.then(done, done)
+  foregroundLoads = foregroundLoads.then(() => loading).catch(() => {})
 }
 
 /** Resolves at once when no mounted surface is waiting on a chunk, else once all active user-triggered chunk loads settle. */
 export function waitForForegroundChunks(): Promise<void> {
-  if (activeForegroundChunks === 0) return Promise.resolve()
-  return new Promise(resolve => { foregroundIdleWaiters.push(resolve) })
+  return foregroundLoads.then(() => undefined)
 }
 
 /** Subscribes to failed dynamic chunk fetches (e.g. HTTP 404 after a deploy) for on-demand build checks. */

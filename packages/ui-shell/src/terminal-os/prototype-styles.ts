@@ -454,7 +454,6 @@ export const prototypeStyles = `
 .terminal-os .room-agent-state .agent-dot { grid-area: 1 / 2; justify-self: center; }
 .terminal-os .compact-item-initial { display: none; font-weight: 700; }
 .shell-overlay { position: fixed; z-index: 180; inset: 0; box-sizing: border-box; display: grid; grid-template-columns: minmax(0, 1fr); padding: calc(var(--px) * 38); place-items: center; background: rgba(29,25,22,.38); backdrop-filter: none; }
-/* Isolate desktop overlays onto their own compositor layer so opening one never re-rasterizes the full 1440x900 desktop behind it (row 3094). */
 @media (min-width: 701px) { .shell-overlay { contain: strict; will-change: transform; } }
 .terminal-os .app-popup-layer { background: color-mix(in srgb, var(--chrome) 72%, transparent); backdrop-filter: none; }
 .terminal-os .app-popup { width: min(calc(var(--px) * 530), calc(100vw - var(--size-32))); max-height: min(calc(var(--px) * 700), calc(100vh - var(--top-h) - var(--prompt-h) - var(--size-32))); overflow: auto; border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block)); background: var(--paper); box-shadow: var(--window-shadow) !important; }

@@ -3,6 +3,7 @@
 import "./test-dom.js"
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 import assert from "node:assert/strict"
+import { registerHooks } from "node:module"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
@@ -10,6 +11,56 @@ import { deferredChunk, useDeferredChunk, waitForForegroundChunks } from "./defe
 import { overviewStyles } from "./overview-styles.js"
 import { prototypeStyles } from "./prototype-styles.js"
 import { workflowStyles } from "./workflows/workflow-styles.js"
+
+test("row 3094: wide overlay prewarm runs after urgent call/lock/voice wave only on wide screens (> 700 px)", async () => {
+  const runAtWidth = async (width: number) => {
+    const asked: string[] = []
+    const hooks = registerHooks({ resolve: (specifier, context, next) => { asked.push(specifier); return next(specifier, context) } })
+    const prevInnerWidth = (globalThis as { innerWidth?: number }).innerWidth
+    const prevMatchMedia = (globalThis as { matchMedia?: unknown }).matchMedia
+    Object.defineProperty(globalThis, "innerWidth", { value: width, configurable: true, writable: true })
+    Object.defineProperty(globalThis, "matchMedia", { value: (q: string) => ({ matches: q.includes("701px") ? width > 700 : false }), configurable: true, writable: true })
+    try {
+      const fresh = await import(`./lazy-surfaces.js?row3094-w=${width}-${Date.now()}`) as typeof import("./lazy-surfaces.js")
+      asked.length = 0
+      let loaded: Promise<unknown> | undefined
+      fresh.prefetchLazySurfaces(run => { loaded = run() })
+      await loaded
+      return asked
+    } finally {
+      hooks.deregister()
+      Object.defineProperty(globalThis, "innerWidth", { value: prevInnerWidth, configurable: true, writable: true })
+      Object.defineProperty(globalThis, "matchMedia", { value: prevMatchMedia, configurable: true, writable: true })
+    }
+  }
+  const urgent = [
+    "./programs/phone/incoming-call-surface.js",
+    "./lock-screen.js",
+    "./prompt-voice-conversation.js",
+    "./prompt-sound.js",
+    "./device-talk-notice.js",
+  ]
+  const overlays = ["./desk-overview.js", "./room-windows.js", "./apps-launcher.js", "./new-room.js"]
+
+  const wideAsked = await runAtWidth(1440)
+  const wideFirstOverlay = Math.min(...overlays.map(code => wideAsked.indexOf(code)))
+  const wideFirstSecondary = wideAsked.indexOf("./interaction-cards.js")
+  assert.ok(wideFirstOverlay > 0 && wideFirstSecondary > 0)
+  for (const code of urgent) {
+    assert.ok(wideAsked.indexOf(code) < wideFirstOverlay, `wide: urgent ${code} must load before wide overlays`)
+  }
+  for (const code of overlays) {
+    assert.ok(wideAsked.indexOf(code) < wideFirstSecondary, `wide: overlay ${code} must load before secondary interaction-cards`)
+  }
+
+  const phoneAsked = await runAtWidth(390)
+  const phoneFirstSecondary = phoneAsked.indexOf("./interaction-cards.js")
+  assert.ok(phoneFirstSecondary > 0)
+  for (const code of urgent) {
+    assert.ok(phoneAsked.indexOf(code) < phoneFirstSecondary, `phone: urgent ${code} must load first`)
+  }
+  assert.ok(phoneAsked.indexOf("./desk-overview.js") > phoneFirstSecondary, "phone: wide overlays must NOT be prewarmed ahead of secondary wave")
+})
 
 test("row 3094: overlays paint immediately without fade/blur cascade and background prefetch yields to user-opened chunks", async t => {
   assert.doesNotMatch(prototypeStyles, /overlay-in/, "prototypeStyles must not fade .shell-overlay with overlay-in")
