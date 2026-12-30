@@ -179,7 +179,7 @@ impl FileWatch {
             // directory that holds it, and that event must rearm the watch.
             let entry_links = traversed_links(&entry.abs);
             for link in &entry_links {
-                directories.extend(existing_ancestors(link));
+                directories.extend(link.parent().map(Path::to_path_buf));
                 index.links.insert(link.clone());
             }
             // A path that is gone, or a link whose target is gone, keeps its parent watched.
@@ -1253,6 +1253,42 @@ mod tests {
             .expect("renaming directory holding chained symlink must invalidate watch")
             .unwrap();
         assert_eq!(batch, FileWatchBatch::Resync);
+
+        drop(watch);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_watch_chained_link_watches_only_link_parent_not_outer_ancestors() {
+        let root = std::env::temp_dir().join(format!("files-watch-{}", rand::random::<u64>()));
+        let (releases_a, outer_mid_pub, work) = (
+            root.join("releases/a"),
+            root.join("outer/mid/pub"),
+            root.join("work"),
+        );
+        for dir in [&releases_a, &outer_mid_pub, &work] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(releases_a.join("note"), "v0").unwrap();
+        let selected = outer_mid_pub.join("selected");
+        let current = work.join("current");
+        std::os::unix::fs::symlink(&releases_a, &selected).unwrap();
+        std::os::unix::fs::symlink(&selected, &current).unwrap();
+
+        let watch = FileWatch::new(
+            &[current.join("note").display().to_string()],
+            StateGuard::default(),
+        )
+        .unwrap();
+
+        assert!(
+            watch.watched.contains_key(&outer_mid_pub),
+            "parent directory holding the chained symlink is watched"
+        );
+        assert!(
+            !watch.watched.contains_key(&root.join("outer/mid")),
+            "outer ancestors of a chained symlink outside the requested/target paths are not watched (parity with main)"
+        );
 
         drop(watch);
         std::fs::remove_dir_all(root).unwrap();
