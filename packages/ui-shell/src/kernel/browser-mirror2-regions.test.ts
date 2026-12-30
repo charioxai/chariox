@@ -248,3 +248,66 @@ test('Row 3058 Step 2 review: retiring a slot mid-attach at cap=6 holds its leas
   await closeP
   assert.equal(activeOrAttaching, 0)
 })
+
+test('PR #4889 P2: repeated release() from run() finally keeps lease token held while first remote display.close() is still pending', async () => {
+  const attached: string[] = []
+  const closeResolvers = new Map<string, () => void>()
+  let activeDisplays = 0
+  let peakActiveDisplays = 0
+  let r1NextWoken = false
+
+  const consumer = new Mirror2RegionConsumer(TAB, async (binding, _canvas, presented) => {
+    const regionId = (binding.target as { region_id: string }).region_id
+    attached.push(regionId)
+    activeDisplays += 1
+    peakActiveDisplays = Math.max(peakActiveDisplays, activeDisplays)
+    const region = bindingFor(fakeSlot(regionId))
+    presented(region)
+    let wakeNext: (() => void) | undefined
+    let closed = false
+    return {
+      region,
+      async input() {},
+      next() {
+        if (closed) return Promise.resolve()
+        return new Promise<void>(resolve => { wakeNext = resolve })
+      },
+      async close() {
+        // Real adapter (kernel-browser/display.ts:315-321) wakes pending next() immediately
+        // BEFORE awaiting remote display_unsubscribe teardown.
+        closed = true
+        if (regionId === 'r1') r1NextWoken = true
+        wakeNext?.()
+        await new Promise<void>(resolve => { closeResolvers.set(regionId, resolve) })
+        activeDisplays -= 1
+      },
+    }
+  })
+
+  const slots = Array.from({ length: 7 }, (_, i) => fakeSlot(`r${i + 1}`))
+  consumer.update(slots.slice(0, 6))
+  await flush(12)
+  assert.equal(attached.length, 6)
+  assert.equal(activeDisplays, 6)
+
+  // Retire r1 and request r7: r1's close() wakes r1's next(), causing run()'s finally to invoke release(entry)
+  // a second time while r1's remote close is still pending. r7 MUST stay blocked until remote close finishes!
+  consumer.update([...slots.slice(1, 6), slots[6]!])
+  await flush(12)
+  assert.equal(r1NextWoken, true, 'r1 close() must have woken pending next()')
+  assert.equal(closeResolvers.has('r1'), true, 'r1 remote close must be in flight')
+  assert.equal(attached.includes('r7'), false, 'r7 must NOT attach while r1 remote close is still pending')
+  assert.equal(peakActiveDisplays, 6, 'active + retiring displays must never exceed cap=6')
+
+  // Once r1's remote close resolves, the lease token frees and r7 attaches immediately.
+  closeResolvers.get('r1')!()
+  await flush(12)
+  assert.equal(attached.includes('r7'), true, 'r7 must attach after r1 remote close completes')
+  assert.equal(peakActiveDisplays, 6, 'peak active displays must remain <= 6')
+
+  const closeP = consumer.close()
+  await flush(12)
+  for (const resolve of closeResolvers.values()) resolve()
+  await closeP
+  assert.equal(activeDisplays, 0)
+})

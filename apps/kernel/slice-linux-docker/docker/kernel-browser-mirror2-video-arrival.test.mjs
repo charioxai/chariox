@@ -494,3 +494,128 @@ test('Row 3098 contract: every Mirror2.tiles() emission site (eviction, clear-st
   // 1 visible (n270) + MAX_NEAR_VIDEO_STILLS (4) off-screen left tracked
   assert.equal(stream2.videoStills.size, 1 + MAX_NEAR_VIDEO_STILLS);
 });
+
+test('PR #4889 P2: video_ready_gen wakes credit build before and inside long-poll wait to pre-capture near-viewport video still', async () => {
+  const policy = { targets: [] };
+  const tab = { tab_id: 't1', target_id: 'T1', document_id: 'D1' };
+  const connection = { isOpen: () => true };
+  const world = { connection, sessionId: 'S1', frame: { loaderId: 'D1' }, ref: 'm' };
+  const stream = {
+    id: 's1', fontRequirements: true, tab_id: 't1', world, issued: 0, document_id: 'D1',
+    policy, fallback: null, header: {}, resources: new Map(), attrSequence: new Map(),
+    ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    tileKeys: '', hurry: 0,
+  };
+  const host = {
+    h264: true,
+    chromium: { display: ':99' },
+    protection: policy,
+    generation: 1,
+    pageSize: () => ({ width: 1298, height: 634 }),
+    scales: new Map([['t1', 1]]),
+    displays: new Map(),
+    tabs: new Map([['t1', tab]]),
+    displayTarget: async () => tab,
+    browser: {
+      connection,
+      documentIdsByTarget: new Map([['T1', 'D1']]),
+      sessionsByTarget: new Map([['T1', 'S1']]),
+    },
+  };
+  const mirror = new Mirror2({ host, assertWebTab() {}, require: () => stream, streams: new Map([['s1', stream]]) });
+  mirror.world = async () => world;
+  mirror.frames = {
+    attach: async () => ({ records: [], ops: [], opaque: [] }),
+    drain: async () => ({ ops: [], resources: [], changed: [] }),
+    opaqueBoxes: async () => [],
+    project: (_stream, source) => source,
+  };
+  mirror.sheetOps = async () => [];
+  mirror.materialize = async () => [];
+  mirror.refreshFonts = async () => {};
+  mirror.syncScriptFonts = async () => {};
+  mirror.askWheel = async () => {};
+  mirror.encode = async (_stream, packet) => packet;
+
+  let videoReadyGen = 0;
+  let nearReady = false;
+  let waitDrainCalls = 0;
+  let releaseWaitDrain = null;
+  const baseState = () => ({
+    ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0],
+    focused: null, focus_visible: false, selection: null, fragment: null,
+    opaque: true, opaque_count: 1, pressed: 0, snapshot_complete: true,
+    loaded: 1, media_playing: false,
+    ...(videoReadyGen > 0 ? { video_ready_gen: videoReadyGen } : {}),
+  });
+  const nodes = [
+    { id: 'n1', parent: null, kind: 'document' },
+    { id: 'n2', parent: 'n1', kind: 'element', tag: 'html' },
+    { id: 'n3', parent: 'n2', kind: 'element', tag: 'body' },
+    { id: 'n4', parent: 'n3', kind: 'tile', tag: 'video', size: [1298, 580] },
+    { id: 'n5', parent: 'n3', kind: 'tile', tag: 'video', size: [1298, 580] },
+  ];
+
+  mirror.evaluate = async (_world, expr) => {
+    if (expr.endsWith('.snapshot()')) return { ...baseState(), nodes, root: 'n1' };
+    if (expr.includes('.waitDrain(')) {
+      waitDrainCalls += 1;
+      return await new Promise(resolve => { releaseWaitDrain = () => resolve(baseState()); });
+    }
+    if (expr.includes('.drain(')) return baseState();
+    if (expr.includes('.opaqueBoxes(')) {
+      const boxes = [];
+      if (nearReady) boxes.push({ id: 'n4', box: [0, 700, 1298, 580], view: [1298, 634], video: true, nearVideo: true });
+      if (videoReadyGen >= 2) boxes.push({ id: 'n5', box: [0, 760, 1298, 580], view: [1298, 634], video: true, nearVideo: true });
+      return boxes;
+    }
+    const m = /\.elementPixels\("([^"]+)"/.exec(expr);
+    if (m) {
+      return { x: 0, y: 0, width: 1298, height: 580, data_base64: `STILL_${m[1]}_GEN_${videoReadyGen}`, opaque: true };
+    }
+    if (expr.includes('.coveredBy(')) return {};
+    return null;
+  };
+
+  // Initial settled snapshot: video n4 is unloaded so tileKeys is empty and no tiles emit.
+  const first = await mirror.packet(stream, { subscription_id: 's1', generation: 1, after_sequence: 0 }, 'scope', undefined, Date.now() + 4000);
+  assert.equal(first.reset, true);
+  assert.equal(first.tiles, undefined);
+  assert.equal(stream.tileKeys, '');
+  assert.equal(stream.videoReadyGen, 0);
+
+  // Case A (inside long-poll wait): settled page parks in waitDrain; loadeddata fires and bumps ONLY video_ready_gen ->
+  // credit MUST exit long-poll immediately (not wait out 4000ms deadline) and pre-capture n4's start picture!
+  const startedA = Date.now();
+  const pendingA = mirror.packet(stream, { subscription_id: 's1', generation: 1, after_sequence: 1, wait_ms: 4000 }, 'scope', undefined, startedA + 4000);
+  for (let i = 0; i < 20 && !releaseWaitDrain; i++) await new Promise(r => setTimeout(r, 5));
+  assert.equal(waitDrainCalls, 1, 'settled credit should park in waitDrain');
+  videoReadyGen = 1;
+  nearReady = true;
+  releaseWaitDrain();
+  releaseWaitDrain = null;
+
+  const pktA = await Promise.race([
+    pendingA,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for video_ready_gen wake inside long-poll')), 500)),
+  ]).finally(() => { releaseWaitDrain?.(); });
+  assert.equal(pktA.sequence, 2);
+  assert.equal(stream.videoReadyGen, 1);
+  assert.equal(pktA.tiles?.length, 1, 'must pre-capture near-viewport video still immediately on video_ready_gen wake');
+  assert.equal(pktA.tiles[0].node_id, 'n4');
+  assert.equal(pktA.tiles[0].data_base64, 'STILL_n4_GEN_1');
+
+  // Case B (before entering long-poll wait): drain() already returns video_ready_gen=2 with empty DOM when n5 decodes ->
+  // credit MUST NOT enter waitDrain at all and MUST pre-capture n5's start picture immediately!
+  videoReadyGen = 2;
+  const pktB = await Promise.race([
+    mirror.packet(stream, { subscription_id: 's1', generation: 1, after_sequence: 2, wait_ms: 4000 }, 'scope', undefined, Date.now() + 4000),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for pre-loop video_ready_gen')), 500)),
+  ]);
+  assert.equal(waitDrainCalls, 1, 'pre-loop video_ready_gen change must bypass waitDrain completely');
+  assert.equal(pktB.sequence, 3);
+  assert.equal(stream.videoReadyGen, 2);
+  assert.equal(pktB.tiles?.length, 1);
+  assert.equal(pktB.tiles[0].node_id, 'n5');
+  assert.equal(pktB.tiles[0].data_base64, 'STILL_n5_GEN_2');
+});

@@ -2090,7 +2090,7 @@ export class Mirror2 {
       if (opaqueCount !== null) stream.opaqueCount = opaqueCount;
     }
     const nextVideoReadyGen = Number.isInteger(source?.video_ready_gen) ? source.video_ready_gen : 0;
-    const videoReadyChanged = !reset && !fallback && nextVideoReadyGen > 0 && nextVideoReadyGen !== (stream.videoReadyGen ?? 0);
+    const videoReadyChanged = !reset && !fallback && this.videoReadyDue(stream, source);
     if (reset || Number.isInteger(source?.video_ready_gen)) stream.videoReadyGen = nextVideoReadyGen;
     if (videoReadyChanged) stream.tilesPending = true;
     const scrollStill = !reset && !sized && !fallback && (quietDom || !this.recentInput(stream)) && this.scrollTilesDue(stream);
@@ -2335,7 +2335,11 @@ export class Mirror2 {
     }
     return delta;
   }
-  empty(stream, source) { return this.emptyDom(stream, source) && !this.tilesDue(stream) && !this.inputTilesDue(stream) && !(this.followsLayout(stream) && this.sizeDue(stream)); }
+  videoReadyDue(stream, source) {
+    const next = Number.isInteger(source?.video_ready_gen) ? source.video_ready_gen : 0;
+    return next > 0 && next !== (stream.videoReadyGen ?? 0);
+  }
+  empty(stream, source) { return this.emptyDom(stream, source) && !this.tilesDue(stream) && !this.inputTilesDue(stream) && !this.videoReadyDue(stream, source) && !(this.followsLayout(stream) && this.sizeDue(stream)); }
   // Protocol 1015: a stream whose viewer asked for `layout_delta` follows page size changes by delta: the viewer lays its
   // copy out itself. Deferred boxes (an incomplete copy) keep the old layout's geometry. Another width moves nearly every
   // box, so such a copy is read again; another height moves only what is sized or placed by the window's height, and the
@@ -2449,7 +2453,7 @@ export class Mirror2 {
   // Short burst hold so user click/key echoes never queue behind background continuation or image backfill.
   inputBurst(stream) { return Date.now() - (stream.inputAt ?? 0) < 250; }
   refinePending(stream) { for (const entry of stream.resources.values()) if (entry.previewed && !entry.sent) return true; return false; }
-  merge(a, b) { const lossy = [...(a.lossy_roots ?? []), ...(b.lossy_roots ?? [])]; return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], childSheets: [...(a.childSheets ?? []), ...(b.childSheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])], ...(lossy.length ? { lossy_roots: [...new Map(lossy).entries()] } : {}), ...(a.childOpaqueGrew || b.childOpaqueGrew ? { childOpaqueGrew: true } : {}) }; }
+  merge(a, b) { const lossy = [...(a.lossy_roots ?? []), ...(b.lossy_roots ?? [])]; const videoReadyGen = Math.max(Number.isInteger(a.video_ready_gen) ? a.video_ready_gen : 0, Number.isInteger(b.video_ready_gen) ? b.video_ready_gen : 0); return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], childSheets: [...(a.childSheets ?? []), ...(b.childSheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])], ...(lossy.length ? { lossy_roots: [...new Map(lossy).entries()] } : {}), ...(a.childOpaqueGrew || b.childOpaqueGrew ? { childOpaqueGrew: true } : {}), ...(videoReadyGen > 0 ? { video_ready_gen: videoReadyGen } : {}) }; }
   // Unattached foreign frames are opaque regions (masked captures only).
   opaque(records, ids) {
     for (const record of records) if (record.foreign) { delete record.foreign; if (ids.includes(record.id)) { record.kind = 'tile'; record.reason = 'cross_origin_frame'; } }

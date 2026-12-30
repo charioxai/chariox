@@ -68,7 +68,7 @@ export const tabVideoIsOff = (error: unknown): boolean => error instanceof Error
 const hostNeverBinds = (error: unknown): boolean =>
   error instanceof Error && /\bnative_worker_native_codec_incompatible\b/.test(error.message)
 const MAX_REGION_DISPLAYS = 6
-type Entry = { abort: AbortController; slot: Mirror2RegionSlot; sequence: number; surface?: Mirror2RegionSurface; display?: RegionDisplay; film?: Mirror2FilmBelow; geometry?: Mirror2RegionGeometry; done: Promise<void>; retryAt: number; retired: boolean; presented: boolean; attaching?: boolean; leaseToken?: object }
+type Entry = { abort: AbortController; slot: Mirror2RegionSlot; sequence: number; surface?: Mirror2RegionSurface; display?: RegionDisplay; film?: Mirror2FilmBelow; geometry?: Mirror2RegionGeometry; done: Promise<void>; retryAt: number; retired: boolean; presented: boolean; attaching?: boolean; leaseToken?: object; releasing?: Promise<void> }
 
 function geometry(binding: Mirror2RegionBinding | undefined, entry: Entry, tab: BrowserBinding): Mirror2RegionGeometry {
   const offset = binding?.region_offset, [width, height] = entry.slot.size
@@ -342,7 +342,9 @@ export class Mirror2RegionConsumer {
     const display = entry.display; entry.display = undefined; entry.geometry = undefined
     // Stop presenting immediately, including while unsubscribe is in flight.
     const surface = entry.surface; entry.surface = undefined
+    const prior = entry.releasing
     if (!display && !surface) {
+      if (prior) return prior
       if (!entry.attaching) this.releaseLeaseToken(entry)
       return Promise.resolve()
     }
@@ -352,10 +354,13 @@ export class Mirror2RegionConsumer {
         // The film stays below the page until the hole has left the screen.
         await film
         await display?.close(skipRemote ? { skipRemote: true } : undefined).catch(() => {})
+        await prior
       } finally {
-        if (!entry.attaching && !entry.display && !entry.surface) this.releaseLeaseToken(entry)
+        if (entry.releasing === task) entry.releasing = undefined
+        if (!entry.attaching && !entry.display && !entry.surface && !entry.releasing) this.releaseLeaseToken(entry)
       }
     })()
+    entry.releasing = task
     this.trackRetiring(this.backoffKey(entry.slot), task)
     return task
   }
