@@ -183,11 +183,11 @@ ${callAgentWhyStyles}
 .terminal-os .phone-window .phone-incall-primary > button { flex: 1 1 0; min-width: 0; }
 .terminal-os .phone-dtmf-log { color: var(--muted); font-variant-numeric: tabular-nums; text-align: center; min-height: calc(var(--px) * 18); }
 @media (max-width: 700px) {
-  .terminal-os .phone-bottom-dock { bottom: calc(var(--px) * 12 + var(--prompt-h)); }
+  .terminal-os .phone-bottom-dock { bottom: calc(var(--px) * 12 + max(var(--phone-prompt-reserve, var(--prompt-h)), var(--prompt-h))); }
   .terminal-os .phone-bottom-dock :is(.phone-pill-tab, .phone-bottom-search) { touch-action: none; }
   /* Scope to the Phone window so the shared button classes cannot shrink touch targets to a desktop row. */
   .terminal-os .phone-window :is(.phone-pill-tab, .phone-bottom-search, .phone-error-dismiss, .phone-error-action, .phone-dial-display button, .phone-list-toolbar button, .phone-row button, input:not([type="checkbox"])) { min-width: calc(var(--px) * 44); min-height: calc(var(--px) * 44); }
-  .terminal-os .phone-body { padding: calc(var(--px) * 12) calc(var(--density-gap) * 2) calc(var(--px) * 116 + var(--prompt-h)); scroll-padding-bottom: calc(var(--px) * 116 + var(--prompt-h)); }
+  .terminal-os .phone-body { padding: calc(var(--px) * 12) calc(var(--density-gap) * 2) calc(var(--px) * 116 + max(var(--phone-prompt-reserve, var(--prompt-h)), var(--prompt-h))); scroll-padding-bottom: calc(var(--px) * 116 + max(var(--phone-prompt-reserve, var(--prompt-h)), var(--prompt-h))); }
   .terminal-os .phone-body[data-phone-view="recent-detail"] { padding: calc(var(--px) * 12) calc(var(--density-gap) * 2) calc(var(--density-gap) * 3); scroll-padding-bottom: calc(var(--density-gap) * 3); }
   .terminal-os .phone-body-contacts + .phone-bottom-dock,
   .terminal-os .phone-body[data-phone-view="recent-detail"] + .phone-bottom-dock { margin-bottom: calc(var(--px) * 12 + max(var(--phone-prompt-reserve, var(--prompt-h)), var(--prompt-h))); }

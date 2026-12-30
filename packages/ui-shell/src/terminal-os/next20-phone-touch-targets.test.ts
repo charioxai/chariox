@@ -4,6 +4,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { overviewStyles } from "./overview-styles.js"
 import { notificationCenterStyles } from "./notification-center/notification-center-styles.js"
+import { phoneProgramStyles } from "./programs/phone/phone-styles.js"
 import { phoneShellStyles } from "./phone-shell-styles.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import { deviceSettingsChunk } from "./settings-window.js"
@@ -86,5 +87,18 @@ test("Notification Center interaction cards use var(--touch-target) across <=700
     notificationCenterStyles,
     /@media \(max-width: 700px\) \{[\s\S]*\.center-view \.center-card :is\(\.work-icon-action\.work-choice, \.button-danger\),\s*\.terminal-os \.center-card-reply input \{[^}]*min-height:var\(--touch-target\)/,
     "Phone interaction card action buttons (Approve/Refuse) and reply input use var(--touch-target) across <=700px",
+  )
+})
+
+test("PhoneWindow bottom dock and body padding lift above multi-line --phone-prompt-reserve across <=700px", () => {
+  assert.match(
+    phoneProgramStyles,
+    /@media \(max-width: 700px\) \{[\s\S]*\.phone-bottom-dock \{ bottom: calc\(var\(--px\) \* 12 \+ max\(var\(--phone-prompt-reserve, var\(--prompt-h\)\), var\(--prompt-h\)\)\); \}/,
+    "PhoneWindow floating bottom dock lifts above a multi-line --phone-prompt-reserve",
+  )
+  assert.match(
+    phoneProgramStyles,
+    /@media \(max-width: 700px\) \{[\s\S]*\.phone-body \{ padding: calc\(var\(--px\) \* 12\) calc\(var\(--density-gap\) \* 2\) calc\(var\(--px\) \* 116 \+ max\(var\(--phone-prompt-reserve, var\(--prompt-h\)\), var\(--prompt-h\)\)\);/,
+    "PhoneWindow body bottom padding reserves space for a multi-line --phone-prompt-reserve",
   )
 })
