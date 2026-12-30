@@ -136,16 +136,20 @@ const hiddenOverflow = (overflow: string): boolean => overflow === 'hidden' || o
 export class Mirror2Wheel {
   private glides = new Map<Element, Glide>()
   private steps = new WeakMap<Element, number>() // the previous step's time per scroller
+  private movedEl: Element | null = null
   private frame = 0
   private readonly onTick: FrameRequestCallback = () => this.tick()
   // `anchored`: Chrome itself keeps the place of this document's own scroller when its content changes (scroll anchoring).
   // `onWrite`: notifies the renderer synchronously whenever a wheel glide moves a scroller, closing the gap before the async scroll event.
   constructor(private request: (fn: FrameRequestCallback) => number, private cancelFrame: (handle: number) => void, private anchored: (doc: Document) => boolean = () => false, private onWrite?: (el: Element) => void) {}
+  lastMoved(): Element | null { return this.movedEl }
   private write(glide: Glide, notify = true): void {
     const { el } = glide, [px, py] = position(el), options = { left: glide.x, top: glide.y, behavior: 'instant' as ScrollBehavior }
     if (root(el)) view(el).scrollTo(options); else el.scrollTo(options)
     glide.at = position(el)
-    if (notify && (glide.at[0] !== px || glide.at[1] !== py)) this.onWrite?.(el)
+    const moved = glide.at[0] !== px || glide.at[1] !== py
+    if (moved) this.movedEl = el
+    if (notify && moved) this.onWrite?.(el)
   }
   // False when a native keyboard, scrollbar or layout move owns the position now. A page Chrome held in place under the glide
   // goes on from there with its remaining travel.
@@ -172,6 +176,7 @@ export class Mirror2Wheel {
   // 'scrolled': taken here (the caller prevents its default); 'native': the viewer's own wheel default
   // applies; 'page': nothing scrolls, so only the kernel's page can react (the caller forwards it).
   take(event: WheelEvent, target: Element | null, now = performance.now(), topDoc?: Document): 'scrolled' | 'native' | 'page' {
+    this.movedEl = null
     if (!target || event.ctrlKey) return 'native'
     const rawDx = event.deltaX, rawDy = event.deltaY
     if (!rawDx && !rawDy) return 'native'

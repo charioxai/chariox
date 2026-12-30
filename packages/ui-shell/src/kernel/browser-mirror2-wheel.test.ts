@@ -161,3 +161,20 @@ test('Mirror2Wheel notifies onWrite synchronously on glide steps including post-
   assert.equal(writes.length, beforeSettle + 1, 'settle() does not double-fire onWrite')
   wheel.close()
 })
+
+test('Mirror2Wheel.lastMoved() reports the scroller moved by take() and clears when nothing moved', () => {
+  const styles = new WeakMap<FakeEl, FakeStyle>()
+  const { doc, makeEl } = makeFakeDoc(styles)
+  const scroller = makeEl({ overflowY: 'auto' }, { parentElement: doc.body, scrollHeight: 1200, clientHeight: 200 })
+  const child = makeEl({}, { parentElement: scroller })
+  const wheel = new Mirror2Wheel(() => 1, () => {})
+
+  assert.equal(wheel.lastMoved(), null)
+  assert.equal(wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, child as unknown as Element, 100, doc as unknown as Document), 'scrolled')
+  assert.equal(wheel.lastMoved(), scroller as unknown as Element)
+
+  // Ctrl+wheel delegates to native zoom without moving a scroller: lastMoved() resets to null.
+  assert.equal(wheel.take({ ctrlKey: true, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, child as unknown as Element, 150, doc as unknown as Document), 'native')
+  assert.equal(wheel.lastMoved(), null)
+  wheel.close()
+})

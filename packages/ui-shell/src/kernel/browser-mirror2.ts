@@ -2747,10 +2747,6 @@ export class BrowserMirror2Renderer {
       if (!forward) {
         const hitTarget = target(event)
         const rootDoc = this.doc, rootView = rootDoc?.defaultView
-        const candidates: Array<{ el: Element; left: number; top: number }> = []
-        for (let el: Element | null = hitTarget, depth = 0; el && depth < 512; el = this.composedWheelParent(el, rootDoc), depth++) {
-          candidates.push({ el, left: el.scrollLeft, top: el.scrollTop })
-        }
         const x = view.scrollX, y = view.scrollY
         const rx = rootView?.scrollX ?? 0, ry = rootView?.scrollY ?? 0
         const taken = this.wheel.take(wheel, hitTarget, undefined, this.pageWheel ? undefined : (rootDoc ?? undefined))
@@ -2760,7 +2756,7 @@ export class BrowserMirror2Renderer {
         if (taken !== 'page' && !wheel.ctrlKey) {
           // Row 2564: a wheel before any pointer move is the first word of where the pointer rests.
           if (!wheel.buttons && !this.pointerReported && this.pendingMove === null) this.queueHoverMove(doc, wheel.clientX, wheel.clientY, null)
-          const moved = candidates.find(c => c.el.scrollLeft !== c.left || c.el.scrollTop !== c.top)?.el
+          const moved = this.wheel.lastMoved()
           const rootMoved = (doc === this.doc && this.wheel.rootTarget(doc) !== null) || view.scrollX !== x || view.scrollY !== y
           const dx = wheel.shiftKey && !wheel.deltaX ? wheel.deltaY : wheel.deltaX
           const dy = wheel.shiftKey && !wheel.deltaX ? 0 : wheel.deltaY

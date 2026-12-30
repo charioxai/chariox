@@ -496,3 +496,49 @@ test('row 1448 the front canvas lies over the page copy only after a press and l
   sink.close();assert.equal(front.removed,true);
  }finally{sink.close();globalThis.MutationObserver=prior;}
 });
+test('hidden VideoSink skips layout/style reflows on ancestor attribute churn in Mirror2 mode and syncs when shown',()=>{
+ const priorMutation=globalThis.MutationObserver,priorResize=globalThis.ResizeObserver;
+ let onMutate=null,onResize=null,computedCalls=0,offsetReads=0,styleWrites=0;
+ globalThis.MutationObserver=class{constructor(cb){onMutate=cb;}observe(){}disconnect(){}};
+ globalThis.ResizeObserver=class{constructor(cb){onResize=cb;}observe(){}disconnect(){}};
+ try{
+  const trackedStyle=()=>new Proxy({},{set(target,key,value){styleWrites++;target[key]=value;return true;}});
+  const nodes=[];
+  const make=()=>{const node={width:8,height:8,style:trackedStyle(),dataset:{},hidden:false,setAttribute(){},remove(){},getContext:()=>({clearRect(){}}),transferControlToOffscreen:()=>node};nodes.push(node);return node;};
+  const parent={style:{position:'relative'},parentElement:null,insertBefore(){}};
+  const document={hidden:false,defaultView:{getComputedStyle(el){if(el===canvas)computedCalls++;return {position:'absolute',objectFit:'fill',display:el.hidden?'none':'block',zIndex:'1'};}},createElement:make};
+  const canvas=make();
+  canvas.hidden=true;canvas.ownerDocument=document;canvas.parentElement=parent;
+  canvas.style={left:'5px',top:'6px',width:'80px',height:'40px',position:'absolute',opacity:'',background:''};
+  for(const prop of ['offsetLeft','offsetTop','offsetWidth','offsetHeight']){
+   Object.defineProperty(canvas,prop,{get(){offsetReads++;return 0;},configurable:true});
+  }
+  const sink=new VideoSink(canvas,()=>{},{direct:true,offscreen:true});
+  try{
+   sink.setup({setCanvas(){},setFront(){},showFront(){}});
+   const afterSetupComputed=computedCalls,afterSetupOffset=offsetReads,afterSetupWrites=styleWrites;
+   // Ancestor mutations (e.g. Mirror2 packet/scroll thumb attributes) while hidden must do zero reflows/style writes.
+   for(let i=0;i<20;i++){
+    onMutate([{target:parent,attributeName:'data-mirror-sequence'}]);
+    onResize();
+   }
+   assert.equal(computedCalls,afterSetupComputed,'hidden VideoSink must not call getComputedStyle on ancestor mutations');
+   assert.equal(offsetReads,afterSetupOffset,'hidden VideoSink must not read offset* layout metrics while hidden');
+   assert.equal(styleWrites,afterSetupWrites,'hidden VideoSink must not rewrite sibling styles while hidden');
+   // armFront() immediately syncs front canvas geometry when unhiding front over Mirror2.
+   const front=nodes[2];
+   sink.armFront();
+   assert.equal(front.hidden,false);
+   assert.deepEqual([front.style.left,front.style.top,front.style.width,front.style.height],['5px','6px','80px','40px']);
+   // Unhiding the hidden sink canvas immediately unhides and positions the video sibling too.
+   const video=nodes[1];
+   canvas.hidden=false;
+   for(const [k,v] of [['offsetLeft',12],['offsetTop',18],['offsetWidth',320],['offsetHeight',200]]){
+    Object.defineProperty(canvas,k,{get(){offsetReads++;return v;},configurable:true});
+   }
+   onMutate([{target:canvas,attributeName:'hidden'}]);
+   assert.equal(video.hidden,false);
+   assert.deepEqual([video.style.left,video.style.top,video.style.width,video.style.height],['12px','18px','320px','200px']);
+  }finally{sink.close();}
+ }finally{globalThis.MutationObserver=priorMutation;globalThis.ResizeObserver=priorResize;}
+});

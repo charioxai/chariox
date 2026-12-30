@@ -57,34 +57,43 @@ export class VideoSink {
   }
   if(front){front.hidden=true;front.setAttribute?.('aria-hidden','true');Object.assign(front.style,{position:'absolute',pointerEvents:'none'});parent.insertBefore(front,this.canvas);}
   this.front=front;
+  const applyStyle=(el,next)=>{for(const [k,v] of Object.entries(next))if(el.style[k]!==v)el.style[k]=v;};
   const sync=()=>{
-   video.hidden=this.canvas.hidden;
+   if(video.hidden!==this.canvas.hidden)video.hidden=this.canvas.hidden;
    if(front&&!front.hidden){
     if(!this.canvas.hidden)this.dropFrontAfterPaint();
     // Back to the page copy before the front canvas had left: it must not stay over the living page.
     else if(this.frontLeaving)this.dropFront();
    }
+   // While both video and front canvases are hidden (pure Mirror2 mode), nothing paints on either
+   // sibling: skip getComputedStyle/offset* reflows and style writes until one becomes visible.
+   if(this.canvas.hidden&&(!front||front.hidden))return;
    const style=document.defaultView?.getComputedStyle(this.canvas);
-   const box={
-    left:`${this.canvas.offsetLeft??0}px`,
-    top:`${this.canvas.offsetTop??0}px`,
-    width:`${this.canvas.offsetWidth??this.canvas.width}px`,
-    height:`${this.canvas.offsetHeight??this.canvas.height}px`,
-    objectFit:style?.objectFit??'fill',
-    visibility:style?.visibility&&style.visibility!=='visible'?style.visibility:'',
-    display:style?.display==='none'?'none':'',
-    zIndex:style?.zIndex&&style.zIndex!=='auto'?style.zIndex:'',
-   };
-   Object.assign(video.style,box);
+   const objectFit=style?.objectFit??'fill';
+   const zIndex=style?.zIndex&&style.zIndex!=='auto'?style.zIndex:'';
+   if(!this.canvas.hidden){
+    const box={
+     left:`${this.canvas.offsetLeft??0}px`,
+     top:`${this.canvas.offsetTop??0}px`,
+     width:`${this.canvas.offsetWidth??this.canvas.width}px`,
+     height:`${this.canvas.offsetHeight??this.canvas.height}px`,
+     objectFit,
+     visibility:style?.visibility&&style.visibility!=='visible'?style.visibility:'',
+     display:style?.display==='none'?'none':'',
+     zIndex,
+    };
+    applyStyle(video,box);
+    if(front&&!front.hidden)applyStyle(front,{...box,zIndex:zIndex||'1'});
+    return;
+   }
    // The front canvas is on the screen exactly while the sink canvas is still hidden. A hidden element measures 0x0 and
    // "not displayed", so take the place the page has already given it.
    // The page copy's frame has layer 1 and makes no layer group of its own: without a number the canvas lies under it, unseen.
    // It keeps that layer until it leaves: the page copy is still there for two frames after the sink canvas is shown.
-   if(front){
-    const own=this.canvas.style;
-    Object.assign(front.style,this.canvas.hidden?{left:own.left||'0px',top:own.top||'0px',width:own.width||'100%',height:own.height||'100%',objectFit:box.objectFit,visibility:'',display:'',zIndex:box.zIndex||'1'}:{...box,zIndex:box.zIndex||'1'});
-   }
+   const own=this.canvas.style;
+   applyStyle(front,{left:own.left||'0px',top:own.top||'0px',width:own.width||'100%',height:own.height||'100%',objectFit,visibility:'',display:'',zIndex:zIndex||'1'});
   };
+  this.sync=sync;
   sync();
   if(globalThis.ResizeObserver){this.resize=new ResizeObserver(sync);this.resize.observe(this.canvas);this.resize.observe(parent);}
   if(globalThis.MutationObserver){
@@ -107,7 +116,7 @@ export class VideoSink {
   if(this.closed||!this.front||!this.canvas.hidden)return;
   clearTimeout(this.frontTimer);this.frontTimer=setTimeout(()=>this.dropFront(),ms);
   if(!this.front.hidden)return;
-  this.decoder.showFront(true);this.front.hidden=false;
+  this.decoder.showFront(true);this.front.hidden=false;this.sync?.();
  }
  dropFront(){
   clearTimeout(this.frontTimer);this.frontTimer=undefined;this.frontLeaving=false;this.frontTurn=undefined;
@@ -158,7 +167,7 @@ export class VideoSink {
   this.onTiming('client_present',job.outcome.writtenAt,{sequence:job.sequence,...mark,decodedAt:job.outcome.decodedAt,writtenAt:job.outcome.writtenAt,mediaTimestamp:timestamp});
   for(const [older,pending]of this.presentationJobs)if(older<timestamp){this.presentationJobs.delete(older);this.onTiming('client_present_drop',pending.outcome.decodedAt,{sequence:pending.sequence});}
  }
- stopTrack(){if(this.videoCallback!==undefined)this.video?.cancelVideoFrameCallback?.(this.videoCallback);this.videoCallback=undefined;this.presentationJobs.clear();this.presentationMarks.clear();this.lastPresentedTimestamp=-Infinity;this.resize?.disconnect();this.mutation?.disconnect();this.resize=null;this.mutation=null;this.track?.stop();this.track=null;this.workerCanvas=false;clearTimeout(this.frontTimer);this.frontTimer=undefined;this.front?.remove();this.front=null;if(this.video){this.video.pause?.();this.video.srcObject=null;this.video.remove();this.video=null;}this.restoreStyle();}
+ stopTrack(){this.sync=null;if(this.videoCallback!==undefined)this.video?.cancelVideoFrameCallback?.(this.videoCallback);this.videoCallback=undefined;this.presentationJobs.clear();this.presentationMarks.clear();this.lastPresentedTimestamp=-Infinity;this.resize?.disconnect();this.mutation?.disconnect();this.resize=null;this.mutation=null;this.track?.stop();this.track=null;this.workerCanvas=false;clearTimeout(this.frontTimer);this.frontTimer=undefined;this.front?.remove();this.front=null;if(this.video){this.video.pause?.();this.video.srcObject=null;this.video.remove();this.video=null;}this.restoreStyle();}
  // Called only after the ordered video job passed the worker geometry check.
  async commit(result,frame){
   const image=result.image??result;
