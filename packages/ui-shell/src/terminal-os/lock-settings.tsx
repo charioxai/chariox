@@ -12,6 +12,7 @@ import { heyPhoneWhileLockedUse, talkWhileLockedReadyUse, talkWhileLockedUse } f
 import { ChoiceRow } from "./choice-row.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Overlay } from "./overlay.js"
+import { useDelayedReveal } from "./programs/files/delayed-loading-mark.js"
 import { useDeviceLock, useDeviceLockHost, useOwnerVoiceRecorded } from "./data/use-device-lock.js"
 
 const lockSettingsStyles = `
@@ -66,6 +67,8 @@ export const LockSettingsPage = memo(function LockSettingsPage({
   useHeadStyle("lock-settings", lockSettingsStyles)
   const host = useDeviceLockHost(kernels, storage, principal)
   const lock = useDeviceLock(navigator, host.kernel?.id ?? null, host.kernel !== null)
+  const pendingInitial = lock.loading && !lock.state
+  const showLockLoading = useDelayedReveal(pendingInitial)
   const [sheet, setSheet] = useState<PinSheetMode | null>(null)
   const [sheetError, setSheetError] = useState<string | null>(null)
   const [statusNote, setStatusNote] = useState<string | null>(null)
@@ -216,8 +219,8 @@ export const LockSettingsPage = memo(function LockSettingsPage({
         <div className="device-lock-settings-copy">
           <span className="settings-kernel-name">Screen lock PIN</span>
           <span className="device-lock-settings-meta">
-            {lock.loading
-              ? "Checking lock status…"
+            {pendingInitial
+              ? showLockLoading ? "Checking lock status…" : "\u00a0"
               : pinConfigured
                 ? state?.locked
                   ? "PIN set · Device is locked"
@@ -228,7 +231,7 @@ export const LockSettingsPage = memo(function LockSettingsPage({
           </span>
         </div>
         <div className="device-lock-settings-actions">
-          {pinConfigured ? (
+          {pendingInitial ? null : pinConfigured ? (
             <>
               <ActionButton
                 kind="secondary"
@@ -262,7 +265,8 @@ export const LockSettingsPage = memo(function LockSettingsPage({
 
       <ChoiceRow
         label="Auto-lock"
-        value={autoLockValue(state?.auto_lock_secs)}
+        value={state ? autoLockValue(state.auto_lock_secs) : "__loading__"}
+        placeholder=""
         options={autoLockOptions}
         disabled={lock.busy || lock.loading}
         change={value => { void handleAutoLockChange(value) }}
