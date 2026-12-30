@@ -131,10 +131,10 @@ test("row 2991: two pages keep their own text on reload and recover both after c
   save(first, "alph")
   assert.equal(read(second), "alph")
   save(second, "alphaw")
-  save(first, "alpha")
+  save(first, "alphaz")
   assert.equal(read(page(secondTab)), "alphaw")
-  assert.equal(read(page(firstTab)), "alpha")
-  const both = ["alpha", "alphaw"]
+  assert.equal(read(page(firstTab)), "alphaz")
+  const both = ["alphaw", "alphaz"]
   assert.deepEqual(read(page()).split("\n\n").sort(), both)
   assert.deepEqual(readUnacceptedPrompt(first, "person", "agent").text.split("\n\n").sort(), both)
   assert.equal(readPromptDraft(page(), "other", "agent").text, "")
@@ -185,4 +185,16 @@ test("row 2991: another page's send in flight stays separate when typing begins"
   assert.ok(savePromptDraft(b, "person", "target", { text: "keep me", attachments: [] }).saved)
   assert.ok(releaseUnsentPrompt(a, "person", held.sendId).saved)
   assert.equal(readUnacceptedPrompt(page(), "person", "target").text, "keep me")
+})
+
+test("row 2991: after closing, show equal and earlier versions once, keeping the longest text", () => {
+  const local = memoryStorage(), page = () => browserClientStorage(() => local, memoryStorage)
+  const pages = [page(), page(), page(), page()]
+  const read = (client: typeof pages[number]) => readPromptDraft(client, "person", "agent").text
+  for (const client of pages) assert.equal(read(client), "")
+  const words = ["alpha", "alphaw", "alphaw", "alp"]
+  pages.forEach((client, i) => assert.ok(savePromptDraft(client, "person", "agent", { text: words[i]!, attachments: [] }).saved))
+  assert.deepEqual(pages.map(read), words)
+  assert.equal(read(page()), "alphaw")
+  assert.equal(readUnacceptedPrompt(pages[0]!, "person", "agent").text, "alphaw")
 })
