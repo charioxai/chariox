@@ -46,3 +46,55 @@ test("row 1769: a card shows the call's input when the App has no rows for it", 
   assert.deepEqual(appConfirmationRows(read({ input: "{}" })), [])
   assert.deepEqual(appConfirmationRows(read({ preview: [{ label: "To", value: "sam" }] })), [{ label: "To", value: "sam" }])
 })
+
+test("row 3111: Calendar confirmation When rows format in the screen timezone and locale", () => {
+  const prevTz = process.env.TZ
+  process.env.TZ = "Europe/Madrid"
+  try {
+    const startMs = Date.UTC(2026, 11, 29, 8, 0, 0)
+    const endMs = Date.UTC(2026, 11, 29, 9, 0, 0)
+    const calendarFrame = {
+      ...frame,
+      installation_id: "calendar",
+      app_id: "com.chariox.calendar",
+      app_name: "Calendar",
+      action_name: "calendar_invite",
+      group_name: "Invite and answer people",
+      labels: ["reaches_people"],
+    }
+    const readCalendar = (extra: Record<string, unknown>) =>
+      readRoomSnapshot(
+        snapshot(card("app-confirm-cal", { requested_at_ms: Date.UTC(2026, 11, 29, 7, 0, 0), app_confirmation: { ...calendarFrame, ...extra } })),
+        "room-1",
+      ).interactions[0]!.appConfirmation!
+
+    // Legacy ISO When row (e.g. from older Calendar or cancel/respond)
+    const legacyRows = appConfirmationRows(readCalendar({
+      input: JSON.stringify({ id: "ev-1", revision: "r1" }),
+      preview: [{ label: "Event", value: "Standup" }, { label: "When", value: "2026-12-29T08:00:00.000Z – 2026-12-29T09:00:00.000Z" }],
+    }))
+    const legacyWhen = legacyRows.find(r => r.label === "When")?.value ?? ""
+    assert.doesNotMatch(legacyWhen, /T\d{2}:\d{2}|Z\b|\bUTC\b/)
+    assert.match(legacyWhen, /Dec 29(?:, 2026)?, 09:00 – 10:00/)
+
+    // Input carrying startMs/endMs overrides a UTC-formatted server preview into screen local time
+    const serverUtcRows = appConfirmationRows(readCalendar({
+      input: JSON.stringify({ calendarId: "work", title: "Standup", startMs, endMs, guests: ["a@example.org"] }),
+      preview: [{ label: "Event", value: "Standup" }, { label: "When", value: "Dec 29, 08:00 – 09:00" }],
+    }))
+    const screenWhen = serverUtcRows.find(r => r.label === "When")?.value ?? ""
+    assert.match(screenWhen, /Dec 29(?:, 2026)?, 09:00 – 10:00/)
+
+    // Non-Calendar app's When row stays untouched
+    const otherRows = appConfirmationRows(
+      readRoomSnapshot(
+        snapshot(card("app-confirm-other", { app_confirmation: { ...frame, preview: [{ label: "When", value: "2026-12-29T08:00:00.000Z – 2026-12-29T09:00:00.000Z" }] } })),
+        "room-1",
+      ).interactions[0]!.appConfirmation!,
+    )
+    assert.equal(otherRows[0]?.value, "2026-12-29T08:00:00.000Z – 2026-12-29T09:00:00.000Z")
+  } finally {
+    if (prevTz === undefined) delete process.env.TZ
+    else process.env.TZ = prevTz
+  }
+})

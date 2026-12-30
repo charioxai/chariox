@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { formatCalendarReminderBody } from "@chariox/kernel-client/local-clock"
 import { formatRuntimeNoticeMessage } from "@chariox/kernel-client/runtime-notice"
 import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
 // The person's Inbox on one kernel (OSS docs/NOTIFICATION_CENTER_PLAN.md sections 4 and 17), read from the kernel resource feed: every
@@ -15,6 +16,7 @@ import { kernelAccessRequesterName } from "../passkeys/kernel-access-requester.j
 export const BUILTIN_PHONE_APP_ID = "builtin:phone"
 export const BUILTIN_MESSAGES_APP_ID = "builtin:messages"
 export const BUILTIN_MAIL_APP_ID = "com.chariox.mail"
+export const BUILTIN_CALENDAR_APP_ID = "com.chariox.calendar"
 
 export type PersonInboxCardOriginKind = "room_agent" | "assistant" | "app" | "chariox"
 
@@ -313,7 +315,11 @@ function fallbackNoticeOrigin(roomId: string, notice: PersonInboxNotice): Person
     }
   }
   if (notice.action?.kind === "open_app") {
-    const appName = notice.action.appId === BUILTIN_MAIL_APP_ID ? "Mail" : notice.action.appId
+    const appName = notice.action.appId === BUILTIN_MAIL_APP_ID
+      ? "Mail"
+      : notice.action.appId === BUILTIN_CALENDAR_APP_ID
+        ? "Calendar"
+        : notice.action.appId
     return {
       kind: "app",
       label: appName,
@@ -391,7 +397,18 @@ function readCard(value: unknown): PersonInboxCard | null {
     if (roomId === "" && notice.origin !== "kernel") return null
     const origin = appNotifyOrigin(notice, parsedOrigin) ?? parsedOrigin ?? fallbackNoticeOrigin(roomId, notice)
     const delivery = parsedDelivery ?? (snoozedUntilMs === null && !notice.read && notice.priority !== "low" ? "banner_and_sound" : "center_only")
-    return { cardId, roomId, snoozedUntilMs, origin, delivery, kind: "notice", notice }
+    const localizedNotice = origin.appId === BUILTIN_CALENDAR_APP_ID
+      ? (() => {
+          const itemData = origin.itemTarget?.kind === "open_app"
+            ? origin.itemTarget.itemData
+            : notice.action?.kind === "open_app"
+              ? notice.action.itemData
+              : null
+          const formattedBody = formatCalendarReminderBody(notice.body, itemData, notice.createdAtMs)
+          return formattedBody === notice.body ? notice : { ...notice, body: formattedBody }
+        })()
+      : notice
+    return { cardId, roomId, snoozedUntilMs, origin, delivery, kind: "notice", notice: localizedNotice }
   }
   if (body.workflow || body.flag) return null
   const interaction = isRecord(body.needs_you) && isRecord(body.needs_you.interaction) ? readRoomInteraction(body.needs_you.interaction) : null

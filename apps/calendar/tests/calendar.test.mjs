@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createCalendar } from '../runtime/calendar.mjs';
 import { groupOf } from './groups.mjs';
 
@@ -347,4 +348,71 @@ test('calendar_search finds events by title, location, notes and guests with bou
   assert.equal(tools.calendar_search({ query: 'dentist', includeHidden: false }).events.length, 0);
   // Pending invitation count reported in calendar_list
   assert.equal(tools.calendar_list().pendingInvitations, 0);
+});
+
+test('reminder bodies show local day and hour in the reader language, never raw ISO UTC', () => {
+  const run = (tz, locale, event) =>
+    JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `
+            const { createCalendar } = await import(${JSON.stringify(new URL('../runtime/calendar.mjs', import.meta.url).href)});
+            const event = ${JSON.stringify(event)};
+            let now = event.startMs - 15 * 60000;
+            const notices = [];
+            const app = createCalendar({
+              file: ':memory:',
+              now: () => now,
+              remote: { async sync() {} },
+              schedule: { set() {}, cancel() {} },
+              notifications: { raise: (item) => notices.push(item), clear() {} },
+            });
+            await app.tools.calendar_create(event);
+            now = event.startMs - 5 * 60000;
+            await app.wake({ id: 'reminders' });
+            await app.lifecycle.shutdown();
+            process.stdout.write(JSON.stringify(notices[0]));
+          `,
+        ],
+        { encoding: 'utf8', env: { ...process.env, TZ: tz, LC_ALL: locale } },
+      ),
+    );
+
+  const dec29 = Date.UTC(2026, 11, 29, 8, 0, 0);
+  const timed = {
+    calendarId: 'local',
+    title: 'Row 1447 Test Event',
+    location: 'Room B',
+    startMs: dec29,
+    endMs: dec29 + 3600000,
+    reminderMinutes: 10,
+  };
+
+  const madridEn = run('Europe/Madrid', 'en_US.UTF-8', timed);
+  assert.doesNotMatch(madridEn.body, /T\d{2}:\d{2}|Z\b|\bUTC\b/);
+  assert.equal(madridEn.body, 'Dec 29, 09:00 · Room B');
+  assert.equal(madridEn.itemData.startMs, dec29);
+  assert.equal(madridEn.itemData.allDay, false);
+  assert.equal(madridEn.itemData.location, 'Room B');
+
+  const madridDe = run('Europe/Madrid', 'de_DE.UTF-8', timed);
+  assert.match(madridDe.body, /^29\. Dez\.?,? 09:00 · Room B$/);
+
+  const nyEn = run('America/New_York', 'en_US.UTF-8', timed);
+  assert.equal(nyEn.body, 'Dec 29, 03:00 · Room B');
+
+  const allDay = {
+    calendarId: 'local',
+    title: 'Holiday',
+    startMs: Date.UTC(2026, 11, 29),
+    endMs: Date.UTC(2026, 11, 30),
+    allDay: true,
+    reminderMinutes: 10,
+  };
+  const allDayNy = run('America/New_York', 'en_US.UTF-8', allDay);
+  assert.equal(allDayNy.body, 'Dec 29');
+  assert.equal(allDayNy.itemData.allDay, true);
 });

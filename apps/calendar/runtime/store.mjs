@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
+import { formatEventStart } from './format.mjs';
 
 export function key(...parts) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -351,8 +352,13 @@ export class Store {
         await notifications.raise({
           itemId: id,
           title: event.title.slice(0, 120),
-          body: [new Date(event.startMs).toISOString(), event.location].filter(Boolean).join(' · '),
-          itemData: { eventId: id, startMs: event.startMs, allDay: Boolean(event.allDay) },
+          body: [formatEventStart(event, now), event.location].filter(Boolean).join(' · '),
+          itemData: {
+            eventId: id,
+            startMs: event.startMs,
+            allDay: Boolean(event.allDay),
+            ...(event.location ? { location: event.location } : {}),
+          },
         });
         this.db
           .prepare('UPDATE events SET notified=? WHERE id=? AND due=?')

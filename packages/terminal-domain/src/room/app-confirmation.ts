@@ -5,6 +5,7 @@
 // `input` it will run.
 
 import type { AppActionLabel } from "@chariox/kernel-client/kernel-types"
+import { formatCalendarRange } from "@chariox/kernel-client/local-clock"
 
 export interface AppConfirmation {
   readonly installationId: string
@@ -25,9 +26,43 @@ export interface AppConfirmation {
 
 export const isAppConfirmationInteraction = (interactionId: string): boolean => interactionId.startsWith("app-confirm-")
 
+const CALENDAR_APP_ID = "com.chariox.calendar"
+const ISO_RANGE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s*[–-]\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)$/
+
+function calendarWhenFromInput(input: string): { startMs: number; endMs: number; allDay: boolean } | null {
+  try {
+    const parsed = JSON.parse(input) as Record<string, unknown> | null
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+    if (typeof parsed.startMs === "number" && Number.isFinite(parsed.startMs) && typeof parsed.endMs === "number" && Number.isFinite(parsed.endMs)) {
+      return { startMs: parsed.startMs, endMs: parsed.endMs, allDay: parsed.allDay === true }
+    }
+  } catch {
+    // Truncated or non-JSON input falls back to the preview row itself.
+  }
+  return null
+}
+
+function formatCalendarWhenRow(value: string, input: string): string {
+  const fromInput = calendarWhenFromInput(input)
+  if (fromInput) {
+    return formatCalendarRange(fromInput.startMs, fromInput.endMs, fromInput.allDay) || value
+  }
+  const match = ISO_RANGE.exec(value.trim())
+  if (!match) return value
+  const startMs = Date.parse(match[1]!)
+  const endMs = Date.parse(match[2]!)
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return value
+  return formatCalendarRange(startMs, endMs, false) || value
+}
+
 /** What the card shows of the call: the App's own rows, or the input itself when the App has none. */
 export function appConfirmationRows(confirmation: AppConfirmation): NonNullable<AppConfirmation["preview"]> {
-  if (confirmation.preview) return confirmation.preview
+  if (confirmation.preview) {
+    if (confirmation.appId !== CALENDAR_APP_ID) return confirmation.preview
+    return confirmation.preview.map(row =>
+      row.label === "When" ? { label: row.label, value: formatCalendarWhenRow(row.value, confirmation.input) } : row,
+    )
+  }
   return confirmation.input === "{}" ? [] : [{ label: "Input", value: confirmation.input }]
 }
 

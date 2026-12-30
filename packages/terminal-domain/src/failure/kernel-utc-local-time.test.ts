@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import test from "node:test"
 import { recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import { formatRuntimeNoticeMessage } from "@chariox/kernel-client"
@@ -302,4 +303,120 @@ test("only kernel-authored cards/failures/notices convert UTC; permission comman
     assert.ok("GetClientCatalogSnapshot" in req && req.GetClientCatalogSnapshot)
     assert.equal((req.GetClientCatalogSnapshot as Record<string, unknown>).client_time_zone, "Europe/Madrid")
   })
+})
+
+test("row 3111: Calendar reminder cards format event day and hour in the screen timezone and locale", () => {
+  const startMs = Date.UTC(2026, 11, 29, 8, 0, 0)
+  const createdAtMs = Date.UTC(2026, 11, 29, 7, 50, 0)
+  const calendarCard = (
+    cardId: string,
+    body: string,
+    itemData: Record<string, unknown>,
+  ) => ({
+    card_id: cardId,
+    session_id: "",
+    origin: {
+      kind: "app",
+      label: "Calendar",
+      app_id: "com.chariox.calendar",
+      app_name: "Calendar",
+      item_target: {
+        kind: "open_app",
+        kernel_id: "k1",
+        app_id: "com.chariox.calendar",
+        item_id: "ev-1",
+        item_data: itemData,
+      },
+    },
+    body: {
+      notice: {
+        card_type: "app_notification_notice_origin_app",
+        agent_id: "app:com.chariox.calendar",
+        title: "Row 1447 Test Event",
+        body,
+        origin: "kernel",
+        created_at_ms: createdAtMs,
+        read: false,
+        action: {
+          kind: "open_app",
+          kernel_id: "k1",
+          app_id: "com.chariox.calendar",
+          item_id: "ev-1",
+          item_data: itemData,
+          label: "Open in Calendar",
+        },
+      },
+    },
+  })
+
+  withTimeZone("Europe/Madrid", () => {
+    const inbox = personInboxResource.sanitize({
+      cards: [
+        calendarCard("cal-legacy", "2026-12-29T08:00:00.000Z", { eventId: "ev-1", startMs, allDay: false }),
+        calendarCard("cal-legacy-loc", "2026-12-29T08:00:00.000Z · Room B", { eventId: "ev-1", startMs, allDay: false }),
+        calendarCard("cal-server-utc", "Dec 29, 08:00 · Room B", { eventId: "ev-1", startMs, allDay: false, location: "Room B" }),
+        {
+          card_id: "mail-iso",
+          session_id: "",
+          origin: { kind: "app", label: "Mail", app_id: "com.chariox.mail", app_name: "Mail" },
+          body: {
+            notice: {
+              card_type: "app_notification_notice_origin_app",
+              agent_id: "app:com.chariox.mail",
+              title: "Release notes",
+              body: "2026-12-29T08:00:00.000Z",
+              origin: "kernel",
+              created_at_ms: createdAtMs,
+              read: false,
+            },
+          },
+        },
+      ],
+      mutes: [],
+    })
+    assert.ok(inbox)
+    const [legacy, legacyLoc, serverUtc, mailIso] = inbox.cards
+    assert.equal(legacy?.kind === "notice" ? legacy.notice.body : null, "Dec 29, 09:00")
+    assert.equal(legacyLoc?.kind === "notice" ? legacyLoc.notice.body : null, "Dec 29, 09:00 · Room B")
+    assert.equal(serverUtc?.kind === "notice" ? serverUtc.notice.body : null, "Dec 29, 09:00 · Room B")
+    assert.equal(mailIso?.kind === "notice" ? mailIso.notice.body : null, "2026-12-29T08:00:00.000Z")
+
+    // Re-sanitizing persisted Inbox data stays idempotent and keeps location intact.
+    const roundTripped = personInboxResource.sanitize(JSON.parse(JSON.stringify(inbox)))
+    assert.equal(roundTripped?.cards[1]?.kind === "notice" ? roundTripped.cards[1].notice.body : null, "Dec 29, 09:00 · Room B")
+  })
+
+  withTimeZone("America/New_York", () => {
+    const inbox = personInboxResource.sanitize({
+      cards: [
+        calendarCard("cal-ny", "2026-12-29T08:00:00.000Z", { eventId: "ev-1", startMs, allDay: false }),
+        calendarCard("cal-allday", "2026-12-29T00:00:00.000Z", { eventId: "ev-2", startMs: Date.UTC(2026, 11, 29), allDay: true }),
+      ],
+      mutes: [],
+    })
+    assert.equal(inbox?.cards[0]?.kind === "notice" ? inbox.cards[0].notice.body : null, "Dec 29, 03:00")
+    assert.equal(inbox?.cards[1]?.kind === "notice" ? inbox.cards[1].notice.body : null, "Dec 29")
+  })
+
+  // Reader's own language and date order in the screen timezone (de_DE & es_ES)
+  const inLocale = (locale: string, tz: string) =>
+    execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+          const { personInboxResource } = await import(${JSON.stringify(new URL("../notification-center/person-inbox.js", import.meta.url).href)})
+          const inbox = personInboxResource.sanitize({
+            cards: [${JSON.stringify(calendarCard("cal-locale", "2026-12-29T08:00:00.000Z · Room B", { eventId: "ev-1", startMs, allDay: false }))}],
+            mutes: [],
+          })
+          const card = inbox?.cards[0]
+          process.stdout.write(card?.kind === "notice" ? (card.notice.body ?? "") : "")
+        `,
+      ],
+      { encoding: "utf8", env: { ...process.env, TZ: tz, LC_ALL: locale } },
+    )
+  assert.match(inLocale("de_DE.UTF-8", "Europe/Madrid"), /^29\. Dez\.?,? 09:00 · Room B$/)
+  assert.match(inLocale("es_ES.UTF-8", "Europe/Madrid"), /^29 dic\.?,? 09:00 · Room B$/)
 })
