@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::super::press_to_talk::{
-    Reply, TalkAgent, SHOWN_CHARS, SPOKEN_ANSWER_BRIEF, SPOKEN_WHILE_LOCKED,
-};
+use super::super::press_to_talk::{spoken_turn_hidden_context, Reply, TalkAgent, SHOWN_CHARS};
 use super::*;
 
 impl KernelRuntimeState {
@@ -140,11 +138,7 @@ impl KernelRuntimeState {
         )
         // Keep the guarded root even when this queues with Room tools disabled.
         .with_durable_operation(&root, format!("spoken:{}", start.request_id))
-        .with_hidden_system_context(if start.requires_phone_pin {
-            SPOKEN_WHILE_LOCKED
-        } else {
-            SPOKEN_ANSWER_BRIEF
-        });
+        .with_hidden_system_context(spoken_turn_hidden_context(start.requires_phone_pin));
         if !live.open() || self.kernel_owner_user_id() != live.who.owner {
             self.remote_spoken.stop(&root);
             return Outcome::Refused;

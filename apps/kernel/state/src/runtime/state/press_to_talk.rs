@@ -96,22 +96,25 @@ const FRESH_MS: u64 = 2_000;
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 const PRESS_NOTICE_DURATION: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// The agent is told in this turn only so spoken replies stay brief and handle ASR homophones.
+pub(super) const SPOKEN_TURN: &str = "Spoken request from speech-to-text; watch for phonetic mishearings of names and languages \
+     (such as 'finish' for 'Finnish' or 'polish' for 'Polish') and keep each recipient's exact spelling from Contacts. \
+     Whenever the person asks to call someone (in any wording, including a regular phone call), dial right away with \
+     chariox.call.request (or chariox.call.place) without asking first; only open the Phone app when they ask to open \
+     it. Your answer is read aloud: reply in the language the person spoke, in one short plain sentence stating what \
+     you did, and do not read back or quote the body of an email or text you sent unless asked.";
+
 /// Spoken turns on the locked phone use the kernel's PIN wait for restricted actions; the agent
 /// calls the tool directly and never tells the person "I can't, unlock first".
-pub(super) const SPOKEN_WHILE_LOCKED: &str = "Spoken on the locked phone. Call the App or Chariox tool directly; \
-     when an action needs the PIN, the phone asks the person for the PIN and runs it once entered. \
-     Never tell the person you cannot do it or ask them to unlock first. Whenever the person asks to \
-     call someone (in any wording, including a regular phone call), dial right away with \
-     chariox.call.request (or chariox.call.place) without asking first; only open the Phone app \
-     when they ask to open it. Do not bypass Chariox tools with scripts or raw commands for sending, \
-     calling, paying or deleting. Your answer is read aloud: keep it short and plain.";
-
-/// Spoken turns on a phone without a PIN need no lock wait; keep replies brief and plain.
-pub(super) const SPOKEN_ANSWER_BRIEF: &str =
-    "Whenever the person asks to call someone (in any wording, \
-     including a regular phone call), dial right away with chariox.call.request (or \
-     chariox.call.place) without asking first; only open the Phone app when they ask to open it. \
-     Your answer is read aloud: keep it short and plain.";
+pub(super) const SPOKEN_WHILE_LOCKED: &str = "Spoken on the locked phone from speech-to-text; watch for phonetic mishearings of \
+     names and languages (such as 'finish' for 'Finnish' or 'polish' for 'Polish') and keep each recipient's exact \
+     spelling from Contacts. Call the App or Chariox tool directly; when an action needs the PIN, the phone asks the \
+     person for the PIN and runs it once entered. Never tell the person you cannot do it or ask them to unlock first. \
+     Whenever the person asks to call someone (in any wording, including a regular phone call), dial right away with \
+     chariox.call.request (or chariox.call.place) without asking first; only open the Phone app when they ask to open \
+     it. Do not bypass Chariox tools with scripts or raw commands for sending, calling, paying or deleting. Your \
+     answer is read aloud: reply in the language the person spoke, in one short plain sentence, and do not read back \
+     or quote a message body unless asked.";
 
 /// As much of an answer as the lock screen shows and one breath of listening takes in.
 pub(super) const SHOWN_CHARS: usize = 600;
@@ -1283,11 +1286,7 @@ impl KernelRuntimeState {
             words,
             crate::session::PromptStatus::Queued,
         )
-        .with_hidden_system_context(if guarded {
-            SPOKEN_WHILE_LOCKED
-        } else {
-            SPOKEN_ANSWER_BRIEF
-        });
+        .with_hidden_system_context(spoken_turn_hidden_context(guarded));
         self.submit_app_agent_prompt(session_id, prompt).await
     }
 
@@ -1573,5 +1572,59 @@ mod row_2557_finishable_audio_tests {
             .expect("FinishableAudio must not block after finish signal")
             .unwrap();
         assert_eq!(eof, 0);
+    }
+}
+
+pub(super) fn spoken_turn_hidden_context(guarded: bool) -> &'static str {
+    if guarded {
+        SPOKEN_WHILE_LOCKED
+    } else {
+        SPOKEN_TURN
+    }
+}
+
+#[cfg(test)]
+mod row_2756_spoken_turn_tests {
+    use super::spoken_turn_hidden_context;
+
+    #[test]
+    fn row_2756_spoken_turn_hidden_context_guides_unlocked_and_locked_replies() {
+        let unlocked = spoken_turn_hidden_context(false);
+        assert!(
+            unlocked.contains("one short plain sentence"),
+            "unlocked spoken turn must ask for one short plain sentence: {unlocked}"
+        );
+        assert!(
+            unlocked.contains("do not read back") || unlocked.contains("Do not read back"),
+            "unlocked spoken turn must avoid reading back message bodies unasked: {unlocked}"
+        );
+        assert!(
+            unlocked.contains("reply in the language the person spoke"),
+            "unlocked spoken turn must reply in the language the person spoke: {unlocked}"
+        );
+        assert!(
+            unlocked.contains("phonetic mishearings")
+                && unlocked.contains("exact spelling from Contacts"),
+            "unlocked spoken turn must guard against ASR mishearings and keep Contacts spelling: {unlocked}"
+        );
+        assert!(
+            !unlocked.contains("without looking up Contacts first"),
+            "must not forbid Contacts lookup before 2755/2759 land: {unlocked}"
+        );
+        assert!(
+            unlocked.contains("chariox.call.request"),
+            "unlocked spoken turn must preserve direct-dial call guidance: {unlocked}"
+        );
+
+        let locked = spoken_turn_hidden_context(true);
+        assert!(locked.contains("locked phone"));
+        assert!(locked.contains("one short plain sentence"));
+        assert!(locked.contains("do not read back") || locked.contains("Do not read back"));
+        assert!(locked.contains("reply in the language the person spoke"));
+        assert!(locked.contains("phonetic mishearings"));
+        assert!(locked.contains("exact spelling from Contacts"));
+        assert!(!locked.contains("without looking up Contacts first"));
+        assert!(locked.contains("chariox.call.request"));
+        assert!(locked.contains("asks the person for the PIN"));
     }
 }

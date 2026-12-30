@@ -50,7 +50,7 @@ pub fn messages_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: MESSAGES_SEND.into(),
-            description: "Text an E.164 phone number or an existing thread_id. The person sees the recipient and exact text on a Send/Cancel card and nothing goes out before Send, unless the person lets agents text, or /sudo or an auto_reply rule covers it (then it sends at once). Do not add a closing signature or the owner's name unless the person asked for one. Returns approval_requested with the card_id while it waits; your inbox gets sms_send_answered when they answer.".into(),
+            description: "Text an E.164 phone number or an existing thread_id. Sends at once when the person asked in this turn while unlocked, when agents may text while unlocked, under /sudo, or under an auto_reply rule. Do not add a closing signature or the owner's name unless the person asked for one. Otherwise (for example autonomous sends without a person's turn, locked phone, ask_me rule, or paid numbers) returns approval_requested with card_id and sends sms_send_answered to your inbox; only mention a Send/Cancel card if approval_requested is returned.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["to", "body"],
@@ -143,4 +143,63 @@ pub fn messages_tool_specs() -> Vec<RuntimeToolSpec> {
             }),
         },
     ]
+}
+
+#[cfg(test)]
+mod row_2756_send_wording_tests {
+    use super::*;
+
+    #[test]
+    fn row_2756_unlocked_send_descriptions_match_actual_card_rules() {
+        let send_spec = messages_tool_specs()
+            .into_iter()
+            .find(|spec| spec.name == MESSAGES_SEND)
+            .expect("messages.send spec");
+        assert!(
+            !send_spec
+                .description
+                .contains("nothing goes out before Send"),
+            "stale Send/Cancel wording makes models claim a card when SMS sends at once: {}",
+            send_spec.description
+        );
+        assert!(
+            send_spec
+                .description
+                .contains("only mention a Send/Cancel card if approval_requested is returned"),
+            "messages.send description must only mention a card when approval_requested is returned: {}",
+            send_spec.description
+        );
+        assert!(
+            send_spec
+                .description
+                .contains("Do not add a closing signature"),
+            "messages.send description must keep row 2552 no-signature guidance: {}",
+            send_spec.description
+        );
+        assert!(
+            !send_spec.description.contains("saved contact by name"),
+            "messages.send must not claim contact-name lookup before row 2759 lands: {}",
+            send_spec.description
+        );
+
+        let propose_spec = messages_tool_specs()
+            .into_iter()
+            .find(|spec| spec.name == MESSAGES_PROPOSE_REPLY)
+            .expect("messages.propose_reply spec");
+        assert!(
+            propose_spec.description.contains("Send/Cancel card"),
+            "messages.propose_reply still always raises a Send/Cancel card"
+        );
+
+        let instructions = include_str!("../../provider/assistant_runtime_instructions.md");
+        assert!(
+            !instructions.contains("so the person confirms with a single Send/Cancel card"),
+            "stale mail_send wording makes Assistant claim a Send/Cancel card when Mail sends at once"
+        );
+        assert!(
+            instructions
+                .contains("sends at once unless it returns a card; mention a card only then"),
+            "assistant instructions must state mail_send sends at once unless a card is returned"
+        );
+    }
 }
