@@ -370,6 +370,13 @@ impl DaemonApp {
 
         let durable_state_started = Instant::now();
         let durable_state = DurableKernelStateStore::open_kernel_owned(&config)?;
+        // Hydrate the deleted-and-purging Room mask before any session restore or listener opens
+        // so reads, searches, and database copies taken mid-purge never surface a deleted Room.
+        if let Ok(pending_purges) = durable_state.list_pending_deleted_session_purges() {
+            for entry in &pending_purges {
+                operational_history.mark_session_purging(&entry.session_id, &entry.agent_ids);
+            }
+        }
         crate::agent_temp::clear_after_restart();
         let worker_prompt_receipts =
             crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptStore::restore(

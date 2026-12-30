@@ -12,6 +12,11 @@ pub struct AgentOutputSeenAck {
     pub changed: bool,
 }
 
+enum DeletedSessionPurgeOutcome {
+    Complete,
+    MoreRemaining,
+}
+
 impl KernelRuntimeState {
     pub async fn create_session_response(
         &self,
@@ -1300,12 +1305,27 @@ impl KernelRuntimeState {
         self.delete_session(session_id, true).await
     }
 
+    fn session_delete_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .session_delete_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(session_id).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(session_id.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+
     async fn delete_session(
         &self,
         session_id: &str,
         words_kept: bool,
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
         let session_id = session_id.to_string();
+        let _delete_lock = self.session_delete_lock(&session_id).lock_owned().await;
         let owned = &self.owned;
         let session_before_delete = owned.session_store.get_session(&session_id)?;
         let mut agent_id_set: BTreeSet<String> = session_before_delete
@@ -1316,7 +1336,7 @@ impl KernelRuntimeState {
         for agent in owned.agent_store.get_session_agents(&session_id) {
             agent_id_set.insert(agent.id().to_string());
         }
-        let agent_ids: Vec<String> = agent_id_set.into_iter().collect();
+        let mut agent_ids: Vec<String> = agent_id_set.iter().cloned().collect();
         let durable_session = owned.session_end_snapshot(&session_id)?;
         let durable_project_delete = owned.project_removed_by_session_delete(&session_id)?;
         let _vault_observation_guard = self.vault_observation_mutation_guard().await;
@@ -1329,6 +1349,46 @@ impl KernelRuntimeState {
             self.room_browser_controller_command(&session_id,
                 crate::transport::room_browser_controller::RoomBrowserControllerCommand::ClearSecretObservation { disposition: Default::default() }).await?;
         }
+        // Cancellation safety guard for the short window between persisting `session.deleted` +
+        // `pending_deleted_session_purge` and removing the Room from `session_store`. Never blocks
+        // inside async `Drop` and NEVER rolls back if the Room already left `session_store`.
+        struct PendingPurgeCancelGuard {
+            session_store: SessionStateStore,
+            durable_state_store: crate::durable_state::DurableKernelStateStore,
+            operational_history_store: crate::history::OperationalHistoryStore,
+            session_id: String,
+            agent_ids: Vec<String>,
+            armed: bool,
+        }
+        impl Drop for PendingPurgeCancelGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if self.session_store.get_session(&self.session_id).is_err() {
+                    return;
+                }
+                self.operational_history_store
+                    .unmark_session_purging(&self.session_id, &self.agent_ids);
+                let durable = self.durable_state_store.clone();
+                let session_id = self.session_id.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(move || {
+                        let _ = durable.complete_pending_deleted_session_purge(&session_id);
+                    });
+                } else {
+                    let _ = durable.complete_pending_deleted_session_purge(&session_id);
+                }
+            }
+        }
+        let mut pending_purge_guard = PendingPurgeCancelGuard {
+            session_store: owned.session_store.clone(),
+            durable_state_store: owned.durable_state_store.clone(),
+            operational_history_store: owned.operational_history_store.clone(),
+            session_id: session_id.clone(),
+            agent_ids: Vec::new(),
+            armed: false,
+        };
         if words_kept {
             owned
                 .durable_state_store
@@ -1337,15 +1397,50 @@ impl KernelRuntimeState {
                     "runtime_delete_session",
                 )?;
         } else {
-            self.append_session_durable_event(
-                "session.deleted",
-                &durable_session,
-                "runtime_delete_session",
-            )
-            .await?;
+            let owner_id = owned.config_projection.snapshot().daemon_id;
+            // Atomically write `session.deleted`, record `pending_deleted_session_purge:<sid>`
+            // (harvesting any historical/destroyed agent IDs from `agent_tasks` and `agent_inbox`),
+            // and scrub `peer_agent_outbox.public_answer` in one `state.db` transaction.
+            owned
+                .durable_state_store
+                .persist_session_deleted_with_pending_purge(
+                    &durable_session,
+                    "runtime_delete_session",
+                    &owner_id,
+                    &agent_ids,
+                )?;
+            if let Ok(harvested) = owned
+                .durable_state_store
+                .pending_deleted_session_agent_ids(&session_id)
+            {
+                for id in harvested {
+                    agent_id_set.insert(id);
+                }
+                agent_ids = agent_id_set.into_iter().collect();
+            }
+            owned
+                .operational_history_store
+                .mark_session_purging(&session_id, &agent_ids);
+            pending_purge_guard.agent_ids = agent_ids.clone();
+            pending_purge_guard.armed = true;
         }
         if let Some(project) = durable_project_delete.as_ref() {
-            self.append_project_durable_event("project.deleted", project)?;
+            if let Err(error) = self.append_project_durable_event("project.deleted", project) {
+                if pending_purge_guard.armed && owned.session_store.get_session(&session_id).is_ok()
+                {
+                    pending_purge_guard.armed = false;
+                    owned
+                        .operational_history_store
+                        .unmark_session_purging(&session_id, &agent_ids);
+                    let durable = owned.durable_state_store.clone();
+                    let sid = session_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = durable.complete_pending_deleted_session_purge(&sid);
+                    })
+                    .await;
+                }
+                return Err(error);
+            }
         }
         self.stop_managed_environment_for_session_lifecycle(&session_id)
             .await;
@@ -1353,8 +1448,30 @@ impl KernelRuntimeState {
             self.forget_agent_grants(agent.id());
         }
         let worker_agents = self.agents_leased_to_workers(&session_id);
-        let (session, terminated_run_ids, removed_project) =
-            owned.delete_session(session_before_delete)?;
+        let (session, terminated_run_ids, removed_project) = match owned
+            .delete_session(session_before_delete)
+        {
+            Ok(deleted) => deleted,
+            Err(error) => {
+                if pending_purge_guard.armed && owned.session_store.get_session(&session_id).is_ok()
+                {
+                    pending_purge_guard.armed = false;
+                    owned
+                        .operational_history_store
+                        .unmark_session_purging(&session_id, &agent_ids);
+                    let durable = owned.durable_state_store.clone();
+                    let sid = session_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = durable.complete_pending_deleted_session_purge(&sid);
+                    })
+                    .await;
+                }
+                return Err(error);
+            }
+        };
+        // The Room has left active memory: keep the pending purge mark and visibility mask
+        // through the inline/background purge (and across any crash before completion).
+        pending_purge_guard.armed = false;
         // Swept only now: the Room is gone, so an open that raced the delete
         // fails its own Room check instead of outliving this sweep.
         self.end_room_terminals(&session_id);
@@ -1382,16 +1499,35 @@ impl KernelRuntimeState {
         for provider_run_id in terminated_run_ids {
             let _ = self.retire_provider_run_process(&provider_run_id).await;
         }
-        // Row 2594: now that the session is gone from active stores and all its provider runs
-        // have stopped, purge every remaining stored copy of its words (operational history,
-        // FTS search index, archive outbox, handoff briefs, artifacts/blobs, legacy transcripts,
-        // and write-ahead files). If any store cannot finish, fail clearly naming what remains.
+        // Row 2594 + Rows 3105/3146: now that the session is gone from active stores and all its
+        // provider runs have stopped, run one bounded purge chunk inline. Small Rooms finish
+        // immediately; large Rooms hand remaining chunks to the single-flight background drainer
+        // (persisted by explicit session_id in `pending_deleted_session_purge:<id>` so a restart
+        // in the middle finishes deleting only those Rooms). If the inline step fails, keep the
+        // pending purge mark and visibility mask active so remaining rows stay hidden until a
+        // retry or re-delete by ID finishes cleanup.
         let storage_purge = if words_kept {
             Ok(())
         } else {
-            self.purge_deleted_session_storage(&session_id, &agent_ids)
+            match self
+                .purge_deleted_session_storage_inline_step(&session_id, &agent_ids)
                 .await
-                .map(|_| ())
+            {
+                Ok(DeletedSessionPurgeOutcome::Complete) => {
+                    let _ = owned
+                        .durable_state_store
+                        .complete_pending_deleted_session_purge(&session_id);
+                    owned
+                        .operational_history_store
+                        .unmark_session_purging(&session_id, &agent_ids);
+                    Ok(())
+                }
+                Ok(DeletedSessionPurgeOutcome::MoreRemaining) => {
+                    self.spawn_pending_session_purge_worker();
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
         };
         // Row 2594: after scrubbing any pending outbox words, notify cross-kernel followers
         // immediately that this Room's agents are gone (`source_lost`).
@@ -1422,16 +1558,38 @@ impl KernelRuntimeState {
     }
 
     /// Row 2594: finishes purging leftovers of an already-deleted conversation (confirmed by a
-    /// durable `session.deleted` mark) when the caller deletes it again by ID.
+    /// durable `session.deleted` mark) when the caller deletes it again by ID. Runs in bounded
+    /// chunks so other Rooms' agents and reads are never stalled.
     pub async fn purge_previously_deleted_session(
         &self,
         session_id: &str,
         tombstone: crate::session::RuntimeSession,
         agent_ids: &[String],
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        let mut all_agents: BTreeSet<String> = agent_ids.iter().cloned().collect();
+        if let Ok(pending_agents) = self
+            .owned
+            .durable_state_store
+            .pending_deleted_session_agent_ids(session_id)
+        {
+            all_agents.extend(pending_agents);
+        }
+        let all_agent_list: Vec<String> = all_agents.into_iter().collect();
+        self.owned
+            .operational_history_store
+            .mark_session_purging(session_id, &all_agent_list);
+        // Keep the purging visibility mask active on error so remaining rows (or an active
+        // background drainer) are never unmasked for an already-deleted Room.
         let removed = self
-            .purge_deleted_session_storage(session_id, agent_ids)
+            .purge_deleted_session_storage(session_id, &all_agent_list)
             .await?;
+        let _ = self
+            .owned
+            .durable_state_store
+            .complete_pending_deleted_session_purge(session_id);
+        self.owned
+            .operational_history_store
+            .unmark_session_purging(session_id, &all_agent_list);
         if removed > 0 {
             crate::logging::info_with_fields(
                 "session.delete",
@@ -1448,37 +1606,343 @@ impl KernelRuntimeState {
         Ok(tombstone)
     }
 
-    async fn purge_deleted_session_storage(
+    /// Resumes any explicitly deleted Rooms whose chunked storage purge was interrupted by a
+    /// kernel restart (`pending_deleted_session_purges`). Does nothing and touches zero rows when
+    /// no Rooms are pending.
+    pub fn start_pending_deleted_session_purges(&self) {
+        let pending = match self
+            .owned
+            .durable_state_store
+            .list_pending_deleted_session_purges()
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "session.delete",
+                    "could not read pending deleted session purges at startup",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                return;
+            }
+        };
+        if !pending.is_empty() && tokio::runtime::Handle::try_current().is_ok() {
+            self.spawn_pending_session_purge_worker();
+        }
+    }
+
+    /// Spawns the single-flight background drainer for `pending_deleted_session_purges`.
+    pub fn spawn_pending_session_purge_worker(&self) {
+        let Some(run) = self.pending_session_purges.ask() else {
+            return;
+        };
+        let state = self.clone();
+        tokio::spawn(async move { state.run_pending_session_purges(run).await });
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn pending_session_purges_settled(&self) {
+        while !self.pending_session_purges.is_idle() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Holds the background purge worker between chunks without blocking the inline chunk inside
+    /// `DeleteSession`, so tests can deterministically inspect or interrupt a purge in mid-flight.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn pause_background_session_purges_for_test(
+        &self,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.pending_session_purge_background_gate)
+            .lock_owned()
+            .await
+    }
+
+    async fn wait_for_pending_history_writes(&self) {
+        while self.owned.operational_history_store.has_waiting_appends()
+            && !self
+                .owned
+                .kernel_stopping
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    }
+
+    async fn run_pending_session_purges(&self, mut run: super::lifecycle_sweep_flight::SweepRun) {
+        const CHUNK_PACE: std::time::Duration = std::time::Duration::from_millis(10);
+        const RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(250);
+        const RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+
+        loop {
+            let mut retry_delay = RETRY_BASE;
+            while !self
+                .owned
+                .kernel_stopping
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                let pending = match self
+                    .owned
+                    .durable_state_store
+                    .list_pending_deleted_session_purges()
+                {
+                    Ok(list) => list,
+                    Err(error) => {
+                        crate::logging::warn_with_fields(
+                            "session.delete",
+                            "failed to list pending deleted session purges; retrying",
+                            serde_json::json!({ "error": error.to_string() }),
+                        );
+                        tokio::time::sleep(retry_delay).await;
+                        retry_delay = (retry_delay * 2).min(RETRY_MAX);
+                        continue;
+                    }
+                };
+                if pending.is_empty() {
+                    break;
+                }
+                let mut any_failed = false;
+                let mut made_progress = false;
+                for entry in pending {
+                    if self
+                        .owned
+                        .kernel_stopping
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    // Defense-in-depth: never purge a Room that is live in active memory.
+                    if self
+                        .owned
+                        .session_store
+                        .get_session(&entry.session_id)
+                        .is_ok()
+                    {
+                        continue;
+                    }
+                    match self
+                        .drain_pending_deleted_session_entry(&entry, CHUNK_PACE)
+                        .await
+                    {
+                        Ok(true) => {
+                            if let Err(error) = self
+                                .owned
+                                .durable_state_store
+                                .complete_pending_deleted_session_purge(&entry.session_id)
+                            {
+                                any_failed = true;
+                                crate::logging::warn_with_fields(
+                                    "session.delete",
+                                    "failed to clear completed pending session purge mark; will retry",
+                                    serde_json::json!({
+                                        "session_id": entry.session_id,
+                                        "error": error.to_string(),
+                                    }),
+                                );
+                            } else {
+                                self.owned
+                                    .operational_history_store
+                                    .unmark_session_purging(&entry.session_id, &entry.agent_ids);
+                                made_progress = true;
+                                retry_delay = RETRY_BASE;
+                            }
+                        }
+                        Ok(false) => {
+                            // Kernel is stopping; leave entry queued so next restart finishes it.
+                            break;
+                        }
+                        Err(error) => {
+                            any_failed = true;
+                            crate::logging::warn_with_fields(
+                                "session.delete",
+                                "background purge for deleted conversation paused; will retry",
+                                serde_json::json!({
+                                    "session_id": entry.session_id,
+                                    "error": error.to_string(),
+                                }),
+                            );
+                        }
+                    }
+                }
+                if any_failed {
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = (retry_delay * 2).min(RETRY_MAX);
+                } else if !made_progress {
+                    // Only still-live Rooms remain in the pending list: come to rest instead of
+                    // spinning on state.db. Their own DeleteSession inline step spawns the worker
+                    // once they leave session_store (and `run.asked_again()` catches any overlap).
+                    break;
+                }
+            }
+            if self
+                .owned
+                .kernel_stopping
+                .load(std::sync::atomic::Ordering::Acquire)
+                || !run.asked_again()
+            {
+                break;
+            }
+        }
+    }
+
+    async fn drain_pending_deleted_session_entry(
+        &self,
+        entry: &crate::durable_state::session_purge::PendingDeletedSessionPurge,
+        pace: std::time::Duration,
+    ) -> Result<bool, DaemonError> {
+        let mut total_removed = 0usize;
+        let mut history_chunks = 0usize;
+        let mut max_lock_held_ms = 0u64;
+        // 1. Drain operational.db in small chunks (releasing public_history + connection locks
+        //    between every chunk so waiting writers always go first).
+        loop {
+            if self
+                .owned
+                .kernel_stopping
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Ok(false);
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                let _bg_gate = self.pending_session_purge_background_gate.lock().await;
+            }
+            self.wait_for_pending_history_writes().await;
+            if self
+                .owned
+                .kernel_stopping
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Ok(false);
+            }
+            let step = self
+                .purge_operational_history_chunk(
+                    &entry.session_id,
+                    &entry.agent_ids,
+                    crate::history::WalTruncateMode::BackgroundNonBlocking,
+                )
+                .await?;
+            history_chunks += 1;
+            max_lock_held_ms = max_lock_held_ms.max(step.lock_held_ms);
+            total_removed += step.stats.total_rows();
+            if !step.more_remaining {
+                break;
+            }
+            tokio::time::sleep(pace).await;
+        }
+        // 2. Drain state.db in small chunks (truncating state.db-wal non-blockingly on the final
+        //    chunk so active state.db readers never stall other Rooms' writes for 250 ms).
+        loop {
+            if self
+                .owned
+                .kernel_stopping
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Ok(false);
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                let _bg_gate = self.pending_session_purge_background_gate.lock().await;
+            }
+            let step = self
+                .purge_durable_state_chunk(
+                    &entry.owner_id,
+                    &entry.session_id,
+                    &entry.agent_ids,
+                    crate::durable_state::session_purge::StateWalTruncateMode::BackgroundNonBlocking,
+                )
+                .await?;
+            total_removed += step.removed;
+            if !step.more_remaining && !step.wal_busy {
+                break;
+            }
+            tokio::time::sleep(pace).await;
+        }
+        // 3. Remove session artifacts and legacy transcript files.
+        total_removed += self
+            .purge_session_artifacts_and_legacy(&entry.session_id)
+            .await?;
+        crate::logging::info_with_fields(
+            "session.delete",
+            "finished background purge for deleted conversation",
+            serde_json::json!({
+                "session_id": entry.session_id,
+                "removed_rows": total_removed,
+                "history_chunks": history_chunks,
+                "max_lock_held_ms": max_lock_held_ms,
+            }),
+        );
+        Ok(true)
+    }
+
+    async fn purge_operational_history_chunk(
         &self,
         session_id: &str,
         agent_ids: &[String],
-    ) -> Result<usize, DaemonError> {
-        let durable = self.owned.durable_state_store.clone();
+        wal_mode: crate::history::WalTruncateMode,
+    ) -> Result<crate::history::HistoryPurgeStep, DaemonError> {
+        let _gate = self.pending_session_purge_step_gate.lock().await;
         let history = self.owned.operational_history_store.clone();
-        let config = self.owned.config_projection.snapshot();
         let session_id_owned = session_id.to_string();
         let agent_ids_owned = agent_ids.to_vec();
         tokio::task::spawn_blocking(move || {
-            let mut remaining = Vec::new();
-            let mut total_removed = 0usize;
-            match durable.purge_deleted_session_rows(
-                &config.daemon_id,
+            history.purge_session_history_step(
                 &session_id_owned,
                 &agent_ids_owned,
-            ) {
-                Ok(rows) => total_removed += rows,
-                Err(error) => remaining.push(format!(
-                    "durable state ({}): {error}",
-                    durable.path().display()
-                )),
-            }
-            match history.purge_session_history(&session_id_owned, &agent_ids_owned) {
-                Ok(stats) => total_removed += stats.total_rows(),
-                Err(error) => remaining.push(format!(
-                    "operational history ({}): {error}",
-                    history.path().display()
-                )),
-            }
+                crate::history::HISTORY_PURGE_CHUNK_ROWS,
+                wal_mode,
+            )
+        })
+        .await
+        .map_err(|error| DaemonError::SessionHistoryFailed {
+            session_id: Some(session_id.to_string()),
+            operation: "purge deleted conversation",
+            message: format!(
+                "conversation purge task failed; stored history may remain, delete it again: {error}"
+            ),
+        })?
+    }
+
+    async fn purge_durable_state_chunk(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+        agent_ids: &[String],
+        wal_mode: crate::durable_state::session_purge::StateWalTruncateMode,
+    ) -> Result<crate::durable_state::session_purge::StatePurgeStep, DaemonError> {
+        let _gate = self.pending_session_purge_step_gate.lock().await;
+        let durable = self.owned.durable_state_store.clone();
+        let owner_id_owned = owner_id.to_string();
+        let session_id_owned = session_id.to_string();
+        let agent_ids_owned = agent_ids.to_vec();
+        tokio::task::spawn_blocking(move || {
+            durable.purge_deleted_session_rows_step(
+                &owner_id_owned,
+                &session_id_owned,
+                &agent_ids_owned,
+                crate::durable_state::session_purge::STATE_PURGE_CHUNK_ROWS,
+                wal_mode,
+            )
+        })
+        .await
+        .map_err(|error| DaemonError::SessionHistoryFailed {
+            session_id: Some(session_id.to_string()),
+            operation: "purge deleted conversation",
+            message: format!(
+                "conversation purge task failed; stored history may remain, delete it again: {error}"
+            ),
+        })?
+    }
+
+    async fn purge_session_artifacts_and_legacy(
+        &self,
+        session_id: &str,
+    ) -> Result<usize, DaemonError> {
+        let _gate = self.pending_session_purge_step_gate.lock().await;
+        let config = self.owned.config_projection.snapshot();
+        let session_id_owned = session_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut remaining = Vec::new();
+            let mut total_removed = 0usize;
             let artifact_index = config.operational_artifact_index_path();
             if artifact_index.exists() {
                 match crate::artifacts::OperationalArtifactStore::open(
@@ -1527,6 +1991,210 @@ impl KernelRuntimeState {
                 "conversation purge task failed; stored history may remain, delete it again: {error}"
             ),
         })?
+    }
+
+    async fn purge_deleted_session_storage_inline_step(
+        &self,
+        session_id: &str,
+        agent_ids: &[String],
+    ) -> Result<DeletedSessionPurgeOutcome, DaemonError> {
+        let _gate = self.pending_session_purge_step_gate.lock().await;
+        let durable = self.owned.durable_state_store.clone();
+        let history = self.owned.operational_history_store.clone();
+        let config = self.owned.config_projection.snapshot();
+        let session_id_owned = session_id.to_string();
+        let agent_ids_owned = agent_ids.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut remaining = Vec::new();
+            let mut history_wal_busy = false;
+            match history.purge_session_history_step(
+                &session_id_owned,
+                &agent_ids_owned,
+                crate::history::HISTORY_PURGE_CHUNK_ROWS,
+                crate::history::WalTruncateMode::BackgroundNonBlocking,
+            ) {
+                Ok(step) => {
+                    if step.more_remaining && !step.wal_busy {
+                        // Large Room in operational.db: hand off immediately after one small chunk
+                        // so DeleteSession returns right away while the background drainer finishes.
+                        return Ok(DeletedSessionPurgeOutcome::MoreRemaining);
+                    }
+                    history_wal_busy = step.wal_busy;
+                }
+                Err(error) => remaining.push(format!(
+                    "operational history ({}): {error}",
+                    history.path().display()
+                )),
+            }
+            let mut state_wal_busy = false;
+            match durable.purge_deleted_session_rows_step(
+                &config.daemon_id,
+                &session_id_owned,
+                &agent_ids_owned,
+                crate::durable_state::session_purge::STATE_PURGE_CHUNK_ROWS,
+                crate::durable_state::session_purge::StateWalTruncateMode::BackgroundNonBlocking,
+            ) {
+                Ok(step) => {
+                    if remaining.is_empty() && step.more_remaining {
+                        // Large Room in state.db (even with <= 20 history rows or a busy WAL
+                        // reader): hand off cleanly to the background drainer.
+                        return Ok(DeletedSessionPurgeOutcome::MoreRemaining);
+                    }
+                    state_wal_busy = step.wal_busy;
+                }
+                Err(error) => remaining.push(format!(
+                    "durable state ({}): {error}",
+                    durable.path().display()
+                )),
+            }
+            // Small Room (both operational.db and state.db drained in chunk 1): enforce strict
+            // foreground WAL truncation so a busy WAL reader is reported clearly (Row 2594).
+            if history_wal_busy {
+                if let Err(error) = history.truncate_wal_strict_for_session(&session_id_owned) {
+                    remaining.push(format!(
+                        "operational history ({}): {error}",
+                        history.path().display()
+                    ));
+                }
+            }
+            if state_wal_busy {
+                if let Err(error) = durable.purge_deleted_session_rows_step(
+                    &config.daemon_id,
+                    &session_id_owned,
+                    &agent_ids_owned,
+                    crate::durable_state::session_purge::STATE_PURGE_CHUNK_ROWS,
+                    crate::durable_state::session_purge::StateWalTruncateMode::StrictForeground,
+                ) {
+                    remaining.push(format!(
+                        "durable state ({}): {error}",
+                        durable.path().display()
+                    ));
+                }
+            }
+            let artifact_index = config.operational_artifact_index_path();
+            if artifact_index.exists() {
+                if let Err(error) = crate::artifacts::OperationalArtifactStore::open(
+                    config.operational_artifact_root(),
+                    artifact_index.clone(),
+                )
+                .and_then(|store| store.purge_session_artifacts(&session_id_owned))
+                {
+                    remaining.push(format!(
+                        "session artifacts ({}): {error}",
+                        artifact_index.display()
+                    ));
+                }
+            }
+            let legacy_root = config.session_history_root();
+            if legacy_root.exists() {
+                if let Err(error) = crate::history::SessionHistoryStore::new(legacy_root.clone())
+                    .and_then(|store| store.delete_session_files(&session_id_owned))
+                {
+                    remaining.push(format!(
+                        "legacy session transcript files ({}): {error}",
+                        legacy_root.display()
+                    ));
+                }
+            }
+            if remaining.is_empty() {
+                Ok(DeletedSessionPurgeOutcome::Complete)
+            } else {
+                Err(DaemonError::SessionHistoryFailed {
+                    session_id: Some(session_id_owned),
+                    operation: "purge deleted conversation",
+                    message: format!(
+                        "conversation deleted from active state, but remaining stored data could not be removed; delete it again once the issue clears: {}",
+                        remaining.join("; ")
+                    ),
+                })
+            }
+        })
+        .await
+        .map_err(|error| DaemonError::SessionHistoryFailed {
+            session_id: Some(session_id.to_string()),
+            operation: "purge deleted conversation",
+            message: format!(
+                "conversation purge task failed; stored history may remain, delete it again: {error}"
+            ),
+        })?
+    }
+
+    async fn purge_deleted_session_storage(
+        &self,
+        session_id: &str,
+        agent_ids: &[String],
+    ) -> Result<usize, DaemonError> {
+        let config = self.owned.config_projection.snapshot();
+        let mut remaining = Vec::new();
+        let mut total_removed = 0usize;
+        loop {
+            self.wait_for_pending_history_writes().await;
+            match self
+                .purge_operational_history_chunk(
+                    session_id,
+                    agent_ids,
+                    crate::history::WalTruncateMode::StrictForeground,
+                )
+                .await
+            {
+                Ok(step) => {
+                    total_removed += step.stats.total_rows();
+                    if !step.more_remaining {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Err(error) => {
+                    remaining.push(format!(
+                        "operational history ({}): {error}",
+                        self.owned.operational_history_store.path().display()
+                    ));
+                    break;
+                }
+            }
+        }
+        loop {
+            match self
+                .purge_durable_state_chunk(
+                    &config.daemon_id,
+                    session_id,
+                    agent_ids,
+                    crate::durable_state::session_purge::StateWalTruncateMode::StrictForeground,
+                )
+                .await
+            {
+                Ok(step) => {
+                    total_removed += step.removed;
+                    if !step.more_remaining {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Err(error) => {
+                    remaining.push(format!(
+                        "durable state ({}): {error}",
+                        self.owned.durable_state_store.path().display()
+                    ));
+                    break;
+                }
+            }
+        }
+        match self.purge_session_artifacts_and_legacy(session_id).await {
+            Ok(rows) => total_removed += rows,
+            Err(error) => remaining.push(error.to_string()),
+        }
+        if remaining.is_empty() {
+            Ok(total_removed)
+        } else {
+            Err(DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "purge deleted conversation",
+                message: format!(
+                    "conversation deleted from active state, but remaining stored data could not be removed; delete it again once the issue clears: {}",
+                    remaining.join("; ")
+                ),
+            })
+        }
     }
 
     pub async fn stop_managed_environment_for_session_lifecycle(&self, session_id: &str) {

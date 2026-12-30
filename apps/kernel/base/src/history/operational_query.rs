@@ -5,9 +5,39 @@ use super::{HistoryEvent, HistoryEventQuery, OperationalHistoryStore};
 impl OperationalHistoryStore {
     pub fn query_events(&self, query: HistoryEventQuery) -> Result<Vec<HistoryEvent>, DaemonError> {
         self.delay_read_if_configured();
+        if query
+            .session_id
+            .as_deref()
+            .is_some_and(|session_id| self.is_session_purging(session_id))
+            || query
+                .agent_id
+                .as_deref()
+                .is_some_and(|agent_id| self.is_agent_purging(agent_id))
+        {
+            return Ok(Vec::new());
+        }
         let connection = self.lock_read_connection(query.session_id.as_deref())?;
         let mut sql = String::from("SELECT event_json FROM history_events WHERE 1 = 1");
         let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        let (purging_sessions, purging_agents) = self.purging_ids_snapshot();
+        if !purging_sessions.is_empty() {
+            let placeholders = vec!["?"; purging_sessions.len()].join(", ");
+            sql.push_str(&format!(
+                " AND (session_id IS NULL OR session_id NOT IN ({placeholders}))"
+            ));
+            for session_id in purging_sessions {
+                values.push(Box::new(session_id));
+            }
+        }
+        if !purging_agents.is_empty() {
+            let placeholders = vec!["?"; purging_agents.len()].join(", ");
+            sql.push_str(&format!(
+                " AND (agent_id IS NULL OR agent_id NOT IN ({placeholders}))"
+            ));
+            for agent_id in purging_agents {
+                values.push(Box::new(agent_id));
+            }
+        }
         push_optional_filter(&mut sql, &mut values, "session_id", query.session_id);
         push_optional_filter(&mut sql, &mut values, "agent_id", query.agent_id);
         push_optional_filter(&mut sql, &mut values, "provider", query.provider);
