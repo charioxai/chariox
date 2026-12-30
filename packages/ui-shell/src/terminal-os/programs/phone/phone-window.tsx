@@ -157,6 +157,7 @@ export const PhoneWindow = memo(function PhoneWindow({
     activeCall,
     transcript,
     history,
+    historyLoaded,
     readError,
     applyOutcome,
     forgetCall,
@@ -671,6 +672,7 @@ export const PhoneWindow = memo(function PhoneWindow({
             contacts={sharedContacts.contacts}
             filter={recentsFilter}
             busy={dialBusy}
+            loaded={historyLoaded}
             onInfo={entry => { setAttempt(null); setRecent({ callId: entry.call_id, entry }); setViewingRecentContact(false) }}
             nowMs={now()}
             onFilterChange={setRecentsFilter}

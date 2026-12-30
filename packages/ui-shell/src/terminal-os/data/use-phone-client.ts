@@ -117,6 +117,7 @@ export interface PhoneDataState {
   readonly activeCall: CallSnapshot | null
   readonly transcript: readonly CallTranscriptLine[]
   readonly history: readonly CallSnapshot[]
+  readonly historyLoaded: boolean
   readonly readError: string | null
   readonly applyOutcome: (outcome: PhoneActionOutcome) => string | null
   /** Takes a deleted call out of the shown list at once. */
@@ -153,10 +154,12 @@ export function usePhoneData(
   const [localActiveCall, setActiveCall] = useState<CallSnapshot | null>(null)
   const [syncCount, setSyncCount] = useState(0)
   const [localHistory, setLocalHistory] = useState<readonly CallSnapshot[]>([])
+  const [historyLoadedFor, setHistoryLoadedFor] = useState<KernelId | null>(null)
   const [readError, setReadError] = useState<string | null>(null)
 
   const status = statusView.state === "data" ? statusView.data : localStatus
   const history = historyView.state === "data" ? historyView.data : localHistory
+  const historyLoaded = historyView.state === "data" || (kernelId !== null && historyLoadedFor === kernelId)
   // The kernel's status is the authority for the open call: the shell's calls feed keeps it live in the store (the kernel
   // announces call changes there, not as events), so an answer from the ringing card or an end shows here without a request.
   const activeCall = liveCallId
@@ -202,10 +205,12 @@ export function usePhoneData(
         const calls = await client.history()
         publishHistory(calls)
       }
+      setHistoryLoadedFor(client.kernelId)
       setReadError(null)
       setSyncCount(count => count + 1)
     } catch (err) {
       setStatusLoaded(true)
+      setHistoryLoadedFor(client.kernelId)
       setReadError(isBrowserFetchError(err) ? "Couldn’t load Phone right now. Try again." : errorMessage(err))
     }
   }, [client, store, publishStatus, publishHistory])
@@ -293,6 +298,7 @@ export function usePhoneData(
     activeCall,
     transcript,
     history,
+    historyLoaded,
     readError,
     applyOutcome,
     forgetCall,

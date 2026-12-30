@@ -35,6 +35,7 @@ export const PhoneRecents = memo(function PhoneRecents({
   contacts,
   filter,
   busy,
+  loaded = true,
   onInfo,
   nowMs,
   onFilterChange,
@@ -44,6 +45,7 @@ export const PhoneRecents = memo(function PhoneRecents({
   readonly contacts: readonly PhoneContact[]
   readonly filter: RecentsFilter
   readonly busy: boolean
+  readonly loaded?: boolean
   readonly onInfo: (entry: CallSnapshot) => void
   readonly nowMs?: number
   readonly onFilterChange: (filter: RecentsFilter) => void
@@ -80,9 +82,11 @@ export const PhoneRecents = memo(function PhoneRecents({
       </div>
 
       {shown.length === 0 ? (
-        <p className="phone-empty" data-phone-recents-empty>
-          {filter === "missed" ? "No missed calls." : "No recent calls."}
-        </p>
+        loaded ? (
+          <p className="phone-empty" data-phone-recents-empty>
+            {filter === "missed" ? "No missed calls." : "No recent calls."}
+          </p>
+        ) : null
       ) : (
         <div className="phone-list" role="list" aria-label="Recent calls">
           {shown.map(call => {

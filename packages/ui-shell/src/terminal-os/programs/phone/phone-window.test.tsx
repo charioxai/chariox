@@ -2279,3 +2279,28 @@ test("row 2212: placing a call when the machine connection drops shows plain gui
   await settle()
   assert.equal(host.querySelector("[data-phone-error] .phone-error-text")?.textContent, "No SIM card inserted.")
 })
+
+test("PhoneWindow Recents never flashes 'No recent calls.' while initial history() is in flight", async t => {
+  const client = new FakePhoneClient()
+  let resolveHistory!: (calls: readonly CallSnapshot[]) => void
+  client.history = () => new Promise<readonly CallSnapshot[]>(resolve => { resolveHistory = resolve })
+  const store = createDataStore({ principal: "person", persistence: null })
+  const { host, click } = await mountPhone(t, client, 52_000, store)
+  await click("[data-phone-tab='recents']")
+
+  assert.equal(
+    host.querySelector("[data-phone-recents-empty]"),
+    null,
+    "Recents must not flash 'No recent calls.' before initial history() resolves",
+  )
+
+  await act(async () => {
+    resolveHistory([])
+    await new Promise(resolve => setTimeout(resolve, 20))
+  })
+  assert.equal(
+    host.querySelector("[data-phone-recents-empty]")?.textContent,
+    "No recent calls.",
+    "Once history() resolves empty, 'No recent calls.' appears normally",
+  )
+})
