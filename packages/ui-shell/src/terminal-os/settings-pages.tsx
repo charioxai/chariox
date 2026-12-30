@@ -42,9 +42,9 @@ const notificationsSettingsSurface = openedSurface("settings-notifications.load"
 const LockSettingsPage = lockSettingsSurface.Surface
 const NotificationsSettingsPage = notificationsSettingsSurface.Surface
 export function preloadSettingsSubPages(): void {
-  void lockSettingsSurface.load().catch(() => {})
-  void notificationsSettingsSurface.load().catch(() => {})
-  void loadSlicesWindow().catch(() => {})
+  void lockSettingsSurface.load().catch(() => { /* preload retried when Lock screen opens */ })
+  void notificationsSettingsSurface.load().catch(() => { /* preload retried when Notifications opens */ })
+  void loadSlicesWindow().catch(() => { /* preload retried when Slices opens */ })
 }
 const { Surface: CallAgentSettings } = openedSurface("call-agent-settings.load", () => import("./programs/phone/call-agent-settings.js"), (module, props: CallAgentProps) => <module.CallAgentSettings {...props} />, () => <ChunkLoadFailed message="Call settings did not load." />)
 type PhoneSignInsProps = ComponentProps<typeof import("./phone-sign-ins.js")["PhoneSignIns"]>

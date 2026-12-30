@@ -143,7 +143,7 @@ const sections = [...settingsSections.slice(0, dictationIndex + 1), "archived" a
 // Section pages load in one deferred chunk so opening Settings on phone (section list only) skips parsing and evaluating off-screen pages.
 // Not lazy(): React then held a page that came a moment after Settings itself back for 300 ms.
 type SettingsPageProps = ComponentProps<typeof import("./settings-pages.js")["default"]>
-const { Surface: SettingsSectionPage } = openedSurface("settings-pages.load", () => import("./settings-pages.js"), (module, props: SettingsPageProps) => <module.default {...props} />, () => <ChunkLoadFailed message="Settings did not load." />, () => <LoadingMark />)
+const { Surface: SettingsSectionPage, load: loadSettingsPages } = openedSurface("settings-pages.load", () => import("./settings-pages.js"), (module, props: SettingsPageProps) => <module.default {...props} />, () => <ChunkLoadFailed message="Settings did not load." />, () => <LoadingMark />)
 
 type CustomizeModule = typeof import("./appearance/customize.js")
 export const customizeChunk = deferredChunk<CustomizeModule>("appearance.customize", () => import("./appearance/customize.js"))
@@ -342,7 +342,7 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
   useFastTouchTap(list, Boolean(phone && showList), "[data-settings-section], [data-phone-page-back]", ".room-panel", preloadDeviceSettings)
   useFastTouchTap(workspace, Boolean(phone && showWorkspace), "[data-phone-page-back]")
   useEffect(() => {
-    void loadSettingsPages().then(() => import("./settings-pages.js").then(mod => mod.preloadSettingsSubPages())).catch(() => { /* background preload retried on section open */ })
+    void loadSettingsPages().then(mod => mod.preloadSettingsSubPages()).catch(() => { /* background preload retried on section open */ })
   }, [])
   useEffect(() => {
     if (!selectedKernel || typeof services.accounts?.registry?.forKernel !== "function") return

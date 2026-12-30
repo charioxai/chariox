@@ -74,7 +74,7 @@ test("Settings preloads settings-pages and lazy sub-pages (Notifications, Lock s
   assert.match(pagesSrc, /lockSettingsSurface\.load\(\)/, "preloadSettingsSubPages warms Lock screen chunk")
   assert.match(pagesSrc, /notificationsSettingsSurface\.load\(\)/, "preloadSettingsSubPages warms Notifications chunk")
   assert.match(pagesSrc, /loadSlicesWindow\(\)/, "preloadSettingsSubPages warms Slices chunk")
-  assert.match(accountsSrc, /useAtomicReady\(!waiting, kernel\.id\)/, "Settings Accounts holds empty provider headers behind useAtomicReady")
+  assert.match(accountsSrc, /if \(waiting\) return <DelayedLoadingMark \/>/, "Settings Accounts holds empty provider headers behind DelayedLoadingMark while waiting")
 })
 
 test("Notification Center interaction cards use var(--touch-target) across <=700px", () => {
