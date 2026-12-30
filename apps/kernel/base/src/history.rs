@@ -36,7 +36,9 @@ mod session_log;
 pub mod usage_rates;
 
 pub use operational_archive::HistoryArchiveOutboxItem;
-pub use operational_purge::HistoryPurgeStats;
+pub use operational_purge::{
+    HistoryPurgeStats, HistoryPurgeStep, WalTruncateMode, HISTORY_PURGE_CHUNK_ROWS,
+};
 #[cfg(unix)]
 pub use operational_session::PromptEnding;
 pub use operational_session::{
@@ -766,6 +768,12 @@ pub enum PromptSettlementWrite {
     Skipped,
 }
 
+#[derive(Debug, Default)]
+struct PurgingSessionMask {
+    sessions: std::collections::BTreeSet<String>,
+    agents: std::collections::BTreeSet<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct OperationalHistoryStore {
     path: PathBuf,
@@ -781,6 +789,11 @@ pub struct OperationalHistoryStore {
     /// rewrites and deletes.
     committed_revision: Arc<AtomicU64>,
     range_cache: Arc<range_cache::RangeCache>,
+    purging_sessions: Arc<std::sync::RwLock<PurgingSessionMask>>,
+    has_purging_sessions: Arc<AtomicBool>,
+    /// Number of concurrent `append_many` writers waiting to enqueue or commit.
+    /// Background Room purge yields whenever this is non-zero so writers go first.
+    waiting_appends: Arc<std::sync::atomic::AtomicUsize>,
     checkpoint_in_progress: Arc<AtomicBool>,
     appended_bytes_since_wal_check: Arc<AtomicU64>,
     read_delay_ms: u64,
@@ -931,6 +944,9 @@ impl OperationalHistoryStore {
             next_sequence: Arc::new(AtomicU64::new(max_sequence + 1)),
             committed_revision,
             range_cache: Arc::default(),
+            purging_sessions: Arc::default(),
+            has_purging_sessions: Arc::new(AtomicBool::new(false)),
+            waiting_appends: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             checkpoint_in_progress: Arc::new(AtomicBool::new(false)),
             appended_bytes_since_wal_check: Arc::new(AtomicU64::new(0)),
             read_delay_ms,
@@ -997,6 +1013,85 @@ impl OperationalHistoryStore {
     pub fn rows_rewritten(&self) {
         self.range_cache.invalidate();
         self.committed_revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Marks `session_id` (and `agent_ids`) as deleted-and-purging so every search, history read,
+    /// outline, turn, and handoff brief immediately treats its rows as gone before the last chunk
+    /// finishes on disk.
+    pub fn mark_session_purging(&self, session_id: &str, agent_ids: &[String]) {
+        {
+            let mut mask = self
+                .purging_sessions
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mask.sessions.insert(session_id.to_string());
+            for agent_id in agent_ids {
+                mask.agents.insert(agent_id.clone());
+            }
+            self.has_purging_sessions.store(true, Ordering::Release);
+        }
+        self.rows_rewritten();
+    }
+
+    /// Clears the purging visibility mask once all rows of `session_id` (and `agent_ids`) have
+    /// been deleted on disk.
+    pub fn unmark_session_purging(&self, session_id: &str, agent_ids: &[String]) {
+        let mut mask = self
+            .purging_sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        mask.sessions.remove(session_id);
+        for agent_id in agent_ids {
+            mask.agents.remove(agent_id);
+        }
+        self.has_purging_sessions.store(
+            !mask.sessions.is_empty() || !mask.agents.is_empty(),
+            Ordering::Release,
+        );
+    }
+
+    pub fn has_purging_sessions(&self) -> bool {
+        self.has_purging_sessions.load(Ordering::Acquire)
+    }
+
+    pub fn is_session_purging(&self, session_id: &str) -> bool {
+        if !self.has_purging_sessions.load(Ordering::Acquire) {
+            return false;
+        }
+        self.purging_sessions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sessions
+            .contains(session_id)
+    }
+
+    pub fn is_agent_purging(&self, agent_id: &str) -> bool {
+        if !self.has_purging_sessions.load(Ordering::Acquire) {
+            return false;
+        }
+        self.purging_sessions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .agents
+            .contains(agent_id)
+    }
+
+    pub(crate) fn purging_ids_snapshot(&self) -> (Vec<String>, Vec<String>) {
+        if !self.has_purging_sessions.load(Ordering::Acquire) {
+            return (Vec::new(), Vec::new());
+        }
+        let mask = self
+            .purging_sessions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            mask.sessions.iter().cloned().collect(),
+            mask.agents.iter().cloned().collect(),
+        )
+    }
+
+    pub fn has_waiting_appends(&self) -> bool {
+        self.waiting_appends.load(Ordering::Acquire) > 0
     }
 
     /// How many reads this store served, for tests that count repeated work.
@@ -1412,6 +1507,14 @@ impl OperationalHistoryStore {
         if events.is_empty() || !self.capture_enabled() {
             return Ok(());
         }
+        struct WaitingAppendGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for WaitingAppendGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.waiting_appends.fetch_add(1, Ordering::AcqRel);
+        let _waiting_append_guard = WaitingAppendGuard(&self.waiting_appends);
         let _public_guard = self.lock_public_history()?;
         let mut encoded_events = Vec::with_capacity(events.len());
         let mut estimated_append_bytes = 0_u64;

@@ -364,6 +364,29 @@ impl OperationalHistoryStore {
         if terms.is_empty() || terms.len() > 32 {
             return Err(invalid_search());
         }
+        if self.is_session_purging(room)
+            || agent.is_some_and(|agent_id| self.is_agent_purging(agent_id))
+        {
+            if cursor.is_some() {
+                return Err(invalid_search());
+            }
+            return Ok(PublicHistorySearchResult {
+                hits: Vec::new(),
+                next_cursor: None,
+                coverage: PublicHistoryCoverage {
+                    index_version: PUBLIC_HISTORY_VERSION,
+                    redaction_version: PUBLIC_HISTORY_VERSION,
+                    indexed_events: 0,
+                    excluded_events: 0,
+                    through_sequence: 0,
+                    complete: true,
+                    rebuilding: false,
+                    rebuild_cursor: 0,
+                    retention_gap_events: 0,
+                    truncated_events: 0,
+                },
+            });
+        }
         let expression = terms
             .iter()
             .map(|s| format!("\"{s}\""))
@@ -460,6 +483,9 @@ impl OperationalHistoryStore {
     }
 
     pub fn public_history_revision_locked(&self, room: &str) -> Result<u64, DaemonError> {
+        if self.is_session_purging(room) {
+            return Ok(0);
+        }
         let connection = self.lock_read_connection(Some(room))?;
         public_revision(&connection, room)
     }
@@ -484,8 +510,17 @@ impl OperationalHistoryStore {
         if event_ref.len() > 256 || owner.is_empty() || room.is_empty() {
             return Err(invalid_search());
         }
+        if self.is_session_purging(room) {
+            return Ok(None);
+        }
         let connection = self.lock_read_connection(Some(room))?;
         let mut message = read_public_document(&connection, owner, room, event_ref)?;
+        if message
+            .as_ref()
+            .is_some_and(|document| self.is_agent_purging(&document.agent_id))
+        {
+            return Ok(None);
+        }
         // Kernels before v0.1.3 was released stored some messages whole, and marked those too.
         if let Some(whole) = message.as_mut().filter(|message| {
             message
@@ -513,6 +548,9 @@ impl OperationalHistoryStore {
         } else {
             i64::try_from(turns_back).map_err(|_| invalid_search())?
         };
+        if self.is_session_purging(room) || self.is_agent_purging(agent) {
+            return Ok(PublicHistoryTurn::default());
+        }
         let connection = self.lock_read_connection(Some(room))?;
         // A failed inbox turn can have no public document. Count its settlement
         // once alongside visible prompts, without projecting any raw event text.

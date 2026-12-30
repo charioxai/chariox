@@ -494,10 +494,35 @@ pub enum DurableWriteOperation {
         owner_id: String,
         session_id: String,
     },
+    SessionDeleteWithPendingPurge {
+        event_id: String,
+        timestamp_ms: u64,
+        payload_json: String,
+        owner_id: String,
+        purge_owner_id: String,
+        session_id: String,
+        agent_ids: Vec<String>,
+    },
     PurgeDeletedSession {
         owner_id: String,
         session_id: String,
         agent_ids: Vec<String>,
+    },
+    PurgeDeletedSessionStep {
+        owner_id: String,
+        session_id: String,
+        agent_ids: Vec<String>,
+        chunk_limit: usize,
+        wal_mode: session_purge::StateWalTruncateMode,
+    },
+    EnqueuePendingSessionPurge {
+        owner_id: String,
+        session_id: String,
+        agent_ids: Vec<String>,
+        enqueued_at_ms: u64,
+    },
+    CompletePendingSessionPurge {
+        session_id: String,
     },
 }
 
@@ -2512,39 +2537,119 @@ fn empty_write_ahead_log(connection: &Connection) -> Result<(), String> {
     Err(detail)
 }
 
+enum WalCleanOutcome {
+    Clean,
+    BusyNonBlocking,
+    Failed(String),
+}
+
+/// Non-blocking WAL cleanup for background `state.db` purge chunks: runs `PASSIVE` with zero wait
+/// first and skips `TRUNCATE` immediately if an active reader holds WAL frames, or uses a 10 ms
+/// busy timeout for `TRUNCATE` so other Rooms' writes to `state.db` are never stalled for 250 ms.
+fn try_empty_write_ahead_log_nonblocking(connection: &Connection) -> WalCleanOutcome {
+    let _ = connection.busy_timeout(Duration::from_millis(0));
+    let passive = connection
+        .query_row("PRAGMA wal_checkpoint(PASSIVE);", [], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .ok();
+    let reader_holding_frames = passive
+        .is_some_and(|(busy, log, checkpointed)| busy != 0 || (log > 0 && checkpointed < log));
+    if reader_holding_frames {
+        let _ = connection.busy_timeout(SQLITE_BUSY_TIMEOUT);
+        return WalCleanOutcome::BusyNonBlocking;
+    }
+    let _ = connection.busy_timeout(Duration::from_millis(10));
+    let emptied = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+        row.get::<_, i64>(0)
+    });
+    let _ = connection.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    if emptied == Ok(0) {
+        WalCleanOutcome::Clean
+    } else {
+        WalCleanOutcome::BusyNonBlocking
+    }
+}
+
 /// After a commit that took words away for good: the state file and its log keep no earlier version of them. The
 /// answer to the writes comes after this, so "deleted" is true when it is said.
 fn clean_after_commit(
     connection: &Connection,
     batch: &[DurableWriteRequest],
-) -> Result<(), String> {
-    let deletes_for_good = batch.iter().any(|request| match &request.operation {
-        DurableWriteOperation::Call(
-            calls::CallWrite::Delete { .. } | calls::CallWrite::Lock { .. },
-        )
-        | DurableWriteOperation::SessionDelete { .. }
-        | DurableWriteOperation::PurgeDeletedSession { .. } => true,
-        DurableWriteOperation::Event {
-            kind, subject_id, ..
-        } => {
-            messages::takes_words_away(kind)
-                || person_inbox::changes_sms_notice(kind, subject_id.as_deref())
-        }
-        _ => false,
-    });
+    results: &[u64],
+) -> WalCleanOutcome {
+    let strict_truncate = batch
+        .iter()
+        .zip(results.iter().copied())
+        .any(|(request, result)| match &request.operation {
+            DurableWriteOperation::Call(
+                calls::CallWrite::Delete { .. } | calls::CallWrite::Lock { .. },
+            )
+            | DurableWriteOperation::SessionDelete { .. }
+            | DurableWriteOperation::PurgeDeletedSession { .. } => true,
+            DurableWriteOperation::PurgeDeletedSessionStep { wal_mode, .. } => {
+                *wal_mode == session_purge::StateWalTruncateMode::StrictForeground
+                    && (result & session_purge::PURGE_STEP_MORE_REMAINING_BIT) == 0
+            }
+            DurableWriteOperation::Event {
+                kind, subject_id, ..
+            } => {
+                messages::takes_words_away(kind)
+                    || person_inbox::changes_sms_notice(kind, subject_id.as_deref())
+            }
+            _ => false,
+        });
+    let background_truncate = batch
+        .iter()
+        .zip(results.iter().copied())
+        .any(|(request, result)| match &request.operation {
+            DurableWriteOperation::PurgeDeletedSessionStep { wal_mode, .. } => {
+                *wal_mode == session_purge::StateWalTruncateMode::BackgroundNonBlocking
+                    && (result & session_purge::PURGE_STEP_MORE_REMAINING_BIT) == 0
+            }
+            _ => false,
+        });
     let rewrites = batch.iter().any(|request| {
         matches!(
             request.operation,
             DurableWriteOperation::Call(calls::CallWrite::Rewrite)
         )
     });
+    let passive_checkpoint = batch
+        .iter()
+        .zip(results.iter().copied())
+        .any(|(request, result)| match &request.operation {
+            DurableWriteOperation::SessionDeleteWithPendingPurge { .. }
+            | DurableWriteOperation::EnqueuePendingSessionPurge { .. } => true,
+            DurableWriteOperation::PurgeDeletedSessionStep { .. } => {
+                (result & session_purge::PURGE_STEP_MORE_REMAINING_BIT) != 0
+            }
+            _ => false,
+        });
     if rewrites {
         text_lock::rewrite_file(connection);
     }
-    if deletes_for_good || rewrites {
-        return empty_write_ahead_log(connection);
+    if strict_truncate || rewrites {
+        return match empty_write_ahead_log(connection) {
+            Ok(()) => WalCleanOutcome::Clean,
+            Err(detail) => WalCleanOutcome::Failed(detail),
+        };
     }
-    Ok(())
+    if background_truncate {
+        return try_empty_write_ahead_log_nonblocking(connection);
+    }
+    if passive_checkpoint {
+        let _ = connection.busy_timeout(Duration::from_millis(0));
+        let _ = connection.query_row("PRAGMA wal_checkpoint(PASSIVE);", [], |row| {
+            row.get::<_, i64>(0)
+        });
+        let _ = connection.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    }
+    WalCleanOutcome::Clean
 }
 
 fn commit_durable_write_batch(
@@ -2731,6 +2836,32 @@ fn commit_durable_write_batch(
                 owner_id,
                 session_id,
             ),
+            DurableWriteOperation::SessionDeleteWithPendingPurge {
+                event_id,
+                timestamp_ms,
+                payload_json,
+                owner_id,
+                purge_owner_id,
+                session_id,
+                agent_ids,
+            } => workflow_runtime::write_session_delete(
+                &transaction,
+                event_id,
+                *timestamp_ms,
+                payload_json,
+                owner_id,
+                session_id,
+            )
+            .and_then(|sequence| {
+                session_purge::write_enqueue_pending_session_purge(
+                    &transaction,
+                    purge_owner_id,
+                    session_id,
+                    agent_ids,
+                    *timestamp_ms,
+                )?;
+                Ok(sequence)
+            }),
             DurableWriteOperation::PurgeDeletedSession {
                 owner_id,
                 session_id,
@@ -2741,6 +2872,34 @@ fn commit_durable_write_batch(
                 session_id,
                 agent_ids,
             ),
+            DurableWriteOperation::PurgeDeletedSessionStep {
+                owner_id,
+                session_id,
+                agent_ids,
+                chunk_limit,
+                ..
+            } => session_purge::write_purge_deleted_session_step(
+                &transaction,
+                owner_id,
+                session_id,
+                agent_ids,
+                *chunk_limit,
+            ),
+            DurableWriteOperation::EnqueuePendingSessionPurge {
+                owner_id,
+                session_id,
+                agent_ids,
+                enqueued_at_ms,
+            } => session_purge::write_enqueue_pending_session_purge(
+                &transaction,
+                owner_id,
+                session_id,
+                agent_ids,
+                *enqueued_at_ms,
+            ),
+            DurableWriteOperation::CompletePendingSessionPurge { session_id } => {
+                session_purge::write_complete_pending_session_purge(&transaction, session_id)
+            }
         };
         match result {
             Ok(sequence) => results.push(sequence),
@@ -2769,7 +2928,7 @@ fn commit_durable_write_batch(
     }
     let committed_in = commit_started.elapsed();
     let synced_for = sync_timing::sync_us().saturating_sub(sync_started);
-    let wal_clean = clean_after_commit(connection, &batch);
+    let wal_clean = clean_after_commit(connection, &batch, &results);
     let batch_len = batch.len() as u64;
     let max_event_sequence = batch
         .iter()
@@ -2778,7 +2937,8 @@ fn commit_durable_write_batch(
             DurableWriteOperation::Event { .. }
             | DurableWriteOperation::QuiescenceSnapshotEvent { .. }
             | DurableWriteOperation::WorkflowRuntimeTransition { .. }
-            | DurableWriteOperation::SessionDelete { .. } => Some(sequence),
+            | DurableWriteOperation::SessionDelete { .. }
+            | DurableWriteOperation::SessionDeleteWithPendingPurge { .. } => Some(sequence),
             _ => None,
         })
         .max()
@@ -2796,18 +2956,40 @@ fn commit_durable_write_batch(
             observation.record_durable_commit(committed_in);
             observation.record_fsync(synced_for);
         }
-        let outcome = if matches!(
-            request.operation,
-            DurableWriteOperation::PurgeDeletedSession { .. }
-        ) {
-            match &wal_clean {
-                Ok(()) => Ok(sequence),
-                Err(reason) => Err(DurableWriteError::Other(format!(
+        let outcome = match &request.operation {
+            DurableWriteOperation::PurgeDeletedSession { .. } => match &wal_clean {
+                WalCleanOutcome::Clean => Ok(sequence),
+                WalCleanOutcome::BusyNonBlocking => Err(DurableWriteError::Other(
+                    "state.db-wal could not be truncated (busy)".to_string(),
+                )),
+                WalCleanOutcome::Failed(reason) => Err(DurableWriteError::Other(format!(
                     "state.db-wal could not be truncated ({reason})"
                 ))),
+            },
+            DurableWriteOperation::PurgeDeletedSessionStep { wal_mode, .. }
+                if (sequence & session_purge::PURGE_STEP_MORE_REMAINING_BIT) == 0 =>
+            {
+                match (wal_mode, &wal_clean) {
+                    (_, WalCleanOutcome::Clean) => Ok(sequence),
+                    (
+                        session_purge::StateWalTruncateMode::BackgroundNonBlocking,
+                        WalCleanOutcome::BusyNonBlocking | WalCleanOutcome::Failed(_),
+                    ) => Ok(sequence | session_purge::PURGE_STEP_WAL_BUSY_BIT),
+                    (
+                        session_purge::StateWalTruncateMode::StrictForeground,
+                        WalCleanOutcome::BusyNonBlocking,
+                    ) => Err(DurableWriteError::Other(
+                        "state.db-wal could not be truncated (busy)".to_string(),
+                    )),
+                    (
+                        session_purge::StateWalTruncateMode::StrictForeground,
+                        WalCleanOutcome::Failed(reason),
+                    ) => Err(DurableWriteError::Other(format!(
+                        "state.db-wal could not be truncated ({reason})"
+                    ))),
+                }
             }
-        } else {
-            Ok(sequence)
+            _ => Ok(sequence),
         };
         let _ = request.response.send(outcome);
     }

@@ -103,6 +103,9 @@ impl OperationalHistoryStore {
         session_id: &str,
     ) -> Result<Vec<String>, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) {
+            return Ok(Vec::new());
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         let mut statement = connection
             .prepare(
@@ -151,6 +154,9 @@ impl OperationalHistoryStore {
         agent_id: &str,
     ) -> Result<u64, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(0);
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         connection
             .query_row(
@@ -214,6 +220,9 @@ impl OperationalHistoryStore {
         prompt_id: &str,
     ) -> Result<Option<u64>, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(None);
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         let timestamp: Option<i64> = connection
             .query_row(
@@ -241,6 +250,9 @@ impl OperationalHistoryStore {
         exclude_external_observed: bool,
     ) -> Result<Vec<HistoryEvent>, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(Vec::new());
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         let mut statement = connection
             .prepare(
@@ -305,6 +317,9 @@ impl OperationalHistoryStore {
         agent_id: &str,
         event: &HistoryEvent,
     ) -> Result<bool, DaemonError> {
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(false);
+        }
         let Some(merge_key) = super::history_event_merge_key(event).filter(|key| {
             event.kind == super::HistoryEventKind::UserPrompt
                 && key.starts_with(STARTED_PROMPT_MERGE_KEY_PREFIX)
@@ -335,6 +350,9 @@ impl OperationalHistoryStore {
         before_sequence: Option<u64>,
         limit: usize,
     ) -> Result<Vec<HistoryEvent>, DaemonError> {
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(Vec::new());
+        }
         // Secondary outline supplement; primary outline prompt loading already honors the test read delay.
         let connection = self.lock_read_connection(Some(session_id))?;
         let mut statement = connection
@@ -373,6 +391,9 @@ impl OperationalHistoryStore {
         session_id: &str,
         limit: usize,
     ) -> Result<Vec<HistoryEvent>, DaemonError> {
+        if self.is_session_purging(session_id) {
+            return Ok(Vec::new());
+        }
         // Secondary outline supplement; primary outline prompt loading already honors the test read delay.
         let connection = self.lock_read_connection(Some(session_id))?;
         let mut statement = connection
@@ -406,6 +427,9 @@ impl OperationalHistoryStore {
         agent_id: &str,
     ) -> Result<Option<HistoryEvent>, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(None);
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         let mut statement = connection
             .prepare(
@@ -439,6 +463,9 @@ impl OperationalHistoryStore {
         provider_session_id: &str,
     ) -> Result<bool, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(false);
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         connection
             .query_row(
@@ -467,6 +494,9 @@ impl OperationalHistoryStore {
         provider_session_id: &str,
     ) -> Result<Option<u64>, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(None);
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         connection
             .query_row(
@@ -501,6 +531,9 @@ impl OperationalHistoryStore {
         sequence_end: u64,
     ) -> Result<Vec<HistoryEvent>, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(Vec::new());
+        }
         #[cfg(any(test, feature = "test-support"))]
         self.count_agent_history_load();
         let connection = self.lock_read_connection(Some(session_id))?;
@@ -547,6 +580,9 @@ impl OperationalHistoryStore {
         sequence_end: u64,
     ) -> Result<Vec<HistoryEvent>, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(Vec::new());
+        }
         let key = super::range_cache::RangeKey {
             session_id: session_id.to_string(),
             agent_id: agent_id.to_string(),
@@ -641,6 +677,9 @@ impl OperationalHistoryStore {
         prompt_id: Option<&str>,
     ) -> Result<Vec<HistoryEvent>, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(Vec::new());
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         let read_error = |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
             session_id: Some(session_id.to_string()),
@@ -689,6 +728,9 @@ impl OperationalHistoryStore {
         prompt_id: &str,
     ) -> Result<Vec<HistoryEvent>, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(Vec::new());
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         let read_error = |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
             session_id: Some(session_id.to_string()),
@@ -720,6 +762,9 @@ impl OperationalHistoryStore {
         prompt_id: &str,
     ) -> Result<Vec<HistoryEvent>, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(Vec::new());
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         let read_error = |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
             session_id: Some(session_id.to_string()),
@@ -821,6 +866,9 @@ impl OperationalHistoryStore {
         after_sequence: u64,
     ) -> Result<Option<HistoryEvent>, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(None);
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         let read_error = |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
             session_id: Some(session_id.to_string()),
@@ -909,6 +957,9 @@ impl OperationalHistoryStore {
         prompt_id: Option<&str>,
     ) -> Result<Option<HistoryEvent>, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(None);
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         let mut statement = connection
             .prepare(
@@ -950,6 +1001,11 @@ impl OperationalHistoryStore {
         agent_id: Option<&str>,
     ) -> Result<Vec<HistoryEvent>, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id)
+            || agent_id.is_some_and(|id| self.is_agent_purging(id))
+        {
+            return Ok(Vec::new());
+        }
         #[cfg(any(test, feature = "test-support"))]
         if agent_id.is_some() {
             self.count_agent_history_load();
@@ -1018,6 +1074,9 @@ impl OperationalHistoryStore {
         max_bytes: usize,
     ) -> Result<(Vec<HistoryEvent>, bool), DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok((Vec::new(), false));
+        }
         #[cfg(any(test, feature = "test-support"))]
         self.count_agent_history_load();
         let failed = |operation: &'static str| {
@@ -1099,6 +1158,9 @@ impl OperationalHistoryStore {
         agent_id: &str,
         prompt_id: &str,
     ) -> Result<bool, DaemonError> {
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(false);
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         connection
             .query_row(
@@ -1131,6 +1193,9 @@ impl OperationalHistoryStore {
         prompt_id: Option<&str>,
     ) -> Result<Vec<SessionHistoryEntry>, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) {
+            return Ok(Vec::new());
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         let mut statement = connection
             .prepare(
@@ -1205,6 +1270,9 @@ impl OperationalHistoryStore {
         provider_run_id: &str,
         merge_key: &str,
     ) -> Result<Option<String>, DaemonError> {
+        if self.is_session_purging(session_id) {
+            return Ok(None);
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         connection
             .query_row(
@@ -1231,6 +1299,9 @@ impl OperationalHistoryStore {
         agent_id: &str,
         prefix: &str,
     ) -> Result<Option<HistoryEvent>, DaemonError> {
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(None);
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         let found = connection
             .query_row(
@@ -1265,6 +1336,9 @@ impl OperationalHistoryStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<(String, String)>, DaemonError> {
+        if self.is_session_purging(session_id) {
+            return Ok(Vec::new());
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         let mut statement = connection
             .prepare(
@@ -1314,6 +1388,9 @@ impl OperationalHistoryStore {
         prompt_id: &str,
     ) -> Result<Vec<SessionHistoryEntry>, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(Vec::new());
+        }
         let read_error = |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
             session_id: Some(session_id.to_string()),
             operation: "load prompt turn history",
@@ -1441,6 +1518,12 @@ impl OperationalHistoryStore {
         external_merge_key_prefix: &str,
     ) -> Result<ExternalImportHistoryIndex, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(ExternalImportHistoryIndex {
+                chariox_owned_prompts: Vec::new(),
+                external_entries_by_merge_key: BTreeMap::new(),
+            });
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         let like_pattern = format!("%{external_merge_key_prefix}%");
         let mut statement = connection
@@ -1567,6 +1650,9 @@ impl OperationalHistoryStore {
         agent_id: &str,
     ) -> Result<Vec<CharioxOwnedPrompt>, DaemonError> {
         self.delay_read_if_configured();
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(Vec::new());
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         let mut statement = connection
             .prepare(
@@ -1643,6 +1729,9 @@ impl OperationalHistoryStore {
     }
 
     pub fn has_session_events(&self, session_id: &str) -> Result<bool, DaemonError> {
+        if self.is_session_purging(session_id) {
+            return Ok(false);
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         connection
             .query_row(

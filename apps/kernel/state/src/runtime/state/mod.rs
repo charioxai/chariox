@@ -414,6 +414,23 @@ pub struct KernelRuntimeState {
     /// One settlement pass over the follows of peers this kernel no longer pairs with at a time,
     /// apart from the lifecycle sweep.
     pub unpaired_peer_follow_settlements: lifecycle_sweep_flight::SweepFlight,
+    /// Serializes concurrent `delete_session` calls for the same Room ID so a losing concurrent
+    /// delete cannot interfere with the winner's pending purge mark or visibility mask.
+    pub session_delete_locks: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
+        >,
+    >,
+    /// Single-flight background drainer for explicitly deleted Rooms whose storage purge continues
+    /// in bounded chunks after `DeleteSession` returns (and across kernel restarts).
+    pub pending_session_purges: lifecycle_sweep_flight::SweepFlight,
+    /// Serializes individual purge chunks between inline/re-delete callers and the background
+    /// purge worker without being held across inter-chunk sleeps.
+    pub pending_session_purge_step_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Test-only gate allowing deterministic pauses between background purge chunks without
+    /// blocking the inline chunk inside `DeleteSession`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub pending_session_purge_background_gate: Arc<tokio::sync::Mutex<()>>,
     /// The work the lifecycle sweep started for a task and does not wait for, once per task and kind.
     pub task_work: task_work_flight::TaskWorkFlight,
     pub prompt_abort_cleanup_notices: prompt_abort_settlement_runtime::PromptAbortCleanupNotices,
@@ -1582,6 +1599,11 @@ impl KernelRuntimeState {
             peer_outcome_deliveries: Default::default(),
             peer_outcomes_owed_now: Default::default(),
             unpaired_peer_follow_settlements: Default::default(),
+            session_delete_locks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            pending_session_purges: Default::default(),
+            pending_session_purge_step_gate: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(any(test, feature = "test-support"))]
+            pending_session_purge_background_gate: Arc::new(tokio::sync::Mutex::new(())),
             task_work: Default::default(),
             prompt_abort_cleanup_notices: Default::default(),
             trigger_firings: Default::default(),

@@ -381,6 +381,7 @@ pub(super) fn compose_command_router(
         );
     }
     kernel_gateway.resume_event_parts();
+    runtime_state.start_pending_deleted_session_purges();
     CommandRouter {
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         _routing_host: routing_host,

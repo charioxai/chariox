@@ -43,6 +43,9 @@ impl OperationalHistoryStore {
         session_id: &str,
         agent_id: &str,
     ) -> Result<Option<AgentHandoffBrief>, DaemonError> {
+        if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
+            return Ok(None);
+        }
         let connection = self.lock_read_connection(Some(session_id))?;
         connection
             .query_row(
