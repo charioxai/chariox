@@ -28,6 +28,7 @@ import { useBrowserSignedInSites } from "./use-browser-signed-in-sites.js"
 import { useMessagesData } from "./use-messages-client.js"
 import { useSpeechStatus } from "./use-speech-status.js"
 import { startRoomExtensions } from "../room-extensions-session.js"
+import { CallVoiceRow } from "../programs/phone/call-voice-row.js"
 import { SettingsAgentAccess } from "../settings-agent-access.js"
 
 const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
@@ -453,4 +454,70 @@ test("Signed-in Sites, Speech Status, Agent Access & Room Extensions: explicit r
   assert.deepEqual(extRefuseSession.state.get().rows, [])
   assert.deepEqual(forgotten, ["agent-1"])
   extRefuseSession.close()
+})
+
+test("CallVoiceRow: direct principal switch A -> B re-reads last-call failure with unchanged navigator/kernel/openCalls", async t => {
+  const store = createDataStore({ principal: "user-a", persistence: null })
+  const kA = kernelOf("k-call-a", "CallA")
+  let currentFailure = "Live voice failed for Principal A"
+  let historyReads = 0
+  const nav = {
+    requestKernel: async (_id: KernelId, req: Record<string, unknown>) => {
+      if ("Call" in req) {
+        historyReads += 1
+        return {
+          Call: {
+            result: {
+              event: "history",
+              calls: [
+                {
+                  call_id: `c-${historyReads}`,
+                  direction: "incoming",
+                  number: "+12025550123",
+                  state: "ended",
+                  handler: { kind: "agent", instruction: "Answer" },
+                  started_at_ms: 1000,
+                  answered_at_ms: 1100,
+                  voice_fallback: currentFailure,
+                },
+              ],
+            },
+          },
+        }
+      }
+      if ("GetCredentialVaultStatus" in req) {
+        return { CredentialVaultStatus: { status: { unlocked: true, path: "/vault", awaiting_passphrase: false } } }
+      }
+      const cmd = (req.Voice as { readonly command?: { readonly op?: string } } | undefined)?.command
+      if (cmd?.op === "capabilities") {
+        return { Voice: { result: { providers: [{ id: "openai", display_name: "OpenAI", capabilities: ["duplex"], configured: true }] } } }
+      }
+      if (cmd?.op === "status") {
+        return { Voice: { result: { status: { live_voice: { mode: "auto", provider: "openai", voice: null } } } } }
+      }
+      return {}
+    },
+  } as unknown as import("@chariox/terminal-domain").Navigator
+
+  const el = document.createElement("div")
+  document.body.append(el)
+  const root = createRoot(el)
+  t.after(async () => { store.close(); await act(async () => root.unmount()); el.remove() })
+
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <CallVoiceRow navigator={nav} kernelId={kA.id} openCalls={0} />
+    </DataProvider>,
+  ))
+  await flush()
+  assert.match(el.textContent ?? "", /Live voice failed for Principal A/, "Principal A's last-call failure renders")
+  const readsBeforeSwitch = historyReads
+
+  // Direct principal switch A -> B with same mounted CallVoiceRow (unchanged navigator, kernelId, openCalls).
+  currentFailure = "Live voice failed for Principal B"
+  await act(async () => { store.settlePrincipal("user-b") })
+  await flush()
+  assert.ok(historyReads > readsBeforeSwitch, "direct principal switch must re-read last-call failure for Principal B")
+  assert.match(el.textContent ?? "", /Live voice failed for Principal B/, "Principal B's last-call failure renders without remount")
+  assert.doesNotMatch(el.textContent ?? "", /Live voice failed for Principal A/, "Principal A's failure is cleared")
 })

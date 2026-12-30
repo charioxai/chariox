@@ -78,6 +78,7 @@ function useLastLiveFailure(navigator: Pick<Navigator, "requestKernel">, kernelI
   const store = resolveFailureStore(useOptionalDataStore(), navigator)
   const activeEpoch = store ? failureBucketForStore(store).epoch : 0
   const [retired, setRetired] = useState(() => (store ? failureBucketForStore(store).retired : false))
+  const [retireEpoch, setRetireEpoch] = useState(activeEpoch)
   const lockView = useOptionalResource(deviceLockResource, kernelId, undefined)
   const deviceLocked = lockView.state === "data" && lockView.data.enforced_for_client && (lockView.data.locked || lockView.data.chariox_locked)
   const [entry, setEntry] = useState<{
@@ -97,10 +98,12 @@ function useLastLiveFailure(navigator: Pick<Navigator, "requestKernel">, kernelI
   }))
   useEffect(() => {
     setRetired(store ? failureBucketForStore(store).retired : false)
+    setRetireEpoch(store ? failureBucketForStore(store).epoch : 0)
     if (!store) return
     const bucket = failureBucketForStore(store)
     const onRetire = () => {
       setRetired(true)
+      setRetireEpoch(bucket.epoch)
       setEntry({ store, epoch: bucket.epoch, navigator, kernelId, openCalls, value: null })
     }
     const onSettle = () => {
@@ -142,7 +145,7 @@ function useLastLiveFailure(navigator: Pick<Navigator, "requestKernel">, kernelI
       if (current && (!store || failureBucketForStore(store).epoch === startEpoch)) reportUiError("call.history", error)
     })
     return () => { current = false }
-  }, [store, navigator, kernelId, openCalls, retired])
+  }, [store, navigator, kernelId, openCalls, retired, retireEpoch])
   if (retired || deviceLocked) return null
   return entry.store === store
     && entry.epoch === activeEpoch
