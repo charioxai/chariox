@@ -994,13 +994,16 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     if (!result.saved) reportUiError("prompt-bar.draft-save", result.reason)
     return result.saved
   }
-  const pendingPersist = useRef<{ key: string; draft: PromptDraft; timer: ReturnType<typeof setTimeout> | null } | null>(null)
+  // Other pages share this recipient's saved draft. A focused copy stays on screen,
+  // but a Send or a delayed phone write must not bring a cleared draft back.
+  const storedText = (key: string) => readPromptDraft(storage, principal, key).text
+  const pendingPersist = useRef<{ key: string; draft: PromptDraft; before: string; timer: ReturnType<typeof setTimeout> | null } | null>(null)
   const flushPersist = () => {
     const pending = pendingPersist.current
     if (!pending) return
     pendingPersist.current = null
     if (pending.timer !== null) clearTimeout(pending.timer)
-    persist(pending.key, pending.draft)
+    if (storedText(pending.key) === pending.before) persist(pending.key, pending.draft)
   }
   const flushPersistRef = useRef(flushPersist)
   flushPersistRef.current = flushPersist
@@ -1020,19 +1023,28 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const prev = pendingPersist.current
     if (prev && prev.key !== key) flushPersist()
     else if (prev?.timer !== null && prev?.timer !== undefined) clearTimeout(prev.timer)
-    const timer = setTimeout(() => {
-      if (pendingPersist.current?.key === key) {
-        pendingPersist.current = null
-        persist(key, draft)
-      }
-    }, 180)
-    pendingPersist.current = { key, draft, timer }
+    const before = prev?.key === key ? prev.before : storedText(key)
+    const timer = setTimeout(flushPersist, 180)
+    pendingPersist.current = { key, draft, before, timer }
   }
   const cancelPendingPersist = (key: string) => {
     if (pendingPersist.current?.key !== key) return
     if (pendingPersist.current.timer !== null) clearTimeout(pendingPersist.current.timer)
     pendingPersist.current = null
   }
+  useEffect(() => {
+    const view = input.current?.ownerDocument.defaultView
+    const name = `chariox.os.v1.prompt:${encodeURIComponent(principal)}:${encodeURIComponent(id)}`
+    const changed = (event: StorageEvent) => {
+      if (event.key !== name) return
+      const pending = pendingPersist.current
+      // End the old burst so the next keystroke can save against the new value.
+      if (pending?.key === id && storedText(id) !== pending.before) cancelPendingPersist(id)
+      if (!drafts.current.has(id)) redraw(value => value + 1)
+    }
+    view?.addEventListener("storage", changed)
+    return () => view?.removeEventListener("storage", changed)
+  }, [storage, principal, id])
   const rememberedCreations = useRef(new Set<string>())
   const offeredInterruptedTurns = useRef(new Map<string, string>())
   const interruptedDraftNotes = useRef(new Map<string, string | null>())
@@ -1655,6 +1667,16 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const sendText = dictation.partialText ? displayedText : current.text
   const send = async () => {
     if (targetRestarted || loading.current.has(id) || creating || flushingDictation.current) return
+    // A click or Enter can arrive before another window's storage event.
+    if ((!drafts.current.has(id) || heldDraft.current?.draft === current) && current.text && !storedText(id)) {
+      if (heldDraft.current?.id === id) {
+        const draft = readPromptDraft(storage, principal, id)
+        drafts.current.set(id, draft)
+        heldDraft.current = { id, draft }
+      }
+      redraw(value => value + 1)
+      return
+    }
     touchRecipient()
     const startedWithAssistantFocus = !!frontAssistant
     // After the send, its assistant opens only while it is still the composer's recipient and was not closed in flight.
