@@ -3141,6 +3141,11 @@ fn row_2755_assistant_instructions_pass_spoken_name_straight_to_mail_draft() {
     let instructions =
         include_str!("../../../../base/src/provider/assistant_runtime_instructions.md");
     assert!(
+        instructions.len() <= 8829,
+        "assistant instructions must stay at or below 8829 bytes (got {})",
+        instructions.len()
+    );
+    assert!(
         instructions.contains("mail_draft")
             && instructions.contains("mail_send")
             && instructions.contains("without checking contacts first"),
