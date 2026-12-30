@@ -234,6 +234,9 @@ const ORDINARY_PROSE_NO_NAMES: &[(&str, &str)] = &[
     ("en", "Come in to do the laundry right now."),
     ("en", "Check on to do the review with them before Friday."),
     ("en", "Sit down and to do the math carefully."),
+    ("en", "We need to do window repairs today."),
+    ("en", "Come in to do window repairs today."),
+    ("en", "We need to do app updates today."),
 ];
 
 #[test]
@@ -264,6 +267,14 @@ fn rescues_misheard_local_names_and_preserves_finnish_suffixes() {
     assert_eq!(
         rescue_local_names("We went on to do the dishes.", &hints),
         "We went on to do the dishes."
+    );
+    assert_eq!(
+        rescue_local_names("We need to do window repairs today.", &["ToDo".to_owned()]),
+        "We need to do window repairs today."
+    );
+    assert_eq!(
+        rescue_local_names("Switch to the to do window.", &["ToDo".to_owned()]),
+        "Switch to the ToDo window."
     );
     assert_eq!(
         rescue_local_names(

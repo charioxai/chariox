@@ -405,11 +405,10 @@ fn strip_multi_suffix(w2_raw: &str, l2: &str, target_p1: &str) -> (String, Strin
 }
 
 fn rescue_to_do_phrase(tokens: &mut [Tok], single_hints: &[(&str, String, String)]) {
-    const APP_NOUNS: &[&str] = &["app", "tab", "window", "list", "screen"];
+    const APP_NOUNS: &[&str] = &["app", "tab", "window", "screen"];
     const SAFE_FOLLOWERS: &[&str] = &[
-        "app", "tab", "window", "list", "screen", "for", "and", "or", "then", "now", "first",
-        "next", "please", "on", "in", "at", "before", "after", "with", "today", "tonight",
-        "tomorrow",
+        "for", "and", "or", "then", "now", "first", "next", "please", "on", "in", "at", "before",
+        "after", "with", "today", "tonight", "tomorrow",
     ];
 
     let mut prev_prev_word = String::new();
@@ -448,8 +447,10 @@ fn rescue_to_do_phrase(tokens: &mut [Tok], single_hints: &[(&str, String, String
                 && prev_prev_word != "todo"
                 && single_hints.iter().any(|(_, hl, _)| hl == &prev_prev_word);
             let explicit_app_cue = matches!(prev_word.as_str(), "open" | "into" | "in");
+            let app_noun_with_cue =
+                followed_by_app_noun && matches!(prev_word.as_str(), "open" | "into" | "the");
 
-            if followed_by_app_noun
+            if app_noun_with_cue
                 || (followed_by_non_object && (explicit_app_cue || paired_with_hint))
             {
                 tokens[i].text = "ToDo".to_owned();
