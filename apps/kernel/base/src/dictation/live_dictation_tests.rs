@@ -1344,3 +1344,128 @@ async fn remote_and_local_agc_lift_minus_32_dbfs_speech_despite_tap_click_and_dc
         "expected local soft limiter peak <= 0.95, got {local_peak}"
     );
 }
+
+#[tokio::test]
+async fn row3142_local_dictation_never_prewarms_or_streams_partials_to_openai_with_talk_key() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_server = Arc::clone(&hits);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_server = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !stop_server.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            if let Ok((mut stream, _)) = listener.accept() {
+                hits_server.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"text\":\"no\"}",
+                );
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "chariox-r3142-local-no-prewarm-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec = ModelSpec {
+        id: "r3142-local".into(),
+        file_name: "model.bin".into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: 4,
+    };
+    std::fs::write(spec.path(&dir), b"tiny").unwrap();
+    let engine = Arc::new(FakeLocalEngine {
+        text: Mutex::new("local partial words".into()),
+        calls: AtomicUsize::new(0),
+        delay: Duration::ZERO,
+        loaded: AtomicBool::new(true),
+    });
+    let mut service = DictationService::with_parts(dir.clone(), spec, engine.clone());
+    let mut services = remote::SpeechServices::for_test(format!("http://{addr}/transcribe"));
+    services.set_allow_insecure_prewarm_for_test(true);
+    Arc::get_mut(&mut service).unwrap().services = services;
+
+    let vault_path = dir.join("vault.json");
+    crate::secret::create_chariox_encrypted_vault_for_test(&vault_path, "synthetic-passphrase")
+        .unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault_path,
+        "synthetic-passphrase",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    let vault = crate::config::UserCredentialVaultConfig {
+        backend: crate::config::CredentialVaultBackend::CharioxEncrypted,
+        service: "r3142-local-no-prewarm".into(),
+        path: vault_path.display().to_string(),
+        ..Default::default()
+    };
+    let talk_key = crate::device_shared::voice_types::vault_key(
+        OWNER,
+        crate::device_shared::voice_types::VoiceProvider::Openai,
+    )
+    .unwrap();
+    crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &vault)
+        .unwrap()
+        .set_vault_secret(&talk_key, "synthetic-talk-openai-key")
+        .unwrap();
+
+    let one_sec = pcm_tone(1000, 4000);
+    service
+        .handle_with_vault(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "u1".into(),
+                offset: 0,
+                pcm_base64: base64::engine::general_purpose::STANDARD.encode(&one_sec),
+            },
+            Some(vault.clone()),
+        )
+        .await
+        .unwrap();
+
+    // Give any stray prewarm task a moment to dial if broken.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let DictationResult::PartialTranscript { text, .. } = service
+        .handle_with_vault(
+            OWNER,
+            DictationCommand::TranscribePartial {
+                upload_id: "u1".into(),
+                context: None,
+            },
+            Some(vault.clone()),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected local PartialTranscript");
+    };
+    assert_eq!(text, "local partial words");
+    assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
+
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "local dictation must neither prewarm nor stream partials to OpenAI when a Talk key exists"
+    );
+
+    let _ = crate::secret::lock_chariox_encrypted_vault(&vault_path);
+    let _ = std::fs::remove_dir_all(dir);
+}

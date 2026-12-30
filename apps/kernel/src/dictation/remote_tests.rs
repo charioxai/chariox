@@ -1397,3 +1397,202 @@ fn row2433_shared_fallback_error_code_covers_all_remote_fallback_failures() {
         assert_eq!(fallback_error_code(&err), None);
     }
 }
+
+#[tokio::test]
+async fn row3142_talk_key_without_local_model_stays_local_and_never_calls_openai() {
+    let (url, request) = fake_service_bounded(200, r#"{"text":"must never be called"}"#);
+    let (dir, svc, engine, vault) =
+        service_with_local("r3142-talk-no-model", url, "unused", false);
+    store_voice_key(
+        &vault,
+        OWNER,
+        crate::voice::VoiceProvider::Openai,
+        "synthetic-talk-openai-key",
+    );
+
+    let DictationResult::Status { status } = svc
+        .handle_with_vault(OWNER, DictationCommand::Status, Some(vault.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Status");
+    };
+    assert_eq!(
+        status.service,
+        DictationProvider::Local,
+        "a Talk OpenAI key must never switch dictation to OpenAI"
+    );
+    assert!(
+        !status.configured,
+        "unconfigured local dictation must stay unconfigured until the person chooses"
+    );
+    assert_eq!(status.key_state, DictationKeyState::NotRequired);
+
+    speech(&svc, OWNER).await;
+    let err = transcribe(&svc, OWNER, &vault).await.unwrap_err();
+    assert!(
+        matches!(&err, DaemonError::RelayTransport { code, .. } if code == "dictation_model_missing"),
+        "expected dictation_model_missing without a local model, got {err:?}"
+    );
+    assert!(engine.heard.lock().unwrap().is_empty());
+    assert!(
+        request.join().unwrap().is_none(),
+        "must send zero requests to OpenAI when dictation is local"
+    );
+
+    crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn row3142_talk_key_with_local_model_ready_uses_local_and_never_calls_openai() {
+    let (url, request) = fake_service_bounded(200, r#"{"text":"must never be called"}"#);
+    let (dir, svc, engine, vault) =
+        service_with_local("r3142-talk-local-ready", url, "local speech words", true);
+    store_voice_key(
+        &vault,
+        OWNER,
+        crate::voice::VoiceProvider::Openai,
+        "synthetic-talk-openai-key",
+    );
+
+    let DictationResult::Status { status } = svc
+        .handle_with_vault(OWNER, DictationCommand::Status, Some(vault.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Status");
+    };
+    assert_eq!(status.service, DictationProvider::Local);
+    assert!(status.configured);
+    assert_eq!(status.key_state, DictationKeyState::NotRequired);
+
+    speech(&svc, OWNER).await;
+    assert!(matches!(
+        transcribe(&svc, OWNER, &vault).await.unwrap(),
+        DictationResult::Transcript { text, .. } if text == "local speech words"
+    ));
+    assert_eq!(engine.heard.lock().unwrap().len(), 1);
+    assert!(
+        request.join().unwrap().is_none(),
+        "must never call OpenAI when local dictation is ready and only a Talk key is saved"
+    );
+
+    crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn row3142_explicit_dictation_openai_choice_stays_and_ignores_talk_key() {
+    let (url, request) = fake_service_bounded(200, r#"{"text":"explicit dictation openai"}"#);
+    let (dir, svc, _, vault) = service_with_local("r3142-explicit-openai", url, "local", true);
+    choose(&svc, DictationProvider::Openai).await;
+    // A Talk/Voice OpenAI key alone must NOT satisfy explicit dictation OpenAI either.
+    store_voice_key(
+        &vault,
+        OWNER,
+        crate::voice::VoiceProvider::Openai,
+        "synthetic-talk-only-key",
+    );
+    let DictationResult::Status { status: missing } = svc
+        .handle_with_vault(OWNER, DictationCommand::Status, Some(vault.clone()))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Status");
+    };
+    assert_eq!(missing.service, DictationProvider::Openai);
+    assert_eq!(missing.key_state, DictationKeyState::Missing);
+
+    speech(&svc, OWNER).await;
+    let err = transcribe(&svc, OWNER, &vault).await.unwrap_err();
+    assert!(
+        matches!(&err, DaemonError::RelayTransport { code, .. } if code == "dictation_no_key"),
+        "Talk key must not be reused for dictation, got {err:?}"
+    );
+
+    // Saving a dictation-specific OpenAI key makes the explicit choice work.
+    store(
+        &vault,
+        OWNER,
+        DictationProvider::Openai,
+        "synthetic-dictation-openai-key",
+    );
+    speech(&svc, OWNER).await;
+    assert!(matches!(
+        transcribe(&svc, OWNER, &vault).await.unwrap(),
+        DictationResult::Transcript { text, .. } if text == "explicit dictation openai"
+    ));
+    let bytes = request
+        .join()
+        .unwrap()
+        .expect("explicit OpenAI dictation with its own key must call OpenAI");
+    assert!(String::from_utf8_lossy(&bytes)
+        .contains("Authorization: Bearer synthetic-dictation-openai-key\r\n"));
+
+    crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn row3142_local_error_never_falls_back_to_remote_service() {
+    let (url, request) = fake_service_bounded(200, r#"{"text":"must never be called"}"#);
+    let dir = scratch("r3142-local-err-no-remote");
+    let spec = spec_for("unused".into(), MODEL_BYTES);
+    let engine = Arc::new(ScriptedEngine {
+        heard: Mutex::default(),
+        choices: Mutex::default(),
+        text: "unused".into(),
+        fail: true,
+        released: AtomicUsize::new(0),
+    });
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(spec.path(&dir), MODEL_BYTES).unwrap();
+    let mut svc = DictationService::with_parts(dir.clone(), spec, engine.clone());
+    Arc::get_mut(&mut svc).unwrap().services = remote::SpeechServices::for_test(url);
+    let vault = UserCredentialVaultConfig {
+        backend: CredentialVaultBackend::CharioxEncrypted,
+        service: "dictation-r3142-local-err".into(),
+        path: dir.join("vault.json").display().to_string(),
+        ..Default::default()
+    };
+    crate::secret::create_chariox_encrypted_vault_for_test(
+        Path::new(&vault.path),
+        "synthetic-passphrase",
+    )
+    .unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault.path,
+        "synthetic-passphrase",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    // Save both a Talk key and a dictation OpenAI key while service stays Local.
+    store_voice_key(
+        &vault,
+        OWNER,
+        crate::voice::VoiceProvider::Openai,
+        "synthetic-talk-key",
+    );
+    store(
+        &vault,
+        OWNER,
+        DictationProvider::Openai,
+        "synthetic-dictation-key",
+    );
+
+    speech(&svc, OWNER).await;
+    let err = transcribe(&svc, OWNER, &vault).await.unwrap_err();
+    assert!(
+        matches!(&err, DaemonError::RelayTransport { code, .. } if code == "dictation_transcription_failed"),
+        "expected local transcription failure, got {err:?}"
+    );
+    assert_eq!(engine.heard.lock().unwrap().len(), 1);
+    assert!(
+        request.join().unwrap().is_none(),
+        "local dictation error must never fall back to a remote speech service"
+    );
+
+    crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
