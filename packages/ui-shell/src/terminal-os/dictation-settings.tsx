@@ -33,7 +33,6 @@ import { useSelectedMachine } from "./selected-machine.js"
 import { ChoiceRow } from "./choice-row.js"
 import { TalkVoiceRow } from "./live-voice-row.js"
 import { Icon } from "./icon.js"
-import { DelayedLoadingMark } from "./programs/files/delayed-loading-mark.js"
 import { SecretKeyInput } from "./secret-key-input.js"
 import { SETTINGS_COMMAND_EVENT, type SettingsCommandEnvelope } from "./ui-actions/settings-commands.js"
 import { reportUiError } from "./ui-error.js"
@@ -286,9 +285,8 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
     const next = value.split(",").map(code => code.trim().toLowerCase()).filter(Boolean)
     if (next.length > 0) void chooseLanguages.run({ languages: next, autoDetect: false })
   }
-  if (!status) return <DelayedLoadingMark />
   return <>
-    <ChoiceRow action="dictation.configure" label="Dictation" value={service ?? ""} buttonRef={select} disabled={busy} options={[
+    <ChoiceRow action="dictation.configure" label="Dictation" value={activeStatus ? (service ?? "") : "__loading__"} placeholder="" buttonRef={select} disabled={busy} options={[
       { value: "", label: "Not set up" }, { value: "local", label: "On this machine" }, { value: "openai", label: "OpenAI" }, { value: "elevenlabs", label: "ElevenLabs" },
     ]} change={value => { void chooseService.run(value ? value as DictationProvider : null) }} />
     {activeStatus?.configured ? <ChoiceRow label="Dictation languages" value={languageValue} note={!activeStatus.languagesChosen && !activeStatus.autoDetect ? "device default" : undefined} disabled={busy} options={languageOptions} change={selectLanguages} /> : null}
@@ -363,7 +361,7 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, microphon
   }
 
   // A kernel without P1 Speak hides Speech output quietly, matching Dictation Settings.
-  if (!status) return null
+  if (!status && unreadable) return null
   const activeStatus = status && predictedService ? { ...status, configured: predictedService.configured, service: predictedService.service } : status
   const service = activeStatus?.configured ? activeStatus.service : ""
   const localSupported = activeStatus?.localSupported !== false
@@ -375,7 +373,7 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, microphon
   ]
   return <>
     <hr className="settings-window-rule" data-voice-settings />
-    <ChoiceRow label="Speech output" value={service ?? ""} disabled={busy} options={speechOptions} change={value => { void chooseService.run(value ? value as VoiceProvider : null) }} />
+    <ChoiceRow label="Speech output" value={activeStatus ? (service ?? "") : "__loading__"} placeholder="" disabled={busy} options={speechOptions} change={value => { void chooseService.run(value ? value as VoiceProvider : null) }} />
     {activeStatus?.configured && activeStatus.service === "local" && !localSupported ? <div className="status-row" role="status">Local Piper voice is not supported on this platform.</div> : null}
     {activeStatus?.configured && activeStatus.service === "local" && localSupported ? <>
       {activeStatus.model.state === "ready" ? <div className="status-row" role="status"><Icon name="mic" /><span>Local voice downloaded ({formatSize(activeStatus.modelSizeBytes)})</span></div>

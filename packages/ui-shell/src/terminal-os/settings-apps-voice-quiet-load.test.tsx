@@ -72,50 +72,92 @@ const emptyShell = {
   activeDeskId: "d1",
 } as unknown as Parameters<typeof SkillsWindow>[0]["shell"]
 
-test("Settings -> Apps and Settings -> Dictation/Voice render quietly at t=0 and only show DelayedLoadingMark after loaderDelayMs", async t => {
+test("Settings -> Apps and Settings -> Voice keep fixed rows steady with empty values while loading (no LoadingMark, no Checking flash, 0 row jump)", async t => {
   const data = createDataStore({ principal: "person-1", persistence: null })
   const host = document.createElement("div")
   document.body.appendChild(host)
   const root = createRoot(host)
   t.after(async () => { await act(async () => root.unmount()); host.remove() })
 
+  let resolveSites!: (reply: unknown) => void
   const browserHost = {
-    open: () => ({ client: Promise.resolve({ send: () => new Promise(() => {}) }), close: async () => {} }),
+    open: () => ({
+      client: Promise.resolve({
+        send: () => new Promise(resolve => { resolveSites = resolve }),
+      }),
+      close: async () => {},
+    }),
     restart: () => new Promise(() => {}),
   } as unknown as RoomBrowserHost
 
+  let resolveDictation!: (value: unknown) => void
   const pendingDictation = {
-    status: () => new Promise(() => {}),
+    status: () => new Promise(resolve => { resolveDictation = resolve }),
     subscribe: () => () => {},
   } as unknown as KernelDictation
 
+  let resolveVoice!: (value: unknown) => void
   const pendingVoice = {
-    status: () => new Promise(() => {}),
+    status: () => new Promise(resolve => { resolveVoice = resolve }),
     subscribe: () => () => {},
   } as unknown as KernelVoice
 
+  const renderBoth = () => (
+    <DataProvider store={data}>
+      <SelectedMachineContext.Provider value={{ kernel: selectedKernel, select: () => {} }}>
+        <div data-test-apps><AppsSettings kernels={[selectedKernel]} host={browserHost} navigator={neverNavigator} /></div>
+        <div data-test-voice><DictationSettings dictation={pendingDictation} voice={pendingVoice} vaults={emptyVaults} kernels={[selectedKernel]} focus={false} /></div>
+      </SelectedMachineContext.Provider>
+    </DataProvider>
+  )
+
+  await act(async () => { root.render(renderBoth()) })
+
+  const assertPendingSteady = (phase: string) => {
+    const apps = host.querySelector("[data-test-apps]")!
+    const voice = host.querySelector("[data-test-voice]")!
+    assert.doesNotMatch(apps.textContent ?? "", /Checking…|Checking signed-in sites/, `${phase}: AppsSettings must not flash Checking text`)
+    assert.doesNotMatch(voice.textContent ?? "", /Checking dictation|Checking speech output|Not set up/, `${phase}: DictationSettings must not flash Checking or Not set up before status`)
+    assert.equal(apps.querySelector(".loading-mark"), null, `${phase}: AppsSettings must never insert a 56px LoadingMark above H.264 video`)
+    assert.equal(voice.querySelector(".loading-mark"), null, `${phase}: DictationSettings must never replace known rows with LoadingMark`)
+
+    const dictationRow = voice.querySelector<HTMLButtonElement>("[data-dictation-service]")
+    const voiceRow = voice.querySelector<HTMLButtonElement>("[data-voice-service]")
+    assert.ok(dictationRow, `${phase}: Dictation row stays present at its final place while loading`)
+    assert.ok(voiceRow, `${phase}: Speech output row stays present at its final place while loading`)
+    assert.equal(dictationRow.disabled, false, `${phase}: Dictation row can be opened at once`)
+    assert.equal(voiceRow.disabled, false, `${phase}: Speech output row can be opened at once`)
+    assert.equal(dictationRow.querySelector(".nav-row-count")?.textContent, "", `${phase}: Dictation unknown value stays empty`)
+    assert.equal(voiceRow.querySelector(".nav-row-count")?.textContent, "", `${phase}: Speech output unknown value stays empty`)
+
+    const sitesSlot = apps.querySelector<HTMLElement>("[data-settings-browser-sites]")
+    assert.ok(sitesSlot, `${phase}: signed-in sites slot stays present while loading`)
+    const sitesChild = sitesSlot.firstElementChild
+    assert.equal(sitesChild?.tagName, "SMALL", `${phase}: signed-in sites slot reserves single-line small.nav-row-count height`)
+    assert.equal(sitesChild?.className, "nav-row-count", `${phase}: signed-in sites slot uses nav-row-count class`)
+  }
+
+  assertPendingSteady("t=0")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, loaderDelayMs + 60)) })
+  assertPendingSteady("after loaderDelayMs")
+
+  const voiceContainer = host.querySelector("[data-dictation-settings]")!
+  const beforeVoiceChildren = [...voiceContainer.children].map(el => `${el.tagName}:${el.className}`)
+  const beforeAppsChildren = [...host.querySelector("[data-settings-browser-sites]")!.children].map(el => `${el.tagName}:${el.className}`)
+
   await act(async () => {
-    root.render(
-      <DataProvider store={data}>
-        <SelectedMachineContext.Provider value={{ kernel: selectedKernel, select: () => {} }}>
-          <div data-test-apps><AppsSettings kernels={[selectedKernel]} host={browserHost} navigator={neverNavigator} /></div>
-          <div data-test-voice><DictationSettings dictation={pendingDictation} voice={pendingVoice} vaults={emptyVaults} kernels={[selectedKernel]} focus={false} /></div>
-        </SelectedMachineContext.Provider>
-      </DataProvider>,
-    )
+    resolveDictation({ configured: false, service: null, languages: [], languagesChosen: false, autoDetect: true, model: { state: "missing" }, modelSizeBytes: 0, keyState: "missing" })
+    resolveVoice({ configured: false, service: null, localSupported: true, model: { state: "missing" }, modelSizeBytes: 0, keyState: "missing" })
+    resolveSites?.({ BrowserSignedInSites: { sites: [], running: true } })
+    await new Promise(resolve => setTimeout(resolve, 20))
   })
 
-  const appsText = host.querySelector("[data-test-apps]")?.textContent ?? ""
-  const voiceText = host.querySelector("[data-test-voice]")?.textContent ?? ""
-  assert.doesNotMatch(appsText, /Checking…|Checking signed-in sites/, "AppsSettings must stay quiet while signed-in sites load")
-  assert.doesNotMatch(voiceText, /Checking dictation|Checking speech output/, "DictationSettings must stay quiet while dictation/speech status loads")
-  assert.equal(host.querySelector("[data-test-apps] .loading-mark"), null, "AppsSettings must not show loading mark at t=0")
-  assert.equal(host.querySelector("[data-test-voice] .loading-mark"), null, "DictationSettings must not show loading mark at t=0")
-
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, loaderDelayMs + 60)) })
-
-  assert.ok(host.querySelector("[data-test-apps] .loading-mark"), "AppsSettings shows DelayedLoadingMark once initial load exceeds loaderDelayMs")
-  assert.ok(host.querySelector("[data-test-voice] .loading-mark"), "DictationSettings shows DelayedLoadingMark once initial load exceeds loaderDelayMs")
+  const afterVoiceChildren = [...voiceContainer.children].map(el => `${el.tagName}:${el.className}`)
+  const afterAppsChildren = [...host.querySelector("[data-settings-browser-sites]")!.children].map(el => `${el.tagName}:${el.className}`)
+  assert.deepEqual(afterVoiceChildren, beforeVoiceChildren, "Voice settings DOM rows above/around fixed switches must not change when status arrives (0 px shift)")
+  assert.deepEqual(afterAppsChildren, beforeAppsChildren, "Apps signed-in sites slot must keep identical single-line small.nav-row-count geometry when empty result arrives (0 px shift)")
+  assert.equal(host.querySelector("[data-dictation-service] .nav-row-count")?.textContent, "Not set up")
+  assert.equal(host.querySelector("[data-voice-service] .nav-row-count")?.textContent, "Not set up")
 })
 
 test("Skills, Archived Rooms, Addresses, and DelayedDeviceWait stay quiet at t=0 and reveal only after loaderDelayMs", async t => {
