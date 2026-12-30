@@ -3251,7 +3251,7 @@ fn row3096_retried_post_ack_error_still_dispatches_promoted_waiting_message() {
     });
 }
 
-/// l221 Finding 1 (RED on 327c6243eb1):
+/// Finding 1 (RED before this fix):
 /// Neither a notification completion (`notification-complete:...`), a mismatched worker run/lease,
 /// nor a completion for a turn that is still active (unsettled) at home may discharge a stop
 /// obligation or advance the projection acknowledgement.
@@ -3461,7 +3461,7 @@ fn row3096_notification_and_unsettled_turn_never_discharge_stop_or_ack() {
     });
 }
 
-/// l221 Finding 2 (RED on 327c6243eb1):
+/// Finding 2 (RED before this fix):
 /// Attempt 1 fails on `state.db` (`already_noted_stopped = false`) and parks a retry for
 /// `(agent_id, 31)`; before that retry wakes, redelivery of sequence 31 discharges the stop in
 /// `state.db` (`noted_stopped = true`) and fails on `operational.db`. The active retry must merge
@@ -3620,7 +3620,7 @@ fn row3096_two_store_redelivery_race_merges_noted_stopped_into_active_retry() {
     });
 }
 
-/// l221 Finding 3 (RED on 327c6243eb1):
+/// Finding 3 (RED before this fix):
 /// When `take_rest_of_stopped_run` discharges a stop obligation in `state.db` and the subsequent
 /// `acknowledge_remote_projection` fails transiently in `operational.db` without a restart:
 /// - `remote_projection_acknowledgement` immediately reflects the `state.db` stop-ack floor so no
