@@ -6,7 +6,7 @@ import { HeldClickKeeper } from './held-click.js'
 import { uncoverVideo, uncoveringVideo } from './video-uncover.js'
 import { browserFailureDetail, browserFailureReason, emitBrowserDiagnostic, type BrowserPageDiagnostic } from "./diagnostics.js"
 import { isBrowserUnavailableError, isDisplayUnavailableError, waitForReadiness, waitUntilDisplayReady, type DisplayReadiness } from "./display-readiness.js"
-import { browserInputRefused, browserVideoInterrupted, browserViewInterrupted } from "./failure-wording.js"
+import { browserInputRefused, browserMacosKeychainNotice, browserVideoInterrupted, browserViewInterrupted } from "./failure-wording.js"
 import { browserLetterKey, type BrowserViewport } from "./input.js"
 import { browserReadCadence } from "./read-cadence.js"
 import { watchElement, type Watched } from "./watched.js"
@@ -174,6 +174,8 @@ export function startBrowserPage(options: {
   displayReady?: DisplayReadiness
   /** Row 668: initial backoff before standalone display-readiness `state` probes (default 1000 ms). */
   displayReadyProbeMs?: number
+  /** Row 2647: human-readable machine name for macOS key store waiting notices. */
+  machineName?(): string | null | undefined
 }, adapters: {mirror2?:typeof attachBrowserMirror2;display:(...args:Parameters<typeof attachBrowserDisplay>)=>Promise<Display>;preloadDisplay?:(document:Document)=>void} = {mirror2:attachBrowserMirror2,display:attachOptionalDisplay,preloadDisplay:preloadOptionalDisplay}) {
   let active=true, mirror2: Mirror2|undefined, display: NavigationDisplay|undefined, endedDisplay: NavigationDisplay|undefined
   let resumedFrame:Promise<boolean|void>|undefined
@@ -831,6 +833,20 @@ export function startBrowserPage(options: {
         // The person's display changed size: the same page is subscribed again at the new layout, never through video.
         if(ended.failure instanceof Error&&ended.failure.message==='layout changed'){backoff=(options.mirrorRetryMs??250)/2;continue}
         if(ended.painted&&(!ended.kernelFallback||ended.completed)){backoff=options.mirrorRetryMs??250;fallbackRetryMs=30_000;transientRetryMs=transientFallbackStart;busyWait=busyStart}
+        // Row 2647: on macOS, a waiting key store window blocks Chrome without breaking it. Tell the person
+        // right away (skipping video fallback and busy backoff) and keep retrying until they answer it.
+        const keychainNotice=browserMacosKeychainNotice(browserFailureReason(ended.failure),options.machineName?.())
+        if(keychainNotice){
+          if(!heldMirror){mirrorViewport=null;mirrorPixels=null}
+          options.onMode(heldMirror?"recovering":"unavailable")
+          recovering=true
+          options.onError(keychainNotice)
+          probe.stop()
+          await visibleAfter(options.canvas.ownerDocument,Math.min(1500,options.mirrorRetryMs??1500),()=>active,retrySignal())
+          backoff=options.mirrorRetryMs??250
+          busyWait=busyStart
+          continue
+        }
         if(/browser_cdp_timeout|kernel request timed out/.test(String((ended.failure as Error|undefined)?.message??ended.failure))){backoff=busyWait;busyWait=Math.min(30_000,busyWait*2)}
         // Row 1218: a transient link/timeout failure (even on first load before heldMirror exists) must stay on
         // DOM mirror + region video and retry rather than flipping to whole-page "Video fallback".

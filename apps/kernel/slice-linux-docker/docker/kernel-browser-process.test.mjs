@@ -723,3 +723,79 @@ test('row 2406: launchArguments passes saved windowLayout to --window-size and k
  const defaultArgs = launchArguments('/private', false, true, 1, [], [], true, [], null);
  assert(defaultArgs.includes(`--window-size=${displayGeometry.width},${displayGeometry.height + chromeBandHeight}`));
 });
+
+test('row 2647: isKeychainPromptWaiting detects macOS SecurityAgent only on darwin and never false-positives on Linux or helper names', async () => {
+ const macos = await import('./kernel-browser-macos.mjs');
+ assert.equal(typeof macos.isKeychainPromptWaiting, 'function');
+ let called = 0;
+ assert.equal(await macos.isKeychainPromptWaiting({ platform: 'linux', runCommand: async () => { called++; return { stdout: 'SecurityAgent\n' }; } }), false);
+ assert.equal(called, 0, 'non-darwin never spawns ps');
+ assert.equal(await macos.isKeychainPromptWaiting({
+  platform: 'darwin',
+  runCommand: async (cmd, args) => {
+   assert.equal(cmd, '/bin/ps');
+   assert.deepEqual(args, ['-axo', 'comm=']);
+   return { stdout: '/usr/sbin/syslogd\n/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent\n' };
+  },
+ }), true);
+ assert.equal(await macos.isKeychainPromptWaiting({
+  platform: 'darwin',
+  runCommand: async () => ({ stdout: 'launchd\nSecurityAgent\n' }),
+ }), true);
+ assert.equal(await macos.isKeychainPromptWaiting({
+  platform: 'darwin',
+  runCommand: async () => ({ stdout: '/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/XPCServices/SecurityAgentHelper.xpc/Contents/MacOS/SecurityAgentHelper\nMySecurityAgent\nGoogle Chrome\n' }),
+ }), false);
+ assert.equal(await macos.isKeychainPromptWaiting({
+  platform: 'darwin',
+  runCommand: async () => { throw new Error('ps failed'); },
+ }), false);
+});
+
+test('row 2647: HostChromium keeps Chrome alive across startup Keychain waits and completes on the same connection once answered', async () => {
+ const { HostChromium } = await import('./kernel-browser-process.mjs');
+ const { BrowserControllerError } = await import('./browser-controller-cdp.mjs');
+ let keychainOpen = true;
+ let versionCalls = 0;
+ let stops = 0;
+ const host = new HostChromium('/unused', {
+  keychainPromptWaiting: async () => keychainOpen,
+  keychainProbeMs: 25,
+  startupAnswerMs: 200,
+ });
+ host.stop = async () => { stops++; };
+ const child = { pid: 424242, exitCode: null, signalCode: null };
+ const connection = {
+  isOpen: () => true,
+  send: async (method, _params, _session, { timeoutMs, signal } = {}) => {
+   if (method === 'Browser.getVersion') {
+    versionCalls++;
+    if (!keychainOpen) return { product: 'Chrome/155' };
+    return await new Promise((_resolve, reject) => {
+     const onAbort = () => { clearTimeout(t); reject(Object.assign(new Error('aborted'), { code: 'browser_action_cancelled' })); };
+     const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); reject(new BrowserControllerError('browser_cdp_timeout', `browser CDP method ${method} timed out after ${timeoutMs}ms`)); }, timeoutMs ?? 200);
+     signal?.addEventListener('abort', onAbort, { once: true });
+    });
+   }
+   return {};
+  },
+ };
+ const launchState = { started: false, stopping: false, observedCode: null, observedSignal: null, cdpCloseReason: null, stderr: '', cdpTimer: null, exitWaiters: [], exitResolved: false, loggedExit: false, startupStderr: '', spawnCode: undefined, waitingForKeychain: false };
+ host.child = child;
+ host.connection = connection;
+ host.activeLaunch = launchState;
+
+ await assert.rejects(host.start(), { code: 'browser_macos_keychain_waiting' });
+ assert.equal(stops, 0, 'startup Keychain wait must never kill Chrome');
+ assert.equal(host.child, child);
+ assert.equal(host.connection, connection);
+ assert.equal(launchState.started, false);
+
+ // Answering the stand-in Keychain window lets the next start() complete on the exact same live connection.
+ keychainOpen = false;
+ const live = await host.start();
+ assert.equal(live, connection);
+ assert.equal(stops, 0);
+ assert.equal(launchState.started, true);
+ assert.ok(versionCalls >= 2);
+});

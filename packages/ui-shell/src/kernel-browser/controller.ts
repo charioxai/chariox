@@ -14,7 +14,7 @@ import { browserHomeUrl } from "./omnibox.js"
 import { browserBeingRestarted, browserFailureReason } from "./diagnostics.js"
 import type { DisplayReadiness } from "./display-readiness.js"
 import { keepWarm, warmBudget } from "./warm-tabs.js"
-import { browserActionFailure, browserExitPhrase, browserCannotStart } from "./failure-wording.js"
+import { browserActionFailure, browserExitPhrase, browserCannotStart, browserMacosKeychainNotice } from "./failure-wording.js"
 
 type BrowserActor = { actor_id: string; kind: "agent" | "human"; display_label: string }
 export type Tab = { can_go_back?: boolean | null; can_go_forward?: boolean | null; back_url?: string | null; forward_url?: string | null; favicon_hash?: string | null; favicon_png_base64?: string | null; muted?: boolean; audible?: boolean; tab_id: string; document_id?: string; url: string; title: string; opened_by?: BrowserActor | null; owner_room_id?: string | null; opener_tab_id?: string; taken_over?: boolean }
@@ -235,6 +235,7 @@ export class KernelBrowserController {
   /** A stopped browser can come back at any moment (an agent asks for it): its Tabs return within seconds of that, not after the back-off of a browser that does not answer. */
   pollDelayMs(): number {
     const wait = this.readFailures === 0 ? 250 : Math.min(30_000, 1000 * 2 ** (this.readFailures - 1))
+    if (this.keychainWaiting) return Math.min(wait, 1500)
     if (this.restarting || (this.reconnectView !== null && (this.deps.now?.() ?? Date.now()) - this.reconnectView.since <= recoveryGiveUpMs)) return Math.min(wait, 1000)
     return this.browserStopped ? Math.min(wait, stoppedPollMs) : wait
   }
@@ -251,6 +252,41 @@ export class KernelBrowserController {
   private browserStopped = false
   /** Why this machine cannot start its browser, until it does: the empty window says it, also where failures are only logged. */
   cannotStart: string | null = null
+  /** Row 2647: a macOS key store window (SecurityAgent) is waiting on the machine's own screen; retried automatically until answered. */
+  keychainWaiting: string | null = null
+  private keychainRetryTimer: ReturnType<typeof setTimeout> | undefined
+  machineName(): string | null {
+    const raw = typeof this.deps.machineName === "function" ? this.deps.machineName() : this.deps.machineName
+    return typeof raw === "string" && raw.trim() ? raw.trim() : null
+  }
+  private clearKeychainWaiting(): void {
+    if (this.keychainRetryTimer !== undefined) { clearTimeout(this.keychainRetryTimer); this.keychainRetryTimer = undefined }
+    this.keychainWaiting = null
+  }
+  private scheduleKeychainRetry(): void {
+    if (this.disposed || this.keychainRetryTimer !== undefined) return
+    const binding = this.deps.bindingKey(), client = this.deps.client()
+    this.keychainRetryTimer = setTimeout(() => {
+      this.keychainRetryTimer = undefined
+      if (this.disposed || !this.keychainWaiting || binding !== this.deps.bindingKey() || client !== this.deps.client()) return
+      void (async () => {
+        if (!this.current && !this.tabs.length) {
+          const restored = await this.startRestoring()
+          if (this.disposed || binding !== this.deps.bindingKey() || client !== this.deps.client()) return
+          if (restored === "empty" && !this.current && !this.tabs.length && !this.homeOpening) {
+            this.homeOpened = false
+            await this.openHome()
+          }
+          return
+        }
+        await this.refreshWindowAccess(true)
+        if (!this.disposed && !this.keychainWaiting && !this.current && !this.tabs.length) {
+          this.homeOpened = false
+          await this.openHome()
+        }
+      })()
+    }, 1500)
+  }
   /** Tabs being closed: hidden from the strip while the neighbour takes over the view. */
   closing = new Set<string>()
   private revision = 0
@@ -289,7 +325,7 @@ export class KernelBrowserController {
     }
     globalThis.document?.addEventListener?.("visibilitychange", onVisible)
     void read()
-    return () => { stopped = true; clearTimeout(timer); this.clearWarmRetryTimer(); this.accessWait?.abort(); this.detachTransport(); globalThis.document?.removeEventListener?.("visibilitychange", onVisible) }
+    return () => { stopped = true; clearTimeout(timer); this.clearWarmRetryTimer(); if (this.keychainRetryTimer !== undefined) { clearTimeout(this.keychainRetryTimer); this.keychainRetryTimer = undefined } this.accessWait?.abort(); this.detachTransport(); globalThis.document?.removeEventListener?.("visibilitychange", onVisible) }
   }
   /** Shared stylesheet/font cache across tabs and parked remounts for the active kernel binding. */
   readonly retention = new Mirror2Retention()
@@ -501,7 +537,7 @@ export class KernelBrowserController {
   private activeDisplays = new Map<string, number>()
   private disposed = false
   private pendingHomeOpen: Promise<void> | null = null
-  constructor(private readonly deps: { client(): UserAppKernelClient | null; bindingKey(): string; now?(): number; withoutBand?: true; roomId?: string; ownerScope?: "person"; focused?: boolean; coordinateHomeOpen?: (run: () => Promise<void>) => Promise<boolean> }) {
+  constructor(private readonly deps: { client(): UserAppKernelClient | null; bindingKey(): string; machineName?: string | (() => string | null | undefined); now?(): number; withoutBand?: true; roomId?: string; ownerScope?: "person"; focused?: boolean; coordinateHomeOpen?: (run: () => Promise<void>) => Promise<boolean> }) {
     this.viewFocused = deps.focused ?? true
   }
   get withoutBand(): boolean { return this.deps.withoutBand === true }
@@ -573,12 +609,14 @@ export class KernelBrowserController {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.clearKeychainWaiting()
     this.accessWait?.abort()
     for (const wake of this.disposeWaiters) wake()
     this.disposeWaiters.clear()
   }
   /** Releases the kernel streams of every shown page, so the view's link can go: the kernel stops them at once instead of after its idle wait. */
   async closePages(): Promise<void> {
+    this.clearKeychainWaiting()
     this.accessWait?.abort()
     ++this.revision
     this.detachTransport()
@@ -614,6 +652,7 @@ export class KernelBrowserController {
       this.actingAgents.clear(); this.tabOrder = []; this.activeTabId = null; this.nativeSelection = null; this.restoreFence = null; this.openFocusFence = null
       this.releaseUnusedSubscription(this.current)
       this.clearPageCaches()
+      this.clearKeychainWaiting()
       ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.cannotStart = this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeOpening = false; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
     }
     this.startRecovery()
@@ -878,6 +917,7 @@ export class KernelBrowserController {
       this.stateLoaded = true; this.browserStopped = false; this.stateApplied = issued; this.readFailures = 0; this.nextReadAt = 0
       if (this.stoppedNotice) { this.stoppedNotice = false; this.error = null }
       if (this.cannotStart) this.cannotStart = this.error = null // it runs now, whoever started it
+      if (this.keychainWaiting) { this.clearKeychainWaiting(); this.error = null }
       const selected = this.tabs.find(tab => tab.tab_id === this.current?.tab.tab_id)
       const retired = !!this.current && (changedGeneration || !selected)
       // A popup closing hands the view back to the page that opened it, not to whatever Tab the browser makes active.
@@ -969,8 +1009,23 @@ export class KernelBrowserController {
         // and is bringing back ("MP-08: the browser was lost …") is also browser_unavailable, but it is restarting, not stopped.
         && /\b(?:MP-11: browser_unavailable|browser_unavailable: (?:MP-11: )?(?:user browser (?:controller )?is stopped or unavailable|the browser was stopped on request|explicitly start\/open the browser))\b/.test(error.message)
       if (revision === this.revision && mutations === this.mutations) {
-        this.readFailures++
         const reason = browserFailureReason(error)
+        const keychain = browserMacosKeychainNotice(reason, this.machineName())
+        if (keychain) {
+          this.stateLoaded = true
+          this.readFailures = 0
+          this.nextReadAt = 0
+          this.cannotStart = null
+          this.restarting = false
+          this.restartReason = null
+          this.stoppedNotice = false
+          this.error = null
+          this.keychainWaiting = keychain
+          this.publish()
+          this.scheduleKeychainRetry()
+          return
+        }
+        this.readFailures++
         if (this.current && browserBeingRestarted(reason)) {
           const nextReason = browserExitPhrase(reason) ? reason : this.restartReason
           if (!this.restarting || nextReason !== this.restartReason) { this.restarting = true; this.restartReason = nextReason; this.publish() }
@@ -1061,6 +1116,7 @@ export class KernelBrowserController {
   /** A fresh, empty browser shows the home page once, like a new browser window. */
   /** The person asked again after the browser failed to open. */
   async retry(): Promise<void> {
+    this.clearKeychainWaiting()
     this.readFailures = 0; this.nextReadAt = 0; this.cannotStart = this.error = null; this.homeOpened = false; this.homeRetry = false; this.publish()
     await this.refreshWindowAccess()
     await this.openHome()
@@ -1081,7 +1137,7 @@ export class KernelBrowserController {
     }
   }
   async openHome(): Promise<void> {
-    if (this.disposed || this.recovering || this.reconnectView || this.homeOpened || this.homeOpening || !this.stateLoaded || this.current || this.tabs.length || this.busy) return
+    if (this.disposed || this.recovering || this.reconnectView || this.keychainWaiting || this.homeOpened || this.homeOpening || !this.stateLoaded || this.current || this.tabs.length || this.busy) return
     if (this.tabsSeen) { this.homeOpened = true; this.publish(); return }
     this.homeOpening = true
     let settle = true
@@ -1140,8 +1196,21 @@ export class KernelBrowserController {
     try { await this.guarded(client, binding).send({ KernelBrowser: { command: { op: "start" } } }) }
     catch (error) {
       if (!current()) return "unsettled"
+      const reason = browserFailureReason(error)
+      const keychain = browserMacosKeychainNotice(reason, this.machineName())
+      if (keychain) {
+        this.cannotStart = null
+        this.restarting = false
+        this.restartReason = null
+        this.error = null
+        this.keychainWaiting = keychain
+        this.publish()
+        this.scheduleKeychainRetry()
+        return "unsettled"
+      }
       // Row 2089: a machine that cannot start its browser says why, until it does.
-      this.cannotStart = browserCannotStart(browserFailureReason(error))
+      this.clearKeychainWaiting()
+      this.cannotStart = browserCannotStart(reason)
       if (this.cannotStart) { this.restarting = false; this.restartReason = null }
       this.error = this.cannotStart ?? this.failureMessage(error, "The browser could not start on this machine.")
       this.publish()
@@ -1149,6 +1218,7 @@ export class KernelBrowserController {
       return !this.cannotStart && isTypingLinkFailure(error) ? "unsettled" : "failed"
     }
     if (current() && this.cannotStart) this.cannotStart = this.error = null
+    if (current() && this.keychainWaiting) { this.clearKeychainWaiting(); this.error = null; this.publish() }
     const startedAfter = this.accessIssued
     for (let wait = 0; wait < 20 && this.stateApplied <= startedAfter; wait++) {
       if (!current()) return "unsettled"
@@ -1361,6 +1431,7 @@ export class KernelBrowserController {
       }
       if (!current()) { await closeInlineSubscription(); return }
       const scopedTabs = this.filterScopedTabs(result?.tabs ?? [], client.localDaemonProtocolVersion)
+      this.clearKeychainWaiting()
       this.icons = tabIcons(scopedTabs, this.icons); this.tabs = this.orderedTabs(headerTabs(scopedTabs, client.localDaemonProtocolVersion, this.icons)); this.generation = result?.generation ?? 0; this.stateLoaded = true; if (this.tabs.length) this.tabsSeen = true
       if (op === "close") {
         // Clear cached state_wait baseline so a following unchanged reply can never resurrect the closed tab.
@@ -1411,8 +1482,21 @@ export class KernelBrowserController {
     } catch (error) {
       if (current()) {
         this.addressUnanswered = op === "navigate" && (isTypingLinkFailure(error) || (error as { code?: unknown } | null)?.code === "local_transport_error")
-        const why = browserCannotStart(browserFailureReason(error))
-        if (why) {
+        const reason = browserFailureReason(error)
+        const keychain = browserMacosKeychainNotice(reason, this.machineName())
+        const why = keychain ? null : browserCannotStart(reason)
+        if (keychain) {
+          this.restarting = false
+          this.restartReason = null
+          this.cannotStart = null
+          this.error = null
+          this.keychainWaiting = keychain
+          this.scheduleKeychainRetry()
+          if (op === "open" && !this.tabs.length) {
+            this.homeOpened = false
+            this.homeRetry = true
+          }
+        } else if (why) {
           this.restarting = false
           this.restartReason = null
           this.cannotStart = why

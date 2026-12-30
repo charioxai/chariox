@@ -29,12 +29,14 @@ import {DisplayCpuGovernor} from './kernel-browser-cpu-governor.mjs';
 import { arrivingLoaderId, classifyNavigationLoadError, navigationStillLoading, sendNavigation } from "./browser-controller-compatibility.mjs";
 import { AgentToolRefusal, CaptureRefusal, PointerOutsideViewport, ResizeRefusal, UserDomainRefusal, isTransientTabGroupsError } from "./kernel-browser-refusal.mjs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { displayTiming, slowMark, stallWatch, timestamp, timedHostRequests } from './kernel-browser-timing.mjs';
 import { machineCannotStart, hostErrorLabel, hostFailureMessage, classifyBrowserExit, browserExitSummary, isCrashExit } from './kernel-browser-error-label.mjs';
+import { isKeychainPromptWaiting, macosKeychainWaitingMessage } from './kernel-browser-macos.mjs';
 // The kernel's daemon log carries the lines of the controller's stderr that start with this prefix (fixed labels only).
 const LAUNCH_FAILURES_BEFORE_REBUILD = 3;
 const lifecycleLog = text => process.stderr.write(`CHARIOX-LOG ${text}\n`);
@@ -308,7 +310,7 @@ export function navigationUrl(raw) {
 }
 
 export class KernelBrowserHost {
-  constructor(root, { appStorageRoot, chromiumFactory = null, chromium = new HostChromium(root, { appStorageRoot }), browserFactory = connection => new BrowserCdpClient({ connectionFactory: () => connection, permissionRequests: true, passwordCapture: true, focusWorldSource: mirror2ObserverExpression() }), personIdleMs = PERSON_IDLE_MS, backgroundIdleMs = BACKGROUND_IDLE_MS, shownIdleMs = SHOWN_IDLE_MS, unwatchedMediaPauseMs = UNWATCHED_MEDIA_PAUSE_MS, backgroundFreezeMs = BACKGROUND_FREEZE_MS, phoneShownIdleMs = Math.min(shownIdleMs, PHONE_SHOWN_IDLE_MS), phoneUnwatchedMediaPauseMs = Math.min(unwatchedMediaPauseMs, PHONE_UNWATCHED_MEDIA_PAUSE_MS), phoneBackgroundFreezeMs = Math.min(backgroundFreezeMs, PHONE_BACKGROUND_FREEZE_MS), silentMediaMs = SILENT_MEDIA_MS } = {}) {
+  constructor(root, { appStorageRoot, keychainPromptWaiting = () => isKeychainPromptWaiting(), keychainNavProbeDelayMs = 4_000, keychainCookieProbeTimeoutMs = 800, machineName = null, chromiumFactory = null, chromium = new HostChromium(root, { appStorageRoot, keychainPromptWaiting }), browserFactory = connection => new BrowserCdpClient({ connectionFactory: () => connection, permissionRequests: true, passwordCapture: true, focusWorldSource: mirror2ObserverExpression() }), personIdleMs = PERSON_IDLE_MS, backgroundIdleMs = BACKGROUND_IDLE_MS, shownIdleMs = SHOWN_IDLE_MS, unwatchedMediaPauseMs = UNWATCHED_MEDIA_PAUSE_MS, backgroundFreezeMs = BACKGROUND_FREEZE_MS, phoneShownIdleMs = Math.min(shownIdleMs, PHONE_SHOWN_IDLE_MS), phoneUnwatchedMediaPauseMs = Math.min(unwatchedMediaPauseMs, PHONE_UNWATCHED_MEDIA_PAUSE_MS), phoneBackgroundFreezeMs = Math.min(backgroundFreezeMs, PHONE_BACKGROUND_FREEZE_MS), silentMediaMs = SILENT_MEDIA_MS } = {}) {
     this.root = root;
     this.personIdleMs = personIdleMs; this.backgroundIdleMs = backgroundIdleMs;
     this.shownIdleMs = shownIdleMs; this.unwatchedMediaPauseMs = unwatchedMediaPauseMs;
@@ -340,8 +342,18 @@ export class KernelBrowserHost {
     this.restoredOpeners = new Map();
     this.launchFailures = 0;
     this.startRefusal = null;
+    this.keychainPromptWaiting = keychainPromptWaiting;
+    this.keychainNavProbeDelayMs = keychainNavProbeDelayMs;
+    this.keychainCookieProbeTimeoutMs = keychainCookieProbeTimeoutMs;
+    this.machineNameOverride = typeof machineName === "string" && machineName.trim() ? machineName.trim() : null;
+    this.keychainWaitingError = null;
+    this.keychainPausedConnection = null;
+    this.keychainNavWaiting = null;
+    this.keychainNavChecking = null;
+    this.keychainNavTimers = new Map();
+    this.keychainPendingUrls = new Map();
     // Row 548: only a host that built its own Chromium can build another.
-    this.chromiumFactory = chromiumFactory ?? (arguments[1]?.chromium ? null : () => new HostChromium(root, { appStorageRoot }));
+    this.chromiumFactory = chromiumFactory ?? (arguments[1]?.chromium ? null : () => new HostChromium(root, { appStorageRoot, keychainPromptWaiting: this.keychainPromptWaiting }));
     this.recovery = new BrowserRecovery(this);
     this.savedGroups = [];
     this.generation = 0;
@@ -550,10 +562,179 @@ export class KernelBrowserHost {
     const summary = browserExitSummary(exitInfo);
     return summary ? `${base} (${summary})` : base;
   }
+  machineName() {
+    if (this.machineNameOverride) return this.machineNameOverride;
+    const fromEnv = (process.env.CHARIOX_MACHINE_ALIAS || process.env.CHARIOX_DAEMON_ALIAS || "").trim();
+    if (fromEnv) return fromEnv;
+    try {
+      const host = hostname().replace(/\.local$/i, "").trim();
+      return host || null;
+    } catch {
+      return null;
+    }
+  }
+  makeKeychainWaitingError(error = null) {
+    const out = new Error(macosKeychainWaitingMessage(this.machineName()));
+    out.code = "browser_macos_keychain_waiting";
+    if (error?.stack) out.stack = error.stack;
+    return out;
+  }
+  hasLiveKeychainConnection() {
+    const childAlive = this.chromium?.child?.exitCode === null && this.chromium?.child?.signalCode === null;
+    if (!childAlive) return false;
+    return this.keychainPausedConnection?.isOpen?.() === true
+      || this.chromium?.connection?.isOpen?.() === true;
+  }
+  // Row 2647: on macOS, SecurityAgent can remain running in ps after earlier prompts even when Chrome is not blocked.
+  // Confirm the cookie store itself is blocked (Network.getCookies / Storage.getCookies times out while Chrome stays live)
+  // so a merely slow website never triggers a false Keychain wait notice.
+  async isKeychainCookieStoreBlocked(targetId = null, timeoutMs = this.keychainCookieProbeTimeoutMs) {
+    const browser = this.browser;
+    const connection = browser?.connection;
+    if (!browser || !this.isBrowserLive(browser) || !connection?.isOpen?.()) return false;
+    const sessionId = targetId ? browser.sessionsByTarget?.get(targetId) : undefined;
+    const method = sessionId ? "Network.getCookies" : "Storage.getCookies";
+    try {
+      const result = await withinMs(
+        connection.send(method, {}, sessionId, { timeoutMs }).then(() => "answered", error => error),
+        timeoutMs + 100,
+      );
+      if (result === "answered") return false;
+      if (result === null) return this.isBrowserLive(browser);
+      return result?.code === "browser_cdp_timeout" && this.isBrowserLive(browser);
+    } catch {
+      return false;
+    }
+  }
+  async classifyKeychainWaiting(error, live, { targetId = null, requireCookieBlock = false } = {}) {
+    if (error?.code === "browser_macos_keychain_waiting") return this.makeKeychainWaitingError(error);
+    if (error?.code === "browser_cdp_timeout" && live && await this.keychainPromptWaiting().catch(() => false)) {
+      if (!requireCookieBlock || await this.isKeychainCookieStoreBlocked(targetId)) {
+        return this.makeKeychainWaitingError(error);
+      }
+    }
+    return error;
+  }
+  clearKeychainNavTimers(targetId = null) {
+    if (!this.keychainNavTimers) return;
+    if (targetId) {
+      const timer = this.keychainNavTimers.get(targetId);
+      if (timer) clearTimeout(timer);
+      this.keychainNavTimers.delete(targetId);
+      return;
+    }
+    for (const timer of this.keychainNavTimers.values()) clearTimeout(timer);
+    this.keychainNavTimers.clear();
+  }
+  clearKeychainNavWaiting(targetId = null) {
+    this.clearKeychainNavTimers(targetId);
+    if (this.keychainPendingUrls) {
+      if (targetId) this.keychainPendingUrls.delete(targetId);
+      else this.keychainPendingUrls.clear();
+    }
+    if (this.keychainNavWaiting && (!targetId || this.keychainNavWaiting.targetId === targetId)) {
+      this.keychainNavWaiting = null;
+    }
+  }
+  watchKeychainNavigation(tab, browser, requestedUrl) {
+    if (!tab?.target_id || !browser || !requestedUrl || requestedUrl === "about:blank") return;
+    const targetId = tab.target_id;
+    const tabId = tab.tab_id;
+    this.clearKeychainNavTimers(targetId);
+    this.keychainPendingUrls?.set(targetId, requestedUrl);
+    if (this.keychainNavWaiting?.targetId === targetId) this.keychainNavWaiting = null;
+    const initialDocumentId = browser.documentIdsByTarget?.get(targetId) ?? tab.document_id ?? "";
+    const timer = setTimeout(() => {
+      if (this.keychainNavTimers.get(targetId) === timer) this.keychainNavTimers.delete(targetId);
+      void (async () => {
+        const liveTab = this.tabs.get(tabId);
+        if (!liveTab || liveTab.target_id !== targetId || !this.isBrowserLive(browser)) return;
+        const frame = browser.currentPageFrame?.(targetId)?.frame;
+        const currentDoc = browser.documentIdsByTarget?.get(targetId) ?? liveTab.document_id ?? "";
+        if (frame?.url && frame.url !== "about:blank" && (!initialDocumentId || currentDoc !== initialDocumentId)) return;
+        if (!await this.keychainPromptWaiting().catch(() => false)) return;
+        if (!await this.isKeychainCookieStoreBlocked(targetId, this.keychainCookieProbeTimeoutMs)) return;
+        const stillTab = this.tabs.get(tabId);
+        if (!stillTab || stillTab.target_id !== targetId || !this.isBrowserLive(browser)) return;
+        const afterFrame = browser.currentPageFrame?.(targetId)?.frame;
+        const afterDoc = browser.documentIdsByTarget?.get(targetId) ?? stillTab.document_id ?? "";
+        if (afterFrame?.url && afterFrame.url !== "about:blank" && (!initialDocumentId || afterDoc !== initialDocumentId)) return;
+        this.keychainNavWaiting = {
+          tabId,
+          targetId,
+          browser,
+          requestedUrl,
+          initialDocumentId,
+          error: this.makeKeychainWaitingError(),
+        };
+        this.stateSignal.notify();
+      })();
+    }, this.keychainNavProbeDelayMs);
+    timer.unref?.();
+    this.keychainNavTimers.set(targetId, timer);
+  }
+  async checkKeychainNavWaiting() {
+    if (!this.keychainNavWaiting) return;
+    if (this.keychainNavChecking) {
+      await this.keychainNavChecking;
+      if (this.keychainNavWaiting) throw this.keychainNavWaiting.error;
+      return;
+    }
+    const check = (async () => {
+      const entry = this.keychainNavWaiting;
+      if (!entry) return;
+      const tab = this.tabs.get(entry.tabId);
+      if (!tab || tab.target_id !== entry.targetId || !this.isBrowserLive(entry.browser)) {
+        if (this.keychainNavWaiting === entry) this.keychainNavWaiting = null;
+        return;
+      }
+      const frame = entry.browser.currentPageFrame?.(entry.targetId)?.frame;
+      const currentDoc = entry.browser.documentIdsByTarget?.get(entry.targetId) ?? tab.document_id ?? "";
+      if (frame?.url && frame.url !== "about:blank" && (!entry.initialDocumentId || currentDoc !== entry.initialDocumentId)) {
+        if (this.keychainNavWaiting === entry) this.keychainNavWaiting = null;
+        return;
+      }
+      const stillBlocked = await this.keychainPromptWaiting().catch(() => false)
+        && await this.isKeychainCookieStoreBlocked(entry.targetId, this.keychainCookieProbeTimeoutMs);
+      if (stillBlocked) return;
+      if (this.keychainNavWaiting !== entry) return;
+      this.keychainNavWaiting = null;
+      // Row 2647: if answering Cancel in macOS Keychain left the tab on about:blank (or its prior document),
+      // re-issue Page.navigate once so the requested page opens by itself.
+      const latestDoc = entry.browser.documentIdsByTarget?.get(entry.targetId) ?? this.tabs.get(entry.tabId)?.document_id ?? "";
+      const latestUrl = entry.browser.currentPageFrame?.(entry.targetId)?.frame?.url ?? "";
+      const stillBlank = !latestUrl || latestUrl === "about:blank" || (entry.initialDocumentId && latestDoc === entry.initialDocumentId);
+      if (stillBlank && entry.requestedUrl && entry.requestedUrl !== "about:blank" && this.isBrowserLive(entry.browser)) {
+        const conn = entry.browser.connection;
+        const sessionId = conn?.isOpen?.()
+          ? (entry.browser.sessionsByTarget?.get(entry.targetId) ?? await entry.browser.ensureTargetSession(conn, entry.targetId).catch(() => null))
+          : null;
+        if (conn?.isOpen?.() && sessionId && this.isBrowserLive(entry.browser)) {
+          await withinMs(conn.send("Page.navigate", { url: entry.requestedUrl }, sessionId).catch(() => null), 1500);
+        }
+      }
+      this.stateSignal.notify();
+    })();
+    this.keychainNavChecking = check;
+    try {
+      await check;
+    } finally {
+      if (this.keychainNavChecking === check) this.keychainNavChecking = null;
+    }
+    if (this.keychainNavWaiting) throw this.keychainNavWaiting.error;
+  }
   async start({ signal, allowStart = true } = {}) {
     assertNotCancelled(signal);
     if (this.starting) return this.starting;
     if (this.isBrowserLive()) return;
+    if (this.keychainWaitingError) {
+      if (this.hasLiveKeychainConnection()) {
+        if (!allowStart) throw this.keychainWaitingError;
+      } else {
+        this.keychainWaitingError = null;
+        this.keychainPausedConnection = null;
+      }
+    }
     if (!allowStart && !this.recovery.enabled) throw new BrowserActionError("browser_unavailable", "MP-11: user browser is stopped or unavailable; explicitly start/open the browser");
     // Row 2089: a browser this machine cannot start was not lost; every screen hears what is missing.
     if (!allowStart && this.recovery.waiting()) throw this.startRefusal ?? new BrowserActionError("browser_unavailable", this.browserLostMessage("MP-08: the browser was lost and restarts after a short wait", this.browserExitInfo()));
@@ -566,8 +747,24 @@ export class KernelBrowserHost {
     // Recovery belongs to the shared browser, not the viewer whose read first
     // notices the loss. Its caller still checks cancellation after this wait.
     this.starting = this.serial(() => this.startNow({ signal: recovering ? undefined : signal }));
-    try { const started = await this.starting; this.launchFailures = 0; this.startRefusal = null; return started; }
+    try {
+      const started = await this.starting;
+      this.launchFailures = 0;
+      this.startRefusal = null;
+      this.keychainWaitingError = null;
+      this.keychainPausedConnection = null;
+      return started;
+    }
     catch (error) {
+      const stillOpen = error?.code === "browser_macos_keychain_waiting" && this.hasLiveKeychainConnection();
+      if (stillOpen) {
+        const waiting = this.makeKeychainWaitingError(error);
+        this.keychainWaitingError = waiting;
+        this.startRefusal = null;
+        throw waiting;
+      }
+      this.keychainWaitingError = null;
+      this.keychainPausedConnection = null;
       this.startRefusal = machineCannotStart(error) ? error : null;
       this.recovery.schedule();
       if (++this.launchFailures >= LAUNCH_FAILURES_BEFORE_REBUILD) { this.launchFailures = 0; this.rebuildChromium(); }
@@ -612,10 +809,20 @@ export class KernelBrowserHost {
     await Promise.all([...this.backgroundHolds.keys()].map(target => this.releaseBackground(target)));
     // MP-11: retire helpers on the old display before Chromium recovery can
     // replace it. A failed key release still requires owned desktop teardown.
+    this.clearKeychainNavWaiting();
+    const pausedConnection = this.keychainPausedConnection && this.hasLiveKeychainConnection() ? this.keychainPausedConnection : null;
+    this.keychainPausedConnection = null;
+    const keepKeychainChromium = Boolean(
+      pausedConnection
+      || (this.keychainWaitingError && this.chromium?.child?.exitCode === null && this.chromium?.child?.signalCode === null && this.chromium?.connection?.isOpen?.() !== false),
+    );
     let preserveDesktop = this.chromium.desktop?.isLive?.() === true;
     try { await this.nativeComputer.close(); }
     catch { preserveDesktop = false; } // a failed physical release still resets the owned display
-    finally { await this.chromium.stop(undefined, { preserveDesktop }); this.nativeAccessibility.clear(); }
+    finally {
+      if (!keepKeychainChromium) await this.chromium.stop(undefined, { preserveDesktop });
+      this.nativeAccessibility.clear();
+    }
     this.mirror.clear();
     await this.audio.retireAll("browser_stopped"); this.sound.lost();
     this.displays.clear(); this.scales.clear(); this.inputEpochs.clear();
@@ -660,7 +867,7 @@ export class KernelBrowserHost {
     this.pendingRestoreLayout = savedWindowLayout;
     assertNotCancelled(signal);
     // MP-08/MP-10: relaunch at the device scale of the last display viewer.
-    const connection = await this.chromium.start({ preserveDesktop, windowLayout: savedWindowLayout });
+    const connection = pausedConnection ?? await this.chromium.start({ preserveDesktop, windowLayout: savedWindowLayout });
     try{await this.nativeComputer.primeKeyboard();}catch(error){await this.chromium.stop(connection,{preserveDesktop});throw error;}
     assertNotCancelled(signal);
     this.browser = this.browserFactory(connection);
@@ -853,8 +1060,23 @@ export class KernelBrowserHost {
       this.stateSignal.notify();
     } catch (error) {
       deferredTabGroups?.close?.();
+      const liveConn = this.browser?.connection ?? (connection && typeof connection === "object" ? connection : null);
+      const browserLive = this.chromium?.child?.exitCode === null && this.chromium?.child?.signalCode === null && liveConn?.isOpen?.() === true;
+      const classified = await this.classifyKeychainWaiting(error, browserLive);
+      if (classified?.code === "browser_macos_keychain_waiting" && browserLive) {
+        this.lockdownOff?.(); this.lockdownOff = null;
+        this.tabGroups?.close?.(); this.tabGroups = null;
+        await this.downloads.close().catch(() => {});
+        await this.browser?.close?.({ closeConnection: false }).catch(() => {});
+        this.browser = null;
+        this.keepaliveTarget = null;
+        this.tabs.clear();
+        this.keychainPausedConnection = liveConn;
+        throw classified;
+      }
+      this.keychainPausedConnection = null;
       await this.stopNow({ recovering: true, preserveDesktop });
-      throw error;
+      throw classified;
     }
   }
   nativeWindowInventoryAvailable() {
@@ -1571,6 +1793,9 @@ export class KernelBrowserHost {
     void run().finally(() => { this.formDraftRestoreTasks.delete(tabId); });
   }
   async stopNow({ recovering = false, preserveDesktop = false } = {}) {
+    this.clearKeychainNavWaiting();
+    this.keychainWaitingError = null;
+    this.keychainPausedConnection = null;
     if (this.stopped && !this.browser && !this.chromium?.child && !this.chromium?.desktop?.isLive?.()
         && !this.displays.size && !this.displayTeardowns.size && !this.compositors.size
         && !this.regionScreencasts?.size && !this.spareRegionEncoder
@@ -1861,11 +2086,20 @@ export class KernelBrowserHost {
           merged.url = deferredBg.url;
           merged.title = deferredBg.title || deferredBg.url;
         }
-      } else if (old?.url && tab.url && old.url !== tab.url && this.savedFavicons?.has(id)) {
-        try {
-          if (new URL(old.url).origin !== new URL(tab.url).origin) this.savedFavicons.delete(id);
-        } catch {
-          this.savedFavicons.delete(id);
+      } else {
+        const pendingUrl = this.keychainPendingUrls?.get(tab.target_id);
+        if (pendingUrl && (!merged.url || merged.url === "about:blank")) {
+          merged.url = pendingUrl;
+          if (merged.title === "about:blank") merged.title = "";
+        } else if (pendingUrl && merged.url && merged.url !== "about:blank") {
+          this.keychainPendingUrls.delete(tab.target_id);
+        }
+        if (old?.url && tab.url && old.url !== tab.url && this.savedFavicons?.has(id)) {
+          try {
+            if (new URL(old.url).origin !== new URL(tab.url).origin) this.savedFavicons.delete(id);
+          } catch {
+            this.savedFavicons.delete(id);
+          }
         }
       }
       this.tabs.set(id, merged);
@@ -2213,10 +2447,16 @@ export class KernelBrowserHost {
               load_error: loadError,
             };
           } catch (navError) {
-            openNavOutcome = navigationStillLoading(navError) ? { loader_id: null, still_loading: true } : {
-              loader_id: null,
-              load_error: classifyNavigationLoadError({ errorText: navError?.message || "navigation_failed", url: targetUrl }),
-            };
+            if (navigationStillLoading(navError)) {
+              const classified = await this.classifyKeychainWaiting(navError, this.isBrowserLive(browser), { targetId, requireCookieBlock: true });
+              if (classified?.code === "browser_macos_keychain_waiting") throw classified;
+              openNavOutcome = { loader_id: null, still_loading: true };
+            } else {
+              openNavOutcome = {
+                loader_id: null,
+                load_error: classifyNavigationLoadError({ errorText: navError?.message || "navigation_failed", url: targetUrl }),
+              };
+            }
           }
         } else {
           connection.send("Page.navigate", { url: targetUrl }, sessionId).catch(() => {});
@@ -2229,11 +2469,24 @@ export class KernelBrowserHost {
       // Row 2701: Chrome's answer to Page.navigate can come before its word that this page (or its error page) is shown.
       if (openNavOutcome?.loader_id) await this.documentShown(targetId, openNavOutcome.loader_id, signal);
       if (openNavOutcome?.load_error) return { load_error: openNavOutcome.load_error };
-      if (openNavOutcome?.still_loading) return { still_loading: true };
+      if (openNavOutcome?.still_loading) {
+        if (awaitNavigation) {
+          const classified = await this.classifyKeychainWaiting(
+            openNavOutcome.still_loading_error ?? Object.assign(new Error("Page.navigate timed out"), { code: "browser_cdp_timeout" }),
+            this.isBrowserLive(browser),
+            { targetId, requireCookieBlock: true },
+          );
+          if (classified?.code === "browser_macos_keychain_waiting") throw classified;
+        }
+        return { still_loading: true };
+      }
     } catch (error) {
       this.requestedPlaybackTargets.delete(targetId);
       this.tabs.delete(tabId);
-      if (browser.closePageTarget) await browser.closePageTarget(connection, targetId).catch(() => {});
+      if (browser.closePageTarget) {
+        const closing = browser.closePageTarget(connection, targetId).catch(() => {});
+        if (error?.code !== "browser_macos_keychain_waiting") await closing;
+      }
       throw error;
     }
   }
@@ -2289,6 +2542,7 @@ export class KernelBrowserHost {
   // read. The record is replaced, as reconcile does, never changed: a request already under way keeps the page it was checked
   // against and is refused on the new one. Title and saving still come from the next read (`commitsToRead`).
   noteCommittedDocument(targetId, documentId, url) {
+    if (url && url !== "about:blank") this.clearKeychainNavWaiting(targetId);
     for (const [id, tab] of this.tabs) {
       if (tab.target_id !== targetId) continue;
       if (tab.document_id === documentId) return;
@@ -3490,6 +3744,9 @@ export class KernelBrowserHost {
     // MP-11: observation never launches/relaunches the browser.
     await this.start({ signal, allowStart: !["cancel_download", "dialog", "state", "snapshot", "screenshot", "save", "wait", "unsubscribe", "display_subscribe", "display_attach", "display_suspend", "display_resume", "display_park", "display_film", "display_input_target", "resize", "note_selection", "pointer_cursor", "mirror_subscribe", "mirror_next", "mirror_close", "chrome_window_follow", "popup_region", "audio_subscribe", "audio_set_speaker"].includes(command.op) });
     assertNotCancelled(signal);
+    if (["start", "state", "open", "navigate", "mirror_subscribe", "display_subscribe", "snapshot", "screenshot"].includes(command.op)) {
+      await this.checkKeychainNavWaiting();
+    }
     const browserAtStart = this.browser;
     if (this.protection.unknown) throw new Error("MD-5: observation registry unavailable");
     // A modal blocks renderer evaluation. Read and answer from the controller's
@@ -3558,6 +3815,10 @@ export class KernelBrowserHost {
           else void this.rebindWindows().catch(() => {});
         }
         const tab = this.tabs.get(opened.tab_id);
+        if (!agentRequest && tab && navigationUrl(command.url) !== "about:blank" &&
+            (deferredSession || opened.still_loading || !tab.url || tab.url === "about:blank")) {
+          this.watchKeychainNavigation(tab, this.browser, navigationUrl(command.url));
+        }
         if (agentRequest && tab) this.noteAgentTabActivity(tab);
         if (grantPlayback && tab) {
           if (loadError) this.requestedPlaybackTargets.delete(tab.target_id);
@@ -3909,6 +4170,7 @@ export class KernelBrowserHost {
       return { generation: this.generation, subscription_id: id, codec, bitrate: command.bitrate, device_scale_factor: scale, css_width: size.width, css_height: size.height };
     }));
     if (command.op === "close") {
+      this.clearKeychainNavWaiting(tab.target_id);
       this.requestedPlaybackTargets.delete(tab.target_id);
       this.browser?.rendererRecovery?.forget?.(tab.target_id);
       // The closed Tab can no longer be restored as the selection (MP-08/MP-10).
@@ -4094,10 +4356,17 @@ export class KernelBrowserHost {
         this.requestedPlaybackTargets.delete(tab.target_id);
       }
       const navigated = await this.browser.navigate({ ...binding, url: targetUrl, anyDocument, reportLoadError: Boolean(agentRequest), ...(!agentRequest ? { timeout_ms: HUMAN_NAVIGATE_TIMEOUT_MS } : {}) }, { signal })
-        .catch(error => {
+        .catch(async error => {
           if (!navigationStillLoading(error)) {
             if (grantPlayback) this.requestedPlaybackTargets.delete(tab.target_id);
             throw error;
+          }
+          if (agentRequest) {
+            const classified = await this.classifyKeychainWaiting(error, this.isBrowserLive(this.browser), { targetId: tab.target_id, requireCookieBlock: true });
+            if (classified?.code === "browser_macos_keychain_waiting") {
+              if (grantPlayback) this.requestedPlaybackTargets.delete(tab.target_id);
+              throw classified;
+            }
           }
           return { still_loading: true };
         });
@@ -4127,7 +4396,12 @@ export class KernelBrowserHost {
       const stored = this.tabs.get(tab.tab_id);
       // Reading the pages waits for the same server: answer with what is known, later state reads bring the new document.
       if (navigated?.still_loading) {
-        if (stored && (wasDeferred || wasDeferredBg || wasQuarantined)) stored.url = targetUrl;
+        const wasBlankOrPending = !stored?.url || stored.url === "about:blank" || this.keychainPendingUrls?.has(tab.target_id);
+        if (!agentRequest && targetUrl !== "about:blank") this.watchKeychainNavigation(tab, this.browser, targetUrl);
+        if (stored && (wasDeferred || wasDeferredBg || wasQuarantined || (!agentRequest && wasBlankOrPending && targetUrl !== "about:blank"))) {
+          stored.url = targetUrl;
+          if (stored.title === "about:blank") stored.title = "";
+        }
         return { ...this.observe(this.tabState(), null, scope), still_loading: true };
       }
       if (!stored || typeof navigated?.document_id !== 'string' || !navigated.document_id) return withLoadError(this.observe(await this.reconcile(), null, scope));
@@ -4694,29 +4968,40 @@ export class KernelBrowserHost {
       }
       throw new Error("MD-2: unsupported host method");
     } catch (error) {
+      const browserStillLive = browserAtEntry ? this.isBrowserLive(browserAtEntry) : this.hasLiveKeychainConnection();
+      const targetId = typeof request.params?.tab_id === "string" ? this.tabs.get(request.params.tab_id)?.target_id ?? null : null;
+      // Row 2647: on macOS, a waiting SecurityAgent Keychain window blocks Chrome's CDP replies while Chrome stays alive.
+      // Report the real cause with the machine's name without killing Chrome so the browser continues once answered.
+      const effectiveError = await this.classifyKeychainWaiting(error, browserStillLive, {
+        targetId,
+        requireCookieBlock: Boolean(browserAtEntry && this.isBrowserLive(browserAtEntry)),
+      });
       // MP-11: only fixed error classes/codes and public source positions.
-      this.timing(error?.capabilityRefusal??hostErrorLabel(error),timestamp());
-      if (error instanceof UserDomainRefusal || error instanceof CaptureRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
+      this.timing(effectiveError?.capabilityRefusal??hostErrorLabel(effectiveError),timestamp());
+      if (effectiveError instanceof UserDomainRefusal || effectiveError instanceof CaptureRefusal) return {id:request.id,ok:false,error:{code:effectiveError.code,message:effectiveError.message}};
+      if (effectiveError?.code === "browser_macos_keychain_waiting") {
+        return { id: request.id, ok: false, error: { code: "browser_macos_keychain_waiting", message: macosKeychainWaitingMessage(this.machineName()) } };
+      }
       if (browserAtEntry && this.recovery?.enabled && (browserAtEntry !== this.browser || browserAtEntry.connection?.isOpen?.() === false)) {
         const exitInfo = browserAtEntry.exitInfo ?? await this.chromium?.awaitExitInfo?.(250, browserAtEntry.connection) ?? this.browserExitInfo(browserAtEntry);
         return { id: request.id, ok: false, error: { code: 'browser_unavailable', message: this.browserLostMessage('MP-08: browser disconnected; interrupted action was not replayed', exitInfo) } };
       }
-      if (error instanceof AgentToolRefusal || error instanceof ResizeRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
-      const uploadFailure = request.params?.input?.kind === 'upload' ? publicUploadFailure(error) : null;
+      if (effectiveError instanceof AgentToolRefusal || effectiveError instanceof ResizeRefusal) return {id:request.id,ok:false,error:{code:effectiveError.code,message:effectiveError.message}};
+      const uploadFailure = request.params?.input?.kind === 'upload' ? publicUploadFailure(effectiveError) : null;
       if (uploadFailure) return { id: request.id, ok: false, error: uploadFailure };
-      const captureFailure = request.method === 'host.secret' && request.params?.op === 'capture' ? publicBrowserCaptureFailure(error) : null;
+      const captureFailure = request.method === 'host.secret' && request.params?.op === 'capture' ? publicBrowserCaptureFailure(effectiveError) : null;
       if (captureFailure) return { id: request.id, ok: false, error: captureFailure };
-      if (isTrustedStaleReferenceError(error)) return {id:request.id,ok:false,error:{code:"user_domain_stale_reference",message:"User-domain request refused"}};
+      if (isTrustedStaleReferenceError(effectiveError)) return {id:request.id,ok:false,error:{code:"user_domain_stale_reference",message:"User-domain request refused"}};
       // A cancelled request that may have dispatched input stops the browser (no held keys/buttons). A
       // cancelled non-input request (a viewer's credit on a huge page, a Settings site list) must not stop every Tab (MP-08/MP-10).
-      if (error?.code === "browser_action_cancelled" && !["host.computer", "host.sound"].includes(request.method) && !request.params?.display_subscription_id
+      if (effectiveError?.code === "browser_action_cancelled" && !["host.computer", "host.sound"].includes(request.method) && !request.params?.display_subscription_id
         && this.browser === browserAtEntry && !(request.method === "host.browser" && NON_INPUT_OPS.has(request.params?.op))) { await this.resetBrowser(browserAtEntry, 'browser_reset after cancelled request'); }
-      if (["browser_unavailable", "sound_file_missing"].includes(error?.code)) {
-        return { id: request.id, ok: false, error: { code: error.code, message: error.message } };
+      if (["browser_unavailable", "sound_file_missing"].includes(effectiveError?.code)) {
+        return { id: request.id, ok: false, error: { code: effectiveError.code, message: effectiveError.message } };
       }
-      if (error?.code === "browser_dialog_invalid") return { id: request.id, ok: false, error: {
+      if (effectiveError?.code === "browser_dialog_invalid") return { id: request.id, ok: false, error: {
         code: "browser_dialog_invalid", message: "Browser dialog answer is invalid or no longer pending; read the current browser state." } };
-      return { id: request.id, ok: false, error: { code: error?.code === "browser_action_cancelled" ? "browser_action_cancelled" : "kernel_browser_failed", message: error instanceof MirrorInputEpochRefusal ? "MP-11: stale mirror input epoch" : error instanceof PointerOutsideViewport ? error.message : hostFailureMessage(error) } }; }
+      return { id: request.id, ok: false, error: { code: effectiveError?.code === "browser_action_cancelled" ? "browser_action_cancelled" : "kernel_browser_failed", message: effectiveError instanceof MirrorInputEpochRefusal ? "MP-11: stale mirror input epoch" : effectiveError instanceof PointerOutsideViewport ? effectiveError.message : hostFailureMessage(effectiveError) } }; }
   }
 }
 
