@@ -887,6 +887,13 @@ impl KernelRuntimeState {
             .with_app_side_effect(move |app| {
                 let mut runtime = RemoteLeaseRuntime::new(app);
                 runtime.consume_leased_agent_authorization(&begin_leased_agent_id)?;
+                if let Some(reason) =
+                    runtime.move_recovery_wait_for_missing_leased_agent(&begin_leased_agent_id)
+                {
+                    return Err(super::provider_turn_admission::provider_memory_wait_error(
+                        reason,
+                    ));
+                }
                 let Some(home_prompt_id) = begin_home_prompt_id.as_deref() else {
                     return Ok(None);
                 };

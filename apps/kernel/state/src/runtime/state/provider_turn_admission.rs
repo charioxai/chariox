@@ -113,6 +113,9 @@ impl KernelRuntimeState {
                 for (session_id, agent_id) in
                     self.owned.prompt_state_owner.provider_launch_waiters()
                 {
+                    if self.owned.agent_moves.agent_paused(&agent_id) {
+                        continue;
+                    }
                     let Ok(agent) = self.owned.agent_store.get_agent(&agent_id) else {
                         continue;
                     };

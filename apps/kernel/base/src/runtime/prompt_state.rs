@@ -536,6 +536,13 @@ impl PromptStateOwner {
             .states
             .iter()
             .filter_map(|(key, state)| {
+                if owner
+                    .agent_move_admission
+                    .as_ref()
+                    .is_some_and(|store| store.agent_paused(&key.agent_id))
+                {
+                    return None;
+                }
                 let head = state.queued_prompts.front()?;
                 (state.active_prompt.is_none() && head.launch_wait().is_some()).then_some((
                     !head.comes_from_person(),
@@ -545,11 +552,15 @@ impl PromptStateOwner {
             })
             .collect();
         if waiting.is_empty()
-            && !owner.states.values().any(|state| {
-                state
-                    .queued_prompts
-                    .iter()
-                    .any(|prompt| prompt.launch_wait().is_some())
+            && !owner.states.iter().any(|(key, state)| {
+                !owner
+                    .agent_move_admission
+                    .as_ref()
+                    .is_some_and(|store| store.agent_paused(&key.agent_id))
+                    && state
+                        .queued_prompts
+                        .iter()
+                        .any(|prompt| prompt.launch_wait().is_some())
             })
         {
             self.has_provider_launch_waiters
@@ -560,6 +571,30 @@ impl PromptStateOwner {
             .into_iter()
             .map(|(_, _, key)| (key.session_id.clone(), key.agent_id.clone()))
             .collect()
+    }
+
+    /// Clears move-recovery launch waits persisted from an earlier boot once the move record
+    /// has been repaired and the agent is no longer paused on this machine.
+    pub fn clear_resolved_move_recovery_waits(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+    ) -> bool {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = owner.ensure_agent_state(session, agent_id);
+        let mut changed = false;
+        for prompt in &mut state.queued_prompts {
+            if prompt
+                .launch_wait()
+                .is_some_and(crate::agent_move::AgentMoveStore::is_move_recovery_wait)
+            {
+                prompt.set_launch_wait(None);
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn note_provider_launch_wait(
@@ -1096,8 +1131,18 @@ impl PromptStateOwner {
             }
         }
         let backlog_parked = backlog_parked(session, &agent_id);
+        let move_pause_reason = (!stopped_start)
+            .then(|| {
+                owner
+                    .agent_move_admission
+                    .as_ref()
+                    .and_then(|store| store.agent_pause_notice(&agent_id))
+            })
+            .flatten();
         let state = owner.ensure_agent_state(session, &agent_id);
-        if let Some(reason) = state
+        if let Some(reason) = move_pause_reason {
+            prompt.set_launch_wait(Some(reason.to_owned()));
+        } else if let Some(reason) = state
             .queued_prompts
             .iter()
             .find_map(PromptQueueItem::launch_wait)
@@ -1170,7 +1215,7 @@ impl PromptStateOwner {
                 None,
             );
             prompt = prompt.into_pending_queue_item(pending_prompt_id);
-            if prompt.launch_wait().is_some() {
+            if prompt.launch_wait().is_some() && move_pause_reason.is_none() {
                 self.mark_provider_launch_waiters();
             }
             if prompt.launch_wait().is_some() && prompt.comes_from_person() {
@@ -2814,10 +2859,25 @@ impl PromptStateOwner {
         });
         for agent_id in session.prompt_states().keys() {
             let mut restored = OwnedAgentPromptState::from_session(session, agent_id);
-            if restored
-                .queued_prompts
-                .iter()
-                .any(|prompt| prompt.launch_wait().is_some())
+            let move_paused = owner
+                .agent_move_admission
+                .as_ref()
+                .is_some_and(|store| store.agent_paused(agent_id));
+            if !move_paused {
+                for prompt in &mut restored.queued_prompts {
+                    if prompt
+                        .launch_wait()
+                        .is_some_and(crate::agent_move::AgentMoveStore::is_move_recovery_wait)
+                    {
+                        prompt.set_launch_wait(None);
+                    }
+                }
+            }
+            if !move_paused
+                && restored
+                    .queued_prompts
+                    .iter()
+                    .any(|prompt| prompt.launch_wait().is_some())
             {
                 self.mark_provider_launch_waiters();
             }

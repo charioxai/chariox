@@ -19,12 +19,25 @@ pub struct MoveRecords {
     pub targets: BTreeMap<String, MoveTarget>,
 }
 
+#[derive(Default)]
+enum PreBootRemoteAgents {
+    #[default]
+    NotNeeded,
+    Known(HashSet<(String, String, String)>),
+    Unavailable,
+}
+
 #[derive(Clone)]
 pub struct AgentMoveStore {
     root: PathBuf,
     affected: Arc<Affected>,
     // Only the ID allocator can prove an agent did not exist before this boot.
     fresh_agents: Option<Arc<Mutex<HashSet<String>>>>,
+    // Pre-boot remote home-agent identities recorded on this worker before an
+    // unidentified damaged move record; prevents lease refresh from treating a
+    // moved/existing remote agent as fresh.
+    pre_boot_remote_agents: Arc<Mutex<PreBootRemoteAgents>>,
+    pause_notices_shown: Arc<Mutex<BTreeMap<String, String>>>,
     records: Arc<Mutex<MoveRecords>>,
     operations: Arc<Mutex<BTreeMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     status_generations: Arc<Mutex<BTreeMap<String, u64>>>,
@@ -64,6 +77,8 @@ impl AgentMoveStore {
             root,
             affected: Arc::new(affected),
             fresh_agents,
+            pre_boot_remote_agents: Arc::new(Mutex::new(PreBootRemoteAgents::NotNeeded)),
+            pause_notices_shown: Default::default(),
             records: Arc::new(Mutex::new(records)),
             operations: Default::default(),
             status_generations: Default::default(),
@@ -88,6 +103,113 @@ impl AgentMoveStore {
         "Only new agents can work until you restore the unreadable move record and restart the kernel.";
     const PAUSED: &'static str =
         "Restore the unreadable move record and restart the kernel to resume the affected agents.";
+    const REPAIR_HELD_NOTICE: &'static str =
+        "This agent is paused because of an unreadable move record on this machine. Your message is kept and will run once it is fixed. Only new agents can work until you restore the unreadable move record and restart the kernel.";
+    const PAUSED_HELD_NOTICE: &'static str =
+        "This agent is paused because of an unreadable move record on this machine. Your message is kept and will run once you restore the unreadable move record and restart the kernel to resume the affected agents.";
+
+    pub fn has_unidentified_damage(&self) -> bool {
+        self.fresh_agents.is_some()
+    }
+
+    pub(crate) fn note_pre_boot_remote_agents(
+        &self,
+        agents: Result<HashSet<(String, String, String)>, ()>,
+    ) {
+        if self.fresh_agents.is_none() {
+            return;
+        }
+        *self
+            .pre_boot_remote_agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = match agents {
+            Ok(known) => PreBootRemoteAgents::Known(known),
+            Err(()) => PreBootRemoteAgents::Unavailable,
+        };
+    }
+
+    pub fn remote_agent_paused(
+        &self,
+        home_kernel_id: &str,
+        home_session_id: &str,
+        home_agent_id: &str,
+    ) -> bool {
+        if self.affected.contains_agent(home_agent_id) {
+            return true;
+        }
+        if self.fresh_agents.is_none() {
+            return false;
+        }
+        match &*self
+            .pre_boot_remote_agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            PreBootRemoteAgents::NotNeeded => false,
+            PreBootRemoteAgents::Unavailable => true,
+            PreBootRemoteAgents::Known(known) => known.contains(&(
+                home_kernel_id.to_owned(),
+                home_session_id.to_owned(),
+                home_agent_id.to_owned(),
+            )),
+        }
+    }
+
+    pub fn require_remote_lease_admission(
+        &self,
+        home_kernel_id: &str,
+        home_session_id: &str,
+        home_agent_id: &str,
+    ) -> Result<(), DaemonError> {
+        if self.remote_agent_paused(home_kernel_id, home_session_id, home_agent_id) {
+            return Err(error(if self.fresh_agents.is_some() {
+                Self::REPAIR
+            } else {
+                Self::PAUSED
+            }));
+        }
+        Ok(())
+    }
+
+    pub fn agent_pause_notice(&self, agent: &str) -> Option<&'static str> {
+        if !self.agent_paused(agent) {
+            return None;
+        }
+        Some(if self.fresh_agents.is_some() {
+            Self::REPAIR_HELD_NOTICE
+        } else {
+            Self::PAUSED_HELD_NOTICE
+        })
+    }
+
+    pub fn remote_pause_notice(machine: Option<&str>) -> String {
+        let target = machine
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("the other machine");
+        format!(
+            "This agent is paused because of an unreadable move record on {target}. Your message is kept and will run once you restore the unreadable move record and restart the kernel there."
+        )
+    }
+
+    pub fn is_move_recovery_wait(reason: &str) -> bool {
+        reason.contains("unreadable move record")
+    }
+
+    pub fn note_pause_notice_shown(&self, prompt_id: &str, reason: &str) -> bool {
+        let mut shown = self
+            .pause_notices_shown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if shown.get(prompt_id).map(String::as_str) == Some(reason) {
+            return false;
+        }
+        if shown.len() >= 1024 {
+            shown.clear();
+        }
+        shown.insert(prompt_id.to_owned(), reason.to_owned());
+        true
+    }
 
     fn report_startup_problem(message: &str, cause: &DaemonError) {
         crate::logging::warn_with_fields(

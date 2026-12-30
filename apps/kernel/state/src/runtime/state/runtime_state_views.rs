@@ -499,6 +499,41 @@ impl KernelRuntimeState {
             session,
             &self.owned.decisions_held_by_agents(session.id()),
         );
+        for (agent_id, entry) in activity.iter_mut() {
+            if entry.status != crate::runtime::projection::AgentRuntimeStatus::Idle {
+                continue;
+            }
+            let queued_move_wait = session
+                .prompt_states()
+                .get(agent_id)
+                .and_then(|state| state.queued_prompts().front())
+                .and_then(|prompt| {
+                    prompt
+                        .launch_wait()
+                        .filter(|reason| {
+                            crate::agent_move::AgentMoveStore::is_move_recovery_wait(reason)
+                        })
+                        .map(|reason| (reason.to_string(), prompt.created_at_ms()))
+                });
+            let move_wait = queued_move_wait.or_else(|| {
+                self.owned
+                    .agent_moves
+                    .agent_pause_notice(agent_id)
+                    .map(|reason| (reason.to_string(), self.owned.agent_wakes.started_at_ms))
+            });
+            if let Some((reason, since_ms)) = move_wait {
+                entry.waiting = true;
+                if entry.liveness.waiting_on.is_none() {
+                    entry.liveness.waiting_on = Some(crate::runtime::projection::AgentWaitingOn {
+                        kind: crate::runtime::projection::AgentWaitKind::Declared,
+                        detail: reason,
+                        resource: None,
+                        since_ms,
+                        due_at_ms: None,
+                    });
+                }
+            }
+        }
         if let Err(error) = crate::runtime::projection::annotate_deadline_ends(
             &mut activity,
             &self.owned.durable_state_store,

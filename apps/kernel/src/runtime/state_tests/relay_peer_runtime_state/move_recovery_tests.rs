@@ -5,7 +5,7 @@ use crate::app::{
     DaemonApp, KernelPreparedPromptSubmission, KernelSessionService, RemoteLeaseRuntime,
 };
 use crate::attachment::{AttachRequest, ClientCapabilityLevel};
-use crate::config::{DaemonConfig, KernelRuntimeRole};
+use crate::config::DaemonConfig;
 use crate::history::SessionHistoryEntryKind;
 use crate::runtime::projection::{agent_state_label, AgentWaitKind};
 use crate::runtime::router::CommandRouter;
@@ -19,7 +19,6 @@ use tokio::sync::Mutex;
 async fn row2907_missing_pre_boot_leased_agent_returns_move_recovery_wait_instead_of_not_found() {
     let mut config = DaemonConfig::for_tests();
     config.accept_remote_leases = true;
-    config.kernel_runtime_role = KernelRuntimeRole::RemoteLeaseWorker;
     config.remote_lease_capacity = Some(4);
     let move_root = config.private_runtime_state_root().join("agent-moves");
 
@@ -128,7 +127,7 @@ async fn row2907_held_local_agent_shows_plain_reason_in_conversation_and_status_
 
     // Reboot with damaged record and submit a message to the held agent.
     {
-        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let app = DaemonApp::bootstrap(config.clone()).unwrap();
         let attachment = {
             let session_store = app.session_state_store();
             let mut sessions = session_store.write();
@@ -278,12 +277,7 @@ async fn row2907_remote_move_recovery_wait_keeps_prompt_and_shows_once_in_conver
         "Hello worker",
         PromptStatus::Queued,
     );
-    let session = home
-        .state
-        .owned
-        .session_store
-        .get_session(&home.session_id)
-        .unwrap();
+    let session = home.state.owned.session_snapshot(&home.session_id).unwrap();
     let submitted = home
         .state
         .owned
@@ -332,23 +326,34 @@ async fn row2907_remote_move_recovery_wait_keeps_prompt_and_shows_once_in_conver
         .await
         .unwrap();
 
-    // Binding stays intact; prompt is kept in queue with launch_wait; status is waiting; notice is in conversation.
-    assert_eq!(
-        home.state
-            .owned
-            .agent_store
-            .get_agent(&home.agent_id)
-            .unwrap()
-            .remote_execution()
-            .cloned(),
-        Some(original_binding)
-    );
-    let session = home
+    // Lease coordinates stay intact (no binding overwrite); prompt is kept in queue with
+    // launch_wait; status is waiting; notice is in conversation.
+    let current_binding = home
         .state
         .owned
-        .session_store
-        .get_session(&home.session_id)
-        .unwrap();
+        .agent_store
+        .get_agent(&home.agent_id)
+        .unwrap()
+        .remote_execution()
+        .cloned()
+        .expect("remote execution binding must stay present");
+    assert_eq!(
+        current_binding.worker_kernel_id,
+        original_binding.worker_kernel_id
+    );
+    assert_eq!(
+        current_binding.worker_machine_id,
+        original_binding.worker_machine_id
+    );
+    assert_eq!(
+        current_binding.execution_lease_id,
+        original_binding.execution_lease_id
+    );
+    assert_eq!(
+        current_binding.leased_agent_id,
+        original_binding.leased_agent_id
+    );
+    let session = home.state.owned.session_snapshot(&home.session_id).unwrap();
     let queued = session
         .prompt_states()
         .get(&home.agent_id)
@@ -393,12 +398,7 @@ async fn row2907_remote_move_recovery_wait_keeps_prompt_and_shows_once_in_conver
     );
 
     // Re-entering wait on a retry for the same prompt must not duplicate the conversation notice.
-    let session = home
-        .state
-        .owned
-        .session_store
-        .get_session(&home.session_id)
-        .unwrap();
+    let session = home.state.owned.session_snapshot(&home.session_id).unwrap();
     let _ = home
         .state
         .owned
