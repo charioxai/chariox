@@ -7,7 +7,7 @@ import { appInstallNoticeSummary } from "@chariox/terminal-domain/passkeys/app-i
 import { ActionControl } from "../action-control.js"
 import type { InteractionActions } from "../interaction-stripes.js"
 import { AppConfirmationSummary } from "../app-confirmation-card.js"
-import { cardText, ChooseFilesButton, InlineReply, replyWord, type InteractionCardRenderContext } from "../interaction-cards.js"
+import { cardText, ChooseFilesButton, InlineReply, replyWord, sentWords, type InteractionCardRenderContext } from "../interaction-cards.js"
 import { formatLocaleDateTime } from "../locale-format.js"
 import { formatRecentTimestamp } from "../recent-timestamp.js"
 import { compactCardActionLabel, splitCardActions, type CardActionItem } from "./card-actions.js"
@@ -213,7 +213,7 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
                     {commandApproval.extra ? <span className="center-card-note">{commandApproval.extra}</span> : null}
                   </div>
                 )
-                  : cardMessage ? <span className="center-card-note">{cardMessage}</span>
+                  : cardMessage ? (sentWords(interaction) !== null ? <blockquote className="card-quote">{cardMessage}</blockquote> : <span className="center-card-note">{cardMessage}</span>)
                     : null}
           </ScrollableMessage>
         </>}

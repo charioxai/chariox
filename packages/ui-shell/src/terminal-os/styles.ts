@@ -179,6 +179,12 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .interaction-message { margin: 0 0 var(--density-gap); padding: calc(var(--density-gap) + var(--density-pad-block)); border: var(--rule); border-radius: var(--density-radius); background: color-mix(in srgb, var(--desktop) 60%, var(--panel)); color: var(--ink); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .terminal-os [data-interaction-detail] :is(.dialog-actions, .work-editor-actions) { position: sticky; bottom: 0; z-index: 2; background: var(--paper); }
 .terminal-os [data-interaction-detail] .interaction-message { max-height: 22vh; overflow: auto; }
+/* Words a card sends for the person, set apart as the conversation sets a quote apart. */
+.terminal-os .card-quote { grid-column: 1 / -1; min-width: 0; margin: 0; padding: var(--size-2) 0 var(--size-2) var(--size-12); border-left: calc(var(--px) * 3) solid var(--line); color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.terminal-os [data-interaction-detail] .card-quote { margin-bottom: var(--density-gap); }
+/* A long message is read whole by scrolling the cards; the buttons stay in view. */
+.terminal-os .agent-work-item[data-card-quote] { overflow: clip; }
+.terminal-os .agent-work-item[data-card-quote] > .work-actions { position: sticky; bottom: 0; z-index: 2; background: inherit; }
 @media (max-width: 680px) { .terminal-os [data-interaction-detail] .interaction-message { margin: 0; padding: calc(var(--density-gap) * 1.5); max-height: 28vh; } .terminal-os [data-interaction-detail] .work-editor-field { margin-bottom: 0; } }
 .terminal-os .work-editor-field select { width: 100%; height: calc(var(--density-row) + var(--density-gap)); border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); border-radius: var(--density-radius); padding: var(--density-pad-block) calc(var(--density-gap) * 3) var(--density-pad-block) var(--density-pad-inline); background: var(--panel); color: var(--ink); font: inherit; }
 .terminal-os .work-editor-field select:focus-visible { border-color: var(--accent); outline: calc(var(--density-pad-block) / 2) solid var(--accent); outline-offset: calc(var(--density-pad-block) / -4); }
@@ -197,7 +203,7 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .notice-detail-source { min-width: 0; color: var(--ink); overflow-wrap: anywhere; }
 .terminal-os .notice-detail-time { flex: none; margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
 .terminal-os .notice-detail-title { margin: 0; color: var(--ink); font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
-.terminal-os .sudo-card-title { margin: 0 0 var(--density-pad-block); color: var(--ink); font-weight: 600; line-height: 1.35; }
+.terminal-os :is(.sudo-card-title, .card-question) { margin: 0 0 var(--density-pad-block); color: var(--ink); font-weight: 600; line-height: 1.35; }
 .terminal-os .sudo-card-labels { display: flex; flex-wrap: wrap; gap: calc(var(--density-pad-block) * 1.25); margin: 0 0 var(--density-gap); }
 .terminal-os .sudo-card-label { display: inline-flex; align-items: center; max-width: 100%; padding: calc(var(--density-pad-block) / 4) calc(var(--density-pad-block) * 1.5); border: var(--rule); border-radius: calc(var(--density-radius) * 0.75); background: color-mix(in srgb, var(--desktop) 55%, var(--panel)); color: var(--muted); line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .sudo-card-details { margin: 0 0 var(--density-gap); color: var(--muted); line-height: 1.45; }
