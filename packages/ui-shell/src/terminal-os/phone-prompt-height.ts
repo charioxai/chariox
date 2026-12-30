@@ -13,30 +13,92 @@ export function usePhonePromptHeight(bar: RefObject<HTMLDivElement | null>): voi
     const element = bar.current, view = element?.ownerDocument.defaultView
     const shell = element?.closest<HTMLElement>(".shell")
     if (!element || !view || !shell || typeof view.ResizeObserver !== "function") return
-    const target = shell.querySelector<HTMLElement>(":scope > .desktop") ?? shell
-    // While typing the Desk keeps the height at rest: every element inherits it, so focus and blur would restyle all of them.
+    const desktops = (): HTMLElement[] => {
+      const list = [...shell.querySelectorAll<HTMLElement>(":scope > .desktop")]
+      return list.length > 0 ? list : [shell]
+    }
+    const windowLayers = (): HTMLElement[] => [...shell.querySelectorAll<HTMLElement>(":scope > .desktop > .window-layer")]
+    // While typing the Desk keeps the height at rest (row 1365), while open windows follow the live prompt & keyboard synchronously (row 3093).
     const typing = () => element.dataset.phoneTyping === "true"
     let told = ""
-    let pendingFrame = 0
+    let toldWindowHeight = ""
+    let toldKeyboardOffset = ""
+    let lastHeight = 0
+
+    const setWindowTypingSpace = () => {
+      const layers = windowLayers()
+      if (!typing()) {
+        if (toldWindowHeight || toldKeyboardOffset) {
+          toldWindowHeight = ""
+          toldKeyboardOffset = ""
+          for (const layer of layers) {
+            layer.style.removeProperty("--phone-prompt-height")
+            layer.style.removeProperty("--phone-keyboard-offset")
+          }
+        }
+        if (lastHeight > 0) {
+          const next = Math.round(lastHeight) + "px"
+          if (next !== told) {
+            told = next
+            for (const target of desktops()) target.style.setProperty("--phone-prompt-height", next)
+          }
+        }
+        return
+      }
+      const nextHeight = lastHeight > 0 ? Math.round(lastHeight) + "px" : ""
+      const nextOffset = element.dataset.inappKeyboard === "true"
+        ? "calc(var(--px) * 284 + env(safe-area-inset-bottom))"
+        : element.style.getPropertyValue("--phone-keyboard-inset").trim()
+      if (nextHeight !== toldWindowHeight) {
+        toldWindowHeight = nextHeight
+        for (const layer of layers) {
+          if (nextHeight) layer.style.setProperty("--phone-prompt-height", nextHeight)
+          else layer.style.removeProperty("--phone-prompt-height")
+        }
+      }
+      if (nextOffset !== toldKeyboardOffset) {
+        toldKeyboardOffset = nextOffset
+        for (const layer of layers) {
+          if (nextOffset) layer.style.setProperty("--phone-keyboard-offset", nextOffset)
+          else layer.style.removeProperty("--phone-keyboard-offset")
+        }
+      }
+    }
+
     const observer = new view.ResizeObserver(entries => {
-      if (typing()) return
-      const height = entries.at(-1)?.borderBoxSize[0]?.blockSize
+      const height = entries.at(-1)?.borderBoxSize?.[0]?.blockSize
       if (!height) return
-      // In the next frame, so the heights a fold passes through are skipped.
-      if (pendingFrame) view.cancelAnimationFrame(pendingFrame)
-      pendingFrame = view.requestAnimationFrame(() => {
-        const next = Math.round(height) + "px"
-        if (typing() || next === told) return
+      lastHeight = height
+      if (typing()) {
+        setWindowTypingSpace()
+        return
+      }
+      const next = Math.round(height) + "px"
+      if (next !== told) {
         told = next
-        target.style.setProperty("--phone-prompt-height", next)
-      })
+        for (const target of desktops()) target.style.setProperty("--phone-prompt-height", next)
+      }
+      setWindowTypingSpace()
     })
+    const attributes = typeof view.MutationObserver === "function"
+      ? new view.MutationObserver(() => { setWindowTypingSpace() })
+      : null
+    attributes?.observe(element, { attributes: true, attributeFilter: ["data-phone-typing", "data-inapp-keyboard", "style"] })
     // The whole box: without it a change of the padding alone is never told.
     observer.observe(element, { box: "border-box" })
+    setWindowTypingSpace()
     return () => {
-      if (pendingFrame) view.cancelAnimationFrame(pendingFrame)
+      attributes?.disconnect()
       observer.disconnect()
-      if (told) target.style.removeProperty("--phone-prompt-height")
+      if (told) {
+        for (const target of desktops()) target.style.removeProperty("--phone-prompt-height")
+      }
+      if (toldWindowHeight || toldKeyboardOffset) {
+        for (const layer of windowLayers()) {
+          layer.style.removeProperty("--phone-prompt-height")
+          layer.style.removeProperty("--phone-keyboard-offset")
+        }
+      }
     }
   }, [bar])
 }

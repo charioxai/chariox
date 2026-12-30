@@ -134,6 +134,10 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell .window-frame :is(.room-shell[data-room-window],[data-window-id] .agent-terminal,.project-view,.settings-view,.skills-page,.files-list,.files-icons,.files-column,.vault-credentials-page,.vault-table-scroll,.room-section-items,.extensions-window,.workspace-extensions) {
     padding-bottom: var(--phone-prompt-reserve, 4rem); scroll-padding-bottom: var(--phone-prompt-reserve, 4rem);
   }
+  /* Row 3093: .room-shell already reserves --phone-prompt-reserve below .room-window-footer; zero it inside the Room so Browser, App, Workflow, Files and Terminal panes end right at the Room footer with no empty strip. */
+  .terminal-os .shell .window-frame .room-shell[data-room-window] > :not(.room-window-footer) {
+    --phone-prompt-reserve: 0px;
+  }
   .terminal-os .shell .window-body > .extensions-window { flex: 1; min-height: 0; overflow: auto; box-sizing: border-box; }
   .terminal-os .shell .window-body { box-sizing: border-box; padding-top: calc(calc(60 * var(--px)) + env(safe-area-inset-top)); scroll-padding-block: calc(calc(60 * var(--px)) + env(safe-area-inset-top)) var(--phone-prompt-reserve, calc(64 * var(--px))); }
   .terminal-os .shell .window-body::after { content: ""; position: absolute; inset: auto 0 0; height: calc(var(--density-gap) * 5); background: linear-gradient(transparent, var(--panel) 85%); pointer-events: none; }
