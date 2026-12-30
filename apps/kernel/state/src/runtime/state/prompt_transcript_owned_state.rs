@@ -27,8 +27,8 @@ pub struct PreparedHistoryEntry {
     pub entry: SessionHistoryEntry,
     pub context: crate::history::HistoryEventTurnContext,
     /// Reserved only when this entry will actually be appended to history.
-    /// `None` when the row replaced an earlier stored row in place or its
-    /// in-place write was refused.
+    /// `None` when history capture is disabled or the row replaced an earlier
+    /// stored row in place.
     pub sequence: Option<u64>,
     /// The earlier prompt whose turn this row stays in (see
     /// `keep_background_tool_in_its_turn`).
@@ -38,12 +38,6 @@ pub struct PreparedHistoryEntry {
     pub replaced_in_place: bool,
 }
 
-enum BackgroundToolHistoryDisposition {
-    Append,
-    ReplacedInPlace(ActivePromptTranscriptMetadata),
-    Refused,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct ActivePromptTranscriptMetadata {
     pub prompt_id: Option<String>,
@@ -51,7 +45,7 @@ pub struct ActivePromptTranscriptMetadata {
     pub source_attachment_id: Option<String>,
 }
 
-pub type AgentOutputSequenceUpdate = (String, String, u64);
+pub type AgentOutputSequenceUpdate = (String, String, Option<u64>);
 
 impl KernelRuntimeOwnedState {
     /// Fan out a dispatch failure using the settled prompt, never a successor's
@@ -993,22 +987,20 @@ impl KernelRuntimeOwnedState {
                     None,
                     active_turn,
                 );
-                let (sequence, replaced_in_place, kept_in_prompt) =
-                    if !self.operational_history_store.capture_enabled() {
-                        (None, false, None)
-                    } else {
-                        match self.keep_background_tool_in_its_turn(&entry, &context) {
-                            BackgroundToolHistoryDisposition::Append => (
-                                Some(self.operational_history_store.reserve_sequence()),
-                                false,
-                                None,
-                            ),
-                            BackgroundToolHistoryDisposition::ReplacedInPlace(kept) => {
-                                (None, true, Some(kept))
-                            }
-                            BackgroundToolHistoryDisposition::Refused => (None, false, None),
-                        }
-                    };
+                let (sequence, replaced_in_place, kept_in_prompt) = if !self
+                    .operational_history_store
+                    .capture_enabled()
+                {
+                    (None, false, None)
+                } else if let Some(kept) = self.keep_background_tool_in_its_turn(&entry, &context) {
+                    (None, true, Some(kept))
+                } else {
+                    (
+                        Some(self.operational_history_store.reserve_sequence()),
+                        false,
+                        None,
+                    )
+                };
                 Some(PreparedHistoryEntry {
                     position,
                     entry,
@@ -1047,6 +1039,8 @@ impl KernelRuntimeOwnedState {
                 appended[item.position] = Some((None, item.kept_in_prompt));
             } else if item.sequence.is_some() {
                 to_append.push(item);
+            } else {
+                self.note_unsequenced_unread_output(&item.entry);
             }
         }
         let positions = to_append
@@ -1070,25 +1064,21 @@ impl KernelRuntimeOwnedState {
         &self,
         entry: &SessionHistoryEntry,
         context: &crate::history::HistoryEventTurnContext,
-    ) -> BackgroundToolHistoryDisposition {
+    ) -> Option<ActivePromptTranscriptMetadata> {
         match self
             .operational_history_store
             .keep_background_tool_row_in_its_turn(entry, context)
         {
             Ok(Some(kept)) => {
                 let launch = kept.to_session_history_entry();
-                BackgroundToolHistoryDisposition::ReplacedInPlace(ActivePromptTranscriptMetadata {
+                Some(ActivePromptTranscriptMetadata {
                     prompt_id: kept.prompt_id,
                     prompt_origin: launch.as_ref().and_then(|entry| entry.prompt_origin),
                     source_attachment_id: launch.and_then(|entry| entry.source_attachment_id),
                 })
             }
-            Ok(None) => BackgroundToolHistoryDisposition::Append,
+            Ok(None) => None,
             Err(error) => {
-                if let (Some(run), Some(prompt)) = (&context.provider_run_id, &context.prompt_id) {
-                    self.structured_output_records
-                        .note_lost_history_write(run, Some(prompt.clone()));
-                }
                 crate::logging::warn_with_fields(
                     "daemon.history",
                     "failed to keep a background tool row in its turn",
@@ -1098,7 +1088,7 @@ impl KernelRuntimeOwnedState {
                         "error": error.to_string(),
                     }),
                 );
-                BackgroundToolHistoryDisposition::Refused
+                None
             }
         }
     }
@@ -1117,7 +1107,7 @@ impl KernelRuntimeOwnedState {
             workflow_node_run_id_override,
         );
         match self.write_operational_history_entry_with_context_sequence(entry, context) {
-            Ok(sequence) => Some(sequence),
+            Ok(sequence) => (sequence > 0).then_some(sequence),
             Err(error) => {
                 warn_operational_history_append_failed(entry, &error);
                 None
@@ -1182,7 +1172,7 @@ impl KernelRuntimeOwnedState {
             });
         match stored {
             Ok(event) => {
-                if self.history_archive_enabled() {
+                if self.history_archive_enabled() && event.sequence > 0 {
                     self.enqueue_history_archive_event(&event);
                 }
                 Some(event)
@@ -1257,21 +1247,34 @@ impl KernelRuntimeOwnedState {
         let event = self
             .operational_history_store
             .append_transcript(entry, context)?;
+        let stored_sequence = (event.sequence > 0).then_some(event.sequence);
         let update = if is_unread_output_history_entry(entry) {
             entry.agent_id.as_deref().map(|agent_id| {
                 (
                     entry.session_id.clone(),
                     agent_id.to_string(),
-                    event.sequence,
+                    stored_sequence,
                 )
             })
         } else {
             None
         };
-        if self.history_archive_enabled() {
+        if self.history_archive_enabled() && stored_sequence.is_some() {
             self.enqueue_history_archive_event(&event);
         }
         Ok((event.sequence, update))
+    }
+
+    pub fn note_unsequenced_unread_output(&self, entry: &crate::history::SessionHistoryEntry) {
+        if is_unread_output_history_entry(entry) {
+            if let Some(agent_id) = entry.agent_id.as_deref() {
+                self.apply_agent_output_sequence_update(Some((
+                    entry.session_id.clone(),
+                    agent_id.to_string(),
+                    None,
+                )));
+            }
+        }
     }
 
     pub fn apply_agent_output_sequence_update(&self, update: Option<AgentOutputSequenceUpdate>) {
@@ -1280,7 +1283,7 @@ impl KernelRuntimeOwnedState {
                 .note_agent_event_activity(&agent_id, crate::session::unix_epoch_ms());
             let _ = self
                 .session_store
-                .note_agent_output_sequence(&session_id, &agent_id, sequence);
+                .note_agent_output(&session_id, &agent_id, sequence);
         }
     }
 
@@ -1390,7 +1393,7 @@ impl KernelRuntimeOwnedState {
                                 updates.push((
                                     entry.session_id.clone(),
                                     agent_id.to_string(),
-                                    event.sequence,
+                                    Some(event.sequence),
                                 ));
                             }
                         }
@@ -1747,7 +1750,7 @@ impl KernelRuntimeOwnedState {
             metadata,
             context,
         )?;
-        if self.history_archive_enabled() {
+        if self.history_archive_enabled() && event.sequence > 0 {
             self.enqueue_history_archive_event(&event);
         }
         Ok(event.sequence)
@@ -1854,7 +1857,7 @@ impl KernelRuntimeOwnedState {
             recipient_attachment_ids,
             Some(prompt_origin),
             Some(crate::history::steering_prompt_merge_key(prompt_id)),
-            sequence,
+            sequence.filter(|&seq| seq > 0),
         );
     }
 

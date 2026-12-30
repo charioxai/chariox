@@ -1218,11 +1218,15 @@ impl KernelRuntimeState {
             .await?;
         let mut prepared = owned
             .prepare_history_entries(session_id, history_entries.into_iter().flatten().collect());
+        let mut unsequenced_unread = Vec::new();
         for item in &prepared {
             let output = &mut terminal_outputs[positions[item.position]];
             // A row that took an earlier one's place keeps that row's turn.
             output.sequence = item.sequence;
             output.prompt = item.kept_in_prompt.clone();
+            if item.sequence.is_none() && !item.replaced_in_place {
+                unsequenced_unread.push(item.entry.clone());
+            }
         }
         prepared.retain(|item| item.sequence.is_some());
         // A view attached from here on reads these rows from history; one that
@@ -1232,6 +1236,9 @@ impl KernelRuntimeState {
         // No await separates the durable handoff from releasing publication
         // ownership. Completion callbacks may reenter cancellation afterwards.
         drop(publication.take());
+        for entry in &unsequenced_unread {
+            owned.note_unsequenced_unread_output(entry);
+        }
         let recipient_attachment_ids = owned
             .attachment_store
             .list_session_attachment_ids(session_id);

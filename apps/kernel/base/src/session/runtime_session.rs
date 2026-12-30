@@ -67,6 +67,10 @@ pub struct AgentOutputReadState {
     latest_output_sequence: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     seen_sequences_by_user: BTreeMap<String, u64>,
+    #[serde(skip)]
+    latest_unsequenced_output: u64,
+    #[serde(skip)]
+    seen_unsequenced_by_user: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -931,6 +935,21 @@ impl RuntimeSession {
         true
     }
 
+    pub fn note_unsequenced_agent_output(&mut self, agent_id: &str) -> bool {
+        let state = Arc::make_mut(&mut self.agent_output_read_state)
+            .entry(agent_id.to_string())
+            .or_default();
+        state.latest_unsequenced_output = state.latest_unsequenced_output.saturating_add(1);
+        true
+    }
+
+    pub fn note_agent_output(&mut self, agent_id: &str, sequence: Option<u64>) -> bool {
+        match sequence {
+            Some(sequence) => self.note_agent_output_sequence(agent_id, sequence),
+            None => self.note_unsequenced_agent_output(agent_id),
+        }
+    }
+
     pub fn acknowledge_agent_output_seen(&mut self, user_id: &str, agent_id: &str) -> bool {
         let Some(state) = Arc::make_mut(&mut self.agent_output_read_state).get_mut(agent_id) else {
             return false;
@@ -939,7 +958,16 @@ impl RuntimeSession {
             .seen_sequences_by_user
             .insert(user_id.to_string(), state.latest_output_sequence)
             .unwrap_or(0);
+        let previous_unsequenced = if state.latest_unsequenced_output > 0 {
+            state
+                .seen_unsequenced_by_user
+                .insert(user_id.to_string(), state.latest_unsequenced_output)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         previous != state.latest_output_sequence
+            || previous_unsequenced != state.latest_unsequenced_output
     }
 
     /// The agent is registered for an event the kernel controls and will be woken by it: a task in a
@@ -976,6 +1004,12 @@ impl RuntimeSession {
                 .get(user_id)
                 .copied()
                 .unwrap_or(0)
+            || state.latest_unsequenced_output
+                > state
+                    .seen_unsequenced_by_user
+                    .get(user_id)
+                    .copied()
+                    .unwrap_or(0)
     }
 
     pub fn attachment_ids(&self) -> &BTreeSet<String> {

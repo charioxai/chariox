@@ -1605,3 +1605,286 @@ fn a_ready_later_settled_home_turn_repairs_while_the_earlier_turn_stays_unavaila
     );
     settle_exact_leased_fixture_cleanup(&mut worker, &leased, &run_id);
 }
+
+#[test]
+fn row2735_leased_agent_with_recording_off_streams_without_sequence_zero_and_marks_unread() {
+    let worktree = crate::test_support::TestWorktree::new("row2735-leased-recording-off");
+    let mut home_config = DaemonConfig::for_tests();
+    home_config.user_config.history.operational.enabled = false;
+    let mut home = DaemonApp::bootstrap(home_config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut home)
+        .create_session(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults::new("dev-stub")),
+        )
+        .unwrap();
+    let owner_user_id = session.owner_user_id().to_string();
+    let attachment = crate::app::KernelSessionService::new(&mut home)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client",
+            crate::attachment::ClientCapabilityLevel::InteractiveStructured,
+        ))
+        .unwrap();
+
+    let mut worker_config = DaemonConfig::for_tests();
+    worker_config.accept_remote_leases = true;
+    let mut worker = DaemonApp::bootstrap(worker_config).unwrap();
+    let lease = RemoteLeaseRuntime::new(&mut worker)
+        .create_execution_lease("home", session.id(), agent.id(), false, "user")
+        .unwrap();
+    let leased = RemoteLeaseRuntime::new(&mut worker)
+        .create_leased_agent(
+            &lease.id,
+            "managed-dev-stub",
+            "default",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    home.agents
+        .bind_remote_execution(
+            agent.id(),
+            crate::agent::RemoteAgentBinding {
+                worker_kernel_id: "worker-kernel".into(),
+                worker_machine_id: "worker-machine".into(),
+                execution_lease_id: lease.id.clone(),
+                leased_agent_id: leased.id.clone(),
+                active_worker_provider_run_id: Some("worker-run".into()),
+                worker_worktree_id: None,
+                relay_url: None,
+                relay_token: None,
+                relay_peer_protocol_version: Some(
+                    crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                ),
+            },
+        )
+        .unwrap();
+
+    let mut collected_text = String::new();
+    let mut collected_sequences = Vec::new();
+    for piece in ["One ", "two ", "three."] {
+        worker.terminal_mut().fan_out_output(
+            &leased.backing_session_id,
+            "worker-run",
+            Some(&leased.backing_agent_id),
+            TerminalOutputKind::ProviderOutput,
+            Some("msg-row2735".into()),
+            vec![leased.backing_attachment_id.clone()],
+            piece.as_bytes(),
+        );
+        let (_, event) = RemoteLeaseRuntime::new(&mut worker)
+            .drain_leased_runtime_projection(&leased.id, "worker-run", false)
+            .unwrap()
+            .expect("worker output projects");
+        RemoteLeaseRuntime::new(&mut home)
+            .project_remote_runtime_projection(
+                crate::runtime::relay_peer_authority::test_projection_authority("worker-kernel"),
+                event,
+            )
+            .unwrap();
+        let records = home
+            .terminal
+            .drain_output_records(session.id(), attachment.id());
+        assert!(
+            !records.is_empty(),
+            "projected chunk {piece:?} must reach live clients"
+        );
+        for record in records {
+            collected_sequences.push(record.sequence);
+            collected_text.push_str(&String::from_utf8_lossy(&record.bytes));
+        }
+    }
+
+    assert_eq!(collected_text, "One two three.");
+    assert!(
+        collected_sequences.iter().all(Option::is_none),
+        "with recording off, live leased chunks must carry sequence None (never Some(0)); got {collected_sequences:?}"
+    );
+
+    let projected_run_id =
+        crate::provider::projected_leased_provider_run_id(&leased.id, "worker-run");
+    crate::app::provider_output_fanout::ProviderOutputFanout::new(&home)
+        .record_notice_for_agent_with_kind(
+            session.id(),
+            Some(&projected_run_id),
+            Some(agent.id()),
+            vec![attachment.id().to_string()],
+            crate::history::RuntimeNoticeKind::Status,
+            "recording off notice",
+        );
+    let notices = home
+        .terminal
+        .pending_notice_records(session.id(), attachment.id());
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0].0, None,
+        "with recording off, live notices must carry history_sequence None (never Some(0))"
+    );
+
+    assert!(
+        home.sessions
+            .get_session(session.id())
+            .unwrap()
+            .agent_has_unread_output(&owner_user_id, agent.id()),
+        "leased agent output must still mark the agent unread when history capture is disabled"
+    );
+
+    let mut acknowledged = home.sessions.get_session(session.id()).unwrap();
+    assert!(acknowledged.acknowledge_agent_output_seen(&owner_user_id, agent.id()));
+    home.sessions.restore_session(acknowledged);
+    assert!(
+        !home
+            .sessions
+            .get_session(session.id())
+            .unwrap()
+            .agent_has_unread_output(&owner_user_id, agent.id()),
+        "acknowledging output seen must clear the unsequenced unread mark"
+    );
+
+    worker.terminal_mut().fan_out_output(
+        &leased.backing_session_id,
+        "worker-run",
+        Some(&leased.backing_agent_id),
+        TerminalOutputKind::ProviderOutput,
+        Some("msg-row2735-next".into()),
+        vec![leased.backing_attachment_id.clone()],
+        b"four.",
+    );
+    let (_, event) = RemoteLeaseRuntime::new(&mut worker)
+        .drain_leased_runtime_projection(&leased.id, "worker-run", false)
+        .unwrap()
+        .expect("follow-up worker output projects");
+    RemoteLeaseRuntime::new(&mut home)
+        .project_remote_runtime_projection(
+            crate::runtime::relay_peer_authority::test_projection_authority("worker-kernel"),
+            event,
+        )
+        .unwrap();
+    let follow_up_records = home
+        .terminal
+        .drain_output_records(session.id(), attachment.id());
+    assert!(follow_up_records
+        .iter()
+        .all(|record| record.sequence.is_none()));
+    assert!(
+        home.sessions
+            .get_session(session.id())
+            .unwrap()
+            .agent_has_unread_output(&owner_user_id, agent.id()),
+        "later unsequenced output must set the unread mark again"
+    );
+    assert!(
+        home.operational_history_store()
+            .load_session_events(session.id(), None)
+            .unwrap()
+            .is_empty(),
+        "disabled capture must not persist history rows"
+    );
+
+    RemoteLeaseRuntime::new(&mut worker)
+        .destroy_leased_agent(&leased.id)
+        .unwrap();
+}
+
+#[test]
+fn row2735_provider_output_fanout_refused_background_update_falls_back_to_append() {
+    let worktree = crate::test_support::TestWorktree::new("row2735-fanout-update-fallback");
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client",
+            crate::attachment::ClientCapabilityLevel::InteractiveStructured,
+        ))
+        .unwrap();
+
+    let launched = serde_json::json!({
+        "id": "toolu_bg",
+        "tool": "Bash",
+        "status": "completed",
+        "background": true,
+        "finished_at_ms": null,
+        "output": "running"
+    })
+    .to_string();
+    let launch_event = app
+        .operational_history_store()
+        .append_transcript(
+            &crate::history::SessionHistoryEntry::provider_output(
+                session.id(),
+                "run-bg",
+                Some(agent.id()),
+                TerminalOutputKind::ProviderTool,
+                Some("toolu_bg".into()),
+                launched,
+            ),
+            crate::history::HistoryEventTurnContext {
+                session_id: Some(session.id().to_string()),
+                agent_id: Some(agent.id().to_string()),
+                provider_run_id: Some("run-bg".into()),
+                prompt_id: Some("prompt-launch".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let db = rusqlite::Connection::open(app.operational_history_store().path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER row2735_fanout_refuse_update BEFORE UPDATE ON history_events \
+         BEGIN SELECT RAISE(ABORT, 'simulated refused update'); END;",
+    )
+    .unwrap();
+
+    let finished = serde_json::json!({
+        "id": "toolu_bg",
+        "tool": "Bash",
+        "status": "completed",
+        "background": true,
+        "finished_at_ms": 1793700040000_i64,
+        "output": "finished"
+    })
+    .to_string();
+    let record = crate::app::provider_output_fanout::ProviderOutputFanout::new(&app)
+        .fan_out_for_agent(
+            session.id(),
+            "run-bg",
+            Some(agent.id()),
+            TerminalOutputKind::ProviderTool,
+            Some("toolu_bg".into()),
+            vec![attachment.id().to_string()],
+            finished.as_bytes(),
+        );
+
+    db.execute_batch("DROP TRIGGER row2735_fanout_refuse_update;")
+        .unwrap();
+
+    assert_eq!(
+        record.sequence,
+        Some(launch_event.sequence + 1),
+        "when in-place UPDATE is refused, ProviderOutputFanout must fall back to appending the completion row"
+    );
+    let stored = app
+        .operational_history_store()
+        .load_session_events(session.id(), None)
+        .unwrap();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[1].sequence, launch_event.sequence + 1);
+    assert!(
+        stored[1]
+            .content
+            .as_deref()
+            .is_some_and(|content| content.contains("\"finished_at_ms\":1793700040000")),
+        "fallback appended row must hold the completion payload: {:?}",
+        stored[1].content
+    );
+}

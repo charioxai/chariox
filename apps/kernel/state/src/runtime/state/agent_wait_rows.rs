@@ -348,7 +348,7 @@ impl KernelRuntimeOwnedState {
                 source_attachment_id: None,
                 kind: TerminalOutputKind::ProviderTool,
                 merge_key: Some(key.to_owned()),
-                sequence: Some(event.sequence),
+                sequence: (event.sequence > 0).then_some(event.sequence),
                 recipient_attachment_ids: recipients.into(),
                 bytes: text.into_bytes(),
                 replaces: false,

@@ -956,8 +956,8 @@ async fn row2735_refused_history_write_does_not_skip_the_next_history_sequence()
         .to_path_buf();
     let db = rusqlite::Connection::open(&db_path).unwrap();
 
-    // Case A: refused in-place UPDATE on a late background finish must neither burn a sequence
-    // nor append a duplicate row under the newer turn.
+    // Case A: refused in-place UPDATE on a late background finish must NOT drop the completion;
+    // it logs a warning and falls back to appending as a new row with the next contiguous sequence.
     db.execute_batch(
         "CREATE TRIGGER row2735_refuse_update BEFORE UPDATE ON history_events \
          BEGIN SELECT RAISE(ABORT, 'simulated refused update'); END;",
@@ -967,16 +967,30 @@ async fn row2735_refused_history_write_does_not_skip_the_next_history_sequence()
         .await;
     db.execute_batch("DROP TRIGGER row2735_refuse_update;")
         .unwrap();
+    let bg_after_refused_update = turn.stored_events_of("toolu_bg").await;
     assert_eq!(
-        turn.stored_events_of("toolu_bg").await.len(),
-        launch_rows_before,
-        "a refused in-place update must not append a duplicate row into the newer turn"
+        bg_after_refused_update.len(),
+        launch_rows_before + 1,
+        "a refused in-place update must fall back to appending the completion row instead of dropping it"
     );
     assert_eq!(
-        turn.assert_contiguous_sequences("after refused in-place update")
-            .await,
-        max_before
+        bg_after_refused_update.last().unwrap().sequence,
+        max_before + 1,
+        "fallback append after refused in-place update must take the next contiguous sequence"
     );
+    assert!(
+        bg_after_refused_update
+            .last()
+            .unwrap()
+            .content
+            .as_deref()
+            .is_some_and(|content| content.contains("\"finished_at_ms\":1793700040000")),
+        "fallback appended row must hold the background completion payload"
+    );
+    let max_after_refused_update = turn
+        .assert_contiguous_sequences("after fallback append for refused in-place update")
+        .await;
+    assert_eq!(max_after_refused_update, max_before + 1);
 
     // Case B: disabled capture must neither reserve a sequence nor stamp a phantom sequence.
     turn.runtime
@@ -1006,8 +1020,8 @@ async fn row2735_refused_history_write_does_not_skip_the_next_history_sequence()
         .operational_history_store
         .set_capture_enabled(true);
 
-    // The very next accepted write after the refused in-place update and disabled capture
-    // must still take `max_before + 1` with zero gap.
+    // The very next accepted write after disabled capture must take
+    // `max_after_refused_update + 1` with zero gap.
     let mut after_update_refusal = lifecycle("claude_foreground_completed");
     after_update_refusal["id"] = serde_json::json!("toolu_after_update_refusal");
     turn.apply(vec![tool_chunk(&after_update_refusal)]).await;
@@ -1018,8 +1032,8 @@ async fn row2735_refused_history_write_does_not_skip_the_next_history_sequence()
         .unwrap();
     assert_eq!(
         after_update_row.sequence,
-        max_before + 1,
-        "refused in-place update and disabled capture must not skip the next sequence"
+        max_after_refused_update + 1,
+        "disabled capture must not skip the next sequence"
     );
     let max_after_update_recovery = turn
         .assert_contiguous_sequences("after recovery from refused update")
@@ -1187,4 +1201,123 @@ async fn row2735_program_change_after_background_in_place_rewrite_keeps_contiguo
             latest_bg.content
         );
     }
+}
+
+#[tokio::test]
+async fn row2735_disabled_capture_streams_local_output_without_sequence_zero_and_marks_unread() {
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.user_config.history.operational.enabled = false;
+    let turn = BackgroundTurn::start_with_config(
+        config,
+        "claude-code",
+        Submitter::Person,
+        OutputPath::Structured,
+    )
+    .await;
+    let owner_user_id = turn
+        .runtime
+        .owned
+        .session_store
+        .get_session(&turn.session)
+        .unwrap()
+        .owner_user_id()
+        .to_string();
+    let _ = turn
+        .runtime
+        .owned
+        .terminal_stream
+        .drain_output_records(&turn.session, &turn.attachment);
+    let _ = turn
+        .runtime
+        .acknowledge_agent_output_seen(&turn.session, &turn.agent, &owner_user_id)
+        .await
+        .unwrap();
+    assert!(
+        !turn
+            .runtime
+            .owned
+            .session_store
+            .get_session(&turn.session)
+            .unwrap()
+            .agent_has_unread_output(&owner_user_id, &turn.agent),
+        "agent starts read before streaming unsequenced output"
+    );
+
+    let mut collected_text = String::new();
+    let mut collected_sequences = Vec::new();
+    for piece in ["One ", "two ", "three."] {
+        turn.apply(vec![ProviderPromptChunk {
+            kind: TerminalOutputKind::ProviderOutput,
+            merge_key: Some("local-msg-row2735".into()),
+            bytes: piece.as_bytes().to_vec(),
+        }])
+        .await;
+        let records = turn
+            .runtime
+            .owned
+            .terminal_stream
+            .drain_output_records(&turn.session, &turn.attachment);
+        assert!(!records.is_empty(), "chunk {piece:?} must stream live");
+        for record in records {
+            collected_sequences.push(record.sequence);
+            collected_text.push_str(&String::from_utf8_lossy(&record.bytes));
+        }
+    }
+
+    assert_eq!(collected_text, "One two three.");
+    assert!(
+        collected_sequences.iter().all(Option::is_none),
+        "disabled capture must emit sequence None (never Some(0)); got {collected_sequences:?}"
+    );
+    assert!(
+        turn.runtime
+            .owned
+            .session_store
+            .get_session(&turn.session)
+            .unwrap()
+            .agent_has_unread_output(&owner_user_id, &turn.agent),
+        "local structured output must still set the unread mark when history capture is disabled"
+    );
+
+    let ack = turn
+        .runtime
+        .acknowledge_agent_output_seen(&turn.session, &turn.agent, &owner_user_id)
+        .await
+        .unwrap();
+    assert!(
+        ack.changed,
+        "acknowledging unsequenced unread output must report changed"
+    );
+    assert!(
+        !turn
+            .runtime
+            .owned
+            .session_store
+            .get_session(&turn.session)
+            .unwrap()
+            .agent_has_unread_output(&owner_user_id, &turn.agent),
+        "acknowledging output seen must clear the unsequenced unread mark"
+    );
+
+    turn.apply(vec![ProviderPromptChunk {
+        kind: TerminalOutputKind::ProviderOutput,
+        merge_key: Some("local-msg-row2735-next".into()),
+        bytes: b"four.".to_vec(),
+    }])
+    .await;
+    let next_records = turn
+        .runtime
+        .owned
+        .terminal_stream
+        .drain_output_records(&turn.session, &turn.attachment);
+    assert!(next_records.iter().all(|record| record.sequence.is_none()));
+    assert!(
+        turn.runtime
+            .owned
+            .session_store
+            .get_session(&turn.session)
+            .unwrap()
+            .agent_has_unread_output(&owner_user_id, &turn.agent),
+        "later unsequenced output must set the unread mark again"
+    );
 }

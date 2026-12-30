@@ -852,6 +852,16 @@ impl SessionStateStore {
             .note_agent_output_sequence(session_id, agent_id, sequence)
     }
 
+    pub fn note_agent_output(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        sequence: Option<u64>,
+    ) -> Result<RuntimeSession, DaemonError> {
+        self.service_mut()
+            .note_agent_output(session_id, agent_id, sequence)
+    }
+
     pub fn record_workflow_node_thinking_trace_for_node_run(
         &self,
         session_id: &str,
