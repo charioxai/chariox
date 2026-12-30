@@ -123,7 +123,18 @@ impl KernelRuntimeState {
         }
         // A background command is a child of this process: a new process would end it, and with
         // it the provider's notification turn. The batch just applied may hold its launch row.
-        self.flush_provider_history(provider_run_id).await?;
+        if let Err(error) = self.flush_provider_history(provider_run_id).await {
+            crate::logging::warn_with_fields(
+                "daemon.provider_output",
+                "history flush failed before mid-turn settings swap; deferring swap so the turn still settles",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "provider_run_id": provider_run_id,
+                    "error": error.to_string(),
+                }),
+            );
+            return Ok(false);
+        }
         if owned.run_has_running_background_calls(session_id, provider_run_id)? {
             return Ok(false);
         }

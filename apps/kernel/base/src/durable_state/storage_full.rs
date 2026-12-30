@@ -122,6 +122,19 @@ pub fn is_storage_full(error: &rusqlite::Error) -> bool {
     )
 }
 
+/// Whether an OS file error is out-of-space (`ENOSPC`), used by companion spool
+/// writes so they share the same `StorageFull` condition as SQLite writes.
+pub fn is_io_storage_full(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ENOSPC) {
+        return true;
+    }
+    false
+}
+
 /// Classify a failed write on the writer thread. True means the disk is full
 /// and, for a COMMIT, that the transaction did not commit.
 pub fn observe(error: &rusqlite::Error) -> bool {
@@ -162,7 +175,7 @@ pub enum DurableWriterCondition {
 }
 
 impl DurableWriterCondition {
-    fn code(self) -> u8 {
+    pub(crate) fn code(self) -> u8 {
         match self {
             Self::Writable => 0,
             Self::StorageFull => 1,
@@ -315,7 +328,7 @@ impl StorageProbe {
     }
 }
 
-fn probe_delay(attempt: u32) -> Duration {
+pub fn probe_delay(attempt: u32) -> Duration {
     PROBE_BASE_DELAY
         .saturating_mul(1_u32 << attempt.min(8))
         .min(PROBE_MAX_DELAY)

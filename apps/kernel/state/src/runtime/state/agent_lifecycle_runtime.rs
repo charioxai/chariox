@@ -867,6 +867,10 @@ impl KernelRuntimeState {
         if args.message.trim().is_empty() && args.attachments.is_empty() {
             return Err(ledger::error("message is empty"));
         }
+        let estimated_history_bytes = (args.message.len() as u64).saturating_add(512);
+        self.owned
+            .operational_history_store
+            .ensure_writable_for_message(estimated_history_bytes)?;
         let target_mode = parse_send_target_mode(&args)?;
         if let Some(key) = args.idempotency_key.as_deref() {
             if key.trim().is_empty() || key.len() > 128 {

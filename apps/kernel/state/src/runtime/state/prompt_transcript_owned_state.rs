@@ -1442,13 +1442,7 @@ impl KernelRuntimeOwnedState {
             entry.timestamp_ms = timestamp_ms;
         }
         entry.merge_key = prompt_id.map(user_prompt_history_merge_key);
-        self.append_prompt_boundary_history(
-            entry,
-            prompt_id,
-            workflow_run_id,
-            workflow_node_run_id,
-        );
-        Ok(())
+        self.append_prompt_boundary_history(entry, prompt_id, workflow_run_id, workflow_node_run_id)
     }
 
     /// A provider's own turn resumes `prompt_id`, a prompt held for its background calls: its
@@ -1473,8 +1467,7 @@ impl KernelRuntimeOwnedState {
         .with_prompt_origin(crate::session::PromptOrigin::Notification);
         entry.timestamp_ms = timestamp_ms;
         entry.merge_key = Some(crate::history::resumed_prompt_merge_key(prompt_id));
-        self.append_prompt_boundary_history(entry, Some(prompt_id), None, None);
-        Ok(())
+        self.append_prompt_boundary_history(entry, Some(prompt_id), None, None)
     }
 
     pub fn append_prompt_boundary_history(
@@ -1483,7 +1476,7 @@ impl KernelRuntimeOwnedState {
         prompt_id: Option<&str>,
         workflow_run_id: Option<&str>,
         workflow_node_run_id: Option<&str>,
-    ) {
+    ) -> Result<(), DaemonError> {
         let context = self.operational_history_context(
             &entry,
             prompt_id,
@@ -1493,7 +1486,9 @@ impl KernelRuntimeOwnedState {
         let _append_guard = self.transcript_history_append_guard();
         if let Err(error) = self.append_operational_history_entry_unlocked(&entry, context) {
             warn_operational_history_append_failed(&entry, &error);
+            return Err(error);
         }
+        Ok(())
     }
 
     pub fn record_started_user_prompt(

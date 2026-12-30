@@ -144,6 +144,18 @@ impl OperationalHistoryStore {
                 }
             })?);
         }
+        if self.has_pending_events() {
+            let pending = self.pending_events_matching(|event| {
+                event.session_id.as_deref() == Some(session_id) && event.agent_id.is_some()
+            });
+            for event in pending {
+                if let Some(agent_id) = event.agent_id {
+                    if !self.is_agent_purging(&agent_id) && !agent_ids.contains(&agent_id) {
+                        agent_ids.push(agent_id);
+                    }
+                }
+            }
+        }
         Ok(agent_ids)
     }
 
@@ -158,7 +170,7 @@ impl OperationalHistoryStore {
             return Ok(0);
         }
         let connection = self.lock_read_connection(Some(session_id))?;
-        connection
+        let mut latest = connection
             .query_row(
                 "SELECT COALESCE(MAX(sequence), 0)
                  FROM history_events
@@ -171,7 +183,16 @@ impl OperationalHistoryStore {
                 session_id: Some(session_id.to_string()),
                 operation: "read agent history revision",
                 message: error.to_string(),
-            })
+            })?;
+        if self.has_pending_events() {
+            for event in self.pending_events_matching(|e| {
+                e.session_id.as_deref() == Some(session_id)
+                    && e.agent_id.as_deref() == Some(agent_id)
+            }) {
+                latest = latest.max(event.sequence);
+            }
+        }
+        Ok(latest)
     }
 
     /// The newest prompts of an agent, oldest first. A prompt its worker put back before anything
@@ -238,7 +259,18 @@ impl OperationalHistoryStore {
                 operation: "load prompt turn start time",
                 message: error.to_string(),
             })?;
-        Ok(timestamp.and_then(|value| u64::try_from(value).ok()))
+        let mut best = timestamp.and_then(|value| u64::try_from(value).ok());
+        if self.has_pending_events() {
+            for event in self.pending_events_matching(|e| {
+                e.session_id.as_deref() == Some(session_id)
+                    && e.agent_id.as_deref() == Some(agent_id)
+                    && e.prompt_id.as_deref() == Some(prompt_id)
+                    && e.kind == super::HistoryEventKind::UserPrompt
+            }) {
+                best = Some(best.map_or(event.timestamp_ms, |prev| prev.max(event.timestamp_ms)));
+            }
+        }
+        Ok(best)
     }
 
     fn load_latest_user_prompt_events_filtered(
@@ -306,6 +338,57 @@ impl OperationalHistoryStore {
             })?;
         let mut events = read_history_events_from_rows(session_id, &mut rows)?;
         events.reverse();
+        if self.has_pending_events() {
+            let pending = self.pending_events_matching(|event| {
+                if event.session_id.as_deref() != Some(session_id)
+                    || event.agent_id.as_deref() != Some(agent_id)
+                    || event.kind != super::HistoryEventKind::UserPrompt
+                {
+                    return false;
+                }
+                if before_sequence.is_some_and(|before| event.sequence >= before) {
+                    return false;
+                }
+                let metadata_text = super::searchable_metadata(event);
+                if metadata_text.contains(STEERING_PROMPT_MERGE_KEY_PREFIX) {
+                    return false;
+                }
+                if exclude_external_observed {
+                    let entry = event.to_session_history_entry();
+                    if !history_user_prompt_counts_as_chariox_owned(entry.as_ref(), &metadata_text)
+                    {
+                        return false;
+                    }
+                }
+                true
+            });
+            if !pending.is_empty() {
+                let mut merged = super::pending_spool::merge_events_asc(events, pending);
+                let mut latest_start_seq: std::collections::HashMap<String, u64> =
+                    std::collections::HashMap::new();
+                for event in &merged {
+                    if let Some(key) = super::history_event_merge_key(event)
+                        .filter(|key| key.starts_with(STARTED_PROMPT_MERGE_KEY_PREFIX))
+                    {
+                        latest_start_seq
+                            .entry(key.to_string())
+                            .and_modify(|seq| *seq = (*seq).max(event.sequence))
+                            .or_insert(event.sequence);
+                    }
+                }
+                merged.retain(|event| {
+                    super::history_event_merge_key(event)
+                        .filter(|key| key.starts_with(STARTED_PROMPT_MERGE_KEY_PREFIX))
+                        .is_none_or(|key| latest_start_seq.get(key) == Some(&event.sequence))
+                });
+                let max_items = limit.max(1);
+                if merged.len() > max_items {
+                    let drop_count = merged.len() - max_items;
+                    merged.drain(..drop_count);
+                }
+                events = merged;
+            }
+        }
         Ok(events)
     }
 
@@ -326,7 +409,8 @@ impl OperationalHistoryStore {
         }) else {
             return Ok(false);
         };
-        self.lock_read_connection(Some(session_id))?
+        let in_db = self
+            .lock_read_connection(Some(session_id))?
             .query_row(
                 "SELECT EXISTS (
                    SELECT 1 FROM history_events
@@ -340,7 +424,17 @@ impl OperationalHistoryStore {
                 session_id: Some(session_id.to_string()),
                 operation: "read whether a prompt started again",
                 message: error.to_string(),
-            })
+            })?;
+        if in_db {
+            return Ok(true);
+        }
+        Ok(self.any_pending_event_matching(|candidate| {
+            candidate.session_id.as_deref() == Some(session_id)
+                && candidate.agent_id.as_deref() == Some(agent_id)
+                && candidate.kind == super::HistoryEventKind::UserPrompt
+                && candidate.sequence > event.sequence
+                && super::history_event_merge_key(candidate) == Some(merge_key)
+        }))
     }
 
     pub fn load_agent_notice_events_before(
@@ -383,6 +477,22 @@ impl OperationalHistoryStore {
             })?;
         let mut events = read_history_events_from_rows(session_id, &mut rows)?;
         events.reverse();
+        if self.has_pending_events() {
+            let pending = self.pending_events_matching(|event| {
+                event.session_id.as_deref() == Some(session_id)
+                    && event.agent_id.as_deref() == Some(agent_id)
+                    && event.kind == super::HistoryEventKind::Notice
+                    && before_sequence.is_none_or(|before| event.sequence < before)
+            });
+            if !pending.is_empty() {
+                events = super::pending_spool::merge_events_asc(events, pending);
+                let max_items = limit.max(1);
+                if events.len() > max_items {
+                    let drop_count = events.len() - max_items;
+                    events.drain(..drop_count);
+                }
+            }
+        }
         Ok(events)
     }
 
@@ -418,6 +528,21 @@ impl OperationalHistoryStore {
             })?;
         let mut events = read_history_events_from_rows(session_id, &mut rows)?;
         events.reverse();
+        if self.has_pending_events() {
+            let pending = self.pending_events_matching(|event| {
+                event.session_id.as_deref() == Some(session_id)
+                    && event.agent_id.is_none()
+                    && event.kind == super::HistoryEventKind::Notice
+            });
+            if !pending.is_empty() {
+                events = super::pending_spool::merge_events_asc(events, pending);
+                let max_items = limit.max(1);
+                if events.len() > max_items {
+                    let drop_count = events.len() - max_items;
+                    events.drain(..drop_count);
+                }
+            }
+        }
         Ok(events)
     }
 
@@ -451,9 +576,24 @@ impl OperationalHistoryStore {
                 operation: "load latest provider output history event",
                 message: error.to_string(),
             })?;
-        Ok(read_history_events_from_rows(session_id, &mut rows)?
+        let mut latest = read_history_events_from_rows(session_id, &mut rows)?
             .into_iter()
-            .next())
+            .next();
+        if self.has_pending_events() {
+            for event in self.pending_events_matching(|e| {
+                e.session_id.as_deref() == Some(session_id)
+                    && e.agent_id.as_deref() == Some(agent_id)
+                    && e.kind == super::HistoryEventKind::ProviderOutput
+            }) {
+                if latest
+                    .as_ref()
+                    .is_none_or(|current| event.sequence >= current.sequence)
+                {
+                    latest = Some(event);
+                }
+            }
+        }
+        Ok(latest)
     }
 
     pub fn provider_session_answered_agent(
@@ -467,7 +607,7 @@ impl OperationalHistoryStore {
             return Ok(false);
         }
         let connection = self.lock_read_connection(Some(session_id))?;
-        connection
+        let answered_in_db = connection
             .query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM history_answered_provider_sessions
@@ -480,7 +620,16 @@ impl OperationalHistoryStore {
                 session_id: Some(session_id.to_string()),
                 operation: "check provider session history",
                 message: error.to_string(),
-            })
+            })?;
+        if answered_in_db {
+            return Ok(true);
+        }
+        Ok(self.any_pending_event_matching(|event| {
+            event.session_id.as_deref() == Some(session_id)
+                && event.agent_id.as_deref() == Some(agent_id)
+                && event.kind == super::HistoryEventKind::ProviderOutput
+                && event.provider_session_id.as_deref() == Some(provider_session_id)
+        }))
     }
 
     /// The latest sequence where `provider_session_id` answered `agent_id` in
@@ -498,7 +647,7 @@ impl OperationalHistoryStore {
             return Ok(None);
         }
         let connection = self.lock_read_connection(Some(session_id))?;
-        connection
+        let mut latest = connection
             .query_row(
                 "SELECT sequence
                  FROM history_events
@@ -520,7 +669,22 @@ impl OperationalHistoryStore {
                 session_id: Some(session_id.to_string()),
                 operation: "load latest provider session output sequence",
                 message: error.to_string(),
-            })
+            })?;
+        if self.has_pending_events() {
+            for event in self.pending_events_matching(|e| {
+                e.session_id.as_deref() == Some(session_id)
+                    && e.agent_id.as_deref() == Some(agent_id)
+                    && e.kind == super::HistoryEventKind::ProviderOutput
+                    && (e.provider_session_id.as_deref() == Some(provider_session_id)
+                        || e.metadata
+                            .get("external_provider_session_id")
+                            .and_then(serde_json::Value::as_str)
+                            == Some(provider_session_id))
+            }) {
+                latest = Some(latest.map_or(event.sequence, |prev| prev.max(event.sequence)));
+            }
+        }
+        Ok(latest)
     }
 
     pub fn load_session_events_for_agent_sequence_range(
@@ -564,9 +728,18 @@ impl OperationalHistoryStore {
                 operation: "load operational history range events",
                 message: error.to_string(),
             })?;
-        let events = read_history_events_from_rows(session_id, &mut rows)?;
+        let mut events = read_history_events_from_rows(session_id, &mut rows)?;
         #[cfg(any(test, feature = "test-support"))]
         self.range_cache.count_decoded(events.len());
+        if self.has_pending_events() {
+            let pending = self.pending_events_matching(|event| {
+                event.session_id.as_deref() == Some(session_id)
+                    && event.agent_id.as_deref() == Some(agent_id)
+                    && event.sequence >= sequence_start
+                    && event.sequence <= sequence_end
+            });
+            events = super::pending_spool::merge_events_asc(events, pending);
+        }
         Ok(events)
     }
 
@@ -660,7 +833,17 @@ impl OperationalHistoryStore {
         drop(rows);
         drop(statement);
         drop(connection);
-        Ok(self.range_cache.put(key, cached, found))
+        let mut events = self.range_cache.put(key, cached, found);
+        if self.has_pending_events() {
+            let pending = self.pending_events_matching(|event| {
+                event.session_id.as_deref() == Some(session_id)
+                    && event.agent_id.as_deref() == Some(agent_id)
+                    && event.sequence >= sequence_start
+                    && event.sequence <= sequence_end
+            });
+            events = super::pending_spool::merge_events_asc(events, pending);
+        }
+        Ok(events)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -717,6 +900,53 @@ impl OperationalHistoryStore {
             .map_err(read_error)?;
         let mut events = read_history_events_from_rows(session_id, &mut rows)?;
         events.reverse();
+        if self.has_pending_events() {
+            let pending_settlement = self
+                .pending_events_matching(|event| {
+                    event.session_id.as_deref() == Some(session_id)
+                        && event.agent_id.as_deref() == Some(agent_id)
+                        && event.kind == super::HistoryEventKind::ProviderStatus
+                        && event.prompt_id.is_some()
+                        && prompt_id.is_none_or(|id| event.prompt_id.as_deref() == Some(id))
+                        && event
+                            .metadata
+                            .contains_key(super::PROMPT_SETTLED_AT_MS_METADATA_KEY)
+                        && event
+                            .metadata
+                            .get(super::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+                            .and_then(serde_json::Value::as_str)
+                            == Some("completed")
+                })
+                .into_iter()
+                .max_by_key(|event| event.sequence);
+            let db_settlement = self.load_settlement_event(session_id, agent_id, prompt_id)?;
+            let best_completed = match (
+                db_settlement.filter(|e| {
+                    e.metadata
+                        .get(super::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+                        .and_then(serde_json::Value::as_str)
+                        == Some("completed")
+                }),
+                pending_settlement,
+            ) {
+                (Some(a), Some(b)) => Some(if b.sequence >= a.sequence { b } else { a }),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(completed) = best_completed {
+                if let Some(completed_prompt_id) = completed.prompt_id.as_deref() {
+                    let mut db_out =
+                        self.prompt_output(session_id, agent_id, completed_prompt_id)?;
+                    db_out.retain(|e| e.sequence < completed.sequence);
+                    if db_out.len() > 128 {
+                        let skip = db_out.len() - 128;
+                        db_out.drain(..skip);
+                    }
+                    events = db_out;
+                }
+            }
+        }
         Ok(events)
     }
 
@@ -749,6 +979,21 @@ impl OperationalHistoryStore {
             .map_err(read_error)?;
         let mut events = read_history_events_from_rows(session_id, &mut rows)?;
         events.reverse();
+        if self.has_pending_events() {
+            let pending = self.pending_events_matching(|event| {
+                event.session_id.as_deref() == Some(session_id)
+                    && event.agent_id.as_deref() == Some(agent_id)
+                    && event.prompt_id.as_deref() == Some(prompt_id)
+                    && event.kind == super::HistoryEventKind::ProviderOutput
+            });
+            if !pending.is_empty() {
+                events = super::pending_spool::merge_events_asc(events, pending);
+                if events.len() > 128 {
+                    let skip = events.len() - 128;
+                    events.drain(..skip);
+                }
+            }
+        }
         Ok(events)
     }
 
@@ -764,6 +1009,52 @@ impl OperationalHistoryStore {
         self.delay_read_if_configured();
         if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
             return Ok(Vec::new());
+        }
+        if self.has_pending_events() {
+            let all = self.load_session_events(session_id, Some(agent_id))?;
+            let own = format!("prompt:{prompt_id}");
+            let resumed = super::resumed_prompt_merge_key(prompt_id);
+            let boundaries: Vec<u64> = all
+                .iter()
+                .filter(|event| {
+                    event.kind == super::HistoryEventKind::UserPrompt
+                        && super::history_event_merge_key(event)
+                            .is_some_and(|key| key == own || key == resumed)
+                })
+                .map(|event| event.sequence)
+                .collect();
+            let mut events = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for first in boundaries {
+                let past = all
+                    .iter()
+                    .find(|event| {
+                        event.sequence > first
+                            && event.kind == super::HistoryEventKind::UserPrompt
+                            && !super::history_event_merge_key(event).is_some_and(|key| {
+                                key.starts_with(STEERING_PROMPT_MERGE_KEY_PREFIX)
+                            })
+                            && !event
+                                .to_session_history_entry()
+                                .is_some_and(|entry| entry.is_external_recovery_envelope())
+                    })
+                    .map_or(u64::MAX, |event| event.sequence);
+                for event in &all {
+                    if event.prompt_id.as_deref() == Some(prompt_id)
+                        && event.sequence >= first
+                        && event.sequence < past
+                        && matches!(
+                            event.kind,
+                            super::HistoryEventKind::UserPrompt
+                                | super::HistoryEventKind::ProviderOutput
+                        )
+                        && seen.insert(event.event_id.clone())
+                    {
+                        events.push(event.clone());
+                    }
+                }
+            }
+            return Ok(events);
         }
         let connection = self.lock_read_connection(Some(session_id))?;
         let read_error = |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
@@ -903,9 +1194,42 @@ impl OperationalHistoryStore {
                 correction,
             ])
             .map_err(read_error)?;
-        Ok(read_history_events_from_rows(session_id, &mut rows)?
+        let mut latest = read_history_events_from_rows(session_id, &mut rows)?
             .into_iter()
-            .next())
+            .next();
+        if self.has_pending_events() {
+            for event in self.pending_events_matching(|event| {
+                if event.session_id.as_deref() != Some(session_id)
+                    || event.agent_id.as_deref() != Some(agent_id)
+                    || event.sequence <= after_sequence
+                    || event.kind != super::HistoryEventKind::ProviderStatus
+                    || !event
+                        .metadata
+                        .contains_key(super::PROMPT_SETTLED_AT_MS_METADATA_KEY)
+                {
+                    return false;
+                }
+                let Some(event_prompt_id) = event.prompt_id.as_deref() else {
+                    return false;
+                };
+                event_prompt_id == correction
+                    || numbered.iter().any(|prefix| {
+                        event_prompt_id
+                            .strip_prefix(prefix.as_str())
+                            .is_some_and(|rest| {
+                                !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                            })
+                    })
+            }) {
+                if latest
+                    .as_ref()
+                    .is_none_or(|current| event.sequence >= current.sequence)
+                {
+                    latest = Some(event);
+                }
+            }
+        }
+        Ok(latest)
     }
 
     pub fn load_latest_agent_settlement_event(
@@ -990,9 +1314,28 @@ impl OperationalHistoryStore {
                 operation: "load prompt settlement history event",
                 message: error.to_string(),
             })?;
-        Ok(read_history_events_from_rows(session_id, &mut rows)?
+        let mut latest = read_history_events_from_rows(session_id, &mut rows)?
             .into_iter()
-            .next())
+            .next();
+        if self.has_pending_events() {
+            for event in self.pending_events_matching(|event| {
+                event.session_id.as_deref() == Some(session_id)
+                    && event.agent_id.as_deref() == Some(agent_id)
+                    && prompt_id.is_none_or(|id| event.prompt_id.as_deref() == Some(id))
+                    && event.kind == super::HistoryEventKind::ProviderStatus
+                    && event
+                        .metadata
+                        .contains_key(super::PROMPT_SETTLED_AT_MS_METADATA_KEY)
+            }) {
+                if latest
+                    .as_ref()
+                    .is_none_or(|current| event.sequence >= current.sequence)
+                {
+                    latest = Some(event);
+                }
+            }
+        }
+        Ok(latest)
     }
 
     pub fn load_session_events(
@@ -1034,9 +1377,20 @@ impl OperationalHistoryStore {
             operation: "load operational history events",
             message: error.to_string(),
         })?;
-        let events = read_history_events_from_rows(session_id, &mut rows)?;
+        let mut events = read_history_events_from_rows(session_id, &mut rows)?;
         #[cfg(any(test, feature = "test-support"))]
         self.range_cache.count_decoded(events.len());
+        if self.has_pending_events() {
+            let pending = self.pending_events_matching(|event| {
+                event.session_id.as_deref() == Some(session_id)
+                    && agent_id.is_none_or(|id| event.agent_id.as_deref() == Some(id))
+                    && event
+                        .agent_id
+                        .as_deref()
+                        .is_none_or(|id| !self.is_agent_purging(id))
+            });
+            events = super::pending_spool::merge_events_asc(events, pending);
+        }
         Ok(events)
     }
 
@@ -1109,28 +1463,56 @@ impl OperationalHistoryStore {
         }
         .map_err(failed("load newest operational history events"))?;
         let (mut events, mut bytes) = (Vec::new(), 0);
-        while let Some(row) = rows
-            .next()
-            .map_err(failed("read operational history event"))?
-        {
-            if bytes >= max_bytes {
-                return Ok((events.into_iter().rev().collect(), true));
+        let mut seen = std::collections::HashSet::new();
+        let mut has_older = false;
+        if self.has_pending_events() {
+            let mut pending = self.pending_events_matching(|event| {
+                event.session_id.as_deref() == Some(session_id)
+                    && event.agent_id.as_deref() == Some(agent_id)
+                    && after_sequence.is_none_or(|after| event.sequence > after)
+            });
+            pending.sort_by_key(|a| std::cmp::Reverse(a.sequence));
+            for event in pending {
+                if bytes >= max_bytes {
+                    has_older = true;
+                    break;
+                }
+                let encoded_len = serde_json::to_string(&event)
+                    .map(|json| json.len())
+                    .unwrap_or(0);
+                bytes += encoded_len;
+                if seen.insert(event.event_id.clone()) {
+                    events.push(event);
+                }
             }
-            let event_json = row
-                .get::<_, String>(0)
-                .map_err(failed("read operational history event"))?;
-            bytes += event_json.len();
-            events.push(
-                serde_json::from_str::<HistoryEvent>(&event_json).map_err(|error| {
+        }
+        if !has_older {
+            while let Some(row) = rows
+                .next()
+                .map_err(failed("read operational history event"))?
+            {
+                if bytes >= max_bytes {
+                    has_older = true;
+                    break;
+                }
+                let event_json = row
+                    .get::<_, String>(0)
+                    .map_err(failed("read operational history event"))?;
+                let event = serde_json::from_str::<HistoryEvent>(&event_json).map_err(|error| {
                     DaemonError::SessionHistoryFailed {
                         session_id: Some(session_id.to_string()),
                         operation: "decode operational history event",
                         message: error.to_string(),
                     }
-                })?,
-            );
+                })?;
+                if seen.is_empty() || seen.insert(event.event_id.clone()) {
+                    bytes += event_json.len();
+                    events.push(event);
+                }
+            }
         }
-        Ok((events.into_iter().rev().collect(), false))
+        events.sort_by_key(|event| event.sequence);
+        Ok((events, has_older))
     }
 
     /// The tool rows one provider run wrote, oldest first.
@@ -1162,7 +1544,7 @@ impl OperationalHistoryStore {
             return Ok(false);
         }
         let connection = self.lock_read_connection(Some(session_id))?;
-        connection
+        let in_db: bool = connection
             .query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM history_events
@@ -1183,7 +1565,27 @@ impl OperationalHistoryStore {
                 session_id: Some(session_id.to_owned()),
                 operation: "read foreground command restart outcome",
                 message: error.to_string(),
-            })
+            })?;
+        if in_db {
+            return Ok(true);
+        }
+        Ok(self.any_pending_event_matching(|event| {
+            event.session_id.as_deref() == Some(session_id)
+                && event.agent_id.as_deref() == Some(agent_id)
+                && event.prompt_id.as_deref() == Some(prompt_id)
+                && event.kind == super::HistoryEventKind::ProviderTool
+                && event
+                    .content
+                    .as_deref()
+                    .and_then(|content| serde_json::from_str::<serde_json::Value>(content).ok())
+                    .and_then(|val| {
+                        val.get("error")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .as_deref()
+                    == Some(crate::app::FOREGROUND_COMMAND_RESTART_REASON)
+        }))
     }
 
     fn load_provider_tool_entries(
@@ -1216,7 +1618,17 @@ impl OperationalHistoryStore {
                 operation: "load provider run tools",
                 message: error.to_string(),
             })?;
-        Ok(read_history_events_from_rows(session_id, &mut rows)?
+        let mut events = read_history_events_from_rows(session_id, &mut rows)?;
+        if self.has_pending_events() {
+            let pending = self.pending_events_matching(|event| {
+                event.session_id.as_deref() == Some(session_id)
+                    && event.provider_run_id.as_deref() == Some(provider_run_id)
+                    && event.kind == super::HistoryEventKind::ProviderTool
+                    && prompt_id.is_none_or(|id| event.prompt_id.as_deref() == Some(id))
+            });
+            events = super::pending_spool::merge_events_asc(events, pending);
+        }
+        Ok(events
             .into_iter()
             .filter_map(|event| event.to_session_history_entry())
             .collect())
@@ -1274,7 +1686,7 @@ impl OperationalHistoryStore {
             return Ok(None);
         }
         let connection = self.lock_read_connection(Some(session_id))?;
-        connection
+        let from_db = connection
             .query_row(
                 "SELECT prompt_id FROM history_events
                  WHERE session_id = ?1 AND provider_run_id = ?2 AND kind = 'provider_tool'
@@ -1289,7 +1701,20 @@ impl OperationalHistoryStore {
                 session_id: Some(session_id.to_string()),
                 operation: "load the first prompt of a provider tool",
                 message: error.to_string(),
+            })?;
+        if from_db.is_some() || !self.has_pending_events() {
+            return Ok(from_db);
+        }
+        Ok(self
+            .pending_events_matching(|event| {
+                event.session_id.as_deref() == Some(session_id)
+                    && event.provider_run_id.as_deref() == Some(provider_run_id)
+                    && event.kind == super::HistoryEventKind::ProviderTool
+                    && super::history_event_merge_key(event) == Some(merge_key)
             })
+            .into_iter()
+            .min_by_key(|event| event.sequence)
+            .and_then(|event| event.prompt_id))
     }
 
     /// The newest transcript row of `agent_id` whose merge key starts with `prefix`.
@@ -1317,7 +1742,7 @@ impl OperationalHistoryStore {
                 operation: "load the newest row of a merge key prefix",
                 message: error.to_string(),
             })?;
-        found
+        let mut latest = found
             .map(|json| {
                 serde_json::from_str::<HistoryEvent>(&json).map_err(|error| {
                     DaemonError::SessionHistoryFailed {
@@ -1327,7 +1752,23 @@ impl OperationalHistoryStore {
                     }
                 })
             })
-            .transpose()
+            .transpose()?;
+        if self.has_pending_events() {
+            for event in self.pending_events_matching(|event| {
+                event.session_id.as_deref() == Some(session_id)
+                    && event.agent_id.as_deref() == Some(agent_id)
+                    && super::history_event_merge_key(event)
+                        .is_some_and(|key| key.starts_with(prefix))
+            }) {
+                if latest
+                    .as_ref()
+                    .is_none_or(|current| event.sequence >= current.sequence)
+                {
+                    latest = Some(event);
+                }
+            }
+        }
+        Ok(latest)
     }
 
     /// The provider runs, with their agents, that wrote a tool row which may
@@ -1352,7 +1793,7 @@ impl OperationalHistoryStore {
                 operation: "prepare background provider tool run lookup",
                 message: error.to_string(),
             })?;
-        let rows = statement
+        let mut rows = statement
             .query_map(params![session_id], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
@@ -1362,6 +1803,25 @@ impl OperationalHistoryStore {
                 operation: "load background provider tool runs",
                 message: error.to_string(),
             })?;
+        if self.has_pending_events() {
+            for event in self.pending_events_matching(|event| {
+                event.session_id.as_deref() == Some(session_id)
+                    && event.kind == super::HistoryEventKind::ProviderTool
+                    && event.provider_run_id.is_some()
+                    && event.agent_id.is_some()
+                    && event
+                        .content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("background"))
+            }) {
+                if let (Some(run_id), Some(agent_id)) = (event.provider_run_id, event.agent_id) {
+                    let pair = (run_id, agent_id);
+                    if !rows.contains(&pair) {
+                        rows.push(pair);
+                    }
+                }
+            }
+        }
         Ok(rows)
     }
 
@@ -1390,6 +1850,55 @@ impl OperationalHistoryStore {
         self.delay_read_if_configured();
         if self.is_session_purging(session_id) || self.is_agent_purging(agent_id) {
             return Ok(Vec::new());
+        }
+        if self.has_pending_events() {
+            let all = self.load_session_events(session_id, Some(agent_id))?;
+            let own = format!("prompt:{prompt_id}");
+            let steered = super::steering_prompt_merge_key(prompt_id);
+            let resumed = super::resumed_prompt_merge_key(prompt_id);
+            let mut first: Option<u64> = None;
+            let mut last: Option<u64> = None;
+            for event in &all {
+                if event.kind == super::HistoryEventKind::UserPrompt
+                    && super::history_event_merge_key(event)
+                        .is_some_and(|k| k == own || k == steered || k == resumed)
+                {
+                    first = Some(first.map_or(event.sequence, |prev| prev.min(event.sequence)));
+                    last = Some(last.map_or(event.sequence, |prev| prev.max(event.sequence)));
+                }
+            }
+            let (Some(first), Some(last)) = (first, last) else {
+                return Ok(Vec::new());
+            };
+            let mut entries = Vec::new();
+            let mut start_is_external = None;
+            for event in &all {
+                if event.sequence < first {
+                    continue;
+                }
+                let Some(entry) = event
+                    .to_session_history_entry()
+                    .filter(|entry| !entry.is_external_provider_observed_state_signal())
+                else {
+                    continue;
+                };
+                if start_is_external.is_none() && event.sequence == first {
+                    start_is_external = Some(entry.is_external_provider_observed());
+                }
+                let next_prompt = entry.kind == SessionHistoryEntryKind::UserPrompt
+                    && !entry.is_external_recovery_envelope()
+                    && !entry
+                        .merge_key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with(STEERING_PROMPT_MERGE_KEY_PREFIX))
+                    && (start_is_external.unwrap_or(false)
+                        || !entry.is_external_provider_observed());
+                if next_prompt && event.sequence > last {
+                    break;
+                }
+                entries.push(entry);
+            }
+            return Ok(entries);
         }
         let read_error = |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
             session_id: Some(session_id.to_string()),
@@ -1725,12 +2234,46 @@ impl OperationalHistoryStore {
                 });
             }
         }
+        if self.has_pending_events() {
+            for event in self.pending_events_matching(|event| {
+                event.session_id.as_deref() == Some(session_id)
+                    && event.agent_id.as_deref() == Some(agent_id)
+                    && event.kind == super::HistoryEventKind::UserPrompt
+            }) {
+                let metadata_text = super::searchable_metadata(&event);
+                let history_entry = event.to_session_history_entry();
+                if !history_user_prompt_counts_as_chariox_owned(
+                    history_entry.as_ref(),
+                    &metadata_text,
+                ) {
+                    continue;
+                }
+                if let Some(text) = event.content {
+                    let attachment_paths = history_entry
+                        .iter()
+                        .flat_map(|entry| &entry.attachments)
+                        .filter_map(|attachment| attachment.local_path())
+                        .collect();
+                    let candidate = CharioxOwnedPrompt {
+                        text,
+                        attachment_paths,
+                    };
+                    if !prompts.contains(&candidate) {
+                        prompts.push(candidate);
+                    }
+                }
+            }
+        }
         Ok(prompts)
     }
 
     pub fn has_session_events(&self, session_id: &str) -> Result<bool, DaemonError> {
         if self.is_session_purging(session_id) {
             return Ok(false);
+        }
+        if self.any_pending_event_matching(|event| event.session_id.as_deref() == Some(session_id))
+        {
+            return Ok(true);
         }
         let connection = self.lock_read_connection(Some(session_id))?;
         connection

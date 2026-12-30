@@ -157,6 +157,10 @@ pub enum DaemonError {
         crate::durable_state::storage_full::client_message(volume.as_deref())
     )]
     StorageFull { volume: Option<String> },
+    /// Operational history could not save (e.g. pending spool reached its cap while locked).
+    /// `Display` is the one plain sentence shown to every sender while keeping their text.
+    #[error("{}", crate::history::pending_spool::HISTORY_BUSY_REFUSAL_MESSAGE)]
+    HistoryWriteUnavailable { detail: String },
     #[error("the worker rejected the prompt before admission ({reason:?})")]
     RemotePromptRejected {
         reason: crate::transport::relay_peer::LeasedPromptRejection,

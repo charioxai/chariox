@@ -404,6 +404,9 @@ impl KernelRuntimeOwnedState {
         } else {
             prompt.with_id(self.session_store.reserve_prompt_id())
         };
+        let estimated_history_bytes = (prepared.prompt.prompt().len() as u64).saturating_add(512);
+        self.operational_history_store
+            .ensure_writable_for_message(estimated_history_bytes)?;
         let sudo_deferred = self.sudo_work_defers(&session, &target_agent_id, prompt.id());
         let _admission = self.begin_managed_activity_admission()?;
         let outcome = self
@@ -428,12 +431,29 @@ impl KernelRuntimeOwnedState {
         self.mirror_prompt_owner_agent_state(&session_id, &outcome_agent_id)?;
         let remote_dispatch = match &outcome {
             crate::session::PromptSubmissionOutcome::Started { prompt } => {
-                self.append_started_user_prompt_history(
+                if let Err(error) = self.append_started_user_prompt_history(
                     &session_id,
                     prompt.source_attachment_id(),
                     prompt,
                     prompt_sent_at_ms,
-                )?;
+                ) {
+                    if let Ok(current) = self.session_store.get_session(&session_id) {
+                        let _ = self.prompt_state_owner.fail_active_prompt_if_matches(
+                            &current,
+                            &outcome_agent_id,
+                            Some(prompt.id()),
+                        );
+                        let _ =
+                            self.mirror_prompt_owner_agent_state(&session_id, &outcome_agent_id);
+                    }
+                    return Err(match error {
+                        DaemonError::StorageFull { .. }
+                        | DaemonError::HistoryWriteUnavailable { .. } => error,
+                        other => DaemonError::HistoryWriteUnavailable {
+                            detail: other.to_string(),
+                        },
+                    });
+                }
                 Some(crate::app::KernelRemotePromptDispatch {
                     session_id: session_id.clone(),
                     agent_id: target_agent_id.clone(),

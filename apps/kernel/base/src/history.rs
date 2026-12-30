@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -29,6 +29,7 @@ mod operational_query;
 mod operational_retention;
 mod operational_session;
 mod operational_usage;
+pub mod pending_spool;
 pub mod public_history;
 mod range_cache;
 mod remote_lease_context;
@@ -67,11 +68,7 @@ const OPERATIONAL_HISTORY_WAL_CHECK_INTERVAL_BYTES: u64 = 1024 * 1024;
 const OPERATIONAL_HISTORY_READ_CONNECTIONS: usize = 4;
 const OPERATIONAL_HISTORY_WRITE_QUEUE_LIMIT: usize = 4096;
 const OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT: usize = 256;
-/// How long a write that finds the file busy is started again. One attempt waits up to the
-/// connection's 5 s, so its caller waits at most about 15 s.
-const OPERATIONAL_HISTORY_BUSY_RETRY: Duration = Duration::from_secs(10);
-/// Keeps an attempt that fails without waiting from turning into a busy loop.
-const OPERATIONAL_HISTORY_BUSY_PAUSE: Duration = Duration::from_millis(20);
+pub use pending_spool::OPERATIONAL_HISTORY_DIRECT_WRITE_WAIT;
 
 /// The prefix of the row a prompt's own start writes.
 pub const STARTED_PROMPT_MERGE_KEY_PREFIX: &str = "prompt:";
@@ -692,22 +689,42 @@ fn history_event_id(sequence: u64, timestamp_ms: u64) -> String {
 }
 
 #[derive(Debug)]
-struct OperationalHistoryWriteRecord {
-    event: HistoryEvent,
-    event_json: String,
-    metadata_text: String,
-    merge_key: Option<String>,
+pub(crate) struct OperationalHistoryWriteRecord {
+    pub(crate) event: HistoryEvent,
+    pub(crate) event_json: String,
+    pub(crate) metadata_text: String,
+    pub(crate) merge_key: Option<String>,
+}
+
+#[derive(Debug)]
+enum OperationalHistoryWriteError {
+    StorageFull {
+        volume: Option<String>,
+        detail: String,
+    },
+    BusyCapReached {
+        detail: String,
+    },
+    Other(String),
 }
 
 #[derive(Debug)]
 struct OperationalHistoryWriteRequest {
     records: Vec<OperationalHistoryWriteRecord>,
-    response: mpsc::Sender<Result<(), String>>,
+    response: mpsc::Sender<Result<(), OperationalHistoryWriteError>>,
+}
+
+#[derive(Debug)]
+enum OperationalHistoryWriteCommand {
+    Append(OperationalHistoryWriteRequest),
+    CompactPurged,
+    #[cfg(any(test, feature = "test-support"))]
+    DrainNow(mpsc::Sender<bool>),
 }
 
 #[derive(Debug)]
 struct OperationalHistoryWriter {
-    sender: Mutex<Option<SyncSender<OperationalHistoryWriteRequest>>>,
+    sender: Mutex<Option<SyncSender<OperationalHistoryWriteCommand>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     health: Arc<OperationalHistoryWriterHealth>,
 }
@@ -717,8 +734,28 @@ struct OperationalHistoryWriterHealth {
     committed_batches: AtomicU64,
     committed_records: AtomicU64,
     max_batch_records: AtomicU64,
+    storage_full_since_ms: AtomicU64,
+    announced: AtomicU8,
     /// The store closes: a busy file is not tried again.
     closing: AtomicBool,
+}
+
+impl OperationalHistoryWriterHealth {
+    fn condition(&self) -> crate::durable_state::storage_full::DurableWriterCondition {
+        if self.storage_full_since_ms.load(Ordering::Acquire) != 0 {
+            crate::durable_state::storage_full::DurableWriterCondition::StorageFull
+        } else {
+            crate::durable_state::storage_full::DurableWriterCondition::Writable
+        }
+    }
+
+    fn take_condition_change(
+        &self,
+    ) -> Option<crate::durable_state::storage_full::DurableWriterCondition> {
+        let current = self.condition();
+        let previous = self.announced.swap(current.code(), Ordering::AcqRel);
+        (previous != current.code()).then_some(current)
+    }
 }
 
 #[cfg(test)]
@@ -774,6 +811,19 @@ struct PurgingSessionMask {
     agents: std::collections::BTreeSet<String>,
 }
 
+impl PurgingSessionMask {
+    fn matches_event(&self, event: &HistoryEvent) -> bool {
+        event
+            .session_id
+            .as_deref()
+            .is_some_and(|session_id| self.sessions.contains(session_id))
+            || event
+                .agent_id
+                .as_deref()
+                .is_some_and(|agent_id| self.agents.contains(agent_id))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OperationalHistoryStore {
     path: PathBuf,
@@ -794,6 +844,7 @@ pub struct OperationalHistoryStore {
     /// Number of concurrent `append_many` writers waiting to enqueue or commit.
     /// Background Room purge yields whenever this is non-zero so writers go first.
     waiting_appends: Arc<std::sync::atomic::AtomicUsize>,
+    pending_overlay: Arc<pending_spool::PendingHistoryOverlay>,
     checkpoint_in_progress: Arc<AtomicBool>,
     appended_bytes_since_wal_check: Arc<AtomicU64>,
     read_delay_ms: u64,
@@ -833,6 +884,17 @@ impl OperationalHistoryStore {
     }
 
     pub fn open_with_read_delay(path: PathBuf, read_delay_ms: u64) -> Result<Self, DaemonError> {
+        Self::open_with_read_delay_and_purging(path, read_delay_ms, &[])
+    }
+
+    /// Opens the operational history store after hydrating `initial_purging` into the shared
+    /// `PurgingSessionMask` BEFORE recovering or draining `<db_path>-pending`, so a Room deleted
+    /// right before a crash can never have its spooled rows written back on restart.
+    pub fn open_with_read_delay_and_purging(
+        path: PathBuf,
+        read_delay_ms: u64,
+        initial_purging: &[(String, Vec<String>)],
+    ) -> Result<Self, DaemonError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| DaemonError::SessionHistoryFailed {
                 session_id: None,
@@ -871,7 +933,7 @@ impl OperationalHistoryStore {
         compaction_boundary::migrate(&connection)?;
         model_usage::migrate(&connection)?;
         remote_lease_context::migrate(&connection)?;
-        let max_sequence: u64 = connection
+        let db_max_sequence: u64 = connection
             .query_row(
                 "SELECT COALESCE(MAX(sequence), 0) FROM history_events",
                 [],
@@ -879,6 +941,28 @@ impl OperationalHistoryStore {
             )
             .map(|value| value.max(0) as u64)
             .map_err(|error| operational_history_error("load max sequence", error))?;
+        let mut initial_mask = PurgingSessionMask::default();
+        for (session_id, agent_ids) in initial_purging {
+            initial_mask.sessions.insert(session_id.clone());
+            for agent_id in agent_ids {
+                initial_mask.agents.insert(agent_id.clone());
+            }
+        }
+        let recovered =
+            pending_spool::recover_pending_spool(&path, |event| initial_mask.matches_event(event))?;
+        let max_sequence = db_max_sequence.max(recovered.max_sequence);
+        let pending_overlay = Arc::new(pending_spool::PendingHistoryOverlay::from_recovered(
+            recovered
+                .records
+                .iter()
+                .map(|record| record.event.clone())
+                .collect(),
+            recovered.bytes,
+        ));
+        let has_purging_sessions = Arc::new(AtomicBool::new(
+            !initial_mask.sessions.is_empty() || !initial_mask.agents.is_empty(),
+        ));
+        let purging_sessions = Arc::new(std::sync::RwLock::new(initial_mask));
         let read_connections = (0..OPERATIONAL_HISTORY_READ_CONNECTIONS)
             .map(|_| {
                 let read_connection =
@@ -901,7 +985,7 @@ impl OperationalHistoryStore {
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(|error| operational_history_error("configure writer WAL", error))?;
         writer_connection
-            .busy_timeout(Duration::from_secs(5))
+            .busy_timeout(OPERATIONAL_HISTORY_DIRECT_WRITE_WAIT)
             .map_err(|error| operational_history_error("configure writer timeout", error))?;
         writer_connection
             .execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")
@@ -914,6 +998,15 @@ impl OperationalHistoryStore {
         let worker_projector = Arc::clone(&public_history_projector);
         let committed_revision = Arc::<AtomicU64>::default();
         let worker_revision = Arc::clone(&committed_revision);
+        let worker_purging = Arc::clone(&purging_sessions);
+        let worker_has_purging = Arc::clone(&has_purging_sessions);
+        let worker_spool = pending_spool::PendingSpoolWriter::new(
+            path.clone(),
+            recovered.records,
+            recovered.bytes,
+            Arc::clone(&pending_overlay),
+        );
+        let worker_db_path = path.clone();
         let writer_worker = thread::Builder::new()
             .name("chariox-history-writer".to_string())
             // MP-08 / MP-10 / MP-11: joined messages are re-projected here.
@@ -921,10 +1014,14 @@ impl OperationalHistoryStore {
             .spawn(move || {
                 run_operational_history_writer(
                     writer_connection,
+                    worker_db_path,
                     writer_receiver,
                     worker_health,
                     worker_projector,
                     worker_revision,
+                    worker_purging,
+                    worker_has_purging,
+                    worker_spool,
                 )
             })
             .map_err(|error| DaemonError::SessionHistoryFailed {
@@ -944,9 +1041,10 @@ impl OperationalHistoryStore {
             next_sequence: Arc::new(AtomicU64::new(max_sequence + 1)),
             committed_revision,
             range_cache: Arc::default(),
-            purging_sessions: Arc::default(),
-            has_purging_sessions: Arc::new(AtomicBool::new(false)),
+            purging_sessions,
+            has_purging_sessions,
             waiting_appends: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            pending_overlay,
             checkpoint_in_progress: Arc::new(AtomicBool::new(false)),
             appended_bytes_since_wal_check: Arc::new(AtomicU64::new(0)),
             read_delay_ms,
@@ -1030,6 +1128,15 @@ impl OperationalHistoryStore {
             }
             self.has_purging_sessions.store(true, Ordering::Release);
         }
+        if self.pending_overlay.purge_matching(session_id, agent_ids) > 0
+            || !self.pending_overlay.is_empty()
+        {
+            if let Ok(sender) = self.writer.sender.lock() {
+                if let Some(sender) = sender.as_ref() {
+                    let _ = sender.try_send(OperationalHistoryWriteCommand::CompactPurged);
+                }
+            }
+        }
         self.rows_rewritten();
     }
 
@@ -1091,7 +1198,96 @@ impl OperationalHistoryStore {
     }
 
     pub fn has_waiting_appends(&self) -> bool {
-        self.waiting_appends.load(Ordering::Acquire) > 0
+        self.waiting_appends.load(Ordering::Acquire) > 0 || self.has_pending_events()
+    }
+
+    #[inline]
+    pub fn has_pending_events(&self) -> bool {
+        !self.pending_overlay.is_empty()
+    }
+
+    pub fn pending_spool_bytes(&self) -> u64 {
+        self.pending_overlay.pending_bytes()
+    }
+
+    pub fn writer_condition(&self) -> crate::durable_state::storage_full::DurableWriterCondition {
+        self.writer.health.condition()
+    }
+
+    pub fn take_writer_condition_change(
+        &self,
+    ) -> Option<crate::durable_state::storage_full::DurableWriterCondition> {
+        self.writer.health.take_condition_change()
+    }
+
+    /// Fast pre-check before admitting a message: refuses immediately if the volume is
+    /// already full or if pending spooled rows would exceed the spool cap.
+    pub fn ensure_writable_for_message(&self, estimated_bytes: u64) -> Result<(), DaemonError> {
+        if !self.capture_enabled() {
+            return Ok(());
+        }
+        if self.writer_condition()
+            == crate::durable_state::storage_full::DurableWriterCondition::StorageFull
+        {
+            return Err(DaemonError::StorageFull {
+                volume: crate::durable_state::storage_full::volume_label(Some(&self.path)),
+            });
+        }
+        if self.has_pending_events() && !self.pending_overlay.can_fit(estimated_bytes) {
+            return Err(DaemonError::HistoryWriteUnavailable {
+                detail: format!(
+                    "operational history pending spool cap ({} bytes) reached",
+                    self.pending_overlay.cap_bytes()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_pending_cap_bytes_for_test(&self, cap: u64) {
+        self.pending_overlay.set_cap_bytes_for_test(cap);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn trigger_pending_drain_for_test(&self) -> bool {
+        let (tx, rx) = mpsc::channel();
+        let sent = self
+            .writer
+            .sender
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned())
+            .is_some_and(|sender| {
+                sender
+                    .send(OperationalHistoryWriteCommand::DrainNow(tx))
+                    .is_ok()
+            });
+        if !sent {
+            return false;
+        }
+        rx.recv().unwrap_or(false)
+    }
+
+    pub(crate) fn pending_events_matching(
+        &self,
+        predicate: impl FnMut(&HistoryEvent) -> bool,
+    ) -> Vec<HistoryEvent> {
+        self.pending_overlay.snapshot_matching(predicate)
+    }
+
+    pub(crate) fn any_pending_event_matching(
+        &self,
+        predicate: impl FnMut(&HistoryEvent) -> bool,
+    ) -> bool {
+        self.pending_overlay.any_matching(predicate)
+    }
+
+    pub(crate) fn count_pending_events_matching(
+        &self,
+        predicate: impl FnMut(&HistoryEvent) -> bool,
+    ) -> u64 {
+        self.pending_overlay.count_matching(predicate)
     }
 
     /// How many reads this store served, for tests that count repeated work.
@@ -1543,13 +1739,16 @@ impl OperationalHistoryStore {
         // so concurrent producers retain the existing grouped-write behavior.
         drop(_public_guard);
         self.await_history_write(response)?;
-        self.checkpoint_after_append(estimated_append_bytes)
+        if !self.has_pending_events() {
+            self.checkpoint_after_append(estimated_append_bytes)?;
+        }
+        Ok(())
     }
 
     fn enqueue_history_records(
         &self,
         records: Vec<OperationalHistoryWriteRecord>,
-    ) -> Result<Receiver<Result<(), String>>, DaemonError> {
+    ) -> Result<Receiver<Result<(), OperationalHistoryWriteError>>, DaemonError> {
         let (response, receiver) = mpsc::channel();
         self.writer
             .sender
@@ -1557,14 +1756,16 @@ impl OperationalHistoryStore {
             .map_err(|error| history_writer_error(error.to_string()))?
             .as_ref()
             .ok_or_else(|| history_writer_error("operational history writer stopped".into()))?
-            .send(OperationalHistoryWriteRequest { records, response })
+            .send(OperationalHistoryWriteCommand::Append(
+                OperationalHistoryWriteRequest { records, response },
+            ))
             .map_err(|error| history_writer_error(error.to_string()))?;
         Ok(receiver)
     }
 
     fn await_history_write(
         &self,
-        response: Receiver<Result<(), String>>,
+        response: Receiver<Result<(), OperationalHistoryWriteError>>,
     ) -> Result<(), DaemonError> {
         let await_commit = || response.recv();
         let reply = if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
@@ -1576,7 +1777,19 @@ impl OperationalHistoryStore {
         };
         reply
             .map_err(|error| history_writer_error(error.to_string()))?
-            .map_err(history_writer_error)
+            .map_err(|error| match error {
+                OperationalHistoryWriteError::StorageFull { volume, detail } => {
+                    crate::durable_state::storage_full::storage_full_error(
+                        "operational_history.write",
+                        &detail,
+                        volume,
+                    )
+                }
+                OperationalHistoryWriteError::BusyCapReached { detail } => {
+                    DaemonError::HistoryWriteUnavailable { detail }
+                }
+                OperationalHistoryWriteError::Other(message) => history_writer_error(message),
+            })
     }
 
     // Caller holds the projection mutex. Every previously queued record is
@@ -1595,51 +1808,138 @@ fn history_writer_error(message: String) -> DaemonError {
     }
 }
 
-fn run_operational_history_writer(
-    mut connection: Connection,
-    receiver: Receiver<OperationalHistoryWriteRequest>,
+struct WriterProbeTimer {
+    attempt: u32,
+    next: Instant,
+    since_ms: u64,
+}
+
+impl WriterProbeTimer {
+    fn start() -> Self {
+        Self {
+            attempt: 0,
+            next: Instant::now() + crate::durable_state::storage_full::probe_delay(0),
+            since_ms: unix_epoch_ms().max(1),
+        }
+    }
+
+    fn advance(&mut self) {
+        self.attempt = self.attempt.saturating_add(1);
+        self.next = Instant::now() + crate::durable_state::storage_full::probe_delay(self.attempt);
+    }
+}
+
+struct OperationalHistoryWriterLoop {
+    connection: Connection,
+    db_path: PathBuf,
     health: Arc<OperationalHistoryWriterHealth>,
     projector: Arc<public_history::ProjectorSlot>,
     committed_revision: Arc<AtomicU64>,
-) {
-    while let Ok(first) = receiver.recv() {
-        let batch = collect_ready_history_batch(first, || receiver.try_recv().ok());
-        commit_operational_history_batch(
-            &mut connection,
-            batch,
-            &health,
-            &projector,
-            &committed_revision,
-        );
-    }
+    purging_sessions: Arc<std::sync::RwLock<PurgingSessionMask>>,
+    has_purging_sessions: Arc<AtomicBool>,
+    spool: pending_spool::PendingSpoolWriter,
+    busy_probe: Option<WriterProbeTimer>,
+    storage_full_probe: Option<WriterProbeTimer>,
+    nonblocking_timeout: bool,
 }
 
-fn collect_ready_history_batch(
-    first: OperationalHistoryWriteRequest,
-    mut try_next: impl FnMut() -> Option<OperationalHistoryWriteRequest>,
-) -> Vec<OperationalHistoryWriteRequest> {
-    let mut record_count = first.records.len();
-    let mut batch = vec![first];
-    while record_count < OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT {
-        let Some(request) = try_next() else { break };
-        record_count = record_count.saturating_add(request.records.len());
-        batch.push(request);
-    }
-    batch
-}
-
-fn commit_operational_history_batch(
-    connection: &mut Connection,
-    batch: Vec<OperationalHistoryWriteRequest>,
-    health: &OperationalHistoryWriterHealth,
-    projector: &public_history::ProjectorSlot,
-    committed_revision: &AtomicU64,
-) {
-    let result = retry_while_busy(OPERATIONAL_HISTORY_BUSY_RETRY, &health.closing, || {
-        // A flush only waits for the writes before it; it needs no lock of its own.
-        if batch.iter().all(|request| request.records.is_empty()) {
-            return Ok(());
+impl OperationalHistoryWriterLoop {
+    fn is_event_purged(&self, event: &HistoryEvent) -> bool {
+        if !self.has_purging_sessions.load(Ordering::Acquire) {
+            return false;
         }
+        self.purging_sessions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .matches_event(event)
+    }
+
+    fn set_nonblocking_timeout(&mut self, nonblocking: bool) {
+        if self.nonblocking_timeout == nonblocking {
+            return;
+        }
+        let timeout = if nonblocking {
+            Duration::from_millis(0)
+        } else {
+            OPERATIONAL_HISTORY_DIRECT_WRITE_WAIT
+        };
+        if self.connection.busy_timeout(timeout).is_ok() {
+            self.nonblocking_timeout = nonblocking;
+        }
+    }
+
+    fn enter_storage_full(&mut self, detail: &str) {
+        let now_ms = unix_epoch_ms().max(1);
+        let prev = self
+            .health
+            .storage_full_since_ms
+            .swap(now_ms, Ordering::AcqRel);
+        if self.storage_full_probe.is_none() {
+            self.storage_full_probe = Some(WriterProbeTimer::start());
+        }
+        if prev == 0 {
+            crate::logging::error_with_fields(
+                "daemon.history_writer",
+                "history storage is full: writes fail until disk space is freed; the kernel resumes on its own",
+                serde_json::json!({
+                    "database": self.db_path.display().to_string(),
+                    "error": detail,
+                }),
+            );
+        }
+    }
+
+    fn clear_storage_full(&mut self) {
+        let since = self.health.storage_full_since_ms.swap(0, Ordering::AcqRel);
+        self.storage_full_probe = None;
+        if since != 0 {
+            crate::logging::warn_with_fields(
+                "daemon.history_writer",
+                "history storage has space again: operational history writes resumed",
+                serde_json::json!({
+                    "database": self.db_path.display().to_string(),
+                    "full_for_ms": unix_epoch_ms().saturating_sub(since),
+                }),
+            );
+        }
+    }
+
+    fn enter_busy_mode(&mut self, detail: &str) {
+        self.set_nonblocking_timeout(true);
+        if self.busy_probe.is_none() {
+            self.busy_probe = Some(WriterProbeTimer::start());
+            crate::logging::warn_with_fields(
+                "daemon.history_writer",
+                "the history file is busy; pending writes are kept in the pending spool until it is free",
+                serde_json::json!({
+                    "database": self.db_path.display().to_string(),
+                    "error": detail,
+                }),
+            );
+        }
+    }
+
+    fn leave_busy_mode(&mut self, drained_records: u64) {
+        self.set_nonblocking_timeout(false);
+        if let Some(probe) = self.busy_probe.take() {
+            crate::logging::warn_with_fields(
+                "daemon.history_writer",
+                "the history file is free again; drained pending spool",
+                serde_json::json!({
+                    "database": self.db_path.display().to_string(),
+                    "busy_for_ms": unix_epoch_ms().saturating_sub(probe.since_ms),
+                    "drained_records": drained_records,
+                }),
+            );
+        }
+    }
+
+    fn commit_slice_to_sqlite<'a>(
+        connection: &mut Connection,
+        records: impl IntoIterator<Item = &'a OperationalHistoryWriteRecord>,
+        projector: &public_history::ProjectorSlot,
+    ) -> Result<u64, rusqlite::Error> {
+        let mut count = 0_u64;
         // Preparing the insert on a new connection opens the text index its triggers write to, and
         // that reads the file. Without the write lock taken first, the write after such a read fails
         // at once while another connection writes, whatever the busy timeout.
@@ -1648,7 +1948,8 @@ fn commit_operational_history_batch(
         let mut statement = transaction.prepare(OPERATIONAL_HISTORY_INSERT_SQL)?;
         let mut public_events = Vec::new();
         let mut answered = transaction.prepare(OPERATIONAL_HISTORY_ANSWERED_SESSION_SQL)?;
-        for record in batch.iter().flat_map(|request| request.records.iter()) {
+        for record in records {
+            count = count.saturating_add(1);
             let event = &record.event;
             if let (
                 HistoryEventKind::ProviderOutput,
@@ -1694,74 +1995,440 @@ fn commit_operational_history_batch(
         drop(statement);
         public_history::write_public_batch(&transaction, &public_events, projector)?;
         drop(answered);
-        transaction.commit()
-    });
-    match result {
-        Ok(()) => {
-            let batch_records = batch
-                .iter()
-                .map(|request| request.records.len() as u64)
-                .sum::<u64>();
-            health.committed_batches.fetch_add(1, Ordering::AcqRel);
-            health
-                .committed_records
-                .fetch_add(batch_records, Ordering::AcqRel);
-            health
-                .max_batch_records
-                .fetch_max(batch_records, Ordering::AcqRel);
-            // Before the ACKs: a writer that saw its append committed reads the new revision.
-            if batch_records > 0 {
-                committed_revision.fetch_add(1, Ordering::AcqRel);
+        transaction.commit()?;
+        Ok(count)
+    }
+
+    fn record_commit_stats(&self, committed: u64) {
+        self.health.committed_batches.fetch_add(1, Ordering::AcqRel);
+        self.health
+            .committed_records
+            .fetch_add(committed, Ordering::AcqRel);
+        self.health
+            .max_batch_records
+            .fetch_max(committed, Ordering::AcqRel);
+        if committed > 0 {
+            self.committed_revision.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Tries to drain `<db_path>-pending` FIFO into SQLite without blocking callers.
+    /// Returns `true` when the spool is completely drained and removed.
+    fn try_drain_spool(&mut self) -> bool {
+        if self.spool.is_empty() {
+            self.leave_busy_mode(0);
+            return true;
+        }
+        self.set_nonblocking_timeout(true);
+        let mut total_drained = 0_u64;
+        let mut popped_any = false;
+        while !self.spool.is_empty() {
+            let chunk_len = self.spool.len().min(OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT);
+            let committed = {
+                let chunk = self.spool.peek_chunk(chunk_len);
+                let live: Vec<&OperationalHistoryWriteRecord> = chunk
+                    .into_iter()
+                    .filter(|record| !self.is_event_purged(&record.event))
+                    .collect();
+                if live.is_empty() {
+                    Ok(0)
+                } else {
+                    Self::commit_slice_to_sqlite(&mut self.connection, live, &self.projector)
+                }
+            };
+            match committed {
+                Ok(written) => {
+                    self.clear_storage_full();
+                    if written > 0 {
+                        self.record_commit_stats(written);
+                        total_drained = total_drained.saturating_add(written);
+                    }
+                    self.spool.pop_committed_chunk(chunk_len);
+                    popped_any = true;
+                }
+                Err(error) if crate::durable_state::storage_full::is_storage_full(&error) => {
+                    self.enter_storage_full(&error.to_string());
+                    break;
+                }
+                Err(error)
+                    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+                {
+                    if let Some(probe) = self.busy_probe.as_mut() {
+                        probe.advance();
+                    } else {
+                        self.enter_busy_mode(&error.to_string());
+                    }
+                    break;
+                }
+                Err(error) => {
+                    crate::logging::warn_with_fields(
+                        "daemon.history_writer",
+                        "failed to drain operational history pending spool; keeping pending rows for retry",
+                        serde_json::json!({
+                            "database": self.db_path.display().to_string(),
+                            "pending_records": self.spool.len(),
+                            "error": error.to_string(),
+                        }),
+                    );
+                    if let Some(probe) = self.busy_probe.as_mut() {
+                        probe.advance();
+                    } else {
+                        self.busy_probe = Some(WriterProbeTimer::start());
+                    }
+                    break;
+                }
             }
+            if self.health.closing.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        if popped_any {
+            if let Err(error) = self.spool.sync_after_drain() {
+                crate::logging::warn_with_fields(
+                    "daemon.history_writer",
+                    "failed to sync operational history pending spool after drain",
+                    serde_json::json!({
+                        "database": self.db_path.display().to_string(),
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        }
+        if self.spool.is_empty() {
+            self.leave_busy_mode(total_drained);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn probe_storage_full(&mut self) {
+        if !self.spool.is_empty() {
+            let _ = self.try_drain_spool();
+            return;
+        }
+        self.set_nonblocking_timeout(true);
+        let probe_ok = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .and_then(|tx| {
+                tx.execute(
+                    "UPDATE history_commit_counter SET value = value WHERE id = 1",
+                    [],
+                )?;
+                tx.commit()
+            });
+        self.set_nonblocking_timeout(false);
+        match probe_ok {
+            Ok(()) => self.clear_storage_full(),
+            Err(_) => {
+                if let Some(probe) = self.storage_full_probe.as_mut() {
+                    probe.advance();
+                }
+            }
+        }
+    }
+
+    fn compact_purged(&mut self) {
+        let mask_snapshot = if self.has_purging_sessions.load(Ordering::Acquire) {
+            let guard = self
+                .purging_sessions
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard.sessions.clone(), guard.agents.clone())
+        } else {
+            return;
+        };
+        if let Err(error) = self.spool.compact_purged(|event| {
+            event
+                .session_id
+                .as_deref()
+                .is_some_and(|session_id| mask_snapshot.0.contains(session_id))
+                || event
+                    .agent_id
+                    .as_deref()
+                    .is_some_and(|agent_id| mask_snapshot.1.contains(agent_id))
+        }) {
+            crate::logging::warn_with_fields(
+                "daemon.history_writer",
+                "failed to compact purged records from operational history pending spool",
+                serde_json::json!({
+                    "database": self.db_path.display().to_string(),
+                    "error": error.to_string(),
+                }),
+            );
+        }
+        if self.spool.is_empty() {
+            self.leave_busy_mode(0);
+        }
+    }
+
+    fn spool_batch(&mut self, batch: Vec<OperationalHistoryWriteRequest>) {
+        let mut flush_waiters = Vec::new();
+        let mut pending_responses = Vec::new();
+        let mut to_spool = Vec::new();
+        for request in batch {
+            if request.records.is_empty() {
+                flush_waiters.push(request.response);
+                continue;
+            }
+            for record in request.records {
+                if !self.is_event_purged(&record.event) {
+                    to_spool.push(record);
+                }
+            }
+            pending_responses.push(request.response);
+        }
+        if !to_spool.is_empty() {
+            match self.spool.append_records(to_spool) {
+                Ok(written) => {
+                    if written > 0 {
+                        self.committed_revision.fetch_add(1, Ordering::AcqRel);
+                    }
+                    for response in pending_responses {
+                        let _ = response.send(Ok(()));
+                    }
+                }
+                Err(pending_spool::SpoolAppendError::CapReached) => {
+                    let detail = format!(
+                        "operational history pending spool cap ({} bytes) reached",
+                        pending_spool::OPERATIONAL_HISTORY_PENDING_CAP_BYTES
+                    );
+                    for response in pending_responses {
+                        let _ = response.send(Err(OperationalHistoryWriteError::BusyCapReached {
+                            detail: detail.clone(),
+                        }));
+                    }
+                }
+                Err(pending_spool::SpoolAppendError::StorageFull { detail }) => {
+                    self.enter_storage_full(&detail);
+                    let volume =
+                        crate::durable_state::storage_full::volume_label(Some(&self.db_path));
+                    for response in pending_responses {
+                        let _ = response.send(Err(OperationalHistoryWriteError::StorageFull {
+                            volume: volume.clone(),
+                            detail: detail.clone(),
+                        }));
+                    }
+                }
+                Err(pending_spool::SpoolAppendError::Io(detail)) => {
+                    for response in pending_responses {
+                        let _ =
+                            response.send(Err(OperationalHistoryWriteError::Other(detail.clone())));
+                    }
+                }
+            }
+        } else {
+            for response in pending_responses {
+                let _ = response.send(Ok(()));
+            }
+        }
+        if !flush_waiters.is_empty() {
+            let drained = self.try_drain_spool();
+            for response in flush_waiters {
+                if drained {
+                    let _ = response.send(Ok(()));
+                } else {
+                    let _ = response.send(Err(OperationalHistoryWriteError::Other(
+                        "database is locked".to_string(),
+                    )));
+                }
+            }
+        }
+    }
+
+    fn handle_append_batch(&mut self, batch: Vec<OperationalHistoryWriteRequest>) {
+        // When older rows are already waiting in `<db_path>-pending`, every new batch appends
+        // strictly to the spool tail so order is never violated and callers never wait on SQLite.
+        if !self.spool.is_empty() {
+            self.spool_batch(batch);
+            if self
+                .busy_probe
+                .as_ref()
+                .is_some_and(|probe| probe.next <= Instant::now())
+            {
+                let _ = self.try_drain_spool();
+            }
+            return;
+        }
+        // A flush with no pending writes needs no SQLite lock of its own.
+        if batch.iter().all(|request| request.records.is_empty()) {
             for request in batch {
                 let _ = request.response.send(Ok(()));
             }
+            return;
         }
-        Err(error) => send_operational_history_batch_error(batch, error.to_string()),
-    }
-}
-
-/// Runs `attempt` again while the file is busy, until `limit` is over or the store closes. A
-/// failed attempt left nothing behind (its transaction was rolled back), so nothing is doubled,
-/// and the single writer thread keeps the order.
-fn retry_while_busy(
-    limit: Duration,
-    closing: &AtomicBool,
-    mut attempt: impl FnMut() -> Result<(), rusqlite::Error>,
-) -> Result<(), rusqlite::Error> {
-    let started = Instant::now();
-    let mut told = false;
-    loop {
-        match attempt() {
-            Err(error)
-                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
-                    && started.elapsed() < limit
-                    && !closing.load(Ordering::Acquire) =>
-            {
-                if !std::mem::replace(&mut told, true) {
-                    crate::logging::warn_with_fields(
-                        "daemon.history_writer",
-                        "the history file is busy; the write is kept and tried again",
-                        serde_json::json!({
-                            "error": error.to_string(),
-                            "waited_ms": started.elapsed().as_millis() as u64,
-                        }),
-                    );
-                }
-                thread::sleep(OPERATIONAL_HISTORY_BUSY_PAUSE);
+        self.set_nonblocking_timeout(false);
+        let commit_result = {
+            let live: Vec<&OperationalHistoryWriteRecord> = batch
+                .iter()
+                .flat_map(|request| request.records.iter())
+                .filter(|record| !self.is_event_purged(&record.event))
+                .collect();
+            if live.is_empty() {
+                Ok(0)
+            } else {
+                Self::commit_slice_to_sqlite(&mut self.connection, live, &self.projector)
             }
-            result => return result,
+        };
+        match commit_result {
+            Ok(written) => {
+                self.clear_storage_full();
+                self.record_commit_stats(written);
+                for request in batch {
+                    let _ = request.response.send(Ok(()));
+                }
+            }
+            Err(error) if crate::durable_state::storage_full::is_storage_full(&error) => {
+                let detail = error.to_string();
+                self.enter_storage_full(&detail);
+                let volume = crate::durable_state::storage_full::volume_label(Some(&self.db_path));
+                for request in batch {
+                    let _ = request
+                        .response
+                        .send(Err(OperationalHistoryWriteError::StorageFull {
+                            volume: volume.clone(),
+                            detail: detail.clone(),
+                        }));
+                }
+            }
+            Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                self.enter_busy_mode(&error.to_string());
+                self.spool_batch(batch);
+            }
+            Err(error) => {
+                let detail = error.to_string();
+                for request in batch {
+                    let _ = request
+                        .response
+                        .send(Err(OperationalHistoryWriteError::Other(detail.clone())));
+                }
+            }
+        }
+    }
+
+    fn next_probe_deadline(&self) -> Option<Instant> {
+        match (&self.busy_probe, &self.storage_full_probe) {
+            (Some(a), Some(b)) => Some(a.next.min(b.next)),
+            (Some(a), None) => Some(a.next),
+            (None, Some(b)) => Some(b.next),
+            (None, None) => None,
         }
     }
 }
 
-fn send_operational_history_batch_error(
-    batch: Vec<OperationalHistoryWriteRequest>,
-    message: String,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Dedicated writer thread owns its SQLite connection, spool, purge mask, and health atomics"
+)]
+fn run_operational_history_writer(
+    connection: Connection,
+    db_path: PathBuf,
+    receiver: Receiver<OperationalHistoryWriteCommand>,
+    health: Arc<OperationalHistoryWriterHealth>,
+    projector: Arc<public_history::ProjectorSlot>,
+    committed_revision: Arc<AtomicU64>,
+    purging_sessions: Arc<std::sync::RwLock<PurgingSessionMask>>,
+    has_purging_sessions: Arc<AtomicBool>,
+    spool: pending_spool::PendingSpoolWriter,
 ) {
-    for request in batch {
-        let _ = request.response.send(Err(message.clone()));
+    let mut state = OperationalHistoryWriterLoop {
+        connection,
+        db_path,
+        health,
+        projector,
+        committed_revision,
+        purging_sessions,
+        has_purging_sessions,
+        spool,
+        busy_probe: None,
+        storage_full_probe: None,
+        nonblocking_timeout: false,
+    };
+    if !state.spool.is_empty() && !state.try_drain_spool() && state.busy_probe.is_none() {
+        state.busy_probe = Some(WriterProbeTimer::start());
     }
+    let mut deferred_command: Option<OperationalHistoryWriteCommand> = None;
+    loop {
+        let command = if let Some(command) = deferred_command.take() {
+            command
+        } else if let Some(deadline) = state.next_probe_deadline() {
+            let now = Instant::now();
+            if deadline <= now {
+                if state
+                    .busy_probe
+                    .as_ref()
+                    .is_some_and(|probe| probe.next <= now)
+                {
+                    let _ = state.try_drain_spool();
+                } else if state
+                    .storage_full_probe
+                    .as_ref()
+                    .is_some_and(|probe| probe.next <= now)
+                {
+                    state.probe_storage_full();
+                }
+                continue;
+            }
+            match receiver.recv_timeout(deadline.saturating_duration_since(now)) {
+                Ok(command) => command,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match receiver.recv() {
+                Ok(command) => command,
+                Err(_) => break,
+            }
+        };
+
+        match command {
+            OperationalHistoryWriteCommand::CompactPurged => state.compact_purged(),
+            #[cfg(any(test, feature = "test-support"))]
+            OperationalHistoryWriteCommand::DrainNow(reply) => {
+                let drained = state.try_drain_spool();
+                let _ = reply.send(drained);
+            }
+            OperationalHistoryWriteCommand::Append(first) => {
+                let mut record_count = first.records.len();
+                let mut batch = vec![first];
+                while record_count < OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT {
+                    match receiver.try_recv() {
+                        Ok(OperationalHistoryWriteCommand::Append(request)) => {
+                            record_count = record_count.saturating_add(request.records.len());
+                            batch.push(request);
+                        }
+                        Ok(other) => {
+                            deferred_command = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                state.handle_append_batch(batch);
+            }
+        }
+    }
+    // Graceful shutdown: attempt one fast non-blocking drain; if the file is still locked,
+    // exit immediately leaving the fsynced `<db_path>-pending` file for the next open.
+    if !state.spool.is_empty() {
+        let _ = state.try_drain_spool();
+    }
+}
+
+#[cfg(test)]
+fn collect_ready_history_batch(
+    first: OperationalHistoryWriteRequest,
+    mut try_next: impl FnMut() -> Option<OperationalHistoryWriteRequest>,
+) -> Vec<OperationalHistoryWriteRequest> {
+    let mut record_count = first.records.len();
+    let mut batch = vec![first];
+    while record_count < OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT {
+        let Some(request) = try_next() else { break };
+        record_count = record_count.saturating_add(request.records.len());
+        batch.push(request);
+    }
+    batch
 }
 
 const OPERATIONAL_HISTORY_INSERT_SQL: &str = "INSERT OR IGNORE INTO history_events (

@@ -217,15 +217,13 @@ impl KernelRuntimeState {
             owned.record_failed_provider_tools(session_id, provider_run_id, &agent_id, reason);
         }
         if let Err(error) = self.flush_provider_history(provider_run_id).await {
-            if matches!(error, DaemonError::StorageFull { .. }) {
-                return Err(error);
-            }
             crate::logging::warn_with_fields(
                 "daemon.provider_output",
                 "history flush failed while settling a failed turn; continuing so the turn still ends",
                 serde_json::json!({
                     "session_id": session_id,
                     "provider_run_id": provider_run_id,
+                    "storage_full": matches!(error, DaemonError::StorageFull { .. }),
                     "error": error.to_string(),
                 }),
             );

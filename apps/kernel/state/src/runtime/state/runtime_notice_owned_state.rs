@@ -42,7 +42,27 @@ impl KernelRuntimeState {
         if sessions.is_empty() {
             return;
         }
-        let Some(condition) = self.durable_state_store().take_writer_condition_change() else {
+        let durable_change = self.durable_state_store().take_writer_condition_change();
+        let history_change = self
+            .operational_history_store()
+            .take_writer_condition_change();
+        let Some(condition) = (match (durable_change, history_change) {
+            (Some(DurableWriterCondition::Stopped), _)
+            | (_, Some(DurableWriterCondition::Stopped)) => Some(DurableWriterCondition::Stopped),
+            (Some(DurableWriterCondition::StorageFull), _)
+            | (_, Some(DurableWriterCondition::StorageFull)) => {
+                Some(DurableWriterCondition::StorageFull)
+            }
+            (Some(DurableWriterCondition::Writable), _)
+            | (_, Some(DurableWriterCondition::Writable)) => {
+                let both_writable = self.durable_state_store().writer_condition()
+                    == DurableWriterCondition::Writable
+                    && self.operational_history_store().writer_condition()
+                        == DurableWriterCondition::Writable;
+                both_writable.then_some(DurableWriterCondition::Writable)
+            }
+            (None, None) => None,
+        }) else {
             return;
         };
         if condition == DurableWriterCondition::StorageFull {

@@ -100,9 +100,10 @@ impl SecretFile {
         name == own
             || match self {
                 Self::Vault(_) => crate::secret::is_vault_companion(own, name),
-                Self::Database(_) => name
-                    .strip_prefix(own)
-                    .is_some_and(|suffix| DATABASE_COMPANION_SUFFIXES.contains(&suffix)),
+                Self::Database(_) => name.strip_prefix(own).is_some_and(|suffix| {
+                    DATABASE_COMPANION_SUFFIXES.contains(&suffix)
+                        || crate::history::pending_spool::is_pending_companion_suffix(suffix)
+                }),
             }
     }
 
