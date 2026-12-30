@@ -17,12 +17,12 @@ test("phone Agents Panel keeps time labels uncut ([data-has-time=true] width: au
   )
   assert.match(
     phoneShellStyles,
-    /\.agents-panel\[data-phone-start-panel\]\s+\.agents-item:nth-child\(n \+ 9\)\s*\{\s*content-visibility:\s*auto;/,
-    "content-visibility: auto must apply only from row 9 onward so rows 1-8 always paint on Frame 1 with their header",
+    /\.agents-panel\[data-phone-start-panel\]\s+\.agents-item\s*\{\s*content-visibility:\s*auto;\s*contain-intrinsic-size:/,
+    "off-screen rows keep content-visibility: auto and contain-intrinsic-size (Wave 15)",
   )
-  assert.doesNotMatch(
+  assert.match(
     phoneShellStyles,
-    /\.agents-panel\[data-phone-start-panel\]\s+\.agents-item\s*\{\s*content-visibility:\s*auto;/,
-    "must not apply content-visibility: auto to the first 8 rows inside the sliding Start drawer",
+    /\.agents-panel\[data-phone-start-panel\]\s+\.agents-item:nth-child\(-n \+ 8\)\s*\{\s*content-visibility:\s*visible;\s*\}/,
+    "first 8 rows override content-visibility to visible so they always paint on Frame 1 with their header",
   )
 })

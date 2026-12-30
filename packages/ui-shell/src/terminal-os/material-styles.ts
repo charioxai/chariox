@@ -230,10 +230,9 @@ ${shell} .agent-pane.pane-active {
     filter: var(--frost);
     pointer-events: none;
   }
-  /* Once the pre-blurred wallpaper copy is ready (landscape.ts), reuse it instead of
-     running a live full-window blur filter on every tiled window open. */
   ${frosted} .desktop-home[inert] + .window-layer::before {
     background: var(--wall-frosted), var(--desktop);
+    background-attachment: fixed;
     filter: none;
   }
   /* Tiled windows drop backdrop-filter (shared ::before blurs once). Promote only active,

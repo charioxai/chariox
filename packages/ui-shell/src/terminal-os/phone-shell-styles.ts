@@ -203,8 +203,9 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .agents-panel[data-phone-start-panel] .agents-section-action { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
   .terminal-os .agents-panel[data-phone-start-panel] .agents-section-header { height: auto; min-height: var(--touch-target); }
   .terminal-os .agents-panel[data-phone-start-panel] .agents-section-toggle { min-height: var(--touch-target); padding-inline-end: var(--density-gap); }
-  /* Only defer off-screen rows beyond PHONE_INITIAL_ROWS so the first visible rows always paint on Frame 1 with their section header. */
-  .terminal-os .agents-panel[data-phone-start-panel] .agents-item:nth-child(n + 9) { content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 60); }
+  .terminal-os .agents-panel[data-phone-start-panel] .agents-item { content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 60); }
+  /* Keep the first 8 visible rows out of content-visibility skipping so Frame 1 always paints rows with their section header. */
+  .terminal-os .agents-panel[data-phone-start-panel] .agents-item:nth-child(-n + 8) { content-visibility: visible; }
   .terminal-os .shell > .provider-menu { z-index: calc(var(--z-toast) * 4); }
   .terminal-os .phone-room-menu-list { min-height: 0; overflow: auto; overscroll-behavior: contain; }
   .terminal-os .phone-room-menu .nav-row { width: 100%; min-height: var(--touch-target); height: auto; white-space: normal; overflow-wrap: anywhere; }
