@@ -5,7 +5,7 @@ import { createHash, verify } from "node:crypto"
 import { spawn } from "node:child_process"
 import { copyFile, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, rm, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
-import { prepareHost, withdrawHost } from "./machine/host.mjs"
+import { prepareHost, prepareMacosSlices, withdrawHost } from "./machine/host.mjs"
 import { runMachine, command, regular, tree, validateRequest, requireUserManager } from "./machine/remote.mjs"
 import { download, publicUrl } from "./download.mjs"
 import { prepareProviders, upgradeProviderEnvironment } from "./providers.mjs"
@@ -192,9 +192,9 @@ async function cliLink(home, root, id, remove = false) {
   }
 }
 export async function installLocal(options) {
-  const { home = process.env.HOME, version, publicKeyHex, releaseBase = "https://github.com/charioxai/chariox/releases/download", apiUrl, storeUrl, installId = "local", port: requestedPort, action = "install", ticket, userId, extractorSource, openBrowser = async () => {}, notice = message => process.stdout.write(`${message}\n`), serviceManager, browser = { files: options.browserFiles, platform: targetPlatform(options.platform?.split("-")[0], options.platform?.split("-")[1]) }, slices = { files: options.sliceFiles }, hostPreparation = () => prepareHost({ notice, browser, slices }), hostWithdrawal = () => withdrawHost(home, { notice, browser }), kernelCommand } = options
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version ?? "")) fail("a pinned release version is required")
   const platform = targetPlatform(options.platform?.split("-")[0], options.platform?.split("-")[1])
+  const { home = process.env.HOME, version, publicKeyHex, releaseBase = "https://github.com/charioxai/chariox/releases/download", apiUrl, storeUrl, installId = "local", port: requestedPort, action = "install", ticket, userId, extractorSource, openBrowser = async () => {}, notice = message => process.stdout.write(`${message}\n`), serviceManager, browser = { files: options.browserFiles, platform }, slices = { files: options.sliceFiles }, hostPreparation = () => platform.startsWith("darwin") ? prepareMacosSlices({ notice, slices }) : prepareHost({ notice, browser, slices }), hostWithdrawal = () => withdrawHost(home, { notice, browser }), kernelCommand } = options
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version ?? "")) fail("a pinned release version is required")
 
   if (!apiUrl) fail("a control plane URL is required (build Setup with one or pass --api-url)")
   publicUrl(apiUrl)
@@ -205,7 +205,7 @@ export async function installLocal(options) {
   // An injected service manager is a test seam and brings its own answer.
   if (!platform.startsWith("darwin")) await (options.userManager ?? (serviceManager ? async () => {} : requireUserManager))()
   // Everything the administrator must do comes first and once, before the download and before the enrollment code is used.
-  if (!platform.startsWith("darwin") && action !== "remove" && !options.installOnly) await hostPreparation()
+  if (action !== "remove" && !options.installOnly) await hostPreparation()
   const parent = await tree(home, ".local/share/chariox/machines")
   const root = join(parent, installId)
   const stage = await mkdtemp(join(parent, ".setup-"))

@@ -19,6 +19,7 @@ test("nodeTestGroups defines all five Node test groups and toggles --no-bail for
   assert.ok(rootScripts.args.includes("scripts/run-node-tests.test.mjs"))
   assert.ok(rootScripts.args.includes("scripts/checks/runtime-card-registry.test.mjs"))
   assert.ok(rootScripts.args.includes("scripts/drills/live-drill-record.test.mjs"))
+  assert.ok(rootScripts.args.includes("apps/setup/machine/host.test.mjs"))
 
   assert.deepEqual(ci[1].args, ["run", "test:review-regressions"])
   assert.deepEqual(ci[2].args, ["run", "test:slice-provisioner"])

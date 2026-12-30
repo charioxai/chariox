@@ -9,7 +9,7 @@ const gigabytes = (mebibytes: string) => `${new Intl.NumberFormat(undefined, { m
  */
 export function sliceFailureReason(raw: string, machineName?: string | null): string | null {
   const machine = machineName?.trim() || "the machine"
-  if (/admission lock/i.test(raw)) return `Docker isn’t set up for slices on ${machine} yet. Run Chariox Setup’s repair on ${machine}.`
+  if (/admission lock/i.test(raw)) return `Slices aren’t set up on ${machine} yet.`
   if (/docker is required for local docker slices/i.test(raw)) return `Docker isn’t installed on ${machine}.`
   if (/docker is not running|cannot connect to the docker daemon|docker (?:daemon is not ready|broker is unavailable)/i.test(raw)) return `Docker isn’t running on ${machine}.`
   const memory = /slice needs (\d+) MiB but Docker has (\d+) MiB safely available/i.exec(raw)

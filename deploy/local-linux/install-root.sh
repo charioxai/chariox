@@ -278,23 +278,50 @@ docker_admission_locks_place() {
 docker_admission_locks_check() {
   python3 - "$R" <<'PY'
 import os, stat, sys
-root = sys.argv[1] or "/"
-real_host = root == "/"
-parent = os.path.join(root, "tmp")
-for name in ("chariox-docker-memory-admission.lock", "chariox-docker-disk-admission.lock"):
-    path = os.path.join(parent, name)
+from pathlib import Path
+root = Path(sys.argv[1] or "/")
+real_host = root == Path("/")
+try:
+    parent = (root / "tmp").resolve(strict=True)
+    dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError:
+    sys.exit(1)
+try:
+    p_st = os.fstat(dir_fd)
+    if not stat.S_ISDIR(p_st.st_mode):
+        sys.exit(1)
+    if real_host and p_st.st_uid != 0:
+        sys.exit(1)
+    if (p_st.st_mode & 0o022) and not (p_st.st_mode & stat.S_ISVTX):
+        sys.exit(1)
+    for name in ("chariox-docker-memory-admission.lock", "chariox-docker-disk-admission.lock"):
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except OSError:
+            sys.exit(1)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != 0 or stat.S_IMODE(st.st_mode) != 0o444:
+            sys.exit(1)
+        if real_host and st.st_uid != 0:
+            sys.exit(1)
+finally:
+    os.close(dir_fd)
+
+for rel, require_exec in (
+    ("usr/libexec/chariox-docker-admission-locks", True),
+    ("etc/systemd/system/chariox-docker-admission-locks.service", False),
+):
     try:
-        st = os.lstat(path)
+        st = os.lstat(root / rel)
     except OSError:
         sys.exit(1)
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != 0 or (st.st_mode & 0o022):
+    if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o022):
         sys.exit(1)
-    if real_host and st.st_uid != 0:
+    if require_exec and not (st.st_mode & 0o111):
+        sys.exit(1)
+    if real_host and (st.st_uid != 0 or st.st_gid != 0):
         sys.exit(1)
 PY
-  [[ -x "$R/usr/libexec/chariox-docker-admission-locks" && ! -L "$R/usr/libexec/chariox-docker-admission-locks" ]] || return 1
   cmp -s -- "$here/provision-docker-admission-locks.py" "$R/usr/libexec/chariox-docker-admission-locks" || return 1
-  [[ -f "$R/etc/systemd/system/chariox-docker-admission-locks.service" && ! -L "$R/etc/systemd/system/chariox-docker-admission-locks.service" ]] || return 1
   cmp -s -- "$here/chariox-docker-admission-locks.service" "$R/etc/systemd/system/chariox-docker-admission-locks.service" || return 1
   if [[ -z "$R" ]]; then
     systemctl is-enabled --quiet chariox-docker-admission-locks.service 2>/dev/null || return 1
