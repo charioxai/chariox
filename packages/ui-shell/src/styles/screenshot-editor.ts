@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-export const screenshotEditorStyles = `.ds-modal.screenshot-editor[data-size="lg"] { padding: 0; margin: 0; width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; border-radius: 0; }
+export const screenshotEditorStyles = `.ds-modal.screenshot-editor[data-size="lg"] { box-sizing: border-box; padding: 0; margin: 0; width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; border-radius: 0; }
 .ds-modal.screenshot-editor[data-size="lg"] .ds-modal-inner:not([data-phone-sheet]) { animation: none; }
 .ds-modal.screenshot-editor[data-size="lg"] .ds-modal-inner { width: 100%; max-height: 100%; border-radius: 0; height: 100%; display: flex; flex-direction: column; }
 .screenshot-editor .ds-modal-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -25,4 +25,7 @@ export const screenshotEditorStyles = `.ds-modal.screenshot-editor[data-size="lg
 .screenshot-editor-image canvas[data-tool="select"] { cursor: move; }
 .screenshot-editor-image canvas[data-tool="text"] { cursor: text; }
 .screenshot-editor-text { position: absolute; box-sizing: border-box; margin: 0; padding: 0; border: 0; border-radius: 0; outline: calc(var(--px)*2) solid var(--accent); outline-offset: var(--px); min-height: 0; min-width: 0; resize: none; background: transparent; font-family: var(--ui-font); white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all; overflow: auto; }
-.screenshot-editor-swatch { display: block; width: var(--ap-gap); height: var(--ap-gap); border: var(--rule); border-radius: 50%; }`
+.screenshot-editor-swatch { display: block; width: var(--ap-gap); height: var(--ap-gap); border: var(--rule); border-radius: 50%; }
+@media (max-width: 700px) {
+  .screenshot-editor :is(.screenshot-editor-tools .ds-button, .screenshot-editor-swatches .ds-button, .ds-modal-footer .ds-button) { min-height: var(--touch-target); min-width: var(--touch-target); }
+}`
