@@ -1026,4 +1026,5 @@ pub use workspace::*;
 /// Local 1116 (row 2426, relay peer unchanged) removes the obsolete Room App Tab open request and reply.
 /// Local 1117 (row 2534, relay peer unchanged): `SmsDeliveryState::Uncertain` for an outbound SMS handed to the modem whose outcome is not confirmed yet.
 /// Local 1124 (row 2942 + row 2725, relay peer 486): optional kernel and name on LockTalkAgent, remote speech outcomes; `AgentWaitKind::SubAgent` (`"sub_agent"`) distinguishes sub-agent waits by kind so the agent pane's Waiting row shows only tasks.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1124;
+/// Local 1148 (row 3143, relay peer unchanged): `CallEndCause` gains `call_no_voice_here`, for a call that failed because the network carries only data.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1148;

@@ -21,6 +21,8 @@ use crate::error::DaemonError;
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 
 const DEFAULT_MMCLI_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the question what the network offers may take. It runs beside the dial, which never waits for it.
+const NETWORK_QUESTION_LIMIT: Duration = Duration::from_secs(1);
 const MAX_OBJECT_ID_LEN: usize = 16;
 const MAX_DTMF_LEN: usize = 64;
 
@@ -222,6 +224,10 @@ pub trait ModemBackend: Send + Sync {
         Box::pin(async { Ok(None) })
     }
     fn create_and_start_call(&self, modem_id: &str, number: &str) -> ModemFuture<'_, ModemCall>;
+    /// Whether the network the modem is on right now carries data and no calls. True only when the modem says so.
+    fn network_carries_only_data(&self, _modem_id: &str) -> ModemFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
     fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall>;
     fn hangup_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()>;
     fn send_dtmf(&self, modem_id: &str, call_id: &str, tones: &str) -> ModemFuture<'_, ()>;
@@ -396,6 +402,21 @@ impl MmcliModemBackend {
             .lock()
             .ok()
             .and_then(|map| map.get(modem_id).copied())
+    }
+
+    /// The modem's place on the QMI bus, read once and kept; `None` when its ports do not prove one.
+    async fn qmi_binding(&self, modem_id: &str, limit: Duration) -> Option<ModemQmiBinding> {
+        if let Some(cached) = self.cached_qmi_binding(modem_id) {
+            return Some(cached);
+        }
+        if limit.is_zero() {
+            return None;
+        }
+        let args = vec!["-J".to_string(), "-m".to_string(), modem_id.to_string()];
+        let detail = self.run_mmcli_with_timeout(args, limit).await.ok()?;
+        let binding = parse_modem_qmi_binding_json(&detail)?;
+        self.record_qmi_binding(modem_id, binding);
+        Some(binding)
     }
 
     async fn run_mmcli(&self, args: Vec<String>) -> Result<String, DaemonError> {
@@ -723,45 +744,23 @@ impl ModemBackend for MmcliModemBackend {
             // missing port metadata, or ambiguous QRTR nodes must never be cached and must never
             // run `--hangup` (which marks the call `terminated` on a QRTR phone while the caller
             // keeps ringing).
-            let binding = match self.cached_qmi_binding(&modem_id) {
-                Some(cached) => cached,
-                None => {
-                    let rem = deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(250));
-                    let resolved = if !rem.is_zero() {
-                        self.run_mmcli_with_timeout(
-                            vec!["-J".to_string(), "-m".to_string(), modem_id.clone()],
-                            rem,
-                        )
-                        .await
-                        .ok()
-                        .and_then(|detail_stdout| parse_modem_qmi_binding_json(&detail_stdout))
-                    } else {
-                        None
-                    };
-                    match resolved {
-                        Some(binding) => {
-                            self.record_qmi_binding(&modem_id, binding);
-                            binding
-                        }
-                        None => {
-                            crate::logging::warn_with_fields(
-                                "calls.qmi",
-                                "modem port lookup did not prove QRTR or non-QRTR binding; refusing synthetic ModemManager hangup",
-                                serde_json::json!({
-                                    "modem_id": modem_id,
-                                    "modem_call_id": call_id,
-                                }),
-                            );
-                            return Ok(Some(Err(super::refuse(
-                                "call_decline_failed",
-                                "The phone could not decline the incoming call on the network. Try declining again.",
-                                true,
-                            ))));
-                        }
-                    }
-                }
+            let lookup_limit = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(250));
+            let Some(binding) = self.qmi_binding(&modem_id, lookup_limit).await else {
+                crate::logging::warn_with_fields(
+                    "calls.qmi",
+                    "modem port lookup did not prove QRTR or non-QRTR binding; refusing synthetic ModemManager hangup",
+                    serde_json::json!({
+                        "modem_id": modem_id,
+                        "modem_call_id": call_id,
+                    }),
+                );
+                return Ok(Some(Err(super::refuse(
+                    "call_decline_failed",
+                    "The phone could not decline the incoming call on the network. Try declining again.",
+                    true,
+                ))));
             };
             let ModemQmiBinding::QrtrNode(pinned_qrtr_node) = binding else {
                 // Proven non-QRTR modem (e.g. USB `cdc-wdm0 (qmi)` or AT-only): use the generic
@@ -1014,6 +1013,26 @@ impl ModemBackend for MmcliModemBackend {
                 cache.insert(sim_id, mcc_val.clone());
             }
             Ok(mcc)
+        })
+    }
+
+    fn network_carries_only_data(&self, modem_id: &str) -> ModemFuture<'_, bool> {
+        let modem_id = modem_id.to_string();
+        Box::pin(async move {
+            let Some(transport) = self.qmi_voice.clone() else {
+                return Ok(false);
+            };
+            let deadline = Instant::now() + NETWORK_QUESTION_LIMIT;
+            let Some(ModemQmiBinding::QrtrNode(node)) =
+                self.qmi_binding(&modem_id, NETWORK_QUESTION_LIMIT).await
+            else {
+                return Ok(false);
+            };
+            let limit = deadline.saturating_duration_since(Instant::now());
+            let answer = tokio::task::spawn_blocking(move || {
+                super::qmi_nas::network_carries_only_data(transport.as_ref(), node, limit)
+            });
+            Ok(answer.await.unwrap_or(false))
         })
     }
 
@@ -1578,6 +1597,8 @@ struct MockModemState {
         tokio::sync::oneshot::Receiver<()>,
     )>,
     accept_delay: Duration,
+    network_only_data: bool,
+    refuses_dials: bool,
 }
 
 /// How the simulated modem refuses the next answer.
@@ -1619,6 +1640,18 @@ impl MockModemBackend {
         }])
     }
 
+    /// The simulated network carries data and no calls.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn simulate_data_only_network(&self) {
+        self.lock().network_only_data = true;
+    }
+
+    /// The simulated modem starts no call from now on.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn simulate_refused_dials(&self) {
+        self.lock().refuses_dials = true;
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn simulate_network_context(
         &self,
@@ -1652,6 +1685,8 @@ impl MockModemBackend {
                 #[cfg(test)]
                 next_hangup_pause: None,
                 accept_delay: Duration::ZERO,
+                network_only_data: false,
+                refuses_dials: false,
             }),
         }
     }
@@ -1997,6 +2032,11 @@ impl ModemBackend for MockModemBackend {
         })
     }
 
+    fn network_carries_only_data(&self, _modem_id: &str) -> ModemFuture<'_, bool> {
+        let only_data = self.lock().network_only_data;
+        Box::pin(async move { Ok(only_data) })
+    }
+
     fn create_and_start_call(&self, modem_id: &str, number: &str) -> ModemFuture<'_, ModemCall> {
         let modem_id = modem_id.to_string();
         let number = number.to_string();
@@ -2011,6 +2051,13 @@ impl ModemBackend for MockModemBackend {
             })?;
             let mut state = self.lock();
             Self::ensure_modem_exists(&state, &modem_id)?;
+            if state.refuses_dials {
+                return Err(dial_failure(super::refuse(
+                    "calls_modem_command_failed",
+                    "The simulated modem did not start the call.",
+                    true,
+                )));
+            }
             let call_id = state.next_call_id.to_string();
             state.next_call_id += 1;
             let record = ModemCall {

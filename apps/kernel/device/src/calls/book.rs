@@ -18,9 +18,10 @@ use super::answering::{ended_by_refusal, listed_again, AnswerInterrupt, AnswerSt
 use super::bridge::CallAudioUse;
 use super::emergency::normalize_dial_number;
 use super::modem::{ModemCall, ModemCallDirection, ModemCallState};
+use super::network_answer::NetworkAnswer;
 use super::qmi_voice::{numbers_match, QmiCallEndRecord, QmiVoiceCallEndReason, QmiVoiceDirection};
 use super::watcher::{ModemCallStateChanged, ModemCallStateReason};
-use super::{is_call_already_gone_error, refuse, CallService, InboundDecision};
+use super::{is_call_already_gone_error, refuse, CallService, Dialled, InboundDecision};
 
 /// What action currently owns a tracked call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -65,6 +66,8 @@ pub struct TrackedCall {
     pub agent_waits: bool,
     /// Why no voice could speak when the agent tried to answer this ringing call (row 2224).
     pub no_voice_reason: Option<String>,
+    /// What the modem said about the network while this call was dialled; empty for a call that came in.
+    pub network: NetworkAnswer,
 }
 
 /// What a `Place` request led to.
@@ -162,6 +165,23 @@ const MAX_REMEMBERED_MODEM_STATE_CHANGES: usize = 64;
 const MAX_REMEMBERED_QMI_END_REASONS: usize = 32;
 const QMI_END_REASON_MAX_AGE_MS: u64 = 30_000;
 
+/// On a network that carries only data, a call that never rang failed for that reason, whatever the modem named.
+/// A busy, declining or unanswering number was reached, so those words stay.
+fn on_data_only_network(
+    previous: CallState,
+    outcome: (CallEndReason, Option<CallEndCause>),
+    network: &NetworkAnswer,
+) -> (CallEndReason, Option<CallEndCause>) {
+    match outcome.1 {
+        Some(
+            CallEndCause::Network | CallEndCause::BusyOrRefused | CallEndCause::CreditOrBarred,
+        ) if previous == CallState::Dialing && network.only_data() => {
+            (CallEndReason::Dropped, Some(CallEndCause::NoVoiceHere))
+        }
+        _ => outcome,
+    }
+}
+
 /// How a call the modem ended by itself ended, classifying ModemManager `StateReason` and QMI call
 /// end reason into the closed `CallEndCause` enum (Local 1114, row 2542).
 fn modem_end_outcome(
@@ -190,9 +210,9 @@ fn modem_end_outcome(
                         CallEndCause::Busy
                         | CallEndCause::BusyOrRefused
                         | CallEndCause::NoAnswer => CallEndReason::RemoteEnded,
-                        CallEndCause::CreditOrBarred | CallEndCause::Network => {
-                            CallEndReason::Dropped
-                        }
+                        CallEndCause::CreditOrBarred
+                        | CallEndCause::Network
+                        | CallEndCause::NoVoiceHere => CallEndReason::Dropped,
                     };
                     return (reason, Some(cause));
                 }
@@ -588,13 +608,15 @@ impl CallService {
                         );
                         let effective_before =
                             effective_previous_state(before.state, watched.as_ref());
-                        let (reason, wire_cause) = modem_end_outcome(
+                        let outcome = modem_end_outcome(
                             effective_before,
                             before.direction,
                             modem_state_reason,
                             qmi_end_reason,
                         );
                         let tracked = state.calls.get_mut(&call_id).expect("listed key");
+                        let (reason, wire_cause) =
+                            on_data_only_network(effective_before, outcome, &tracked.network);
                         end_with_cause(&mut tracked.snapshot, reason, wire_cause, None, now_ms);
                         end_cause = Some(CallEndDetails {
                             reason,
@@ -617,13 +639,15 @@ impl CallService {
                         );
                         let effective_before =
                             effective_previous_state(before.state, watched.as_ref());
-                        let (reason, wire_cause) = modem_end_outcome(
+                        let outcome = modem_end_outcome(
                             effective_before,
                             before.direction,
                             modem_state_reason,
                             qmi_end_reason,
                         );
                         let tracked = state.calls.get_mut(&call_id).expect("listed key");
+                        let (reason, wire_cause) =
+                            on_data_only_network(effective_before, outcome, &tracked.network);
                         end_with_cause(&mut tracked.snapshot, reason, wire_cause, None, now_ms);
                         end_cause = Some(CallEndDetails {
                             reason,
@@ -715,6 +739,7 @@ impl CallService {
                         answer: AnswerStep::None,
                         agent_waits: false,
                         no_voice_reason: None,
+                        network: NetworkAnswer::default(),
                     },
                 );
             }
@@ -756,6 +781,7 @@ impl CallService {
                                 answer: AnswerStep::None,
                                 agent_waits: false,
                                 no_voice_reason: None,
+                                network: NetworkAnswer::default(),
                             },
                         );
                     }
@@ -792,6 +818,7 @@ impl CallService {
                                 answer: AnswerStep::None,
                                 agent_waits: false,
                                 no_voice_reason: None,
+                                network: NetworkAnswer::default(),
                             },
                         );
                     }
@@ -965,6 +992,7 @@ impl CallService {
                 answer: AnswerStep::None,
                 agent_waits: false,
                 no_voice_reason: None,
+                network: NetworkAnswer::default(),
             },
         );
         snapshot
@@ -1006,7 +1034,12 @@ impl CallService {
                 None => None,
             }
         };
-        if let Some(TrackedCall { mut snapshot, .. }) = closed {
+        if let Some(TrackedCall {
+            mut snapshot,
+            network,
+            ..
+        }) = closed
+        {
             let now_ms = crate::session::unix_epoch_ms();
             let (reason, wire_cause, cause) = {
                 let mut state = self.lock();
@@ -1022,12 +1055,14 @@ impl CallService {
                     now_ms,
                 );
                 let effective_before = effective_previous_state(snapshot.state, watched.as_ref());
-                let (reason, wire_cause) = modem_end_outcome(
+                let outcome = modem_end_outcome(
                     effective_before,
                     snapshot.direction,
                     modem_state_reason,
                     qmi_end_reason,
                 );
+                let (reason, wire_cause) =
+                    on_data_only_network(effective_before, outcome, &network);
                 let cause = CallEndDetails {
                     reason,
                     end_cause: wire_cause,
@@ -1754,6 +1789,13 @@ impl CallService {
         }
     }
 
+    /// Gives the call just reserved what the modem said about the network while it was dialled.
+    pub(super) fn keep_network_answer(&self, call_id: &str, network: NetworkAnswer) {
+        if let Some(tracked) = self.lock().calls.get_mut(call_id) {
+            tracked.network = network;
+        }
+    }
+
     /// Reserves or upgrades the single `TrackedCall` for an outgoing modem call right after dialing,
     /// before any audio-setup `.await`, so `reconcile` can never spawn a second `call_id` for the
     /// same `(modem_id, modem_call_id)` (row 1370).
@@ -1808,6 +1850,7 @@ impl CallService {
                 answer: AnswerStep::None,
                 agent_waits: false,
                 no_voice_reason: None,
+                network: NetworkAnswer::default(),
             },
         );
         (snapshot, false)
@@ -1872,7 +1915,11 @@ impl CallService {
             .as_ref()
             .map(|modem| modem.id.clone())
             .ok_or_else(|| refuse("call_no_modem", "This machine has no phone modem.", false))?;
-        let (call, dialled_number) = self.dial(&modem_id, &number, source).await?;
+        let Dialled {
+            call,
+            number: dialled_number,
+            network,
+        } = self.dial(&modem_id, &number, source).await?;
         let now_ms = crate::session::unix_epoch_ms();
         let (snapshot, _) =
             self.reserve_outgoing_tracked(&modem_id, &call, &dialled_number, now_ms, false, |s| {
@@ -1880,6 +1927,7 @@ impl CallService {
                 s.audio_owner = Some(CallAudioOwner::Phone);
                 s.audit.handler_chosen_by = Some(actor);
             });
+        self.keep_network_answer(&snapshot.call_id, network);
         crate::logging::info_with_fields(
             "calls.state",
             "call state changed",

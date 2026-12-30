@@ -2241,6 +2241,44 @@ test("row 2542: operator-ended banner stays only where dialled and clears when o
   await settle()
   assert.equal(host.querySelector("[data-phone-error]"), null, "banner stays cleared on return to Keypad")
 })
+test("row 3143: a call that failed on a data-only network says so where it was dialled", async t => {
+  const client = new FakePhoneClient()
+  const store = createDataStore({ principal: "person", persistence: null })
+  const outCall: CallSnapshot = {
+    call_id: "call-3143-data-only",
+    direction: "outbound",
+    number: "+14155550119",
+    state: "dialing",
+    handler: { kind: "person" },
+    voice_mode: "none",
+    muted: false,
+    speaker: false,
+    started_at_ms: 10_000,
+    missed: false,
+  }
+  client.openCalls = [outCall]
+  client.historyCalls = []
+
+  const { host } = await mountPhone(t, client, 52_000, store)
+  client.openCalls = []
+  client.historyCalls.unshift({
+    ...outCall,
+    state: "ended",
+    end_reason: "dropped",
+    end_cause: "call_no_voice_here",
+    ended_at_ms: 12_000,
+  })
+  await act(async () => {
+    store.put(phoneStatusResource, phoneKernel.id, undefined, await client.status())
+  })
+  await settle()
+
+  assert.equal(
+    host.querySelector("[data-phone-error] .phone-error-text")?.textContent,
+    "This network carries only data here, so ordinary calls can’t be made or received.",
+  )
+})
+
 test("Row 2259: waiting Mute/Speaker/Hang up buttons render visible waiting indicator styles across call surfaces", async () => {
   const { batteryModeStyles } = await import("../../battery-mode.js")
   const convStyle = document.head.querySelector<HTMLStyleElement>('style[data-chariox-sheet="phone-conversation"]')?.textContent ?? ""

@@ -2090,3 +2090,98 @@ async fn row_2636_saved_emergency_contacts_bypass_country_qualification_and_refu
         );
     }
 }
+
+/// Row 3143: a network that carries only data, as the stand-in modem reports it.
+mod row3143 {
+    use super::*;
+
+    const WORDS: &str =
+        "This network carries only data here, so ordinary calls can’t be made or received.";
+
+    async fn dialled(phone: &Phone) -> CallSnapshot {
+        let call = phone
+            .service
+            .place("+14155550123", person("web"))
+            .await
+            .expect("the modem takes the dial");
+        // The question ran beside the dial; let its answer arrive.
+        tokio::task::yield_now().await;
+        call
+    }
+
+    async fn network_ends(phone: &Phone, rang: bool) -> CallSnapshot {
+        let modem_call = phone.modem.list_calls("0").await.unwrap().remove(0);
+        if rang {
+            let ringing = ModemCallState::RingingOut;
+            phone
+                .modem
+                .set_call_state("0", &modem_call.id, ringing)
+                .unwrap();
+            phone.service.reconcile(12 * 60).await.unwrap();
+        }
+        let over = ModemCallState::Terminated;
+        phone
+            .modem
+            .set_call_state("0", &modem_call.id, over)
+            .unwrap();
+        phone.service.reconcile(12 * 60).await.unwrap().remove(0)
+    }
+
+    #[tokio::test]
+    async fn row_3143_a_refused_dial_on_a_data_only_network_says_so() {
+        let phone = Phone::new("calls-3143-refused").await;
+        phone.modem.simulate_data_only_network();
+        phone.modem.simulate_refused_dials();
+        let error = phone
+            .service
+            .place("+14155550123", person("web"))
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), "call_no_voice_here");
+        assert!(error.to_string().contains(WORDS), "{error}");
+    }
+
+    #[tokio::test]
+    async fn row_3143_a_dial_the_modem_takes_runs_whatever_the_network_said() {
+        let phone = Phone::new("calls-3143-runs").await;
+        phone.modem.simulate_data_only_network();
+        let call = dialled(&phone).await;
+        assert_eq!(call.state, CallState::Dialing);
+        assert_eq!(call.end_cause, None);
+    }
+
+    #[tokio::test]
+    async fn row_3143_a_call_the_network_ends_before_it_rings_says_so() {
+        let phone = Phone::new("calls-3143-ended").await;
+        phone.modem.simulate_data_only_network();
+        dialled(&phone).await;
+        let ended = network_ends(&phone, false).await;
+        let cause = ended.end_cause.expect("an end cause");
+        assert_eq!(cause.code(), "call_no_voice_here");
+        assert_eq!(cause.detail(), WORDS);
+    }
+
+    #[tokio::test]
+    async fn row_3143_a_call_that_rang_keeps_its_own_words() {
+        let phone = Phone::new("calls-3143-rang").await;
+        phone.modem.simulate_data_only_network();
+        dialled(&phone).await;
+        let ended = network_ends(&phone, true).await;
+        assert_eq!(ended.end_cause, Some(crate::local::CallEndCause::NoAnswer));
+    }
+
+    #[tokio::test]
+    async fn row_3143_without_an_answer_todays_words_stay() {
+        let phone = Phone::new("calls-3143-unknown").await;
+        dialled(&phone).await;
+        let ended = network_ends(&phone, false).await;
+        assert_eq!(ended.end_cause, Some(crate::local::CallEndCause::Network));
+        phone.modem.simulate_refused_dials();
+        let error = phone
+            .service
+            .place("+14155550124", person("web"))
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), "call_start_failed");
+    }
+}

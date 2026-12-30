@@ -379,16 +379,20 @@ pub enum CallEndCause {
     CreditOrBarred,
     /// A network or mobile service failure unrelated to SIM credit.
     Network,
+    /// The network the call was dialled on carries data and no calls.
+    #[serde(rename = "call_no_voice_here")]
+    NoVoiceHere,
 }
 
 impl CallEndCause {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Busy,
         Self::Declined,
         Self::BusyOrRefused,
         Self::NoAnswer,
         Self::CreditOrBarred,
         Self::Network,
+        Self::NoVoiceHere,
     ];
 
     pub const fn code(self) -> &'static str {
@@ -399,6 +403,7 @@ impl CallEndCause {
             Self::NoAnswer => "no_answer",
             Self::CreditOrBarred => "credit_or_barred",
             Self::Network => "network",
+            Self::NoVoiceHere => "call_no_voice_here",
         }
     }
 
@@ -416,6 +421,9 @@ impl CallEndCause {
             }
             Self::Network => {
                 "The call did not go through. Check mobile service or the number and try again."
+            }
+            Self::NoVoiceHere => {
+                "This network carries only data here, so ordinary calls can’t be made or received."
             }
         }
     }
