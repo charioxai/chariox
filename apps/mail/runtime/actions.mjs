@@ -438,7 +438,20 @@ export class MailActions {
     if (prev && prev.email.toLowerCase() !== String(input.email).trim().toLowerCase()) {
       throw Object.assign(new Error(`"${prev.vaultAccountLabel}" is already the Vault label of ${prev.email}. Choose another label for ${input.email}.`), { code: 'LABEL_IN_USE' });
     }
-    if (prev && prev.vaultBindingId && input.vaultBindingId && prev.vaultBindingId !== input.vaultBindingId) {
+    const authKind = input.authKind || 'app_password';
+    let vaultBindingId = input.vaultBindingId || '';
+    if (authKind === 'app_password' && !vaultBindingId && typeof this.tcp?.connectAccount === 'function') {
+      const grant = await this.tcp.connectAccount({
+        account: input.vaultAccountLabel,
+        ...(input.vaultCredentialId ? { credential: String(input.vaultCredentialId).trim() } : {}),
+        endpoints: [
+          { host: input.imap.host, port: Number(input.imap.port), starttls: Boolean(input.imap.starttls) },
+          { host: input.smtp.host, port: Number(input.smtp.port), starttls: Boolean(input.smtp.starttls) },
+        ],
+      });
+      vaultBindingId = String(grant?.bindingId || '');
+    }
+    if (prev && prev.vaultBindingId && vaultBindingId && prev.vaultBindingId !== vaultBindingId) {
       this.sync?.stopIdle?.(input.id);
     }
     const senderName = sanitizeSenderDisplayName(input.displayName, input.email);
@@ -447,9 +460,9 @@ export class MailActions {
       email: input.email,
       displayName: senderName,
       color: input.color || '#2563eb',
-      authKind: input.authKind || 'app_password',
+      authKind,
       vaultAccountLabel: input.vaultAccountLabel,
-      vaultBindingId: input.vaultBindingId || '',
+      vaultBindingId,
       providerId: input.providerId || 'generic',
       imap: input.imap,
       smtp: input.smtp,

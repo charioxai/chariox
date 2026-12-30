@@ -558,31 +558,127 @@ impl RuntimeSecretService {
         credential_id: &str,
         endpoints: &[(String, u16)],
     ) -> Result<&UserCredentialConfig, DaemonError> {
+        let credential = self.credential(credential_id)?;
+        self.validate_app_tcp_account_config(credential, endpoints)
+    }
+
+    /// Resolves a Vault entry by canonical `id` or unique owner-given `description`
+    /// and validates it for the given brokered TCP/TLS `(host, port)` endpoints.
+    /// Does not read or unlock the secret.
+    pub fn resolve_app_tcp_account<'a>(
+        &'a self,
+        credential_ref: &str,
+        endpoints: &[(String, u16)],
+    ) -> Result<&'a UserCredentialConfig, DaemonError> {
+        let key = credential_ref.trim();
+        if key.is_empty() {
+            return Err(secret_error(
+                "app_tcp_account",
+                "Enter the Name in Vault for this password, then save the account again."
+                    .to_string(),
+            ));
+        }
+        if let Some(exact) = self
+            .credentials
+            .iter()
+            .find(|credential| credential.id == key)
+        {
+            return self.validate_app_tcp_account_config(exact, endpoints);
+        }
+        let pick_unique = |matches: Vec<&'a UserCredentialConfig>| -> Result<Option<&'a UserCredentialConfig>, DaemonError> {
+            match matches.as_slice() {
+                [] => Ok(None),
+                [only] => Ok(Some(*only)),
+                _ => Err(secret_error(
+                    "app_tcp_account",
+                    format!(
+                        "More than one Vault entry is named `{key}`. Rename one in Vault so the name is unique."
+                    ),
+                )),
+            }
+        };
+        let by_exact_description: Vec<&UserCredentialConfig> = self
+            .credentials
+            .iter()
+            .filter(|credential| credential.description.as_deref().map(str::trim) == Some(key))
+            .collect();
+        if let Some(found) = pick_unique(by_exact_description)? {
+            return self.validate_app_tcp_account_config(found, endpoints);
+        }
+        let by_ci_description: Vec<&UserCredentialConfig> = self
+            .credentials
+            .iter()
+            .filter(|credential| {
+                credential
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|desc| desc.eq_ignore_ascii_case(key))
+            })
+            .collect();
+        if let Some(found) = pick_unique(by_ci_description)? {
+            return self.validate_app_tcp_account_config(found, endpoints);
+        }
+        let by_slug_description: Vec<&UserCredentialConfig> = self
+            .credentials
+            .iter()
+            .filter(|credential| {
+                credential
+                    .description
+                    .as_deref()
+                    .is_some_and(|desc| normalize_vault_account_slug(desc) == key)
+            })
+            .collect();
+        if let Some(found) = pick_unique(by_slug_description)? {
+            return self.validate_app_tcp_account_config(found, endpoints);
+        }
+        Err(secret_error(
+            "app_tcp_account",
+            format!(
+                "No Vault password named `{key}` was found. Save it in Vault first, then save the account again."
+            ),
+        ))
+    }
+
+    fn validate_app_tcp_account_config<'a>(
+        &self,
+        credential: &'a UserCredentialConfig,
+        endpoints: &[(String, u16)],
+    ) -> Result<&'a UserCredentialConfig, DaemonError> {
         if endpoints.is_empty() {
             return Err(secret_error(
                 "app_tcp_account",
                 "TCP/TLS account binding requires at least one endpoint".to_string(),
             ));
         }
-        let credential = self.credential(credential_id)?;
         self.ensure_use_allowed(credential, UserCredentialUse::Connector)?;
+        let has_use_binding = credential
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.use_binding.as_ref())
+            .is_some();
+        if has_use_binding && credential.allowed_hosts.is_empty() {
+            return Err(secret_error(
+                "app_tcp_account",
+                format!(
+                    "credential `{}` is not allowed for any server host",
+                    credential.id
+                ),
+            ));
+        }
         if !credential.allowed_hosts.is_empty() {
-            for (host, _) in endpoints {
-                let normalized = host.trim().to_ascii_lowercase();
-                let allowed = credential.allowed_hosts.iter().any(|pattern| {
-                    let pattern = pattern.trim().to_ascii_lowercase();
-                    if let Some(suffix) = pattern.strip_prefix("*.") {
-                        normalized.ends_with(&format!(".{suffix}"))
-                            && normalized.len() > suffix.len() + 1
-                    } else {
-                        normalized == pattern
-                    }
-                });
+            for (host, port) in endpoints {
+                let allow_same_domain = has_use_binding && is_mail_tcp_port(*port);
+                let allowed = credential
+                    .allowed_hosts
+                    .iter()
+                    .any(|pattern| tcp_host_matches_for_port(pattern, host, allow_same_domain));
                 if !allowed {
                     return Err(secret_error(
                         "app_tcp_account",
                         format!(
-                            "credential `{credential_id}` is not allowed for host `{host}` (bound to {})",
+                            "credential `{}` is not allowed for host `{host}` (bound to {})",
+                            credential.id,
                             credential.allowed_hosts.join(", "),
                         ),
                     ));
@@ -1879,6 +1975,14 @@ impl RuntimeSecretService {
                 UserCredentialUse::Wifi => binding
                     .all_targets()
                     .any(|t| matches!(t, VaultUseTarget::Wifi { .. })),
+                UserCredentialUse::Connector => {
+                    matches!(
+                        VaultKind::of(credential),
+                        Some(VaultKind::Password | VaultKind::ApiKey)
+                    ) && binding
+                        .all_targets()
+                        .any(|t| matches!(t, VaultUseTarget::Site { .. }))
+                }
                 _ => false,
             };
             if !allowed_by_binding {
@@ -1903,6 +2007,9 @@ impl RuntimeSecretService {
                         )
                     }),
                 ));
+            }
+            if requested == UserCredentialUse::Connector {
+                return Ok(());
             }
         }
         if credential.allowed_uses.is_empty() || credential.allowed_uses.contains(&requested) {
@@ -2259,6 +2366,165 @@ fn vault_secret_process_cache() -> &'static Mutex<BTreeMap<VaultSecretCacheKey, 
 
 pub fn secret_error(operation: &'static str, message: String) -> DaemonError {
     DaemonError::LocalTransport { operation, message }
+}
+
+fn normalize_vault_account_slug(value: &str) -> String {
+    let mut slug = String::new();
+    let mut pending_dash = false;
+    for ch in value.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            if pending_dash && !slug.is_empty() {
+                slug.push('-');
+            }
+            pending_dash = false;
+            slug.push(lower);
+        } else if !slug.is_empty() {
+            pending_dash = true;
+        }
+    }
+    slug.truncate(32);
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
+}
+
+fn normalize_tcp_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn is_mail_tcp_port(port: u16) -> bool {
+    matches!(port, 143 | 465 | 587 | 993 | 2525)
+}
+
+fn pattern_host(pattern: &str) -> String {
+    let raw = pattern.trim();
+    if let Ok(url) = url::Url::parse(raw) {
+        if let Some(url_host) = url.host_str() {
+            return normalize_tcp_host(url_host);
+        }
+    }
+    normalize_tcp_host(raw)
+}
+
+/// Registrable domain (eTLD+1) for DNS hostnames; returns `None` for IP literals,
+/// `localhost`, single-label names, or bare public suffixes so those stay exact-only.
+pub fn registrable_domain(host: &str) -> Option<String> {
+    let normalized = normalize_tcp_host(host);
+    if normalized.is_empty()
+        || normalized == "localhost"
+        || normalized.parse::<std::net::IpAddr>().is_ok()
+    {
+        return None;
+    }
+    let labels: Vec<&str> = normalized.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|label| label.is_empty()) {
+        return None;
+    }
+    let last2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    const TWO_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
+        "ac.uk",
+        "co.il",
+        "co.in",
+        "co.jp",
+        "co.kr",
+        "co.nz",
+        "co.uk",
+        "co.za",
+        "com.ar",
+        "com.au",
+        "com.br",
+        "com.cn",
+        "com.es",
+        "com.hk",
+        "com.mx",
+        "com.pl",
+        "com.sg",
+        "com.tr",
+        "com.tw",
+        "com.ua",
+        "edu.au",
+        "edu.cn",
+        "gov.au",
+        "gov.uk",
+        "ne.jp",
+        "net.au",
+        "nom.es",
+        "or.jp",
+        "org.au",
+        "org.uk",
+        // Multi-tenant hosting domains: distinct subdomains belong to different tenants.
+        "amazonaws.com",
+        "appspot.com",
+        "azurewebsites.net",
+        "cloudfront.net",
+        "firebaseapp.com",
+        "github.io",
+        "herokuapp.com",
+        "netlify.app",
+        "pages.dev",
+        "vercel.app",
+        "web.app",
+    ];
+    if TWO_LABEL_PUBLIC_SUFFIXES.contains(&last2.as_str()) {
+        if labels.len() < 3 {
+            return None;
+        }
+        Some(format!("{}.{last2}", labels[labels.len() - 3]))
+    } else {
+        Some(last2)
+    }
+}
+
+fn tcp_host_matches_for_port(
+    pattern: &str,
+    host: &str,
+    allow_same_registered_domain: bool,
+) -> bool {
+    let normalized = normalize_tcp_host(host);
+    if normalized.is_empty() {
+        return false;
+    }
+    let raw = pattern.trim();
+    if let Ok(url) = url::Url::parse(raw) {
+        if let Some(url_host) = url.host_str() {
+            let pat_host = normalize_tcp_host(url_host);
+            if normalized == pat_host {
+                return true;
+            }
+            if allow_same_registered_domain {
+                if let (Some(a), Some(b)) = (
+                    registrable_domain(&pat_host),
+                    registrable_domain(&normalized),
+                ) {
+                    return a == b;
+                }
+            }
+            return false;
+        }
+    }
+    let pat = normalize_tcp_host(raw);
+    if let Some(suffix) = pat.strip_prefix("*.") {
+        return normalized.ends_with(&format!(".{suffix}")) && normalized.len() > suffix.len() + 1;
+    }
+    if normalized == pat {
+        return true;
+    }
+    if allow_same_registered_domain {
+        let pat_host = pattern_host(raw);
+        if let (Some(a), Some(b)) = (
+            registrable_domain(&pat_host),
+            registrable_domain(&normalized),
+        ) {
+            return a == b;
+        }
+    }
+    false
 }
 
 /// MP-08: Kernel-only scoped Project resolution; no client receives the store or values.

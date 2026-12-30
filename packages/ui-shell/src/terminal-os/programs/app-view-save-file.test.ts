@@ -51,3 +51,11 @@ test("an App saves locally when onSaveFile is wired and falls back to the machin
   await createAppChromeBridge(chrome).wrapCall(call)("host.save_file", { name: "a" })
   assert.deepEqual(machine, ["host.save_file"])
 })
+
+test("row 3134: trusted App view opens normal Vault unlock via host.open_vault", async () => {
+  let unlocked = 0
+  const call = async (method: string) => ({ method })
+  const chrome = { onSetFooter: () => {}, onSetAgentPane: () => {} }
+  assert.deepEqual(await createAppChromeBridge({ ...chrome, onOpenVault: () => { unlocked += 1 } }).wrapCall(call)("host.open_vault", {}), { ok: true })
+  assert.equal(unlocked, 1)
+})

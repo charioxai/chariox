@@ -396,6 +396,29 @@ impl Broker for BackendBroker {
                     delegate.state.dispatch(request).await
                 }
                 name if name.starts_with("http.") => delegate.http.dispatch(request).await,
+                "tcp.connect_account" => {
+                    let host = delegate.routing_host.get().ok_or_else(|| RemoteError {
+                        code: "CONNECTION_UNAVAILABLE".into(),
+                        message: "Open Mail and try again.".into(),
+                        retryable: Some(true),
+                    })?;
+                    authorize_sign_in(
+                        &request.callers,
+                        host.state.app_control().approved_operations(),
+                    )?;
+                    host.state
+                        .mail_manual_account(
+                            delegate.publish_owner,
+                            delegate.publish_installation,
+                            request.params,
+                        )
+                        .await
+                        .map_err(|error| RemoteError {
+                            code: error.code,
+                            message: error.message,
+                            retryable: Some(false),
+                        })
+                }
                 "tcp.connect_calendar" => {
                     let host = delegate.routing_host.get().ok_or_else(|| RemoteError {
                         code: "CONNECTION_UNAVAILABLE".into(),

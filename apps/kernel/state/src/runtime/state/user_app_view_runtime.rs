@@ -802,6 +802,31 @@ impl KernelRuntimeState {
         }
         if matches!(
             method,
+            "chariox.account.vault_entries" | "chariox.account.save_password"
+        ) {
+            if caller.agent().is_some() {
+                return Err(ClassifiedViewCallError {
+                    error: super::app_view_runtime::view_error(
+                        "OWNER_ONLY",
+                        "Saving or choosing a Mail password requires the App owner",
+                    ),
+                    disposition: ViewCallErrorDisposition::NotAdmitted,
+                });
+            }
+            let result = if method == "chariox.account.vault_entries" {
+                self.mail_list_vault_entries(owner.to_owned(), binding.installation.clone())
+                    .await
+            } else {
+                self.mail_save_app_password(owner.to_owned(), binding.installation.clone(), input)
+                    .await
+            };
+            return result.map_err(|error| ClassifiedViewCallError {
+                error,
+                disposition: ViewCallErrorDisposition::DomainRefusal,
+            });
+        }
+        if matches!(
+            method,
             "chariox.oauth.start" | "chariox.oauth.status" | "chariox.oauth.cancel"
         ) {
             if caller.agent().is_some() {

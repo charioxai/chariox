@@ -1849,3 +1849,193 @@ fn oauth_client_lookup_refuses_ambiguous_description_matches_without_leaking_sec
     assert!(!message.contains(secret_a));
     assert!(!message.contains(secret_b));
 }
+
+#[test]
+fn row_3134_resolve_and_validate_owner_vault_password_for_mail_tcp_endpoints() {
+    use crate::config::{VaultUseBinding, VaultUseTarget, VaultValueKind};
+    let secret_value = "standin-app-password-canary";
+    let vault = Arc::new(MemoryVaultStore::default());
+    vault
+        .set_secret(
+            "mail-test",
+            "owner-11111111111111111111111111111111",
+            secret_value,
+        )
+        .unwrap();
+    vault
+        .set_secret(
+            "mail-test",
+            "owner-22222222222222222222222222222222",
+            "totp-canary",
+        )
+        .unwrap();
+    let mail_password = UserCredentialConfig {
+        id: "owner-11111111111111111111111111111111".to_string(),
+        description: Some("standin-mail".to_string()),
+        source: UserCredentialSourceConfig::Vault {
+            key: "owner-11111111111111111111111111111111".to_string(),
+        },
+        allowed_hosts: vec!["https://127.0.0.1".to_string()],
+        allowed_uses: vec![UserCredentialUse::Browser],
+        injection: UserCredentialInjectionConfig::Browser,
+        metadata: Some(UserCredentialMetadataConfig {
+            use_binding: Some(VaultUseBinding {
+                target: VaultUseTarget::Site {
+                    origin: "https://127.0.0.1".to_string(),
+                },
+                extra_targets: vec![],
+                value_kind: VaultValueKind::Secret,
+            }),
+            created_by_kind: Some("owner_password".to_string()),
+            ..Default::default()
+        }),
+    };
+    let totp_entry = UserCredentialConfig {
+        id: "owner-22222222222222222222222222222222".to_string(),
+        description: Some("my-totp".to_string()),
+        source: UserCredentialSourceConfig::Vault {
+            key: "owner-22222222222222222222222222222222".to_string(),
+        },
+        allowed_hosts: vec!["https://127.0.0.1".to_string()],
+        allowed_uses: vec![UserCredentialUse::Browser],
+        injection: UserCredentialInjectionConfig::Totp(crate::config::TotpConfig::default()),
+        metadata: Some(UserCredentialMetadataConfig {
+            use_binding: Some(VaultUseBinding {
+                target: VaultUseTarget::Totp {
+                    origin: "https://127.0.0.1".to_string(),
+                },
+                extra_targets: vec![],
+                value_kind: VaultValueKind::Secret,
+            }),
+            created_by_kind: Some("owner_totp".to_string()),
+            ..Default::default()
+        }),
+    };
+    let service = RuntimeSecretService::with_vault_store(
+        vec![mail_password.clone(), totp_entry],
+        "mail-test",
+        vault.clone(),
+    );
+
+    // Owner-created Vault Password resolves by Name (`description`) and matches origin host for IMAP + SMTP.
+    let resolved = service
+        .resolve_app_tcp_account(
+            "standin-mail",
+            &[
+                ("127.0.0.1".to_string(), 993),
+                ("127.0.0.1".to_string(), 465),
+            ],
+        )
+        .expect("owner Vault password must validate for matching mail endpoints");
+    assert_eq!(resolved.id, mail_password.id);
+    let (_, imap_secret) = service
+        .app_tcp_account_secret(&resolved.id, "127.0.0.1", 993)
+        .expect("IMAP secret lookup must succeed");
+    assert_eq!(imap_secret.as_str(), secret_value);
+    let (_, smtp_secret) = service
+        .app_tcp_account_secret(&resolved.id, "127.0.0.1", 465)
+        .expect("SMTP secret lookup must succeed");
+    assert_eq!(smtp_secret.as_str(), secret_value);
+
+    // A Vault entry with spaces/capitals in Name matches Mail's normalized slug too.
+    let mut spaced = mail_password.clone();
+    spaced.id = "owner-44444444444444444444444444444444".to_string();
+    spaced.description = Some("My Fastmail".to_string());
+    let spaced_service =
+        RuntimeSecretService::with_vault_store(vec![spaced.clone()], "mail-test", vault.clone());
+    let slug_resolved = spaced_service
+        .resolve_app_tcp_account("my-fastmail", &[("127.0.0.1".to_string(), 993)])
+        .expect("normalized Vault label slug must match owner entry description");
+    assert_eq!(slug_resolved.id, spaced.id);
+
+    // Wrong server host is refused without leaking secret.
+    let wrong_host = service
+        .resolve_app_tcp_account("standin-mail", &[("evil.example.test".to_string(), 993)])
+        .expect_err("wrong host must be refused")
+        .to_string();
+    assert!(
+        wrong_host.contains("not allowed for host `evil.example.test`"),
+        "{wrong_host}"
+    );
+    assert!(!wrong_host.contains(secret_value));
+
+    // Wrong Vault kind (2FA code) is refused.
+    let wrong_kind = service
+        .resolve_app_tcp_account("my-totp", &[("127.0.0.1".to_string(), 993)])
+        .expect_err("2FA code must not bind as a mail password")
+        .to_string();
+    assert!(wrong_kind.contains("different use"), "{wrong_kind}");
+
+    // Duplicate names are refused unambiguously.
+    let mut dup = mail_password.clone();
+    dup.id = "owner-33333333333333333333333333333333".to_string();
+    let dup_service = RuntimeSecretService::with_vault_store(
+        vec![mail_password.clone(), dup],
+        "mail-test",
+        vault,
+    );
+    let dup_err = dup_service
+        .resolve_app_tcp_account("standin-mail", &[("127.0.0.1".to_string(), 993)])
+        .expect_err("duplicate Vault names must be refused")
+        .to_string();
+    assert!(dup_err.contains("More than one Vault entry"), "{dup_err}");
+    assert!(!dup_err.contains(secret_value));
+
+    // Condition 2: website entry (example.com or mail.example.com) matches imap/smtp on same registered domain,
+    // while multi-label suffixes, multi-tenant hosts, IP literals, and foreign domains stay isolated.
+    let mut site_entry = mail_password;
+    site_entry.id = "owner-55555555555555555555555555555555".to_string();
+    site_entry.description = Some("example-mail".to_string());
+    site_entry.allowed_hosts = vec!["https://mail.example.com".to_string()];
+    let mut uk_entry = site_entry.clone();
+    uk_entry.id = "owner-66666666666666666666666666666666".to_string();
+    uk_entry.description = Some("uk-mail".to_string());
+    uk_entry.allowed_hosts = vec!["https://mail.provider.co.uk".to_string()];
+    let mut tenant_entry = site_entry.clone();
+    tenant_entry.id = "owner-77777777777777777777777777777777".to_string();
+    tenant_entry.description = Some("tenant-mail".to_string());
+    tenant_entry.allowed_hosts = vec!["https://alice.github.io".to_string()];
+    let domain_service = RuntimeSecretService::with_vault_store(
+        vec![site_entry.clone(), uk_entry.clone(), tenant_entry.clone()],
+        "mail-test",
+        Arc::new(MemoryVaultStore::default()),
+    );
+    assert_eq!(
+        domain_service
+            .resolve_app_tcp_account(
+                "example-mail",
+                &[
+                    ("imap.example.com".to_string(), 993),
+                    ("smtp.example.com".to_string(), 465),
+                ],
+            )
+            .expect("same registered domain must match IMAP and SMTP")
+            .id,
+        site_entry.id
+    );
+    assert!(
+        domain_service
+            .resolve_app_tcp_account("example-mail", &[("imap.foreign.org".to_string(), 993)])
+            .is_err(),
+        "foreign registered domain must be refused"
+    );
+    assert_eq!(
+        domain_service
+            .resolve_app_tcp_account("uk-mail", &[("imap.provider.co.uk".to_string(), 993)])
+            .expect("same 2-label public suffix registered domain must match")
+            .id,
+        uk_entry.id
+    );
+    assert!(
+        domain_service
+            .resolve_app_tcp_account("uk-mail", &[("imap.other.co.uk".to_string(), 993)])
+            .is_err(),
+        "different domain under .co.uk must be refused"
+    );
+    assert!(
+        domain_service
+            .resolve_app_tcp_account("tenant-mail", &[("bob.github.io".to_string(), 993)])
+            .is_err(),
+        "distinct tenant under github.io must be refused"
+    );
+}

@@ -345,6 +345,7 @@
   }
   #settings-modal .field input[type="text"],
   #settings-modal .field input[type="email"],
+  #settings-modal .field input[type="password"],
   #settings-modal .field input[type="number"],
   #settings-modal .field input[type="datetime-local"],
   #settings-modal .field input[type="url"],

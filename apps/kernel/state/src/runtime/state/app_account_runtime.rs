@@ -55,7 +55,630 @@ fn valid_endpoint(ep: &AppAccountEndpoint, allowed_ports: &[u16]) -> bool {
         && allowed_ports.contains(&ep.port)
 }
 
+fn normalize_site_origin(host: &str) -> Result<String, crate::local::AppViewChannelError> {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.len() > 253
+        || normalized
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(super::app_view_runtime::view_error(
+            "INVALID_INPUT",
+            "Use a valid server hostname.",
+        ));
+    }
+    let origin = if normalized.contains(':') && !normalized.starts_with('[') {
+        format!("https://[{normalized}]")
+    } else {
+        format!("https://{normalized}")
+    };
+    Ok(origin)
+}
+
+fn map_vault_error(error: crate::error::DaemonError) -> crate::local::AppViewChannelError {
+    if crate::secret::is_chariox_vault_locked_error(&error)
+        || error
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("vault is locked")
+    {
+        return super::app_view_runtime::view_error(
+            "vault_locked",
+            "Vault is locked. Unlock Vault, then save the account again.",
+        );
+    }
+    super::app_view_runtime::view_error("ACCOUNT_UNAVAILABLE", &error.to_string())
+}
+
+fn usable_mail_vault_entry(entry: &crate::config::UserCredentialConfig) -> bool {
+    if crate::credential::made_by_sign_in(entry) {
+        return false;
+    }
+    if let Some(binding) = entry
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.use_binding.as_ref())
+    {
+        return matches!(
+            crate::config::vault_kind::VaultKind::of(entry),
+            Some(
+                crate::config::vault_kind::VaultKind::Password
+                    | crate::config::vault_kind::VaultKind::ApiKey
+            )
+        ) && binding
+            .all_targets()
+            .any(|target| matches!(target, crate::config::VaultUseTarget::Site { .. }));
+    }
+    entry.allowed_uses.is_empty()
+        || entry
+            .allowed_uses
+            .contains(&crate::config::UserCredentialUse::Connector)
+}
+
 impl KernelRuntimeState {
+    /// Owner-only Mail UI helper: lists non-secret names and hosts of Vault
+    /// entries that can serve a manual app-password Mail account.
+    pub async fn mail_list_vault_entries(
+        &self,
+        owner: String,
+        installation: String,
+    ) -> Result<serde_json::Value, crate::local::AppViewChannelError> {
+        use super::app_view_runtime::view_error;
+        let store = self.owned.durable_state_store.clone();
+        let permit = self
+            .app_control()
+            .try_admit()
+            .map_err(|_| view_error("BUSY", "Try again in a moment."))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let denied = || {
+                view_error(
+                    "CAPABILITY_DENIED",
+                    "Only the built-in Mail app can list manual password entries.",
+                )
+            };
+            if !store
+                .app_installation_is_kernel_pinned(&owner, &installation)
+                .map_err(|_| denied())?
+                || store
+                    .get_app_installation(&owner, &installation)
+                    .map_err(|_| denied())?
+                    .app_id
+                    != crate::local::BUILTIN_MAIL_APP_ID
+            {
+                return Err(denied());
+            }
+            let registry = crate::credential::CharioxCredentialRegistry::user()
+                .map_err(|_| view_error("ACCOUNT_UNAVAILABLE", "Could not read Vault entries."))?;
+            let entries: Vec<serde_json::Value> = registry
+                .list()
+                .map_err(|_| view_error("ACCOUNT_UNAVAILABLE", "Could not read Vault entries."))?
+                .into_iter()
+                .filter(usable_mail_vault_entry)
+                .map(|entry| {
+                    let name = entry
+                        .description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or(&entry.id)
+                        .to_owned();
+                    serde_json::json!({
+                        "id": entry.id,
+                        "name": name,
+                        "hosts": entry.allowed_hosts,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({ "entries": entries }))
+        })
+        .await
+        .map_err(|_| view_error("BUSY", "Try again in a moment."))?
+    }
+
+    /// Owner-only Mail UI setup: either saves a newly typed app password into
+    /// the owner's unlocked Vault and binds it to Mail's IMAP/SMTP endpoints in
+    /// one step, or binds an existing Vault entry the owner explicitly chose
+    /// (extending its Site uses when it belongs to another site).
+    pub async fn mail_save_app_password(
+        &self,
+        owner: String,
+        installation: String,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value, crate::local::AppViewChannelError> {
+        use super::app_view_runtime::view_error;
+        use super::owner_vault::{
+            commit_entry, owner_credential, owner_value, vault_key, BindingChange,
+        };
+        use super::vault_command::entry_with_added_use;
+        use crate::config::{VaultUseBinding, VaultUseTarget, VaultValueKind};
+        use crate::local::VaultPassphrase;
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Setup {
+            account: String,
+            #[serde(default)]
+            password: Option<VaultPassphrase>,
+            #[serde(default)]
+            vault_credential_id: Option<String>,
+            endpoints: Vec<AppAccountEndpoint>,
+        }
+        let Setup {
+            account,
+            password,
+            vault_credential_id,
+            endpoints,
+        } = serde_json::from_value(input).map_err(|_| {
+            view_error(
+                "INVALID_INPUT",
+                "Enter an account name, password or Vault entry, and mail servers.",
+            )
+        })?;
+        let account = account.trim().to_owned();
+        if !account_name(&account) {
+            return Err(view_error(
+                "INVALID_INPUT",
+                "Use lowercase letters, digits, or hyphens for the Name in Vault (up to 32 characters).",
+            ));
+        }
+        if endpoints.is_empty() || endpoints.len() > 4 {
+            return Err(view_error(
+                "INVALID_INPUT",
+                "Enter incoming (IMAP) and outgoing (SMTP) servers.",
+            ));
+        }
+        let password = password.filter(|pw| !pw.expose_secret().is_empty());
+        let vault_credential_id = vault_credential_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if password.is_some() == vault_credential_id.is_some() {
+            return Err(view_error(
+                "INVALID_INPUT",
+                "Enter an app password or choose a saved Vault entry.",
+            ));
+        }
+
+        // 1. Validate built-in Mail and signed TCP allowed ports (off the Vault lock).
+        let store = self.owned.durable_state_store.clone();
+        let check_owner = owner.clone();
+        let check_installation = installation.clone();
+        let check_endpoints = endpoints.clone();
+        let permit = self
+            .app_control()
+            .try_admit()
+            .map_err(|_| view_error("BUSY", "Try again in a moment."))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let denied = || {
+                view_error(
+                    "CAPABILITY_DENIED",
+                    "Only the built-in Mail app can connect a manual app password.",
+                )
+            };
+            if !store
+                .app_installation_is_kernel_pinned(&check_owner, &check_installation)
+                .map_err(|_| denied())?
+                || store
+                    .get_app_installation(&check_owner, &check_installation)
+                    .map_err(|_| denied())?
+                    .app_id
+                    != crate::local::BUILTIN_MAIL_APP_ID
+            {
+                return Err(denied());
+            }
+            let caps = store
+                .active_app_connection_capabilities(&check_owner, &check_installation)
+                .map_err(|_| denied())?;
+            let tcp = caps.tcp.as_ref().ok_or_else(denied)?;
+            if !check_endpoints
+                .iter()
+                .all(|ep| valid_endpoint(ep, &tcp.allowed_ports))
+            {
+                return Err(view_error(
+                    "INVALID_INPUT",
+                    "Use a valid server hostname and supported mail port.",
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| view_error("BUSY", "Try saving the account again."))??;
+
+        let mut distinct_hosts: Vec<String> = Vec::new();
+        for ep in &endpoints {
+            let host = ep.host.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !distinct_hosts.contains(&host) {
+                distinct_hosts.push(host);
+            }
+        }
+        let all_endpoints: Vec<(String, u16)> = endpoints
+            .iter()
+            .map(|ep| (ep.host.trim().to_ascii_lowercase(), ep.port))
+            .collect();
+
+        // 2. Create or adapt the owner Vault entry (never holding app_control or history locks).
+        let resolved_credential_id = if let Some(pw) = password {
+            self.require_unlocked_vault().map_err(map_vault_error)?;
+            let _guard = self.vault_observation_mutation_guard().await;
+            self.require_unlocked_vault().map_err(map_vault_error)?;
+            let mut origins = Vec::with_capacity(distinct_hosts.len());
+            for host in &distinct_hosts {
+                origins.push(normalize_site_origin(host)?);
+            }
+            let target = VaultUseTarget::site(&origins[0]).map_err(map_vault_error)?;
+            let mut extra_targets = Vec::new();
+            for origin in origins.iter().skip(1) {
+                extra_targets.push(VaultUseTarget::site(origin).map_err(map_vault_error)?);
+            }
+            let use_binding = VaultUseBinding {
+                target,
+                extra_targets,
+                value_kind: VaultValueKind::Secret,
+            };
+            let service = self
+                .home_runtime_secret_service()
+                .map_err(map_vault_error)?;
+            let registry =
+                crate::credential::CharioxCredentialRegistry::user().map_err(map_vault_error)?;
+            let mut entry =
+                owner_credential(owner.clone(), account.clone(), "Password", use_binding)
+                    .map_err(map_vault_error)?;
+            let value = owner_value(&mut entry, pw.expose_secret()).map_err(map_vault_error)?;
+            let id = entry.id.clone();
+            commit_entry(
+                &service,
+                &registry,
+                None,
+                entry,
+                Some(value.as_str()),
+                "Saved for Mail account",
+                BindingChange::Keep,
+            )
+            .map_err(map_vault_error)?;
+            id
+        } else {
+            let chosen_ref = vault_credential_id.expect("checked above");
+            let service = self
+                .home_runtime_secret_service()
+                .map_err(map_vault_error)?;
+            let registry =
+                crate::credential::CharioxCredentialRegistry::user().map_err(map_vault_error)?;
+            let previous = match registry.get(&chosen_ref).map_err(map_vault_error)? {
+                Some(entry) => entry,
+                None => {
+                    let all = registry.list().map_err(map_vault_error)?;
+                    let matches: Vec<_> = all
+                        .into_iter()
+                        .filter(|entry| {
+                            entry.description.as_deref().map(str::trim) == Some(chosen_ref.as_str())
+                        })
+                        .collect();
+                    match matches.as_slice() {
+                        [only] => only.clone(),
+                        [] => {
+                            return Err(view_error(
+                                "ACCOUNT_UNAVAILABLE",
+                                &format!("No Vault password named `{chosen_ref}` was found."),
+                            ));
+                        }
+                        _ => {
+                            return Err(view_error(
+                                "ACCOUNT_UNAVAILABLE",
+                                &format!(
+                                    "More than one Vault entry is named `{chosen_ref}`. Pick it by ID or rename one in Vault."
+                                ),
+                            ));
+                        }
+                    }
+                }
+            };
+            if !usable_mail_vault_entry(&previous) {
+                return Err(view_error(
+                    "ACCOUNT_UNAVAILABLE",
+                    "This Vault entry cannot be used as a Mail app password. Choose a Password or API key entry, or type an app password above.",
+                ));
+            }
+            let id = previous.id.clone();
+            // If the entry already covers the mail servers (exact host or same registered domain),
+            // bind it without modifying the Vault entry. Otherwise the owner explicitly picked a
+            // different-site entry for this account, so add these exact server hosts to it.
+            if service
+                .validate_app_tcp_account(&id, &all_endpoints)
+                .is_err()
+            {
+                self.require_unlocked_vault().map_err(map_vault_error)?;
+                let _guard = self.vault_observation_mutation_guard().await;
+                self.require_unlocked_vault().map_err(map_vault_error)?;
+                let service = self
+                    .home_runtime_secret_service()
+                    .map_err(map_vault_error)?;
+                let registry = crate::credential::CharioxCredentialRegistry::user()
+                    .map_err(map_vault_error)?;
+                let previous = super::owner_vault::registered_entry(&registry, &id)
+                    .map_err(map_vault_error)?;
+                if previous
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.use_binding.as_ref())
+                    .is_some()
+                {
+                    let mut updated = previous.clone();
+                    let mut changed = false;
+                    for host in &distinct_hosts {
+                        let origin = normalize_site_origin(host)?;
+                        let target = VaultUseTarget::site(&origin).map_err(map_vault_error)?;
+                        let (next, added) =
+                            entry_with_added_use(&updated, target).map_err(map_vault_error)?;
+                        updated = next;
+                        changed |= added;
+                    }
+                    if changed {
+                        let value = service
+                            .vault_secret_for_dictation(
+                                vault_key(&previous).map_err(map_vault_error)?,
+                            )
+                            .map_err(map_vault_error)?
+                            .ok_or_else(|| {
+                                view_error(
+                                    "ACCOUNT_UNAVAILABLE",
+                                    "This Vault entry has no saved password.",
+                                )
+                            })?;
+                        commit_entry(
+                            &service,
+                            &registry,
+                            Some(previous),
+                            updated,
+                            Some(value.as_str()),
+                            "Added Mail server use by owner",
+                            BindingChange::Rebind,
+                        )
+                        .map_err(map_vault_error)?;
+                    }
+                } else if !previous.allowed_hosts.is_empty() {
+                    let mut updated = previous.clone();
+                    for host in &distinct_hosts {
+                        if !updated
+                            .allowed_hosts
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(host))
+                        {
+                            updated.allowed_hosts.push(host.clone());
+                        }
+                    }
+                    registry.upsert(updated).map_err(map_vault_error)?;
+                }
+            }
+            id
+        };
+
+        // 3. Persist the Mail app_account_bindings row and fence stale streams.
+        let store = self.owned.durable_state_store.clone();
+        let permit = self
+            .app_control()
+            .try_admit()
+            .map_err(|_| view_error("BUSY", "Try again in a moment."))?;
+        let revision = format!("vb-{:016x}", rand::random::<u64>());
+        let binding = AccountBinding {
+            account: account.clone(),
+            credential: "mail-account".into(),
+            vault_credential_id: resolved_credential_id.clone(),
+            vault_binding_id: revision.clone(),
+            allow: chariox_app_package::RouteSafety::Write,
+            auth_kind: AccountAuthKind::Secret,
+            tcp_endpoints: endpoints
+                .into_iter()
+                .map(|ep| AccountEndpoint {
+                    host: ep.host.trim().to_ascii_lowercase(),
+                    port: ep.port,
+                    starttls: ep.starttls,
+                })
+                .collect(),
+            bound_at_ms: crate::session::unix_epoch_ms(),
+        };
+        let bind_owner = owner.clone();
+        let bind_installation = installation.clone();
+        let bind_account = account.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store
+                .app_account_command(AccountCommand::Bind {
+                    owner: bind_owner.clone(),
+                    installation: bind_installation.clone(),
+                    binding,
+                })
+                .map_err(|code| match code {
+                    "LIMIT_EXCEEDED" => view_error(
+                        "LIMIT_EXCEEDED",
+                        "Too many mail accounts are connected. Remove one before adding another.",
+                    ),
+                    _ => view_error(
+                        "STORAGE_UNAVAILABLE",
+                        "Could not save the Vault connection for Mail. Try again.",
+                    ),
+                })?;
+            crate::runtime::app_tcp::fence_account_streams(
+                &bind_owner,
+                &bind_installation,
+                &bind_account,
+            );
+            Ok(())
+        })
+        .await
+        .map_err(|_| view_error("BUSY", "Try saving the account again."))??;
+        Ok(serde_json::json!({
+            "bindingId": revision,
+            "vaultCredentialId": resolved_credential_id,
+        }))
+    }
+
+    /// Mail's manual app-password setup binds an existing owner Vault entry to
+    /// the IMAP and SMTP endpoints the person (or their confirmed agent action)
+    /// just saved, so Mail can read and send immediately with no second prompt.
+    pub async fn mail_manual_account(
+        &self,
+        owner: String,
+        installation: String,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value, crate::local::AppViewChannelError> {
+        use super::app_view_runtime::view_error;
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Setup {
+            account: String,
+            #[serde(default)]
+            credential: Option<String>,
+            endpoints: Vec<AppAccountEndpoint>,
+        }
+        let Setup {
+            account,
+            credential,
+            endpoints,
+        } = serde_json::from_value(input).map_err(|_| {
+            view_error(
+                "INVALID_INPUT",
+                "Enter a Vault name and incoming/outgoing mail servers.",
+            )
+        })?;
+        let account = account.trim().to_owned();
+        if !account_name(&account) {
+            return Err(view_error(
+                "INVALID_INPUT",
+                "Use lowercase letters, digits, or hyphens for the Name in Vault (up to 32 characters).",
+            ));
+        }
+        if endpoints.is_empty() || endpoints.len() > 4 {
+            return Err(view_error(
+                "INVALID_INPUT",
+                "Enter incoming (IMAP) and outgoing (SMTP) servers.",
+            ));
+        }
+        let vault_ref = credential
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(account.as_str())
+            .to_owned();
+        let store = self.owned.durable_state_store.clone();
+        let vault = self
+            .home_runtime_secret_service()
+            .map_err(|_| view_error("ACCOUNT_UNAVAILABLE", "Unlock Vault and try again."))?;
+        let permit = self
+            .app_control()
+            .try_admit()
+            .map_err(|_| view_error("BUSY", "Try again in a moment."))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let denied = || {
+                view_error(
+                    "CAPABILITY_DENIED",
+                    "Only the built-in Mail app can connect a manual app password.",
+                )
+            };
+            if !store
+                .app_installation_is_kernel_pinned(&owner, &installation)
+                .map_err(|_| denied())?
+                || store
+                    .get_app_installation(&owner, &installation)
+                    .map_err(|_| denied())?
+                    .app_id
+                    != crate::local::BUILTIN_MAIL_APP_ID
+            {
+                return Err(denied());
+            }
+            let caps = store
+                .active_app_connection_capabilities(&owner, &installation)
+                .map_err(|_| denied())?;
+            let tcp = caps.tcp.as_ref().ok_or_else(denied)?;
+            if !endpoints
+                .iter()
+                .all(|ep| valid_endpoint(ep, &tcp.allowed_ports))
+            {
+                return Err(view_error(
+                    "INVALID_INPUT",
+                    "Use a valid server hostname and supported mail port.",
+                ));
+            }
+            let all_endpoints: Vec<(String, u16)> = endpoints
+                .iter()
+                .map(|ep| (ep.host.trim().to_ascii_lowercase(), ep.port))
+                .collect();
+            let resolved = match vault.resolve_app_tcp_account(&vault_ref, &all_endpoints) {
+                Ok(entry) => entry,
+                Err(first_error) => {
+                    // When re-saving an existing manual account whose Vault entry was bound
+                    // under a different canonical id, keep validating that existing entry.
+                    let existing = store
+                        .app_account(&owner, &installation, &account)
+                        .ok()
+                        .flatten()
+                        .filter(|grant| grant.auth_kind == AccountAuthKind::Secret);
+                    match existing.and_then(|grant| {
+                        vault
+                            .validate_app_tcp_account(&grant.vault_credential_id, &all_endpoints)
+                            .ok()
+                    }) {
+                        Some(entry) => entry,
+                        None => {
+                            return Err(view_error(
+                                "ACCOUNT_UNAVAILABLE",
+                                &first_error.to_string(),
+                            ));
+                        }
+                    }
+                }
+            };
+            if only_with_oauth2(crate::credential::made_by_sign_in(resolved)).is_err() {
+                return Err(view_error(
+                    "ACCOUNT_UNAVAILABLE",
+                    "This Vault entry belongs to a provider sign-in; sign in with that provider or save an app password in Vault.",
+                ));
+            }
+            let revision = format!("vb-{:016x}", rand::random::<u64>());
+            let binding = AccountBinding {
+                account: account.clone(),
+                credential: "mail-account".into(),
+                vault_credential_id: resolved.id.clone(),
+                vault_binding_id: revision.clone(),
+                allow: chariox_app_package::RouteSafety::Write,
+                auth_kind: AccountAuthKind::Secret,
+                tcp_endpoints: endpoints
+                    .into_iter()
+                    .map(|ep| AccountEndpoint {
+                        host: ep.host.trim().to_ascii_lowercase(),
+                        port: ep.port,
+                        starttls: ep.starttls,
+                    })
+                    .collect(),
+                bound_at_ms: crate::session::unix_epoch_ms(),
+            };
+            store
+                .app_account_command(AccountCommand::Bind {
+                    owner: owner.clone(),
+                    installation: installation.clone(),
+                    binding,
+                })
+                .map_err(|code| match code {
+                    "LIMIT_EXCEEDED" => view_error(
+                        "LIMIT_EXCEEDED",
+                        "Too many mail accounts are connected. Remove one before adding another.",
+                    ),
+                    _ => view_error(
+                        "STORAGE_UNAVAILABLE",
+                        "Could not save the Vault connection for Mail. Try again.",
+                    ),
+                })?;
+            crate::runtime::app_tcp::fence_account_streams(&owner, &installation, &account);
+            Ok(serde_json::json!({"bindingId": revision}))
+        })
+        .await
+        .map_err(|_| view_error("BUSY", "Try saving the account again."))?
+    }
+
     /// Mail's manual setup reuses an existing app password. The owner chooses
     /// the DAV server, and the Vault must already authorize that destination.
     pub async fn mail_calendar_host(

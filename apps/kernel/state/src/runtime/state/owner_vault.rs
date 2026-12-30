@@ -21,7 +21,7 @@ fn failure(message: &str) -> DaemonError {
 
 /// The value to store: a payment card canonically, with its summary in the entry;
 /// every other kind as typed.
-fn owner_value(
+pub(super) fn owner_value(
     entry: &mut UserCredentialConfig,
     value: &str,
 ) -> Result<zeroize::Zeroizing<String>, DaemonError> {
@@ -507,7 +507,7 @@ impl KernelRuntimeState {
     }
 }
 
-fn registered_entry(
+pub(super) fn registered_entry(
     registry: &crate::credential::CharioxCredentialRegistry,
     id: &str,
 ) -> Result<UserCredentialConfig, DaemonError> {
@@ -515,7 +515,7 @@ fn registered_entry(
         .get(id)?
         .ok_or_else(|| failure("This entry is no longer in the Vault."))
 }
-fn vault_key(entry: &UserCredentialConfig) -> Result<&str, DaemonError> {
+pub(super) fn vault_key(entry: &UserCredentialConfig) -> Result<&str, DaemonError> {
     match &entry.source {
         UserCredentialSourceConfig::Vault { key } => Ok(key),
         _ => Err(failure("This entry does not store its value in the Vault.")),

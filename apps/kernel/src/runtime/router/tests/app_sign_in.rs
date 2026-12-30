@@ -951,3 +951,471 @@ async fn card_276_mail_sign_in_needs_no_pre_card_and_locked_vault_still_refuses(
         "locked Vault must not bind any account"
     );
 }
+
+fn builtin_mail_fixture_package() -> (Vec<u8>, chariox_app_package::TrustedPublisher) {
+    let mut manifest: chariox_app_package::v2::ManifestV2 = serde_json::from_value(json!({
+        "schema": "chariox.app.v2",
+        "appId": "com.chariox.mail",
+        "version": "1.0.0",
+        "displayName": "Mail",
+        "publisher": {"id": "com.example", "keyId": "state-key", "name": "Developer"},
+        "appContractVersion": 3,
+        "resourcePolicy": "chariox.app.resources.v1",
+        "brokerContract": "1.2.0",
+        "requiredFeatures": [],
+        "runtime": {"engine": "node", "entry": "runtime/index.mjs"},
+        "build": {"language": "javascript", "toolchain": "node-lts@24", "sdkVersion": "0.1.0"},
+        "ui": {"entry": "ui/index.html"},
+        "capabilities": {
+            "tcp": {
+                "allowedPorts": [143, 443, 465, 587, 993, 2525],
+                "allowDynamicHosts": true,
+                "requireTls": true,
+                "allowStartTls": true
+            }
+        }
+    }))
+    .unwrap();
+    manifest.required_features = manifest.derive_features();
+    let files = std::collections::BTreeMap::from([
+        (
+            "runtime/index.mjs".to_string(),
+            b"export default function register() {}".to_vec(),
+        ),
+        (
+            "ui/index.html".to_string(),
+            b"<!doctype html><title>Mail</title>".to_vec(),
+        ),
+    ]);
+    let key = ed25519_dalek::SigningKey::from_bytes(&[71; 32]);
+    let bytes = chariox_app_package::v2::pack(
+        &manifest,
+        &files,
+        &key,
+        &[],
+        &chariox_app_package::Limits::default(),
+    )
+    .unwrap();
+    let publisher = chariox_app_package::TrustedPublisher {
+        publisher_id: "com.example".into(),
+        key_id: "state-key".into(),
+        public_key: key.verifying_key(),
+    };
+    (bytes, publisher)
+}
+
+fn install_builtin_mail_fixture(store: &crate::durable_state::DurableKernelStateStore) -> String {
+    let (bytes, publisher) = builtin_mail_fixture_package();
+    crate::durable_state::app_state::fixture_copy_installation(
+        store,
+        OWNER,
+        "builtin-mail",
+        "dep-builtin-mail",
+        (bytes.clone(), publisher.clone()),
+    );
+    let verified = chariox_app_package::verify_app(
+        &bytes,
+        &chariox_app_package::VerificationPolicy::new(
+            crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+            vec![publisher],
+        ),
+    )
+    .unwrap();
+    chariox_app_runtime::release_store::ReleaseStore::open_or_create(store.path())
+        .unwrap()
+        .stage(
+            &verified,
+            &bytes,
+            chariox_app_runtime::release_store::StageBudget {
+                max_stage_bytes: 1024 * 1024,
+                reserved_bytes: 1024 * 1024,
+                host_reserve_bytes: 1024 * 1024,
+            },
+        )
+        .unwrap();
+    assert!(store
+        .app_installation_is_kernel_pinned(OWNER, "builtin-mail")
+        .unwrap());
+    assert_eq!(
+        store
+            .get_app_installation(OWNER, "builtin-mail")
+            .unwrap()
+            .app_id,
+        crate::local::BUILTIN_MAIL_APP_ID
+    );
+    assert!(store
+        .active_app_connection_capabilities(OWNER, "builtin-mail")
+        .unwrap()
+        .tcp
+        .is_some());
+    "builtin-mail".to_string()
+}
+
+#[tokio::test]
+async fn row_3134_mail_manual_account_binds_owner_vault_entry_without_second_question() {
+    crate::test_support::isolated_env_test!();
+    use crate::config::{VaultUseBinding, VaultUseTarget, VaultValueKind};
+    use crate::durable_state::app_accounts::AccountAuthKind;
+    use crate::local::{
+        KernelConnectionClass, LocalDaemonRequest, LocalDaemonResponse, OwnerVaultRequest,
+        OwnerVaultResult, VaultPassphrase,
+    };
+
+    let mail_caps = json!({
+        "tcp": {
+            "allowedPorts": [143, 443, 465, 587, 993, 2525],
+            "allowDynamicHosts": true,
+            "requireTls": true,
+            "allowStartTls": true
+        }
+    });
+    let machine = Machine::with_app(mail_caps.clone(), true);
+    let state = machine.router.runtime_state();
+    let mail_id = install_builtin_mail_fixture(&machine.store);
+
+    // Owner creates a normal Password entry in the Vault window ("standin-mail" -> 127.0.0.1).
+    let create_req = LocalDaemonRequest::OwnerVault(OwnerVaultRequest::Create {
+        name: "standin-mail".into(),
+        kind: "Password".into(),
+        use_binding: VaultUseBinding {
+            target: VaultUseTarget::site("https://127.0.0.1").unwrap(),
+            extra_targets: vec![],
+            value_kind: VaultValueKind::Secret,
+        },
+        value: VaultPassphrase::new("standin-pass-secret"),
+    });
+    let mut create_cmd =
+        KernelCommand::from_local_request("mail-manual-vault-create", None, None, &create_req);
+    create_cmd.caller.connection_class = Some(KernelConnectionClass::Terminal);
+    let created = machine
+        .router
+        .dispatch(create_cmd, create_req)
+        .await
+        .expect("owner Vault Password creation must succeed");
+    let created_id = match created {
+        LocalDaemonResponse::OwnerVault {
+            result: OwnerVaultResult::Saved { id },
+        } => id,
+        other => panic!("unexpected owner vault response: {other:?}"),
+    };
+    assert!(created_id.starts_with("owner-"));
+
+    // Saving the manual account binds the Vault entry to Mail's IMAP + SMTP endpoints automatically.
+    let bound = state
+        .mail_manual_account(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "standin-mail",
+                "endpoints": [
+                    { "host": "127.0.0.1", "port": 993, "starttls": false },
+                    { "host": "127.0.0.1", "port": 465, "starttls": false }
+                ]
+            }),
+        )
+        .await
+        .expect("manual mail account binding must succeed");
+    let binding_id = bound["bindingId"]
+        .as_str()
+        .expect("bindingId must be returned");
+    assert!(binding_id.starts_with("vb-"));
+
+    let accounts = machine.store.app_accounts(OWNER, &mail_id).unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].account, "standin-mail");
+    assert_eq!(accounts[0].credential, "mail-account");
+    assert_eq!(accounts[0].auth_kind, AccountAuthKind::Secret);
+    assert_eq!(accounts[0].vault_credential_id, created_id);
+    assert_eq!(accounts[0].vault_binding_id, binding_id);
+    assert!(accounts[0].matches_tcp_endpoint("127.0.0.1", 993));
+    assert!(accounts[0].matches_tcp_endpoint("127.0.0.1", 465));
+
+    // Runtime secret lookup succeeds for both IMAP and SMTP endpoints using the stored canonical id.
+    let secrets = state.home_runtime_secret_service().unwrap();
+    let (_, imap_pw) = secrets
+        .app_tcp_account_secret(&accounts[0].vault_credential_id, "127.0.0.1", 993)
+        .expect("IMAP secret must resolve");
+    assert_eq!(imap_pw.as_str(), "standin-pass-secret");
+    let (_, smtp_pw) = secrets
+        .app_tcp_account_secret(&accounts[0].vault_credential_id, "127.0.0.1", 465)
+        .expect("SMTP secret must resolve");
+    assert_eq!(smtp_pw.as_str(), "standin-pass-secret");
+
+    // Connecting CalDAV right after manual save works against the newly created binding.
+    let cal = state
+        .mail_calendar_host(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({ "account": "standin-mail", "host": "127.0.0.1" }),
+        )
+        .await
+        .expect("CalDAV connection must succeed after manual bind");
+    assert!(cal["bindingId"].as_str().unwrap().starts_with("vb-"));
+
+    // Wrong server host is refused.
+    let wrong_host = state
+        .mail_manual_account(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "standin-mail",
+                "endpoints": [{ "host": "other.example.test", "port": 993, "starttls": false }]
+            }),
+        )
+        .await
+        .expect_err("wrong server host must be refused");
+    assert_eq!(wrong_host.code, "ACCOUNT_UNAVAILABLE");
+
+    // Condition 1 (the person's way first): typing app password straight into Mail's form saves into
+    // unlocked Vault and binds IMAP + SMTP in one call, with zero Vault window and zero second question.
+    let direct = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "direct-mail",
+                "password": "direct-app-password-secret",
+                "endpoints": [
+                    { "host": "imap.direct.example", "port": 993, "starttls": false },
+                    { "host": "smtp.direct.example", "port": 465, "starttls": false }
+                ]
+            }),
+        )
+        .await
+        .expect("direct Mail form password save must succeed");
+    let direct_binding_id = direct["bindingId"].as_str().unwrap();
+    let direct_cred_id = direct["vaultCredentialId"].as_str().unwrap();
+    assert!(direct_binding_id.starts_with("vb-"));
+    assert!(direct_cred_id.starts_with("owner-"));
+    let direct_secrets = state.home_runtime_secret_service().unwrap();
+    assert_eq!(
+        direct_secrets
+            .app_tcp_account_secret(direct_cred_id, "imap.direct.example", 993)
+            .unwrap()
+            .1
+            .as_str(),
+        "direct-app-password-secret"
+    );
+    assert_eq!(
+        direct_secrets
+            .app_tcp_account_secret(direct_cred_id, "smtp.direct.example", 465)
+            .unwrap()
+            .1
+            .as_str(),
+        "direct-app-password-secret"
+    );
+
+    // Condition 2: existing Vault entry saved under website (`mail.provider.example`) matches
+    // `imap.provider.example` + `smtp.provider.example` (same registered domain), while a foreign-site
+    // entry is refused automatically and only binds when the person explicitly picks it in Mail's form.
+    let site_req = LocalDaemonRequest::OwnerVault(OwnerVaultRequest::Create {
+        name: "provider-web".into(),
+        kind: "Password".into(),
+        use_binding: VaultUseBinding {
+            target: VaultUseTarget::site("https://mail.provider.example").unwrap(),
+            extra_targets: vec![],
+            value_kind: VaultValueKind::Secret,
+        },
+        value: VaultPassphrase::new("provider-pass-secret"),
+    });
+    let mut site_cmd =
+        KernelCommand::from_local_request("mail-site-vault-create", None, None, &site_req);
+    site_cmd.caller.connection_class = Some(KernelConnectionClass::Terminal);
+    let site_id = match machine.router.dispatch(site_cmd, site_req).await.unwrap() {
+        LocalDaemonResponse::OwnerVault {
+            result: OwnerVaultResult::Saved { id },
+        } => id,
+        other => panic!("unexpected owner vault response: {other:?}"),
+    };
+    let same_domain = state
+        .mail_manual_account(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "provider-mail",
+                "credential": site_id,
+                "endpoints": [
+                    { "host": "imap.provider.example", "port": 993, "starttls": false },
+                    { "host": "smtp.provider.example", "port": 465, "starttls": false }
+                ]
+            }),
+        )
+        .await
+        .expect("same registered domain Vault entry must bind automatically");
+    assert!(same_domain["bindingId"]
+        .as_str()
+        .unwrap()
+        .starts_with("vb-"));
+
+    // Foreign-site entry: refused by automatic bind, allowed when owner explicitly chooses it.
+    let foreign_refused = state
+        .mail_manual_account(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "foreign-mail",
+                "credential": site_id,
+                "endpoints": [{ "host": "imap.other-domain.example", "port": 993, "starttls": false }]
+            }),
+        )
+        .await
+        .expect_err("foreign site must be refused on automatic bind");
+    assert_eq!(foreign_refused.code, "ACCOUNT_UNAVAILABLE");
+
+    let owner_picked = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "foreign-mail",
+                "vaultCredentialId": site_id,
+                "endpoints": [{ "host": "imap.other-domain.example", "port": 993, "starttls": false }]
+            }),
+        )
+        .await
+        .expect("owner picking a different-site Vault entry in Mail must bind it");
+    assert!(owner_picked["bindingId"]
+        .as_str()
+        .unwrap()
+        .starts_with("vb-"));
+    assert_eq!(
+        state
+            .home_runtime_secret_service()
+            .unwrap()
+            .app_tcp_account_secret(&site_id, "imap.other-domain.example", 993)
+            .unwrap()
+            .1
+            .as_str(),
+        "provider-pass-secret"
+    );
+
+    // Owner Vault entry listing returns only names and hosts, never secrets.
+    let listed = state
+        .mail_list_vault_entries(OWNER.into(), mail_id.clone())
+        .await
+        .expect("vault entry listing must succeed for built-in Mail");
+    let listed_str = listed.to_string();
+    assert!(listed_str.contains(&created_id));
+    assert!(!listed_str.contains("standin-pass-secret"));
+    assert!(!listed_str.contains("direct-app-password-secret"));
+    assert!(!listed_str.contains("provider-pass-secret"));
+
+    // Non-built-in app (even with a pinned publisher) cannot call mail_manual_account or mail_save_app_password.
+    let refused = state
+        .mail_manual_account(
+            OWNER.into(),
+            "installed".into(),
+            json!({
+                "account": "standin-mail",
+                "endpoints": [{ "host": "127.0.0.1", "port": 993, "starttls": false }]
+            }),
+        )
+        .await
+        .expect_err("non-Mail app must be refused");
+    assert_eq!(refused.code, "CAPABILITY_DENIED");
+    let refused_save = state
+        .mail_save_app_password(
+            OWNER.into(),
+            "installed".into(),
+            json!({
+                "account": "standin-mail",
+                "password": "secret",
+                "endpoints": [{ "host": "127.0.0.1", "port": 993, "starttls": false }]
+            }),
+        )
+        .await
+        .expect_err("non-Mail app must be refused on mail_save_app_password");
+    assert_eq!(refused_save.code, "CAPABILITY_DENIED");
+}
+
+#[tokio::test]
+async fn row_3134_mail_save_app_password_returns_vault_locked_when_vault_is_locked() {
+    crate::test_support::isolated_env_test!();
+    let root = std::env::temp_dir().join(format!(
+        "chariox-mail-locked-vault-{:016x}",
+        rand::random::<u64>()
+    ));
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let vault_dir = root.join("chariox-secret");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    let vault_path = vault_dir.join("vault.enc");
+    let env_vars = [
+        ("HOME", root.join("home").into_os_string()),
+        ("CHARIOX_HOME", root.join("state").into_os_string()),
+    ];
+    let saved_env: Vec<_> = env_vars
+        .iter()
+        .map(|(k, _)| (*k, std::env::var_os(k)))
+        .collect();
+    for (k, v) in &env_vars {
+        std::env::set_var(k, v);
+    }
+    struct Cleanup {
+        root: std::path::PathBuf,
+        vault_path: std::path::PathBuf,
+        saved_env: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = crate::secret::clear_chariox_encrypted_vault_unlock(&self.vault_path);
+            for (k, v) in &self.saved_env {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+    let _cleanup = Cleanup {
+        root: root.clone(),
+        vault_path: vault_path.clone(),
+        saved_env,
+    };
+
+    let mut config = DaemonConfig::for_tests().with_session_history_root(root.join("history"));
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.service = "chariox-r3134-locked-test".to_owned();
+    config.user_config.credential_vault.path = vault_path.to_string_lossy().into_owned();
+    let app = DaemonApp::bootstrap(config).unwrap();
+    let store = app.durable_state_store();
+    crate::durable_state::app_state::fixture_mail_client_installation(
+        &store,
+        OWNER,
+        json!({
+            "tcp": {
+                "allowedPorts": [143, 443, 465, 587, 993, 2525],
+                "allowDynamicHosts": true,
+                "requireTls": true,
+                "allowStartTls": true
+            }
+        }),
+        true,
+    );
+    let mail_id = install_builtin_mail_fixture(&store);
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+    let err = router
+        .runtime_state()
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "standin-mail",
+                "password": "standin-pass-secret",
+                "endpoints": [
+                    { "host": "127.0.0.1", "port": 993, "starttls": false },
+                    { "host": "127.0.0.1", "port": 465, "starttls": false }
+                ]
+            }),
+        )
+        .await
+        .expect_err("locked Vault must refuse saving password with vault_locked");
+    assert_eq!(err.code, "vault_locked", "{err:?}");
+    assert!(!err.message.contains("standin-pass-secret"));
+    assert!(
+        store.app_accounts(OWNER, &mail_id).unwrap().is_empty(),
+        "locked Vault must not bind any account"
+    );
+}

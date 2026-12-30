@@ -151,6 +151,7 @@ export const AppViewWindow = memo(function AppViewWindow({
   onOpenCommittedInstallation,
   dictationRecorder,
   onOpenDictationSettings,
+  onOpenVault,
 }: {
   readonly navigator: Navigator
   readonly kernelId: KernelId
@@ -185,6 +186,7 @@ export const AppViewWindow = memo(function AppViewWindow({
   readonly onOpenCommittedInstallation?: (installationId: string, roomId: string | null) => void
   readonly dictationRecorder?: DictationRecorder | undefined
   readonly onOpenDictationSettings?: ((kernelId: KernelId | null) => void) | undefined
+  readonly onOpenVault?: ((kernelId: KernelId) => void) | undefined
 }) {
   const effectiveRoomId = roomId ?? null
   const surface = useRef<HTMLElement>(null)
@@ -442,6 +444,7 @@ export const AppViewWindow = memo(function AppViewWindow({
             if (isActive()) dictationActionRef.current(action)
           },
           onPickAgent: known => isActive() ? pickAgent(known) : Promise.resolve(null),
+          ...(onOpenVault ? { onOpenVault: () => { if (isActive()) onOpenVault(kernelId) } } : {}),
         } : {}),
         onPrepareReady: input => {
           if (isActive()) sessionRef.current?.completePrepare(input)

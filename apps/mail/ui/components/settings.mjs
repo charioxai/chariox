@@ -212,6 +212,16 @@ export function createSettingsController({
     authNote.className = 'setup-manual-note';
 
     const displayName = mkField('Your name', 'text', '', 'Your name (optional)');
+    const appPassword = mkField('App password', 'password', '', 'App password');
+    appPassword.inp.autocomplete = 'off';
+    const vaultEntryField = document.createElement('label');
+    vaultEntryField.className = 'field';
+    vaultEntryField.hidden = true;
+    const vaultEntrySpan = document.createElement('span');
+    vaultEntrySpan.textContent = 'Or use a saved password in Vault';
+    const vaultEntrySel = document.createElement('select');
+    vaultEntrySel.innerHTML = '<option value="">Save the app password above</option>';
+    vaultEntryField.append(vaultEntrySpan, vaultEntrySel);
     const vaultLabel = mkField('Name in Vault', 'text', '', 'my-mail');
 
     const dav = mkField('Calendar server (optional)', 'text', '', 'caldav.icloud.com');
@@ -244,8 +254,10 @@ export function createSettingsController({
     formWrap.append(
       authNote,
       displayName.wrap,
-      vaultLabel.wrap,
       authField,
+      appPassword.wrap,
+      vaultEntryField,
+      vaultLabel.wrap,
       dav.wrap,
       imapRow,
       smtpRow,
@@ -255,6 +267,43 @@ export function createSettingsController({
     let activeCfg = GOOGLE_DEFAULT_CONFIG;
     let activeProviderId = 'google';
     let activeProviderLabel = 'Google';
+    let vaultEntriesLoaded = false;
+    let vaultEntriesCount = 0;
+
+    const loadVaultEntries = async () => {
+      if (vaultEntriesLoaded) return;
+      vaultEntriesLoaded = true;
+      try {
+        const res = await callBackend('chariox.account.vault_entries', {});
+        const entries = Array.isArray(res?.entries) ? res.entries : [];
+        vaultEntriesCount = 0;
+        vaultEntrySel.innerHTML = '<option value="">Save the app password above</option>';
+        for (const entry of entries) {
+          if (!entry?.id) continue;
+          const opt = document.createElement('option');
+          opt.value = String(entry.id);
+          const hostText = Array.isArray(entry.hosts) && entry.hosts.length
+            ? ` (${entry.hosts.map((h) => String(h).replace(/^https?:\/\//i, '')).join(', ')})`
+            : '';
+          opt.textContent = `${entry.name || entry.id}${hostText}`;
+          vaultEntrySel.append(opt);
+          vaultEntriesCount += 1;
+        }
+        vaultEntryField.hidden = authSel.value !== 'app_password' || vaultEntriesCount === 0;
+      } catch {
+        vaultEntriesCount = 0;
+        vaultEntryField.hidden = true;
+      }
+    };
+
+    const syncPasswordMode = () => {
+      const isAppPassword = authSel.value === 'app_password';
+      const usingExisting = Boolean(vaultEntrySel.value);
+      appPassword.wrap.hidden = !isAppPassword || usingExisting;
+      if (usingExisting) appPassword.inp.value = '';
+      vaultEntryField.hidden = !isAppPassword || vaultEntriesCount === 0;
+    };
+    vaultEntrySel.addEventListener('change', syncPasswordMode);
 
     const syncAuthButtons = () => {
       const supportsHostOAuth =
@@ -266,7 +315,11 @@ export function createSettingsController({
       saveBtn.className = supportsHostOAuth ? 'btn-ghost' : 'btn-primary';
       authNote.textContent = supportsHostOAuth
         ? `Sign in with ${activeProviderLabel} in Browser. Your credentials stay in Chariox Vault.`
-        : 'Use an app password stored in Chariox Vault to connect this account.';
+        : 'Enter your app password below, or use an app password stored in Chariox Vault.';
+      syncPasswordMode();
+      if (authSel.value === 'app_password') {
+        void loadVaultEntries();
+      }
     };
 
     const existingAccountFor = (email) => {
@@ -387,9 +440,46 @@ export function createSettingsController({
       const vaultAccountLabel = normalizeAccountLabel(effectiveLabel, 'mail-default');
       // Renew an existing account in place (preserving legacy acc-* IDs, drafts, identities, and grants).
       const id = existing?.id || vaultAccountLabel;
-      if (authSel.value === 'app_password' && dav.inp.value.trim()) {
-        const grant = await callBackend('mail_connect_caldav', { account: id, host: dav.inp.value.trim() });
-        vaultBindingIdOverride = grant.bindingId;
+      const imap = {
+        host: imapHost.inp.value.trim(),
+        port: checkImap.port,
+        tls: checkImap.port === 993,
+        starttls: checkImap.port === 143,
+        username: email,
+      };
+      const smtp = {
+        host: smtpHost.inp.value.trim(),
+        port: checkSmtp.port,
+        tls: checkSmtp.port === 465,
+        starttls: checkSmtp.port === 587 || checkSmtp.port === 2525,
+        username: email,
+      };
+      if (authSel.value === 'app_password' && !vaultBindingIdOverride) {
+        const typedPassword = appPassword.inp.value;
+        const chosenVaultId = vaultEntrySel.value;
+        if (typedPassword || chosenVaultId) {
+          try {
+            const saved = await callBackend('chariox.account.save_password', {
+              account: vaultAccountLabel,
+              ...(typedPassword ? { password: typedPassword } : { vaultCredentialId: chosenVaultId }),
+              endpoints: [
+                { host: imap.host, port: imap.port, starttls: imap.starttls },
+                { host: smtp.host, port: smtp.port, starttls: smtp.starttls },
+              ],
+            });
+            vaultBindingIdOverride = String(saved?.bindingId || '');
+            appPassword.inp.value = '';
+            vaultEntriesLoaded = false;
+          } catch (err) {
+            if (err?.code === 'vault_locked') {
+              await callBackend('host.open_vault', {}).catch(() => undefined);
+              throw Object.assign(new Error('Vault is locked. Unlock Vault, then press Save account again.'), {
+                code: 'vault_locked',
+              });
+            }
+            throw err;
+          }
+        }
       }
       await callBackend('mail_account_register', {
         id,
@@ -400,22 +490,13 @@ export function createSettingsController({
         vaultAccountLabel,
         vaultBindingId: vaultBindingIdOverride || '',
         // Another server typed in by hand is another provider.
-        providerId: activeCfg.imap?.host === imapHost.inp.value.trim() ? activeCfg.providerId || 'generic' : 'generic',
-        imap: {
-          host: imapHost.inp.value.trim(),
-          port: checkImap.port,
-          tls: checkImap.port === 993,
-          starttls: checkImap.port === 143,
-          username: email,
-        },
-        smtp: {
-          host: smtpHost.inp.value.trim(),
-          port: checkSmtp.port,
-          tls: checkSmtp.port === 465,
-          starttls: checkSmtp.port === 587 || checkSmtp.port === 2525,
-          username: email,
-        },
+        providerId: activeCfg.imap?.host === imap.host ? activeCfg.providerId || 'generic' : 'generic',
+        imap,
+        smtp,
       });
+      if (authSel.value === 'app_password' && dav.inp.value.trim()) {
+        await callBackend('mail_connect_caldav', { account: id, host: dav.inp.value.trim() });
+      }
       return id;
     };
 
