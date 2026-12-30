@@ -37,17 +37,22 @@ export class FilesRegistry implements FilesRegistryApi {
       }
       return feed.watch(path, changed)
     })
-    const ownChange = (kernels: readonly KernelId[]): (() => void) => {
+    const ownChange = (kernels: readonly KernelId[]): { readonly flush: () => void; readonly end: () => void } => {
       const started = new Map<KernelId, () => void>()
       for (const id of kernels) {
         const feed = this.changes.get(id)
         if (feed && !started.has(id)) started.set(id, feed.beginOwnChange())
       }
-      return () => {
-        for (const end of started.values()) end()
-        for (const id of kernels) {
-          if (!started.has(id)) this.changes.get(id)?.beginOwnChange()()
-        }
+      return {
+        flush: () => {
+          for (const id of kernels) this.changes.get(id)?.flushPending()
+        },
+        end: () => {
+          for (const end of started.values()) end()
+          for (const id of kernels) {
+            if (!started.has(id)) this.changes.get(id)?.beginOwnChange()()
+          }
+        },
       }
     }
     const model = new KernelFilesModel(kernelId, async request => { await this.reached(kernelId); return this.source.requestKernel(kernelId, request as KernelRequest) }, { ...this.options, watch, ownChange, away: () => this.awayReason(kernelId) })

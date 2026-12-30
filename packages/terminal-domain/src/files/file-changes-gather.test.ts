@@ -231,7 +231,7 @@ test("Row 2680 A2: own changes (rename, move, delete, restore, upload) read at o
     await settle()
     assert.equal(listCount(kA), 2)
 
-    await filesA.startTransfer({ sourceKernel: k1, sourcePath: "/home/me/src/two.txt", folder: "/home/me/dst", name: "two-renamed.txt", conflict: "fail", move: true })
+    const moveJob = await filesA.startTransfer({ sourceKernel: k1, sourcePath: "/home/me/src/two.txt", folder: "/home/me/dst", name: "two-renamed.txt", conflict: "fail", move: true })
     await settle()
     const afterMoveAnswer = listCount(kA)
     assert.equal(afterMoveAnswer, 4, "move/rename flushes pending gather right when answer arrives")
@@ -244,6 +244,8 @@ test("Row 2680 A2: own changes (rename, move, delete, restore, upload) read at o
     assert.equal(listCount(kA), 6, "move event reads both columns immediately")
     assert.ok(filesA.cached("/home/me/dst")?.entries.some(e => e.name === "two-renamed.txt"))
     assert.ok(!filesA.cached("/home/me/src")?.entries.some(e => e.name === "two.txt"))
+    kA.progress(moveJob.jobId, { state: "done" })
+    await filesA.refreshTransfers()
 
     // 4. Upload alone and mid-burst: immediate, no extra requests when alone.
     t.mock.timers.tick(600)
@@ -525,25 +527,25 @@ test("Row 2680 A2: visibilitychange to hidden flushes a pending gather immediate
   }
 })
 
-test("Row 2680 A2: async cross-machine move flushes pending gatherings on both machines when transfer finishes", async t => {
+test("Row 2680 A2: own cross-machine move running 3 s reads every 100 ms event at once on both machines, including the last event before list says done", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
   const kA = new FakeKernel()
   const kB = new FakeKernel()
-  kA.put("/home/me/src/big.bin", "123456")
-  kB.put("/remote/dst/keep.txt", "k")
+  kA.put("/home/me/src/seed.bin", "0")
+  kB.put("/remote/dst/seed.bin", "0")
   const linkA = makeLink(k1)
   const linkB = makeLink(k2)
   const links = { [k1]: linkA, [k2]: linkB } as Record<KernelId, ControlledLink>
   let transferState: "copying" | "done" = "copying"
-  const jobId = "job-async-move-1"
+  const jobId = "job-async-move-3s"
   const sendTo = (id: KernelId, req: Record<string, unknown>): Promise<Record<string, unknown>> => {
     if (id === k2 && "StartFileTransfer" in req) {
       return Promise.resolve({
         FileTransfer: {
           job: {
             job_id: jobId, state: transferState,
-            source: { kernel: k1, path: "/home/me/src/big.bin" }, destination: "/remote/dst/big.bin",
-            delete_source: true, bytes_done: 0, bytes_total: 6, files_done: 0, files_total: 1, skipped: 0,
+            source: { kernel: k1, path: "/home/me/src/folder" }, destination: "/remote/dst/folder",
+            delete_source: true, bytes_done: 0, bytes_total: 300, files_done: 0, files_total: 30, skipped: 0,
             current: null, sha256: null, error: null, started_ms: 100, finished_ms: null,
           },
         },
@@ -554,9 +556,10 @@ test("Row 2680 A2: async cross-machine move flushes pending gatherings on both m
         FileTransfers: {
           jobs: [{
             job_id: jobId, state: transferState,
-            source: { kernel: k1, path: "/home/me/src/big.bin" }, destination: "/remote/dst/big.bin",
-            delete_source: true, bytes_done: 6, bytes_total: 6, files_done: 1, files_total: 1, skipped: 0,
-            current: null, sha256: null, error: null, started_ms: 100, finished_ms: transferState === "done" ? 2000 : null,
+            source: { kernel: k1, path: "/home/me/src/folder" }, destination: "/remote/dst/folder",
+            delete_source: true, bytes_done: transferState === "done" ? 300 : 150, bytes_total: 300,
+            files_done: transferState === "done" ? 30 : 15, files_total: 30, skipped: 0,
+            current: null, sha256: null, error: null, started_ms: 100, finished_ms: transferState === "done" ? 3100 : null,
           }],
         },
       })
@@ -573,27 +576,152 @@ test("Row 2680 A2: async cross-machine move flushes pending gatherings on both m
   const stopB = filesB.watchFolder("/remote/dst")
   try {
     await settle()
-    await filesB.startTransfer({ sourceKernel: k1, sourcePath: "/home/me/src/big.bin", folder: "/remote/dst", conflict: "fail", move: true })
-    // Move past the initial 0.5 s post-startTransfer window while the transfer is still copying.
-    t.mock.timers.tick(600)
+    await filesB.startTransfer({ sourceKernel: k1, sourcePath: "/home/me/src/folder", folder: "/remote/dst", conflict: "fail", move: true })
     kA.requests.length = 0
     kB.requests.length = 0
 
-    // Start external bursts on both machines -> both have pending gather timers.
-    linkA.emit(changeEvent(1)); linkB.emit(changeEvent(1))
-    await settle()
-    t.mock.timers.tick(50)
-    linkA.emit(changeEvent(2)); linkB.emit(changeEvent(2))
-    await settle()
-    assert.equal(listCount(kA), 1)
-    assert.equal(listCount(kB), 1)
+    // 30 events, 100 ms apart = 3.0 s while transfer is still reported "copying"; the last event at 3.0 s arrives BEFORE list says "done".
+    for (let i = 1; i <= 30; i += 1) {
+      t.mock.timers.tick(100)
+      kA.put(`/home/me/src/step-${i}.txt`, String(i))
+      kB.put(`/remote/dst/step-${i}.txt`, String(i))
+      linkA.emit(changeEvent(i))
+      linkB.emit(changeEvent(i))
+      await settle()
+      assert.equal(listCount(kA), i, `source k1 reads event ${i} at ${i * 100} ms immediately while move runs`)
+      assert.equal(listCount(kB), i, `destination k2 reads event ${i} at ${i * 100} ms immediately while move runs`)
+    }
+    assert.ok(filesA.cached("/home/me/src")?.entries.some(e => e.name === "step-30.txt"), "last move event read at once on k1 before list says done")
+    assert.ok(filesB.cached("/remote/dst")?.entries.some(e => e.name === "step-30.txt"), "last move event read at once on k2 before list says done")
 
-    // Transfer finishes -> refreshTransfers sees done and flushes pending gathers on BOTH machines immediately!
+    // List now reports done -> own-change stays open for 0.5 s tail, then gathering resumes on both machines.
     transferState = "done"
     await filesB.refreshTransfers()
     await settle()
-    assert.equal(listCount(kA), 2, "async cross-machine move completion flushes source machine k1")
-    assert.equal(listCount(kB), 2, "async cross-machine move completion flushes destination machine k2")
+
+    // 100 ms after done: still within 0.5 s tail -> immediate on both machines.
+    t.mock.timers.tick(100)
+    linkA.emit(changeEvent(31)); linkB.emit(changeEvent(31))
+    await settle()
+    assert.equal(listCount(kA), 31, "k1 immediate within 0.5 s after transfer finishes")
+    assert.equal(listCount(kB), 31, "k2 immediate within 0.5 s after transfer finishes")
+
+    // 600 ms after done (past 0.5 s tail): gathering works again on both machines!
+    t.mock.timers.tick(600)
+    kA.requests.length = 0; kB.requests.length = 0
+    linkA.emit(changeEvent(32)); linkB.emit(changeEvent(32))
+    await settle()
+    t.mock.timers.tick(50)
+    linkA.emit(changeEvent(33)); linkB.emit(changeEvent(33))
+    await settle()
+    assert.equal(listCount(kA), 1, "k1 gathers again after transfer finished + 0.5 s")
+    assert.equal(listCount(kB), 1, "k2 gathers again after transfer finished + 0.5 s")
+    t.mock.timers.tick(450)
+    await settle()
+    assert.equal(listCount(kA), 2)
+    assert.equal(listCount(kB), 2)
+  } finally {
+    stopA(); stopB(); registry.close()
+  }
+})
+
+test("Row 2680 A2: cancelled, failed, and vanished transfer jobs end own-change time so gathering resumes", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] })
+  const kA = new FakeKernel()
+  const kB = new FakeKernel()
+  kA.put("/home/me/src/a.bin", "1")
+  kB.put("/remote/dst/b.bin", "1")
+  const linkA = makeLink(k1)
+  const linkB = makeLink(k2)
+  const links = { [k1]: linkA, [k2]: linkB } as Record<KernelId, ControlledLink>
+  let jobs: Array<Record<string, unknown>> = []
+  let seq = 0
+  const makeJob = (id: string, state: string) => ({
+    job_id: id, state,
+    source: { kernel: k1, path: "/home/me/src/a.bin" }, destination: "/remote/dst/a.bin",
+    delete_source: true, bytes_done: 0, bytes_total: 100, files_done: 0, files_total: 1, skipped: 0,
+    current: null, sha256: null, error: null, started_ms: 100, finished_ms: state === "copying" ? null : 500,
+  })
+  const sendTo = (id: KernelId, req: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    if (id === k2 && "StartFileTransfer" in req) {
+      const job = makeJob(`job-${++seq}`, "copying")
+      jobs = [job]
+      return Promise.resolve({ FileTransfer: { job } })
+    }
+    if (id === k2 && "CancelFileTransfer" in req) {
+      const jobId = (req.CancelFileTransfer as { job_id: string }).job_id
+      const job = makeJob(jobId, "canceled")
+      jobs = [job]
+      return Promise.resolve({ FileTransfer: { job } })
+    }
+    if (id === k2 && "ListFileTransfers" in req) {
+      return Promise.resolve({ FileTransfers: { jobs } })
+    }
+    return (id === k1 ? kA : kB).send(req as never)
+  }
+  const registry = new FilesRegistry(
+    { kernels: createStore(noKernels), requestKernel: sendTo as never, openFileWatchLink: id => links[id]!.link },
+    { pollMs: 5_000, visible: () => true },
+  )
+  const filesA = registry.forKernel(k1)
+  const filesB = registry.forKernel(k2)
+  const stopA = filesA.watchFolder("/home/me/src")
+  const stopB = filesB.watchFolder("/remote/dst")
+  const assertGatheringActive = async (label: string) => {
+    kA.requests.length = 0; kB.requests.length = 0
+    linkA.emit(changeEvent(++seq * 10 + 1)); linkB.emit(changeEvent(seq * 10 + 1))
+    await settle()
+    t.mock.timers.tick(50)
+    linkA.emit(changeEvent(seq * 10 + 2)); linkB.emit(changeEvent(seq * 10 + 2))
+    await settle()
+    assert.equal(listCount(kA), 1, `${label}: k1 gathers again`)
+    assert.equal(listCount(kB), 1, `${label}: k2 gathers again`)
+    t.mock.timers.tick(500)
+    await settle()
+    assert.equal(listCount(kA), 2, `${label}: k1 flushes gathered read`)
+    assert.equal(listCount(kB), 2, `${label}: k2 flushes gathered read`)
+  }
+  try {
+    await settle()
+
+    // 1. Cancelled transfer ends own-change -> gathering works again after 0.5 s.
+    const j1 = await filesB.startTransfer({ sourceKernel: k1, sourcePath: "/home/me/src/a.bin", folder: "/remote/dst", conflict: "fail", move: true })
+    t.mock.timers.tick(1_000) // still running past 0.5 s
+    await filesB.cancelTransfer(j1.jobId)
+    t.mock.timers.tick(600)
+    await assertGatheringActive("after cancelTransfer")
+
+    // 2. Failed transfer seen in refreshTransfers ends own-change -> gathering works again after 0.5 s.
+    const j2 = await filesB.startTransfer({ sourceKernel: k1, sourcePath: "/home/me/src/a.bin", folder: "/remote/dst", conflict: "fail", move: true })
+    t.mock.timers.tick(1_000)
+    jobs = [makeJob(j2.jobId, "failed")]
+    await filesB.refreshTransfers()
+    t.mock.timers.tick(600)
+    await assertGatheringActive("after failed transfer")
+
+    // 3. Vanished transfer (no longer listed by ListFileTransfers) ends own-change -> gathering works again after 0.5 s.
+    await filesB.startTransfer({ sourceKernel: k1, sourcePath: "/home/me/src/a.bin", folder: "/remote/dst", conflict: "fail", move: true })
+    t.mock.timers.tick(1_000)
+    jobs = []
+    await filesB.refreshTransfers()
+    t.mock.timers.tick(600)
+    await assertGatheringActive("after vanished transfer")
+
+    // 4. Closing destination model while a cross-machine move is still running releases source machine k1's own-change hold!
+    await filesB.startTransfer({ sourceKernel: k1, sourcePath: "/home/me/src/a.bin", folder: "/remote/dst", conflict: "fail", move: true })
+    t.mock.timers.tick(1_000)
+    filesB.close()
+    t.mock.timers.tick(600)
+    kA.requests.length = 0
+    linkA.emit(changeEvent(901))
+    await settle()
+    t.mock.timers.tick(50)
+    linkA.emit(changeEvent(902))
+    await settle()
+    assert.equal(listCount(kA), 1, "closing destination model releases source machine k1 own-change hold so k1 gathers again")
+    t.mock.timers.tick(500)
+    await settle()
+    assert.equal(listCount(kA), 2)
   } finally {
     stopA(); stopB(); registry.close()
   }

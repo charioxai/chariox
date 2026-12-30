@@ -29,8 +29,8 @@ export interface FilesModelOptions {
   readonly away?: () => string | null
   /** Files up to this size are sent with their sha256 for the kernel to check; 64 MiB unless a test says otherwise. */
   readonly checksumLimitBytes?: number
-  /** Marks a Files action started by the person on the affected machine(s) so watch events read at once until 0.5 s after it answers. */
-  readonly ownChange?: (kernels: readonly KernelId[]) => () => void
+  /** Marks a Files action started by the person on the affected machine(s) so watch events read at once until 0.5 s after it answers or finishes. */
+  readonly ownChange?: (kernels: readonly KernelId[]) => { readonly flush: () => void; readonly end: () => void }
 }
 
 const readsInFlight = 8
@@ -89,8 +89,8 @@ export class KernelFilesModel implements KernelFiles {
   private readonly checksumLimitBytes: number
   private readonly data: DataStore
   private readonly away: () => string | null
-  private readonly ownChange: (kernels: readonly KernelId[]) => () => void
-  private readonly ownTransfers = new Map<string, readonly KernelId[]>()
+  private readonly ownChange: (kernels: readonly KernelId[]) => { readonly flush: () => void; readonly end: () => void }
+  private readonly ownTransfers = new Map<string, () => void>()
   private homeFolder: Promise<string> | null = null
   private readonly listing = new Map<string, Promise<FolderListing>>()
   private readonly folderWatches = new Map<string, { readonly changed: Set<(listing: FolderListing) => void>; readonly stop: () => void }>()
@@ -114,7 +114,7 @@ export class KernelFilesModel implements KernelFiles {
     this.checksumLimitBytes = options.checksumLimitBytes ?? defaultChecksumLimitBytes
     this.data = options.data ?? createDataStore({ principal: null, persistence: null })
     this.away = options.away ?? (() => null)
-    this.ownChange = options.ownChange ?? (() => () => {})
+    this.ownChange = options.ownChange ?? (() => ({ flush: () => {}, end: () => {} }))
     this.unsubscribeTransfers = this.transfers.subscribe(() => { this.data.put(filesTransfersResource, this.kernelId, undefined, this.transfers.get()); this.syncTransferPolling() })
     this.unsubscribeFolderSyncs = this.folderSyncs.subscribe(() => { this.data.put(filesFolderSyncsResource, this.kernelId, undefined, this.folderSyncs.get()) })
   }
@@ -373,7 +373,7 @@ export class KernelFilesModel implements KernelFiles {
     const uploadId = resume ? partial.id : crypto.randomUUID()
     const sha256 = file.size <= this.checksumLimitBytes ? await digestOf(file, file.size, this.checksumLimitBytes, signal) : null
     throwIfAborted(signal)
-    const endOwnChange = this.ownChange([this.kernelId])
+    const own = this.ownChange([this.kernelId])
     try {
       progress?.({ done: offset, total: file.size })
       let sent = offset
@@ -402,7 +402,7 @@ export class KernelFilesModel implements KernelFiles {
       if (sha256 && finished.sha256 && finished.sha256 !== sha256) throw Error(`${file.name} arrived changed (its checksum differs). Upload it again.`)
       return { path: finished.path }
     } finally {
-      endOwnChange()
+      own.end()
     }
   }
 
@@ -434,11 +434,11 @@ export class KernelFilesModel implements KernelFiles {
       const listed = parseTransfers(this.kernelId, response)
       // A transfer started or canceled while the list was on its way is newer than the list.
       this.transfers.update(current => changes === this.transferChanges ? listed : [...listed.map(job => current.find(known => known.jobId === job.jobId && !transferRunning(known)) ?? job), ...current.filter(known => !listed.some(job => job.jobId === known.jobId))].sort(newestFirst))
-      for (const [jobId, targets] of [...this.ownTransfers]) {
+      for (const [jobId, endOwnChange] of [...this.ownTransfers]) {
         const seen = listed.find(job => job.jobId === jobId)
         if (!seen || !transferRunning(seen)) {
           this.ownTransfers.delete(jobId)
-          if (seen) this.ownChange(targets)()
+          endOwnChange()
         }
       }
     }).finally(() => { this.transferListing = null })
@@ -448,36 +448,48 @@ export class KernelFilesModel implements KernelFiles {
 
   async cancelTransfer(jobId: string): Promise<void> {
     this.refuseIfAway()
-    this.ownTransfers.delete(jobId)
-    this.keepTransfer(parseTransfer(this.kernelId, await this.send(cancelTransferRequest(jobId))))
+    const job = parseTransfer(this.kernelId, await this.send(cancelTransferRequest(jobId)))
+    if (!transferRunning(job)) {
+      const endOwnChange = this.ownTransfers.get(jobId)
+      if (endOwnChange) {
+        this.ownTransfers.delete(jobId)
+        endOwnChange()
+      }
+    }
+    this.keepTransfer(job)
   }
 
   async startTransfer(request: { readonly sourceKernel: KernelId; readonly sourcePath: string; readonly folder: string; readonly name?: string; readonly conflict: FileConflict; readonly move: boolean }): Promise<FileTransfer> {
     this.refuseIfAway()
     const targets: readonly KernelId[] = request.move && request.sourceKernel !== this.kernelId ? [this.kernelId, request.sourceKernel] : [this.kernelId]
-    const endOwnChange = this.ownChange(targets)
-    let job: FileTransfer
+    const own = this.ownChange(targets)
+    let handedOff = false
     try {
-      job = parseTransfer(this.kernelId, await this.send(startTransferRequest({
+      const job = parseTransfer(this.kernelId, await this.send(startTransferRequest({
         sourceKernel: request.sourceKernel === this.kernelId ? null : request.sourceKernel, sourcePath: request.sourcePath, folder: onKernel(request.folder),
         ...(request.name === undefined ? {} : { name: request.name }), conflict: request.conflict, move: request.move,
       })))
+      if (!this.closed && transferRunning(job)) {
+        this.ownTransfers.get(job.jobId)?.()
+        this.ownTransfers.set(job.jobId, own.end)
+        handedOff = true
+        own.flush()
+      }
+      this.keepTransfer(job)
+      return job
     } finally {
-      endOwnChange()
+      if (!handedOff) own.end()
     }
-    if (transferRunning(job)) this.ownTransfers.set(job.jobId, targets)
-    this.keepTransfer(job)
-    return job
   }
 
   async trash(paths: readonly string[]): Promise<TrashResult> {
     this.refuseIfAway()
-    const endOwnChange = this.ownChange([this.kernelId])
+    const own = this.ownChange([this.kernelId])
     let result: TrashResult
     try {
       result = parseTrashed(await this.send(trashRequest(paths.map(onKernel))))
     } finally {
-      endOwnChange()
+      own.end()
     }
     await this.readAgain(result.trashed.map(item => item.path))
     return result
@@ -485,12 +497,12 @@ export class KernelFilesModel implements KernelFiles {
 
   async restore(items: readonly TrashedFile[]): Promise<RestoreResult> {
     this.refuseIfAway()
-    const endOwnChange = this.ownChange([this.kernelId])
+    const own = this.ownChange([this.kernelId])
     let result: RestoreResult
     try {
       result = parseRestored(await this.send(restoreRequest(items)))
     } finally {
-      endOwnChange()
+      own.end()
     }
     await this.readAgain(result.restored)
     return result
@@ -561,6 +573,7 @@ export class KernelFilesModel implements KernelFiles {
 
   close(): void {
     this.closed = true
+    for (const endOwnChange of this.ownTransfers.values()) endOwnChange()
     this.ownTransfers.clear()
     this.unsubscribeTransfers()
     this.unsubscribeFolderSyncs()

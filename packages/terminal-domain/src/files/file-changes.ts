@@ -109,6 +109,11 @@ export class FileChanges {
     }
   }
 
+  /** Flushes a pending gathered reading now, doing nothing when no gathering is pending. */
+  flushPending(): void {
+    if (!this.closed && this.gatherTimer !== undefined) this.flushGathered()
+  }
+
   private clearGather(): void {
     clearTimeout(this.gatherTimer)
     this.gatherTimer = undefined
