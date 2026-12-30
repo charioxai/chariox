@@ -42,11 +42,12 @@ test("a refused slice start names the machine's reason, and the row shows the st
   const { navigator, slice } = machine(() => { Object.assign(slice, { status: "unhealthy", last_error: lockMissing }); return { Error: { message: lockMissing } } })
   const page = await open(navigator)
   await act(async () => { fireEvent.click(page.find("[data-slice-action='start']")!) })
-  assert.deepEqual(page.notices, ["Couldn’t start check-320: Docker isn’t set up for slices on builder yet. Its administrator has to finish the setup."])
+  assert.deepEqual(page.notices, ["Couldn’t start check-320: Docker isn’t set up for slices on builder yet. Run Chariox Setup’s repair on builder."])
+  assert.doesNotMatch(page.notices[0]!, /administrator/i)
   assert.equal(page.find("[data-slice-row='s1']")!.dataset.sliceStatus, "unhealthy")
 
   await act(async () => { fireEvent.click(page.find("[data-slice-inspect='s1']")!) })
-  assert.equal(page.find("[data-slice-last-error]")!.textContent, "Docker isn’t set up for slices on builder yet. Its administrator has to finish the setup.")
+  assert.equal(page.find("[data-slice-last-error]")!.textContent, "Docker isn’t set up for slices on builder yet. Run Chariox Setup’s repair on builder.")
   assert.match(page.find("[data-slice-logs]")!.textContent!, /^\[last error\] local transport/, "the machine's own text stays readable")
 })
 

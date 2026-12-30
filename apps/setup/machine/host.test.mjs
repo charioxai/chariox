@@ -7,7 +7,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
-import { BROWSER_FILES, PREPARE, WITHDRAW, attachment, bubblewrapProfile, prepareBrowser, prepareHost, withdrawHost } from "./host.mjs"
+import { BROWSER_FILES, PREPARE, SLICE_FILES, WITHDRAW, attachment, bubblewrapProfile, prepareBrowser, prepareHost, withdrawHost } from "./host.mjs"
 
 async function folder(t) {
   const dir = await mkdtemp(join(process.env.CHARIOX_BYOM_TEST_STATE ?? tmpdir(), "setup-host-"))
@@ -299,4 +299,66 @@ test("an uninstall takes the Browser out only where Setup brought it", async t =
   await writeFile(loaded, "")
   await withdrawHost(home, { ...host, path: s.bin })
   assert.ok(notices.at(-1).endsWith(`\napparmor_parser -R ${loaded}\nrm ${loaded}`), "its permission is named too")
+})
+
+// Row 2977: Setup prepares Docker admission locks for Slices behind the same one elevation.
+const sliceFiles = Object.fromEntries(SLICE_FILES.map(name => [name, `the slice text of ${name}`]))
+test("Setup prepares Docker for Slices behind the same single elevation and stays silent without Docker", async t => {
+  const works = { sandbox: true, linger: true }
+  // Without Docker on PATH and nothing else missing, Setup needs no elevation.
+  const noDocker = await machine(t, { state: works, slices: { files: sliceFiles }, slicesReady: async () => false })
+  await prepareHost(noDocker.host)
+  assert.deepEqual(noDocker.elevated, [])
+
+  // With Docker on PATH and missing locks, Setup elevates once with SLICE_FILES and skips Browser.
+  let ready = false
+  const withDocker = await machine(t, { state: works, slices: { files: sliceFiles }, slicesReady: async given => { assert.equal(given, sliceFiles); return ready } })
+  await tool(withDocker.host.path, "docker", "exit 0")
+  await prepareHost(withDocker.host)
+  assert.equal(withDocker.elevated.length, 1)
+  assert.deepEqual(withDocker.args().slice(7, 11), ["-", "-", "-", "-"])
+  assert.deepEqual(withDocker.args().slice(11), Object.values(sliceFiles))
+  assert.match(withDocker.notices[0], /prepare Docker for Slices/)
+  ready = true
+  await prepareHost({ ...withDocker.host, slices: { files: sliceFiles } })
+  assert.equal(withDocker.elevated.length, 1, "already provisioned locks need no second elevation")
+
+  // On a bare machine that already elevates for Bubblewrap/Browser, Slices piggyback on that same elevation.
+  const bare = await machine(t, { browser: { files, platform: "linux-x64" }, browserReady: async () => false, slices: { files: sliceFiles }, slicesReady: async () => false })
+  await prepareHost(bare.host)
+  assert.equal(bare.elevated.length, 1)
+  assert.deepEqual(bare.args().slice(7, 11), Object.values(files))
+  assert.deepEqual(bare.args().slice(11), Object.values(sliceFiles))
+  assert.match(bare.notices[0], /prepare Docker for Slices; bring Chrome/)
+})
+
+test("a Slice preparation failure never blocks Setup and never sends the person to an administrator", async t => {
+  const works = { sandbox: true, linger: true }
+  for (const [code, says] of [
+    [47, /Slices could not be prepared for Docker.*chariox-setup --repair/],
+    [1, /Setup could not finish preparing Docker for Slices yet.*chariox-setup --repair/],
+  ]) {
+    const m = await machine(t, { code, state: works, slices: { files: sliceFiles }, slicesReady: async () => false })
+    await tool(m.host.path, "docker", "exit 0")
+    await prepareHost(m.host)
+    await prepareHost(m.host)
+    assert.equal(m.elevated.length, 1)
+    assert.equal(m.notices.length, 2)
+    assert.match(m.notices[1], says)
+    assert.doesNotMatch(m.notices[1], /administrator/i)
+  }
+
+  // PREPARE runs install-root.sh install-slices, exits 47 on failure, and still runs Browser cleanly.
+  const s = await steps(t, "exit 0"), log = join(s.dir, "calls")
+  const okSlices = { ...sliceFiles, "install-root.sh": `echo "slices $* $(ls "$(dirname "$0")" | wc -l)" >>${log}` }
+  const args = ["-", "-", "-", s.profiles, "", "", "600", "-", "-", "-", "-"]
+  const good = s.run(PREPARE, [...args, ...SLICE_FILES.map(name => okSlices[name])])
+  assert.equal(good.status, 0, good.stderr)
+  assert.deepEqual(await s.calls(), ["slices install-slices 3"])
+
+  const badSlices = { ...sliceFiles, "install-root.sh": `echo '[chariox-install] error: unsafe lock' >&2; exit 1` }
+  const bad = s.run(PREPARE, [...args, ...SLICE_FILES.map(name => badSlices[name])])
+  assert.equal(bad.status, 47)
+  assert.match(bad.stderr, /unsafe lock/)
+  assert.doesNotMatch(bad.stderr, /chariox-install/)
 })
