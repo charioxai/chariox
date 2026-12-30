@@ -985,6 +985,7 @@ fn is_external_slice_auth_request(grant_id: &str, request: &LocalDaemonRequest) 
             LocalDaemonRequest::StartSliceProviderLogin(_)
                 | LocalDaemonRequest::ImportSliceProviderAuth(_)
                 | LocalDaemonRequest::RemoveSliceProviderAuth(_)
+                | LocalDaemonRequest::RepairMachineSlices(_)
         )
 }
 

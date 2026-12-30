@@ -954,3 +954,33 @@ fn local_daemon_protocol_slice_provider_login_shape_is_versioned() {
         "a92b8e698af45ba2c2e9a15a169dcf6d3f159f785a3422d715078dd26f9f120a"
     );
 }
+
+#[test]
+fn repair_machine_slices_protocol_shape_roundtrips() {
+    let request =
+        LocalDaemonRequest::RepairMachineSlices(crate::local::RepairMachineSlicesRequest {
+            credential_id: Some("owner-login-1".to_string()),
+            timeout_seconds: Some(120),
+        });
+    let response = LocalDaemonResponse::MachineSlicesRepaired {
+        machine: "machine-1".to_string(),
+        status: "repaired".to_string(),
+        detail: "Slices are ready on this machine.".to_string(),
+    };
+    let encoded_req = serde_json::to_value(&request).expect("encode RepairMachineSlices");
+    let encoded_res = serde_json::to_value(&response).expect("encode MachineSlicesRepaired");
+    assert_eq!(
+        encoded_req.pointer("/RepairMachineSlices/credential_id"),
+        Some(&serde_json::json!("owner-login-1"))
+    );
+    assert_eq!(
+        encoded_res.pointer("/MachineSlicesRepaired/status"),
+        Some(&serde_json::json!("repaired"))
+    );
+    let decoded_req: LocalDaemonRequest =
+        serde_json::from_value(encoded_req).expect("decode RepairMachineSlices");
+    let decoded_res: LocalDaemonResponse =
+        serde_json::from_value(encoded_res).expect("decode MachineSlicesRepaired");
+    assert_eq!(decoded_req, request);
+    assert_eq!(decoded_res, response);
+}

@@ -655,3 +655,90 @@ fn row_2344_self_update_prepares_opencode_2_only_when_missing_or_old() {
     prepare_managed_opencode_if_needed(&setup_bin);
     assert_eq!(fs::read_to_string(&calls_file).unwrap(), "called\n");
 }
+
+#[test]
+fn row3136_verified_installed_setup_opens_signed_binary_and_refuses_replaced_or_unverified_files() {
+    let temp = TestTempDir::new("chariox-r3136-verified-setup");
+    let parent = temp.path().join("machines");
+    fs::create_dir_all(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let (key, pub_hex) = test_signing_key(31);
+
+    for platform in ["linux-x64", "darwin-arm64"] {
+        let id = format!("local-{platform}");
+        let (_, exe, _) = create_setup_install(&parent, &id, "0.19.0", platform, &key, &pub_hex);
+        // Missing bin/chariox-setup must be refused cleanly.
+        assert!(
+            open_verified_installed_setup_for_platform(&exe, platform).is_err(),
+            "missing bin/chariox-setup must be refused"
+        );
+        // Install the exact signed bin/chariox-setup bytes listed in manifest.json.
+        let setup_path = fs::canonicalize(&exe)
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("chariox-setup");
+        fs::write(&setup_path, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&setup_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let verified = open_verified_installed_setup_for_platform(&exe, platform)
+            .expect("signed installed bin/chariox-setup must open and verify");
+        assert!(verified.path.ends_with("bin/chariox-setup"));
+        assert!(is_sha256_hex(&verified.sha256));
+        assert!(verified.size > 0);
+        // The returned File is already rewound and readable from the exact open descriptor.
+        let mut content = Vec::new();
+        let mut file = verified.file;
+        file.read_to_end(&mut content).unwrap();
+        assert_eq!(content.len() as u64, verified.size);
+        assert_eq!(sha256_hex(&content), verified.sha256);
+
+        // Red test: replacing bin/chariox-setup (even with same byte length) must be refused.
+        let mut tampered = vec![b'X'; verified.size as usize];
+        if tampered == content {
+            tampered[0] = b'Y';
+        }
+        fs::write(&verified.path, &tampered).unwrap();
+        let err = open_verified_installed_setup_for_platform(&exe, platform)
+            .err()
+            .expect("replaced bin/chariox-setup must be refused");
+        assert!(
+            err.contains("modified") || err.contains("signed release"),
+            "unexpected refusal for replaced file: {err}"
+        );
+
+        // Replacing bin/chariox-setup with a symlink must also be refused (O_NOFOLLOW).
+        let decoy = temp.path().join(format!("decoy-{platform}"));
+        fs::write(&decoy, &content).unwrap();
+        fs::remove_file(&verified.path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &verified.path).unwrap();
+        assert!(
+            open_verified_installed_setup_for_platform(&exe, platform).is_err(),
+            "symlinked bin/chariox-setup must be refused"
+        );
+    }
+
+    // Tampered manifest.sig must be refused.
+    let (_, exe_sig, _) =
+        create_setup_install(&parent, "bad-sig", "0.19.0", "linux-x64", &key, &pub_hex);
+    let sig_path = fs::canonicalize(&exe_sig)
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("manifest.sig");
+    fs::write(&sig_path, "00".repeat(64)).unwrap();
+    assert!(
+        open_verified_installed_setup_for_platform(&exe_sig, "linux-x64").is_err(),
+        "invalid manifest.sig must be refused"
+    );
+
+    // Non-Setup binary (no signed release layout, even if ~/.local/bin/chariox-setup exists) is refused.
+    let standalone_kernel = temp.path().join("chariox-kernel");
+    fs::write(&standalone_kernel, b"#!/bin/sh\nexit 0\n").unwrap();
+    assert!(
+        open_verified_installed_setup_for_platform(&standalone_kernel, "linux-x64").is_err(),
+        "unverified binary outside Setup release layout must be refused"
+    );
+}

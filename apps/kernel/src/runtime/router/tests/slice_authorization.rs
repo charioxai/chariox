@@ -166,6 +166,12 @@ fn kernel_slice_requests(slice_ref: &str) -> Vec<(&'static str, LocalDaemonReque
                 backup_ref: "backup-1".to_string(),
             }),
         ),
+        (
+            "RepairMachineSlices",
+            LocalDaemonRequest::RepairMachineSlices(
+                crate::local::RepairMachineSlicesRequest::default(),
+            ),
+        ),
     ]
 }
 

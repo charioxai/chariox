@@ -235,6 +235,7 @@ pub fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::SendProviderLoginInput(_)
             | LocalDaemonRequest::SendProviderLoginVaultEntry(_)
             | LocalDaemonRequest::StartSliceProviderLogin(_)
+            | LocalDaemonRequest::RepairMachineSlices(_)
             | LocalDaemonRequest::ImportSliceProviderAuth(_)
             | LocalDaemonRequest::RequestCredentialEnrollmentInteraction(_)
             | LocalDaemonRequest::ArmDeploymentCredentialEnrollment(_)

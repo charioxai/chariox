@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -217,6 +217,150 @@ pub fn detect_setup_install_for_platform(
         },
         Some(version),
     ))
+}
+
+/// An open, cryptographically verified `bin/chariox-setup` belonging to the
+/// running kernel's own signed release bundle.
+pub struct VerifiedSetupExecutable {
+    pub file: File,
+    pub path: PathBuf,
+    pub sha256: String,
+    pub size: u64,
+    pub release_dir: PathBuf,
+}
+
+/// Opens and verifies the running kernel's own installed `bin/chariox-setup`
+/// against its signed release manifest (`manifest.json` + `manifest.sig` +
+/// `release-public-pin`). Never searches `PATH` and never falls back to
+/// `~/.local/bin/chariox-setup`.
+pub fn open_verified_installed_setup(kernel_exe: &Path) -> Result<VerifiedSetupExecutable, String> {
+    let platform = current_platform()
+        .ok_or_else(|| "Slices repair is not supported on this platform.".to_string())?;
+    open_verified_installed_setup_for_platform(kernel_exe, platform)
+}
+
+pub fn open_verified_installed_setup_for_platform(
+    kernel_exe: &Path,
+    platform: &'static str,
+) -> Result<VerifiedSetupExecutable, String> {
+    let (setup, _) = detect_setup_install_for_platform(kernel_exe, platform).ok_or_else(|| {
+        "This machine does not have a verified Chariox Setup release installation.".to_string()
+    })?;
+    let canonical_kernel = fs::canonicalize(kernel_exe)
+        .map_err(|_| "Could not resolve the running Chariox release.".to_string())?;
+    let release_dir = canonical_kernel
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| "Could not resolve the running Chariox release directory.".to_string())?
+        .to_path_buf();
+    let release_hex = release_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| is_sha256_hex(name))
+        .ok_or_else(|| "The running Chariox release directory is not valid.".to_string())?;
+
+    let manifest_bytes = read_user_regular(&release_dir.join("manifest.json"), MAX_MANIFEST_BYTES)
+        .ok_or_else(|| "The installed release manifest is missing or unreadable.".to_string())?;
+    if sha256_hex(&manifest_bytes) != release_hex {
+        return Err("The installed release manifest does not match this release.".to_string());
+    }
+    let sig_bytes = read_user_regular(&release_dir.join("manifest.sig"), MAX_SIGNATURE_BYTES)
+        .ok_or_else(|| "The installed release signature is missing or unreadable.".to_string())?;
+    let sig_text = std::str::from_utf8(&sig_bytes)
+        .map_err(|_| "The installed release signature is invalid.".to_string())?
+        .trim();
+    let verifying_key = decode_verifying_key(&setup.public_key_hex)
+        .map_err(|_| "The installed release signing key is invalid.".to_string())?;
+    verify_signature(
+        &verifying_key,
+        &manifest_bytes,
+        sig_text,
+        "installed release manifest",
+    )
+    .map_err(|_| "The installed release manifest signature could not be verified.".to_string())?;
+
+    let manifest: BundleManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|_| "The installed release manifest is invalid.".to_string())?;
+    if manifest.schema != BUNDLE_SCHEMA || manifest.platform != setup.platform {
+        return Err("The installed release manifest does not match this machine.".to_string());
+    }
+    let entry = manifest
+        .files
+        .iter()
+        .find(|file| file.path == "bin/chariox-setup")
+        .ok_or_else(|| "The installed release manifest does not list Chariox Setup.".to_string())?;
+    if !is_sha256_hex(&entry.sha256) {
+        return Err("The installed release manifest has an invalid Setup checksum.".to_string());
+    }
+
+    let setup_path = release_dir.join("bin").join("chariox-setup");
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = open_opts.open(&setup_path).map_err(|_| {
+        "The installed Chariox Setup file is missing or not a regular file.".to_string()
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "Could not inspect the installed Chariox Setup file.".to_string())?;
+    if !meta.is_file() {
+        return Err("The installed Chariox Setup file is not a regular file.".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let uid = unsafe { libc::geteuid() };
+        if (meta.uid() != uid && meta.uid() != 0) || (meta.mode() & 0o022) != 0 {
+            return Err(
+                "The installed Chariox Setup file has unsafe ownership or permissions.".to_string(),
+            );
+        }
+    }
+    if meta.len() != entry.size {
+        return Err(
+            "The installed Chariox Setup file was modified and does not match the signed release."
+                .to_string(),
+        );
+    }
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|_| "Could not read the installed Chariox Setup file.".to_string())?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > entry.size {
+            return Err(
+                "The installed Chariox Setup file was modified and does not match the signed release."
+                    .to_string(),
+            );
+        }
+        hasher.update(&buf[..n]);
+    }
+    if total != entry.size || hex_encode(&hasher.finalize()) != entry.sha256 {
+        return Err(
+            "The installed Chariox Setup file was modified and does not match the signed release."
+                .to_string(),
+        );
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| "Could not rewind the verified Chariox Setup file.".to_string())?;
+
+    Ok(VerifiedSetupExecutable {
+        file,
+        path: setup_path,
+        sha256: entry.sha256.clone(),
+        size: entry.size,
+        release_dir,
+    })
 }
 
 /// Checks the signed Chariox latest-release feed for `setup.platform`.

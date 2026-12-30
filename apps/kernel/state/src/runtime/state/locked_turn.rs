@@ -347,6 +347,7 @@ pub fn request_waits(request: &LocalDaemonRequest) -> bool {
         | R::ImportSliceProviderAuth(_)
         | R::RemoveSliceProviderAuth(_)
         | R::StartSliceProviderLogin(_)
+        | R::RepairMachineSlices(_)
         | R::StartProviderLogin(_)
         | R::SendProviderLoginInput(_)
         | R::SendProviderLoginVaultEntry(_)

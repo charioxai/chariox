@@ -164,6 +164,7 @@ pub use file_watch_runtime::{FileWatchPermit, RemoteFileWatch};
 pub mod machine_files_tools;
 pub mod messages_runtime;
 pub mod slice_home_pin;
+pub mod slice_repair;
 pub use slice_home_pin::provisioned_slice_home;
 pub mod provider_login_vault;
 pub mod remote_jobs;
@@ -530,6 +531,7 @@ pub struct KernelRuntimeState {
     pub peer_directory: Arc<std::sync::Mutex<peer_agent_follow::PeerDirectory>>,
     pub lifecycle_sweeps: lifecycle_sweep_flight::SweepFlight,
     pub slice_auth_inspections: slice_auth_inspection::SliceAuthInspections,
+    pub slice_repair_flight: slice_repair::SliceRepairFlight,
     /// Parents holding a finished child's wake for the siblings still working.
     pub sibling_windows: child_finish_window::SiblingWindows,
     /// The last input each Tab took and refused, for the agent whose card shows it.
@@ -1715,6 +1717,7 @@ impl KernelRuntimeState {
             peer_directory: Default::default(),
             lifecycle_sweeps: Default::default(),
             slice_auth_inspections: Default::default(),
+            slice_repair_flight: Default::default(),
             sibling_windows: Default::default(),
             browser_input_log: Default::default(),
             peer_outcome_deliveries: Default::default(),

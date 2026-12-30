@@ -4,7 +4,7 @@
 import type { KernelId, Navigator, SliceRecord } from "@chariox/terminal-domain"
 
 import { useSlices, type SliceStart } from "../data/use-slices.js"
-import { sliceFailureReason } from "../data/slice-failure.js"
+import { isSlicesNotSetUpFailure, sliceFailureReason } from "../data/slice-failure.js"
 import { Icon } from "../icon.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
 import { usePaneNow } from "../pane-tick.js"
@@ -75,11 +75,14 @@ export function SlicesWindow({
     loaded,
     loadError,
     refreshing,
+    repairing,
+    repairError,
     selected,
     inspection,
     pendingById,
     starts,
     refresh,
+    repair,
     inspect,
     closeInspection,
     start,
@@ -173,8 +176,23 @@ export function SlicesWindow({
                 <span className="slices-meta slices-sub">{sliceMetaLine(slice, roomId)}</span>
                 {effectiveStatus === "starting" ? <SliceStartLine start={starts[slice.id]} /> : null}
                 {startFailure ? <span className="slices-progress slices-sub" data-slice-start-failure>{startFailure}</span> : null}
+                {!isSelected && repairError && isSlicesNotSetUpFailure(slice.last_error) ? (
+                  <span className="slices-detail-error" role="alert" data-slice-repair-error>{repairError}</span>
+                ) : null}
               </button>
               <div className="slices-row-actions">
+                {!isSelected && !pending && isSlicesNotSetUpFailure(slice.last_error) ? (
+                  <button
+                    type="button"
+                    className="slices-button"
+                    data-slice-action="repair"
+                    data-slice-target={slice.id}
+                    disabled={busy || repairing}
+                    onClick={() => { void repair(slice.id) }}
+                  >
+                    {repairing ? "Repairing…" : "Repair"}
+                  </button>
+                ) : null}
                 {effectiveStatus === "unhealthy" ? (
                   <button
                     type="button"
@@ -286,7 +304,26 @@ export function SlicesWindow({
             ) : null}
           </dl>
 
-          {failure ? <p className="slices-detail-error" data-slice-last-error>{failure.text}</p> : null}
+          {failure ? (
+            <div className="slices-detail-error-row">
+              <p className="slices-detail-error" data-slice-last-error>{failure.text}</p>
+              {isSlicesNotSetUpFailure(selected.last_error) ? (
+                <button
+                  type="button"
+                  className="slices-button"
+                  data-slice-action="repair"
+                  data-slice-target={selected.id}
+                  disabled={selectedPending !== undefined || repairing}
+                  onClick={() => { void repair(selected.id) }}
+                >
+                  {repairing ? "Repairing…" : "Repair"}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+          {repairError && isSlicesNotSetUpFailure(selected.last_error) ? (
+            <p className="slices-detail-error" role="alert" data-slice-repair-error>{repairError}</p>
+          ) : null}
 
           {selected.provider_auth && selected.provider_auth.length > 0 ? (
             <div className="slices-auth-list" data-slice-provider-auth>

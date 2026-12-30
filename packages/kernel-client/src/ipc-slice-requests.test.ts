@@ -3,6 +3,7 @@ import test from "node:test"
 import {
   createSliceRequest,
   getSliceDisplayEndpointRequest,
+  repairMachineSlicesRequest,
   restoreSliceBackupRequest,
 } from "./ipc-slice-requests.js"
 import type { SliceDisplayEndpoint } from "./kernel-types-cloud.js"
@@ -128,4 +129,11 @@ test("legacy slice create omits the optional development selection", () => {
 test("MP-08/MP-10/MP-11 Room shared display carries the 525 offer and resume hint",()=>{
   const sharedDisplay={codecs:["avc1.420033","png"],bitrate:8000000,device_scale_factor:2 as const,resume_hint:"room-display-old"}
   assert.deepEqual(getSliceDisplayEndpointRequest("slice-1",{sessionId:"room-1",attachmentId:"attachment-1",viewerPublicKey:"viewer-key",sharedDisplay}),{GetSliceDisplayEndpoint:{slice_ref:"slice-1",session_id:"room-1",attachment_id:"attachment-1",viewer_public_key:"viewer-key",shared_display:sharedDisplay}})
+})
+
+test("row 3136: repairMachineSlicesRequest serializes default and optional fields", () => {
+  assert.deepEqual(repairMachineSlicesRequest(), { RepairMachineSlices: {} })
+  assert.deepEqual(repairMachineSlicesRequest({ credentialId: "cred-1", timeoutSeconds: 90 }), {
+    RepairMachineSlices: { credential_id: "cred-1", timeout_seconds: 90 },
+  })
 })

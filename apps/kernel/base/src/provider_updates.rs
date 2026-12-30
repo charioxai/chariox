@@ -18,7 +18,7 @@ use tokio::sync::{watch, Notify};
 
 use crate::error::DaemonError;
 use crate::local::{ComponentId, ComponentUpdateEntry, ComponentUpdateStatus, InstallMethod};
-pub use chariox::ActivatedCharioxUpdate;
+pub use chariox::{open_verified_installed_setup, ActivatedCharioxUpdate, VerifiedSetupExecutable};
 use install::{Install, Installer, UpdatePath};
 use machine_records::{Applying, InstallRecord, MachineRecords, Records};
 pub use release::Registries;

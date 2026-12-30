@@ -32,6 +32,7 @@ import type { MachineRoomDraft, MachineRoomLaunchState } from "./machine-contrib
 import type { NewRoomDraft, NewRoomRetry } from "./new-room.js"
 import { resolveFooterNewRoom } from "./new-room-selection.js"
 import { classifyNewRoomRefusal } from "./new-room-validation.js"
+import { isSlicesNotSetUpFailure } from "./data/slice-failure.js"
 import type { PromptAttachmentLoads } from "./prompt-attachment-loads.js"
 import type { CreatingRooms } from "./prompt-bar.js"
 import { reportUiError } from "./ui-error.js"
@@ -168,7 +169,8 @@ export function beginNewRoomCreation(params: {
   }, error => {
     reportUiError("prompt-bar.create-room", error)
     creation.drop(creating.id)
-    setRetries(previous => [...previous, { ...draft, draftId, creatingId: null, sendFirstPrompt: shouldSend, refusal: classifyNewRoomRefusal(error), ...(error instanceof PreparedRoomCreationError ? { preparation: { requested: options, ready: error.prepared } } : {}) }])
+    const sliceRepairNeeded = isSlicesNotSetUpFailure(error instanceof Error ? error.message : String(error))
+    setRetries(previous => [...previous, { ...draft, draftId, creatingId: null, sendFirstPrompt: shouldSend, refusal: classifyNewRoomRefusal(error), ...(sliceRepairNeeded ? { sliceRepairNeeded: true } : {}), ...(error instanceof PreparedRoomCreationError ? { preparation: { requested: options, ready: error.prepared } } : {}) }])
     setPanel("newRoom")
   })
 }
