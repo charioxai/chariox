@@ -872,6 +872,24 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const [revision, redraw] = useState(0)
   const input = useRef<HTMLTextAreaElement | null>(null)
   const [phoneSheetOpen, setPhoneSheetOpen] = useState(false)
+  // Focus precedes the first input. Keep the draft the person saw, even when another
+  // window saves and a change to the agent list redraws the bar between those events.
+  const heldDraft = useRef<{ id: string; draft: PromptDraft } | null>(null)
+  const holdDraft = () => {
+    if (drafts.current.has(id)) return
+    drafts.current.set(id, current)
+    heldDraft.current = { id, draft: current }
+  }
+  const releaseDraft = useCallback(() => {
+    const held = heldDraft.current
+    heldDraft.current = null
+    // A local edit (including clearing the field) replaces the held object in put().
+    if (held && drafts.current.get(held.id) === held.draft) drafts.current.delete(held.id)
+  }, [])
+  useLayoutEffect(() => {
+    if (input.current && input.current.ownerDocument.activeElement === input.current) holdDraft()
+    return releaseDraft
+  }, [id, releaseDraft])
   const promptBox = useRef<HTMLDivElement | null>(null)
   const pointerInPromptBox = useRef(false)
   const pointerReleaseTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -883,8 +901,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     if (!pointerInPromptBox.current) return
     pointerInPromptBox.current = false
     const box = promptBox.current
-    if (box && !box.contains(box.ownerDocument.activeElement)) setPromptFocused(false)
-  }, [clearPointerRelease])
+    if (box && !box.contains(box.ownerDocument.activeElement)) { releaseDraft(); setPromptFocused(false) }
+  }, [clearPointerRelease, releaseDraft])
   useEffect(() => {
     const doc = promptBox.current?.ownerDocument
     if (!doc) return
@@ -976,13 +994,16 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     if (!result.saved) reportUiError("prompt-bar.draft-save", result.reason)
     return result.saved
   }
-  const pendingPersist = useRef<{ key: string; draft: PromptDraft; timer: ReturnType<typeof setTimeout> | null } | null>(null)
+  // Other pages share this recipient's saved draft. A focused copy stays on screen,
+  // but a Send or a delayed phone write must not bring a cleared draft back.
+  const storedText = (key: string) => readPromptDraft(storage, principal, key).text
+  const pendingPersist = useRef<{ key: string; draft: PromptDraft; before: string; timer: ReturnType<typeof setTimeout> | null } | null>(null)
   const flushPersist = () => {
     const pending = pendingPersist.current
     if (!pending) return
     pendingPersist.current = null
     if (pending.timer !== null) clearTimeout(pending.timer)
-    persist(pending.key, pending.draft)
+    if (storedText(pending.key) === pending.before) persist(pending.key, pending.draft)
   }
   const flushPersistRef = useRef(flushPersist)
   flushPersistRef.current = flushPersist
@@ -1002,19 +1023,28 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const prev = pendingPersist.current
     if (prev && prev.key !== key) flushPersist()
     else if (prev?.timer !== null && prev?.timer !== undefined) clearTimeout(prev.timer)
-    const timer = setTimeout(() => {
-      if (pendingPersist.current?.key === key) {
-        pendingPersist.current = null
-        persist(key, draft)
-      }
-    }, 180)
-    pendingPersist.current = { key, draft, timer }
+    const before = prev?.key === key ? prev.before : storedText(key)
+    const timer = setTimeout(flushPersist, 180)
+    pendingPersist.current = { key, draft, before, timer }
   }
   const cancelPendingPersist = (key: string) => {
     if (pendingPersist.current?.key !== key) return
     if (pendingPersist.current.timer !== null) clearTimeout(pendingPersist.current.timer)
     pendingPersist.current = null
   }
+  useEffect(() => {
+    const view = input.current?.ownerDocument.defaultView
+    const name = `chariox.os.v1.prompt:${encodeURIComponent(principal)}:${encodeURIComponent(id)}`
+    const changed = (event: StorageEvent) => {
+      if (event.key !== name) return
+      const pending = pendingPersist.current
+      // End the old burst so the next keystroke can save against the new value.
+      if (pending?.key === id && storedText(id) !== pending.before) cancelPendingPersist(id)
+      if (!drafts.current.has(id)) redraw(value => value + 1)
+    }
+    view?.addEventListener("storage", changed)
+    return () => view?.removeEventListener("storage", changed)
+  }, [storage, principal, id])
   const rememberedCreations = useRef(new Set<string>())
   const offeredInterruptedTurns = useRef(new Map<string, string>())
   const interruptedDraftNotes = useRef(new Map<string, string | null>())
@@ -1067,21 +1097,12 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   useEffect(() => {
     return subscribeHydratedPromptDrafts((hydratedPrincipal, draftIds) => {
       if (hydratedPrincipal !== principal) return
-      let changed = false
-      for (const draftId of draftIds) {
-        const existing = drafts.current.get(draftId)
-        if (existing && (existing.text.length > 0 || existing.attachments.length > 0)) continue
-        const hydrated = readPromptDraft(storage, principal, draftId)
-        if (!hydrated.text && hydrated.attachments.length === 0) continue
-        drafts.current.set(draftId, hydrated)
-        draftEdits.current.set(draftId, (draftEdits.current.get(draftId) ?? 0) + 1)
-        changed = true
-      }
-      if (changed) redraw(value => value + 1)
+      // Hydration has already written storage. It is not a local edit.
+      if (draftIds.some(key => !drafts.current.has(key))) redraw(value => value + 1)
     })
   }, [storage, principal])
   const recoverDraft = (key: string) => {
-    if (!recovering.size) return
+    if (!recovering.size || heldDraft.current?.id === key) return
     const current = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
     if (current.text || current.attachments.length) return
     const remaining = recoverUnsentPrompts(storage, principal, recovering, key)
@@ -1646,6 +1667,16 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const sendText = dictation.partialText ? displayedText : current.text
   const send = async () => {
     if (targetRestarted || loading.current.has(id) || creating || flushingDictation.current) return
+    // A click or Enter can arrive before another window's storage event.
+    if ((!drafts.current.has(id) || heldDraft.current?.draft === current) && current.text && !storedText(id)) {
+      if (heldDraft.current?.id === id) {
+        const draft = readPromptDraft(storage, principal, id)
+        drafts.current.set(id, draft)
+        heldDraft.current = { id, draft }
+      }
+      redraw(value => value + 1)
+      return
+    }
     touchRecipient()
     const startedWithAssistantFocus = !!frontAssistant
     // After the send, its assistant opens only while it is still the composer's recipient and was not closed in flight.
@@ -2356,7 +2387,13 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         if (phone.active && (event.target as Element | null)?.closest?.(".prompt-plus") && !keyboardWasLast(event.currentTarget.ownerDocument)) return
         setPromptFocused(true)
       }}
-      onBlur={event => { flushPersist(); if (!pointerInPromptBox.current && !event.currentTarget.contains(event.relatedTarget as Node | null)) setPromptFocused(false) }}
+      onBlur={event => {
+        flushPersist()
+        if (!pointerInPromptBox.current && !event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          releaseDraft()
+          setPromptFocused(false)
+        }
+      }}
     >
       {showResizeHandle ? <div role="separator" aria-orientation="horizontal" aria-label="Resize prompt input" aria-controls={composerId} aria-valuemin={1} aria-valuemax={phone.active ? PHONE_AUTO_MAX_ROWS : DESKTOP_AUTO_MAX_ROWS} aria-valuenow={1} aria-valuetext="1 line" tabIndex={0} className="prompt-resize-handle" data-prompt-resize-handle data-dragging={resizingPrompt ? "true" : undefined} onPointerDown={onResizePointerDown} onKeyDown={onResizeKeyDown} onDoubleClick={() => resetPromptHeight()} /> : null}
       {hasAttachments ? <PromptAttachmentTiles attachments={current.attachments} pendingCaptures={visiblePendingCaptures} onEdit={capture || notes ? (index, tile) => { void editAttachment(index, tile).catch(error => reportUiError("prompt-bar.edit-attachment", error)) } : undefined} onRemove={index => put(id, { ...current, attachments: current.attachments.filter((_, i) => i !== index) })} onCancelPending={pendingId => { const item = pendingCaptures.find(candidate => candidate.id === pendingId); setPendingCaptures(prev => prev.filter(candidate => candidate.id !== pendingId)); item?.abort() }} /> : null}
@@ -2367,7 +2404,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         const note = !draftEmpty ? readInterruptedNote(id) : null
         return note ? <p className="prompt-bar-note" role="status" data-interrupted-draft-note>{note}</p> : null
       })()}
-      <textarea id={composerId} ref={input} data-prompt-input data-composer-collapsed={compact && !phoneExpanded ? "true" : undefined} data-dictation-partial={dictation.partialText ? "true" : undefined} className="prompt-composer" aria-label="Prompt" enterKeyHint={(!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback) ? "send" : "enter"} readOnly={heldAssistant?.kind === "pending"} rows={1} placeholder={dictationLive || recipientRemovedNote ? "" : placeholder} onFocus={event => { touchRecipient(); setKeyboardFocus(keyboardWasLast(event.currentTarget.ownerDocument)) }} onBlur={() => { setKeyboardFocus(false) }} onPointerDown={() => setKeyboardFocus(false)} onInput={event => change(event.currentTarget.value, event.currentTarget.selectionStart)} onKeyUp={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }} onClick={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }}
+      <textarea id={composerId} ref={input} data-prompt-input data-composer-collapsed={compact && !phoneExpanded ? "true" : undefined} data-dictation-partial={dictation.partialText ? "true" : undefined} className="prompt-composer" aria-label="Prompt" enterKeyHint={(!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback) ? "send" : "enter"} readOnly={heldAssistant?.kind === "pending"} rows={1} placeholder={dictationLive || recipientRemovedNote ? "" : placeholder} onFocus={event => { holdDraft(); touchRecipient(); setKeyboardFocus(keyboardWasLast(event.currentTarget.ownerDocument)) }} onBlur={() => { setKeyboardFocus(false) }} onPointerDown={() => setKeyboardFocus(false)} onInput={event => change(event.currentTarget.value, event.currentTarget.selectionStart)} onKeyUp={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }} onClick={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }}
         onPaste={event => { const files = Array.from(event.clipboardData.files); if (files.length) { event.preventDefault(); void addFiles(files) } }}
         onKeyDown={event => {
           if ((!phone.active || event.key === "Escape") && skills.key(event)) return
