@@ -35,6 +35,7 @@ struct ResolvedEntry {
     raw: String,
     abs: PathBuf,
     target: Option<PathBuf>,
+    parent_target: Option<PathBuf>,
     is_dir: bool,
 }
 
@@ -179,12 +180,14 @@ impl FileWatch {
                 Err(_) => None,
             };
             let is_dir = target.as_deref().is_some_and(Path::is_dir);
+            let parent_target = entry.abs.parent().and_then(|p| p.canonicalize().ok());
             resolved_targets.push((entry.raw.clone(), target.clone()));
             let idx = index.entries.len();
             index.entries.push(ResolvedEntry {
                 raw: entry.raw.clone(),
                 abs: entry.abs.clone(),
                 target: target.clone(),
+                parent_target,
                 is_dir,
             });
             index
@@ -360,7 +363,16 @@ fn classify_event(event: notify::Result<notify::Event>, index: &WatchIndex) -> E
                 for &idx in indices {
                     let entry = &index.entries[idx];
                     matched.push(entry.raw.clone());
-                    if changes_dir_mtime && !entry.is_dir {
+                    // When a watched symlink's target changes (content, permissions, mtime, or
+                    // replacement), the directory holding the link displays the target's metadata
+                    // even though Linux emits no event in the link's own directory.
+                    if entry.target.as_deref() != Some(entry.abs.as_path()) {
+                        add_parent_dirs(index, entry, &mut matched);
+                    }
+                    if changes_dir_mtime
+                        && !entry.is_dir
+                        && entry.parent_target.as_deref() == path.parent()
+                    {
                         if let Some(grandparent) = entry.abs.parent().and_then(Path::parent) {
                             add_watched_dirs(index, grandparent, &mut matched);
                         }
@@ -734,6 +746,154 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[tokio::test]
+    async fn native_watch_notifies_link_holder_when_file_or_dir_target_changes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("files-watch-{}", rand::random::<u64>()));
+        let dir = root.join("dir");
+        let other = root.join("other");
+        let top = root.join("top");
+        let real_dir = root.join("real/dir");
+        let unrelated = root.join("unrelated");
+        for d in [&dir, &other, &top, &real_dir, &unrelated] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let target_file = other.join("target.txt");
+        std::fs::write(&target_file, "v0").unwrap();
+        let link_file = dir.join("link.txt");
+        std::os::unix::fs::symlink(&target_file, &link_file).unwrap();
+
+        let link_dir = top.join("link_dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let (root_s, dir_s, link_file_s, top_s, link_dir_s, unrelated_s) = (
+            root.display().to_string(),
+            dir.display().to_string(),
+            link_file.display().to_string(),
+            top.display().to_string(),
+            link_dir.display().to_string(),
+            unrelated.display().to_string(),
+        );
+        let mut watch = FileWatch::new(
+            &[
+                root_s,
+                dir_s.clone(),
+                link_file_s.clone(),
+                top_s.clone(),
+                link_dir_s.clone(),
+                unrelated_s,
+            ],
+            StateGuard::default(),
+        )
+        .unwrap();
+
+        // 1a. Link to file: target rewritten -> both /dir and /dir/link.txt notified (not root or /unrelated).
+        std::fs::write(&target_file, "v1-longer").unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("target file rewrite")
+            .unwrap();
+        match batch {
+            FileWatchBatch::Paths(paths) => {
+                let got: BTreeSet<String> = paths.into_iter().collect();
+                let expected: BTreeSet<String> =
+                    [dir_s.clone(), link_file_s.clone()].into_iter().collect();
+                assert_eq!(
+                    got, expected,
+                    "rewriting symlinked file notifies holder dir"
+                );
+            }
+            other => panic!("expected Paths batch, got {other:?}"),
+        }
+
+        // 1b. Link to file: target permissions changed -> both /dir and /dir/link.txt notified.
+        std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("target file chmod")
+            .unwrap();
+        match batch {
+            FileWatchBatch::Paths(paths) => {
+                let got: BTreeSet<String> = paths.into_iter().collect();
+                let expected: BTreeSet<String> =
+                    [dir_s.clone(), link_file_s.clone()].into_iter().collect();
+                assert_eq!(got, expected, "chmod on symlinked file notifies holder dir");
+            }
+            other => panic!("expected Paths batch, got {other:?}"),
+        }
+
+        // 1c. Link to file: target atomically replaced -> /dir and /dir/link.txt notified (plus root because /other's mtime changed).
+        let swap = other.join("target.swap");
+        std::fs::write(&swap, "v2-replaced").unwrap();
+        std::fs::rename(&swap, &target_file).unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("target file replace")
+            .unwrap();
+        match batch {
+            FileWatchBatch::Paths(paths) => {
+                let got: BTreeSet<String> = paths.into_iter().collect();
+                assert!(
+                    got.contains(&dir_s) && got.contains(&link_file_s),
+                    "replacing symlinked file notifies holder dir and link (got {got:?})"
+                );
+                assert!(!got.contains(&top_s) && !got.contains(&link_dir_s));
+            }
+            other => panic!("expected Paths batch, got {other:?}"),
+        }
+
+        // 2a. Link to folder: target permissions changed -> both /top and /top/link_dir notified.
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("target dir chmod")
+            .unwrap();
+        match batch {
+            FileWatchBatch::Paths(paths) => {
+                let got: BTreeSet<String> = paths.into_iter().collect();
+                let expected: BTreeSet<String> =
+                    [top_s.clone(), link_dir_s.clone()].into_iter().collect();
+                assert_eq!(
+                    got, expected,
+                    "chmod on symlinked folder notifies holder dir"
+                );
+            }
+            other => panic!("expected Paths batch, got {other:?}"),
+        }
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("restore perms")
+            .unwrap();
+
+        // 2b. Link to folder: target mtime changed (`touch -m`) -> both /top and /top/link_dir notified.
+        let status = std::process::Command::new("touch")
+            .arg("-m")
+            .arg(&real_dir)
+            .status()
+            .expect("touch -m");
+        assert!(status.success());
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("target dir mtime")
+            .unwrap();
+        match batch {
+            FileWatchBatch::Paths(paths) => {
+                let got: BTreeSet<String> = paths.into_iter().collect();
+                let expected: BTreeSet<String> = [top_s, link_dir_s].into_iter().collect();
+                assert_eq!(
+                    got, expected,
+                    "mtime change on symlinked folder notifies holder dir"
+                );
+            }
+            other => panic!("expected Paths batch, got {other:?}"),
+        }
+
+        drop(watch);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn classify_event_preserves_tilde_raw_path_and_forces_resync_on_rescan_or_error() {
         let mut index = WatchIndex::default();
@@ -742,6 +902,7 @@ mod tests {
             raw: "~/work".into(),
             abs: abs.clone(),
             target: Some(abs.clone()),
+            parent_target: abs.parent().map(Path::to_path_buf),
             is_dir: true,
         });
         index.by_interest.insert(abs.clone(), vec![0]);
