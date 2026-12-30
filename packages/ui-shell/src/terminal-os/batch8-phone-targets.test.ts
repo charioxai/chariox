@@ -8,12 +8,11 @@ import { phoneShellStyles } from "./phone-shell-styles.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import { phoneServiceStyles } from "./phone-service-styles.js"
 import { overviewStyles } from "./overview-styles.js"
+import { subAgentStyles } from "./sub-agent-styles.js"
 import { screenshotEditorStyles } from "../styles/screenshot-editor.js"
 import { readFileSync } from "node:fs"
-import { dirname, join } from "node:path"
-import { fileURLToPath } from "node:url"
 
-const here = dirname(fileURLToPath(import.meta.url))
+const screenshotEditorDialogSource = new URL("../../src/screenshot/editor/dialog.tsx", import.meta.url)
 
 test("phone Tab Arrangement and Calendar Popover controls meet 44px touch targets", () => {
   assert.match(
@@ -61,7 +60,7 @@ test("phone Pane Find input, Confirm Dialog checkbox row, and Floating Undo Toas
 })
 
 test("Screenshot Editor inherits terminal-os look, uses border-box sizing and 44px phone controls, and Workflow Trigger buttons reach 44px on phone", () => {
-  const dialogSource = readFileSync(join(here, "../screenshot/editor/dialog.tsx"), "utf8")
+  const dialogSource = readFileSync(screenshotEditorDialogSource, "utf8")
   assert.match(dialogSource, /document\.querySelector\("\.terminal-os"\)\s*\?\?\s*document\.body/)
   assert.match(
     screenshotEditorStyles,
@@ -97,5 +96,34 @@ test("phone Sub-Agents stripe and tree card controls meet 44px touch targets", (
   assert.match(
     phoneWorkSheetStyles,
     /\[data-sub-agents-card\]\s+\.project-disclosure\s*\{[^}]*min-width:\s*var\(--touch-target\);/,
+  )
+})
+
+test("Sub-Agents fade uses alpha mask instead of mismatched panel overlay, ShortcutHelp clears phone Dictate pill, and ScreenshotEditor matches sheet colour without trailing dividers", () => {
+  assert.doesNotMatch(subAgentStyles, /\.sub-agent-footer::after/)
+  assert.match(subAgentStyles, /\.sub-agent-footer\s*\{[^}]*mask-image:\s*linear-gradient/)
+  assert.match(
+    overviewStyles,
+    /\.shortcut-sheet\[data-phone-sheet\]\s+\.shortcut-help\s*\{[^}]*padding-bottom:\s*calc\(var\(--touch-target\)/,
+  )
+  assert.match(
+    screenshotEditorStyles,
+    /\.ds-modal\.screenshot-editor\[data-size="lg"\]\s+\.ds-modal-inner\s*\{[^}]*background:\s*var\(--panel\);/,
+  )
+  assert.match(
+    screenshotEditorStyles,
+    /\.screenshot-editor-tool-group:last-child\s*\{[^}]*border-right:\s*0;/,
+  )
+  assert.match(
+    screenshotEditorStyles,
+    /@media \(max-width: 700px\)\s*\{[\s\S]*\.ds-modal\.screenshot-editor\[data-size="lg"\]\s*>\s*\.ds-modal-inner\[data-phone-sheet\]\s*\{[^}]*padding-inline:\s*0;/,
+  )
+  assert.match(
+    screenshotEditorStyles,
+    /@media \(max-width: 700px\)\s*\{[\s\S]*\.screenshot-editor\s+\.screenshot-editor-tool-group\s*\{[^}]*border-right:\s*0;/,
+  )
+  assert.match(
+    screenshotEditorStyles,
+    /@media \(max-width: 700px\)\s*\{[\s\S]*\.screenshot-editor\s+\.ds-modal-footer\s*>\s*span\s*\{[^}]*flex:\s*1 0 100%;/,
   )
 })

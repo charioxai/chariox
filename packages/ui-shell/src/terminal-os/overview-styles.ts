@@ -63,5 +63,6 @@ export const overviewStyles = `
 @media (max-width: 700px) {
   .terminal-os .shortcut-sheet .command-search input { min-height: var(--touch-target); }
   .terminal-os .shortcut-sheet .key-binding { height: auto; min-height: var(--touch-target); }
+  .terminal-os .shortcut-sheet[data-phone-sheet] .shortcut-help { padding-bottom: calc(var(--touch-target) + var(--density-gap) * 3 + env(safe-area-inset-bottom)); }
 }
 `
