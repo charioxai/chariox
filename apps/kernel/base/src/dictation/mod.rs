@@ -1002,6 +1002,7 @@ impl DictationService {
         let filtered = pcm_override.is_some();
         let (
             confirmed_raw_text,
+            confirmed_bytes,
             provisional_pcm,
             provisional_pcm_sliced,
             provisional_raw_text,
@@ -1017,11 +1018,25 @@ impl DictationService {
                     pcm: filtered_tail,
                 }),
             ) => match committed_prefix {
+                Some(state) if state.seam_uncertain => {
+                    let offset = (state.confirmed_bytes as usize).min(raw_pcm.len()) & !1;
+                    (
+                        state.confirmed_raw_text,
+                        state.confirmed_bytes,
+                        Vec::new(),
+                        false,
+                        String::new(),
+                        state.committed_text,
+                        state.language,
+                        raw_pcm[offset..].to_vec(),
+                    )
+                }
                 Some(state)
                     if snap_gen == upload_generation && snap_committed == state.committed_bytes =>
                 {
                     (
                         state.confirmed_raw_text,
+                        state.confirmed_bytes,
                         state.provisional_pcm,
                         state.provisional_pcm_sliced,
                         state.provisional_raw_text,
@@ -1034,6 +1049,7 @@ impl DictationService {
                     let offset = (state.committed_bytes as usize).min(raw_pcm.len()) & !1;
                     (
                         state.confirmed_raw_text,
+                        state.confirmed_bytes,
                         state.provisional_pcm,
                         state.provisional_pcm_sliced,
                         state.provisional_raw_text,
@@ -1044,6 +1060,7 @@ impl DictationService {
                 }
                 None if snap_gen == upload_generation && snap_committed == 0 => (
                     String::new(),
+                    0,
                     Vec::new(),
                     false,
                     String::new(),
@@ -1053,40 +1070,58 @@ impl DictationService {
                 ),
                 None => (
                     String::new(),
+                    0,
                     Vec::new(),
                     false,
                     String::new(),
                     String::new(),
                     String::new(),
-                    raw_pcm,
+                    raw_pcm.clone(),
                 ),
             },
             (DictationProvider::Local, None) => {
                 if let Some(state) = committed_prefix {
-                    let offset = (state.committed_bytes as usize).min(raw_pcm.len()) & !1;
-                    (
-                        state.confirmed_raw_text,
-                        state.provisional_pcm,
-                        state.provisional_pcm_sliced,
-                        state.provisional_raw_text,
-                        state.committed_text,
-                        state.language,
-                        raw_pcm[offset..].to_vec(),
-                    )
+                    if state.seam_uncertain {
+                        let offset = (state.confirmed_bytes as usize).min(raw_pcm.len()) & !1;
+                        (
+                            state.confirmed_raw_text,
+                            state.confirmed_bytes,
+                            Vec::new(),
+                            false,
+                            String::new(),
+                            state.committed_text,
+                            state.language,
+                            raw_pcm[offset..].to_vec(),
+                        )
+                    } else {
+                        let offset = (state.committed_bytes as usize).min(raw_pcm.len()) & !1;
+                        (
+                            state.confirmed_raw_text,
+                            state.confirmed_bytes,
+                            state.provisional_pcm,
+                            state.provisional_pcm_sliced,
+                            state.provisional_raw_text,
+                            state.committed_text,
+                            state.language,
+                            raw_pcm[offset..].to_vec(),
+                        )
+                    }
                 } else {
                     (
                         String::new(),
+                        0,
                         Vec::new(),
                         false,
                         String::new(),
                         String::new(),
                         String::new(),
-                        raw_pcm,
+                        raw_pcm.clone(),
                     )
                 }
             }
             (_, Some(FinalPcmOverride::Full(pcm))) => (
                 String::new(),
+                0,
                 Vec::new(),
                 false,
                 String::new(),
@@ -1096,6 +1131,7 @@ impl DictationService {
             ),
             (_, Some(FinalPcmOverride::Tail { pcm, .. })) => (
                 String::new(),
+                0,
                 Vec::new(),
                 false,
                 String::new(),
@@ -1105,12 +1141,13 @@ impl DictationService {
             ),
             (_, None) => (
                 String::new(),
+                0,
                 Vec::new(),
                 false,
                 String::new(),
                 String::new(),
                 String::new(),
-                raw_pcm,
+                raw_pcm.clone(),
             ),
         };
         let started = std::time::Instant::now();
@@ -1197,6 +1234,14 @@ impl DictationService {
         let hints_for_format = hints.clone();
         let local_attempted_inner = local_attempted.clone();
         let fallback_reason_inner = fallback_reason_slot.clone();
+        let provisional_raw_for_heal = provisional_raw_text.clone();
+        let heal_pcm_from_confirmed =
+            if stop_ctx_used && provisional_pcm_sliced && !provisional_raw_text.is_empty() {
+                let offset = (confirmed_bytes as usize).min(raw_pcm.len()) & !1;
+                Some(raw_pcm[offset..].to_vec())
+            } else {
+                None
+            };
         let attempt = tokio::task::spawn_blocking(move || {
             if provider == DictationProvider::Local {
                 let model = service.model();
@@ -1210,10 +1255,43 @@ impl DictationService {
                         &hints,
                     )
                     .map_err(|message| refuse("dictation_transcription_failed", &message, true))?;
-                return Ok(Transcription {
-                    text: heard.text,
-                    language: heard.language,
-                });
+                if let Some(heal_pcm) = heal_pcm_from_confirmed.as_deref() {
+                    if heard.words.is_empty()
+                        && !heard.text.trim().is_empty()
+                        && !streaming::stitch_context_tail_checked(
+                            &provisional_raw_for_heal,
+                            &heard.text,
+                        )
+                        .1
+                    {
+                        let heal_samples = prepare_local_samples(heal_pcm, !model.is_parakeet());
+                        let healed = model
+                            .engine
+                            .transcribe_context_window(
+                                &model.path(&service.dir),
+                                &heal_samples,
+                                &language,
+                                &hints,
+                            )
+                            .map_err(|message| {
+                                refuse("dictation_transcription_failed", &message, true)
+                            })?;
+                        return Ok((
+                            Transcription {
+                                text: healed.text,
+                                language: healed.language,
+                            },
+                            true,
+                        ));
+                    }
+                }
+                return Ok((
+                    Transcription {
+                        text: heard.text,
+                        language: heard.language,
+                    },
+                    false,
+                ));
             }
             let key = read_provider_key(&owner_owned, provider, vault.as_ref())?;
             match service.services.transcribe_with_hints(
@@ -1223,10 +1301,13 @@ impl DictationService {
                 &language,
                 &hints,
             ) {
-                Ok(text) => Ok(Transcription {
-                    text,
-                    language: language.label(),
-                }),
+                Ok(text) => Ok((
+                    Transcription {
+                        text,
+                        language: language.label(),
+                    },
+                    false,
+                )),
                 Err(remote_err)
                     if service.model_ready() && fallback_error_code(&remote_err).is_some() =>
                 {
@@ -1237,10 +1318,13 @@ impl DictationService {
                     local_attempted_inner.store(true, Ordering::SeqCst);
                     service.model_use.fetch_add(1, Ordering::SeqCst);
                     if !engine::has_local_speech_pcm(&decode_pcm) {
-                        return Ok(Transcription {
-                            text: String::new(),
-                            language: language.label(),
-                        });
+                        return Ok((
+                            Transcription {
+                                text: String::new(),
+                                language: language.label(),
+                            },
+                            false,
+                        ));
                     }
                     let model = service.model();
                     let samples = prepare_local_samples(&decode_pcm, !model.is_parakeet());
@@ -1255,10 +1339,13 @@ impl DictationService {
                         .map_err(|message| {
                             refuse("dictation_transcription_failed", &message, true)
                         })?;
-                    Ok(Transcription {
-                        text: heard.text,
-                        language: heard.language,
-                    })
+                    Ok((
+                        Transcription {
+                            text: heard.text,
+                            language: heard.language,
+                        },
+                        false,
+                    ))
                 }
                 Err(remote_err) => Err(remote_err),
             }
@@ -1278,9 +1365,11 @@ impl DictationService {
             provider_label(provider)
         };
         let outcome = match attempt {
-            Ok(Ok(heard)) => {
+            Ok(Ok((heard, stop_healed))) => {
                 let text = if used_local {
-                    let final_tail = if stop_ctx_used
+                    let final_tail = if stop_healed {
+                        heard.text
+                    } else if stop_ctx_used
                         && provisional_pcm_sliced
                         && !provisional_raw_text.is_empty()
                     {

@@ -180,6 +180,8 @@ pub struct PartialHypothesis {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommittedLocalState {
     pub committed_bytes: u64,
+    pub confirmed_bytes: u64,
+    pub seam_uncertain: bool,
     pub confirmed_raw_text: String,
     pub provisional_pcm: Vec<u8>,
     pub provisional_pcm_sliced: bool,
@@ -233,13 +235,19 @@ fn retain_provisional_pcm(pcm: &[u8]) -> (Vec<u8>, bool) {
 /// re-decoded, preserving early words intact while letting updated right-context wording/punctuation
 /// win cleanly with zero doubled words at the seam.
 pub(crate) fn stitch_context_tail(prev_raw: &str, overlap_text: &str) -> String {
+    stitch_context_tail_checked(prev_raw, overlap_text).0
+}
+
+/// Same as [`stitch_context_tail`], also reporting whether an overlap seam was actually found
+/// (`false` when both inputs are non-empty and share no contiguous or ordered-subsequence overlap).
+pub(crate) fn stitch_context_tail_checked(prev_raw: &str, overlap_text: &str) -> (String, bool) {
     let prev_words: Vec<&str> = prev_raw.split_whitespace().collect();
     let win_words: Vec<&str> = overlap_text.split_whitespace().collect();
     if prev_words.is_empty() {
-        return win_words.join(" ");
+        return (win_words.join(" "), true);
     }
     if win_words.is_empty() {
-        return prev_words.join(" ");
+        return (prev_words.join(" "), true);
     }
     let pn: Vec<String> = prev_words
         .iter()
@@ -273,25 +281,33 @@ pub(crate) fn stitch_context_tail(prev_raw: &str, overlap_text: &str) -> String 
         let mut out = Vec::with_capacity(anc + win_words.len() - ws);
         out.extend_from_slice(&prev_words[..anc]);
         out.extend_from_slice(&win_words[ws..]);
-        out.join(" ")
-    } else {
-        join_transcript_parts(prev_raw, overlap_text)
+        return (out.join(" "), true);
     }
+    let tail_start = pn.len().saturating_sub(16);
+    if let Some((rel_prev_end, win_end)) = ordered_subsequence_anchor(&pn[tail_start..], &wn) {
+        let prev_keep = tail_start + rel_prev_end;
+        let mut out = Vec::with_capacity(prev_keep + win_words.len().saturating_sub(win_end));
+        out.extend_from_slice(&prev_words[..prev_keep]);
+        out.extend_from_slice(&win_words[win_end..]);
+        return (out.join(" "), true);
+    }
+    (join_transcript_parts(prev_raw, overlap_text), false)
 }
 
-/// Splits a combined `[context + new_piece]` decode into `(confirmed_left, new_provisional_right)`.
+/// Splits a combined `[context + new_piece]` decode into `(confirmed_left, new_provisional_right, seam_found)`.
 /// Uses exact word **start** timestamps when provided (`start_secs < cut_s`, so trailing periods
-/// emitted inside the silence gap never strand a word). For engines without word timestamps
-/// (such as desktop `WhisperEngine`), uses prefix alignment when the whole previous piece was
-/// re-decoded (`!ctx_was_sliced`) or trailing-overlap alignment against the tail of `prev_raw`
-/// when only the trailing `2.0 s` overlap PCM was re-decoded (`ctx_was_sliced`).
+/// emitted inside the silence gap never strand a word). For engines without word timestamps,
+/// uses prefix alignment when the whole previous piece was re-decoded (`!ctx_was_sliced`) or
+/// trailing-overlap alignment against the tail of `prev_raw` when only the trailing `2.0 s`
+/// overlap PCM was re-decoded (`ctx_was_sliced`), returning `seam_found = false` when no overlap
+/// can be located so Stop can re-decode cleanly from the last sure pause.
 fn split_context_decode(
     ctx_bytes: usize,
     ctx_was_sliced: bool,
     prev_raw: &str,
     heard_raw: &str,
     heard_words: &[TimedWord],
-) -> (String, String) {
+) -> (String, String, bool) {
     if !heard_words.is_empty() {
         let cut_s = ctx_bytes as f32 / (DICTATION_SAMPLE_RATE_HZ as f32 * 2.0);
         let mut left = Vec::new();
@@ -303,12 +319,12 @@ fn split_context_decode(
                 right.push(w.text.as_str());
             }
         }
-        return (left.join(" "), right.join(" "));
+        return (left.join(" "), right.join(" "), true);
     }
     let prev_words: Vec<&str> = prev_raw.split_whitespace().collect();
     let win_words: Vec<&str> = heard_raw.split_whitespace().collect();
     if prev_words.is_empty() || win_words.is_empty() {
-        return (String::new(), win_words.join(" "));
+        return (String::new(), win_words.join(" "), true);
     }
     let pn: Vec<String> = prev_words
         .iter()
@@ -347,17 +363,22 @@ fn split_context_decode(
         }
         if let Some((ws, ov)) = overlap {
             let split = ws + ov;
-            return (win_words[..split].join(" "), win_words[split..].join(" "));
+            return (
+                win_words[..split].join(" "),
+                win_words[split..].join(" "),
+                true,
+            );
         }
-        return (prev_words.join(" "), win_words.join(" "));
+        return (String::new(), win_words.join(" "), false);
     }
     if win_words.len() <= prev_words.len() {
-        return (String::new(), win_words.join(" "));
+        return (String::new(), win_words.join(" "), true);
     }
     if wn.starts_with(&pn) {
         return (
             win_words[..pn.len()].join(" "),
             win_words[pn.len()..].join(" "),
+            true,
         );
     }
     // Tolerate a 1-word inflection/punctuation revision near the end of `prev_raw`.
@@ -367,13 +388,17 @@ fn split_context_decode(
                 if pn[..ov] == wn[ws..ws + ov] {
                     let split = (ws + pn.len()).min(win_words.len());
                     if split < win_words.len() {
-                        return (win_words[..split].join(" "), win_words[split..].join(" "));
+                        return (
+                            win_words[..split].join(" "),
+                            win_words[split..].join(" "),
+                            true,
+                        );
                     }
                 }
             }
         }
     }
-    (String::new(), win_words.join(" "))
+    (String::new(), win_words.join(" "), true)
 }
 
 #[derive(Debug, Clone)]
@@ -382,6 +407,8 @@ struct PartialState {
     last_processed_bytes: u64,
     window_start_bytes: u64,
     committed_bytes: u64,
+    confirmed_bytes: u64,
+    seam_uncertain: bool,
     confirmed_raw_text: String,
     provisional_pcm: Vec<u8>,
     provisional_pcm_sliced: bool,
@@ -660,6 +687,8 @@ impl StreamingPartialTracker {
                 last_processed_bytes: total_bytes,
                 window_start_bytes,
                 committed_bytes: 0,
+                confirmed_bytes: 0,
+                seam_uncertain: false,
                 confirmed_raw_text: String::new(),
                 provisional_pcm: Vec::new(),
                 provisional_pcm_sliced: false,
@@ -757,6 +786,8 @@ impl StreamingPartialTracker {
                 last_processed_bytes: 0,
                 window_start_bytes: 0,
                 committed_bytes: 0,
+                confirmed_bytes: 0,
+                seam_uncertain: false,
                 confirmed_raw_text: String::new(),
                 provisional_pcm: Vec::new(),
                 provisional_pcm_sliced: false,
@@ -828,6 +859,8 @@ impl StreamingPartialTracker {
                 last_processed_bytes: scanned_bytes,
                 window_start_bytes: 0,
                 committed_bytes: 0,
+                confirmed_bytes: 0,
+                seam_uncertain: false,
                 confirmed_raw_text: String::new(),
                 provisional_pcm: Vec::new(),
                 provisional_pcm_sliced: false,
@@ -900,14 +933,28 @@ impl StreamingPartialTracker {
                 if new_committed_bytes > entry.committed_bytes {
                     if !piece_dropped && !raw.is_empty() {
                         if ctx_bytes > 0 {
-                            let (left, right) = split_context_decode(
+                            let (left, right, seam_found) = split_context_decode(
                                 ctx_bytes,
                                 ctx_was_sliced,
                                 &entry.provisional_raw_text,
                                 &raw,
                                 heard_words,
                             );
-                            if !left.is_empty() {
+                            if !seam_found || entry.seam_uncertain {
+                                // Seam could not be located (or an earlier seam is already marked
+                                // uncertain): keep confirmed_raw_text and confirmed_bytes pinned
+                                // at the last sure pause so Stop re-hears cleanly from there.
+                                entry.seam_uncertain = true;
+                                entry.provisional_raw_text =
+                                    if ctx_was_sliced && !entry.provisional_raw_text.is_empty() {
+                                        stitch_context_tail(&entry.provisional_raw_text, &raw)
+                                    } else {
+                                        raw
+                                    };
+                                let (kept_pcm, kept_sliced) = retain_provisional_pcm(new_piece_pcm);
+                                entry.provisional_pcm = kept_pcm;
+                                entry.provisional_pcm_sliced = kept_sliced;
+                            } else if !left.is_empty() {
                                 let confirmed_chunk =
                                     if ctx_was_sliced && !entry.provisional_raw_text.is_empty() {
                                         stitch_context_tail(&entry.provisional_raw_text, &left)
@@ -918,6 +965,7 @@ impl StreamingPartialTracker {
                                     &entry.confirmed_raw_text,
                                     &confirmed_chunk,
                                 );
+                                entry.confirmed_bytes = entry.committed_bytes;
                                 let (kept_pcm, kept_sliced) = retain_provisional_pcm(new_piece_pcm);
                                 entry.provisional_pcm = kept_pcm;
                                 entry.provisional_pcm_sliced = kept_sliced;
@@ -1014,6 +1062,8 @@ impl StreamingPartialTracker {
                 last_processed_bytes: processed_bytes,
                 window_start_bytes: 0,
                 committed_bytes: new_committed_bytes,
+                confirmed_bytes: 0,
+                seam_uncertain: false,
                 confirmed_raw_text: String::new(),
                 provisional_pcm,
                 provisional_pcm_sliced,
@@ -1049,6 +1099,8 @@ impl StreamingPartialTracker {
         if entry.generation == generation && entry.committed_bytes > 0 {
             Some(CommittedLocalState {
                 committed_bytes: entry.committed_bytes,
+                confirmed_bytes: entry.confirmed_bytes,
+                seam_uncertain: entry.seam_uncertain,
                 confirmed_raw_text: entry.confirmed_raw_text,
                 provisional_pcm: entry.provisional_pcm,
                 provisional_pcm_sliced: entry.provisional_pcm_sliced,

@@ -3173,3 +3173,183 @@ fn part3a_format_local_transcript_is_idempotent() {
         );
     }
 }
+
+#[tokio::test]
+async fn part3a_untimed_engine_two_unfound_overlaps_rehears_from_last_sure_pause_on_stop_without_doubles(
+) {
+    // Subtest A: an earlier sure pause (piece 0) followed by three >3.5 s clauses where two
+    // consecutive overlaps are heard completely differently by an untimed engine (no word times).
+    // Stop must run ONE single decode starting from the last sure pause (cut_0..end, strictly
+    // shorter than main's 0..end), producing each word once with none missing and none doubled.
+    let (_dir_a, service_a, engine_a) = ready_streaming_service(
+        "dictation-part3a-untimed-two-overlaps-a",
+        &[
+            // Piece 0 (2.0 s <= 3.5 s): provisional
+            "First sure sentence.",
+            // Piece 1 (4.5 s > 3.5 s): confirms Piece 0 cleanly at cut_0 (last sure pause)
+            "First sure sentence. Second long clause alpha beta.",
+            // Piece 2 (4.5 s > 3.5 s): overlap #1 heard completely differently (0 matching words!)
+            "alpa betta third clause gamma delta.",
+            // Piece 3 (4.5 s > 3.5 s): overlap #2 heard completely differently (0 matching words!)
+            "gama deltah fourth clause epsilon zeta.",
+            // Stop: ONE clean decode of raw_pcm[cut_0..end]
+            "Second long clause alpha beta. Third clause gamma delta. Fourth clause epsilon zeta.",
+        ],
+    );
+    let append_bytes = |svc: Arc<DictationService>, id: &'static str, off: usize, data: &[u8]| {
+        let owned = data.to_vec();
+        async move {
+            let chunk_size = 160_000;
+            let mut pos = 0;
+            while pos < owned.len() {
+                let len = (owned.len() - pos).min(chunk_size);
+                svc.handle(
+                    OWNER,
+                    DictationCommand::AppendAudio {
+                        upload_id: id.into(),
+                        offset: (off + pos) as u64,
+                        pcm_base64: encode_pcm(&owned[pos..pos + len]),
+                    },
+                )
+                .await
+                .unwrap();
+                pos += len;
+            }
+            off + owned.len()
+        }
+    };
+
+    let c0 = clause_with_pause_bytes(2_000, 500);
+    let c1 = clause_with_pause_bytes(4_500, 500);
+    let c2 = clause_with_pause_bytes(4_500, 500);
+    let c3 = clause_with_pause_bytes(4_500, 500);
+    let mut off = append_bytes(service_a.clone(), "unfound-a", 0, &c0).await;
+    let p0 = service_a
+        .transcribe_partial(OWNER, "unfound-a")
+        .await
+        .unwrap();
+    assert_eq!(p0.text, "First sure sentence");
+    assert_eq!(p0.stable_prefix, "");
+    let cut_0 = p0.processed_bytes as usize;
+
+    off = append_bytes(service_a.clone(), "unfound-a", off, &c1).await;
+    let p1 = service_a
+        .transcribe_partial(OWNER, "unfound-a")
+        .await
+        .unwrap();
+    assert_eq!(p1.stable_prefix, "First sure sentence.");
+
+    off = append_bytes(service_a.clone(), "unfound-a", off, &c2).await;
+    let p2 = service_a
+        .transcribe_partial(OWNER, "unfound-a")
+        .await
+        .unwrap();
+    assert_eq!(
+        p2.stable_prefix, "First sure sentence.",
+        "unfound overlap #1 must not lock doubtful words into stable_prefix"
+    );
+
+    off = append_bytes(service_a.clone(), "unfound-a", off, &c3).await;
+    let p3 = service_a
+        .transcribe_partial(OWNER, "unfound-a")
+        .await
+        .unwrap();
+    assert_eq!(
+        p3.stable_prefix, "First sure sentence.",
+        "unfound overlap #2 must keep stable_prefix pinned at the last sure pause"
+    );
+    let total_bytes_a = off;
+
+    let DictationResult::Transcript { text: final_a, .. } = service_a
+        .handle(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "unfound-a".into(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Transcript");
+    };
+    assert_eq!(
+        final_a,
+        "First sure sentence. Second long clause alpha beta. Third clause gamma delta. Fourth clause epsilon zeta."
+    );
+    assert_eq!(count_doubled_words(&final_a), 0);
+    let calls_a = engine_a.calls();
+    assert_eq!(
+        calls_a.len(),
+        5,
+        "Stop must run ONE decode (not two) from the last sure pause"
+    );
+    let max_stop_samples_a = (total_bytes_a - cut_0) / 2 + 2 * super::WHISPER_PAD_SAMPLES;
+    let min_stop_samples_a = (c1.len() + c2.len() + c3.len()) / 2;
+    assert!(
+        calls_a[4].0 >= min_stop_samples_a && calls_a[4].0 <= max_stop_samples_a,
+        "Stop must re-hear from cut_0..end (got {} samples, expected {min_stop_samples_a}..={max_stop_samples_a})",
+        calls_a[4].0
+    );
+    assert!(calls_a[4].0 < total_bytes_a / 2);
+
+    // Subtest B: no earlier sure pause (piece 0 itself > 3.5 s, followed by two unfound overlaps).
+    // Stop must run ONE single decode of 0..end (exact same audio length as main, never slower),
+    // yielding each word once with none missing and none doubled.
+    let (_dir_b, service_b, engine_b) = ready_streaming_service(
+        "dictation-part3a-untimed-two-overlaps-b",
+        &[
+            "Opening long clause alpha beta.",
+            "alpa betta middle clause gamma delta.",
+            "gama deltah closing clause epsilon zeta.",
+            "Opening long clause alpha beta. Middle clause gamma delta. Closing clause epsilon zeta.",
+        ],
+    );
+    let mut off_b = append_bytes(service_b.clone(), "unfound-b", 0, &c1).await;
+    let b0 = service_b
+        .transcribe_partial(OWNER, "unfound-b")
+        .await
+        .unwrap();
+    assert_eq!(b0.stable_prefix, "");
+
+    off_b = append_bytes(service_b.clone(), "unfound-b", off_b, &c2).await;
+    let b1 = service_b
+        .transcribe_partial(OWNER, "unfound-b")
+        .await
+        .unwrap();
+    assert_eq!(b1.stable_prefix, "");
+
+    off_b = append_bytes(service_b.clone(), "unfound-b", off_b, &c3).await;
+    let b2 = service_b
+        .transcribe_partial(OWNER, "unfound-b")
+        .await
+        .unwrap();
+    assert_eq!(b2.stable_prefix, "");
+    let total_bytes_b = off_b;
+
+    let DictationResult::Transcript { text: final_b, .. } = service_b
+        .handle(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "unfound-b".into(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Transcript");
+    };
+    assert_eq!(
+        final_b,
+        "Opening long clause alpha beta. Middle clause gamma delta. Closing clause epsilon zeta."
+    );
+    assert_eq!(count_doubled_words(&final_b), 0);
+    let calls_b = engine_b.calls();
+    assert_eq!(calls_b.len(), 4, "Stop must run ONE decode of 0..end");
+    assert_eq!(
+        calls_b[3].0,
+        total_bytes_b / 2 + 2 * super::WHISPER_PAD_SAMPLES,
+        "with no earlier sure pause, Stop decodes 0..end (same span as main, never slower)"
+    );
+}
