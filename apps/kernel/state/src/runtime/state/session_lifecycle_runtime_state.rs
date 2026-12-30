@@ -1448,49 +1448,16 @@ impl KernelRuntimeState {
         Ok(tombstone)
     }
 
-    /// Removes consumed upload-cache staging files (`~/.cache/chariox-prompt-attachments/...`)
-    /// after a prompt commits, skipping any path still referenced by a stored message.
+    /// Enqueues consumed upload-cache staging files (`~/.cache/chariox-prompt-attachments/...`)
+    /// for asynchronous background cleanup without blocking the sender.
     pub async fn cleanup_staged_upload_cache_sources(&self, sources: Vec<std::path::PathBuf>) {
         if sources.is_empty() {
             return;
         }
-        let durable = self.owned.durable_state_store.clone();
-        let history = self.owned.operational_history_store.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let roots = crate::prompt_attachment_storage::ManagedAttachmentRoots::current();
-            let mut candidates = std::collections::BTreeSet::new();
-            for source in sources {
-                if let Some(raw) = source.to_str() {
-                    if let Some(normalized) =
-                        crate::prompt_attachment_storage::normalize_managed_attachment_path(
-                            raw, &roots,
-                        )
-                    {
-                        candidates.insert(normalized);
-                    }
-                }
-            }
-            if candidates.is_empty() {
-                return;
-            }
-            let mut still_referenced = std::collections::BTreeSet::new();
-            if let Ok(paths) = durable.collect_remaining_managed_attachment_paths(&roots) {
-                still_referenced.extend(paths);
-            } else {
-                return;
-            }
-            if let Ok(paths) = history.collect_remaining_managed_attachment_paths(&roots) {
-                still_referenced.extend(paths);
-            } else {
-                return;
-            }
-            let _ = crate::prompt_attachment_storage::remove_unreferenced_managed_attachment_files(
-                &candidates,
-                &still_referenced,
-                &roots,
-            );
-        })
-        .await;
+        self.owned
+            .attachment_cleanup
+            .push_upload_cache_sources(sources);
+        self.start_attachment_cleanup_worker();
     }
 
     async fn purge_deleted_session_storage(
@@ -1503,36 +1470,13 @@ impl KernelRuntimeState {
         let config = self.owned.config_projection.snapshot();
         let session_id_owned = session_id.to_string();
         let agent_ids_owned = agent_ids.to_vec();
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let mut remaining = Vec::new();
             let mut total_removed = 0usize;
-            let attachment_roots =
-                crate::prompt_attachment_storage::ManagedAttachmentRoots::current();
-            let mut candidate_attachments = std::collections::BTreeSet::new();
-            match durable.collect_session_managed_attachment_paths(
-                &session_id_owned,
-                &agent_ids_owned,
-                &attachment_roots,
-            ) {
-                Ok(paths) => candidate_attachments.extend(paths),
-                Err(error) => remaining.push(format!(
-                    "durable state attachment lookup ({}): {error}",
-                    durable.path().display()
-                )),
-            }
-            match history.collect_session_managed_attachment_paths(
-                &session_id_owned,
-                &agent_ids_owned,
-                &attachment_roots,
-            ) {
-                Ok(paths) => candidate_attachments.extend(paths),
-                Err(error) => remaining.push(format!(
-                    "operational history attachment lookup ({}): {error}",
-                    history.path().display()
-                )),
-            }
             let legacy_root = config.session_history_root();
             if legacy_root.exists() {
+                let attachment_roots =
+                    crate::prompt_attachment_storage::ManagedAttachmentRoots::current();
                 match crate::history::SessionHistoryStore::new(legacy_root.clone()).and_then(
                     |store| {
                         store.collect_session_managed_attachment_paths(
@@ -1541,7 +1485,10 @@ impl KernelRuntimeState {
                         )
                     },
                 ) {
-                    Ok(paths) => candidate_attachments.extend(paths),
+                    Ok(paths) if !paths.is_empty() => {
+                        let _ = durable.enqueue_pending_managed_attachment_deletes(&paths);
+                    }
+                    Ok(_) => {}
                     Err(error) => remaining.push(format!(
                         "legacy session transcript attachment lookup ({}): {error}",
                         legacy_root.display()
@@ -1592,49 +1539,6 @@ impl KernelRuntimeState {
                     )),
                 }
             }
-            if !candidate_attachments.is_empty() && remaining.is_empty() {
-                let mut still_referenced = std::collections::BTreeSet::new();
-                match durable.collect_remaining_managed_attachment_paths(&attachment_roots) {
-                    Ok(paths) => still_referenced.extend(paths),
-                    Err(error) => remaining.push(format!(
-                        "remaining durable state attachment check ({}): {error}",
-                        durable.path().display()
-                    )),
-                }
-                match history.collect_remaining_managed_attachment_paths(&attachment_roots) {
-                    Ok(paths) => still_referenced.extend(paths),
-                    Err(error) => remaining.push(format!(
-                        "remaining operational history attachment check ({}): {error}",
-                        history.path().display()
-                    )),
-                }
-                if legacy_root.exists() {
-                    match crate::history::SessionHistoryStore::new(legacy_root.clone()).and_then(
-                        |store| {
-                            store.collect_remaining_managed_attachment_paths(&attachment_roots)
-                        },
-                    ) {
-                        Ok(paths) => still_referenced.extend(paths),
-                        Err(error) => remaining.push(format!(
-                            "remaining legacy transcript attachment check ({}): {error}",
-                            legacy_root.display()
-                        )),
-                    }
-                }
-                if remaining.is_empty() {
-                    match crate::prompt_attachment_storage::remove_unreferenced_managed_attachment_files(
-                        &candidate_attachments,
-                        &still_referenced,
-                        &attachment_roots,
-                    ) {
-                        Ok(files) => total_removed += files,
-                        Err(failures) => remaining.push(format!(
-                            "prompt attachment files: {}",
-                            failures.join(", ")
-                        )),
-                    }
-                }
-            }
             if remaining.is_empty() {
                 Ok(total_removed)
             } else {
@@ -1655,7 +1559,12 @@ impl KernelRuntimeState {
             message: format!(
                 "conversation purge task failed; stored history may remain, delete it again: {error}"
             ),
-        })?
+        })?;
+        // Wake the background attachment reaper (even on partial failure it checks remaining
+        // indexed references and only removes files with zero remaining references).
+        self.start_attachment_cleanup_worker();
+        self.owned.attachment_cleanup.notify();
+        result
     }
 
     pub async fn stop_managed_environment_for_session_lifecycle(&self, session_id: &str) {

@@ -2380,7 +2380,28 @@ fn write_task(
     task: &AgentTaskExecution,
     previous: Option<&AgentTaskExecution>,
 ) -> Result<(), DaemonError> {
-    tx.execute("INSERT INTO agent_tasks(task_id,room_id,agent_id,prompt_id,payload) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(task_id) DO UPDATE SET prompt_id=excluded.prompt_id,payload=excluded.payload",params![task.task_id,task.room_id,task.agent_id,task.prompt_id,encode(task)?]).map_err(sql)?;
+    let encoded_task = encode(task)?;
+    tx.execute("INSERT INTO agent_tasks(task_id,room_id,agent_id,prompt_id,payload) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(task_id) DO UPDATE SET prompt_id=excluded.prompt_id,payload=excluded.payload",params![task.task_id,task.room_id,task.agent_id,task.prompt_id,&encoded_task]).map_err(sql)?;
+    if crate::prompt_attachment_storage::json_may_reference_managed_attachment(&encoded_task) {
+        let roots = crate::prompt_attachment_storage::ref_index::active_attachment_roots();
+        crate::prompt_attachment_storage::ref_index::replace_refs_from_json(
+            tx,
+            crate::prompt_attachment_storage::ref_index::OWNER_AGENT_TASK,
+            &task.task_id,
+            (!task.room_id.is_empty()).then_some(task.room_id.as_str()),
+            (!task.agent_id.is_empty()).then_some(task.agent_id.as_str()),
+            &encoded_task,
+            &roots,
+        )
+        .map_err(sql)?;
+    } else {
+        crate::prompt_attachment_storage::ref_index::delete_refs_for_owner(
+            tx,
+            crate::prompt_attachment_storage::ref_index::OWNER_AGENT_TASK,
+            &task.task_id,
+        )
+        .map_err(sql)?;
+    }
     outside::publish_task(tx, task, previous)?;
     if matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled) {
         // Peer follows and work that continues after a normal turn remain available for adoption.
@@ -3014,11 +3035,33 @@ fn correlated_work_ids(e: &InboxEvent) -> Vec<&str> {
 }
 fn save_event(tx: &Transaction<'_>, e: &InboxEvent) -> Result<(), DaemonError> {
     let seq = sql_integer(e.sequence)?;
+    let encoded_event = encode(e)?;
     tx.execute(
         "UPDATE agent_inbox SET payload=?2 WHERE sequence=?1",
-        params![seq, encode(e)?],
+        params![seq, &encoded_event],
     )
     .map_err(sql)?;
+    let owner_id = seq.to_string();
+    if crate::prompt_attachment_storage::json_may_reference_managed_attachment(&encoded_event) {
+        let roots = crate::prompt_attachment_storage::ref_index::active_attachment_roots();
+        crate::prompt_attachment_storage::ref_index::replace_refs_from_json(
+            tx,
+            crate::prompt_attachment_storage::ref_index::OWNER_AGENT_INBOX,
+            &owner_id,
+            (!e.room_id.is_empty()).then_some(e.room_id.as_str()),
+            (!e.agent_id.is_empty()).then_some(e.agent_id.as_str()),
+            &encoded_event,
+            &roots,
+        )
+        .map_err(sql)?;
+    } else {
+        crate::prompt_attachment_storage::ref_index::delete_refs_for_owner(
+            tx,
+            crate::prompt_attachment_storage::ref_index::OWNER_AGENT_INBOX,
+            &owner_id,
+        )
+        .map_err(sql)?;
+    }
     if !e.room_id.is_empty() {
         for work_id in correlated_work_ids(e) {
             let inserted = tx

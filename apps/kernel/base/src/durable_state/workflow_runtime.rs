@@ -595,6 +595,18 @@ pub fn write_workflow_runtime_transition(
             write.event_kind
         ],
     )?;
+    if crate::prompt_attachment_storage::json_may_reference_managed_attachment(write.payload_json) {
+        let roots = crate::prompt_attachment_storage::ref_index::active_attachment_roots();
+        crate::prompt_attachment_storage::ref_index::index_refs_from_json(
+            transaction,
+            crate::prompt_attachment_storage::ref_index::OWNER_DURABLE_EVENT,
+            write.event_id,
+            Some(write.session_id),
+            None,
+            write.payload_json,
+            &roots,
+        )?;
+    }
     let sequence = transaction.last_insert_rowid().max(0) as u64;
     super::app_event_maintenance::record_queue_removals_in(
         transaction,
@@ -673,6 +685,26 @@ pub fn write_workflow_runtime_transition(
                 prompt_state_json,
             ],
         )?;
+        if crate::prompt_attachment_storage::json_may_reference_managed_attachment(
+            prompt_state_json,
+        ) {
+            let roots = crate::prompt_attachment_storage::ref_index::active_attachment_roots();
+            let (session_id, agent_id) =
+                crate::prompt_attachment_storage::ref_index::extract_scope_from_durable_json(
+                    crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND,
+                    Some(write.session_id),
+                    prompt_state_json,
+                );
+            crate::prompt_attachment_storage::ref_index::index_refs_from_json(
+                transaction,
+                crate::prompt_attachment_storage::ref_index::OWNER_DURABLE_EVENT,
+                &prompt_event_id,
+                session_id.as_deref(),
+                agent_id.as_deref(),
+                prompt_state_json,
+                &roots,
+            )?;
+        }
         let prompt_state =
             crate::durable_prompt_state::DurablePromptStateEventPayload::decode(prompt_state_json)
                 .map_err(|_| rusqlite::Error::InvalidQuery)?;

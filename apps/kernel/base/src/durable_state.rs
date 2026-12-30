@@ -190,6 +190,8 @@ pub struct DurableKernelStateStore {
     deleted_agents: Arc<Mutex<agent_subtree_deletion::DeletedAgents>>,
     pub active_release_cache: Arc<app_active_release::ActiveReleaseMetadataCache>,
     text_lock: Arc<text_lock::TextLock>,
+    attachment_roots_override:
+        Arc<Mutex<Option<crate::prompt_attachment_storage::ManagedAttachmentRoots>>>,
 }
 
 /// How long a finished record stays readable before the next write or the next start drops it.
@@ -878,6 +880,22 @@ impl DurableKernelStateStore {
             operation: "durable_state.acquire_choices",
             message: error.to_string(),
         })?;
+        connection
+            .execute_batch(
+                crate::prompt_attachment_storage::ref_index::DURABLE_ATTACHMENT_REF_SCHEMA,
+            )
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.attachment_ref_schema",
+                message: error.to_string(),
+            })?;
+        connection
+            .execute_batch(
+                crate::prompt_attachment_storage::ref_index::AGENT_LIFECYCLE_ATTACHMENT_REF_TRIGGERS,
+            )
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.agent_lifecycle_attachment_ref_triggers",
+                message: error.to_string(),
+            })?;
         // Zero is SQLite's default for both new and previously unstamped databases.
         if version == 0 {
             connection
@@ -894,6 +912,31 @@ impl DurableKernelStateStore {
                 operation: "durable_state.initial_event_sequence",
                 message: error.to_string(),
             })?;
+        let has_existing_attachment_sources: bool = initial_event_sequence > 0
+            || connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM durable_state_events LIMIT 1)
+                         OR EXISTS(SELECT 1 FROM durable_state_owner_checkpoint_entities LIMIT 1)
+                         OR EXISTS(SELECT 1 FROM durable_state_checkpoint_entities LIMIT 1)
+                         OR EXISTS(SELECT 1 FROM durable_state_snapshots LIMIT 1)
+                         OR EXISTS(SELECT 1 FROM agent_tasks LIMIT 1)
+                         OR EXISTS(SELECT 1 FROM agent_inbox LIMIT 1)",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "durable_state.attachment_ref_check_existing",
+                    message: error.to_string(),
+                })?
+                != 0;
+        crate::prompt_attachment_storage::ref_index::init_backfill_meta_if_absent(
+            &connection,
+            has_existing_attachment_sources,
+        )
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.attachment_ref_meta",
+            message: error.to_string(),
+        })?;
         let event_writes = Arc::new(DurableEventWriteTracker::with_initial_sequence(
             initial_event_sequence.max(0) as u64,
         ));
@@ -901,11 +944,13 @@ impl DurableKernelStateStore {
             &connection,
         )?);
         let outside_followed = Arc::new(agent_lifecycle::outside::Followed::default());
+        let attachment_roots_override = Arc::new(Mutex::new(None));
         let writer = DurableStateWriter::start(
             &path,
             Arc::clone(&outside_followed),
             Arc::clone(&event_writes),
             Arc::clone(&deadline_clock),
+            Arc::clone(&attachment_roots_override),
         )?;
         connection
             .pragma_update(None, "query_only", true)
@@ -938,6 +983,7 @@ impl DurableKernelStateStore {
             deleted_agents: Default::default(),
             active_release_cache: Default::default(),
             text_lock: Arc::new(text_lock),
+            attachment_roots_override,
         })
     }
 
@@ -1964,6 +2010,9 @@ impl DurableStateWriter {
         outside_followed: Arc<agent_lifecycle::outside::Followed>,
         event_writes: Arc<DurableEventWriteTracker>,
         deadline_clock: Arc<agent_lifecycle::DeadlineClockState>,
+        attachment_roots_override: Arc<
+            Mutex<Option<crate::prompt_attachment_storage::ManagedAttachmentRoots>>,
+        >,
     ) -> Result<Self, DaemonError> {
         let connection = sync_timing::open(path).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.open_writer",
@@ -1999,6 +2048,7 @@ impl DurableStateWriter {
                     outside_followed,
                     event_writes,
                     deadline_clock,
+                    attachment_roots_override,
                 )
             })
             .map_err(|error| DaemonError::LocalTransport {
@@ -2167,9 +2217,11 @@ fn run_durable_writer(
         Default::default(),
         Default::default(),
         Default::default(),
+        Arc::new(Mutex::new(None)),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_durable_writer_with(
     mut connection: Connection,
     receiver: Receiver<DurableWriterRequest>,
@@ -2178,6 +2230,9 @@ fn run_durable_writer_with(
     outside_followed: Arc<agent_lifecycle::outside::Followed>,
     event_writes: Arc<DurableEventWriteTracker>,
     deadline_clock: Arc<agent_lifecycle::DeadlineClockState>,
+    attachment_roots_override: Arc<
+        Mutex<Option<crate::prompt_attachment_storage::ManagedAttachmentRoots>>,
+    >,
 ) {
     let _stopped = writer_fence::MarkStopped(health.clone());
     let mut storage = storage_full::StorageProbe::new(&connection);
@@ -2320,14 +2375,25 @@ fn run_durable_writer_with(
                 continue;
             }
             DurableWriterRequest::AgentLifecycle(request) => {
-                if agent_lifecycle::execute(
-                    &mut connection,
-                    *request,
-                    &agent_faults,
-                    &outside_followed,
-                    &deadline_clock,
-                    &event_writes,
-                ) {
+                let scoped_roots = attachment_roots_override
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let stopped =
+                    crate::prompt_attachment_storage::ref_index::with_attachment_roots_scope(
+                        scoped_roots.as_ref(),
+                        || {
+                            agent_lifecycle::execute(
+                                &mut connection,
+                                *request,
+                                &agent_faults,
+                                &outside_followed,
+                                &deadline_clock,
+                                &event_writes,
+                            )
+                        },
+                    );
+                if stopped {
                     health.fatal.store(true, Ordering::Release);
                     health.stopped_uncertain.store(true, Ordering::Release);
                     break;
@@ -2384,7 +2450,16 @@ fn run_durable_writer_with(
                 continue;
             }
             DurableWriterRequest::Custom(op) => {
-                if op.execute(&mut connection, &health) {
+                let scoped_roots = attachment_roots_override
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let stopped =
+                    crate::prompt_attachment_storage::ref_index::with_attachment_roots_scope(
+                        scoped_roots.as_ref(),
+                        || op.execute(&mut connection, &health),
+                    );
+                if stopped {
                     break;
                 }
                 continue;
@@ -2442,7 +2517,16 @@ fn run_durable_writer_with(
         });
         let records = batch.len();
         let commit_started_at = Instant::now();
-        commit_durable_write_batch(&mut connection, batch, &health, &event_writes);
+        let scoped_roots = attachment_roots_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        crate::prompt_attachment_storage::ref_index::with_attachment_roots_scope(
+            scoped_roots.as_ref(),
+            || {
+                commit_durable_write_batch(&mut connection, batch, &health, &event_writes);
+            },
+        );
         crate::runtime::perf_timing::record_durable_commit(
             records,
             commit_started_at.duration_since(received_at).as_micros(),
@@ -2623,6 +2707,27 @@ fn commit_durable_write_batch(
                 )
                 .and_then(|_| {
                     let sequence = transaction.last_insert_rowid().max(0) as u64;
+                    if crate::prompt_attachment_storage::json_may_reference_managed_attachment(
+                        payload_json,
+                    ) {
+                        let roots =
+                            crate::prompt_attachment_storage::ref_index::active_attachment_roots();
+                        let (session_id, agent_id) =
+                            crate::prompt_attachment_storage::ref_index::extract_scope_from_durable_json(
+                                QUIESCENCE_STATE_SNAPSHOT_KIND,
+                                Some(subject_id.as_str()),
+                                payload_json,
+                            );
+                        crate::prompt_attachment_storage::ref_index::index_refs_from_json(
+                            &transaction,
+                            crate::prompt_attachment_storage::ref_index::OWNER_DURABLE_EVENT,
+                            event_id,
+                            session_id.as_deref(),
+                            agent_id.as_deref(),
+                            payload_json,
+                            &roots,
+                        )?;
+                    }
                     transaction.execute(
                         "DELETE FROM durable_state_events
                          WHERE kind = ?1 AND subject_id = ?2 AND sequence < ?3",
@@ -2640,7 +2745,22 @@ fn commit_durable_write_batch(
                      VALUES (?1, ?2, ?3)",
                     params![*sequence as i64, *timestamp_ms as i64, payload_json],
                 )
-                .map(|_| *sequence),
+                .and_then(|_| {
+                    let snapshot_id = transaction.last_insert_rowid();
+                    if crate::prompt_attachment_storage::json_may_reference_managed_attachment(
+                        payload_json,
+                    ) {
+                        let roots =
+                            crate::prompt_attachment_storage::ref_index::active_attachment_roots();
+                        crate::prompt_attachment_storage::ref_index::replace_snapshot_refs_from_json(
+                            &transaction,
+                            snapshot_id,
+                            payload_json,
+                            &roots,
+                        )?;
+                    }
+                    Ok(*sequence)
+                }),
             DurableWriteOperation::EntityCheckpoint {
                 owner_id,
                 sequence,
@@ -2809,6 +2929,7 @@ fn insert_event_in(
     timestamp_ms: u64,
     payload_json: &str,
 ) -> Result<u64, rusqlite::Error> {
+    let stored_payload = log_words::without_words(kind, payload_json);
     transaction.execute(
         "INSERT INTO durable_state_events (
             event_id, kind, subject_id, timestamp_ms, payload_json
@@ -2818,9 +2939,29 @@ fn insert_event_in(
             kind,
             subject_id,
             timestamp_ms as i64,
-            log_words::without_words(kind, payload_json)
+            stored_payload.as_ref()
         ],
     )?;
+    if crate::prompt_attachment_storage::json_may_reference_managed_attachment(
+        stored_payload.as_ref(),
+    ) {
+        let roots = crate::prompt_attachment_storage::ref_index::active_attachment_roots();
+        let (session_id, agent_id) =
+            crate::prompt_attachment_storage::ref_index::extract_scope_from_durable_json(
+                kind,
+                subject_id,
+                stored_payload.as_ref(),
+            );
+        crate::prompt_attachment_storage::ref_index::index_refs_from_json(
+            transaction,
+            crate::prompt_attachment_storage::ref_index::OWNER_DURABLE_EVENT,
+            event_id,
+            session_id.as_deref(),
+            agent_id.as_deref(),
+            stored_payload.as_ref(),
+            &roots,
+        )?;
+    }
     let sequence = transaction.last_insert_rowid().max(0) as u64;
     retired_sessions::apply_event(transaction, kind, payload_json)?;
     created_resources::apply_event(transaction, kind, payload_json)?;
@@ -2894,15 +3035,48 @@ fn write_entity_checkpoint(
                 payload_json = excluded.payload_json
              WHERE durable_state_owner_checkpoint_entities.payload_json <> excluded.payload_json",
         )?;
+        let mut cached_roots: Option<crate::prompt_attachment_storage::ManagedAttachmentRoots> =
+            None;
         for entity in entities {
             key_statement.execute(params![entity.kind, entity.id])?;
-            entity_statement.execute(params![
+            let changed = entity_statement.execute(params![
                 owner_id,
                 entity.kind,
                 entity.id,
                 sequence as i64,
                 entity.payload_json,
             ])?;
+            if changed > 0 {
+                let owner_ref_id = format!("{owner_id}:{}:{}", entity.kind, entity.id);
+                if crate::prompt_attachment_storage::json_may_reference_managed_attachment(
+                    &entity.payload_json,
+                ) {
+                    let roots = cached_roots.get_or_insert_with(
+                        crate::prompt_attachment_storage::ref_index::active_attachment_roots,
+                    );
+                    let (session_id, agent_id) =
+                        crate::prompt_attachment_storage::ref_index::extract_scope_from_durable_json(
+                            &entity.kind,
+                            Some(entity.id.as_str()),
+                            &entity.payload_json,
+                        );
+                    crate::prompt_attachment_storage::ref_index::replace_refs_from_json(
+                        transaction,
+                        crate::prompt_attachment_storage::ref_index::OWNER_OWNER_CHECKPOINT,
+                        &owner_ref_id,
+                        session_id.as_deref(),
+                        agent_id.as_deref(),
+                        &entity.payload_json,
+                        roots,
+                    )?;
+                } else {
+                    crate::prompt_attachment_storage::ref_index::delete_refs_for_owner(
+                        transaction,
+                        crate::prompt_attachment_storage::ref_index::OWNER_OWNER_CHECKPOINT,
+                        &owner_ref_id,
+                    )?;
+                }
+            }
         }
     }
     transaction.execute(

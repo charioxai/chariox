@@ -1562,3 +1562,137 @@ async fn audit_late_task_publication_after_delete_writes_no_words_back() {
         "state.db and state.db-wal must keep 0 raw hits after late ClaimTaskPublication"
     );
 }
+
+#[tokio::test]
+async fn delete_session_reaps_managed_attachments_asynchronously_and_preserves_shared() {
+    let home = crate::test_support::TestTempDir::new("row3100-router-async-reap");
+    let config = test_config_in(&home);
+    let mut app = DaemonApp::bootstrap(config.clone()).expect("daemon should boot");
+    let (session_a, agent_a) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("ws-r3100-a", "wt-r3100-a"))
+        .unwrap();
+    let (session_b, agent_b) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("ws-r3100-b", "wt-r3100-b"))
+        .unwrap();
+    let sid_a = session_a.id().to_string();
+    let aid_a = agent_a.id().to_string();
+    let sid_b = session_b.id().to_string();
+    let aid_b = agent_b.id().to_string();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 2);
+
+    let roots = chariox_kernel_base::prompt_attachment_storage::ManagedAttachmentRoots::new(
+        home.path()
+            .join("state")
+            .join(chariox_kernel_base::prompt_attachment_storage::INLINE_PROMPT_ATTACHMENT_DIR),
+        home.path()
+            .join("legacy-tmp")
+            .join(chariox_kernel_base::prompt_attachment_storage::INLINE_PROMPT_ATTACHMENT_DIR),
+        None,
+    );
+    router
+        .runtime_state
+        .owned
+        .operational_history_store
+        .set_attachment_roots_for_tests(roots.clone());
+    router
+        .runtime_state
+        .owned
+        .durable_state_store
+        .set_attachment_roots_for_tests(roots.clone());
+
+    let dir_a = roots.state_inline_root.join(&sid_a).join(&aid_a);
+    std::fs::create_dir_all(&dir_a).unwrap();
+    let exclusive_file = dir_a.join("1-0-exclusive.txt");
+    let shared_file = dir_a.join("2-0-shared.txt");
+    std::fs::write(&exclusive_file, "exclusive").unwrap();
+    std::fs::write(&shared_file, "shared").unwrap();
+
+    let history = router.runtime_state.owned.operational_history_store.clone();
+    let entry_a = crate::history::SessionHistoryEntry::user_prompt_with_attachments(
+        &sid_a,
+        "att-a",
+        &aid_a,
+        "room a prompt",
+        &[
+            crate::session::PromptAttachment::new(
+                format!("file://{}", exclusive_file.display()),
+                "text/plain",
+                Some("exclusive.txt".into()),
+            ),
+            crate::session::PromptAttachment::new(
+                format!("file://{}", shared_file.display()),
+                "text/plain",
+                Some("shared.txt".into()),
+            ),
+        ],
+    );
+    history
+        .append(&crate::history::HistoryEvent::transcript(
+            1,
+            &entry_a,
+            crate::history::HistoryEventTurnContext::default(),
+        ))
+        .unwrap();
+    let entry_b = crate::history::SessionHistoryEntry::user_prompt_with_attachments(
+        &sid_b,
+        "att-b",
+        &aid_b,
+        "room b prompt",
+        &[crate::session::PromptAttachment::new(
+            format!("file://{}", shared_file.display()),
+            "text/plain",
+            Some("shared.txt".into()),
+        )],
+    );
+    history
+        .append(&crate::history::HistoryEvent::transcript(
+            2,
+            &entry_b,
+            crate::history::HistoryEventTurnContext::default(),
+        ))
+        .unwrap();
+
+    // Delete Room A: exclusive file goes once background cleanup drains; shared file stays.
+    dispatch_as_owner(
+        &router,
+        LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+            session_ref: sid_a.clone(),
+            workspace_id: None,
+        }),
+    )
+    .await
+    .expect("delete room A should succeed");
+    router
+        .runtime_state
+        .drain_attachment_cleanup_for_tests()
+        .await
+        .expect("drain attachment cleanup after room A");
+    assert!(
+        !exclusive_file.exists(),
+        "exclusive file should be reaped after room A delete"
+    );
+    assert!(
+        shared_file.exists(),
+        "shared file must survive while room B still references it"
+    );
+
+    // Delete Room B: last reference gone, shared file is reaped.
+    dispatch_as_owner(
+        &router,
+        LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+            session_ref: sid_b.clone(),
+            workspace_id: None,
+        }),
+    )
+    .await
+    .expect("delete room B should succeed");
+    router
+        .runtime_state
+        .drain_attachment_cleanup_for_tests()
+        .await
+        .expect("drain attachment cleanup after room B");
+    assert!(
+        !shared_file.exists(),
+        "shared file must be removed once last room referencing it is deleted"
+    );
+}

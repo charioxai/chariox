@@ -18,6 +18,8 @@ use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub mod ref_index;
+
 use base64::Engine as _;
 
 use crate::error::DaemonError;
@@ -985,8 +987,13 @@ mod tests {
 
         let history = OperationalHistoryStore::open(dir.path().join("operational.db"))
             .expect("open operational history");
+        history.set_attachment_roots_for_tests(roots.clone());
         let durable =
             DurableKernelStateStore::open(dir.path().join("state.db")).expect("open durable state");
+        durable.set_attachment_roots_for_tests(roots.clone());
+
+        assert!(history.is_managed_attachment_index_ready().unwrap());
+        assert!(durable.is_managed_attachment_index_ready().unwrap());
 
         // Room A references: file_a_only, file_shared, legacy_prechange, cache_a_only, cache_shared.
         let room_a_entry = SessionHistoryEntry::user_prompt_with_attachments(
@@ -1057,29 +1064,33 @@ mod tests {
             ))
             .expect("append room-b entry");
 
-        // Delete Room A: collect -> purge -> check remaining -> remove unreferenced.
-        let mut candidates_a = history
-            .collect_session_managed_attachment_paths("room-a", &["agent-a".into()], &roots)
-            .expect("collect room-a attachments");
-        candidates_a.extend(
-            durable
-                .collect_session_managed_attachment_paths("room-a", &["agent-a".into()], &roots)
-                .expect("collect room-a durable attachments"),
-        );
+        // Helper matching the background reaper's indexed O(1) pending-delete pass.
+        let reap_indexed = || -> usize {
+            let mut pending = BTreeSet::new();
+            pending.extend(history.list_pending_managed_attachment_deletes(64).unwrap());
+            pending.extend(durable.list_pending_managed_attachment_deletes(64).unwrap());
+            let mut still_referenced = BTreeSet::new();
+            for path in &pending {
+                if history.is_managed_attachment_referenced(path).unwrap()
+                    || durable.is_managed_attachment_referenced(path).unwrap()
+                {
+                    still_referenced.insert(path.clone());
+                }
+            }
+            let removed =
+                remove_unreferenced_managed_attachment_files(&pending, &still_referenced, &roots)
+                    .expect("remove unreferenced files");
+            let settled: Vec<PathBuf> = pending.into_iter().collect();
+            let _ = history.clear_pending_managed_attachment_deletes(&settled);
+            let _ = durable.clear_pending_managed_attachment_deletes(&settled);
+            removed
+        };
+
+        // Delete Room A: purge atomically enqueues Room A's indexed attachment paths BEFORE row deletion.
         history
             .purge_session_history("room-a", &["agent-a".into()])
             .expect("purge room-a history");
-        let mut still_referenced = history
-            .collect_remaining_managed_attachment_paths(&roots)
-            .expect("collect remaining history attachments");
-        still_referenced.extend(
-            durable
-                .collect_remaining_managed_attachment_paths(&roots)
-                .expect("collect remaining durable attachments"),
-        );
-        let removed_a =
-            remove_unreferenced_managed_attachment_files(&candidates_a, &still_referenced, &roots)
-                .expect("remove room-a unreferenced files");
+        let removed_a = reap_indexed();
         assert_eq!(
             removed_a, 3,
             "only room-a exclusive files should be deleted"
@@ -1109,21 +1120,10 @@ mod tests {
         );
 
         // Now delete Room B: shared files are finally unreferenced and removed; unrelated files stay.
-        let candidates_b = history
-            .collect_session_managed_attachment_paths("room-b", &["agent-b".into()], &roots)
-            .expect("collect room-b attachments");
         history
             .purge_session_history("room-b", &["agent-b".into()])
             .expect("purge room-b history");
-        let still_referenced_after_b = history
-            .collect_remaining_managed_attachment_paths(&roots)
-            .expect("collect remaining after room-b");
-        let removed_b = remove_unreferenced_managed_attachment_files(
-            &candidates_b,
-            &still_referenced_after_b,
-            &roots,
-        )
-        .expect("remove room-b unreferenced files");
+        let removed_b = reap_indexed();
         assert_eq!(removed_b, 2);
         assert!(!file_shared.exists());
         assert!(!cache_shared.exists());
@@ -1271,5 +1271,449 @@ mod tests {
                 "follow-up attachment must use the same mounted directory inode"
             );
         }
+    }
+
+    #[test]
+    fn attachment_lookup_rows_and_vm_steps_do_not_grow_with_history_size() {
+        use rusqlite::Connection;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = TestTempDir::new("row3100-indexed-o1");
+        let state_inline_root = dir.path().join("state").join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let legacy_inline_root = dir.path().join("legacy").join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let roots =
+            ManagedAttachmentRoots::new(state_inline_root.clone(), legacy_inline_root, None);
+        let target_dir = state_inline_root.join("room-target").join("agent-target");
+        fs::create_dir_all(&target_dir).expect("create target dir");
+        let target_file = target_dir.join("1-0-doc.txt");
+        fs::write(&target_file, "important").expect("write target file");
+
+        let seed_and_measure = |db_name: &str, filler_rows: usize| -> (usize, Vec<String>) {
+            let db_path = dir.path().join(db_name);
+            let history = OperationalHistoryStore::open(db_path.clone()).expect("open history");
+            history.set_attachment_roots_for_tests(roots.clone());
+
+            let entry = SessionHistoryEntry::user_prompt_with_attachments(
+                "room-target",
+                "att-1",
+                "agent-target",
+                "keep this file",
+                &[PromptAttachment::new(
+                    format!("file://{}", target_file.display()),
+                    "text/plain",
+                    Some("doc.txt".into()),
+                )],
+            );
+            history
+                .append(&HistoryEvent::transcript(
+                    1,
+                    &entry,
+                    HistoryEventTurnContext::default(),
+                ))
+                .expect("append target entry");
+
+            // Bulk-insert synthetic filler rows directly into history_events.
+            let conn = Connection::open(&db_path).expect("open raw conn");
+            {
+                let tx = conn.unchecked_transaction().expect("tx");
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO history_events (
+                            event_id, sequence, timestamp_ms, kind, session_id, agent_id,
+                            content, event_json
+                         ) VALUES (?1, ?2, ?3, 'provider_output', 'room-filler', 'agent-filler', ?4, ?5)",
+                    )
+                    .expect("prepare filler");
+                for i in 0..filler_rows {
+                    let seq = (i + 10) as i64;
+                    let json = format!(
+                        "{{\"event_id\":\"f-{i}\",\"sequence\":{seq},\"kind\":\"provider_output\",\"content\":\"filler text {i}\"}}"
+                    );
+                    stmt.execute(rusqlite::params![
+                        format!("f-{i}"),
+                        seq,
+                        1_700_000_000_000_i64 + seq,
+                        format!("filler text {i}"),
+                        json
+                    ])
+                    .expect("insert filler");
+                }
+                drop(stmt);
+                tx.commit().expect("commit filler");
+            }
+
+            // Inspect EXPLAIN QUERY PLAN for the indexed reference lookup: must never SCAN history_events.
+            let mut plans = Vec::new();
+            {
+                let mut plan_stmt = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN
+                         SELECT EXISTS(
+                             SELECT 1 FROM managed_attachment_refs WHERE attachment_path = ?1 LIMIT 1
+                         )",
+                    )
+                    .expect("prepare explain");
+                let rows = plan_stmt
+                    .query_map([target_file.to_str().unwrap()], |row| {
+                        row.get::<_, String>(3)
+                    })
+                    .expect("query explain");
+                for r in rows {
+                    plans.push(r.expect("plan detail"));
+                }
+            }
+
+            // Count exact SQLite VM opcodes executed by is_attachment_referenced.
+            let steps = std::sync::Arc::new(AtomicUsize::new(0));
+            let steps_cb = std::sync::Arc::clone(&steps);
+            let _ = conn.progress_handler(
+                1,
+                Some(move || {
+                    steps_cb.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            );
+            assert!(
+                ref_index::is_attachment_referenced(&conn, &target_file).expect("check referenced"),
+                "target file must be found in managed_attachment_refs"
+            );
+            let _ = conn.progress_handler(0, None::<fn() -> bool>);
+            (steps.load(Ordering::Relaxed), plans)
+        };
+
+        let (steps_small, plans_small) = seed_and_measure("small.db", 50);
+        let (steps_large, plans_large) = seed_and_measure("large.db", 2_500);
+        for plans in [&plans_small, &plans_large] {
+            assert!(
+                plans.iter().all(|plan| !plan.contains("SCAN history_events")
+                    && !plan.contains("SCAN managed_attachment_refs")),
+                "attachment lookup must never scan history_events or managed_attachment_refs: {plans:?}"
+            );
+            assert!(
+                plans
+                    .iter()
+                    .any(|plan| plan.contains("SEARCH managed_attachment_refs")),
+                "attachment lookup must use managed_attachment_refs index: {plans:?}"
+            );
+        }
+        assert!(
+            steps_large <= steps_small + 10,
+            "SQLite VM work must stay O(1) as history grows 50x: small={steps_small}, large={steps_large}"
+        );
+    }
+
+    #[test]
+    fn pending_attachment_delete_survives_crash_and_finishes_on_restart() {
+        let dir = TestTempDir::new("row3100-crash-resume");
+        let state_inline_root = dir.path().join("state").join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let legacy_inline_root = dir.path().join("legacy").join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let roots =
+            ManagedAttachmentRoots::new(state_inline_root.clone(), legacy_inline_root, None);
+        let room_dir = state_inline_root.join("room-crash").join("agent-crash");
+        fs::create_dir_all(&room_dir).expect("create room dir");
+        let file_path = room_dir.join("1-0-crash.txt");
+        fs::write(&file_path, "delete me after restart").expect("write file");
+
+        let db_path = dir.path().join("operational.db");
+        {
+            let history = OperationalHistoryStore::open(db_path.clone()).expect("open history");
+            history.set_attachment_roots_for_tests(roots.clone());
+            let entry = SessionHistoryEntry::user_prompt_with_attachments(
+                "room-crash",
+                "att-c",
+                "agent-crash",
+                "crash test",
+                &[PromptAttachment::new(
+                    format!("file://{}", file_path.display()),
+                    "text/plain",
+                    Some("crash.txt".into()),
+                )],
+            );
+            history
+                .append(&HistoryEvent::transcript(
+                    1,
+                    &entry,
+                    HistoryEventTurnContext::default(),
+                ))
+                .expect("append");
+            // Purge commits pending_managed_attachment_deletes BEFORE deleting rows.
+            history
+                .purge_session_history("room-crash", &["agent-crash".into()])
+                .expect("purge");
+            // Simulate immediate crash BEFORE background reaper runs: file still on disk.
+            assert!(file_path.exists());
+        }
+
+        // Restart: reopen operational.db and verify pending delete survived and finishes cleanly.
+        let reopened = OperationalHistoryStore::open(db_path).expect("reopen history");
+        reopened.set_attachment_roots_for_tests(roots.clone());
+        let pending = reopened
+            .list_pending_managed_attachment_deletes(64)
+            .expect("list pending after restart");
+        let canonical = normalize_managed_attachment_path(file_path.to_str().unwrap(), &roots)
+            .expect("normalize path");
+        assert!(
+            pending.contains(&canonical),
+            "pending delete must survive crash/restart: {pending:?}"
+        );
+        assert!(
+            !reopened
+                .is_managed_attachment_referenced(&canonical)
+                .expect("check ref"),
+            "deleted room ref must be gone after purge"
+        );
+        let pending_set: BTreeSet<PathBuf> = pending.iter().cloned().collect();
+        let removed =
+            remove_unreferenced_managed_attachment_files(&pending_set, &BTreeSet::new(), &roots)
+                .expect("remove after restart");
+        assert_eq!(removed, 1);
+        reopened
+            .clear_pending_managed_attachment_deletes(&pending)
+            .expect("clear pending");
+        assert!(
+            !file_path.exists(),
+            "file must be removed after restart reap"
+        );
+        assert!(reopened
+            .list_pending_managed_attachment_deletes(64)
+            .expect("list after clear")
+            .is_empty());
+    }
+
+    #[test]
+    fn preindex_backfill_runs_in_bounded_chunks_and_protects_old_files_until_complete() {
+        use rusqlite::Connection;
+
+        let dir = TestTempDir::new("row3100-preindex-backfill");
+        let state_inline_root = dir.path().join("state").join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let legacy_inline_root = dir.path().join("legacy").join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let roots =
+            ManagedAttachmentRoots::new(state_inline_root.clone(), legacy_inline_root, None);
+        let shared_dir = state_inline_root.join("room-old-a").join("agent-old-a");
+        fs::create_dir_all(&shared_dir).expect("create old dir");
+        let shared_file = shared_dir.join("1-0-old-shared.txt");
+        fs::write(&shared_file, "pre-index shared").expect("write old file");
+        let canonical_shared =
+            normalize_managed_attachment_path(shared_file.to_str().unwrap(), &roots)
+                .expect("normalize shared");
+
+        // Seed a pre-index operational.db (before managed_attachment_refs existed).
+        let op_path = dir.path().join("operational.db");
+        {
+            let history = OperationalHistoryStore::open(op_path.clone()).expect("init schema");
+            drop(history);
+            let conn = Connection::open(&op_path).expect("raw open");
+            // Simulate pre-index state: drop attachment meta/refs and insert 12 raw pre-index rows.
+            conn.execute_batch(
+                "DELETE FROM managed_attachment_refs;
+                 DELETE FROM managed_attachment_index_meta;",
+            )
+            .expect("reset index meta");
+            for i in 1..=12 {
+                let (sid, aid, json) = if i == 3 {
+                    (
+                        "room-old-a",
+                        "agent-old-a",
+                        serde_json::json!({
+                            "event_id": format!("old-{i}"),
+                            "sequence": i,
+                            "kind": "user_prompt",
+                            "session_id": "room-old-a",
+                            "agent_id": "agent-old-a",
+                            "attachments": [{"url": format!("file://{}", shared_file.display()), "mime": "text/plain"}]
+                        })
+                        .to_string(),
+                    )
+                } else if i == 11 {
+                    (
+                        "room-old-b",
+                        "agent-old-b",
+                        serde_json::json!({
+                            "event_id": format!("old-{i}"),
+                            "sequence": i,
+                            "kind": "user_prompt",
+                            "session_id": "room-old-b",
+                            "agent_id": "agent-old-b",
+                            "attachments": [{"url": format!("file://{}", shared_file.display()), "mime": "text/plain"}]
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        "room-other",
+                        "agent-other",
+                        serde_json::json!({
+                            "event_id": format!("old-{i}"),
+                            "sequence": i,
+                            "kind": "provider_output",
+                            "session_id": "room-other",
+                            "agent_id": "agent-other",
+                            "content": format!("plain row {i}")
+                        })
+                        .to_string(),
+                    )
+                };
+                conn.execute(
+                    "INSERT INTO history_events (event_id, sequence, timestamp_ms, kind, session_id, agent_id, event_json)
+                     VALUES (?1, ?2, ?3, 'user_prompt', ?4, ?5, ?6)",
+                    rusqlite::params![format!("old-{i}"), i, 1_700_000_000_000_i64 + i, sid, aid, json],
+                )
+                .expect("insert pre-index row");
+            }
+        }
+
+        // Open upgraded operational.db: backfill must start pending (never blocking startup).
+        let history = OperationalHistoryStore::open(op_path).expect("open upgraded history");
+        history.set_attachment_roots_for_tests(roots.clone());
+        assert!(
+            !history.is_managed_attachment_index_ready().unwrap(),
+            "upgraded non-empty DB must start with backfill pending"
+        );
+
+        // Run chunked backfill with chunk_size = 5: must take multiple bounded chunks.
+        let mut chunks = 0usize;
+        let mut total_refs = 0usize;
+        loop {
+            let step = history
+                .backfill_managed_attachment_refs_chunk(5)
+                .expect("backfill chunk");
+            chunks += 1;
+            total_refs += step.refs_indexed;
+            assert!(
+                step.rows_scanned <= 5,
+                "chunk must stay bounded at <= 5 rows"
+            );
+            if step.complete {
+                break;
+            }
+            assert!(chunks < 20, "backfill should converge promptly");
+        }
+        assert!(
+            chunks >= 3,
+            "12 rows with chunk 5 must run in multiple chunks"
+        );
+        assert_eq!(
+            total_refs, 2,
+            "both room-old-a and room-old-b refs must be backfilled"
+        );
+        assert!(history.is_managed_attachment_index_ready().unwrap());
+        assert!(history
+            .is_managed_attachment_referenced(&canonical_shared)
+            .unwrap());
+
+        // Deleting room-old-a keeps shared_file referenced by room-old-b.
+        history
+            .purge_session_history("room-old-a", &["agent-old-a".into()])
+            .expect("purge room-old-a");
+        assert!(
+            history
+                .is_managed_attachment_referenced(&canonical_shared)
+                .unwrap(),
+            "room-old-b must still hold a reference to shared_file"
+        );
+
+        // Deleting room-old-b removes the last reference.
+        history
+            .purge_session_history("room-old-b", &["agent-old-b".into()])
+            .expect("purge room-old-b");
+        assert!(
+            !history
+                .is_managed_attachment_referenced(&canonical_shared)
+                .unwrap(),
+            "last reference gone must leave attachment unreferenced"
+        );
+    }
+
+    #[test]
+    fn new_attachment_index_schema_stays_compatible_with_v013_state_and_history() {
+        use rusqlite::Connection;
+
+        let dir = TestTempDir::new("row3100-v013-compat");
+        let state_inline_root = dir.path().join("state").join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let legacy_inline_root = dir.path().join("legacy").join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let roots =
+            ManagedAttachmentRoots::new(state_inline_root.clone(), legacy_inline_root, None);
+        let room_dir = state_inline_root.join("room-v13").join("agent-v13");
+        fs::create_dir_all(&room_dir).expect("create room dir");
+        let file_path = room_dir.join("1-0-compat.txt");
+        fs::write(&file_path, "compat").expect("write file");
+        let canonical =
+            normalize_managed_attachment_path(file_path.to_str().unwrap(), &roots).unwrap();
+
+        let op_path = dir.path().join("operational.db");
+        let state_path = dir.path().join("state.db");
+        {
+            let history = OperationalHistoryStore::open(op_path.clone()).expect("open history");
+            history.set_attachment_roots_for_tests(roots.clone());
+            let durable = DurableKernelStateStore::open(state_path.clone()).expect("open durable");
+            durable.set_attachment_roots_for_tests(roots.clone());
+
+            let entry = SessionHistoryEntry::user_prompt_with_attachments(
+                "room-v13",
+                "att-v13",
+                "agent-v13",
+                "compat prompt",
+                &[PromptAttachment::new(
+                    format!("file://{}", file_path.display()),
+                    "text/plain",
+                    Some("compat.txt".into()),
+                )],
+            );
+            history
+                .append(&HistoryEvent::transcript(
+                    1,
+                    &entry,
+                    HistoryEventTurnContext::default(),
+                ))
+                .expect("append history");
+            assert!(history
+                .is_managed_attachment_referenced(&canonical)
+                .unwrap());
+        }
+
+        // Simulate v0.1.3 opening both databases cleanly:
+        // 1) state.db user_version MUST remain 1 (v0.1.3 rejects > 1).
+        let state_conn = Connection::open(&state_path).expect("v0.1.3 open state.db");
+        let user_version: i32 = state_conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("read user_version");
+        assert_eq!(
+            user_version, 1,
+            "state.db user_version must remain 1 for v0.1.3"
+        );
+        state_conn
+            .execute(
+                "INSERT INTO durable_state_events (event_id, kind, subject_id, timestamp_ms, payload_json)
+                 VALUES ('v013-evt', 'session.updated', 'room-v13', 1700000000000, '{\"ok\":true}')",
+                [],
+            )
+            .expect("v0.1.3 insert into durable_state_events must succeed");
+        state_conn
+            .execute(
+                "DELETE FROM durable_state_events WHERE event_id = 'v013-evt'",
+                [],
+            )
+            .expect("v0.1.3 delete from durable_state_events must succeed");
+
+        // 2) operational.db allows v0.1.3 inserts & deletes, and standard SQLite AFTER DELETE
+        //    triggers clean up managed_attachment_refs without custom functions.
+        let op_conn = Connection::open(&op_path).expect("v0.1.3 open operational.db");
+        op_conn
+            .execute(
+                "INSERT INTO history_events (event_id, sequence, timestamp_ms, kind, session_id, agent_id, event_json)
+                 VALUES ('v013-op-evt', 99, 1700000000099, 'provider_output', 'room-v13', 'agent-v13', '{\"ok\":true}')",
+                [],
+            )
+            .expect("v0.1.3 insert into history_events must succeed");
+        op_conn
+            .execute(
+                "DELETE FROM history_events WHERE session_id = 'room-v13'",
+                [],
+            )
+            .expect("v0.1.3 delete from history_events must succeed");
+        assert!(
+            !ref_index::is_attachment_referenced(&op_conn, &canonical).unwrap(),
+            "standard AFTER DELETE trigger must remove managed_attachment_refs even on v0.1.3 delete"
+        );
     }
 }
