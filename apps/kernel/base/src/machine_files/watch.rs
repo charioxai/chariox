@@ -38,10 +38,18 @@ struct ResolvedEntry {
     is_dir: bool,
     /// True when any component on the way to `abs` is a symlink or its real path differs.
     via_link: bool,
-    /// True when this watched directory contains at least one direct symlink entry.
+    /// True when this watched directory contained at least one direct symlink entry at `scanned_epoch`.
     contains_symlink: bool,
-    /// Marked when entries inside this watched directory change so `contains_symlink` refreshes once.
-    symlink_dirty: bool,
+    /// Epoch of `dirty_epoch` at which `contains_symlink` was last scanned off-lock in `rearm`.
+    scanned_epoch: u64,
+    /// Incremented by `classify_event` whenever entries inside this watched directory change.
+    dirty_epoch: u64,
+}
+
+impl ResolvedEntry {
+    fn symlink_dirty(&self) -> bool {
+        self.dirty_epoch > self.scanned_epoch
+    }
 }
 
 #[derive(Default)]
@@ -64,6 +72,7 @@ struct PendingChanges {
     paths: BTreeSet<String>,
 }
 
+#[derive(Debug)]
 enum EventEffect {
     Ignore,
     Resync,
@@ -170,7 +179,7 @@ impl FileWatch {
             // directory that holds it, and that event must rearm the watch.
             let entry_links = traversed_links(&entry.abs);
             for link in &entry_links {
-                directories.extend(link.parent().map(Path::to_path_buf));
+                directories.extend(existing_ancestors(link));
                 index.links.insert(link.clone());
             }
             // A path that is gone, or a link whose target is gone, keeps its parent watched.
@@ -197,7 +206,8 @@ impl FileWatch {
                 is_dir,
                 via_link,
                 contains_symlink: false,
-                symlink_dirty: is_dir,
+                scanned_epoch: 0,
+                dirty_epoch: u64::from(is_dir),
             });
             index
                 .by_interest
@@ -265,14 +275,34 @@ impl FileWatch {
         self.watched = new_watched;
         self.armed = true;
 
-        {
+        let to_scan: Vec<(usize, Option<PathBuf>, u64)> = {
             let mut guard = self.index.lock().expect("watch index");
             carry_symlink_state(
                 &guard.entries,
                 &mut index.entries,
                 rescan_symlinks || structural_change,
             );
+            let dirty = index
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.is_dir && entry.symlink_dirty())
+                .map(|(idx, entry)| (idx, entry.target.clone(), entry.dirty_epoch))
+                .collect();
             *guard = index;
+            dirty
+        };
+        if !to_scan.is_empty() {
+            // Scan only dirty folders off-lock; commit each result only if its counter stayed unchanged.
+            let scanned: Vec<(usize, Option<PathBuf>, u64, bool)> = to_scan
+                .into_iter()
+                .map(|(idx, target, epoch)| {
+                    let has_link = target.as_deref().map_or(true, dir_contains_symlink);
+                    (idx, target, epoch, has_link)
+                })
+                .collect();
+            let mut guard = self.index.lock().expect("watch index");
+            commit_symlink_scans(&mut guard.entries, &scanned);
         }
         Ok(structural_change)
     }
@@ -309,21 +339,38 @@ impl FileWatch {
     }
 }
 
-/// Copies cached symlink-presence state from the live index into the replacement index
-/// atomically under the index mutex, avoiding races with concurrent events during `rearm`.
-/// When `force_dirty` is set (rescan or structural change) or an entry is new/repointed,
-/// directories stay `symlink_dirty = true` so `classify_event` refreshes them on the next event.
-fn carry_symlink_state(old: &[ResolvedEntry], new: &mut [ResolvedEntry], force_dirty: bool) {
-    if force_dirty {
-        return;
-    }
-    for entry in new.iter_mut().filter(|e| e.is_dir) {
-        if let Some(prev) = old
+/// Copies cached symlink-presence state and dirty counters from the live index into the
+/// replacement index under the index mutex. On rescan/structural change (`force_dirty`),
+/// every directory's counter stays ahead of `scanned_epoch` so `rearm` refreshes it off-lock.
+fn carry_symlink_state(live: &[ResolvedEntry], next: &mut [ResolvedEntry], force_dirty: bool) {
+    for entry in next.iter_mut().filter(|e| e.is_dir) {
+        if let Some(prev) = live
             .iter()
             .find(|o| o.is_dir && o.raw == entry.raw && o.target == entry.target)
         {
             entry.contains_symlink = prev.contains_symlink;
-            entry.symlink_dirty = prev.symlink_dirty;
+            entry.scanned_epoch = prev.scanned_epoch;
+            entry.dirty_epoch = if force_dirty {
+                prev.dirty_epoch.max(prev.scanned_epoch).saturating_add(1)
+            } else {
+                prev.dirty_epoch
+            };
+        }
+    }
+}
+
+/// Applies off-lock directory symlink scan results only for entries whose `dirty_epoch` has
+/// not advanced while the scan ran, so no concurrent mark from `classify_event` is lost.
+fn commit_symlink_scans(
+    entries: &mut [ResolvedEntry],
+    scanned: &[(usize, Option<PathBuf>, u64, bool)],
+) {
+    for (idx, target, epoch, has_link) in scanned {
+        if let Some(entry) = entries.get_mut(*idx) {
+            if entry.is_dir && &entry.target == target && entry.dirty_epoch == *epoch {
+                entry.contains_symlink = *has_link;
+                entry.scanned_epoch = *epoch;
+            }
         }
     }
 }
@@ -386,7 +433,9 @@ fn classify_event(event: notify::Result<notify::Event>, index: &mut WatchIndex) 
     let mut matched = Vec::new();
     let mut dirty_dirs = Vec::new();
     for path in &event.paths {
-        if index.links.contains(path) {
+        if index.links.iter().any(|link| {
+            path == link || link.starts_with(path) || path.parent() == Some(link.as_path())
+        }) {
             return EventEffect::Resync;
         }
         // Even if the intermediate directory (`path.parent()`) is not watched itself
@@ -401,14 +450,7 @@ fn classify_event(event: notify::Result<notify::Event>, index: &mut WatchIndex) 
         }
         for (interest, indices) in &index.by_interest {
             if path == interest {
-                if index.dir_interests.contains(interest)
-                    && matches!(
-                        event.kind,
-                        EventKind::Create(_)
-                            | EventKind::Remove(_)
-                            | EventKind::Modify(ModifyKind::Name(_))
-                    )
-                {
+                if index.dir_interests.contains(interest) && changes_dir_mtime {
                     return EventEffect::Resync;
                 }
                 for &idx in indices {
@@ -443,20 +485,17 @@ fn classify_event(event: notify::Result<notify::Event>, index: &mut WatchIndex) 
         return EventEffect::Ignore;
     }
     for idx in dirty_dirs {
-        index.entries[idx].symlink_dirty = true;
+        index.entries[idx].dirty_epoch = index.entries[idx].dirty_epoch.saturating_add(1);
     }
-    // A watched folder that contains a symlink may display target metadata for a file or
-    // folder modified elsewhere, so include it on every event (refreshing its symlink flag
-    // lazily only after its own entries changed).
-    for entry in &mut index.entries {
-        if entry.is_dir && !matched.iter().any(|p| p == &entry.raw) {
-            if entry.symlink_dirty {
-                entry.contains_symlink = entry.target.as_deref().map_or(true, dir_contains_symlink);
-                entry.symlink_dirty = false;
-            }
-            if entry.contains_symlink {
-                matched.push(entry.raw.clone());
-            }
+    // A watched folder that contains a symlink (or changed since its last off-lock scan)
+    // may display target metadata for an entry modified elsewhere, so include it without
+    // doing any disk I/O on the notify callback thread.
+    for entry in &index.entries {
+        if entry.is_dir
+            && (entry.contains_symlink || entry.symlink_dirty())
+            && !matched.iter().any(|p| p == &entry.raw)
+        {
+            matched.push(entry.raw.clone());
         }
     }
     EventEffect::Paths(matched)
@@ -1075,42 +1114,148 @@ mod tests {
     }
 
     #[test]
-    fn carry_symlink_state_preserves_concurrent_refresh_and_marks_dirty_on_rescan() {
-        let dir_a = PathBuf::from("/tmp/carry-a");
-        let dir_b = PathBuf::from("/tmp/carry-b");
-        let make_entry = |p: &PathBuf, contains: bool, dirty: bool| ResolvedEntry {
+    fn symlink_epoch_swap_and_commit_never_drop_concurrent_dirty_marks() {
+        let dir_a = PathBuf::from("/nonexistent/watch-epoch-a");
+        let dir_b = PathBuf::from("/nonexistent/watch-epoch-b");
+        let make_entry = |p: &PathBuf, contains: bool, scanned: u64, dirty: u64| ResolvedEntry {
             raw: p.display().to_string(),
             abs: p.clone(),
             target: Some(p.clone()),
             is_dir: true,
             via_link: false,
             contains_symlink: contains,
-            symlink_dirty: dirty,
+            scanned_epoch: scanned,
+            dirty_epoch: dirty,
         };
 
-        // Case (2): during rearm, old entry transitioned to (contains_symlink=true, symlink_dirty=false)
-        // after two concurrent events; swap must keep contains_symlink=true instead of stale false.
-        let old = vec![
-            make_entry(&dir_a, true, false),
-            make_entry(&dir_b, false, true),
+        // 1. carry_symlink_state preserves (contains, scanned, dirty) on normal rearm, and forces dirty on rescan.
+        let live = vec![
+            make_entry(&dir_a, true, 3, 3),
+            make_entry(&dir_b, false, 1, 2),
         ];
-        let mut fresh = vec![
-            make_entry(&dir_a, false, true),
-            make_entry(&dir_b, false, true),
+        let mut next = vec![
+            make_entry(&dir_a, false, 0, 1),
+            make_entry(&dir_b, false, 0, 1),
         ];
-        carry_symlink_state(&old, &mut fresh, false);
-        assert!(fresh[0].contains_symlink && !fresh[0].symlink_dirty);
-        assert!(!fresh[1].contains_symlink && fresh[1].symlink_dirty);
+        carry_symlink_state(&live, &mut next, false);
+        assert!(next[0].contains_symlink && !next[0].symlink_dirty() && next[0].dirty_epoch == 3);
+        assert!(!next[1].contains_symlink && next[1].symlink_dirty() && next[1].dirty_epoch == 2);
 
-        // Case (1): on rescan or structural change (force_dirty=true), swap keeps symlink_dirty=true
-        // so the next classify_event refreshes every watched folder instead of dropping concurrent marks.
         let mut after_rescan = vec![
-            make_entry(&dir_a, false, true),
-            make_entry(&dir_b, false, true),
+            make_entry(&dir_a, false, 0, 1),
+            make_entry(&dir_b, false, 0, 1),
         ];
-        carry_symlink_state(&old, &mut after_rescan, true);
-        assert!(after_rescan[0].symlink_dirty);
-        assert!(after_rescan[1].symlink_dirty);
+        carry_symlink_state(&live, &mut after_rescan, true);
+        assert!(after_rescan[0].symlink_dirty() && after_rescan[0].dirty_epoch == 4);
+        assert!(after_rescan[1].symlink_dirty() && after_rescan[1].dirty_epoch == 3);
+
+        // 2. classify_event never touches disk: a dirty folder on a nonexistent path is conservatively included.
+        let mut index = WatchIndex::default();
+        index.entries.push(make_entry(&dir_a, false, 1, 2)); // dirty
+        index.entries.push(make_entry(&dir_b, false, 1, 1)); // clean
+        index.by_interest.insert(dir_a.clone(), vec![0]);
+        index.by_interest.insert(dir_b.clone(), vec![1]);
+        index.dir_by_path.insert(dir_a.clone(), vec![0]);
+        index.dir_by_path.insert(dir_b.clone(), vec![1]);
+        index.dir_interests.insert(dir_a.clone());
+        index.dir_interests.insert(dir_b.clone());
+        let edit_b = notify::Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )))
+        .add_path(dir_b.join("f.txt"));
+        match classify_event(Ok(edit_b), &mut index) {
+            EventEffect::Paths(paths) => {
+                let got: BTreeSet<String> = paths.into_iter().collect();
+                let expected: BTreeSet<String> =
+                    [dir_a.display().to_string(), dir_b.display().to_string()]
+                        .into_iter()
+                        .collect();
+                assert_eq!(got, expected, "dirty dir_a included without disk I/O");
+            }
+            other => panic!("expected Paths, got {other:?}"),
+        }
+
+        // 3. commit_symlink_scans commits matching epoch and rejects stale scan if dirty_epoch moved concurrently.
+        let mut committed = vec![
+            make_entry(&dir_a, false, 1, 2),
+            make_entry(&dir_b, false, 1, 3), // advanced from 2 -> 3 during off-lock scan
+        ];
+        commit_symlink_scans(
+            &mut committed,
+            &[
+                (0, Some(dir_a.clone()), 2, true),
+                (1, Some(dir_b.clone()), 2, false),
+            ],
+        );
+        assert!(committed[0].contains_symlink && !committed[0].symlink_dirty());
+        assert!(
+            committed[1].symlink_dirty(),
+            "stale scan result must not clear a concurrent dirty_epoch bump"
+        );
+    }
+
+    #[test]
+    fn classify_event_resyncs_on_any_or_other_event_on_watched_dir() {
+        let dir_a = PathBuf::from("/tmp/any-other-a");
+        let mut index = WatchIndex::default();
+        index.entries.push(ResolvedEntry {
+            raw: dir_a.display().to_string(),
+            abs: dir_a.clone(),
+            target: Some(dir_a.clone()),
+            is_dir: true,
+            via_link: false,
+            contains_symlink: false,
+            scanned_epoch: 0,
+            dirty_epoch: 0,
+        });
+        index.by_interest.insert(dir_a.clone(), vec![0]);
+        index.dir_by_path.insert(dir_a.clone(), vec![0]);
+        index.dir_interests.insert(dir_a.clone());
+
+        for kind in [EventKind::Any, EventKind::Other] {
+            let event = notify::Event::new(kind).add_path(dir_a.clone());
+            assert!(
+                matches!(classify_event(Ok(event), &mut index), EventEffect::Resync),
+                "EventKind::{kind:?} on watched dir must resync"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_watch_resyncs_when_directory_holding_chained_link_is_renamed() {
+        let root = std::env::temp_dir().join(format!("files-watch-{}", rand::random::<u64>()));
+        let (a, entry, aliases, aliases_old) = (
+            root.join("releases/a"),
+            root.join("entry"),
+            root.join("aliases"),
+            root.join("aliases.old"),
+        );
+        for dir in [&a, &entry, &aliases] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(a.join("note"), "before").unwrap();
+        let selected = aliases.join("selected");
+        let current = entry.join("current");
+        std::os::unix::fs::symlink(&a, &selected).unwrap();
+        std::os::unix::fs::symlink(&selected, &current).unwrap();
+
+        let mut watch = FileWatch::new(
+            &[current.join("note").display().to_string()],
+            StateGuard::default(),
+        )
+        .unwrap();
+
+        // Renaming the directory holding the middle link (/root/aliases -> /root/aliases.old)
+        // must trigger Resync just as main did via interest.starts_with(path).
+        std::fs::rename(&aliases, &aliases_old).unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(500), watch.changed())
+            .await
+            .expect("renaming directory holding chained symlink must invalidate watch")
+            .unwrap();
+        assert_eq!(batch, FileWatchBatch::Resync);
+
+        drop(watch);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1124,7 +1269,8 @@ mod tests {
             is_dir: true,
             via_link: false,
             contains_symlink: false,
-            symlink_dirty: false,
+            scanned_epoch: 0,
+            dirty_epoch: 0,
         });
         index.by_interest.insert(abs.clone(), vec![0]);
         index.dir_by_path.insert(abs.clone(), vec![0]);
