@@ -14,6 +14,7 @@ import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { ChoiceRow } from "../choice-row.js"
 import { useSoundArea, type DeviceMutationResult, type DeviceSettingsHost } from "../data/use-device-settings.js"
 import { SettingsRow } from "../settings-row.js"
+import { DelayedDeviceWait } from "./delayed-device-wait.js"
 import { useApplyDeviceSettingToAll } from "./use-apply-device-setting.js"
 
 const VolumeSlider = memo(function VolumeSlider({
@@ -239,10 +240,7 @@ export const SoundPanel = memo(function SoundPanel({
     <div className="settings-window" data-device-panel="sound">
       <h2 className="settings-window-title" data-owner-view-row>Sound</h2>
       {!state ? (
-        <div className="status-row settings-kernel">
-          <span className="settings-kernel-name">Loading sound state…</span>
-          <ActionButton kind="secondary" data-action="sound-refresh" disabled={sound.busy} onClick={() => { void sound.refresh() }}>Try again</ActionButton>
-        </div>
+        <DelayedDeviceWait label="Loading sound state…" action="sound-refresh" busy={sound.busy} onRetry={() => { void sound.refresh() }} />
       ) : (
         <>
           <SoundGroup
