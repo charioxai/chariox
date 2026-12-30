@@ -78,7 +78,7 @@ fn export_debug_bundle_from_log_root(
         .limit
         .unwrap_or(DEFAULT_DEBUG_BUNDLE_LIMIT)
         .clamp(1, MAX_DEBUG_BUNDLE_LIMIT);
-    let records = newest_log_lines(log_root, &request.session_id, limit)?;
+    let (records, omitted_record_count) = newest_log_lines(log_root, &request.session_id, limit)?;
     let record_count = records.len();
     let bundle_dir = default_debug_bundle_dir(
         log_root,
@@ -95,7 +95,7 @@ fn export_debug_bundle_from_log_root(
     let manifest_path = bundle_dir.join("manifest.json");
     let logs_path = bundle_dir.join("logs.ndjson");
 
-    let manifest = json!({
+    let mut manifest = json!({
         "schema": "chariox.debug_bundle.v1",
         "created_at_ms": unix_epoch_ms(),
         "log_root": log_root.display().to_string(),
@@ -104,8 +104,14 @@ fn export_debug_bundle_from_log_root(
             "limit": limit,
         },
         "record_count": record_count,
+        "omitted_record_count": omitted_record_count,
         "files": ["logs.ndjson"],
     });
+    if omitted_record_count > 0 {
+        manifest["note"] = json!(format!(
+            "Only the newest {record_count} log lines of this Room are in this bundle; {omitted_record_count} older ones were left out."
+        ));
+    }
     write_text_file(
         &manifest_path,
         &format!(
@@ -154,16 +160,16 @@ struct LogLine {
     line: String,
 }
 
-/// The newest `limit` lines of the Room, oldest first. No other line stays in memory,
-/// however long the logs are.
+/// The newest `limit` lines of the Room, oldest first, and how many older ones were left
+/// out. No other line stays in memory, however long the logs are.
 fn newest_log_lines(
     log_root: &Path,
     session_id: &str,
     limit: usize,
-) -> Result<Vec<LogLine>, DaemonError> {
+) -> Result<(Vec<LogLine>, usize), DaemonError> {
     let entries = match fs::read_dir(log_root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
         Err(error) => {
             return Err(DaemonError::LocalTransport {
                 operation: "debug bundle export",
@@ -174,6 +180,7 @@ fn newest_log_lines(
 
     // The oldest kept line is on top, ready to make room for a newer one.
     let mut newest = BinaryHeap::new();
+    let mut omitted = 0usize;
     let mut sequence = 0usize;
     for entry in entries {
         let entry = entry.map_err(|error| DaemonError::LocalTransport {
@@ -184,12 +191,19 @@ fn newest_log_lines(
         if path.extension().and_then(|extension| extension.to_str()) != Some("ndjson") {
             continue;
         }
-        read_matching_log_file(&path, session_id, limit, &mut sequence, &mut newest)?;
+        read_matching_log_file(
+            &path,
+            session_id,
+            limit,
+            &mut sequence,
+            &mut newest,
+            &mut omitted,
+        )?;
     }
 
     let mut records: Vec<_> = newest.into_iter().map(|Reverse(record)| record).collect();
     records.sort_unstable();
-    Ok(records)
+    Ok((records, omitted))
 }
 
 fn read_matching_log_file(
@@ -198,6 +212,7 @@ fn read_matching_log_file(
     limit: usize,
     sequence: &mut usize,
     newest: &mut BinaryHeap<Reverse<LogLine>>,
+    omitted: &mut usize,
 ) -> Result<(), DaemonError> {
     let file = File::open(path).map_err(|error| DaemonError::LocalTransport {
         operation: "debug bundle export",
@@ -228,6 +243,7 @@ fn read_matching_log_file(
         }));
         if newest.len() > limit {
             newest.pop();
+            *omitted += 1;
         }
         *sequence += 1;
     }
@@ -672,6 +688,55 @@ mod tests {
             );
             assert_eq!(export.record_count, logs.lines().count(), "limit {limit}");
         }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn debug_bundle_manifest_says_how_many_older_lines_were_left_out() {
+        let root = test_root("debug-bundle-omitted");
+        let log_root = root.join("logs");
+        fs::create_dir_all(&log_root).expect("log root should be created");
+        for file in ["daemon", "worker"] {
+            let lines = (0..3)
+                .flat_map(|at| {
+                    ["session-1", "session-2"].map(|session| {
+                        json!({"timestamp_ms": at, "session_id": session}).to_string()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            write_text_file(&log_root.join(format!("{file}.ndjson")), &lines)
+                .expect("log should be written");
+        }
+        let manifest = |limit: usize| -> Value {
+            let export = export_debug_bundle_from_log_root(
+                &log_root,
+                ExportDebugBundleRequest {
+                    session_id: "session-1".to_string(),
+                    bundle_label: Some(format!("limit-{limit}")),
+                    limit: Some(limit),
+                },
+                &[],
+                false,
+            )
+            .expect("debug bundle should export");
+            serde_json::from_str(&fs::read_to_string(export.manifest_path).expect("manifest"))
+                .expect("manifest should be JSON")
+        };
+
+        let some_left_out = manifest(2);
+        assert_eq!(some_left_out["record_count"], 2);
+        assert_eq!(some_left_out["omitted_record_count"], 4);
+        assert_eq!(
+            some_left_out["note"],
+            "Only the newest 2 log lines of this Room are in this bundle; 4 older ones were left out."
+        );
+        // Exactly as many as the limit: nothing is left out.
+        let none_left_out = manifest(6);
+        assert_eq!(none_left_out["record_count"], 6);
+        assert_eq!(none_left_out["omitted_record_count"], 0);
+        assert!(none_left_out.get("note").is_none());
 
         let _ = fs::remove_dir_all(root);
     }

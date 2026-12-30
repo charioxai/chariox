@@ -460,20 +460,23 @@ impl CommandRouter {
                         operation: "export debug bundle",
                     });
                 }
-                let own_browser_scope =
-                    crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key("local");
-                let (browser_scopes, withhold_all) =
-                    match self.runtime_state.owned.kernel_browser_host.profile_keys() {
-                        Ok(mut scopes) => {
-                            if !scopes.contains(&own_browser_scope) {
-                                scopes.push(own_browser_scope);
-                            }
-                            (scopes, false)
-                        }
-                        Err(_) => (vec![own_browser_scope], true),
-                    };
                 let runtime_state = self.runtime_state.clone();
                 in_export_turn(move || {
+                    // Listed once the export's turn has come: a profile added meanwhile counts.
+                    let own_browser_scope =
+                        crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key(
+                            "local",
+                        );
+                    let (browser_scopes, withhold_all) =
+                        match runtime_state.owned.kernel_browser_host.profile_keys() {
+                            Ok(mut scopes) => {
+                                if !scopes.contains(&own_browser_scope) {
+                                    scopes.push(own_browser_scope);
+                                }
+                                (scopes, false)
+                            }
+                            Err(_) => (vec![own_browser_scope], true),
+                        };
                     let session_id = request.session_id.clone();
                     let mut scrubbers: Vec<(
                         &crate::runtime::state::room_secret_observation::RoomSecretObservations,
