@@ -310,6 +310,7 @@ function makeHarness(t: test.TestContext, options: {
       ownMachinesCount: options.kernels.filter(k => !k.shared).length,
       machineIdForKernel: () => null,
       reportedForMachine: () => true,
+      pendingForMachine: () => false,
       countForKernel: () => 0,
       outcomes: new Map(),
       check: () => {},

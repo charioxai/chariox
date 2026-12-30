@@ -76,7 +76,7 @@ test("SoftwareUpdate does not flash 'No machine reports its updates yet.' while 
   })
 
   assert.doesNotMatch(host.textContent ?? "", /No machine reports its updates yet\./, "must not flash false empty sentence while first ListComponentUpdates is in flight")
-  assert.equal(host.querySelector("[data-update-empty]"), null)
+  assert.ok(host.querySelector("[data-update-empty]") === null)
 
   await act(async () => {
     resolveUpdates({
@@ -178,7 +178,7 @@ test("SoftwareUpdate stops waiting and shows empty copy when a connected machine
     )
   })
 
-  assert.equal(host.querySelector("[data-update-empty]"), null, "stays quiet while first read is in flight")
+  assert.ok(host.querySelector("[data-update-empty]") === null, "stays quiet while first read is in flight")
 
   await act(async () => {
     rejectUpdates(new Error("updates read refused"))
@@ -189,5 +189,52 @@ test("SoftwareUpdate stops waiting and shows empty copy when a connected machine
     host.querySelector("[data-update-empty]")?.textContent,
     "No machine reports its updates yet.",
     "must not stay on the loading mark forever when ListComponentUpdates rejects",
+  )
+})
+
+test("SoftwareUpdate stops spinning when a connected machine's view link never becomes ready (cal1 rv4986 #2)", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const kernelId = "k-unready" as KernelId
+  const link: KernelLink = {
+    kernelId,
+    status: () => ({ state: "connecting" }),
+    onStatus: () => () => {},
+    onEvent: () => () => {},
+    watchRoomList: async () => {},
+    watchResources: async () => [],
+    watchSession: async () => {},
+    unwatchSession: async () => {},
+    close: async () => {},
+    send: async () => { throw new Error("must not send while view link is not ready") },
+  }
+  const navigator = { openViewLink: () => link } as unknown as Navigator
+  const outline: readonly OutlineKernel[] = [{
+    id: kernelId,
+    name: "box-unready",
+    machineName: "box-unready",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1051 },
+  } as unknown as OutlineKernel]
+
+  const data = createDataStore({ principal: "person-1", persistence: null })
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+
+  await act(async () => {
+    root.render(
+      <DataProvider store={data}>
+        <Harness navigator={navigator} outline={outline} selected={outline[0]!} />
+      </DataProvider>,
+    )
+  })
+
+  // Advance past the 15 s reader limit.
+  await act(async () => { t.mock.timers.tick(15_001) })
+  assert.equal(
+    host.querySelector("[data-update-empty]")?.textContent,
+    "No machine reports its updates yet.",
+    "connected machine whose view link never becomes ready must stop waiting after the 15 s limit instead of spinning forever",
   )
 })

@@ -28,7 +28,7 @@ export interface ComponentUpdates {
   /** Whether the selected machine (all of its currently connected capable kernels, and at least one report) has answered. */
   readonly reportedForMachine: (machineId: string | null) => boolean
   /** Whether a connected capable kernel on the selected machine has been asked and has not yet answered. */
-  readonly pendingForMachine?: (machineId: string | null) => boolean
+  readonly pendingForMachine: (machineId: string | null) => boolean
   /** Waiting update count for one selected kernel's machine (0 when that kernel has no machine reporting; all machines only when no kernel is asked about). */
   readonly countForKernel: (kernelId: KernelId | null) => number
   readonly outcomes: ReadonlyMap<string, ApplyOutcome>
@@ -69,6 +69,7 @@ function writeSkipped(storage: ClientStorage | undefined, skipped: ReadonlyMap<s
 }
 
 const schedule = (run: () => void, delayMs: number) => { const timer = setTimeout(run, delayMs); return () => clearTimeout(timer) }
+const pendingLimitMs = 15_000
 
 /** The lines without the releases the person skipped. A machine that can no longer save lists a skipped Chariox again: it is the way out (row 2135). */
 export const withoutSkipped = (lines: readonly ComponentUpdateLine[], skipped: ReadonlyMap<string, string>, notSaving: ReadonlySet<string>): readonly ComponentUpdateLine[] =>
@@ -90,14 +91,14 @@ export function useComponentUpdates(navigator: Navigator, outline: readonly Outl
   const asked = askedIds.join("\n")
   const [failedKernels, setFailedKernels] = useState<ReadonlySet<KernelId>>(() => new Set())
   // One reader per asked kernel for as long as it is asked: a kernel that connects starts its own, and the others keep theirs.
-  const readers = useRef(new Map<KernelId, { readonly reader: ComponentUpdatesReader; readonly link: KernelLink }>())
+  const readers = useRef(new Map<KernelId, { readonly reader: ComponentUpdatesReader; readonly link: KernelLink; stopPendingTimer: (() => void) | null }>())
   useEffect(() => {
     const held = readers.current
-    return () => { for (const { reader, link } of held.values()) { reader.stop(); void link.close() } held.clear() }
+    return () => { for (const { reader, link, stopPendingTimer } of held.values()) { stopPendingTimer?.(); reader.stop(); void link.close() } held.clear() }
   }, [navigator, store])
   useEffect(() => {
     const wanted = new Set(asked.split("\n").filter(Boolean) as KernelId[])
-    for (const [kernelId, { reader, link }] of readers.current) if (!wanted.has(kernelId)) { reader.stop(); void link.close(); readers.current.delete(kernelId) }
+    for (const [kernelId, { reader, link, stopPendingTimer }] of readers.current) if (!wanted.has(kernelId)) { stopPendingTimer?.(); reader.stop(); void link.close(); readers.current.delete(kernelId) }
     setFailedKernels(current => {
       let changed = false
       for (const kernelId of current) if (!wanted.has(kernelId)) changed = true
@@ -107,22 +108,40 @@ export function useComponentUpdates(navigator: Navigator, outline: readonly Outl
     for (const kernelId of wanted) {
       if (readers.current.has(kernelId)) continue
       const link = navigator.openViewLink(kernelId)
-      readers.current.set(kernelId, { link, reader: startComponentUpdatesReader({
-        link, schedule, retryDelaysMs: kernelLinkRetryDelaysMs,
-        apply: entries => {
-          setFailedKernels(current => {
-            if (!current.has(kernelId)) return current
-            const next = new Set(current)
-            next.delete(kernelId)
-            return next
-          })
-          store.put(componentUpdatesResource, kernelId, undefined, entries)
-        },
-        failed: error => {
-          setFailedKernels(current => current.has(kernelId) ? current : new Set([...current, kernelId]))
-          reportBackgroundReadError("software-update.read", error)
-        },
-      }) })
+      const clearTimer = () => {
+        const entry = readers.current.get(kernelId)
+        if (!entry?.stopPendingTimer) return
+        entry.stopPendingTimer()
+        entry.stopPendingTimer = null
+      }
+      const entry = {
+        link,
+        stopPendingTimer: null as (() => void) | null,
+        reader: startComponentUpdatesReader({
+          link, schedule, retryDelaysMs: kernelLinkRetryDelaysMs,
+          apply: entries => {
+            clearTimer()
+            setFailedKernels(current => {
+              if (!current.has(kernelId)) return current
+              const next = new Set(current)
+              next.delete(kernelId)
+              return next
+            })
+            store.put(componentUpdatesResource, kernelId, undefined, entries)
+          },
+          failed: error => {
+            clearTimer()
+            setFailedKernels(current => current.has(kernelId) ? current : new Set([...current, kernelId]))
+            reportBackgroundReadError("software-update.read", error)
+          },
+        }),
+      }
+      // Match the reader's 15 s request bound so a connected machine whose own view link never becomes ready stops spinning.
+      entry.stopPendingTimer = schedule(() => {
+        entry.stopPendingTimer = null
+        setFailedKernels(current => current.has(kernelId) ? current : new Set([...current, kernelId]))
+      }, pendingLimitMs)
+      readers.current.set(kernelId, entry)
     }
   }, [navigator, store, asked])
   const [outcomes, setOutcomes] = useState<ReadonlyMap<string, ApplyOutcome>>(new Map())

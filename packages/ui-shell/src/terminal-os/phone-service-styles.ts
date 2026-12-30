@@ -99,9 +99,11 @@ export const phoneServiceStyles = `
   .terminal-os .app-popup :is([data-wifi-password-sheet],[data-wifi-detail-sheet],[data-wifi-forget-sheet]) :is(button,input.ui-input,select.ui-select) { height: auto; min-height: calc(var(--px) * 44); }
   .terminal-os .app-popup :is([data-wifi-password-sheet],[data-wifi-forget-sheet]) { padding-top: calc(var(--density-gap) * 2); }
   .terminal-os .shell [data-lock-settings] :is(button.button-secondary,button.button-inverted,button.button-danger,button,input:not([type=checkbox])), .terminal-os .shell [data-lock-pin-sheet] :is(button.button-secondary,button.button-inverted,button.button-danger,button,input.ui-input) { height: auto; min-height: calc(var(--px) * 44); }
-  .terminal-os .shell .owner-view-indicator { top: auto; bottom: calc(var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--density-gap) * 2); right: var(--density-gap); border-radius: var(--density-radius); }
-  .terminal-os .shell[data-phone-window="true"] > .owner-view-indicator { bottom: calc(env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--density-gap) * 2); }
-  .terminal-os .shell .owner-view-indicator :is(button, .button-compact.button-compact) { height: auto; min-height: var(--touch-target); }
+  .terminal-os .shell > .owner-view-indicator { position: fixed; z-index: calc(var(--z-toast) + 1); top: auto; bottom: calc(var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--density-gap) * 2); right: var(--density-gap); border-radius: var(--density-radius); }
+  .terminal-os .shell[data-phone-window="true"] > .owner-view-indicator { bottom: calc(env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--touch-target) + var(--density-gap) * 4); }
+  .terminal-os .shell > .owner-view-indicator[data-prompt-typing] { bottom: calc(max(env(safe-area-inset-bottom), var(--phone-keyboard-inset, 0px)) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--density-gap) * 2); }
+  .terminal-os .shell > .owner-view-indicator[data-prompt-typing="inapp"] { bottom: calc(var(--px) * 284 + env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--density-gap) * 2); }
+  .terminal-os .shell > .owner-view-indicator :is(button, .button-compact.button-compact) { height: auto; min-height: var(--touch-target); }
   .terminal-os .shell .settings-shell .software-update-actions > .window-action { min-width: var(--touch-target); }
   .terminal-os .shell .settings-shell .software-update-link { display: inline-flex; align-items: center; min-height: var(--touch-target); }
 }

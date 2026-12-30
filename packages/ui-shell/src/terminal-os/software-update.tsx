@@ -159,7 +159,7 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
   const selectedMachineId = machineIdForKernel(selectedKernelId)
   const lines = selectedMachineId ? view.lines.filter(line => line.entry.machineId === selectedMachineId) : []
   const machineReported = reportedForMachine(selectedMachineId)
-  const pending = !machineReported && (pendingForMachine?.(selectedMachineId) ?? false)
+  const pending = !machineReported && pendingForMachine(selectedMachineId)
   const notSaving = useContext(NotSavingContext).has(selectedKernelId ?? "")
 
   const charioxLine = lines.find(line => line.entry.componentId === "chariox") ?? null
