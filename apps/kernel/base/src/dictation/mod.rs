@@ -12,6 +12,7 @@ pub mod engine;
 pub mod hints;
 pub mod languages;
 pub mod models;
+pub mod name_rescue;
 pub mod parakeet;
 pub mod remote;
 pub mod streaming;
@@ -1584,5 +1585,7 @@ mod hints_tests;
 mod latency_tests;
 #[cfg(test)]
 mod live_dictation_tests;
+#[cfg(test)]
+mod name_rescue_tests;
 #[cfg(test)]
 mod streaming_tests;
