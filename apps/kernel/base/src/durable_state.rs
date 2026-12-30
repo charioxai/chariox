@@ -2949,6 +2949,7 @@ fn insert_event_in(
             stored_payload.as_ref()
         ],
     )?;
+    let sequence = transaction.last_insert_rowid().max(0) as u64;
     if crate::prompt_attachment_storage::json_may_reference_managed_attachment(
         stored_payload.as_ref(),
     ) {
@@ -2969,7 +2970,6 @@ fn insert_event_in(
             &roots,
         )?;
     }
-    let sequence = transaction.last_insert_rowid().max(0) as u64;
     retired_sessions::apply_event(transaction, kind, payload_json)?;
     created_resources::apply_event(transaction, kind, payload_json)?;
     event_connection_imports::apply_event(transaction, kind, payload_json)?;
@@ -4383,6 +4383,106 @@ mod tests {
         assert_eq!(
             version, 1,
             "unversioned DB should be stamped with version 1"
+        );
+    }
+
+    #[test]
+    fn attachment_bearing_event_after_plain_events_preserves_sequence_and_wakes_waiter() {
+        use crate::prompt_attachment_storage::{
+            ManagedAttachmentRoots, INLINE_PROMPT_ATTACHMENT_DIR,
+        };
+        use crate::test_temp_dir::TestTempDir;
+
+        let temp = TestTempDir::new("durable-state-attachment-sequence");
+        let state_inline_root = temp.path().join("state").join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let legacy_inline_root = temp
+            .path()
+            .join("legacy")
+            .join(INLINE_PROMPT_ATTACHMENT_DIR);
+        let roots =
+            ManagedAttachmentRoots::new(state_inline_root.clone(), legacy_inline_root, None);
+        let agent_dir = state_inline_root.join("session-1").join("agent-1");
+        std::fs::create_dir_all(&agent_dir).expect("attachment dir should create");
+        let attachment_file = agent_dir.join("1-0-note.txt");
+        std::fs::write(&attachment_file, "hello").expect("attachment file should write");
+
+        let store =
+            DurableKernelStateStore::open(temp.path().join("state.sqlite")).expect("store opens");
+        store.set_attachment_roots_for_tests(roots);
+
+        for index in 0..100 {
+            let plain = store
+                .append_event(
+                    "test.plain",
+                    Some("session-1".to_string()),
+                    serde_json::json!({ "index": index }),
+                )
+                .expect("plain event should append");
+            assert_eq!(plain.sequence, index + 1);
+        }
+        assert_eq!(store.committed_event_sequence(), 100);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio runtime builds");
+        let store_for_waiter = store.clone();
+        let waiter = std::thread::spawn(move || {
+            runtime.block_on(async move {
+                tokio::time::timeout(
+                    Duration::from_millis(500),
+                    store_for_waiter.wait_for_event_written_after(100),
+                )
+                .await
+                .is_ok()
+            })
+        });
+        std::thread::sleep(Duration::from_millis(20));
+
+        let with_attachment = store
+            .append_event(
+                "test.with_attachment",
+                Some("session-1".to_string()),
+                serde_json::json!({
+                    "session_id": "session-1",
+                    "agent_id": "agent-1",
+                    "path": attachment_file.to_string_lossy(),
+                }),
+            )
+            .expect("attachment event should append");
+
+        let connection = Connection::open(store.path()).expect("sqlite opens");
+        let actual_sequence: i64 = connection
+            .query_row(
+                "SELECT sequence FROM durable_state_events WHERE event_id = ?1",
+                params![with_attachment.event_id],
+                |row| row.get(0),
+            )
+            .expect("event row should exist");
+        let ref_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM managed_attachment_refs WHERE owner_id = ?1",
+                params![with_attachment.event_id],
+                |row| row.get(0),
+            )
+            .expect("ref row should exist");
+
+        assert_eq!(
+            ref_count, 1,
+            "attachment reference should have been indexed"
+        );
+        assert_eq!(
+            with_attachment.sequence, actual_sequence as u64,
+            "returned sequence must match the event row sequence, not the managed_attachment_refs rowid"
+        );
+        assert_eq!(
+            store.committed_event_sequence(),
+            actual_sequence as u64,
+            "committed event watermark must advance to the real event sequence"
+        );
+        assert!(
+            waiter.join().expect("waiter thread should finish"),
+            "wait_for_event_written_after(100) must wake when event 101 commits with an attachment"
         );
     }
 }
