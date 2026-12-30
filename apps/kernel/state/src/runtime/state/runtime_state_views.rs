@@ -499,7 +499,7 @@ impl KernelRuntimeState {
         crate::runtime::projection::annotate_cards(
             &mut activity,
             session,
-            &self.owned.decisions_held_by_agents(session.id()),
+            &self.owned.cards_agents_hold([session]),
         );
         if let Err(error) = crate::runtime::projection::annotate_deadline_ends(
             &mut activity,

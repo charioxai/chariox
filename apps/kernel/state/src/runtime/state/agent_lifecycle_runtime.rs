@@ -2698,6 +2698,7 @@ impl KernelRuntimeState {
             unreachable!()
         };
         self.record_task_transition_notices(blocked.into_iter().chain(changed));
+        self.move_unanswerable_decisions_up().await;
         let tasks = self.owned.durable_state_store.agent_tasks_to_sweep()?;
         self.owned
             .human_control_task_waits

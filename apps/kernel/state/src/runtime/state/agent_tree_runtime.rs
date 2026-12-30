@@ -67,7 +67,7 @@ impl KernelRuntimeState {
         process_mode: TreeProcessMode<'_>,
     ) -> Option<(AgentTree, u64)> {
         let store = &self.owned.durable_state_store;
-        let held_by_agent = self.owned.decisions_held_by_agents(session.id());
+        let held_by_agent = self.owned.cards_agents_hold([session]);
         let contended = std::cell::Cell::new(false);
         let room_activity = std::cell::RefCell::new(std::collections::HashMap::<
             String,
@@ -87,7 +87,7 @@ impl KernelRuntimeState {
                     held_by_agent.contains(interaction_id)
                 } else {
                     self.owned
-                        .decisions_held_by_agents(room.id())
+                        .cards_agents_hold([room])
                         .contains(interaction_id)
                 }
             },

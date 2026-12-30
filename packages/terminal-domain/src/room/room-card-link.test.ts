@@ -75,3 +75,27 @@ test("a Room that could not be read at first shows the card once it is read afte
   assert.equal(h.shown.at(-1)?.startsWith("a: "), true, JSON.stringify(h.shown))
   stop()
 })
+
+// Row 3113: a card an agent holds does not make its Room ask for the person, and its link still opens it.
+test("a card an agent holds is found at its link although its Room does not ask for the person", async () => {
+  const held = card("held")
+  const session = { id: "room-1", agents: [{ id: "agent-1" }], active_interactions: [held] }
+  const snapshot = readRoomSnapshot({ SessionState: { session, agent_activity: {} } }, "room-1")
+  const sessionState = createStore<RoomState>({ refreshing: false, phase: "ready", title: "Room", setup: [], viewerOwnsRoom: false, collaborators: null, agents: snapshot.agents, interactions: snapshot.interactions, decisions: snapshot.decisions, sudoWindows: [], transcripts: {}, error: null } as RoomState)
+  const rooms = createStore<RoomsState>({ [kernel]: { phase: { state: "ready" }, projects: [], rooms: [{ kernelId: kernel, id: "room-1", title: "Room", projectId: null, status: "working", agentCount: 1, agents: [], unreadAgentCount: 0, lastActiveMs: 1, workflows: [] }] } } as unknown as RoomsState)
+  const opened: string[] = []
+  const navigator = {
+    rooms,
+    requestKernel: async (_kernel: KernelId, request: unknown) => {
+      assert.deepEqual(request, { ListSessions: null })
+      return { SessionsListed: { sessions: [{ id: "room-0", active_interactions: [] }, session] } }
+    },
+    openRoom: (_kernel: KernelId, roomId: string) => { opened.push(roomId); return { kernelId: kernel, roomId, state: sessionState, close: async () => {} } as unknown as RoomSession },
+  } as unknown as Navigator
+  const shown: string[] = []
+  const stop = followLinkedRoomCard(navigator, kernel, "held", linked => shown.push(linked === "absent" ? "absent" : linked.card.id))
+  await settle()
+  assert.deepEqual(shown, ["held"])
+  assert.deepEqual(opened, ["room-1"], "only the Room that holds the card is opened")
+  stop()
+})
