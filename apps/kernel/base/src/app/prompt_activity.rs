@@ -477,8 +477,10 @@ pub struct ActiveTurnState {
     pub prompt_origin: Option<PromptOrigin>,
     pub external_observed_id: Option<crate::history::ExternalProviderObservedId>,
     pub provider_run_id: String,
+    pub provider: Option<String>,
     pub trace_id: String,
     pub started_at_ms: u64,
+    sent_at_ms: Option<u64>,
     pub phase: ActiveTurnPhase,
     pub settling_since_ms: Option<u64>,
     pub settlement_requested: bool,
@@ -489,6 +491,13 @@ pub struct ActiveTurnState {
     completion_retry_attempt: u32,
     thinking_since_ms: Option<u64>,
     thinking_tokens: u64,
+    helpers_done_at_ms: Option<u64>,
+    first_model_signal_at_ms: Option<u64>,
+    first_thought_at_ms: Option<u64>,
+    first_sentence_at_ms: Option<u64>,
+    context_kept_tokens: Option<u64>,
+    context_new_tokens: Option<u64>,
+    turn_latency_logged: bool,
 }
 
 impl ActiveTurnState {
@@ -507,8 +516,10 @@ impl ActiveTurnState {
             prompt_origin: None,
             external_observed_id: None,
             provider_run_id,
+            provider: None,
             trace_id,
             started_at_ms: crate::session::unix_epoch_ms(),
+            sent_at_ms: None,
             phase: ActiveTurnPhase::Accepted,
             settling_since_ms: None,
             settlement_requested: false,
@@ -516,7 +527,52 @@ impl ActiveTurnState {
             completion_retry_attempt: 0,
             thinking_since_ms: None,
             thinking_tokens: 0,
+            helpers_done_at_ms: None,
+            first_model_signal_at_ms: None,
+            first_thought_at_ms: None,
+            first_sentence_at_ms: None,
+            context_kept_tokens: None,
+            context_new_tokens: None,
+            turn_latency_logged: false,
         }
+    }
+
+    pub fn with_provider(mut self, provider: impl Into<String>) -> Self {
+        let provider = provider.into();
+        if !provider.trim().is_empty() {
+            self.provider = Some(provider);
+        }
+        self
+    }
+
+    /// Structured per-turn latency and context-cache counters (numbers only, never text).
+    /// Unreported timestamps or counters serialize as `"not known"`, never `0`.
+    pub fn turn_latency_fields(&self) -> serde_json::Value {
+        let sent_at_ms = self.sent_at_ms.unwrap_or(self.started_at_ms);
+        let known_or_unknown = |value: Option<u64>| match value {
+            Some(number) => serde_json::Value::from(number),
+            None => serde_json::Value::from("not known"),
+        };
+        let elapsed_or_unknown =
+            |at_ms: Option<u64>| known_or_unknown(at_ms.map(|at| at.saturating_sub(sent_at_ms)));
+        serde_json::json!({
+            "session_id": &self.session_id,
+            "agent_id": &self.agent_id,
+            "prompt_id": &self.prompt_id,
+            "provider_run_id": &self.provider_run_id,
+            "provider": self.provider.as_deref().unwrap_or("not known"),
+            "sent_at_ms": sent_at_ms,
+            "helpers_done_at_ms": known_or_unknown(self.helpers_done_at_ms),
+            "helpers_done_ms": elapsed_or_unknown(self.helpers_done_at_ms),
+            "first_model_signal_at_ms": known_or_unknown(self.first_model_signal_at_ms),
+            "first_model_signal_ms": elapsed_or_unknown(self.first_model_signal_at_ms),
+            "first_thought_at_ms": known_or_unknown(self.first_thought_at_ms),
+            "first_thought_ms": elapsed_or_unknown(self.first_thought_at_ms),
+            "first_sentence_at_ms": known_or_unknown(self.first_sentence_at_ms),
+            "first_sentence_ms": elapsed_or_unknown(self.first_sentence_at_ms),
+            "context_kept_tokens": known_or_unknown(self.context_kept_tokens),
+            "context_new_tokens": known_or_unknown(self.context_new_tokens),
+        })
     }
 
     pub fn with_phase(mut self, phase: ActiveTurnPhase) -> Self {
@@ -540,9 +596,29 @@ impl ActiveTurnState {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ActiveTurnStore {
     inner: Arc<Mutex<BTreeMap<String, ActiveTurnState>>>,
+    sentence_splitters: Arc<
+        Mutex<
+            BTreeMap<
+                String,
+                (
+                    String,
+                    crate::device_shared::voice_replies::SentenceSplitter,
+                ),
+            >,
+        >,
+    >,
+}
+
+impl std::fmt::Debug for ActiveTurnStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ActiveTurnStore")
+            .field("inner", &self.inner)
+            .finish()
+    }
 }
 
 impl ActiveTurnStore {
@@ -573,16 +649,210 @@ impl ActiveTurnStore {
             guard.insert(turn.provider_run_id.clone(), turn.clone());
             (turn, replaced)
         };
-        for replaced_turn in replaced {
+        for mut replaced_turn in replaced {
+            self.drop_sentence_splitter(&replaced_turn.provider_run_id);
             crate::runtime::process_resources::set_open_tools_for_key(
                 &replaced_turn.provider_run_id,
                 false,
                 false,
             );
+            log_turn_latency_once(&mut replaced_turn);
             record_active_turn_clear(replaced_turn);
+        }
+        {
+            let mut splitters = self
+                .sentence_splitters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if splitters
+                .get(&turn.provider_run_id)
+                .is_some_and(|(prompt_id, _)| prompt_id != &turn.prompt_id)
+            {
+                splitters.remove(&turn.provider_run_id);
+            }
         }
         crate::runtime::process_resources::wake_for_key(&turn.provider_run_id);
         record_active_turn_event(&turn, "active_turn_start", turn.settlement_requested);
+    }
+
+    pub fn mark_sent(&self, provider_run_id: &str, at_ms: u64) {
+        if let Some(turn) = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(provider_run_id)
+        {
+            turn.sent_at_ms.get_or_insert(at_ms);
+        }
+    }
+
+    pub fn mark_helpers_done(&self, provider_run_id: &str, at_ms: u64) {
+        if let Some(turn) = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(provider_run_id)
+        {
+            turn.helpers_done_at_ms.get_or_insert(at_ms);
+        }
+    }
+
+    pub fn mark_first_model_signal(&self, provider_run_id: &str, at_ms: u64) {
+        if let Some(turn) = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(provider_run_id)
+        {
+            turn.first_model_signal_at_ms.get_or_insert(at_ms);
+        }
+    }
+
+    pub fn mark_first_thought(&self, provider_run_id: &str, at_ms: u64, tokens: Option<u64>) {
+        if let Some(turn) = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(provider_run_id)
+        {
+            turn.first_model_signal_at_ms.get_or_insert(at_ms);
+            turn.first_thought_at_ms.get_or_insert(at_ms);
+            if let Some(tokens) = tokens {
+                turn.thinking_tokens = turn.thinking_tokens.max(tokens);
+            }
+            if turn.thinking_since_ms.is_none() {
+                turn.thinking_since_ms = Some(at_ms);
+            }
+        }
+    }
+
+    pub fn note_context_usage(
+        &self,
+        provider_run_id: &str,
+        kept_tokens: Option<u64>,
+        new_tokens: Option<u64>,
+    ) {
+        if kept_tokens.is_none() && new_tokens.is_none() {
+            return;
+        }
+        if let Some(turn) = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(provider_run_id)
+        {
+            if let Some(kept) = kept_tokens {
+                turn.context_kept_tokens.get_or_insert(kept);
+            }
+            if let Some(new) = new_tokens {
+                turn.context_new_tokens.get_or_insert(new);
+            }
+        }
+    }
+
+    /// Observes streamed reply text solely to detect when the first complete spoken
+    /// sentence arrives. No text is retained once found and no text is ever logged.
+    pub fn observe_output_for_first_sentence(
+        &self,
+        provider_run_id: &str,
+        merge_key: Option<&str>,
+        bytes: &[u8],
+        replaces: bool,
+        at_ms: u64,
+    ) {
+        let Some(prompt_id) = ({
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let turn = guard.get(provider_run_id);
+            match turn {
+                Some(turn) if turn.first_sentence_at_ms.is_none() => Some(turn.prompt_id.clone()),
+                _ => None,
+            }
+        }) else {
+            return;
+        };
+        let text = String::from_utf8_lossy(bytes);
+        let completed_sentence = {
+            let mut splitters = self
+                .sentence_splitters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = splitters
+                .entry(provider_run_id.to_string())
+                .or_insert_with(|| {
+                    (
+                        prompt_id.clone(),
+                        crate::device_shared::voice_replies::SentenceSplitter::default(),
+                    )
+                });
+            if entry.0 != prompt_id {
+                *entry = (
+                    prompt_id,
+                    crate::device_shared::voice_replies::SentenceSplitter::default(),
+                );
+            }
+            let pieces = entry
+                .1
+                .pieces(&crate::device_shared::voice_replies::ReplyText::chunk(
+                    merge_key.map(str::to_owned),
+                    text.into_owned(),
+                    replaces,
+                ));
+            let found = pieces.iter().any(|piece| !piece.words(120).is_empty());
+            if found {
+                splitters.remove(provider_run_id);
+            }
+            found
+        };
+        if completed_sentence {
+            if let Some(turn) = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_mut(provider_run_id)
+            {
+                turn.first_model_signal_at_ms.get_or_insert(at_ms);
+                turn.first_sentence_at_ms.get_or_insert(at_ms);
+            }
+        }
+    }
+
+    /// Flushes any short reply that ended cleanly without trailing sentence punctuation.
+    pub fn flush_first_sentence_on_completion(&self, provider_run_id: &str, at_ms: u64) {
+        let has_sentence = {
+            let mut splitters = self
+                .sentence_splitters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            splitters
+                .remove(provider_run_id)
+                .is_some_and(|(_, mut splitter)| {
+                    splitter
+                        .finish_turn()
+                        .iter()
+                        .any(|piece| !piece.words(120).is_empty())
+                })
+        };
+        if has_sentence {
+            if let Some(turn) = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_mut(provider_run_id)
+            {
+                turn.first_model_signal_at_ms.get_or_insert(at_ms);
+                turn.first_sentence_at_ms.get_or_insert(at_ms);
+            }
+        }
+    }
+
+    fn drop_sentence_splitter(&self, provider_run_id: &str) {
+        self.sentence_splitters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(provider_run_id);
     }
 
     pub fn mark_awaiting_first_output(&self, provider_run_id: &str) {
@@ -603,9 +873,12 @@ impl ActiveTurnStore {
             .get_mut(provider_run_id)
         {
             turn.thinking_tokens = turn.thinking_tokens.max(tokens);
+            let now_ms = crate::session::unix_epoch_ms();
+            turn.first_model_signal_at_ms.get_or_insert(now_ms);
+            turn.first_thought_at_ms.get_or_insert(now_ms);
             if turn.phase.rank() < ActiveTurnPhase::Thinking.rank() {
                 turn.phase = ActiveTurnPhase::Thinking;
-                turn.thinking_since_ms = Some(crate::session::unix_epoch_ms());
+                turn.thinking_since_ms = Some(now_ms);
                 record_active_turn_event(turn, "active_turn_thinking", turn.settlement_requested);
             }
         }
@@ -631,6 +904,7 @@ impl ActiveTurnStore {
                 log_long_wait_before_output(turn, now_ms);
                 turn.phase = ActiveTurnPhase::Settling;
             }
+            log_turn_latency_once(turn);
             turn.settling_since_ms.get_or_insert(now_ms);
             turn.settlement_requested = true;
             record_active_turn_event(turn, "active_turn_mark_settling", true);
@@ -677,13 +951,15 @@ impl ActiveTurnStore {
     }
 
     pub fn clear(&self, provider_run_id: &str) {
+        self.drop_sentence_splitter(provider_run_id);
         let removed = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(provider_run_id);
         crate::runtime::process_resources::set_open_tools_for_key(provider_run_id, false, false);
-        if let Some(turn) = removed {
+        if let Some(mut turn) = removed {
+            log_turn_latency_once(&mut turn);
             record_active_turn_clear(turn);
         }
     }
@@ -721,12 +997,14 @@ impl ActiveTurnStore {
                 .collect::<Vec<_>>()
         };
         let removed_count = removed.len();
-        for turn in removed {
+        for mut turn in removed {
+            self.drop_sentence_splitter(&turn.provider_run_id);
             crate::runtime::process_resources::set_open_tools_for_key(
                 &turn.provider_run_id,
                 false,
                 false,
             );
+            log_turn_latency_once(&mut turn);
             record_active_turn_clear(turn);
         }
         removed_count
@@ -774,6 +1052,18 @@ fn log_long_wait_before_output(turn: &ActiveTurnState, now_ms: u64) {
     );
 }
 
+fn log_turn_latency_once(turn: &mut ActiveTurnState) {
+    if turn.turn_latency_logged {
+        return;
+    }
+    turn.turn_latency_logged = true;
+    crate::logging::info_with_fields(
+        "daemon.turn_latency",
+        "turn timing",
+        turn.turn_latency_fields(),
+    );
+}
+
 fn record_active_turn_clear(turn: ActiveTurnState) {
     record_active_turn_event(&turn, "active_turn_clear", turn.settlement_requested);
 }
@@ -816,6 +1106,7 @@ fn merge_active_turn_start(
 ) -> ActiveTurnState {
     if existing.prompt_id == incoming.prompt_id {
         incoming.started_at_ms = incoming.started_at_ms.min(existing.started_at_ms);
+        incoming.sent_at_ms = existing.sent_at_ms.or(incoming.sent_at_ms);
         if existing.trace_id != existing.prompt_id && incoming.trace_id == incoming.prompt_id {
             incoming.trace_id = existing.trace_id.clone();
         }
@@ -824,6 +1115,24 @@ fn merge_active_turn_start(
         }
         incoming.thinking_since_ms = existing.thinking_since_ms;
         incoming.thinking_tokens = existing.thinking_tokens;
+        if incoming.provider.is_none() {
+            incoming.provider = existing.provider.clone();
+        }
+        incoming.helpers_done_at_ms = existing.helpers_done_at_ms.or(incoming.helpers_done_at_ms);
+        incoming.first_model_signal_at_ms = existing
+            .first_model_signal_at_ms
+            .or(incoming.first_model_signal_at_ms);
+        incoming.first_thought_at_ms = existing
+            .first_thought_at_ms
+            .or(incoming.first_thought_at_ms);
+        incoming.first_sentence_at_ms = existing
+            .first_sentence_at_ms
+            .or(incoming.first_sentence_at_ms);
+        incoming.context_kept_tokens = existing
+            .context_kept_tokens
+            .or(incoming.context_kept_tokens);
+        incoming.context_new_tokens = existing.context_new_tokens.or(incoming.context_new_tokens);
+        incoming.turn_latency_logged = existing.turn_latency_logged;
         if incoming.prompt_origin.is_none() {
             incoming.prompt_origin = existing.prompt_origin;
         }
@@ -1552,5 +1861,124 @@ mod tests {
         .unwrap();
         activity.observe_provider_tool(Some("call-1"), &ended);
         assert_eq!(activity.running_tool_output(), (None, None));
+    }
+
+    #[test]
+    fn turn_latency_records_sent_helpers_model_thought_sentence_and_context_without_words() {
+        let store = ActiveTurnStore::default();
+        let mut turn = ActiveTurnState::new(
+            "session-1".to_string(),
+            "agent-1".to_string(),
+            "prompt-1".to_string(),
+            "run-1".to_string(),
+        )
+        .with_provider("claude");
+        turn.started_at_ms = 1_000_000;
+        store.start(turn);
+
+        // Helpers finishing alone must not count as a sign from the model.
+        store.mark_helpers_done("run-1", 1_000_220);
+        let after_helpers = store.get("run-1").unwrap().turn_latency_fields();
+        assert_eq!(after_helpers["sent_at_ms"], 1_000_000);
+        assert_eq!(after_helpers["helpers_done_at_ms"], 1_000_220);
+        assert_eq!(after_helpers["helpers_done_ms"], 220);
+        assert_eq!(after_helpers["first_model_signal_at_ms"], "not known");
+        assert_eq!(after_helpers["first_model_signal_ms"], "not known");
+        assert_eq!(after_helpers["first_thought_at_ms"], "not known");
+        assert_eq!(after_helpers["first_sentence_at_ms"], "not known");
+        assert_eq!(after_helpers["context_kept_tokens"], "not known");
+        assert_eq!(after_helpers["context_new_tokens"], "not known");
+
+        // Model signal, thought, context breakdown, and streamed first sentence.
+        store.mark_first_model_signal("run-1", 1_000_600);
+        store.mark_first_thought("run-1", 1_000_950, Some(42));
+        store.note_context_usage("run-1", Some(18_400), Some(640));
+        // Partial text without sentence end must not stamp first_sentence yet.
+        store.observe_output_for_first_sentence(
+            "run-1",
+            Some("blk-1"),
+            b"SecretPhraseOne still streaming",
+            false,
+            1_001_200,
+        );
+        assert_eq!(
+            store.get("run-1").unwrap().turn_latency_fields()["first_sentence_at_ms"],
+            "not known"
+        );
+        // Completing the first sentence stamps first_sentence once.
+        store.observe_output_for_first_sentence(
+            "run-1",
+            Some("blk-1"),
+            b". NextSecretWord",
+            false,
+            1_001_450,
+        );
+        // Later updates must not overwrite already-captured first milestones.
+        store.mark_helpers_done("run-1", 1_002_000);
+        store.mark_first_model_signal("run-1", 1_002_100);
+        store.mark_first_thought("run-1", 1_002_200, Some(99));
+        store.observe_output_for_first_sentence(
+            "run-1",
+            Some("blk-1"),
+            b" more text. ",
+            false,
+            1_002_300,
+        );
+        store.note_context_usage("run-1", Some(999), Some(111));
+
+        let fields = store.get("run-1").unwrap().turn_latency_fields();
+        assert_eq!(fields["provider"], "claude");
+        assert_eq!(fields["sent_at_ms"], 1_000_000);
+        assert_eq!(fields["helpers_done_at_ms"], 1_000_220);
+        assert_eq!(fields["helpers_done_ms"], 220);
+        assert_eq!(fields["first_model_signal_at_ms"], 1_000_600);
+        assert_eq!(fields["first_model_signal_ms"], 600);
+        assert_eq!(fields["first_thought_at_ms"], 1_000_950);
+        assert_eq!(fields["first_thought_ms"], 950);
+        assert_eq!(fields["first_sentence_at_ms"], 1_001_450);
+        assert_eq!(fields["first_sentence_ms"], 1_450);
+        assert_eq!(fields["context_kept_tokens"], 18_400);
+        assert_eq!(fields["context_new_tokens"], 640);
+
+        let serialized = fields.to_string();
+        assert!(!serialized.contains("SecretPhraseOne"));
+        assert!(!serialized.contains("NextSecretWord"));
+    }
+
+    #[test]
+    fn turn_latency_uses_not_known_for_missing_values_and_keeps_measured_zero() {
+        let store = ActiveTurnStore::default();
+        let mut turn = ActiveTurnState::new(
+            "session-2".to_string(),
+            "agent-2".to_string(),
+            "prompt-2".to_string(),
+            "run-2".to_string(),
+        )
+        .with_provider("codex");
+        turn.started_at_ms = 2_000_000;
+        store.start(turn);
+
+        // Short reply with no punctuation completes on turn flush; explicit 0 cache read is kept as 0.
+        store.mark_first_model_signal("run-2", 2_000_300);
+        store.note_context_usage("run-2", Some(0), Some(4_200));
+        store.observe_output_for_first_sentence("run-2", Some("m-1"), b"Done", false, 2_000_400);
+        assert_eq!(
+            store.get("run-2").unwrap().turn_latency_fields()["first_sentence_at_ms"],
+            "not known"
+        );
+        store.flush_first_sentence_on_completion("run-2", 2_000_500);
+
+        let fields = store.get("run-2").unwrap().turn_latency_fields();
+        assert_eq!(fields["provider"], "codex");
+        assert_eq!(fields["helpers_done_at_ms"], "not known");
+        assert_eq!(fields["helpers_done_ms"], "not known");
+        assert_eq!(fields["first_model_signal_ms"], 300);
+        assert_eq!(fields["first_thought_at_ms"], "not known");
+        assert_eq!(fields["first_thought_ms"], "not known");
+        assert_eq!(fields["first_sentence_at_ms"], 2_000_500);
+        assert_eq!(fields["first_sentence_ms"], 500);
+        assert_eq!(fields["context_kept_tokens"], 0);
+        assert_eq!(fields["context_new_tokens"], 4_200);
+        assert!(!fields.to_string().contains("Done"));
     }
 }

@@ -345,6 +345,7 @@ if (eventName === "UserPromptSubmit") {
     }
     if (!contextOnlyHook && process.env.CHARIOX_CLAUDE_NATIVE_CONTEXT_RECEIPTS === "1") {
       appendFileSync(process.env.CHARIOX_CLAUDE_NATIVE_EVENTS, JSON.stringify({
+        at_ms: Date.now(),
         hook_event_name: "CharioxContextDelivered",
         hook_context_request_id: hookContextRequestId,
         session_id: input.session_id ?? null,

@@ -192,6 +192,11 @@ impl KernelRuntimeState {
         if receipt_policy == SteerReceipt::AwaitedFromQueue {
             owned.hold_local_queued_prompt_steer(dispatch, true)?;
         }
+        if !dispatch.steering {
+            owned
+                .active_turns
+                .mark_sent(&dispatch.provider_run_id, crate::session::unix_epoch_ms());
+        }
         let result = owned.provider_store.enqueue_structured_prompt_submit(
             dispatch.session_id.clone(),
             dispatch.provider_run_id.clone(),

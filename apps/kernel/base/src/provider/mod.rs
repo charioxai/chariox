@@ -256,8 +256,8 @@ pub use prompt_signals::{
     text_reports_resource_limit, ClaudeNotificationContext, PROVIDER_CONNECTION_RETRY_MERGE_KEY,
 };
 pub use prompt_signals::{
-    ProviderAssistantCompletion, ProviderBackgroundNotification, ProviderOwnTurnSignal,
-    ProviderPromptChunk, ProviderPromptSignalBatch,
+    ProviderAssistantCompletion, ProviderBackgroundNotification, ProviderContextTokens,
+    ProviderOwnTurnSignal, ProviderPromptChunk, ProviderPromptSignalBatch,
 };
 pub use registry::{AgentEndpointAdapter, ProviderRegistry};
 #[cfg(any(test, feature = "test-support"))]

@@ -233,16 +233,21 @@ fn apply_stream_event(
                 .and_then(Value::as_str)
                 .is_none_or(|model| format_claude_model(model).is_some());
             if state.main_stream_has_context {
+                batch.provider_activity = true;
                 record_context_model(state, message);
             }
         }
-        if let Some(usage) = event
+        if let Some(usage_value) = event
             .get("message")
             .and_then(|message| message.get("usage"))
-            .and_then(usage_from_value)
         {
             if main && state.main_stream_has_context {
-                apply_message_usage(state, batch, usage);
+                if let Some(breakdown) = context_tokens_breakdown_from_value(usage_value) {
+                    batch.context_tokens_breakdown.get_or_insert(breakdown);
+                }
+                if let Some(usage) = usage_from_value(usage_value) {
+                    apply_message_usage(state, batch, usage);
+                }
             }
         }
         state.active_stream_message_id = event
@@ -602,16 +607,19 @@ fn apply_result_message(
     if let Some(limit) = result_context_window(state, value) {
         state.last_context_window = Some(limit);
     }
-    if let Some(mut usage) = value.get("usage").and_then(usage_from_value) {
-        usage.turn_accounting = value
-            .get("usage")
-            .and_then(crate::usage_accounting::claude_usage);
-        usage.accounting = usage.turn_accounting;
-        // The result sums API calls. Preserve billing, replace only context.
-        usage.context_tokens = state.last_context_tokens;
-        usage.context_window = state.last_context_window;
-        batch.resolved_usage_tokens_total = usage.total_tokens;
-        batch.resolved_usage = Some(usage);
+    if let Some(usage_value) = value.get("usage") {
+        if let Some(breakdown) = context_tokens_breakdown_from_value(usage_value) {
+            batch.context_tokens_breakdown.get_or_insert(breakdown);
+        }
+        if let Some(mut usage) = usage_from_value(usage_value) {
+            usage.turn_accounting = crate::usage_accounting::claude_usage(usage_value);
+            usage.accounting = usage.turn_accounting;
+            // The result sums API calls. Preserve billing, replace only context.
+            usage.context_tokens = state.last_context_tokens;
+            usage.context_window = state.last_context_window;
+            batch.resolved_usage_tokens_total = usage.total_tokens;
+            batch.resolved_usage = Some(usage);
+        }
     }
     batch.model_usage = super::model_usage::result_model_totals(value);
     if claude_result_is_error(value) {
@@ -954,6 +962,21 @@ fn usage_from_value(value: &Value) -> Option<ProviderRunTokenUsage> {
     })
 }
 
+fn context_tokens_breakdown_from_value(
+    value: &Value,
+) -> Option<crate::provider::ProviderContextTokens> {
+    let kept = u64_field(value, "cache_read_input_tokens");
+    let base = u64_field(value, "input_tokens").or_else(|| u64_field(value, "input"));
+    let cache_create = u64_field(value, "cache_creation_input_tokens");
+    let new = match (base, cache_create) {
+        (Some(base), Some(create)) => base.checked_add(create),
+        (Some(base), None) if kept.is_some() => Some(base),
+        _ => None,
+    };
+    let breakdown = crate::provider::ProviderContextTokens { kept, new };
+    breakdown.has_any().then_some(breakdown)
+}
+
 fn u64_field(value: &Value, field: &str) -> Option<u64> {
     value.get(field).and_then(Value::as_u64)
 }
@@ -994,6 +1017,86 @@ mod accounting_tests {
         assert_eq!(measured.output, Some(3));
         assert_eq!(usage.turn_accounting, None);
         assert_eq!(usage.context_tokens, Some(12));
+    }
+
+    #[test]
+    fn claude_message_start_sets_provider_activity_and_context_breakdown() {
+        let (mut state, mut batch) = super::super::tests::parser_state();
+        apply_claude_message(
+            "run-1",
+            &mut state,
+            json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg-1",
+                        "model": "claude-sonnet-5-5",
+                        "usage": {
+                            "input_tokens": 20,
+                            "cache_creation_input_tokens": 500,
+                            "cache_read_input_tokens": 10000
+                        }
+                    }
+                }
+            }),
+            &mut batch,
+        );
+        assert!(batch.provider_activity);
+        assert_eq!(
+            batch.context_tokens_breakdown,
+            Some(crate::provider::ProviderContextTokens {
+                kept: Some(10_000),
+                new: Some(520),
+            })
+        );
+
+        let (mut state_miss, mut batch_miss) = super::super::tests::parser_state();
+        apply_claude_message(
+            "run-2",
+            &mut state_miss,
+            json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg-2",
+                        "usage": {
+                            "input_tokens": 20,
+                            "cache_creation_input_tokens": 10500,
+                            "cache_read_input_tokens": 0
+                        }
+                    }
+                }
+            }),
+            &mut batch_miss,
+        );
+        assert_eq!(
+            batch_miss.context_tokens_breakdown,
+            Some(crate::provider::ProviderContextTokens {
+                kept: Some(0),
+                new: Some(10_520),
+            })
+        );
+
+        let (mut state_unknown, mut batch_unknown) = super::super::tests::parser_state();
+        apply_claude_message(
+            "run-3",
+            &mut state_unknown,
+            json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg-3",
+                        "usage": { "input_tokens": 20 }
+                    }
+                }
+            }),
+            &mut batch_unknown,
+        );
+        assert!(batch_unknown.provider_activity);
+        assert_eq!(batch_unknown.context_tokens_breakdown, None);
     }
 
     #[test]
