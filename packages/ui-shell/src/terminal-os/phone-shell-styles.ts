@@ -204,8 +204,9 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .agents-panel[data-phone-start-panel] .agents-section-header { height: auto; min-height: var(--touch-target); }
   .terminal-os .agents-panel[data-phone-start-panel] .agents-section-toggle { min-height: var(--touch-target); padding-inline-end: var(--density-gap); }
   .terminal-os .agents-panel[data-phone-start-panel] .agents-item { content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 60); }
-  /* Keep the first 8 visible rows out of content-visibility skipping so Frame 1 always paints rows with their section header. */
-  .terminal-os .agents-panel[data-phone-start-panel] .agents-item:nth-child(-n + 8) { content-visibility: visible; }
+  /* Cover the full visible list on the tallest supported phone (440x956 / 430x932: <= 672px below panel chrome & header,
+     ceil(672 / 44px min row) = 16 rows per section) across single or multiple status headings; :nth-of-type ignores <header>. */
+  .terminal-os .agents-panel[data-phone-start-panel] .agents-item:nth-of-type(-n + 16) { content-visibility: visible; }
   .terminal-os .shell > .provider-menu { z-index: calc(var(--z-toast) * 4); }
   .terminal-os .phone-room-menu-list { min-height: 0; overflow: auto; overscroll-behavior: contain; }
   .terminal-os .phone-room-menu .nav-row { width: 100%; min-height: var(--touch-target); height: auto; white-space: normal; overflow-wrap: anywhere; }
