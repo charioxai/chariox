@@ -1565,7 +1565,8 @@ pub fn spoken_text(raw: &str) -> String {
         }
     }
     text.push_str(rest);
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    digits::format_spoken_digits(&collapsed)
 }
 
 fn audio_refusal(error: AudioError) -> DaemonError {

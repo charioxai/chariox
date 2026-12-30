@@ -24,8 +24,14 @@ const PROSE_MUST_STAY_WORDS: &[(&str, &str)] = &[
     ("fi", "Minulla on kaksi lyhyttä kysymystä huomisesta."),
     ("fi", "Tämä on ainoa kerta kun näin sen tapahtuvan."),
     ("fi", "Toinen vaihtoehto tuntuu paljon paremmalta nyt."),
-    ("es-en", "One of them dijo que el deploy está listo para hoy."),
-    ("es-en", "Solo queda un pequeño fix y two short tests antes de cerrar."),
+    (
+        "es-en",
+        "One of them dijo que el deploy está listo para hoy.",
+    ),
+    (
+        "es-en",
+        "Solo queda un pequeño fix y two short tests antes de cerrar.",
+    ),
 ];
 
 const CORPUS_REFS: &[(&str, &str, &str)] = &[
@@ -202,7 +208,6 @@ const CORPUS_144_TRANSCRIPTS: &[(&str, usize, &str)] = &[
     ("qwen3-asr-0.6b-int8", 23, "Puedes revisar el deploy de Cherry X en GitHub antes de las catorce treinta."),
 ];
 
-
 fn tokenize_for_wer(text: &str) -> Vec<String> {
     let lower = text.to_lowercase();
     // Collapse thousands commas between digits ("1,250" -> "1250").
@@ -214,7 +219,10 @@ fn tokenize_for_wer(text: &str) -> Vec<String> {
         if ch == ',' && prev_digit && next_digit {
             continue;
         }
-        if ch.is_alphanumeric() || ch.is_whitespace() || ((ch == ':' || ch == '.') && prev_digit && next_digit) {
+        if ch.is_alphanumeric()
+            || ch.is_whitespace()
+            || ((ch == ':' || ch == '.') && prev_digit && next_digit)
+        {
             cleaned.push(ch);
         } else {
             cleaned.push(' ');
@@ -238,9 +246,7 @@ fn word_errors(reference: &str, hypothesis: &str) -> usize {
         curr[0] = prev[0] + 1;
         for (j, hj) in h.iter().enumerate() {
             let cost = usize::from(ri != hj);
-            curr[j + 1] = (prev[j + 1] + 1)
-                .min(curr[j] + 1)
-                .min(prev[j] + cost);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
         }
         prev = curr;
     }
@@ -284,7 +290,9 @@ fn formats_times_decimals_versions_and_cardinals_in_en_es_fi_mixed() {
         "Check contract for 1250 euros before 18:00 tonight."
     );
     assert_eq!(
-        spoken_text("[BLANK_AUDIO] Meet at fourteen thirty about forty two point five zero (music)"),
+        spoken_text(
+            "[BLANK_AUDIO] Meet at fourteen thirty about forty two point five zero (music)"
+        ),
         "Meet at 14:30 about 42.50"
     );
 }
@@ -327,4 +335,3 @@ fn all_144_transcripts_have_zero_regressions_and_parakeet_improves_every_languag
         parakeet_saved["es-en"]
     );
 }
-
