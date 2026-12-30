@@ -298,6 +298,58 @@ fn formats_times_decimals_versions_and_cardinals_in_en_es_fi_mixed() {
 }
 
 #[test]
+fn decimal_fractions_leave_sentence_conjunctions_outside_and_amounts_are_not_clock_times() {
+    // Reviewer P2 #2 (English & Spanish through spoken_text): sentence conjunctions stay outside decimal fractions.
+    assert_eq!(
+        spoken_text("Set it to one point five and save."),
+        "Set it to 1.5 and save."
+    );
+    assert_eq!(
+        spoken_text("Compare one point five and two point five."),
+        "Compare 1.5 and 2.5."
+    );
+    assert_eq!(
+        spoken_text("Ponlo en uno coma cinco y guarda."),
+        "Ponlo en 1.5 y guarda."
+    );
+    assert_eq!(
+        spoken_text("Compara uno punto cinco y dos punto cinco."),
+        "Compara 1.5 y 2.5."
+    );
+    // Genuine Spanish compound fractional number "treinta y cinco" still parses cleanly.
+    assert_eq!(
+        spoken_text("El valor es cuatro coma treinta y cinco y sigue igual."),
+        "El valor es 4.35 y sigue igual."
+    );
+
+    // Reviewer P2 #3 (through spoken_text): amounts & budgets after broad cues ("to"/"from"/"by")
+    // must become cardinals or remain numeric rather than clock times.
+    assert_eq!(
+        spoken_text("Increase the budget to five hundred euros."),
+        "Increase the budget to 500 euros."
+    );
+    assert_eq!(
+        spoken_text("Increase the budget to 1250 euros."),
+        "Increase the budget to 1250 euros."
+    );
+    assert_eq!(
+        spoken_text("Raise the limit from 1100 to 1500 dollars."),
+        "Raise the limit from 1100 to 1500 dollars."
+    );
+    // Genuine clock phrases still format cleanly.
+    assert_eq!(
+        spoken_text(
+            "Meet at fourteen hundred hours and move the sync from eleven to fifteen forty five."
+        ),
+        "Meet at 14:00 hours and move the sync from eleven to 15:45."
+    );
+    assert_eq!(
+        spoken_text("Check before 1800 tonight."),
+        "Check before 18:00 tonight."
+    );
+}
+
+#[test]
 fn all_144_transcripts_have_zero_regressions_and_parakeet_improves_every_language() {
     assert_eq!(CORPUS_144_TRANSCRIPTS.len(), 144);
     let mut parakeet_saved = std::collections::HashMap::<&str, isize>::new();

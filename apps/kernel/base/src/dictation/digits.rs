@@ -95,7 +95,9 @@ pub fn format_spoken_digits(text: &str) -> String {
                 let after_time_cue = TIME_CUES.contains(&prev_word_lower.as_str());
                 let after_comma = prev_sep.contains(',');
                 if after_time_cue {
-                    if let Some((formatted, next_i)) = try_clock_time(&parts, i) {
+                    if let Some((formatted, next_i)) =
+                        try_clock_time(&parts, i, prev_word_lower.as_str())
+                    {
                         out.push_str(&formatted);
                         prev_word_lower = formatted;
                         prev_sep.clear();
@@ -391,23 +393,34 @@ fn parse_en_words(words: &[&str]) -> Option<u32> {
     let mut total = 0u32;
     let mut current = 0u32;
     let mut saw = false;
-    for &w in &flat {
-        if w == "and" && saw {
-            continue;
+    let mut last_was_scale = false;
+    for (idx, &w) in flat.iter().enumerate() {
+        if w == "and" {
+            // In English numbers "and" is only valid between a scale word ("hundred"/"thousand")
+            // and a following smaller component, never trailing or joining separate clauses.
+            if last_was_scale && idx + 1 < flat.len() {
+                last_was_scale = false;
+                continue;
+            }
+            return None;
         }
         if let Some(v) = en_one(w) {
             current = current.checked_add(v)?;
             saw = true;
+            last_was_scale = false;
         } else if let Some(v) = en_ten(w) {
             current = current.checked_add(v)?;
             saw = true;
+            last_was_scale = false;
         } else if w == "hundred" {
             current = current.max(1).checked_mul(100)?;
             saw = true;
+            last_was_scale = true;
         } else if w == "thousand" {
             total = total.checked_add(current.max(1).checked_mul(1000)?)?;
             current = 0;
             saw = true;
+            last_was_scale = true;
         } else {
             return None;
         }
@@ -422,23 +435,37 @@ fn parse_es_words(words: &[&str]) -> Option<u32> {
     let mut total = 0u32;
     let mut current = 0u32;
     let mut saw = false;
-    for &w in words {
-        if w == "y" && saw {
-            continue;
+    let mut last_was_ten = false;
+    for (idx, &w) in words.iter().enumerate() {
+        if w == "y" {
+            // In Spanish numbers "y" only joins tens (30..90) with units (1..9),
+            // never trailing or joining separate clauses ("cinco y guarda", "cinco y dos").
+            if last_was_ten
+                && idx + 1 < words.len()
+                && es_one(words[idx + 1]).is_some_and(|v| (1..=9).contains(&v))
+            {
+                last_was_ten = false;
+                continue;
+            }
+            return None;
         }
         if let Some(v) = es_one(w) {
             current = current.checked_add(v)?;
             saw = true;
+            last_was_ten = false;
         } else if let Some(v) = es_ten(w) {
             current = current.checked_add(v)?;
             saw = true;
+            last_was_ten = true;
         } else if let Some(v) = es_hundred(w) {
             current = current.checked_add(v)?;
             saw = true;
+            last_was_ten = false;
         } else if w == "mil" {
             total = total.checked_add(current.max(1).checked_mul(1000)?)?;
             current = 0;
             saw = true;
+            last_was_ten = false;
         } else {
             return None;
         }
@@ -651,10 +678,104 @@ fn parse_dotted_quarter_time(raw: &str) -> Option<String> {
     None
 }
 
-fn try_clock_time(parts: &[Part], start: usize) -> Option<(String, usize)> {
+fn is_amount_or_count_unit(w: &str) -> bool {
+    matches!(
+        w,
+        "euro"
+            | "euros"
+            | "eur"
+            | "euroa"
+            | "dollar"
+            | "dollars"
+            | "usd"
+            | "pound"
+            | "pounds"
+            | "gbp"
+            | "cent"
+            | "cents"
+            | "percent"
+            | "prosenttia"
+            | "bytes"
+            | "kb"
+            | "mb"
+            | "gb"
+            | "tb"
+            | "ms"
+            | "items"
+            | "files"
+            | "lines"
+            | "words"
+            | "people"
+            | "users"
+            | "days"
+            | "weeks"
+            | "months"
+            | "years"
+            | "minutes"
+            | "seconds"
+            | "points"
+            | "kilos"
+            | "kg"
+            | "grams"
+            | "meters"
+            | "kilometers"
+            | "metros"
+            | "veces"
+            | "kertaa"
+            | "kappaletta"
+    )
+}
+
+fn next_word_lower_after(parts: &[Part], end_idx: usize) -> Option<(usize, &str)> {
+    let idx = if is_space_sep(parts, end_idx) {
+        end_idx + 1
+    } else {
+        end_idx
+    };
+    word_at(parts, idx).map(|(_, lower)| (idx, lower))
+}
+
+fn followed_by_amount_context(parts: &[Part], end_idx: usize) -> bool {
+    let Some((idx1, w1)) = next_word_lower_after(parts, end_idx) else {
+        return false;
+    };
+    if is_amount_or_count_unit(w1) {
+        return true;
+    }
+    // Range form like "from 1100 to 1500 dollars": look past "to <num>" for a trailing unit.
+    if matches!(w1, "to" | "a" | "hasta") {
+        let mut cursor = idx1 + 1;
+        for _ in 0..4 {
+            let Some((next_idx, w)) = next_word_lower_after(parts, cursor) else {
+                break;
+            };
+            if is_amount_or_count_unit(w) {
+                return true;
+            }
+            if w.chars().all(|c| c.is_ascii_digit())
+                || en_one(w).is_some()
+                || en_ten(w).is_some()
+                || es_one(w).is_some()
+                || es_ten(w).is_some()
+                || es_hundred(w).is_some()
+                || matches!(w, "hundred" | "thousand" | "mil" | "and" | "y")
+            {
+                cursor = next_idx + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    false
+}
+
+fn try_clock_time(parts: &[Part], start: usize, prev_cue: &str) -> Option<(String, usize)> {
     let (raw0, lower0) = word_at(parts, start)?;
-    // (a) Fused 4-digit time: "1430" -> "14:30"
-    if raw0.len() == 4 && raw0.chars().all(|c| c.is_ascii_digit()) {
+    // (a) Fused 4-digit time: "1430" -> "14:30", unless followed by currency/amount units
+    if raw0.len() == 4
+        && raw0.chars().all(|c| c.is_ascii_digit())
+        && !followed_by_amount_context(parts, start + 1)
+    {
         let hh: u32 = raw0[..2].parse().ok()?;
         let mm: u32 = raw0[2..].parse().ok()?;
         if hh <= 23 && mm <= 59 {
@@ -667,6 +788,7 @@ fn try_clock_time(parts: &[Part], start: usize) -> Option<(String, usize)> {
             && m.len() == 2
             && h.chars().all(|c| c.is_ascii_digit())
             && m.chars().all(|c| c.is_ascii_digit())
+            && !followed_by_amount_context(parts, start + 1)
         {
             let hh: u32 = h.parse().ok()?;
             let mm: u32 = m.parse().ok()?;
@@ -683,7 +805,7 @@ fn try_clock_time(parts: &[Part], start: usize) -> Option<(String, usize)> {
     }
 
     // English: "<hour 1..2 words> <minute 1..2 words>"
-    if let Some(res) = try_spoken_time_en(&ws, lower0) {
+    if let Some(res) = try_spoken_time_en(parts, &ws, lower0, prev_cue) {
         return Some(res);
     }
     // Spanish: "<hour 1 word> <minute 1..3 words>"
@@ -697,7 +819,12 @@ fn try_clock_time(parts: &[Part], start: usize) -> Option<(String, usize)> {
     None
 }
 
-fn try_spoken_time_en(ws: &[(usize, &str, &str)], _first: &str) -> Option<(String, usize)> {
+fn try_spoken_time_en(
+    parts: &[Part],
+    ws: &[(usize, &str, &str)],
+    _first: &str,
+    prev_cue: &str,
+) -> Option<(String, usize)> {
     for hlen in (1..=2.min(ws.len() - 1)).rev() {
         let h_words: Vec<&str> = ws[..hlen].iter().map(|x| x.2).collect();
         let Some(hh) = parse_en_words(&h_words) else {
@@ -707,9 +834,24 @@ fn try_spoken_time_en(ws: &[(usize, &str, &str)], _first: &str) -> Option<(Strin
             continue;
         }
         let rem = &ws[hlen..];
-        // "o'clock" / "hundred" / "zero zero"
-        if matches!(rem[0].2, "o'clock" | "o’clock" | "oclock" | "hundred") {
+        // "o'clock" is always a clock time; "hundred" is a clock suffix only when followed by
+        // "hours"/"hrs" or an explicit clock preposition with no currency/amount unit ("at fourteen hundred").
+        if matches!(rem[0].2, "o'clock" | "o’clock" | "oclock") {
             return Some((format!("{hh:02}:00"), rem[0].0 + 1));
+        }
+        if rem[0].2 == "hundred" {
+            let followed_by_hours = next_word_lower_after(parts, rem[0].0 + 1)
+                .is_some_and(|(_, w)| matches!(w, "hours" | "hrs" | "hour"));
+            let explicit_clock_cue =
+                matches!(prev_cue, "at" | "before" | "after" | "until" | "around");
+            if followed_by_hours
+                || (explicit_clock_cue
+                    && hh >= 10
+                    && !followed_by_amount_context(parts, rem[0].0 + 1))
+            {
+                return Some((format!("{hh:02}:00"), rem[0].0 + 1));
+            }
+            continue;
         }
         if rem.len() >= 2 && rem[0].2 == "zero" && rem[1].2 == "zero" {
             return Some((format!("{hh:02}:00"), rem[1].0 + 1));
