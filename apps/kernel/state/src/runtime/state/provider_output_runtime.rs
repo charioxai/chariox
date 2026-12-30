@@ -74,7 +74,17 @@ impl KernelRuntimeState {
         // Closing batches carry only chunks, so publish_prepared_owned_structured_output_batch
         // does not flush on prompt/terminal settlement. Flush before the ended run stops polling.
         if published_closing_output {
-            self.flush_provider_history(provider_run_id).await?;
+            if let Err(error) = self.flush_provider_history(provider_run_id).await {
+                crate::logging::warn_with_fields(
+                    "daemon.provider_output",
+                    "history flush failed while closing ended provider run output; stopping polling cleanly",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "provider_run_id": provider_run_id,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
         }
         records.extend(
             owned

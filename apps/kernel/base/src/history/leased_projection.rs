@@ -247,7 +247,15 @@ impl OperationalHistoryStore {
                 |row| row.get(0),
             )
             .map_err(|e| operational_history_error("read latest session committed sequence", e))?;
-        Ok(sequence.max(0) as u64)
+        let mut max_seq = sequence.max(0) as u64;
+        if self.has_pending_events() {
+            for event in
+                self.pending_events_matching(|e| e.session_id.as_deref() == Some(session_id))
+            {
+                max_seq = max_seq.max(event.sequence);
+            }
+        }
+        Ok(max_seq)
     }
 
     pub fn load_leased_projection_notices(

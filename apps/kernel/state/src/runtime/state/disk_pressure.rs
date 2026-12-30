@@ -165,6 +165,8 @@ impl KernelRuntimeState {
                 }
             }
             if state.durable_state_store().writer_condition() == DurableWriterCondition::StorageFull
+                || state.operational_history_store().writer_condition()
+                    == DurableWriterCondition::StorageFull
             {
                 space = StorageSpace::Full;
             }

@@ -632,5 +632,6 @@ mod native_context_rejection;
 
 mod claude_native_turn_poll;
 mod ended_run_process_cleanup;
+mod history_lock_loss;
 mod leased_answer_being_stored;
 mod native_startup_trust;

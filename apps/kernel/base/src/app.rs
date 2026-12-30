@@ -353,10 +353,22 @@ impl DaemonApp {
             }),
         );
 
+        let durable_state_started = Instant::now();
+        let durable_state = DurableKernelStateStore::open_kernel_owned(&config)?;
+        // Read pending deleted-Room purges BEFORE opening operational history so its
+        // PurgingSessionMask is hydrated before `<db>-pending` recovery or drain runs.
+        let initial_purging: Vec<(String, Vec<String>)> = durable_state
+            .list_pending_deleted_session_purges()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| (entry.session_id, entry.agent_ids))
+            .collect();
+
         let operational_history_started = Instant::now();
-        let operational_history = OperationalHistoryStore::open_with_read_delay(
+        let operational_history = OperationalHistoryStore::open_with_read_delay_and_purging(
             config.operational_history_path(),
             config.operational_history_read_delay_ms,
+            &initial_purging,
         )?;
         operational_history.set_capture_enabled(config.user_config.history.operational.enabled);
         crate::logging::info_with_fields(
@@ -367,16 +379,6 @@ impl DaemonApp {
                 "bootstrap_elapsed_ms": bootstrap_started.elapsed().as_millis(),
             }),
         );
-
-        let durable_state_started = Instant::now();
-        let durable_state = DurableKernelStateStore::open_kernel_owned(&config)?;
-        // Hydrate the deleted-and-purging Room mask before any session restore or listener opens
-        // so reads, searches, and database copies taken mid-purge never surface a deleted Room.
-        if let Ok(pending_purges) = durable_state.list_pending_deleted_session_purges() {
-            for entry in &pending_purges {
-                operational_history.mark_session_purging(&entry.session_id, &entry.agent_ids);
-            }
-        }
         crate::agent_temp::clear_after_restart();
         let worker_prompt_receipts =
             crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptStore::restore(

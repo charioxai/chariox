@@ -104,6 +104,10 @@ impl KernelRuntimeState {
                 .acquire(&dispatch.provider_run_id)
                 .await;
             self.authorize_current_external_command()?;
+            let estimated_history_bytes = (prompt.prompt().len() as u64).saturating_add(512);
+            owned
+                .operational_history_store
+                .ensure_writable_for_message(estimated_history_bytes)?;
             // Only a definitive refusal can fall back to the next prompt.
             match self
                 .enqueue_prompt_dispatch_with_acceptance(&dispatch)

@@ -47,11 +47,14 @@ impl DaemonApp {
                     }
                     Err(error) => return Err(error),
                 };
-                let imported = self
-                    .operational_history
-                    .append_missing_legacy_transcripts(&legacy_entries)?;
+                let imported = if legacy_entries.is_empty() {
+                    Vec::new()
+                } else {
+                    self.operational_history
+                        .append_missing_legacy_transcripts(&legacy_entries)?
+                };
                 self.operational_history
-                    .mark_legacy_fallback_disabled(session.id())?;
+                    .mark_legacy_fallback_disabled_if_writable(session.id())?;
                 if !imported.is_empty() {
                     crate::logging::info_with_fields(
                         "daemon.history",

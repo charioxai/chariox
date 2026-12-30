@@ -332,7 +332,10 @@ pub fn copy_before_join(config: &DaemonConfig) -> Result<PathBuf, DaemonError> {
     let made = (|| {
         for (source, name) in &databases {
             if source.exists() {
-                copy_database(source, &copy.join(name)).map_err(|error| failed(&error))?;
+                let target = copy.join(name);
+                copy_database(source, &target).map_err(|error| failed(&error))?;
+                crate::history::pending_spool::copy_pending_spool_if_present(source, &target)
+                    .map_err(|error| failed(&error))?;
             }
         }
         let sign_in = config.kernel_cloud_state_path();
@@ -360,11 +363,15 @@ fn create_private(path: &Path) -> std::io::Result<()> {
 fn size_with_log(database: &Path) -> u64 {
     let mut log = database.as_os_str().to_owned();
     log.push("-wal");
-    [database.to_owned(), PathBuf::from(log)]
-        .iter()
-        .filter_map(|path| std::fs::metadata(path).ok())
-        .map(|metadata| metadata.len())
-        .sum()
+    [
+        database.to_owned(),
+        PathBuf::from(log),
+        crate::history::pending_spool::pending_spool_path(database),
+    ]
+    .iter()
+    .filter_map(|path| std::fs::metadata(path).ok())
+    .map(|metadata| metadata.len())
+    .sum()
 }
 
 /// One consistent picture of a database that is in use, opened and checked afterwards.

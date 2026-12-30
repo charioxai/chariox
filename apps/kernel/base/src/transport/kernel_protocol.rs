@@ -1521,6 +1521,9 @@ pub fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
             )
         }
         DaemonError::StorageFull { .. } => kernel_error("storage_full", error, false),
+        DaemonError::HistoryWriteUnavailable { .. } => {
+            kernel_error(crate::boundary_constants::ROOM_TOOL_RETRY_CODE, error, true)
+        }
         // Row 2135: the durable writer stopped, so nothing more is saved until a restart. Clients
         // know the state by this code; what to do now stands once in the Inbox notice.
         DaemonError::LocalTransport {

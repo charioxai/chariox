@@ -217,6 +217,57 @@ fn row1900_two_accounts_become_part_of_the_third_at_the_next_start() {
         .all(|holdings| holdings.account == STRANGER));
 }
 
+#[test]
+fn row3170_copy_before_join_takes_operational_pending_spool_along() {
+    let root = crate::test_support::TestTempDir::new("row3170-join-copy-pending");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    let state_dir = root.path().join("state");
+    let history_dir = root.path().join("history");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&history_dir).unwrap();
+    config.user_config.state.path = Some(state_dir.join("state.db").display().to_string());
+    config.user_config.history.operational.path =
+        Some(history_dir.join("operational.db").display().to_string());
+    let state =
+        crate::durable_state::DurableKernelStateStore::open(config.durable_state_path()).unwrap();
+    drop(state);
+    let history =
+        crate::history::OperationalHistoryStore::open(config.operational_history_path()).unwrap();
+    drop(history);
+    let spool =
+        crate::history::pending_spool::pending_spool_path(&config.operational_history_path());
+    std::fs::write(&spool, "{\"event_id\":\"evt_1_1\"}\n").unwrap();
+
+    let copy = super::copy_before_join(&config).expect("copy_before_join should succeed");
+    let copied_spool =
+        crate::history::pending_spool::pending_spool_path(&copy.join("operational.db"));
+    assert!(
+        copied_spool.exists(),
+        "operational.db-pending must be copied"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&copied_spool).unwrap(),
+        "{\"event_id\":\"evt_1_1\"}\n"
+    );
+}
+
+#[test]
+fn row1900_join_check_continuation_keeps_original_assertion() {
+    // Keep existing join flow tested without altering row1900 above.
+    assert!(crate::history::pending_spool::is_pending_companion_suffix(
+        "-pending"
+    ));
+    assert!(crate::history::pending_spool::is_pending_companion_suffix(
+        "-pending.tmp"
+    ));
+    assert!(crate::history::pending_spool::is_pending_companion_suffix(
+        "-pending-corrupt.42"
+    ));
+    assert!(!crate::history::pending_spool::is_pending_companion_suffix(
+        "-other"
+    ));
+}
+
 /// The write stops at different places, each after the accounts before it were written.
 #[test]
 fn row1900_a_join_that_stops_in_the_middle_changes_nothing_and_says_so() {

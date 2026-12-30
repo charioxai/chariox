@@ -296,6 +296,9 @@ impl KernelRuntimeOwnedState {
         } else {
             self.with_admitted_prompt_id(prompt)
         };
+        let estimated_history_bytes = (prepared.prompt.prompt().len() as u64).saturating_add(512);
+        self.operational_history_store
+            .ensure_writable_for_message(estimated_history_bytes)?;
         let sudo_deferred = self.sudo_work_defers(&session, &target_agent_id, prompt.id());
         let _admission = self.begin_managed_activity_admission()?;
         let outcome = self
@@ -356,22 +359,42 @@ impl KernelRuntimeOwnedState {
         self.mirror_prompt_owner_agent_state(&session_id, &outcome_agent_id)?;
 
         timing.mark("durable_commit");
-        let prompt_sent_at_ms =
-            if let crate::session::PromptSubmissionOutcome::Started { prompt } = &outcome {
-                self.append_started_user_prompt_history(
-                    &session_id,
-                    prompt.source_attachment_id(),
-                    prompt,
-                    started_at_ms,
-                )?;
-                timing.mark("history");
-                // MP-08 / MP-10: admission persists and echoes the prompt;
-                // the dispatch owner captures Git on its blocking lane before
-                // provider input. Repository I/O must not delay other clients.
-                Some(started_at_ms)
-            } else {
-                None
-            };
+        let prompt_sent_at_ms = if let crate::session::PromptSubmissionOutcome::Started { prompt } =
+            &outcome
+        {
+            if let Err(error) = self.append_started_user_prompt_history(
+                &session_id,
+                prompt.source_attachment_id(),
+                prompt,
+                started_at_ms,
+            ) {
+                // Never take a message as sent when neither operational.db nor its
+                // pending spool could save it: roll back the un-dispatched prompt so
+                // the agent stays idle and the sender keeps their draft.
+                if let Ok(current) = self.session_store.get_session(&session_id) {
+                    let _ = self.prompt_state_owner.fail_active_prompt_if_matches(
+                        &current,
+                        &outcome_agent_id,
+                        Some(prompt.id()),
+                    );
+                    let _ = self.mirror_prompt_owner_agent_state(&session_id, &outcome_agent_id);
+                }
+                return Err(match error {
+                    DaemonError::StorageFull { .. }
+                    | DaemonError::HistoryWriteUnavailable { .. } => error,
+                    other => DaemonError::HistoryWriteUnavailable {
+                        detail: other.to_string(),
+                    },
+                });
+            }
+            timing.mark("history");
+            // MP-08 / MP-10: admission persists and echoes the prompt;
+            // the dispatch owner captures Git on its blocking lane before
+            // provider input. Repository I/O must not delay other clients.
+            Some(started_at_ms)
+        } else {
+            None
+        };
         timing.mark("git_snapshot");
         let mut dispatch = None;
         match &outcome {

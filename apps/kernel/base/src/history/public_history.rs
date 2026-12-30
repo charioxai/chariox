@@ -400,8 +400,23 @@ impl OperationalHistoryStore {
         );
         self.advance_public_history_rebuild_locked(256)?;
         let connection = self.lock_read_connection(Some(room))?;
-        let revision = public_revision(&connection, room)?;
-        let coverage = coverage(&connection, owner, room)?;
+        let revision = public_revision(&connection, room)?.saturating_add(
+            self.count_pending_events_matching(|event| event.session_id.as_deref() == Some(room)),
+        );
+        let mut coverage = coverage(&connection, owner, room)?;
+        let pending_docs = if self.has_pending_events() {
+            self.project_pending_public_documents(owner, room, agent)
+        } else {
+            Vec::new()
+        };
+        if !pending_docs.is_empty() {
+            for doc in &pending_docs {
+                coverage.through_sequence = coverage.through_sequence.max(doc.sequence);
+            }
+            coverage.indexed_events = coverage
+                .indexed_events
+                .saturating_add(pending_docs.len() as u64);
+        }
         let (through, offset) = if let Some(cursor) = cursor {
             if cursor.len() > 2048 {
                 return Err(invalid_search());
@@ -424,8 +439,41 @@ impl OperationalHistoryStore {
             (coverage.through_sequence, 0)
         };
         let limit = limit.clamp(1, 50);
+        let pending_hits: Vec<PublicHistoryHit> = if pending_docs.is_empty() {
+            Vec::new()
+        } else {
+            let mut seen_pending = std::collections::HashSet::new();
+            let mut matched: Vec<PublicHistoryHit> = pending_docs
+                .iter()
+                .filter(|doc| {
+                    doc.sequence <= through
+                        && document_matches_terms(&doc.text, &terms)
+                        && seen_pending.insert(doc.event_ref.clone())
+                })
+                .map(|doc| PublicHistoryHit {
+                    event_ref: doc.event_ref.clone(),
+                    sequence: doc.sequence,
+                    agent_id: doc.agent_id.clone(),
+                    kind: super::history_event_kind_key(doc.kind).to_string(),
+                    snippet: doc.text.chars().take(512).collect(),
+                })
+                .collect();
+            matched.sort_by_key(|a| std::cmp::Reverse(a.sequence));
+            matched
+        };
         // Scope is joined INSIDE the query, before limit/snippets. Chronological
         // ranking avoids BM25 corpus statistics from other rooms. No global count.
+        // When matching pending hits exist, merge and deduplicate before applying
+        // the cursor offset so pages neither repeat pending rows nor skip persisted rows.
+        let (sql_limit, sql_offset) = if pending_hits.is_empty() {
+            (limit as i64 + 1, offset)
+        } else {
+            let merged_window = (offset as usize)
+                .saturating_add(limit)
+                .saturating_add(1)
+                .saturating_add(pending_hits.len());
+            (merged_window as i64, 0)
+        };
         let mut statement = connection.prepare(
             "SELECT p.event_ref,p.sequence,p.agent_id,p.kind,snippet(public_history_fts,0,'','',' … ',32)
              FROM public_history_fts JOIN public_history p ON p.sequence=public_history_fts.rowid
@@ -442,8 +490,8 @@ impl OperationalHistoryStore {
                     room,
                     agent,
                     through as i64,
-                    limit as i64 + 1,
-                    offset
+                    sql_limit,
+                    sql_offset
                 ],
                 |r| {
                     Ok(PublicHistoryHit {
@@ -458,6 +506,21 @@ impl OperationalHistoryStore {
             .map_err(public_error)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(public_error)?;
+        if !pending_hits.is_empty() {
+            let mut seen: std::collections::HashSet<String> =
+                hits.iter().map(|hit| hit.event_ref.clone()).collect();
+            for hit in pending_hits {
+                if seen.insert(hit.event_ref.clone()) {
+                    hits.push(hit);
+                }
+            }
+            hits.sort_by_key(|a| std::cmp::Reverse(a.sequence));
+            hits = hits
+                .into_iter()
+                .skip(offset as usize)
+                .take(limit + 1)
+                .collect();
+        }
         let next_cursor = if hits.len() > limit && (cursor.is_some() || !coverage.rebuilding) {
             hits.truncate(limit);
             Some(
@@ -487,7 +550,9 @@ impl OperationalHistoryStore {
             return Ok(0);
         }
         let connection = self.lock_read_connection(Some(room))?;
-        public_revision(&connection, room)
+        Ok(public_revision(&connection, room)?.saturating_add(
+            self.count_pending_events_matching(|event| event.session_id.as_deref() == Some(room)),
+        ))
     }
 
     pub fn read_public_history_locked(
@@ -515,6 +580,12 @@ impl OperationalHistoryStore {
         }
         let connection = self.lock_read_connection(Some(room))?;
         let mut message = read_public_document(&connection, owner, room, event_ref)?;
+        if message.is_none() && self.has_pending_events() {
+            message = self
+                .project_pending_public_documents(owner, room, None)
+                .into_iter()
+                .find(|doc| doc.event_ref == event_ref);
+        }
         if message
             .as_ref()
             .is_some_and(|document| self.is_agent_purging(&document.agent_id))
@@ -605,7 +676,104 @@ impl OperationalHistoryStore {
                     .push(public_document(&json, turn.prompt_id.clone())?.preview());
             }
         }
+        if self.has_pending_events() {
+            let pending_docs =
+                self.project_pending_public_documents_with_events(owner, room, Some(agent));
+            if !pending_docs.is_empty() {
+                let pending_by_turn: Vec<(Option<String>, Option<String>, PublicHistoryDocument)> =
+                    pending_docs
+                        .into_iter()
+                        .map(|(event, doc)| {
+                            let logical_id = event.prompt_id.or_else(|| doc.turn_id.clone());
+                            let native_id = event.turn_id;
+                            (logical_id, native_id, doc)
+                        })
+                        .collect();
+                let target_id = if let Some(ref_id) = turn_ref {
+                    turn.prompt_id.clone().or_else(|| {
+                        pending_by_turn
+                            .iter()
+                            .rev()
+                            .find(|(logical, native, _)| {
+                                logical.as_deref() == Some(ref_id)
+                                    || native.as_deref() == Some(ref_id)
+                            })
+                            .and_then(|(logical, _, _)| logical.clone())
+                    })
+                } else if turns_back == 0 {
+                    let db_max_seq = turn.events.iter().map(|e| e.sequence).max().unwrap_or(0);
+                    let newest_pending = pending_by_turn.iter().max_by_key(|(_, _, d)| d.sequence);
+                    if let Some((logical, _, _)) =
+                        newest_pending.filter(|(_, _, d)| d.sequence > db_max_seq)
+                    {
+                        if logical != &turn.prompt_id {
+                            turn.prompt_id = logical.clone();
+                            turn.events.clear();
+                        }
+                        turn.prompt_id.clone()
+                    } else {
+                        turn.prompt_id.clone()
+                    }
+                } else {
+                    turn.prompt_id.clone()
+                };
+                if target_id.is_some() || turn_ref.is_none() {
+                    let mut seen: std::collections::HashSet<String> =
+                        turn.events.iter().map(|e| e.event_ref.clone()).collect();
+                    for (logical, _, mut doc) in pending_by_turn {
+                        if logical == target_id && seen.insert(doc.event_ref.clone()) {
+                            if doc.turn_id.is_none() {
+                                doc.turn_id = target_id.clone();
+                            }
+                            turn.events.push(doc.preview());
+                        }
+                    }
+                    turn.prompt_id = target_id;
+                    turn.events.sort_by_key(|a| std::cmp::Reverse(a.sequence));
+                    turn.events.truncate(limit.clamp(1, 200));
+                }
+            }
+        }
         Ok(turn)
+    }
+
+    fn project_pending_public_documents(
+        &self,
+        owner: &str,
+        room: &str,
+        agent: Option<&str>,
+    ) -> Vec<PublicHistoryDocument> {
+        self.project_pending_public_documents_with_events(owner, room, agent)
+            .into_iter()
+            .map(|(_, doc)| doc)
+            .collect()
+    }
+
+    fn project_pending_public_documents_with_events(
+        &self,
+        owner: &str,
+        room: &str,
+        agent: Option<&str>,
+    ) -> Vec<(HistoryEvent, PublicHistoryDocument)> {
+        let pending = self.pending_events_matching(|event| {
+            event.session_id.as_deref() == Some(room)
+                && agent.is_none_or(|agent_id| event.agent_id.as_deref() == Some(agent_id))
+        });
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let mut docs = Vec::new();
+        for event in pending {
+            if let Some(doc) = self.public_history_projector.project(&event) {
+                if doc.owner_user_id == owner
+                    && doc.session_id == room
+                    && !self.is_agent_purging(&doc.agent_id)
+                {
+                    docs.push((event, doc));
+                }
+            }
+        }
+        docs
     }
 
     /// Start/resume a bounded rebuild from sanitized source, never raw rows.
@@ -621,10 +789,29 @@ impl OperationalHistoryStore {
     }
 
     pub fn advance_public_history_rebuild_locked(&self, limit: usize) -> Result<(), DaemonError> {
+        // Fast read-only check: avoid taking a write lock when the index is already complete,
+        // so searches never stall or fail while another process holds `operational.db`.
+        {
+            let reader = self.lock_read_connection(None)?;
+            let complete: bool = reader
+                .query_row("SELECT complete FROM public_history_build", [], |r| {
+                    r.get(0)
+                })
+                .map_err(public_error)?;
+            if complete {
+                return Ok(());
+            }
+        }
         let mut connection = self.connection.lock().map_err(|_| invalid_search())?;
-        let tx = connection
+        let tx = match connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(public_error)?;
+        {
+            Ok(tx) => tx,
+            Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                return Ok(());
+            }
+            Err(error) => return Err(public_error(error)),
+        };
         let (cursor, complete): (u64, bool) = tx
             .query_row(
                 "SELECT cursor,complete FROM public_history_build",
@@ -662,6 +849,17 @@ impl OperationalHistoryStore {
         .map_err(public_error)?;
         tx.commit().map_err(public_error)
     }
+}
+
+fn document_matches_terms(text: &str, terms: &[&str]) -> bool {
+    let tokens: std::collections::HashSet<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    terms
+        .iter()
+        .all(|term| tokens.contains(&term.to_lowercase()))
 }
 
 fn checkpoint_public_history(connection: &Connection, room: Option<&str>) {

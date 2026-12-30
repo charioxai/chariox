@@ -78,9 +78,6 @@ impl KernelRuntimeState {
                 .prompt_completion_settlement_pending(provider_run_id)
         {
             if let Err(error) = self.flush_provider_history(provider_run_id).await {
-                if matches!(error, DaemonError::StorageFull { .. }) {
-                    return Err(error);
-                }
                 history_flush_failed = true;
                 crate::logging::warn_with_fields(
                     "daemon.provider_output",
@@ -90,6 +87,7 @@ impl KernelRuntimeState {
                         "provider_run_id": provider_run_id,
                         "prompt_completed": prompt_completed,
                         "force": force,
+                        "storage_full": matches!(error, DaemonError::StorageFull { .. }),
                         "error": error.to_string(),
                     }),
                 );

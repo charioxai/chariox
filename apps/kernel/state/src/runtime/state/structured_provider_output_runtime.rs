@@ -922,7 +922,19 @@ impl KernelRuntimeState {
         // change which waited for a background command took effect, whatever the turn does.
         // Every batch of the production pump and of the test wrapper is applied here.
         owned.announce_settings_taken_by_run(session_id, provider_run_id);
-        owned.record_provider_usage(session_id, provider_run_id, &poll_result)?;
+        // Usage accounting is advisory: a failed history write must never abort
+        // output publication or consume `prompt_completed` without settling the turn.
+        if let Err(error) = owned.record_provider_usage(session_id, provider_run_id, &poll_result) {
+            crate::logging::warn_with_fields(
+                "daemon.provider_output",
+                "could not record provider usage in operational history; continuing turn publication",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "provider_run_id": provider_run_id,
+                    "error": error.to_string(),
+                }),
+            );
+        }
         owned
             .provider_store
             .apply_structured_output_metadata(provider_run_id, &poll_result)?;
@@ -1247,9 +1259,6 @@ impl KernelRuntimeState {
             || held_release.is_some()
         {
             if let Err(error) = self.flush_provider_history(provider_run_id).await {
-                if matches!(error, DaemonError::StorageFull { .. }) {
-                    return Err(error);
-                }
                 history_flush_failed = true;
                 crate::logging::warn_with_fields(
                     "daemon.provider_output",
@@ -1259,6 +1268,7 @@ impl KernelRuntimeState {
                         "provider_run_id": provider_run_id,
                         "prompt_id": prompt_metadata.prompt_id,
                         "prompt_completed": prompt_completed,
+                        "storage_full": matches!(error, DaemonError::StorageFull { .. }),
                         "error": error.to_string(),
                     }),
                 );
@@ -1354,15 +1364,13 @@ impl KernelRuntimeState {
         if let Some(message) = terminal_failure {
             if !history_flush_failed {
                 if let Err(error) = self.flush_provider_history(provider_run_id).await {
-                    if matches!(error, DaemonError::StorageFull { .. }) {
-                        return Err(error);
-                    }
                     crate::logging::warn_with_fields(
                         "daemon.provider_output",
                         "could not flush history before ending a failed turn; continuing settlement",
                         serde_json::json!({
                             "session_id": session_id,
                             "provider_run_id": provider_run_id,
+                            "storage_full": matches!(error, DaemonError::StorageFull { .. }),
                             "error": error.to_string(),
                         }),
                     );

@@ -77,27 +77,51 @@ fn a_history_batch_collects_only_ready_writes_and_keeps_its_bound() {
 fn worker_progress_while_commit_is_held(force_blocked_worker: bool) -> bool {
     let scratch = scratch("worker");
     let mut store = OperationalHistoryStore::open(scratch.0.join("history.db")).unwrap();
-    let (sender, receiver) = mpsc::sync_channel::<OperationalHistoryWriteRequest>(16);
+    let (sender, receiver) = mpsc::sync_channel::<OperationalHistoryWriteCommand>(16);
     let (release, stalled) = mpsc::channel::<()>();
     let (entered, committing) = mpsc::channel::<()>();
     let health = Arc::new(OperationalHistoryWriterHealth::default());
     let observed = health.clone();
     let path = store.path.clone();
+    let overlay = Arc::clone(&store.pending_overlay);
     let worker = std::thread::spawn(move || {
-        let mut connection = Connection::open(path).unwrap();
+        let connection = Connection::open(&path).unwrap();
         let first = receiver.recv().unwrap();
         entered.send(()).unwrap();
         stalled.recv().unwrap();
         let projector = Arc::default();
         let revision = Arc::default();
-        commit_operational_history_batch(
-            &mut connection,
-            vec![first],
-            &observed,
-            &projector,
-            &revision,
+        let purging = Arc::default();
+        let has_purging = Arc::new(AtomicBool::new(false));
+        let spool =
+            pending_spool::PendingSpoolWriter::new(path.clone(), VecDeque::new(), 0, overlay);
+        let mut loop_state = OperationalHistoryWriterLoop {
+            connection,
+            db_path: path.clone(),
+            health: Arc::clone(&observed),
+            projector: Arc::clone(&projector),
+            committed_revision: Arc::clone(&revision),
+            purging_sessions: Arc::clone(&purging),
+            has_purging_sessions: Arc::clone(&has_purging),
+            spool,
+            busy_probe: None,
+            storage_full_probe: None,
+            nonblocking_timeout: false,
+        };
+        if let OperationalHistoryWriteCommand::Append(first) = first {
+            loop_state.handle_append_batch(vec![first]);
+        }
+        run_operational_history_writer(
+            loop_state.connection,
+            path,
+            receiver,
+            observed,
+            projector,
+            revision,
+            purging,
+            has_purging,
+            loop_state.spool,
         );
-        run_operational_history_writer(connection, receiver, observed, projector, revision);
     });
     store.writer = Arc::new(OperationalHistoryWriter {
         sender: Mutex::new(Some(sender)),

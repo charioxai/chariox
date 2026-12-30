@@ -339,11 +339,11 @@ fn ensure_operational_history_for_outline(
         Err(error) => return Err(error),
     };
     if entries.is_empty() {
-        operational_history_store.mark_legacy_fallback_disabled(session.id())?;
+        operational_history_store.mark_legacy_fallback_disabled_if_writable(session.id())?;
         return Ok(());
     }
     let imported = operational_history_store.append_missing_legacy_transcripts(&entries)?;
-    operational_history_store.mark_legacy_fallback_disabled(session.id())?;
+    operational_history_store.mark_legacy_fallback_disabled_if_writable(session.id())?;
     if !imported.is_empty() {
         crate::logging::info_with_fields(
             "history.outline",

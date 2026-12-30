@@ -252,6 +252,14 @@ impl KernelRuntimeState {
                 "message or at least one attachment must be provided",
             ));
         }
+        let estimated_history_bytes = (message.len() as u64).saturating_add(512);
+        if let Err(error) = self
+            .owned
+            .operational_history_store
+            .ensure_writable_for_message(estimated_history_bytes)
+        {
+            return Ok(agent_message_failure(error.to_string()));
+        }
         let idempotency_key = args
             .idempotency_key
             .as_deref()
