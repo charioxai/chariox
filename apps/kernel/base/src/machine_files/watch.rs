@@ -63,6 +63,8 @@ struct WatchIndex {
     dir_interests: BTreeSet<PathBuf>,
     /// Traversed symlinks on the way to any requested path: any event here forces Resync.
     links: BTreeSet<PathBuf>,
+    /// True when two distinct non-symlink watched directories share `(dev, ino)` (e.g. bind mount).
+    has_aliased_watched_dir: bool,
 }
 
 #[derive(Default)]
@@ -128,7 +130,13 @@ impl FileWatch {
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             let effect = {
                 let mut guard = callback_index.lock().expect("watch index");
-                classify_event(event, &mut guard)
+                classify_event(&event, &mut guard)
+            };
+            let effect = match effect {
+                EventEffect::Paths(_) if event.as_ref().is_ok_and(event_hits_hard_linked_file) => {
+                    EventEffect::Resync
+                }
+                other => other,
             };
             match effect {
                 EventEffect::Ignore => {}
@@ -272,6 +280,7 @@ impl FileWatch {
                 .map_err(|e| format!("cannot watch {}: {e}", directory.display()))?;
             new_watched.insert(directory, identity);
         }
+        index.has_aliased_watched_dir = has_duplicate_watched_inode(&new_watched, &index.links);
         self.watched = new_watched;
         self.armed = true;
 
@@ -409,7 +418,58 @@ fn add_watched_dirs(index: &WatchIndex, dir: &Path, matched: &mut Vec<String>) -
     false
 }
 
-fn classify_event(event: notify::Result<notify::Event>, index: &mut WatchIndex) -> EventEffect {
+/// True when two distinct non-symlink watched directories share `(dev, ino)` (such as a bind
+/// mount). Linux inotify uses one watch descriptor for both paths, so an event may name only one
+/// of them; every non-ignored event therefore falls back to Resync.
+fn has_duplicate_watched_inode(
+    watched: &BTreeMap<PathBuf, (u64, u64)>,
+    links: &BTreeSet<PathBuf>,
+) -> bool {
+    let mut seen = BTreeSet::new();
+    for (path, &identity) in watched {
+        if links
+            .iter()
+            .any(|link| path == link || path.starts_with(link))
+        {
+            continue;
+        }
+        if !seen.insert(identity) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Runs off-lock after `classify_event` produces `Paths`: if any reported non-directory path has
+/// more than one hard link (`nlink > 1`), another watched folder may display the same inode's
+/// size/date/permissions. A missing path on a content/metadata modification also resyncs in case
+/// the file was replaced before the stat ran.
+fn event_hits_hard_linked_file(event: &notify::Event) -> bool {
+    let missing_is_resync = matches!(
+        event.kind,
+        EventKind::Modify(
+            ModifyKind::Data(_) | ModifyKind::Metadata(_) | ModifyKind::Any | ModifyKind::Other
+        ) | EventKind::Any
+            | EventKind::Other
+    );
+    for path in &event.paths {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if !meta.is_dir() && meta.nlink() > 1 {
+                    return true;
+                }
+            }
+            Err(_) => {
+                if missing_is_resync {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn classify_event(event: &notify::Result<notify::Event>, index: &mut WatchIndex) -> EventEffect {
     let event = match event {
         Ok(event) if matches!(event.kind, EventKind::Access(_)) => return EventEffect::Ignore,
         Ok(event) => event,
@@ -483,6 +543,9 @@ fn classify_event(event: notify::Result<notify::Event>, index: &mut WatchIndex) 
     }
     if matched.is_empty() {
         return EventEffect::Ignore;
+    }
+    if index.has_aliased_watched_dir {
+        return EventEffect::Resync;
     }
     for idx in dirty_dirs {
         index.entries[idx].dirty_epoch = index.entries[idx].dirty_epoch.saturating_add(1);
@@ -1163,7 +1226,7 @@ mod tests {
             notify::event::DataChange::Any,
         )))
         .add_path(dir_b.join("f.txt"));
-        match classify_event(Ok(edit_b), &mut index) {
+        match classify_event(&Ok(edit_b), &mut index) {
             EventEffect::Paths(paths) => {
                 let got: BTreeSet<String> = paths.into_iter().collect();
                 let expected: BTreeSet<String> =
@@ -1215,7 +1278,7 @@ mod tests {
         for kind in [EventKind::Any, EventKind::Other] {
             let event = notify::Event::new(kind).add_path(dir_a.clone());
             assert!(
-                matches!(classify_event(Ok(event), &mut index), EventEffect::Resync),
+                matches!(classify_event(&Ok(event), &mut index), EventEffect::Resync),
                 "EventKind::{kind:?} on watched dir must resync"
             );
         }
@@ -1294,6 +1357,149 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[tokio::test]
+    async fn native_watch_resyncs_when_hard_linked_file_is_rewritten() {
+        let root = std::env::temp_dir().join(format!("files-watch-{}", rand::random::<u64>()));
+        let a = root.join("a");
+        let b = a.join("b");
+        std::fs::create_dir_all(&b).unwrap();
+        let f2 = a.join("f2.txt");
+        let f = b.join("f.txt");
+        std::fs::write(&f2, "v0").unwrap();
+        std::fs::hard_link(&f2, &f).unwrap();
+
+        let mut watch = FileWatch::new(
+            &[
+                root.display().to_string(),
+                a.display().to_string(),
+                b.display().to_string(),
+            ],
+            StateGuard::default(),
+        )
+        .unwrap();
+
+        // Rewriting /a/b/f updates size and mtime of hard-linked /a/f2 -> must Resync so /a refreshes.
+        std::fs::write(&f, "v1-longer-content").unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("hard-linked file rewrite")
+            .unwrap();
+        assert_eq!(
+            batch,
+            FileWatchBatch::Resync,
+            "rewriting a hard-linked file must resync so sibling columns refresh"
+        );
+
+        drop(watch);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_watch_resyncs_when_hard_linked_file_is_chmodded() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("files-watch-{}", rand::random::<u64>()));
+        let a = root.join("a");
+        let b = a.join("b");
+        std::fs::create_dir_all(&b).unwrap();
+        let f2 = a.join("f2.txt");
+        let f = b.join("f.txt");
+        std::fs::write(&f2, "v0").unwrap();
+        std::fs::hard_link(&f2, &f).unwrap();
+
+        let mut watch = FileWatch::new(
+            &[
+                root.display().to_string(),
+                a.display().to_string(),
+                b.display().to_string(),
+            ],
+            StateGuard::default(),
+        )
+        .unwrap();
+
+        // Changing permissions on /a/b/f changes mode of hard-linked /a/f2 -> must Resync so /a refreshes.
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("hard-linked file chmod")
+            .unwrap();
+        assert_eq!(
+            batch,
+            FileWatchBatch::Resync,
+            "chmod on a hard-linked file must resync so sibling columns refresh"
+        );
+
+        drop(watch);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn duplicate_watched_inode_and_missing_modify_path_force_resync() {
+        // Distinct inodes: no aliasing.
+        let mut watched = BTreeMap::new();
+        watched.insert(PathBuf::from("/a"), (1, 100));
+        watched.insert(PathBuf::from("/a/b"), (1, 101));
+        assert!(!has_duplicate_watched_inode(&watched, &BTreeSet::new()));
+
+        // Symlinked path sharing an inode is already covered by Rule (a), not counted as a bind mount.
+        watched.insert(PathBuf::from("/link/sub"), (1, 101));
+        let links: BTreeSet<PathBuf> = [PathBuf::from("/link")].into_iter().collect();
+        assert!(!has_duplicate_watched_inode(&watched, &links));
+
+        // Two distinct non-symlink watched directories sharing (dev, ino) -> bind mount detected.
+        watched.insert(PathBuf::from("/mnt/bind_b"), (1, 101));
+        assert!(has_duplicate_watched_inode(&watched, &links));
+
+        // When has_aliased_watched_dir is true, any non-ignored event forces Resync.
+        let dir_a = PathBuf::from("/a");
+        let mut index = WatchIndex {
+            has_aliased_watched_dir: true,
+            ..WatchIndex::default()
+        };
+        index.entries.push(ResolvedEntry {
+            raw: "/a".into(),
+            abs: dir_a.clone(),
+            target: Some(dir_a.clone()),
+            is_dir: true,
+            via_link: false,
+            contains_symlink: false,
+            scanned_epoch: 0,
+            dirty_epoch: 0,
+        });
+        index.by_interest.insert(dir_a.clone(), vec![0]);
+        index.dir_by_path.insert(dir_a.clone(), vec![0]);
+        index.dir_interests.insert(dir_a.clone());
+        let edit = notify::Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )))
+        .add_path(dir_a.join("f.txt"));
+        assert!(matches!(
+            classify_event(&Ok(edit), &mut index),
+            EventEffect::Resync
+        ));
+
+        // Missing path on Modify(Data)/Modify(Metadata) resyncs, while missing path on Remove/Modify(Name) does not.
+        let gone = PathBuf::from("/nonexistent/hardlink-gone-probe");
+        let mod_data = notify::Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )))
+        .add_path(gone.clone());
+        assert!(event_hits_hard_linked_file(&mod_data));
+        let mod_meta = notify::Event::new(EventKind::Modify(ModifyKind::Metadata(
+            notify::event::MetadataKind::Any,
+        )))
+        .add_path(gone.clone());
+        assert!(event_hits_hard_linked_file(&mod_meta));
+        let remove = notify::Event::new(EventKind::Remove(notify::event::RemoveKind::File))
+            .add_path(gone.clone());
+        assert!(!event_hits_hard_linked_file(&remove));
+        let rename_from = notify::Event::new(EventKind::Modify(ModifyKind::Name(
+            notify::event::RenameMode::From,
+        )))
+        .add_path(gone);
+        assert!(!event_hits_hard_linked_file(&rename_from));
+    }
+
     #[test]
     fn classify_event_preserves_tilde_raw_path_and_forces_resync_on_rescan_or_error() {
         let mut index = WatchIndex::default();
@@ -1316,7 +1522,7 @@ mod tests {
             notify::event::DataChange::Any,
         )))
         .add_path(abs.join("note.txt"));
-        match classify_event(Ok(event), &mut index) {
+        match classify_event(&Ok(event), &mut index) {
             EventEffect::Paths(paths) => assert_eq!(paths, vec!["~/work"]),
             _ => panic!("expected verbatim ~/work path"),
         }
@@ -1325,11 +1531,11 @@ mod tests {
             .add_path(abs.join("note.txt"))
             .set_flag(notify::event::Flag::Rescan);
         assert!(matches!(
-            classify_event(Ok(rescan), &mut index),
+            classify_event(&Ok(rescan), &mut index),
             EventEffect::Resync
         ));
         assert!(matches!(
-            classify_event(Err(notify::Error::generic("overflow")), &mut index),
+            classify_event(&Err(notify::Error::generic("overflow")), &mut index),
             EventEffect::Resync
         ));
     }
