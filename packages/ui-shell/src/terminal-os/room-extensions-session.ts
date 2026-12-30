@@ -8,7 +8,6 @@ import {
   createStore,
   getPublicSnapshotRequest,
   grantAgentExtensionRequest,
-  isKernelAwayMessage,
   listConnectorsRequest,
   listCredentialsRequest,
   listEnvironmentsRequest,
@@ -29,6 +28,7 @@ import { defaultEnvironmentForScript, extensionAgentFromGrantResponse, extension
 import { roomScopesFromResponse, type ScopeAgent } from "./programs/room-scope.js"
 import { plainFailureText } from "@chariox/terminal-domain"
 import { reportUiError } from "./ui-error.js"
+import { isOfflineReadError } from "./data/offline-read-error.js"
 import { watchWindowPointerRelease } from "./data/pointer-reorder-hold.js"
 
 /** The groups the prototype's Node-extensions panel draws; skills are used through `$` in the prompt. */
@@ -85,13 +85,9 @@ const failure = (error: unknown, fallback: string) => { reportUiError("room-exte
 const loadFailure = (error: unknown) => failure(error, "The extensions could not be loaded. Try again.")
 const changeFailure = (error: unknown) => failure(error, "The extensions could not be changed. Try again.")
 const grantKey = (grant: Pick<AgentExtensionGrant, "kind" | "name">) => `${grant.kind}:${grant.name}`
-function isOfflineLoadError(error: unknown): boolean {
-  const msg = error instanceof Error ? error.message : String(error)
-  return isKernelAwayMessage(msg) || /\b(offline|disconnected|unreachable|not connected|connection (closed|lost|reset))\b/i.test(msg)
-}
 function revokeAlreadyGone(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error)
-  return /\b(not found|already revoked|does not exist|no such|missing)\b/i.test(msg)
+  return /\b((grant|extension|agent|session)[_\s]+(was\s+)?(not found|already revoked|does not exist|no longer exists)|no such (grant|extension|agent|session)|already revoked)\b/i.test(msg)
 }
 function sameRows(a: readonly ExtensionRow[], b: readonly ExtensionRow[]): boolean {
   if (a === b) return true
@@ -127,12 +123,13 @@ export interface RememberedExtensions {
   read(agentId: string): RoomExtensions | null
   readAny?(): { readonly agentId: string; readonly extensions: RoomExtensions } | null
   save(agentId: string, extensions: RoomExtensions): void
+  forget?(agentId: string): void
 }
 
 /** `changed` runs when the kernel has accepted at least one grant or revoke. */
 export function startRoomExtensions(link: KernelLink, roomId: string, preferredAgentId: string | null, changed: () => void, fixedAgent = false, remembered?: RememberedExtensions): RoomExtensionsSession {
   const exactBefore = preferredAgentId === null ? null : remembered?.read(preferredAgentId) ?? null
-  const anyBefore = !exactBefore && !fixedAgent ? remembered?.readAny?.() ?? null : null
+  const anyBefore = preferredAgentId === null && !fixedAgent ? remembered?.readAny?.() ?? null : null
   const before = exactBefore ?? anyBefore?.extensions ?? null
   const seededAgentId = exactBefore ? preferredAgentId : anyBefore?.agentId ?? null
   const state = createStore<RoomExtensionsState>({
@@ -215,12 +212,14 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
       }
     } catch (error) {
       if (closed || mine !== generation) return
-      if (state.get().listed && (isOfflineLoadError(error) || (typeof link.status === "function" && link.status().state !== "ready"))) {
+      if (state.get().listed && isOfflineReadError(error)) {
         set({ phase: "ready", stale: true, reason: "" })
         if (announced !== readyAnnouncements) void load()
         return
       }
-      set({ phase: "failed", stale: false, reason: loadFailure(error) })
+      const targetId = state.get().agentId ?? preferredAgentId
+      if (targetId) remembered?.forget?.(targetId)
+      set({ phase: "failed", stale: false, rows: [], listed: false, reason: loadFailure(error) })
       if (announced !== readyAnnouncements) void load()
     }
   }
@@ -250,12 +249,14 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
       else set({ phase: "ready", stale: false, rows: [], listed: true, applied: [], draft: [] })
     } catch (error) {
       if (closed || mine !== loadGeneration) return
-      if (state.get().listed && (isOfflineLoadError(error) || (typeof link.status === "function" && link.status().state !== "ready"))) {
+      if (state.get().listed && isOfflineReadError(error)) {
         set({ phase: "ready", stale: true, reason: "" })
         if (announced !== readyAnnouncements) void load()
         return
       }
-      set({ phase: "failed", stale: false, reason: loadFailure(error) })
+      const targetId = state.get().agentId ?? preferredAgentId
+      if (targetId) remembered?.forget?.(targetId)
+      set({ phase: "failed", stale: false, rows: [], listed: false, reason: loadFailure(error) })
       if (announced !== readyAnnouncements) void load()
     }
   }

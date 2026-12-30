@@ -31,10 +31,14 @@ function failureBucketForStore(store: DataStore): LiveFailureStoreBucket {
     bucket = { epoch: 0, retired: false, byNavigator: new WeakMap(), retireListeners: new Set(), settleListeners: new Set() }
     failureStoreBuckets.set(store, bucket)
     store.onRetired(() => {
+      const signedOut = typeof store.principal === "function" ? store.principal() === null : true
       bucket!.epoch += 1
-      bucket!.retired = true
+      bucket!.retired = signedOut
       bucket!.byNavigator = new WeakMap()
       for (const onRetire of [...bucket!.retireListeners]) onRetire()
+      if (!signedOut) {
+        for (const onSettle of [...bucket!.settleListeners]) onSettle()
+      }
     })
     store.onSettledAfterRetirement(() => {
       bucket!.retired = false

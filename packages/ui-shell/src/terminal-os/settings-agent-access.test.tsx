@@ -158,7 +158,13 @@ test("warm-cache slice 4: SettingsAgentAccess paints warm grants on frame 1, hol
   await act(async () => { store.put(deviceLockResource, k1, undefined, lockOf(false)) })
   assert.deepEqual(grantIds(), ["g-1", "g-3"])
 
-  // 7. Condition 1c: sign-out/purge clears cached grants synchronously!
+  // 7. Direct principal switch (user-a -> user-b) clears A's grants and reloads B's grants without getting stuck retired!
+  stallList = false
+  await act(async () => { await store.settlePrincipal("user-b") })
+  await flush()
+  assert.deepEqual(grantIds(), ["g-1", "g-2"], "direct principal switch resumes grant reads for replacement principal")
+
+  // 8. Condition 1c: sign-out/purge clears cached grants synchronously!
   await act(async () => { await store.purge() })
   assert.deepEqual(grantIds(), [], "sign-out/purge clears cached grants synchronously")
 })

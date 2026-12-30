@@ -111,7 +111,23 @@ test("warm-cache slice 3: useSpeechStatus warms on reopen, isolates sign-out/loc
   // 6. Condition 1c: sign-out/purge + principal switch clears cache synchronously!
   await act(async () => { await store.purge() })
   assert.equal(current().status, null, "sign-out/purge clears cached speech status synchronously")
+  stall = false
   await act(async () => { await store.settlePrincipal("user-b") })
+  await flush()
+  assert.equal(current().status?.service, "local", "after sign-out + settlePrincipal, reads resume for user-b")
+
+  // 7. Direct principal switch (user-b -> user-c without intermediate sign-out/purge):
+  // clears user-b's cached value immediately AND allows reads to resume for user-c without staying stuck retired!
+  payloads[k1] = { service: "whisper", model: { state: "ready" } }
+  stall = true
+  await act(async () => { await store.settlePrincipal("user-c") })
+  assert.equal(current().status, null, "direct principal switch clears previous principal's speech status immediately")
+  stall = false
+  await act(async () => { current().refresh() })
+  await flush()
+  assert.equal(current().status?.service, "whisper", "direct principal switch resumes speech reads for replacement principal")
+  stall = true
+  await act(async () => { await store.settlePrincipal("user-d") })
   await act(async () => root.render(<DataProvider store={store}><div /></DataProvider>))
   await act(async () => root.render(<DataProvider store={store}><Probe id={k1} /></DataProvider>))
   assert.equal(current().status, null, "new person on same source never inherits previous person's speech status")

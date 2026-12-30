@@ -87,10 +87,16 @@ export function useCallAgentSettings(
   const providerRegistry = useProviderRegistry()
   const store = useOptionalDataStore()
   const [retired, setRetired] = useState(false)
+  const [retireEpoch, setRetireEpoch] = useState(0)
   useEffect(() => {
     setRetired(false)
     if (!store) return
-    const stopRetired = store.onRetired(() => setRetired(true))
+    const stopRetired = store.onRetired(() => {
+      const signedOut = typeof store.principal === "function" ? store.principal() === null : true
+      setRetired(signedOut)
+      setRetireEpoch(n => n + 1)
+      setFallback({ kernel: activeKernelRef.current, status: null, loaded: false })
+    })
     const stopSettled = store.onSettledAfterRetirement(() => setRetired(false))
     return () => { stopRetired(); stopSettled() }
   }, [store])
@@ -132,7 +138,7 @@ export function useCallAgentSettings(
       if (store) store.put(phoneStatusResource, kernelId, undefined, next)
       setFallback({ kernel: kernelId, status: next, loaded: true })
     })
-  }, [navigator, kernelId, store, retired])
+  }, [navigator, kernelId, store, retired, retireEpoch])
 
   const catalog = launch?.catalog?.catalog ?? null
   const accounts = launch?.catalog?.accounts ?? null

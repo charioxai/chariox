@@ -18,6 +18,7 @@ import {
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { pollWhileVisible } from "../visible-poll.js"
 import { useOptionalDataStore } from "./data-context.js"
+import { isOfflineReadError } from "./offline-read-error.js"
 import { watchWindowPointerRelease } from "./pointer-reorder-hold.js"
 import { useKeyedAction } from "./use-action.js"
 
@@ -52,7 +53,7 @@ function sameSites(a: readonly BrowserSignedInSite[], b: readonly BrowserSignedI
 
 function alreadySignedOutError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error)
-  return /\b(not found|already signed out|not signed in|no such|missing)\b/i.test(message)
+  return /\b((site|origin|domain|signed-in site|session cookie)[_\s]+(was\s+)?(not found|does not exist|no longer exists)|already signed out|not signed in|no saved (data|session|cookies) for)\b/i.test(message)
 }
 
 interface HostSitesCache {
@@ -83,10 +84,14 @@ function bucketForStore(store: DataStore): SitesStoreBucket {
     bucket = { epoch: 0, retired: false, byHost: new WeakMap(), retireListeners: new Set(), settleListeners: new Set() }
     storeBuckets.set(store, bucket)
     store.onRetired(() => {
+      const signedOut = typeof store.principal === "function" ? store.principal() === null : true
       bucket!.epoch += 1
-      bucket!.retired = true
+      bucket!.retired = signedOut
       bucket!.byHost = new WeakMap()
       for (const onRetire of [...bucket!.retireListeners]) onRetire()
+      if (!signedOut) {
+        for (const onSettle of [...bucket!.settleListeners]) onSettle()
+      }
     })
     store.onSettledAfterRetirement(() => {
       bucket!.retired = false
@@ -142,6 +147,7 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
   const [byKernel, setByKernel] = useState<ReadonlyMap<KernelId, BrowserSitesState>>(() => seedFromHostCache(store, host, kernelIds))
   const [signingOut, setSigningOut] = useState<ReadonlySet<string>>(new Set())
   const [retired, setRetired] = useState(() => isRetiredStore(store))
+  const [retireEpoch, setRetireEpoch] = useState(() => epochFor(store))
   const [storeVersion, setStoreVersion] = useState(0)
   const idsKey = kernelIds.join("\0")
 
@@ -163,7 +169,8 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
     if (!store) return
     const bucket = bucketForStore(store)
     const onRetire = () => {
-      setRetired(true)
+      setRetired(isRetiredStore(store))
+      setRetireEpoch(epochFor(store))
       requestedIdsRef.current.clear()
       pendingUpdatesRef.current.clear()
       setByKernel(new Map())
@@ -284,15 +291,22 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
       publishKnownState(store, startEpoch, host, id, next)
       if (isCurrent()) updateKernelState(id, () => next, Boolean(shared))
       return { answered: true, status: parsed.state }
-    } catch {
+    } catch (error) {
       if (!isCurrent()) return { answered: false }
-      // Keep last-known site rows when offline/refresh fails, explicitly marked stale; only show error when nothing was loaded yet.
-      updateKernelState(id, previous => (hasKnownSites(previous) ? { ...previous!, stale: true } : { status: "error", sites: [] }))
+      // Only keep last-known site rows when the machine cannot be reached; an explicit refusal clears the cache and shows the error.
+      if (isOfflineReadError(error)) {
+        updateKernelState(id, previous => (hasKnownSites(previous) ? { ...previous!, stale: true } : { status: "error", sites: [] }))
+      } else {
+        cache.byKernel.delete(id)
+        const errorState: BrowserSitesState = { status: "error", sites: [], stale: false }
+        for (const listener of cache.listeners) listener(id, errorState)
+        commitKernelState(id, () => errorState)
+      }
       return { answered: false }
     } finally {
       await link?.close().catch(() => {})
     }
-  }, [store, host, publishKnownState, updateKernelState])
+  }, [store, host, publishKnownState, updateKernelState, commitKernelState])
 
   useEffect(() => {
     const nextIds = idsKey ? (idsKey.split("\0") as KernelId[]) : []
@@ -339,7 +353,7 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
         void loadOne(id)
       }
     }
-  }, [store, host, retired, idsKey, loadOne])
+  }, [store, host, retired, retireEpoch, idsKey, loadOne])
 
   // The machine does not tell when its Browser starts or stops: ask again while the person looks at the page.
   useEffect(() => {
@@ -349,7 +363,7 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
       const answered = await Promise.all(ids.map(id => loadOne(id, navigator)))
       if (!answered.some(entry => entry.answered)) throw Error("no machine answered")
     }, { intervalMs: 5000, immediate: false })
-  }, [host, idsKey, retired, loadOne, navigator])
+  }, [host, idsKey, retired, retireEpoch, loadOne, navigator])
 
   const markSigningOut = (key: string, active: boolean) => setSigningOut(previous => {
     const next = new Set(previous)

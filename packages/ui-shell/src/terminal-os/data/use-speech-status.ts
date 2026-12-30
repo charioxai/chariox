@@ -5,6 +5,7 @@ import { deviceLockResource, type DataStore, type KernelId } from "@chariox/term
 import { reportUiError } from "../ui-error.js"
 import { pollDone, pollWhileVisible } from "../visible-poll.js"
 import { useOptionalDataStore } from "./data-context.js"
+import { isOfflineReadError } from "./offline-read-error.js"
 import { useOptionalResource } from "./use-resource.js"
 
 interface SpeechCacheEntry {
@@ -35,10 +36,14 @@ function bucketForStore(store: DataStore): SpeechStoreBucket {
     bucket = { epoch: 0, retired: false, byOwner: new WeakMap(), retireListeners: new Set(), settleListeners: new Set() }
     storeBuckets.set(store, bucket)
     store.onRetired(() => {
+      const signedOut = typeof store.principal === "function" ? store.principal() === null : true
       bucket!.epoch += 1
-      bucket!.retired = true
+      bucket!.retired = signedOut
       bucket!.byOwner = new WeakMap()
       for (const onRetire of [...bucket!.retireListeners]) onRetire()
+      if (!signedOut) {
+        for (const onSettle of [...bucket!.settleListeners]) onSettle()
+      }
     })
     store.onSettledAfterRetirement(() => {
       bucket!.retired = false
@@ -101,6 +106,7 @@ export function useSpeechStatus<T extends { readonly model?: { readonly state: s
   const cacheKey = cacheKeySuffix ? `${operation}:${cacheKeySuffix}:${kernelId}` : `${operation}:${kernelId}`
   const activeEpoch = epochFor(store)
   const [retired, setRetired] = useState(() => isRetiredStore(store))
+  const [retireEpoch, setRetireEpoch] = useState(() => epochFor(store))
   const lockView = useOptionalResource(deviceLockResource, kernelId, undefined)
   const deviceLocked = lockView.state === "data" && lockView.data.enforced_for_client && (lockView.data.locked || lockView.data.chariox_locked)
   const hideData = retired || deviceLocked
@@ -186,9 +192,11 @@ export function useSpeechStatus<T extends { readonly model?: { readonly state: s
     const bucket = store ? bucketForStore(store) : null
     const onRetire = () => {
       ++localGeneration.current
-      setRetired(true)
+      const nextEpoch = epochFor(store)
+      setRetired(isRetiredStore(store))
+      setRetireEpoch(nextEpoch)
       setUnreadable(false)
-      setState({ store, epoch: epochFor(store), owner, key: cacheKey, value: null })
+      setState({ store, epoch: nextEpoch, owner, key: cacheKey, value: null })
     }
     const onSettle = () => {
       setRetired(false)
@@ -222,12 +230,16 @@ export function useSpeechStatus<T extends { readonly model?: { readonly state: s
       } catch (error) {
         if (currentLocal !== localGeneration.current || epochFor(store) !== startEpoch || isRetiredStore(store)) return pollDone
         reportUiError(operation, error)
+        if (!isOfflineReadError(error)) {
+          // An explicit refusal from the machine clears any stale remembered status instead of showing it as "Offline".
+          commitStatus(null, false, startEpoch)
+        }
         setUnreadable(true)
         throw error
       }
     }, { get intervalMs() { return intervalMs } })
     return () => { ++localGeneration.current; stop() }
-  }, [source, store, owner, cacheKey, kernelId, operation, revision, retired, commitStatus])
+  }, [source, store, owner, cacheKey, kernelId, operation, revision, retired, retireEpoch, commitStatus])
 
   // Invalidate outstanding reads synchronously, before React paints a choice.
   const pause = useCallback(() => {

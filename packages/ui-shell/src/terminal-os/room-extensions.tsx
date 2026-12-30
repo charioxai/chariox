@@ -19,9 +19,14 @@ import { useOptionalResource } from "./data/use-resource.js"
 export const RoomExtensions = memo(function RoomExtensions({ navigator, kernelId, roomId, agentId, fixedAgent = false, onChanged }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly agentId: string | null; readonly fixedAgent?: boolean; /** The kernel accepted a grant or revoke: the agents' audit has a new entry. */ readonly onChanged: () => void }) {
   const store = useDataStore()
   const [retired, setRetired] = useState(false)
+  const [retireEpoch, setRetireEpoch] = useState(0)
   useEffect(() => {
     setRetired(false)
-    const stopRetired = store.onRetired(() => setRetired(true))
+    const stopRetired = store.onRetired(() => {
+      const signedOut = typeof store.principal === "function" ? store.principal() === null : true
+      setRetired(signedOut)
+      setRetireEpoch(n => n + 1)
+    })
     const stopSettled = store.onSettledAfterRetirement(() => setRetired(false))
     return () => { stopRetired(); stopSettled() }
   }, [store])
@@ -56,10 +61,11 @@ export const RoomExtensions = memo(function RoomExtensions({ navigator, kernelId
         return null
       },
       save: (agent, extensions) => store.put(roomExtensionsResource, kernelId, { roomId, agentId: agent }, extensions),
+      forget: agent => store.forget(roomExtensionsResource, kernelId, { roomId, agentId: agent }),
     })
     setSession(started)
     return () => { started.close(); void link.close() }
-  }, [navigator, store, kernelId, roomId, fixedAgent, fixedId, retired])
+  }, [navigator, store, kernelId, roomId, fixedAgent, fixedId, retired, retireEpoch])
   if (retired || deviceLocked) return null
   return session ? <Panel session={session} fixedAgent={fixedAgent} /> : null
 })

@@ -17,6 +17,7 @@ import { reportBackgroundReadError } from "../ui-error.js"
 import { pollWhileVisible } from "../visible-poll.js"
 import { useKeyedAction } from "./use-action.js"
 import { useDataStore } from "./data-context.js"
+import { isExplicitRefusalError, isOfflineReadError } from "./offline-read-error.js"
 import { useHolders } from "./use-resource.js"
 import { watchWindowPointerRelease } from "./pointer-reorder-hold.js"
 
@@ -34,9 +35,10 @@ const DEFAULT_POLL_MS = 5_000
 const PASSKEY_FEED_RETRY_MS = 400
 const MAX_PASSKEY_FEED_RETRIES = 5
 
-function grantAlreadyGone(error: unknown): boolean {
+function grantAlreadyGone(error: unknown, grantId: string | null): boolean {
+  if (grantId === null) return false
   const message = error instanceof Error ? error.message : String(error)
-  return /\b(not found|already revoked|already ended|expired|no such|missing)\b/i.test(message)
+  return /\b(grant[_\s]+(was\s+)?(not found|already revoked|already ended|does not exist|no longer exists)|no such grant|unknown grant|already revoked|already ended)\b/i.test(message)
 }
 
 /**
@@ -51,6 +53,7 @@ export function useAgentAccess(
   const store = useDataStore()
   const holders = useHolders(kernelAccessGrantsResource)
   const [revokeFailure, setRevokeFailure] = useState<string | null>(null)
+  const [readFailure, setReadFailure] = useState<string | null>(null)
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set())
   const [failedKernels, setFailedKernels] = useState<ReadonlySet<KernelId>>(() => new Set())
   const [retired, setRetired] = useState(false)
@@ -67,14 +70,21 @@ export function useAgentAccess(
     return () => { mounted.current = false }
   }, [])
 
+  const [retireEpoch, setRetireEpoch] = useState(0)
   useEffect(() => {
     setRetired(false)
     const stopRetired = store.onRetired(() => {
-      setRetired(true)
+      const signedOut = typeof store.principal === "function" ? store.principal() === null : true
+      for (const id of [...readEpoch.current.keys()]) {
+        readEpoch.current.set(id, (readEpoch.current.get(id) ?? 0) + 1)
+      }
+      setRetired(signedOut)
+      setRetireEpoch(n => n + 1)
       frozenGrantsRef.current = null
       setHoldingReorder(false)
       setFailedKernels(new Set())
       setRevokeFailure(null)
+      setReadFailure(null)
     })
     const stopSettled = store.onSettledAfterRetirement(() => setRetired(false))
     const stopSub = store.subscribe(() => setStoreVersion(n => n + 1))
@@ -112,6 +122,7 @@ export function useAgentAccess(
           if (live && readEpoch.current.get(kernel.id) === epoch) {
             store.put(kernelAccessGrantsResource, kernel.id, undefined, listed)
             if (mounted.current) {
+              setReadFailure(null)
               setFailedKernels(prev => {
                 if (!prev.has(kernel.id)) return prev
                 const next = new Set(prev)
@@ -122,13 +133,29 @@ export function useAgentAccess(
           }
         } catch (error) {
           if (isKernelAccessPendingError(error)) waitingForFeed = true
-          else if (live && mounted.current) {
-            setFailedKernels(prev => {
-              if (prev.has(kernel.id)) return prev
-              const next = new Set(prev)
-              next.add(kernel.id)
-              return next
-            })
+          else if (live && readEpoch.current.get(kernel.id) === epoch) {
+            if (isExplicitRefusalError(error)) {
+              // Explicit refusal from the machine: drop any cached grants and surface the error instead of showing stale data as offline.
+              store.forget(kernelAccessGrantsResource, kernel.id, undefined)
+              if (mounted.current) {
+                setFailedKernels(prev => {
+                  if (!prev.has(kernel.id)) return prev
+                  const next = new Set(prev)
+                  next.delete(kernel.id)
+                  return next
+                })
+                setReadFailure("Could not load external agent access.")
+              }
+            } else if (isOfflineReadError(error)) {
+              if (mounted.current) {
+                setFailedKernels(prev => {
+                  if (prev.has(kernel.id)) return prev
+                  const next = new Set(prev)
+                  next.add(kernel.id)
+                  return next
+                })
+              }
+            }
           }
           reportBackgroundReadError("agent-access.read", error)
         }
@@ -144,7 +171,7 @@ export function useAgentAccess(
     }
     void refreshAll()
     return () => { live = false; clearRetry() }
-  }, [service, store, eligibleIds, pollMs, retired])
+  }, [service, store, eligibleIds, pollMs, retired, retireEpoch])
 
   const revokeAction = useKeyedAction(
     "agent-access.revoke",
@@ -159,8 +186,8 @@ export function useAgentAccess(
         try {
           await service.revoke(kernelId, grantId)
         } catch (error) {
-          // If the grant already expired or was revoked elsewhere, evict it quietly with no error banner.
-          if (grantAlreadyGone(error)) {
+          // If the grant was already revoked elsewhere, evict it quietly with no error banner.
+          if (grantAlreadyGone(error, grantId)) {
             const epoch = bumpEpoch(kernelId)
             const current = store.view(kernelAccessGrantsResource, kernelId, undefined)
             if (readEpoch.current.get(kernelId) === epoch && current.state === "data") {
@@ -270,6 +297,7 @@ export function useAgentAccess(
     showKernelName: representedKernels.size > 1,
     grants,
     busyKeys,
+    readFailure: retired ? null : readFailure,
     revokeFailure,
     holdReorder,
     revoke,

@@ -178,6 +178,20 @@ test("warm-cache slice 2: useBrowserSignedInSites renders cached sites on frame 
   await act(async () => root.render(<DataProvider store={store}><div /></DataProvider>))
   await act(async () => root.render(<DataProvider store={store}><Probe activeHost={host} ids={[k1]} /></DataProvider>))
   assert.notEqual(latest!.byKernel.get(k1)?.status, "ready", "Account B must not inherit Account A's cached signed-in sites on same host")
+  stallReads = false
+  sites = [{ site: "user-b.example", cookie_count: 1 }]
+  await act(async () => { await latest!.refresh(k1) })
+  assert.deepEqual(latest!.byKernel.get(k1)?.sites.map(s => s.site), ["user-b.example"])
+
+  // 10. Direct principal switch (user-b -> user-c without intermediate sign-out): clears user-b immediately AND resumes reads for user-c!
+  sites = [{ site: "user-c.example", cookie_count: 1 }]
+  stallReads = true
+  await act(async () => { await store.settlePrincipal("user-c") })
+  assert.notEqual(latest!.byKernel.get(k1)?.status, "ready", "direct principal switch clears previous principal's sites immediately")
+  assert.deepEqual(latest!.byKernel.get(k1)?.sites ?? [], [], "direct principal switch leaves zero previous-principal sites")
+  stallReads = false
+  await act(async () => { await latest!.refresh(k1) })
+  assert.deepEqual(latest!.byKernel.get(k1)?.sites.map(s => s.site), ["user-c.example"], "direct principal switch resumes reads for replacement principal")
 })
 
 test("warm-cache slice 2: useCallAgentSettings seeds from DataStore on frame 1, writes saves back, and isolates lock/sign-out/machine switch", async t => {
@@ -269,7 +283,14 @@ test("warm-cache slice 2: useCallAgentSettings seeds from DataStore on frame 1, 
   await act(async () => { store.put(deviceLockResource, k1, undefined, lockOf(false)) })
   assert.equal(current().callAgent?.provider, "claude")
 
-  // 5. Sign-out/purge clears call agent synchronously.
+  // 5. Direct principal switch (user-a -> user-b without intermediate sign-out) clears A and resumes watch for B!
+  emitInitial = true
+  await act(async () => { await store.settlePrincipal("user-b") })
+  await flush()
+  assert.equal(current().loaded, true, "direct principal switch resumes watchKernelResource for user-b")
+  assert.equal(current().callAgent?.provider, "codex")
+
+  // 6. Sign-out/purge clears call agent synchronously.
   await act(async () => { await store.purge() })
   assert.equal(current().loaded, false, "sign-out/purge clears cached call agent synchronously")
   assert.equal(current().callAgent, null)

@@ -30,17 +30,28 @@ function sameArchivedRooms(a: readonly ArchivedRoom[] | undefined, b: readonly A
 }
 
 function alreadyGoneReason(reason: string): boolean {
-  return /\b(not found|already (restored|active|deleted)|no such|missing)\b/i.test(reason)
+  return /\b((archived\s+)?(room|session)[_\s]+(was\s+)?(not found|already (restored|active|deleted)|does not exist|no longer exists)|no such (room|session)|already (restored|active|deleted))\b/i.test(reason)
 }
 
 /** Settings reads the feed as it opens, so the section has its rows when chosen. The rows in kernel order, each kernel's in the order its feed keeps; a Room being restored leaves at once and comes back if the kernel refuses. */
 export function useArchivedRooms(navigator: Navigator, kernels: readonly OutlineKernel[]) {
   const dataStore = useOptionalDataStore()
   const [retireEpoch, setRetireEpoch] = useState(0)
+  const retireEpochRef = useRef(0)
   const [storeVersion, setStoreVersion] = useState(0)
+  const pointerHoldingRef = useRef(false)
+  const pendingUpdatesRef = useRef<Map<KernelId, readonly ArchivedRoom[]>>(new Map())
+  const stopPointerHoldRef = useRef<(() => void) | null>(null)
   useEffect(() => {
     if (!dataStore) return
-    const stopRetire = dataStore.onRetired(() => setRetireEpoch(n => n + 1))
+    const stopRetire = dataStore.onRetired(() => {
+      pendingUpdatesRef.current.clear()
+      pointerHoldingRef.current = false
+      stopPointerHoldRef.current?.()
+      stopPointerHoldRef.current = null
+      retireEpochRef.current += 1
+      setRetireEpoch(retireEpochRef.current)
+    })
     const stopSub = dataStore.subscribe(() => setStoreVersion(n => n + 1))
     return () => { stopRetire(); stopSub() }
   }, [dataStore])
@@ -62,11 +73,10 @@ export function useArchivedRooms(navigator: Navigator, kernels: readonly Outline
   const byKernelRef = useRef<ReadonlyMap<KernelId, readonly ArchivedRoom[]>>(byKernelScoped.map)
   byKernelRef.current = byKernelScoped.epoch === retireEpoch ? byKernelScoped.map : new Map()
 
-  const pointerHoldingRef = useRef(false)
-  const pendingUpdatesRef = useRef<Map<KernelId, readonly ArchivedRoom[]>>(new Map())
-
   const commitKernelRooms = useCallback((kernelId: KernelId, rooms: readonly ArchivedRoom[], epoch: number) => {
+    if (epoch !== retireEpochRef.current) return
     if (dataStore) {
+      if (typeof dataStore.principal === "function" && dataStore.principal() === null) return
       const existing = dataStore.view(archivedRoomsResource, kernelId, undefined)
       if (existing.state !== "data" || !sameArchivedRooms(existing.data, rooms)) {
         dataStore.put(archivedRoomsResource, kernelId, undefined, rooms)
@@ -79,7 +89,6 @@ export function useArchivedRooms(navigator: Navigator, kernels: readonly Outline
     })
   }, [dataStore])
 
-  const stopPointerHoldRef = useRef<(() => void) | null>(null)
   useEffect(() => () => { stopPointerHoldRef.current?.(); stopPointerHoldRef.current = null }, [])
 
   const holdReorder = useCallback((holding: boolean) => {
@@ -145,8 +154,7 @@ export function useArchivedRooms(navigator: Navigator, kernels: readonly Outline
       if (lock.state === "data" && lock.data.enforced_for_client && (lock.data.locked || lock.data.chariox_locked)) return undefined
       if (pointerHoldingRef.current && byKernel.has(kernelId)) return byKernel.get(kernelId)
       const live = dataStore.view(archivedRoomsResource, kernelId, undefined)
-      if (live.state === "data") return live.data
-      return byKernel.get(kernelId)
+      return live.state === "data" ? live.data : undefined
     }
     return byKernel.get(kernelId)
   }

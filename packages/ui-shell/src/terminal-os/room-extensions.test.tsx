@@ -348,3 +348,86 @@ test("warm-cache slice 5 (Room Extensions): warm reopen (even with agentId=null)
   await act(async () => { await store.purge() })
   assert.deepEqual(labels(), [], "sign-out/purge clears cached extensions synchronously")
 })
+
+test("warm-cache slice 5: explicit uncached agent B is never replaced by cached agent A, and Apply targets B", async t => {
+  const store = createDataStore({ principal: "user-a", persistence: null })
+  const appliedTargets: string[] = []
+  const navigator = {
+    kernels: {
+      get: () => ({ order: [kernelId], byId: { [kernelId]: { link: { state: "ready" } } } }),
+      subscribe: () => () => {},
+    },
+    openViewLink() {
+      return {
+        status: () => ({ state: "ready", protocol: 1138 }),
+        onStatus: () => () => {},
+        close: () => Promise.resolve(),
+        send(req: Record<string, unknown>) {
+          const name = Object.keys(req)[0] ?? ""
+          if (name === "GetRoomListSnapshot") {
+            return Promise.resolve({
+              RoomListSnapshot: {
+                snapshot: {
+                  schema_version: 14, inventory_version: "v", structural_version: "s", activity_revision: "a",
+                  sessions: [{
+                    id: "room-1", status: "Active", directory: "/work",
+                    agents: [
+                      { id: "a1", alias: "Agent A", extension_grants: [{ kind: "mcp", name: "search" }] },
+                      { id: "b1", alias: "Agent B", extension_grants: [] },
+                    ],
+                  }],
+                },
+              },
+            })
+          }
+          if (name === "ListMcpServers") return Promise.resolve({ McpServersListed: { mcps: [{ name: "search", description: "Web search" }] } })
+          if (name === "ListScripts") return Promise.resolve({ ScriptsListed: { scripts: [] } })
+          if (name === "ListConnectors") return Promise.resolve({ ConnectorsListed: { connectors: [] } })
+          if (name === "ListEnvironments") return Promise.resolve({ EnvironmentsListed: { environments: [] } })
+          if (name === "ListCredentials") return Promise.resolve({ CredentialsListed: { credentials: [] } })
+          if (name === "GrantAgentExtension") {
+            const cmd = req.GrantAgentExtension as { readonly agent_ref: string }
+            appliedTargets.push(cmd.agent_ref)
+            return Promise.resolve({
+              AgentExtensionGranted: {
+                agent: { id: "b1", alias: "Agent B", extension_grants: [{ kind: "mcp", name: "search" }] },
+              },
+            })
+          }
+          return Promise.resolve({})
+        },
+      }
+    },
+  } as unknown as Navigator
+
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  t.after(async () => { store.close(); await act(async () => root.unmount()); host.remove() })
+
+  // 1. Open Extensions for agent A (populates cache for a1).
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <RoomExtensions navigator={navigator} kernelId={kernelId} roomId="room-1" agentId="a1" onChanged={() => {}} />
+    </DataProvider>,
+  ))
+  await flush()
+  await flush()
+  assert.equal(host.querySelector<HTMLInputElement>("[data-extension-toggle='mcp:search']")?.checked, true)
+
+  // 2. Unmount and reopen explicitly for uncached agent B -> must target b1 (not cached a1) and Apply grants to b1!
+  await act(async () => root.render(<DataProvider store={store}><div /></DataProvider>))
+  await act(async () => root.render(
+    <DataProvider store={store}>
+      <RoomExtensions navigator={navigator} kernelId={kernelId} roomId="room-1" agentId="b1" onChanged={() => {}} />
+    </DataProvider>,
+  ))
+  await flush()
+  await flush()
+  const box = host.querySelector<HTMLInputElement>("[data-extension-toggle='mcp:search']")!
+  assert.equal(box.checked, false, "explicit uncached agent B starts with B's own grants, not A's cached grants")
+  await act(async () => { box.click() })
+  const applyBtn = host.querySelector<HTMLButtonElement>("[data-extension-apply]")!
+  await act(async () => { applyBtn.click() })
+  await flush()
+  assert.deepEqual(appliedTargets, ["b1"], "Apply must target explicitly requested agent B")
+})
