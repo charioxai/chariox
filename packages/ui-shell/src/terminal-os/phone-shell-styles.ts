@@ -259,6 +259,11 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell.variant-a[data-phone-window="true"] > .agents-panel-host > .agents-panel[data-phone-start-panel] { top: env(safe-area-inset-top); }
   .terminal-os .shell .window-layer { --desktop-tile-gap: 0px; }
   .terminal-os .shell .window-frame { min-width: 0; min-height: 0; border: 0; border-radius: 0; }
+  .terminal-os .agent-work-item[data-work-choice="true"] { grid-template-columns: auto minmax(0, 1fr); row-gap: var(--size-4); }
+  .terminal-os .agent-work-item[data-work-choice="true"] .work-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end; }
+  .terminal-os .agent-work-item[data-usage-limit-stripe] .work-actions button { height: auto; min-height: var(--touch-target); }
+  .terminal-os .agent-usage-menu .agent-usage-alert-input { min-height: var(--touch-target); }
+  .terminal-os .agent-usage-menu .agent-usage-alert-btn { min-height: var(--touch-target); min-width: var(--touch-target); }
 }
 @media (max-width: 700px) and (prefers-reduced-motion: no-preference) {
   @keyframes phone-window-enter {
