@@ -6,6 +6,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
+import { loaderDelayMs } from "../programs/files/delayed-loading-mark.js"
 import type {
   BluetoothState,
   DeviceAreaStatus,
@@ -1072,12 +1073,16 @@ test("Mobile keeps a newer modem feed value when the initial read completes late
   await harness.render()
   await act(async () => harness.shell.querySelector<HTMLButtonElement>("[data-settings-section='mobile']")!.click())
   await flush()
-  assert.match(harness.shell.textContent ?? "", /Checking mobile service/)
+  assert.doesNotMatch(harness.shell.textContent ?? "", /Checking mobile service/, "Mobile stays quiet on first open instead of flashing loading text")
+  await act(async () => { await new Promise(done => setTimeout(done, loaderDelayMs + 40)) })
+  await flush()
+  assert.match(harness.shell.textContent ?? "", /Checking mobile service/, "Mobile shows waiting line only after the loader delay")
   await act(async () => {
     harness.pushSnapshot(phone.id, "device_area", "modem", { result: { op: "mobile", mobile: sampleMobileLocked } })
     resolve({ Device: { result: { op: "mobile", mobile: { ...sampleMobileLocked, sim: { state: "ready" } } } } })
   })
   await flush()
+  assert.doesNotMatch(harness.shell.textContent ?? "", /Checking mobile service/, "waiting line clears once state arrives")
   assert.ok(harness.shell.querySelector("[data-sim-status='pin_required']"))
 })
 
