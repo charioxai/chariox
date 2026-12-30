@@ -25,9 +25,10 @@ export interface FirstPaintOpeners {
   readonly newRoom?: () => void
 }
 
-export const AgentsPanelFirstPaint = memo(function AgentsPanelFirstPaint({ agents, assistants = noAssistants, selectedAssistant = null, choices, collapsedStatuses = [], onToggleStatus, place, selected, open, failed, showAll, onBack }: {
+export const AgentsPanelFirstPaint = memo(function AgentsPanelFirstPaint({ agents, assistants = noAssistants, assistantsLoading = false, selectedAssistant = null, choices, collapsedStatuses = [], onToggleStatus, place, selected, open, failed, showAll, onBack }: {
   readonly agents: PersonAgents
   readonly assistants?: readonly PersonAssistantRow[]
+  readonly assistantsLoading?: boolean
   readonly selectedAssistant?: string | null
   readonly choices: AgentsPanelChoices
   readonly collapsedStatuses?: readonly PersonAgentStatus[]
@@ -55,13 +56,13 @@ export const AgentsPanelFirstPaint = memo(function AgentsPanelFirstPaint({ agent
       <PanelTop width={width} pinned={pinned} search="" onPin={() => place.setPinned(!pinned)} onWidth={() => place.setWidth(width === "compact" ? "expanded" : "compact")} onBack={onBack} />
       <AssistantsMenuSection
         rows={shownAssistants}
-        totalCount={assistants.length}
+        totalCount={assistantsLoading && assistants.length === 0 ? null : assistants.length}
         machineLabel="All"
         machineFiltered={false}
         machineMenuOpen={false}
         selectedKey={selectedAssistant}
         defaultAssistantKey={defaultAssistantKey}
-        emptyText={assistants.length === 0 ? "No assistants yet." : null}
+        emptyText={assistants.length === 0 ? (assistantsLoading ? null : "No assistants yet.") : null}
         onCreate={open.newAssistant}
         onOpen={open.assistant}
       />

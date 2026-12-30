@@ -132,7 +132,7 @@ export const AgentRow = memo(function AgentRow({ row, where, chip, active, colum
  */
 export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows, totalCount, machineLabel, machineFiltered, machineMenuOpen, selectedKey, menuKey = null, defaultAssistantKey, emptyText, onMachineMenu, onCreate, onOpen, onMenu, now: nowProp }: {
   readonly rows: readonly PersonAssistantRow[]
-  readonly totalCount: number
+  readonly totalCount: number | null
   readonly machineLabel: string
   readonly machineFiltered: boolean
   readonly machineMenuOpen: boolean
@@ -154,7 +154,7 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
   return (
     <div className="agents-assistants" data-assistants-section role="group" aria-label="Assistants">
       <header className="agents-assistants-head">
-        <span className="agents-section-title"><span>Assistants</span><small>{totalCount}</small></span>
+        <span className="agents-section-title"><span>Assistants</span>{totalCount !== null ? <small>{totalCount}</small> : null}</span>
         <span className="agents-assistants-actions">
           <button
             type="button"

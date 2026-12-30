@@ -93,6 +93,7 @@ export interface AgentsPanelProps {
   readonly navigator: Navigator
   readonly agents: PersonAgents
   readonly assistants?: readonly PersonAssistantRow[]
+  readonly assistantsLoading?: boolean
   readonly assistantMachines?: readonly { readonly id: KernelId; readonly name: string }[]
   readonly selectedAssistant?: string | null
   readonly onOpenAssistant?: (row: PersonAssistantRow) => void
@@ -133,7 +134,7 @@ export interface AgentsPanelProps {
   readonly onBack?: () => void
 }
 
-export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assistants = noAssistants, assistantMachines = noMachines, selectedAssistant = null, onOpenAssistant, onCreateAssistant, onSetDefaultAssistant, onRenameAssistant, onDeleteAssistant, onNewRoom, place, choices, change, collapsedStatuses = [], onToggleStatus, search, onSearch, hiddenOpen: controlledHidden, onToggleHidden, selected, takeFocus, startButton, onOpen, changeRoom, onSeeArchive, favoriteRooms, toggleFavorite, openRoom, openProject, pinnedProjects, toggleProjectPin, usageSummaries, onUsageVisible, onBack }: AgentsPanelProps) {
+export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assistants = noAssistants, assistantsLoading = false, assistantMachines = noMachines, selectedAssistant = null, onOpenAssistant, onCreateAssistant, onSetDefaultAssistant, onRenameAssistant, onDeleteAssistant, onNewRoom, place, choices, change, collapsedStatuses = [], onToggleStatus, search, onSearch, hiddenOpen: controlledHidden, onToggleHidden, selected, takeFocus, startButton, onOpen, changeRoom, onSeeArchive, favoriteRooms, toggleFavorite, openRoom, openProject, pinnedProjects, toggleProjectPin, usageSummaries, onUsageVisible, onBack }: AgentsPanelProps) {
   const panel = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const thumbRef = useRef<HTMLDivElement>(null)
@@ -351,7 +352,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
   const assistantsEmptyText = shownAssistants.length > 0
     ? null
     : assistants.length === 0
-      ? "No assistants yet."
+      ? (assistantsLoading ? null : "No assistants yet.")
       : effectiveAssistantMachineId
         ? `No assistants on ${assistantMachineLabel}.`
         : `No assistants match “${query}”.`
@@ -389,7 +390,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
       <PanelTop width={width} pinned={pinned} search={search} onSearch={onSearch} onPin={() => place.setPinned(!pinned)} onWidth={() => changeWidth(width === "compact" ? "expanded" : "compact")} onBack={onBack} />
       <AssistantsMenuSection
         rows={shownAssistants}
-        totalCount={effectiveAssistantMachineId || query ? shownAssistants.length : assistants.length}
+        totalCount={assistantsLoading && assistants.length === 0 ? null : effectiveAssistantMachineId || query ? shownAssistants.length : assistants.length}
         machineLabel={assistantMachineLabel}
         machineFiltered={effectiveAssistantMachineId !== null}
         machineMenuOpen={menu?.kind === "assistants-machine"}

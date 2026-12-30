@@ -3,7 +3,6 @@
 // Overview and shortcut sheet rules: loaded lazily with DeskOverview, RoomWindows, WorkflowWindows and ShortcutHelp.
 export const overviewStyles = `
 .terminal-os .window-list-overlay { background: var(--sheet-shade); backdrop-filter: blur(var(--density-gap)) saturate(.88); }
-.terminal-os .service-window-overview { background: color-mix(in srgb, var(--chrome) 54%, transparent); }
 .terminal-os .overview-sheet { width: min(calc(var(--room-panel-w) * 5 + var(--density-gap) * 2.5), 94vw); max-height: min(calc(var(--room-panel-w) * 3.75 + var(--density-gap) * .625), 88vh); overflow: auto; border: 0; border-radius: var(--text-fade-width); background: transparent; box-shadow: none !important; scrollbar-width: thin; }
 .terminal-os .overview-sheet > header, .terminal-os .shortcut-sheet > header { position: sticky; z-index: var(--z-raised); top: 0; display: flex; align-items: center; justify-content: space-between; padding: var(--nav-icon-size) calc(var(--density-gap) * 2.5); border-bottom: var(--rule); background: var(--paper); }
 .terminal-os .service-overview-sheet > header { position: static; padding: 0 calc(var(--density-pad-block) * 0.75) calc(var(--density-gap) * 1.5); border: 0; background: transparent; }
