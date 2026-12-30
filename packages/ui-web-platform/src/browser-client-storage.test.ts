@@ -162,3 +162,27 @@ test("row 2991: a fresh editor replaces only the versions it read, including on 
   save(c, "")
   assert.equal(read(page()), "one more")
 })
+
+test("row 2991: unsent words at the draft destination survive a page update and a full store", () => {
+  const local = memoryStorage(), tab = memoryStorage()
+  const target = "chariox.os.v1.prompt:person:target"
+  const page = () => browserClientStorage(() => local, () => tab)
+  const client = page()
+  const draft = { text: "words already here", attachments: [] }
+  local.setItem(target, JSON.stringify({ principal: "person", draft, recovery: [] }))
+  assert.deepEqual(readPromptDraft(client, "person", "target"), draft)
+  local.setItem = () => { throw new DOMException("full", "QuotaExceededError") }
+  assert.equal(savePromptDraft(client, "person", "target", { text: "new", attachments: [] }).saved, false)
+  assert.deepEqual(readPromptDraft(page(), "person", "target"), draft)
+})
+
+test("row 2991: another page's send in flight stays separate when typing begins", () => {
+  const local = memoryStorage(), page = () => browserClientStorage(() => local, memoryStorage)
+  const a = page(), b = page()
+  assert.equal(readPromptDraft(b, "person", "target").text, "")
+  const held = { draftId: "target", sendId: "outgoing", draft: { text: "sent", attachments: [] } }
+  assert.ok(holdUnsentPrompt(a, "person", held).saved)
+  assert.ok(savePromptDraft(b, "person", "target", { text: "keep me", attachments: [] }).saved)
+  assert.ok(releaseUnsentPrompt(a, "person", held.sendId).saved)
+  assert.equal(readUnacceptedPrompt(page(), "person", "target").text, "keep me")
+})
