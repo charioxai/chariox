@@ -161,7 +161,7 @@ test("Store window browses, searches, inspects Details (no Uninstall when not in
   assert.ok(storeRequests.some(r => (r as { action?: string }).action === "install"), "Store install request sent")
   const error = "[data-store-detail='com.chariox.todo'] [data-store-action-error]"
   for (let i = 0; i < 50 && !shell.doc.querySelector(error); i++) await settle()
-  assert.equal(shell.doc.querySelector(error)?.textContent, "This machine has no Node.js that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then try again.")
+  assert.equal(shell.doc.querySelector(error)?.textContent, "This machine has no Node.js 22 or newer that Chariox can use. Run Chariox Setup's repair on this machine (Setup brings its own) or install Node.js 22 or newer, then try again.")
   assert.equal(shell.doc.querySelectorAll("[data-store-action-error]").length, 1)
 })
 

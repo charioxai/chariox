@@ -428,16 +428,21 @@ impl NodeRuntime {
         Self::open_beside_dir(parent, None, joined.as_deref())
     }
 
-    /// What to repair on this machine, or `None` when `beside_kernel` opens.
-    pub fn unavailable_beside_kernel() -> Option<NodeUnavailable> {
-        Self::beside_kernel().err()?;
+    /// Classify why `beside_kernel` cannot open without re-probing Node candidates.
+    pub fn classify_beside_kernel_unavailable() -> NodeUnavailable {
         let worker = std::env::current_exe()
             .ok()
             .and_then(|kernel| Some(kernel.parent()?.join("chariox-app-node-worker")));
         let configured = std::env::var_os("CHARIOX_NODE_BIN").is_some_and(|node| !node.is_empty());
-        Some(worker.map_or(NodeUnavailable::Worker, |worker| {
+        worker.map_or(NodeUnavailable::Worker, |worker| {
             Self::unavailable(&worker, configured)
-        }))
+        })
+    }
+
+    /// What to repair on this machine, or `None` when `beside_kernel` opens.
+    pub fn unavailable_beside_kernel() -> Option<NodeUnavailable> {
+        Self::beside_kernel().err()?;
+        Some(Self::classify_beside_kernel_unavailable())
     }
 
     /// Why a refused runtime is refused; `configured`: one Node.js was named and nothing else tried.
