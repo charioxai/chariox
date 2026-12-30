@@ -302,7 +302,8 @@ impl KernelRuntimeState {
     /// switch like every agent's. `grant_id` says how it was admitted: under a live /sudo window
     /// of its own kernel, or as the owner's agent there without one.
     /// Applies the shared call/text phone-number rule (rows 2464 and 3135) before SMS validation:
-    /// - Existing thread IDs pass through untouched.
+    /// - Existing thread IDs check their peer against the shared emergency guard before passing
+    ///   through untouched.
     /// - Emergency numbers (built-in or SIM-listed) are never rewritten and are refused explicitly.
     /// - `00...` international numbers convert to `+...` (unless emergency or short).
     /// - Plain national numbers matching a saved contact without a country code qualify with the
@@ -314,7 +315,30 @@ impl KernelRuntimeState {
         raw_to: &str,
     ) -> Result<String, DaemonError> {
         let trimmed = raw_to.trim();
-        if trimmed.is_empty() || self.messages_service().has_thread(owner_user_id, trimmed)? {
+        if trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+        let refuse_emergency = || {
+            crate::messages::refuse(
+                "messages_invalid_recipient",
+                "Emergency numbers cannot be texted.",
+                false,
+            )
+        };
+        if let Some(peer) = self
+            .messages_service()
+            .thread_peer(owner_user_id, trimmed)?
+        {
+            if crate::phone_number::is_emergency_number(&peer, &[])
+                || self.calls().is_emergency_number(&peer)
+            {
+                return Err(refuse_emergency());
+            }
+            let (_, sim_emergency_numbers) =
+                self.calls().sim_home_country_and_emergency_numbers().await;
+            if crate::phone_number::is_emergency_number(&peer, &sim_emergency_numbers) {
+                return Err(refuse_emergency());
+            }
             return Ok(trimmed.to_owned());
         }
         let Ok(normalized) = crate::phone_number::normalize_dial_number(trimmed) else {
@@ -323,13 +347,14 @@ impl KernelRuntimeState {
         if crate::phone_number::is_emergency_number(&normalized, &[])
             || self.calls().is_emergency_number(&normalized)
         {
-            return Err(crate::messages::refuse(
-                "messages_invalid_recipient",
-                "Emergency numbers cannot be texted.",
-                false,
-            ));
+            return Err(refuse_emergency());
         }
         if normalized.starts_with('+') {
+            let (_, sim_emergency_numbers) =
+                self.calls().sim_home_country_and_emergency_numbers().await;
+            if crate::phone_number::is_emergency_number(&normalized, &sim_emergency_numbers) {
+                return Err(refuse_emergency());
+            }
             return Ok(normalized);
         }
         let source = if normalized.starts_with("00") {
@@ -340,16 +365,17 @@ impl KernelRuntimeState {
         if !normalized.starts_with("00")
             && source != crate::phone_number::DialSource::SavedContactWithoutCountryCode
         {
+            let (_, sim_emergency_numbers) =
+                self.calls().sim_home_country_and_emergency_numbers().await;
+            if crate::phone_number::is_emergency_number(&normalized, &sim_emergency_numbers) {
+                return Err(refuse_emergency());
+            }
             return Ok(trimmed.to_owned());
         }
         let (home, sim_emergency_numbers) =
             self.calls().sim_home_country_and_emergency_numbers().await;
         if crate::phone_number::is_emergency_number(&normalized, &sim_emergency_numbers) {
-            return Err(crate::messages::refuse(
-                "messages_invalid_recipient",
-                "Emergency numbers cannot be texted.",
-                false,
-            ));
+            return Err(refuse_emergency());
         }
         Ok(crate::phone_number::qualify_number_with_home_country(
             &normalized,

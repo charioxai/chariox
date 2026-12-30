@@ -925,12 +925,17 @@ impl MessagesService {
         self.backend.subscribe().await
     }
 
-    /// Whether `thread_id` matches an existing durable SMS thread for `owner_user_id`.
-    pub fn has_thread(&self, owner_user_id: &str, thread_id: &str) -> Result<bool, DaemonError> {
+    /// Returns the canonical peer address of `thread_id` if it matches an existing durable SMS
+    /// thread for `owner_user_id`.
+    pub fn thread_peer(
+        &self,
+        owner_user_id: &str,
+        thread_id: &str,
+    ) -> Result<Option<String>, DaemonError> {
         Ok(self
             .store
             .find_sms_thread(owner_user_id, thread_id)?
-            .is_some())
+            .map(|thread| thread.peer))
     }
 
     /// Resolves `to`, either an E.164 phone number or an existing `thread_id`, to the peer and

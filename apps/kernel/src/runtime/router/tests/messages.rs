@@ -3143,13 +3143,58 @@ fn row3135_ask_preview_unknown_sim_foreign_contact_and_sim_emergency_guard() {
         "local number matching only a foreign +49 contact must not qualify with SIM country"
     );
 
-    // 3. SIM-listed emergency number (invented 7-digit stand-in) is never rewritten or sent, bare or 00-prefixed.
-    for blocked in ["5550198", "00358 555-0198"] {
+    // 3. SIM-listed emergency number (invented 7-digit stand-in) is never rewritten or sent:
+    //    bare, 00-prefixed, +-prefixed, or by replying to an existing thread ID from that peer.
+    for blocked in ["5550198", "00358 555-0198", "+3585550198"] {
         assert!(
             rig.text(blocked).is_err(),
             "SIM-listed emergency stand-in `{blocked}` must be refused without rewriting"
         );
     }
+    rig.backend
+        .push_incoming("+3585550198", "Alert", 1_700_000_040_000);
+    rig.harness.block_on_test_task(async {
+        rig.harness
+            .runtime_state()
+            .messages_service()
+            .sync_modem_once(&rig.owner)
+            .await
+            .unwrap();
+    });
+    let sim_em_thread_id = match messages(
+        &rig.harness,
+        &rig.owner,
+        MessagesCommand::ListThreads {
+            limit: None,
+            before_ms: None,
+        },
+    ) {
+        MessagesResult::Threads { threads, .. } => {
+            threads
+                .into_iter()
+                .find(|thread| thread.peer == "+3585550198")
+                .expect("incoming SMS from +3585550198 creates a thread")
+                .thread_id
+        }
+        other => panic!("expected Threads, got {other:?}"),
+    };
+    assert!(
+        rig.text(&sim_em_thread_id).is_err(),
+        "agent reply by thread_id to a SIM-listed emergency peer must be refused"
+    );
+    let person_reply = rig.harness.dispatch_as_user(
+        &rig.owner,
+        LocalDaemonRequest::Messages(MessagesRequest {
+            command: MessagesCommand::Send {
+                to: sim_em_thread_id,
+                body: "Reply".into(),
+            },
+        }),
+    );
+    assert!(
+        person_reply.is_err(),
+        "person reply by thread_id to a SIM-listed emergency peer must be refused"
+    );
 
     // 4. Unknown SIM home country while roaming on Germany (26201) never guesses +49.
     modem.simulate_network_context(Vec::new(), None, Some("26201"), Some("roaming"));
