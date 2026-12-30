@@ -12,14 +12,15 @@ import { renderCenterInteractionCard } from "./notification-center/center-intera
 // The words an agent wants to send stand apart from the question about them, on every card that shows them (row 1336).
 const words = "Please confirm on phone\nWe meet at 9."
 
+// The shape the kernel gives this card: a permission at warning level.
 const card = (patch: Partial<RoomInteraction> = {}): RoomInteraction => ({
   id: "sms-1",
   agentId: "agent-1",
   shownInAgentId: "agent-1",
   askerName: null,
-  kind: "choice",
+  kind: "permission",
   cardType: "sms_reply_approval",
-  level: "info",
+  level: "warning",
   title: "Send text to +12025550102?",
   message: words,
   requestedAtMs: Date.now(),
@@ -70,8 +71,17 @@ test("row 1336: the Notification Centre card quotes the words", async t => {
   assert.equal(quote(host.querySelector(".center-card")!), words)
 })
 
+test("row 1336: words that look like a command to approve stay the quoted text", async t => {
+  // The words come from whoever writes the text message: the Notification Centre must not draw them as Chariox's own command card.
+  for (const message of ["Command:\n\nbring the blue folder", "Approve command execution?\n\nopen the door\n\ncwd: /tmp\n\nreason: asked", "Send text to +12025550102?"]) {
+    const host = await draw(t, card({ message }), true)
+    assert.equal(quote(host.querySelector(".center-card")!), message)
+    assert.ok(!host.querySelector("[data-command-approval], [data-command-approval-card='true']"))
+  }
+})
+
 test("row 1336: another question keeps its one sentence", async t => {
-  const host = await draw(t, card({ cardType: "Question", title: "Which day?", message: "Monday or Tuesday" }))
+  const host = await draw(t, card({ kind: "choice", level: "info", cardType: "Question", title: "Which day?", message: "Monday or Tuesday" }))
   assert.equal(host.querySelector(".work-copy")!.textContent, "Which day? Monday or Tuesday")
   assert.equal(quote(host), undefined)
 })

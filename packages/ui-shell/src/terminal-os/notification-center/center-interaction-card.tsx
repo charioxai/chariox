@@ -70,7 +70,9 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
   const trimmedTitle = (interaction.title ?? "").trim()
   const trimmedMessage = (interaction.message ?? "").trim()
   const label = confirming ? confirmTitle : appInstallNotice ? appInstallNotice.heading : interaction.payment ? `${asker} wants to pay` : sudo ? sudo.title : (trimmedTitle || kindHeading(interaction))
-  const forCommand = interaction.kind === "permission" && !confirming && !appInstallNotice && !interaction.payment && !sudo && asksForCommand(trimmedMessage)
+  // Words to be sent are someone's own text: they are shown as written, never read as a command to approve.
+  const quoted = sentWords(interaction)
+  const forCommand = interaction.kind === "permission" && quoted === null && !confirming && !appInstallNotice && !interaction.payment && !sudo && asksForCommand(trimmedMessage)
   const commandApproval = forCommand ? parseCommandApproval(trimmedMessage) : null
   const cardHeading = confirming
     ? confirmTitle
@@ -87,6 +89,7 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
         ? `At ${interaction.payment.origin.replace(/^https:\/\//, "")}`
         : commandApproval
           ? null
+          : quoted !== null ? quoted
           : trimmedTitle
             ? (trimmedMessage && trimmedMessage !== trimmedTitle ? trimmedMessage : null)
             : (cardText(interaction).trim() || null)
@@ -213,7 +216,7 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
                     {commandApproval.extra ? <span className="center-card-note">{commandApproval.extra}</span> : null}
                   </div>
                 )
-                  : cardMessage ? (sentWords(interaction) !== null ? <blockquote className="card-quote">{cardMessage}</blockquote> : <span className="center-card-note">{cardMessage}</span>)
+                  : cardMessage ? (quoted !== null ? <blockquote className="card-quote">{cardMessage}</blockquote> : <span className="center-card-note">{cardMessage}</span>)
                     : null}
           </ScrollableMessage>
         </>}
