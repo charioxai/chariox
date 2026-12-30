@@ -72,13 +72,31 @@ fn authority_unavailable() -> DaemonError {
         "This App cannot run because its installation is inactive or its publisher is not trusted.",
     )
 }
+fn is_node_unavailable_failure(failure: Option<&str>) -> bool {
+    matches!(
+        failure.map(str::trim),
+        Some("app_install_node_runtime_unavailable" | "app_install_node_configured_unusable")
+    )
+}
+
 fn format_app_start_failure(failure: Option<&str>, deferred: bool) -> String {
     let detail = failure.map(str::trim).filter(|value| !value.is_empty());
     match detail {
         Some(
-            code @ ("app_install_package_incompatible_contract"
+            code @ ("app_install_node_runtime_unavailable"
+            | "app_install_node_configured_unusable"
+            | "app_wasm_runtime"
+            | "app_wasm_containment"
+            | "app_install_node_package_requires_rebuild"
+            | "app_install_package_incompatible_contract"
             | "app_install_package_incompatible_contract_app_older"
-            | "app_install_package_incompatible_contract_app_newer"),
+            | "app_install_package_incompatible_contract_app_newer"
+            | "app_aot_incompatible"
+            | "app_aot_integrity"
+            | "app_aot_compile"
+            | "app_aot_busy"
+            | "app_aot_limit"
+            | "app_aot_store"),
         ) => super::store::app_install_failure_reason(code).into(),
         Some("app_worker_exited") => {
             if deferred {
@@ -93,13 +111,16 @@ fn format_app_start_failure(failure: Option<&str>, deferred: bool) -> String {
             "This App cannot run because its publisher is not trusted.".into()
         }
         Some(reason) if reason.contains("memory") => {
-            format!("The App ran out of memory while starting ({reason}).")
+            "The App ran out of memory while starting.".into()
         }
         Some(reason) if reason.contains("timeout") || reason.contains("deadline") => {
             "The App took too long to start. Try again.".into()
         }
         Some(reason) if reason.contains("node") || reason.contains("runtime") => {
             "The App runtime on this machine could not start this App.".into()
+        }
+        Some(reason) if !reason.contains(' ') && reason.contains('_') => {
+            "The App failed to start. Try again.".into()
         }
         Some(reason) => format!("The App failed to start ({reason})."),
         None if deferred => {
@@ -185,6 +206,20 @@ impl OnDemandApps<'_> {
                 if current.phase == WorkerPhase::Failed {
                     if explicit_person {
                         restart_failed_explicitly = true;
+                    } else if is_node_unavailable_failure(current.failure.as_deref()) {
+                        let lifecycle = control.lifecycle().clone();
+                        let node_ready =
+                            tokio::task::spawn_blocking(move || lifecycle.node_runtime_available())
+                                .await
+                                .unwrap_or(false);
+                        if node_ready {
+                            restart_failed_explicitly = true;
+                        } else {
+                            return Err(unavailable_with_message(format_app_start_failure(
+                                current.failure.as_deref(),
+                                false,
+                            )));
+                        }
                     } else if !starts_on_demand(Some(current), now_ms) {
                         return Err(unavailable_with_message(format_app_start_failure(
                             current.failure.as_deref(),
@@ -208,6 +243,7 @@ impl OnDemandApps<'_> {
         let mut started_attempt: Option<String> = None;
         let mut next_eviction = tokio::time::Instant::now();
         let mut eviction_queued = false;
+        let mut retried_node_recovery = false;
         loop {
             if let Some(lease) = control.active_app_lease(owner, installation) {
                 return Ok(lease);
@@ -293,6 +329,19 @@ impl OnDemandApps<'_> {
                         let failure = status.as_ref().and_then(|s| s.failure.as_deref());
                         if failure == Some(ACTIVE_CONTRACT_FAILURE) {
                             return Err(app_needs_update_error());
+                        }
+                        if !retried_node_recovery && is_node_unavailable_failure(failure) {
+                            let lifecycle = control.lifecycle().clone();
+                            let node_ready = tokio::task::spawn_blocking(move || {
+                                lifecycle.node_runtime_available()
+                            })
+                            .await
+                            .unwrap_or(false);
+                            if node_ready {
+                                retried_node_recovery = true;
+                                restart_failed_explicitly = true;
+                                continue;
+                            }
                         }
                         return Err(unavailable_with_message(format_app_start_failure(
                             failure,
@@ -845,5 +894,28 @@ mod on_demand_tests {
             format_app_start_failure(Some("app_install_package_incompatible_contract"), false),
             "This App isn't compatible with this version of Chariox. Update Chariox or choose a compatible App version."
         );
+    }
+
+    #[test]
+    fn row_3118_start_failure_uses_plain_node_wording_without_raw_codes() {
+        let missing = format_app_start_failure(Some("app_install_node_runtime_unavailable"), false);
+        assert_eq!(
+            missing,
+            "This machine has no Node.js 22 or newer that Chariox can use. Run Chariox Setup's repair on this machine (Setup brings its own) or install Node.js 22 or newer, then try again."
+        );
+        assert!(!missing.contains("app_"));
+
+        let configured =
+            format_app_start_failure(Some("app_install_node_configured_unusable"), false);
+        assert!(configured.contains("CHARIOX_NODE_BIN"));
+        assert!(!configured.contains("app_"));
+
+        let aot = format_app_start_failure(Some("app_aot_incompatible"), false);
+        assert!(!aot.contains("app_aot_incompatible"));
+        assert!(!aot.contains("app_"));
+
+        let unknown_code = format_app_start_failure(Some("app_lifecycle_registration"), false);
+        assert_eq!(unknown_code, "The App failed to start. Try again.");
+        assert!(!unknown_code.contains("app_"));
     }
 }

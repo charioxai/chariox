@@ -316,20 +316,13 @@ fn spawn(
                 })?
             }
             chariox_app_package::v2::RuntimeV2::Node { .. } => {
-                let runtime = {
-                    let configured: Option<&(std::path::PathBuf, std::path::PathBuf)> = None;
-                    #[cfg(any(test, feature = "test-support"))]
-                    let configured = configured.or(context.node_runtime.as_ref());
-                    match configured {
-                        Some((worker, node)) => {
-                            chariox_app_runtime::worker_process::node::NodeRuntime::open(
-                                worker, node,
-                            )
-                        }
-                        None => {
-                            chariox_app_runtime::worker_process::node::NodeRuntime::beside_kernel()
-                        }
-                    }
+                use chariox_app_runtime::worker_process::node::{NodeRuntime, NodeUnavailable};
+                let configured: Option<&(std::path::PathBuf, std::path::PathBuf)> = None;
+                #[cfg(any(test, feature = "test-support"))]
+                let configured = configured.or(context.node_runtime.as_ref());
+                let runtime = match configured {
+                    Some((worker, node)) => NodeRuntime::open(worker, node),
+                    None => NodeRuntime::beside_kernel(),
                 }
                 .map_err(|error| {
                     log_start_refusal(
@@ -340,9 +333,20 @@ fn spawn(
                         "node_runtime",
                         &format!("{error:?}"),
                     );
-                    LifecycleError::Wasm(chariox_app_runtime::worker_process::wasm::aot_error_code(
-                        &error,
-                    ))
+                    let unavailable = match configured {
+                        Some((worker, _)) => {
+                            let env_configured = std::env::var_os("CHARIOX_NODE_BIN")
+                                .is_some_and(|node| !node.is_empty());
+                            NodeRuntime::unavailable(worker, env_configured)
+                        }
+                        None => NodeRuntime::classify_beside_kernel_unavailable(),
+                    };
+                    let code = match unavailable {
+                        NodeUnavailable::Worker => "app_wasm_runtime",
+                        NodeUnavailable::Configured => "app_install_node_configured_unusable",
+                        NodeUnavailable::NotFound => "app_install_node_runtime_unavailable",
+                    };
+                    LifecycleError::Wasm(code)
                 })?;
                 chariox_app_runtime::worker_process::PreparedWorker::prepare_node_update(
                     runtime,

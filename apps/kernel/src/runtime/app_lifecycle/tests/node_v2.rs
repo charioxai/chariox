@@ -946,3 +946,130 @@ export default handlers;
     control.lifecycle().shutdown_blocking().unwrap();
     let _ = fs::set_permissions(&worker_bin, fs::Permissions::from_mode(0o700));
 }
+
+#[test]
+fn row3118_missing_node_reports_plain_sentence_and_starts_automatically_once_node_appears() {
+    crate::test_support::isolated_env_test!();
+    std::env::remove_var("CHARIOX_NODE_BIN");
+    let scratch = Scratch::new();
+    let (worker_bin, real_node_bin) = trusted_node_runtime(&scratch.0);
+    let missing_node_bin = scratch.0.join("missing-node");
+
+    let runtime = runtime();
+    let store = scratch.store();
+    let (bytes, publisher) = signed_node_v2_package();
+    store
+        .mutate_app_publisher(
+            "alice",
+            AppPublisherMutation::Enroll {
+                publisher,
+                expected_revision: 0,
+                decision: TrustDecision {
+                    decision_id: "row3118_enroll".into(),
+                    authority_ref: "kernel_test".into(),
+                },
+                now_ms: 1,
+            },
+        )
+        .unwrap();
+
+    let control = AppControlService::new(store.clone());
+    control.fixture_node_runtime(worker_bin.clone(), real_node_bin.clone());
+
+    let (_, operation) = first_install::prepare(&control, &runtime, &bytes);
+    first_install::approve(&store, &operation);
+    control
+        .lifecycle()
+        .start_first_blocking("alice", "first_request", runtime.handle().clone())
+        .unwrap();
+
+    let id = &operation.token.installation_id;
+    wait(|| control.active_app_lease("alice", id).is_some());
+
+    // Stop the worker while keeping desired_running = true, then remove usable Node.
+    let catalog = store.active_app_event_catalog("alice", id).unwrap();
+    control
+        .lifecycle()
+        .idle_stop_blocking("alice", catalog, || true)
+        .unwrap();
+    wait(|| control.active_app_lease("alice", id).is_none());
+    control.fixture_node_runtime(worker_bin.clone(), missing_node_bin);
+
+    let expected_sentence = "This machine has no Node.js 22 or newer that Chariox can use. Run Chariox Setup's repair on this machine (Setup brings its own) or install Node.js 22 or newer, then try again.";
+
+    // Person-initiated start without usable Node must report the plain missing-Node
+    // sentence (never `app_aot_incompatible` or any raw internal code).
+    let error = runtime
+        .block_on(
+            crate::runtime::app_on_demand::app_lease_on_demand_for_person(
+                &control, &store, "alice", id,
+            ),
+        )
+        .err()
+        .expect("missing Node must refuse App start");
+    let crate::error::DaemonError::LocalTransport { message, .. } = error else {
+        panic!("expected LocalTransport failure, got {error:?}");
+    };
+    assert_eq!(message, expected_sentence);
+    assert!(
+        !message.contains("app_aot_incompatible") && !message.contains("app_"),
+        "person-facing failure must not leak raw code: {message}"
+    );
+
+    let failed_status = store.app_worker_status("alice", id).unwrap().unwrap();
+    assert_eq!(failed_status.phase, WorkerPhase::Failed);
+    assert_eq!(
+        failed_status.failure.as_deref(),
+        Some("app_install_node_runtime_unavailable")
+    );
+
+    // Advance the failed record to quarantine (4 failed recovery starts) and verify both:
+    // - while Node is still missing, background on-demand returns the plain sentence, and
+    // - once a usable Node appears, background on-demand starts the App automatically by itself.
+    rusqlite::Connection::open(store.path())
+        .unwrap()
+        .execute(
+            "UPDATE app_worker_lifecycle SET failures = 4 WHERE installation_id = ?1",
+            rusqlite::params![id],
+        )
+        .unwrap();
+    let quarantined_status = store.app_worker_status("alice", id).unwrap().unwrap();
+    assert!(
+        quarantined_status.is_quarantined(),
+        "record should be quarantined before checking automatic recovery"
+    );
+
+    // Background/agent call while quarantined and Node is still missing keeps returning the plain sentence.
+    let bg_error = runtime
+        .block_on(crate::runtime::app_on_demand::app_lease_on_demand(
+            &control, &store, "alice", id,
+        ))
+        .err()
+        .expect("missing Node must still refuse background on-demand start");
+    let crate::error::DaemonError::LocalTransport {
+        message: bg_message,
+        ..
+    } = bg_error
+    else {
+        panic!("expected LocalTransport failure, got {bg_error:?}");
+    };
+    assert_eq!(bg_message, expected_sentence);
+
+    // Once a usable Node appears (without restarting the kernel or clearing quarantine manually),
+    // even a background on-demand call starts the App automatically by itself.
+    control.fixture_node_runtime(worker_bin.clone(), real_node_bin);
+    let lease = runtime
+        .block_on(crate::runtime::app_on_demand::app_lease_on_demand(
+            &control, &store, "alice", id,
+        ))
+        .expect("App must start by itself once a usable Node is present");
+    assert_eq!(
+        store.app_worker_status("alice", id).unwrap().unwrap().phase,
+        WorkerPhase::Running
+    );
+    drop(lease);
+
+    control.lifecycle().stop_blocking("alice", id).unwrap();
+    control.lifecycle().shutdown_blocking().unwrap();
+    let _ = fs::set_permissions(&worker_bin, fs::Permissions::from_mode(0o700));
+}

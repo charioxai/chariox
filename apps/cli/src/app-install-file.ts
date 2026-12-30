@@ -359,6 +359,8 @@ const installFailures: Record<string, string> = {
   app_install_agents_right_reserved: "Only Apps from Chariox can send messages to your agents. Remove capabilities.agents from app.json and rebuild the App.",
   app_install_chariox_key_unknown: "This App names Chariox as its publisher, but it is not signed with a key this version of Chariox knows. Update Chariox, then install the App again from the Store.",
   app_install_package_rejected: "The kernel rejected the package contents.",
+  app_install_node_runtime_unavailable: "This machine has no Node.js 22 or newer that Chariox can use. Run Chariox Setup's repair on this machine (Setup brings its own) or install Node.js 22 or newer, then try again.",
+  app_install_node_configured_unusable: "Chariox is set via CHARIOX_NODE_BIN to use a Node.js that is missing, older than 22, untrusted, or a wrapper script. Point CHARIOX_NODE_BIN to a real Node.js 22 or newer binary or unset it, then restart Chariox.",
   app_install_node_package_requires_rebuild: "This App uses the Node backend. Rebuild it as a portable Apps v2 .cxapp. Node private files are not migrated to v2; export and restore them separately.",
   // One message per stable package error code (V-PKG-03).
   app_install_package_invalid_arguments: "The package request was invalid.",

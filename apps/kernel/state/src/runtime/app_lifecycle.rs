@@ -321,6 +321,23 @@ impl AppLifecycleService {
         *self.0.node_runtime.lock().unwrap() = Some((worker, node));
     }
 
+    /// Whether the machine currently has a usable Node.js App runtime (used to
+    /// automatically recover Node Apps once Node.js 22+ is installed or restored).
+    pub fn node_runtime_available(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some((worker, node)) = self
+            .0
+            .node_runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return chariox_app_runtime::worker_process::node::NodeRuntime::open(&worker, &node)
+                .is_ok();
+        }
+        chariox_app_runtime::worker_process::node::NodeRuntime::beside_kernel().is_ok()
+    }
+
     /// MP-08/MP-11: hold a real cold start before callable publication.
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_before_publication(&self, observe: Arc<dyn Fn() + Send + Sync>) {
