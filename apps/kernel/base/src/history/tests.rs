@@ -1743,3 +1743,423 @@ fn row2615_room_history_keeps_first_message_after_growth_and_reopen() {
     assert!(entries.first().unwrap().text.starts_with("message 1 "));
     assert_eq!(entries.len(), 24);
 }
+
+#[test]
+fn row3106_second_incremental_read_of_old_room_does_not_scan_other_rooms_tail() {
+    let dir = crate::test_support::TestTempDir::new("row3106-old-room-tail");
+    let store = OperationalHistoryStore::open(dir.join("operational.db")).unwrap();
+
+    let make_event = |session_id: &str, agent_id: &str, seq: u64, text: &str| {
+        let entry = SessionHistoryEntry::provider_output(
+            session_id,
+            "run-1",
+            Some(agent_id),
+            TerminalOutputKind::ProviderOutput,
+            None,
+            text,
+        );
+        HistoryEvent::transcript(
+            seq,
+            &entry,
+            HistoryEventTurnContext {
+                session_id: Some(session_id.to_string()),
+                agent_id: Some(agent_id.to_string()),
+                ..HistoryEventTurnContext::default()
+            },
+        )
+    };
+
+    store
+        .append_many(&[
+            make_event("room-old", "agent-old", 1, "old-1"),
+            make_event("room-old", "agent-old", 2, "old-2"),
+        ])
+        .unwrap();
+    let filler: Vec<_> = (0..3_000)
+        .map(|i| make_event("room-other", "agent-other", 10 + i, "other room payload"))
+        .collect();
+    store.append_many(&filler).unwrap();
+
+    let vm_ticks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    for conn in store.read_connections.iter() {
+        let ticks = Arc::clone(&vm_ticks);
+        conn.lock()
+            .unwrap()
+            .progress_handler(
+                10,
+                Some(move || {
+                    ticks.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+    }
+
+    let first = store
+        .load_session_events_for_agent_sequence_range_incrementally(
+            "room-old",
+            "agent-old",
+            1,
+            i64::MAX as u64,
+        )
+        .unwrap();
+    assert_eq!(first.len(), 2);
+
+    vm_ticks.store(0, Ordering::Relaxed);
+    let second = store
+        .load_session_events_for_agent_sequence_range_incrementally(
+            "room-old",
+            "agent-old",
+            1,
+            i64::MAX as u64,
+        )
+        .unwrap();
+    let second_ticks = vm_ticks.load(Ordering::Relaxed);
+    assert_eq!(second.len(), 2);
+    assert!(
+        second_ticks < 200,
+        "second incremental read of an old room must not full-scan other rooms' rows (vm_ticks={second_ticks})"
+    );
+}
+
+#[test]
+fn row3106_incremental_read_after_other_room_writes_many_rows_skips_other_rooms_and_sees_own_new_rows(
+) {
+    let dir = crate::test_support::TestTempDir::new("row3106-other-room-burst");
+    let store = OperationalHistoryStore::open(dir.join("operational.db")).unwrap();
+
+    let make_event = |session_id: &str, agent_id: &str, seq: u64, text: &str| {
+        let entry = SessionHistoryEntry::provider_output(
+            session_id,
+            "run-1",
+            Some(agent_id),
+            TerminalOutputKind::ProviderOutput,
+            None,
+            text,
+        );
+        HistoryEvent::transcript(
+            seq,
+            &entry,
+            HistoryEventTurnContext {
+                session_id: Some(session_id.to_string()),
+                agent_id: Some(agent_id.to_string()),
+                ..HistoryEventTurnContext::default()
+            },
+        )
+    };
+
+    store
+        .append_many(&[
+            make_event("room-old", "agent-old", 10, "old-10"),
+            make_event("room-old", "agent-old", 12, "old-12"),
+        ])
+        .unwrap();
+
+    let first = store
+        .load_session_events_for_agent_sequence_range_incrementally(
+            "room-old",
+            "agent-old",
+            10,
+            i64::MAX as u64,
+        )
+        .unwrap();
+    assert_eq!(
+        first.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+        vec![10, 12]
+    );
+
+    // Another room writes thousands of rows, then room-old commits an out-of-order sequence.
+    let burst: Vec<_> = (0..3_000)
+        .map(|i| make_event("room-other", "agent-other", 100 + i, "burst payload"))
+        .collect();
+    store.append_many(&burst).unwrap();
+    store
+        .append(&make_event("room-old", "agent-old", 11, "old-11-late"))
+        .unwrap();
+
+    let vm_ticks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    for conn in store.read_connections.iter() {
+        let ticks = Arc::clone(&vm_ticks);
+        conn.lock()
+            .unwrap()
+            .progress_handler(
+                10,
+                Some(move || {
+                    ticks.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+    }
+
+    let decoded_before = store.rows_decoded();
+    let second = store
+        .load_session_events_for_agent_sequence_range_incrementally(
+            "room-old",
+            "agent-old",
+            10,
+            i64::MAX as u64,
+        )
+        .unwrap();
+    let second_ticks = vm_ticks.load(Ordering::Relaxed);
+    assert_eq!(
+        second.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+        vec![10, 11, 12]
+    );
+    assert_eq!(
+        store.rows_decoded() - decoded_before,
+        1,
+        "only the newly written row for room-old should be decoded"
+    );
+    assert!(
+        second_ticks < 300,
+        "incremental read after another room wrote 3000 rows must not scan other rooms (vm_ticks={second_ticks})"
+    );
+
+    // A third read with no writes should short-circuit without scanning.
+    vm_ticks.store(0, Ordering::Relaxed);
+    let decoded_before_third = store.rows_decoded();
+    let third = store
+        .load_session_events_for_agent_sequence_range_incrementally(
+            "room-old",
+            "agent-old",
+            10,
+            i64::MAX as u64,
+        )
+        .unwrap();
+    let third_ticks = vm_ticks.load(Ordering::Relaxed);
+    assert_eq!(
+        third.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+        vec![10, 11, 12]
+    );
+    assert_eq!(store.rows_decoded() - decoded_before_third, 0);
+    assert!(
+        third_ticks < 50,
+        "read with no new table writes must short-circuit (vm_ticks={third_ticks})"
+    );
+}
+
+#[test]
+fn row3106_incremental_read_after_deleting_newest_room_sees_reused_rowids() {
+    let dir = crate::test_support::TestTempDir::new("row3106-delete-newest-reuse");
+    let store = OperationalHistoryStore::open(dir.join("operational.db")).unwrap();
+
+    let make_event = |session_id: &str, agent_id: &str, seq: u64, text: &str| {
+        let entry = SessionHistoryEntry::provider_output(
+            session_id,
+            "run-1",
+            Some(agent_id),
+            TerminalOutputKind::ProviderOutput,
+            None,
+            text,
+        );
+        HistoryEvent::transcript(
+            seq,
+            &entry,
+            HistoryEventTurnContext {
+                session_id: Some(session_id.to_string()),
+                agent_id: Some(agent_id.to_string()),
+                ..HistoryEventTurnContext::default()
+            },
+        )
+    };
+
+    store
+        .append_many(&[
+            make_event("room-a", "agent-a", 1, "a-1"),
+            make_event("room-a", "agent-a", 2, "a-2"),
+        ])
+        .unwrap();
+    let room_b: Vec<_> = (0..100)
+        .map(|i| make_event("room-b", "agent-b", 3 + i, "b-row"))
+        .collect();
+    store.append_many(&room_b).unwrap();
+
+    let first = store
+        .load_session_events_for_agent_sequence_range_incrementally(
+            "room-a",
+            "agent-a",
+            1,
+            i64::MAX as u64,
+        )
+        .unwrap();
+    assert_eq!(first.len(), 2);
+
+    // Delete the newest room via purge (invalidates RangeCache and lowers MAX(rowid)),
+    // insert a reused-rowid row into room-a, AND insert >100 rows into room-e so
+    // MAX(rowid) exceeds the pre-purge frontier again.
+    store
+        .purge_session_history("room-b", &["agent-b".to_string()])
+        .unwrap();
+    store
+        .append(&make_event("room-a", "agent-a", 200, "a-reused-rowid"))
+        .unwrap();
+    let room_e: Vec<_> = (0..150)
+        .map(|i| make_event("room-e", "agent-e", 210 + i, "e-row"))
+        .collect();
+    store.append_many(&room_e).unwrap();
+    let after_purge = store
+        .load_session_events_for_agent_sequence_range_incrementally(
+            "room-a",
+            "agent-a",
+            1,
+            i64::MAX as u64,
+        )
+        .unwrap();
+    assert_eq!(
+        after_purge.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+        vec![1, 2, 200]
+    );
+
+    // Also prove safety if newest rows were deleted directly before invalidation so MAX(rowid)
+    // dropped below the cached frontier and a new insert reused a lower rowid.
+    let room_c: Vec<_> = (0..100)
+        .map(|i| make_event("room-c", "agent-c", 400 + i, "c-row"))
+        .collect();
+    store.append_many(&room_c).unwrap();
+    let before_direct_delete = store
+        .load_session_events_for_agent_sequence_range_incrementally(
+            "room-a",
+            "agent-a",
+            1,
+            i64::MAX as u64,
+        )
+        .unwrap();
+    assert_eq!(before_direct_delete.len(), 3);
+
+    store
+        .connection
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM history_events WHERE session_id = 'room-c'", [])
+        .unwrap();
+    store
+        .append(&make_event(
+            "room-a",
+            "agent-a",
+            600,
+            "a-reused-after-direct-delete",
+        ))
+        .unwrap();
+    let after_direct_delete = store
+        .load_session_events_for_agent_sequence_range_incrementally(
+            "room-a",
+            "agent-a",
+            1,
+            i64::MAX as u64,
+        )
+        .unwrap();
+    assert_eq!(
+        after_direct_delete
+            .iter()
+            .map(|e| e.sequence)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 200, 600]
+    );
+}
+
+#[test]
+fn row3106_concurrent_write_between_snapshot_frontier_and_range_read_is_never_skipped() {
+    let dir = crate::test_support::TestTempDir::new("row3106-snapshot-writer-in-between");
+    let store = OperationalHistoryStore::open(dir.join("operational.db")).unwrap();
+
+    let make_event = |session_id: &str, agent_id: &str, seq: u64, text: &str| {
+        let entry = SessionHistoryEntry::provider_output(
+            session_id,
+            "run-1",
+            Some(agent_id),
+            TerminalOutputKind::ProviderOutput,
+            None,
+            text,
+        );
+        HistoryEvent::transcript(
+            seq,
+            &entry,
+            HistoryEventTurnContext {
+                session_id: Some(session_id.to_string()),
+                agent_id: Some(agent_id.to_string()),
+                ..HistoryEventTurnContext::default()
+            },
+        )
+    };
+
+    store
+        .append_many(&[
+            make_event("room-a", "agent-a", 1, "a-1"),
+            make_event("room-a", "agent-a", 2, "a-2"),
+        ])
+        .unwrap();
+
+    // Commit a new row for room-a right after Read 1 pins its WAL snapshot and reads MAX(rowid),
+    // before Read 1 executes its range SELECT.
+    let writer_store = store.clone();
+    let mid_event = make_event("room-a", "agent-a", 3, "a-3-written-mid-snapshot");
+    super::operational_session::AFTER_INCREMENTAL_RANGE_SNAPSHOT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            writer_store.append(&mid_event).unwrap();
+        }));
+    });
+
+    let first = store
+        .load_session_events_for_agent_sequence_range_incrementally(
+            "room-a",
+            "agent-a",
+            1,
+            i64::MAX as u64,
+        )
+        .unwrap();
+    assert_eq!(
+        first.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+        vec![1, 2],
+        "first read must stay on its pinned WAL snapshot"
+    );
+
+    // The next read must see the row written during Read 1's snapshot, never skip it.
+    let second = store
+        .load_session_events_for_agent_sequence_range_incrementally(
+            "room-a",
+            "agent-a",
+            1,
+            i64::MAX as u64,
+        )
+        .unwrap();
+    assert_eq!(
+        second.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "row committed during previous read's snapshot must be seen by the next read"
+    );
+
+    // Also test a write arriving during a short-circuit read (snapshot_max_rowid == table_frontier).
+    let writer_store2 = store.clone();
+    let mid_event2 = make_event("room-a", "agent-a", 4, "a-4-written-mid-short-circuit");
+    super::operational_session::AFTER_INCREMENTAL_RANGE_SNAPSHOT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            writer_store2.append(&mid_event2).unwrap();
+        }));
+    });
+    let third = store
+        .load_session_events_for_agent_sequence_range_incrementally(
+            "room-a",
+            "agent-a",
+            1,
+            i64::MAX as u64,
+        )
+        .unwrap();
+    assert_eq!(
+        third.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    let fourth = store
+        .load_session_events_for_agent_sequence_range_incrementally(
+            "room-a",
+            "agent-a",
+            1,
+            i64::MAX as u64,
+        )
+        .unwrap();
+    assert_eq!(
+        fourth.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4],
+        "row committed during short-circuit snapshot must be seen by the next read"
+    );
+}
