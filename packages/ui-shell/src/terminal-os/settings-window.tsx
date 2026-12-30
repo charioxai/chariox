@@ -345,7 +345,7 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
     void loadSettingsPages().then(() => import("./settings-pages.js").then(mod => mod.preloadSettingsSubPages())).catch(() => { /* background preload retried on section open */ })
   }, [])
   useEffect(() => {
-    if (!selectedKernel) return
+    if (!selectedKernel || typeof services.accounts?.registry?.forKernel !== "function") return
     // Warm provider accounts model as soon as Settings opens so tapping Accounts renders filled rows in one step.
     services.accounts.registry.forKernel(selectedKernel.id, ProviderAccountsModel)
   }, [services.accounts.registry, selectedKernel])
