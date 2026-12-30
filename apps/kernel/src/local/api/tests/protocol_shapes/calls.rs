@@ -87,6 +87,10 @@ fn call_end_cause_1114_round_trip_and_rejects_unknown_value() {
             crate::local::CallEndCause::CreditOrBarred,
         ),
         ("network", crate::local::CallEndCause::Network),
+        (
+            "call_no_voice_here",
+            crate::local::CallEndCause::NoVoiceHere,
+        ),
     ] {
         let value = serde_json::json!(wire);
         let parsed: crate::local::CallEndCause = serde_json::from_value(value.clone()).unwrap();
@@ -113,7 +117,7 @@ fn calls_wire_types_1042_contract_hash() {
                 "../../../../../base/src/local/api/types/calls.rs"
             ))
         ),
-        "bce602a82f865e07145507d59940cf6ab07938dcba3976e891c386333da98b71"
+        "bf95f2d64bf7374862e6034a9341e4f87e7724f4ab6ed29bc76fa77ac1cb9422"
     );
 }
 
