@@ -393,6 +393,22 @@ fn clock_minutes_and_sub_hundred_grammar_never_fuse_separate_numbers() {
         "Reunión a las nueve quince personas llegaron."
     );
     assert_eq!(
+        spoken_text("Reunión a las nueve treinta y cinco por la mañana."),
+        "Reunión a las 09:35 por la mañana."
+    );
+    assert_eq!(
+        spoken_text("Reunión a las nueve quince por la tarde."),
+        "Reunión a las 09:15 por la tarde."
+    );
+    assert_eq!(
+        spoken_text("Reunión a las nueve quince por ciento."),
+        "Reunión a las nueve quince por ciento."
+    );
+    assert_eq!(
+        spoken_text("Reunión a las catorce treinta y cinco por ciento."),
+        "Reunión a las catorce treinta y cinco por ciento."
+    );
+    assert_eq!(
         spoken_text("Kokous kello yhdeksän viisitoista ihmistä tuli."),
         "Kokous kello yhdeksän viisitoista ihmistä tuli."
     );

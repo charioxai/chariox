@@ -893,9 +893,12 @@ fn is_amount_or_count_unit(w: &str) -> bool {
 /// word actually belongs to a following number/quantity ("hundred", "thousand", "million",
 /// "point", "percent", or a count/currency unit such as "people"/"items"/"euros").
 fn minute_belongs_to_following_number(parts: &[Part], after_idx: usize) -> bool {
-    let Some((_, w)) = next_word_lower_after(parts, after_idx) else {
+    let Some((idx1, w)) = next_word_lower_after(parts, after_idx) else {
         return false;
     };
+    if w == "por" {
+        return next_word_lower_after(parts, idx1 + 1).is_some_and(|(_, w2)| w2 == "ciento");
+    }
     is_amount_or_count_unit(w)
         || matches!(
             w,
@@ -913,7 +916,6 @@ fn minute_belongs_to_following_number(parts: &[Part], after_idx: usize) -> bool 
                 | "millones"
                 | "punto"
                 | "coma"
-                | "por"
                 | "sata"
                 | "sataa"
                 | "tuhat"
@@ -1124,6 +1126,15 @@ fn try_spoken_time_es(parts: &[Part], ws: &[(usize, &str, &str)]) -> Option<(Str
     for mlen in (1..=3.min(m_rem.len())).rev() {
         let m_words: Vec<&str> = m_rem[..mlen].iter().map(|x| x.2).collect();
         if m_words.last() == Some(&"y") {
+            continue;
+        }
+        // Never split a compound Spanish "<ten> y <1..9>" ("treinta y cinco por ciento") in half.
+        if mlen == 1
+            && es_ten(m_words[0]).is_some()
+            && m_rem.len() >= 3
+            && m_rem[1].2 == "y"
+            && es_one(m_rem[2].2).is_some_and(|v| (1..=9).contains(&v))
+        {
             continue;
         }
         if minute_belongs_to_following_number(parts, m_rem[mlen - 1].0 + 1) {
