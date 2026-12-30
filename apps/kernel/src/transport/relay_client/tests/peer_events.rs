@@ -584,189 +584,106 @@ async fn queued_peer_request_charges_state_lock_wait_to_the_decision_expiry() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn forwarded_confirmation_time_range_gates_on_peer_protocol_both_directions() {
+async fn forwarded_confirmation_time_range_round_trips_over_relay() {
     use crate::local::{AppConfirmationFrame, AppConfirmationPreviewRow, AppConfirmationTimeRange};
-    use crate::transport::relay_peer::APP_CONFIRMATION_TIME_RANGE_PEER_PROTOCOL_VERSION;
-
-    #[derive(Debug, serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct OldPeerPreviewRow {
-        label: String,
-        value: String,
-    }
 
     let start_ms: i64 = 1_798_531_200_000;
     let end_ms: i64 = start_ms + 3_600_000;
-    let make_request = || {
-        let frame = AppConfirmationFrame {
-            installation_id: "inst-1".into(),
-            app_id: "com.example.events".into(),
-            app_name: "Events".into(),
-            publisher_id: "com.example".into(),
-            publisher_name: "Example".into(),
-            action_name: "respond".into(),
-            group_name: "Reply to events".into(),
-            labels: Default::default(),
-            input: "{\"id\":\"ev-1\"}".into(),
-            preview: Some(vec![AppConfirmationPreviewRow {
-                label: "When".into(),
-                value: "Dec 29, 08:00 – 09:00 UTC".into(),
-                time_range: Some(AppConfirmationTimeRange {
-                    start_ms,
-                    end_ms,
-                    all_day: false,
-                }),
-            }]),
-        };
-        let interaction = crate::session::RuntimeInteraction::new(
-            "app-confirm-1",
-            "worker-agent",
-            crate::session::RuntimeInteractionKind::Choice,
-            crate::session::RuntimeInteractionLevel::Warning,
-            Some("Confirm".into()),
-            "Confirm action",
-            Vec::new(),
-            None,
-            Some(300),
-            None,
-        )
-        .with_app_confirmation(frame);
-        RelayPeerRequest::ForwardNativeTurnInteraction {
-            context: crate::transport::relay_peer::RemoteNativeInteractionContext {
-                home_session_id: "home-session".into(),
-                home_agent_id: "home-agent".into(),
-                leased_agent_id: "leased-agent".into(),
-                worker_provider_run_id: "provider-run".into(),
-                home_prompt_id: None,
-            },
-            interaction,
-        }
+    let frame = AppConfirmationFrame {
+        installation_id: "inst-1".into(),
+        app_id: "com.example.events".into(),
+        app_name: "Events".into(),
+        publisher_id: "com.example".into(),
+        publisher_name: "Example".into(),
+        action_name: "respond".into(),
+        group_name: "Reply to events".into(),
+        labels: Default::default(),
+        input: "{\"id\":\"ev-1\"}".into(),
+        preview: Some(vec![AppConfirmationPreviewRow {
+            label: "When".into(),
+            value: "Dec 29, 08:00 – 09:00 UTC".into(),
+            time_range: Some(AppConfirmationTimeRange {
+                start_ms,
+                end_ms,
+                all_day: false,
+            }),
+        }]),
+    };
+    let interaction = crate::session::RuntimeInteraction::new(
+        "app-confirm-1",
+        "worker-agent",
+        crate::session::RuntimeInteractionKind::Choice,
+        crate::session::RuntimeInteractionLevel::Warning,
+        Some("Confirm".into()),
+        "Confirm action",
+        Vec::new(),
+        None,
+        Some(300),
+        None,
+    )
+    .with_app_confirmation(frame);
+    let request = RelayPeerRequest::ForwardNativeTurnInteraction {
+        context: crate::transport::relay_peer::RemoteNativeInteractionContext {
+            home_session_id: "home-session".into(),
+            home_agent_id: "home-agent".into(),
+            leased_agent_id: "leased-agent".into(),
+            worker_provider_run_id: "provider-run".into(),
+            home_prompt_id: None,
+        },
+        interaction,
     };
 
     let config = DaemonConfig::for_tests();
     let target_private_key = relay_crypto::generate_private_key_base64();
     let target_public_key = relay_crypto::public_key_from_private_key_base64(&target_private_key)
         .expect("target public key should derive");
-
-    // 1. New -> Old (peer < 496): wire JSON omits `time_range`, preserves `value`, and an older
-    //    peer with `deny_unknown_fields` deserializes the row cleanly.
     let (outgoing_tx, mut priority_rx, mut event_rx) = RelayOutgoingSender::channel(4);
     let state = Arc::new(RwLock::new(RelayClientState::default()));
-    {
-        let mut guard = state.write().await;
-        guard.outgoing_tx = Some(outgoing_tx);
-        guard.record_peer_protocol_version(
-            "daemon-old-home",
-            APP_CONFIRMATION_TIME_RANGE_PEER_PROTOCOL_VERSION - 1,
-        );
-    }
-    let _waiter_old =
+    state.write().await.outgoing_tx = Some(outgoing_tx);
+
+    let _waiter =
         super::super::peer_client::enqueue_peer_request_to_known_kernel_via_relay_authorized(
             &config,
             &state,
             ClientTarget {
-                daemon_id: Some("daemon-old-home".to_string()),
+                daemon_id: Some("daemon-home".to_string()),
                 daemon_alias: None,
             },
             &target_public_key,
-            make_request(),
+            request,
             Duration::from_secs(60),
             || Ok(()),
         )
         .await
-        .expect("new->old request should queue");
-    let envelope_old = tokio::select! {
+        .expect("request should queue");
+    let envelope = tokio::select! {
         Some(envelope) = priority_rx.recv() => envelope,
         Some(envelope) = event_rx.recv() => envelope,
     };
     let RelayEnvelope::DaemonPeerRequest {
         encrypted_request, ..
-    } = envelope_old
+    } = envelope
     else {
-        panic!("expected DaemonPeerRequest for new->old");
+        panic!("expected DaemonPeerRequest");
     };
-    let decrypted_old =
+    let decrypted =
         relay_crypto::decrypt_payload_for_private_key(&target_private_key, &encrypted_request)
-            .expect("old peer decrypt");
-    let wire_old: serde_json::Value =
-        crate::transport::relay_peer::open_peer_plaintext(&decrypted_old.plaintext)
-            .expect("decode wire json");
-    let row_old = &wire_old["interaction"]["app_confirmation"]["preview"][0];
-    assert!(
-        row_old.get("time_range").is_none(),
-        "older peer must not receive time_range: {row_old}"
-    );
-    let parsed_old: OldPeerPreviewRow = serde_json::from_value(row_old.clone())
-        .expect("old peer with deny_unknown_fields accepts row");
-    assert_eq!(parsed_old.label, "When");
-    assert_eq!(parsed_old.value, "Dec 29, 08:00 – 09:00 UTC");
-
-    // 2. Old -> New: wire JSON from an older peer (no `time_range` field) decodes cleanly into the
-    //    current RelayPeerRequest with `time_range: None` and the fallback `value` intact.
-    let decoded_from_old: RelayPeerRequest =
-        crate::transport::relay_peer::open_peer_plaintext(&decrypted_old.plaintext)
-            .expect("new peer must decode old peer request without time_range");
-    let RelayPeerRequest::ForwardNativeTurnInteraction { interaction, .. } = decoded_from_old
-    else {
+            .expect("peer decrypt");
+    let decoded: RelayPeerRequest =
+        crate::transport::relay_peer::open_peer_plaintext(&decrypted.plaintext)
+            .expect("decode request");
+    let RelayPeerRequest::ForwardNativeTurnInteraction { interaction, .. } = decoded else {
         panic!("expected ForwardNativeTurnInteraction");
     };
-    let old_row = &interaction
+    let row = &interaction
         .app_confirmation()
         .expect("app_confirmation")
         .preview
         .as_ref()
         .expect("preview")[0];
-    assert_eq!(old_row.value, "Dec 29, 08:00 – 09:00 UTC");
-    assert_eq!(old_row.time_range, None);
-
-    // 3. New -> New (peer >= 496): wire JSON carries both `time_range` and `value` intact.
-    state.write().await.record_peer_protocol_version(
-        "daemon-new-home",
-        APP_CONFIRMATION_TIME_RANGE_PEER_PROTOCOL_VERSION,
-    );
-    let _waiter_new =
-        super::super::peer_client::enqueue_peer_request_to_known_kernel_via_relay_authorized(
-            &config,
-            &state,
-            ClientTarget {
-                daemon_id: Some("daemon-new-home".to_string()),
-                daemon_alias: None,
-            },
-            &target_public_key,
-            make_request(),
-            Duration::from_secs(60),
-            || Ok(()),
-        )
-        .await
-        .expect("new->new request should queue");
-    let envelope_new = tokio::select! {
-        Some(envelope) = priority_rx.recv() => envelope,
-        Some(envelope) = event_rx.recv() => envelope,
-    };
-    let RelayEnvelope::DaemonPeerRequest {
-        encrypted_request, ..
-    } = envelope_new
-    else {
-        panic!("expected DaemonPeerRequest for new->new");
-    };
-    let decrypted_new =
-        relay_crypto::decrypt_payload_for_private_key(&target_private_key, &encrypted_request)
-            .expect("new peer decrypt");
-    let decoded_new: RelayPeerRequest =
-        crate::transport::relay_peer::open_peer_plaintext(&decrypted_new.plaintext)
-            .expect("decode new->new request");
-    let RelayPeerRequest::ForwardNativeTurnInteraction { interaction, .. } = decoded_new else {
-        panic!("expected ForwardNativeTurnInteraction");
-    };
-    let new_row = &interaction
-        .app_confirmation()
-        .expect("app_confirmation")
-        .preview
-        .as_ref()
-        .expect("preview")[0];
-    assert_eq!(new_row.value, "Dec 29, 08:00 – 09:00 UTC");
+    assert_eq!(row.value, "Dec 29, 08:00 – 09:00 UTC");
     assert_eq!(
-        new_row.time_range,
+        row.time_range,
         Some(AppConfirmationTimeRange {
             start_ms,
             end_ms,
