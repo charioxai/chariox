@@ -1004,7 +1004,8 @@ impl KernelRuntimeState {
                             .await?;
                         return Ok(submission);
                     }
-                } else {
+                }
+                {
                     let is_remote_agent = owned
                         .agent_store
                         .get_agent(&target_agent_id)?
