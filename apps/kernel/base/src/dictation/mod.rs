@@ -12,6 +12,7 @@ pub mod engine;
 pub mod hints;
 pub mod languages;
 pub mod models;
+pub mod name_rescue;
 pub mod parakeet;
 pub mod remote;
 pub mod streaming;
@@ -934,6 +935,7 @@ impl DictationService {
         let owner_owned = owner.to_owned();
         let local_attempted_inner = local_attempted.clone();
         let fallback_reason_inner = fallback_reason_slot.clone();
+        let hints_for_rescue = hints.clone();
         let attempt = tokio::task::spawn_blocking(move || {
             if provider == DictationProvider::Local {
                 if !engine::has_local_speech_pcm(&pcm) {
@@ -1009,7 +1011,8 @@ impl DictationService {
         let outcome = match attempt {
             Ok(Ok(heard)) => {
                 let text = if used_local {
-                    spoken_text(&heard.text)
+                    let cleaned = spoken_text(&heard.text);
+                    name_rescue::rescue_local_names(&cleaned, &hints_for_rescue)
                 } else {
                     heard.text
                 };
@@ -1275,6 +1278,7 @@ impl DictationService {
         let window_bytes = window_pcm.len();
         let service = self.clone();
         let model_language = language.clone();
+        let hints_for_rescue = hints.clone();
         let attempt = tokio::task::spawn_blocking(move || {
             if let Some(key) = remote_key {
                 match service.services.transcribe_partial_with_hints(
@@ -1329,7 +1333,8 @@ impl DictationService {
             )
         })??;
         let cleaned = if used_local {
-            spoken_text(&heard.text)
+            let spoken = spoken_text(&heard.text);
+            name_rescue::rescue_local_names(&spoken, &hints_for_rescue)
         } else {
             heard.text
         };
@@ -1584,5 +1589,7 @@ mod hints_tests;
 mod latency_tests;
 #[cfg(test)]
 mod live_dictation_tests;
+#[cfg(test)]
+mod name_rescue_tests;
 #[cfg(test)]
 mod streaming_tests;
