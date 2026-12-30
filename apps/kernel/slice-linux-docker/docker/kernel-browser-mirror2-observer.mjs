@@ -3318,6 +3318,17 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return out;
     };
+    // Closed-root hosts whose external ink still is no longer painted (dismissed, emptied, or hidden),
+    // distinct from hosts that still paint ink outside the current viewport (scrolled offscreen).
+    const emptyInk = ids => {
+      const clear = [], gone = [];
+      for (const id of ids) {
+        const node = nodes.get(id);
+        if (!node?.isConnected || kindOf.get(id) !== 'tile') { gone.push(id); continue; }
+        if (invisible(node) || !closedInk(node, topBox(node))) clear.push(id);
+      }
+      return { clear, gone };
+    };
     // §2a lease geometry: live protection/identity and every owning viewport.
     // Private values only; no new packet fields or client-selected rectangles.
     const intersect = (a,b) => { const x=Math.max(a[0],b[0]),y=Math.max(a[1],b[1]);return [x,y,Math.max(0,Math.min(a[0]+a[2],b[0]+b[2])-x),Math.max(0,Math.min(a[1]+a[3],b[1]+b[3])-y)]; };
@@ -4701,6 +4712,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const node = nodes.get(id);
       return node?.isConnected && kindOf.get(id) === 'tile' && node.namespaceURI === HTML && node.localName === 'video' ? layersOver(node) : [];
     };
-    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, waitBlockingSheets, waitPendingImports, wake: wakeWaiters, flushAll, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, lossyRootNodes, applyConstructedSources, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, videoLayers, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, focusedNode, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuationDue() || deferred.size > 0 || records.length > 0 || overflow });
+    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, waitBlockingSheets, waitPendingImports, wake: wakeWaiters, flushAll, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, lossyRootNodes, applyConstructedSources, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, emptyInk, videoLayers, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, focusedNode, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuationDue() || deferred.size > 0 || records.length > 0 || overflow });
   }
 }
