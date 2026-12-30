@@ -65,8 +65,10 @@ export function useToolLoading(service: KernelToolLoading, kernel: OutlineKernel
   const value: ToolLoadingSettings | null = supportState !== "unsupported" && assistantView.state === "data" && roomAgentView.state === "data"
     ? { assistant: assistantView.data, roomAgent: roomAgentView.data }
     : null
+  const pending = connected && supportState !== "unsupported" && value === null
   return {
     value,
+    pending,
     setAssistant: assistantAction.run,
     setRoomAgent: roomAgentAction.run,
     writeOn,

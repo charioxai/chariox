@@ -36,23 +36,25 @@ function KernelToolLoadingRows({ service, kernel, kernels }: { readonly service:
     setting: "Assistant tools",
     kernels,
     appliesOn,
-    apply: id => setting.writeOn(id, "assistant", setting.value!.assistant),
+    apply: async id => { if (setting.value) await setting.writeOn(id, "assistant", setting.value.assistant) },
   })
   const allRoomAgent = useApplyToAllMachines({
     setting: "Room agent tools",
     kernels,
     appliesOn,
-    apply: id => setting.writeOn(id, "roomAgent", setting.value!.roomAgent),
+    apply: async id => { if (setting.value) await setting.writeOn(id, "roomAgent", setting.value.roomAgent) },
   })
-  if (setting.value === null) return null
+  if (setting.value === null && !setting.pending) return null
+  const loading = setting.value === null
   return (
     <ServiceSection label="Agent tools">
       <div className="machine-settings-rows" data-tool-loading-settings>
         <div className="settings-window-section">Agent tools</div>
         <ChoiceRow
           label="Assistant tools"
-          value={setting.value.assistant}
-          disabled={false}
+          value={setting.value?.assistant ?? "__loading__"}
+          placeholder=""
+          disabled={loading}
           options={assistantChoices}
           change={value => {
             const choice = assistantChoices.find(option => option.value === value)
@@ -62,8 +64,9 @@ function KernelToolLoadingRows({ service, kernel, kernels }: { readonly service:
         {allAssistant.control}
         <ChoiceRow
           label="Room agent tools"
-          value={setting.value.roomAgent}
-          disabled={false}
+          value={setting.value?.roomAgent ?? "__loading__"}
+          placeholder=""
+          disabled={loading}
           options={roomAgentChoices}
           change={value => {
             const choice = roomAgentChoices.find(option => option.value === value)
