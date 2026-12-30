@@ -263,7 +263,7 @@ test("warm-cache slice 5 (Room Extensions): warm reopen (even with agentId=null)
   // 1. Cold open populates DataStore; unmount, stall reads, reopen with agentId=null -> Frame 1 ALREADY shows agents & rows!
   await act(async () => root.render(
     <DataProvider store={store}>
-      <RoomExtensions navigator={navigator} kernelId={kernelId} roomId="room-1" agentId="a1" />
+      <RoomExtensions navigator={navigator} kernelId={kernelId} roomId="room-1" agentId="a1" onChanged={() => {}} />
     </DataProvider>,
   ))
   await flush()
@@ -274,7 +274,7 @@ test("warm-cache slice 5 (Room Extensions): warm reopen (even with agentId=null)
   stall = true
   await act(async () => root.render(
     <DataProvider store={store}>
-      <RoomExtensions navigator={navigator} kernelId={kernelId} roomId="room-1" agentId={null} />
+      <RoomExtensions navigator={navigator} kernelId={kernelId} roomId="room-1" agentId={null} onChanged={() => {}} />
     </DataProvider>,
   ))
   assert.equal(host.querySelector(".workflow-extensions-loading"), null, "warm reopen never flashes loading")
@@ -309,7 +309,7 @@ test("warm-cache slice 5 (Room Extensions): warm reopen (even with agentId=null)
   failOffline = true
   await act(async () => root.render(
     <DataProvider store={store}>
-      <RoomExtensions navigator={navigator} kernelId={kernelId} roomId="room-1" agentId="a1" />
+      <RoomExtensions navigator={navigator} kernelId={kernelId} roomId="room-1" agentId="a1" onChanged={() => {}} />
     </DataProvider>,
   ))
   await flush()
@@ -322,7 +322,7 @@ test("warm-cache slice 5 (Room Extensions): warm reopen (even with agentId=null)
   // 5. Condition 1a: switching machines never flashes k1's extensions for k2!
   await act(async () => root.render(
     <DataProvider store={store}>
-      <RoomExtensions navigator={navigator} kernelId={k2} roomId="room-1" agentId="a1" />
+      <RoomExtensions navigator={navigator} kernelId={k2} roomId="room-1" agentId="a1" onChanged={() => {}} />
     </DataProvider>,
   ))
   assert.deepEqual(labels(), [], "switching machines never flashes previous machine's extensions")
@@ -331,7 +331,7 @@ test("warm-cache slice 5 (Room Extensions): warm reopen (even with agentId=null)
   stall = true
   await act(async () => root.render(
     <DataProvider store={store}>
-      <RoomExtensions navigator={navigator} kernelId={kernelId} roomId="room-1" agentId="a1" />
+      <RoomExtensions navigator={navigator} kernelId={kernelId} roomId="room-1" agentId="a1" onChanged={() => {}} />
     </DataProvider>,
   ))
   assert.deepEqual(labels(), ["mail", "search"])
