@@ -34,32 +34,102 @@ fn invented_17_hints() -> Vec<String> {
 fn invented_300_hints() -> Vec<String> {
     let mut out = invented_17_hints();
     let app_stems = [
-        "Weatherly", "Morningstar", "Breadbox", "Milkrun", "Parkway", "Trainline",
-        "Dinnerly", "Slowpoke", "Timely", "CaminoApp", "VentanaOS", "PalomaMail",
-        "Tarkisto", "Kirjasto", "PuistoMap", "Leipomo", "Maitola", "AamuNews",
-        "Sääkello", "KotiHub", "ReittiGo", "LentoDesk", "MatkaPlan", "JunaTrack",
-        "RauhaNote", "Illalla", "HuomenBox", "ViestiPro", "Kysymys", "Vaihto",
-        "Reunio", "Versioner", "Pruebas", "TardeBox", "PuebloNet", "Vueltas",
-        "Recuerda", "Comprar", "Despacio", "CenarNow", "Llegada", "AntesApp",
-        "Deployer", "QuickFix", "ShortTest", "BuildBot", "MergeFlow", "LintGuard",
-        "AudioLab", "VoiceKit", "SoundBar", "MicCheck", "CallDesk", "RingTone",
-        "NotePad", "TaskGrid", "PlanBook", "DocVault", "CodeBase", "SnapShot",
+        "Weatherly",
+        "Morningstar",
+        "Breadbox",
+        "Milkrun",
+        "Parkway",
+        "Trainline",
+        "Dinnerly",
+        "Slowpoke",
+        "Timely",
+        "CaminoApp",
+        "VentanaOS",
+        "PalomaMail",
+        "Tarkisto",
+        "Kirjasto",
+        "PuistoMap",
+        "Leipomo",
+        "Maitola",
+        "AamuNews",
+        "Sääkello",
+        "KotiHub",
+        "ReittiGo",
+        "LentoDesk",
+        "MatkaPlan",
+        "JunaTrack",
+        "RauhaNote",
+        "Illalla",
+        "HuomenBox",
+        "ViestiPro",
+        "Kysymys",
+        "Vaihto",
+        "Reunio",
+        "Versioner",
+        "Pruebas",
+        "TardeBox",
+        "PuebloNet",
+        "Vueltas",
+        "Recuerda",
+        "Comprar",
+        "Despacio",
+        "CenarNow",
+        "Llegada",
+        "AntesApp",
+        "Deployer",
+        "QuickFix",
+        "ShortTest",
+        "BuildBot",
+        "MergeFlow",
+        "LintGuard",
+        "AudioLab",
+        "VoiceKit",
+        "SoundBar",
+        "MicCheck",
+        "CallDesk",
+        "RingTone",
+        "NotePad",
+        "TaskGrid",
+        "PlanBook",
+        "DocVault",
+        "CodeBase",
+        "SnapShot",
     ];
     for name in app_stems {
         out.push(name.to_owned());
     }
     let first_names = [
-        "Aino", "Eero", "Kaisa", "Mikko", "Olli", "Sanna", "Tapani", "Veera",
-        "Alvaro", "Beatriz", "Carmen", "Diego", "Elena", "Fernando", "Ines", "Javier",
-        "Lucia", "Mateo", "Nuria", "Pablo", "Raquel", "Sergio", "Teresa", "Valeria",
-        "Arthur", "Clara", "Daniel", "Evelyn", "Graham", "Hannah", "Isaac", "Julia",
-        "Liam", "Nora", "Oliver", "Priya", "Quentin", "Rachel", "Samuel", "Tessa",
+        "Aino", "Eero", "Kaisa", "Mikko", "Olli", "Sanna", "Tapani", "Veera", "Alvaro", "Beatriz",
+        "Carmen", "Diego", "Elena", "Fernando", "Ines", "Javier", "Lucia", "Mateo", "Nuria",
+        "Pablo", "Raquel", "Sergio", "Teresa", "Valeria", "Arthur", "Clara", "Daniel", "Evelyn",
+        "Graham", "Hannah", "Isaac", "Julia", "Liam", "Nora", "Oliver", "Priya", "Quentin",
+        "Rachel", "Samuel", "Tessa",
     ];
     let last_names = [
-        "Korhonen", "Virtanen", "Mäkinen", "Nieminen", "Laine", "Heikkinen",
-        "Koskinen", "Järvinen", "Lehtonen", "Salonen", "García", "Martínez",
-        "López", "Sánchez", "Romero", "Navarro", "Torres", "Domínguez",
-        "Bennett", "Carter", "Dawson", "Edwards", "Fletcher", "Garner",
+        "Korhonen",
+        "Virtanen",
+        "Mäkinen",
+        "Nieminen",
+        "Laine",
+        "Heikkinen",
+        "Koskinen",
+        "Järvinen",
+        "Lehtonen",
+        "Salonen",
+        "García",
+        "Martínez",
+        "López",
+        "Sánchez",
+        "Romero",
+        "Navarro",
+        "Torres",
+        "Domínguez",
+        "Bennett",
+        "Carter",
+        "Dawson",
+        "Edwards",
+        "Fletcher",
+        "Garner",
     ];
     let mut fi = 0usize;
     let mut li = 0usize;
@@ -72,14 +142,46 @@ fn invented_300_hints() -> Vec<String> {
         }
     }
     let rooms_and_agents = [
-        "design-review", "release-train", "finland-ops", "madrid-sync", "mobile-qa",
-        "kernel-audio", "build-farm", "sprint-board", "billing-desk", "docs-triage",
-        "alpha-agent", "beta-helper", "gamma-watch", "delta-scout", "omega-runner",
-        "nordic-room", "iberia-room", "london-desk", "berlin-hub", "tokyo-watch",
-        "orion-bot", "polaris-ops", "vega-agent", "altair-room", "rigel-sync",
-        "sirius-qa", "deneb-ci", "capella-ui", "procyon-db", "spica-net",
-        "antares-sec", "canopus-ux", "arcturus-dev", "aldebaran-ops", "fomalhaut-qa",
-        "regulus-ci", "castor-ui", "pollux-api", "bellatrix-web", "mintaka-ios",
+        "design-review",
+        "release-train",
+        "finland-ops",
+        "madrid-sync",
+        "mobile-qa",
+        "kernel-audio",
+        "build-farm",
+        "sprint-board",
+        "billing-desk",
+        "docs-triage",
+        "alpha-agent",
+        "beta-helper",
+        "gamma-watch",
+        "delta-scout",
+        "omega-runner",
+        "nordic-room",
+        "iberia-room",
+        "london-desk",
+        "berlin-hub",
+        "tokyo-watch",
+        "orion-bot",
+        "polaris-ops",
+        "vega-agent",
+        "altair-room",
+        "rigel-sync",
+        "sirius-qa",
+        "deneb-ci",
+        "capella-ui",
+        "procyon-db",
+        "spica-net",
+        "antares-sec",
+        "canopus-ux",
+        "arcturus-dev",
+        "aldebaran-ops",
+        "fomalhaut-qa",
+        "regulus-ci",
+        "castor-ui",
+        "pollux-api",
+        "bellatrix-web",
+        "mintaka-ios",
     ];
     for name in rooms_and_agents {
         if out.len() >= 300 {
@@ -137,11 +239,17 @@ fn rescues_misheard_local_names_and_preserves_finnish_suffixes() {
         "Where is Maren Lind right now?"
     );
     assert_eq!(
-        rescue_local_names("Check the browser tab for Chariot. Then tell Maren Linz.", &hints),
+        rescue_local_names(
+            "Check the browser tab for Chariot. Then tell Maren Linz.",
+            &hints
+        ),
         "Check the Browser tab for Chariox. Then tell Maren Lind."
     );
     assert_eq!(
-        rescue_local_names("Open calendar and to do, then send an email on Hitub.", &hints),
+        rescue_local_names(
+            "Open calendar and to do, then send an email on Hitub.",
+            &hints
+        ),
         "Open Calendar and ToDo, then send an email on GitHub."
     );
     assert_eq!(
@@ -165,21 +273,26 @@ fn three_hundred_invented_names_produce_zero_false_hits_on_ordinary_prose() {
     let hints = invented_300_hints();
     assert_eq!(hints.len(), 300);
 
-    let mut false_hits = 0usize;
+    let mut false_hits = Vec::new();
     for &(lang, sentence) in ORDINARY_PROSE_NO_NAMES {
         let out = rescue_local_names(sentence, &hints);
         if out != sentence {
-            false_hits += 1;
-            panic!(
-                "false hit with 300 names on [{lang}]:\n  IN : {sentence}\n  OUT: {out}"
-            );
+            false_hits.push(format!("[{lang}] IN={sentence:?} OUT={out:?}"));
         }
     }
-    assert_eq!(false_hits, 0);
+    assert!(
+        false_hits.is_empty(),
+        "expected 0 false hits with 300 names, got {}:\n{}",
+        false_hits.len(),
+        false_hits.join("\n")
+    );
 
     // Even with 300 hints loaded, real target names are still rescued cleanly.
     assert_eq!(
-        rescue_local_names("Open calendar and to do for Chariot and Marin Lind.", &hints),
+        rescue_local_names(
+            "Open calendar and to do for Chariot and Marin Lind.",
+            &hints
+        ),
         "Open Calendar and ToDo for Chariox and Maren Lind."
     );
 }

@@ -111,11 +111,10 @@ impl KernelRuntimeState {
             .snapshot()
             .user_config
             .credential_vault;
-        let wants_hints = needs_resolution
-            && (provider == crate::local::DictationProvider::Openai
-                || (self.owned.dictation.model_ready() && !self.owned.dictation.uses_parakeet()));
-        let hints = if wants_hints {
+        let hints = if needs_resolution && provider == crate::local::DictationProvider::Openai {
             self.dictation_name_hints(owner).await
+        } else if needs_resolution && self.owned.dictation.model_ready() {
+            self.dictation_local_name_hints(owner).await
         } else {
             Vec::new()
         };
@@ -205,6 +204,19 @@ impl KernelRuntimeState {
     /// Chariox, installed Apps, most recently used agents/Assistants and Rooms, and Contacts
     /// (names only; never numbers, mail addresses or logs).
     pub async fn dictation_name_hints(&self, owner: &str) -> Vec<String> {
+        crate::dictation::hints::collect_names(self.dictation_name_sources(owner).await)
+    }
+
+    /// Collects up to 300 sanitized local machine names strictly for on-device post-decode
+    /// name rescue (kept in kernel memory only; never logged or sent to a remote service).
+    pub async fn dictation_local_name_hints(&self, owner: &str) -> Vec<String> {
+        crate::dictation::hints::collect_local_names(self.dictation_name_sources(owner).await)
+    }
+
+    async fn dictation_name_sources(
+        &self,
+        owner: &str,
+    ) -> crate::dictation::hints::DictationNameSources {
         let store = self.durable_state_store().clone();
         let owner_owned = owner.to_owned();
         let apps = tokio::task::spawn_blocking(move || {
@@ -291,12 +303,12 @@ impl KernelRuntimeState {
             })
             .unwrap_or_default();
 
-        crate::dictation::hints::collect_names(crate::dictation::hints::DictationNameSources {
+        crate::dictation::hints::DictationNameSources {
             apps,
             agents: agent_entries.into_iter().map(|(_, name)| name).collect(),
             rooms: room_entries.into_iter().map(|(_, name)| name).collect(),
             contacts,
-        })
+        }
     }
 
     /// Ends the download when the phone leaves Wi-Fi, if the person did not agree to mobile data, and when a call needs
