@@ -10,6 +10,8 @@ export const phoneServiceStyles = `
   .terminal-os .phone-service-section :is(button,input:not([type=checkbox]),select,summary) { min-height: var(--touch-target); max-width: 100%; }
   .terminal-os .phone-service-section :is(dl > div,.workflow-edge-turn-schema) { display: flex; justify-content: space-between; gap: var(--density-gap); overflow-wrap: anywhere; }
   .terminal-os .shell .skills-design :is(.skills-button,.skills-state,.skills-row-main,.window-action,.skills-tab) { min-height: var(--touch-target); }
+  .terminal-os .shell .skills-design :is(.skills-row,.skills-group-head) { grid-template-columns: minmax(0,1fr) calc(var(--px) * 100) var(--touch-target); }
+  .terminal-os .shell .skills-design :is(.skills-row,.skills-group-head) > .window-action { width: var(--touch-target); min-width: var(--touch-target); }
   .terminal-os .shell .skills-design .skills-row-main { flex-direction: column; align-items: start; gap: var(--density-pad-block); }
   .terminal-os .shell .skills-design .skills-row-main > * { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }
   .terminal-os .shell .workflow-react-flow :is(.react-flow__controls-button,.wf-canvas-panel button) { min-width: var(--touch-target); min-height: var(--touch-target); }
@@ -66,6 +68,8 @@ export const phoneServiceStyles = `
   .terminal-os .shell .settings-shell .settings-kernel-inventory .settings-kernel-management-row .kernel-choice-name { flex: 1 1 calc(var(--density-row) * 5); }
   .terminal-os .shell .settings-shell .settings-kernel-inventory .settings-kernel-management-row .kernel-choice-name > small { white-space: normal; overflow: visible; text-overflow: clip; }
   .terminal-os .shell .settings-shell .settings-kernel-management-row.settings-app-row { flex-wrap: nowrap; }
+  .terminal-os .shell .settings-shell .settings-app-action.settings-app-action { height: auto; min-height: var(--touch-target); }
+  .terminal-os .shell .settings-shell .settings-app-more.settings-app-more { width: var(--touch-target); min-width: var(--touch-target); }
   .terminal-os .shell .settings-shell .settings-kernel-management-row > button:not(:where(.settings-app-action)) { min-height: var(--density-row); padding-inline: calc(var(--density-pad-inline) + var(--density-pad-block)); }
   .terminal-os .settings-shell :is(.settings-account-text,.nav-row span,.settings-window-section) { white-space: normal; overflow-wrap: anywhere; }
   .terminal-os .shell .settings-shell .settings-account-top-agents { padding-left: var(--density-pad-inline); }
