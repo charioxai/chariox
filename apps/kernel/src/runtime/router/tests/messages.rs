@@ -3255,10 +3255,12 @@ fn row_2759_emergency_and_paid_numbers_blocked_by_contact_name_and_by_thread() {
     };
     add_contact("Alert Desk Test", "112");
     add_contact("Alert Plus Test", "+112");
+    add_contact("Alert Country Test", "+358112");
     add_contact("Paid Service Test", "+18765550100");
 
-    // 1) Emergency numbers saved under a contact name must be refused outright (0 sent, no card).
-    for contact_name in ["Alert Desk Test", "Alert Plus Test"] {
+    // 1) Emergency numbers (short, plus-prefixed, and country-prefixed) saved under a contact name
+    // must be refused outright (0 sent, no card).
+    for contact_name in ["Alert Desk Test", "Alert Plus Test", "Alert Country Test"] {
         let err = rig
             .tool(
                 MESSAGES_SEND,
@@ -3272,29 +3274,54 @@ fn row_2759_emergency_and_paid_numbers_blocked_by_contact_name_and_by_thread() {
     }
     assert!(rig.backend.sent_messages().is_empty());
 
-    // 2) Emergency thread (even if ingested as a thread) cannot be texted by thread_id.
-    let emergency_item = rig
-        .backend
-        .push_incoming("112", "Alert notice", 1_700_000_040_000);
-    let emergency_thread_id = rig.harness.block_on_test_task(async {
-        let state = rig.harness.runtime_state();
-        let ev = state
-            .messages_service()
-            .ingest_modem_sms(&rig.owner, emergency_item)
-            .await
-            .unwrap()
-            .expect("event");
-        ev.thread.thread_id
-    });
+    // 2) Existing replyable (`can_reply: true`) emergency thread must hit `refuse_emergency_sms`
+    // (never `messages_thread_read_only`, never sent, no card) on both Send and ProposeAgentReply.
+    let emergency_thread_id = "thread-emergency-replyable-test".to_string();
+    rig.harness
+        .runtime_state()
+        .durable_state_store()
+        .record_sms_message(crate::durable_state::StoredSmsRecord {
+            message_id: "msg-emergency-replyable-test".to_string(),
+            thread_id: emergency_thread_id.clone(),
+            owner_user_id: rig.owner.clone(),
+            peer: "+358112".to_string(),
+            can_reply: true,
+            direction: crate::local::SmsDirection::Inbound,
+            state: crate::local::SmsDeliveryState::Received,
+            body: "Alert notice".to_string(),
+            timestamp_ms: 1_700_000_040_000,
+            read_at_ms: None,
+            sent_by: crate::local::SmsSenderKind::Peer,
+            agent_id: None,
+            session_id: None,
+            modem_sms_path: None,
+            error_code: None,
+            error_message: None,
+        })
+        .expect("record replyable emergency thread");
     let emergency_thread_err = rig
         .tool(
             MESSAGES_SEND,
             serde_json::json!({ "to": emergency_thread_id, "body": "Test reply" }),
         )
-        .expect_err("replying to an emergency thread must be refused");
+        .expect_err("replying to a replyable emergency thread must hit refuse_emergency_sms");
     assert!(
-        !emergency_thread_err.to_string().is_empty(),
-        "emergency thread refusal must error"
+        emergency_thread_err.to_string().contains("emergency")
+            && emergency_thread_err.to_string().contains("Nothing was sent"),
+        "expected messages_emergency_number refusal on replyable emergency thread: {emergency_thread_err}"
+    );
+    let emergency_propose_err = rig
+        .tool(
+            MESSAGES_PROPOSE_REPLY,
+            serde_json::json!({ "thread_id": emergency_thread_id, "body": "Test reply" }),
+        )
+        .expect_err("propose_reply on a replyable emergency thread must hit refuse_emergency_sms");
+    assert!(
+        emergency_propose_err.to_string().contains("emergency")
+            && emergency_propose_err
+                .to_string()
+                .contains("Nothing was sent"),
+        "expected messages_emergency_number refusal on propose_reply: {emergency_propose_err}"
     );
     assert!(rig.backend.sent_messages().is_empty());
 

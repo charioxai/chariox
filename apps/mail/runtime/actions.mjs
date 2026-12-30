@@ -2274,16 +2274,21 @@ function collapseSpelledName(raw) {
   return out.join(' ').trim();
 }
 
-function formatSingleContactEmail(said, person) {
+function uniqueEmails(emails) {
   const seen = new Set();
   const unique = [];
-  for (const email of person.emails) {
+  for (const email of emails ?? []) {
     const key = email.toLowerCase();
     if (!seen.has(key)) {
       seen.add(key);
       unique.push(email);
     }
   }
+  return unique;
+}
+
+function formatSingleContactEmail(said, person) {
+  const unique = uniqueEmails(person.emails);
   if (unique.length > 1) {
     const err = new Error(
       `'${person.name}' has more than one email address (${unique.join(', ')}). Ask the person one short question to pick which one, then call mail_draft again with that email address. Nothing was drafted.`,
@@ -2295,8 +2300,16 @@ function formatSingleContactEmail(said, person) {
 }
 
 function recipientNearMatchError(said, person) {
+  const unique = uniqueEmails(person.emails);
+  if (unique.length > 1) {
+    const err = new Error(
+      `No exact contact named '${said}'; the closest saved contact '${person.name}' has more than one email address (${unique.join(', ')}). Ask the person one short question to pick which one, then call mail_draft again with that email address. Nothing was drafted.`,
+    );
+    err.code = 'RECIPIENT_AMBIGUOUS';
+    return err;
+  }
   const err = new Error(
-    `No contact named '${said}' with an email address; the closest saved contact is '${person.name}' (${person.emails[0]}). If that is the sole near match and differs only by sound or accent, call mail_draft again with that exact name or email address; otherwise ask them one short question. Nothing was drafted.`,
+    `No contact named '${said}' with an email address; the closest saved contact is '${person.name}' (${unique[0]}). If that is the sole near match and differs only by sound or accent, call mail_draft again with that exact name or email address; otherwise ask them one short question. Nothing was drafted.`,
   );
   err.code = 'RECIPIENT_NEAR_MATCH';
   return err;
@@ -2305,7 +2318,7 @@ function recipientNearMatchError(said, person) {
 function recipientAmbiguousError(said, people) {
   const list = people
     .slice(0, 5)
-    .map((p) => `${p.name} (${p.emails[0]})`)
+    .map((p) => `${p.name} (${uniqueEmails(p.emails).join(', ')})`)
     .join(', ');
   const err = new Error(
     `More than one contact matches '${said}': ${list}. Ask the person one short question to pick which one, then call mail_draft again with that exact name or email address. Nothing was drafted.`,

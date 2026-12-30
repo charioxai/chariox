@@ -369,6 +369,78 @@ test('mail_draft accent-folds exact matches without asking and guards sound-only
       /Nothing was drafted/.test(err.message),
   );
   assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, draftsBefore);
+
+  // A near-matched contact with 2+ distinct email addresses must refuse as RECIPIENT_AMBIGUOUS
+  // listing all unique emails (never RECIPIENT_NEAR_MATCH inviting silent retry with emails[0]).
+  const multiBook = [
+    {
+      name: 'Tuomas Multi Test',
+      emails: [
+        { address: 'tuomas.home@example.fi' },
+        { address: 'tuomas.work@example.fi' },
+        { address: 'TUOMAS.HOME@example.fi' },
+      ],
+      otherNames: [],
+    },
+    {
+      name: 'Tuomas Other Test',
+      emails: [{ address: 'tuomas.other@example.fi' }],
+      otherNames: [],
+    },
+  ];
+  const multiNearOnlyActions = new MailActions({
+    db,
+    log: { write() {} },
+    contacts: {
+      search: async (query) => {
+        const q = String(query ?? '').trim().toLowerCase();
+        if (!q) return [multiBook[0]];
+        return [multiBook[0]].filter((p) => p.name.toLowerCase().includes(q));
+      },
+    },
+  });
+  await assert.rejects(
+    () =>
+      multiNearOnlyActions.mailDraft({
+        accountId: 'acc-1',
+        to: ['Tumas Multi Test'],
+        subject: 'Hei',
+        textBody: 'Viesti.',
+      }),
+    (err) =>
+      err.code === 'RECIPIENT_AMBIGUOUS' &&
+      /tuomas\.home@example\.fi/.test(err.message) &&
+      /tuomas\.work@example\.fi/.test(err.message) &&
+      /Nothing was drafted/.test(err.message),
+  );
+  // Multi-candidate ambiguity also lists all unique emails for each candidate.
+  const multiAmbigActions = new MailActions({
+    db,
+    log: { write() {} },
+    contacts: {
+      search: async (query) => {
+        const q = String(query ?? '').trim().toLowerCase();
+        if (!q) return multiBook;
+        return multiBook.filter((p) => p.name.toLowerCase().includes(q));
+      },
+    },
+  });
+  await assert.rejects(
+    () =>
+      multiAmbigActions.mailDraft({
+        accountId: 'acc-1',
+        to: ['Tuomas'],
+        subject: 'Hei',
+        textBody: 'Viesti.',
+      }),
+    (err) =>
+      err.code === 'RECIPIENT_AMBIGUOUS' &&
+      /tuomas\.home@example\.fi/.test(err.message) &&
+      /tuomas\.work@example\.fi/.test(err.message) &&
+      /tuomas\.other@example\.fi/.test(err.message) &&
+      /Nothing was drafted/.test(err.message),
+  );
+  assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, draftsBefore);
 });
 
 test('mail_draft refuses ambiguous multi-email, duplicate-name, and cc/bcc names without saving a draft, and deduplicates case-only duplicate emails', async (t) => {
