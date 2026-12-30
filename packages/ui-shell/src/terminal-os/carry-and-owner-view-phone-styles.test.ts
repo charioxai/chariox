@@ -23,6 +23,11 @@ test("phoneServiceStyles clears phone dock+prompt for owner-view-indicator and r
   )
   assert.match(
     phoneServiceStyles,
+    /\.terminal-os \.shell\[data-phone-window="true"\] > \.owner-view-indicator\s*\{/,
+    "owner-view-indicator under [data-phone-window=true] uses a direct-child combinator (Wave 59)",
+  )
+  assert.match(
+    phoneServiceStyles,
     /\.terminal-os \.shell \.owner-view-indicator :is\(button,\s*\.button-compact\.button-compact\)\s*\{[^}]*min-height:\s*var\(--touch-target\)/,
     "owner-view-indicator End view button beats .button-compact.button-compact to meet --touch-target",
   )
