@@ -83,3 +83,15 @@ test("row 3003: unnamed or 'default' account label falls back to the provider di
   assert.equal(readUsageLimit(stop({ state: "asking" }, { provider: "claude", account_profile: "default", account_label: "default" }))?.accountLabel, "Claude")
   assert.equal(readUsageLimit(stop({ state: "asking" }, { provider: "claude", account_profile: "default", account_label: "" }))?.accountLabel, "Claude")
 })
+
+test("usageLimitWording never emits undefined or an empty name when accountLabel is missing or blank", t => {
+  const previous = registeredProviders()
+  t.after(() => { if (previous.length === 0) clearProviderRegistry(); else setProviderRegistry(previous) })
+  setProviderRegistry([
+    { id: "codex", display_name: "Codex", backends: [], hosts_third_party_models: false },
+  ])
+  const time = (atMs: number) => `<${atMs}>`
+  assert.equal(usageLimitWording({ ...limit({ state: "asking" }, 5), accountLabel: "" }, time), "Paused, Codex hit its usage limit, resets <5>")
+  assert.equal(usageLimitWording({ ...limit({ state: "asking" }, 5), accountLabel: undefined as unknown as string }, time), "Paused, Codex hit its usage limit, resets <5>")
+  assert.equal(usageLimitWording({ ...limit({ state: "asking" }, null), provider: "", accountLabel: "" }, time), "Paused, this provider hit its usage limit")
+})
