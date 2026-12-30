@@ -4,7 +4,7 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
-import { savePromptDraft } from "@chariox/terminal-domain"
+import { holdUnsentPrompt, readUnacceptedPrompt, releaseUnsentPrompt, savePromptDraft } from "@chariox/terminal-domain"
 import { memoryStorage, mount } from "./shell-test-support.js"
 
 for (const compact of [false, true]) {
@@ -68,4 +68,49 @@ test("row 2991: moving focus to Send keeps the words the person is about to send
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   assert.equal(shell.doc.activeElement, send)
   assert.equal(field.value, "alphaw")
+})
+
+const target = JSON.stringify(["k1", "room-1", "agent", "agent-1"])
+const person = "person-1"
+const draft = { text: "ready to send", attachments: [] }
+async function openDraft(t: test.TestContext, compact = false) {
+  const storage = memoryStorage()
+  assert.ok(savePromptDraft(storage, person, target, draft).saved)
+  const shell = await mount(t, { storage, compact })
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: null }))
+  await shell.openRoom()
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(field.value, draft.text)
+  const view = shell.doc.defaultView!
+  const key = [...storage.values.keys()].find(name => name.startsWith("chariox.os.v1.prompt:"))!
+  const changed = async () => {
+    await act(async () => { view.dispatchEvent(new view.StorageEvent("storage", { key, newValue: storage.values.get(key) })) })
+  }
+  return { shell, storage, field, view, changed }
+}
+
+test("row 2991: page B sends, untouched page A closes and nothing comes back", async t => {
+  const { storage, field, view, changed } = await openDraft(t)
+  const entry = { sendId: "outgoing", draftId: target, draft }
+  assert.ok(holdUnsentPrompt(storage, person, entry).saved)
+  await changed()
+  assert.ok(releaseUnsentPrompt(storage, person, entry.sendId).saved)
+  await changed()
+  assert.equal(field.value, "")
+  await act(async () => { view.dispatchEvent(new view.Event("pagehide")) })
+  assert.equal(readUnacceptedPrompt(storage, person, target).text, "")
+})
+
+test("row 2991: a phone closes after the other page cleared the draft, without saving it again", async t => {
+  const { storage, field, view, changed } = await openDraft(t, true)
+  await act(async () => {
+    field.focus()
+    field.value = "still editing"
+    field.dispatchEvent(new view.Event("input", { bubbles: true }))
+  })
+  assert.ok(savePromptDraft(storage, person, target, { text: "", attachments: [] }).saved)
+  await changed()
+  assert.equal(field.value, "still editing")
+  await act(async () => { view.dispatchEvent(new view.Event("pagehide")) })
+  assert.equal(readUnacceptedPrompt(storage, person, target).text, "")
 })
