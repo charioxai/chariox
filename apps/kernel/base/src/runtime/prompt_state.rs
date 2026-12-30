@@ -13,6 +13,16 @@ mod queue_promotion;
 mod skill_authority;
 pub use profile_transition::AgentProfileTransitionClaim;
 
+/// Outcome of admitting a prompt under the `PromptStateOwner` lock when starting immediately
+/// requires an active provider run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptAdmissionOutcome {
+    Started { prompt: PromptQueueItem },
+    Queued { prompt: PromptQueueItem },
+    Replayed(PromptSubmissionOutcome),
+    NeedsProviderRun,
+}
+
 #[doc(hidden)]
 pub const PROMPT_QUEUE_LIMIT: usize = 128;
 
@@ -1055,7 +1065,35 @@ impl PromptStateOwner {
         force_queue: bool,
         allow_queue: bool,
     ) -> Result<PromptSubmissionOutcome, DaemonError> {
-        self.submit_prepared_prompt_inner(session, prompt, force_queue, allow_queue, false)
+        Self::into_submission_outcome(self.submit_prepared_prompt_inner(
+            session,
+            prompt,
+            force_queue,
+            allow_queue,
+            false,
+            true,
+        )?)
+    }
+
+    /// Admits a prompt under the `PromptStateOwner` lock. When the gate is open to start
+    /// immediately and `has_provider_run` is false, returns `NeedsProviderRun` without mutating
+    /// prompt state so the caller can launch a fresh run first (Row 2886).
+    pub fn admit_prepared_prompt_with_queue_policy(
+        &self,
+        session: &RuntimeSession,
+        prompt: PromptQueueItem,
+        force_queue: bool,
+        allow_queue: bool,
+        has_provider_run: bool,
+    ) -> Result<PromptAdmissionOutcome, DaemonError> {
+        self.submit_prepared_prompt_inner(
+            session,
+            prompt,
+            force_queue,
+            allow_queue,
+            false,
+            has_provider_run,
+        )
     }
 
     /// Submits `prompt` only once `commit` made the resulting `(active, queued)` state durable,
@@ -1221,7 +1259,27 @@ impl PromptStateOwner {
         session: &RuntimeSession,
         prompt: PromptQueueItem,
     ) -> Result<PromptSubmissionOutcome, DaemonError> {
-        self.submit_prepared_prompt_inner(session, prompt, false, false, true)
+        Self::into_submission_outcome(
+            self.submit_prepared_prompt_inner(session, prompt, false, false, true, true)?,
+        )
+    }
+
+    fn into_submission_outcome(
+        outcome: PromptAdmissionOutcome,
+    ) -> Result<PromptSubmissionOutcome, DaemonError> {
+        match outcome {
+            PromptAdmissionOutcome::Started { prompt } => {
+                Ok(PromptSubmissionOutcome::Started { prompt })
+            }
+            PromptAdmissionOutcome::Queued { prompt } => {
+                Ok(PromptSubmissionOutcome::Queued { prompt })
+            }
+            PromptAdmissionOutcome::Replayed(outcome) => Ok(outcome),
+            PromptAdmissionOutcome::NeedsProviderRun => Err(DaemonError::LocalTransport {
+                operation: "submit prompt",
+                message: "prompt admission required a provider run".into(),
+            }),
+        }
     }
 
     fn submit_prepared_prompt_inner(
@@ -1231,7 +1289,8 @@ impl PromptStateOwner {
         force_queue: bool,
         allow_queue: bool,
         stopped_start: bool,
-    ) -> Result<PromptSubmissionOutcome, DaemonError> {
+        has_provider_run: bool,
+    ) -> Result<PromptAdmissionOutcome, DaemonError> {
         let agent_id = prompt.target_agent_id().to_string();
         let mut owner =
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
@@ -1259,7 +1318,7 @@ impl PromptStateOwner {
                 fingerprint,
                 &prompt,
             )? {
-                return Ok(outcome);
+                return Ok(PromptAdmissionOutcome::Replayed(outcome));
             }
         }
         let backlog_parked = backlog_parked(session, &agent_id);
@@ -1278,6 +1337,9 @@ impl PromptStateOwner {
             self.admission_starts(&mut owner, session, &prompt, force_queue)
         };
         if starts {
+            if !has_provider_run {
+                return Ok(PromptAdmissionOutcome::NeedsProviderRun);
+            }
             let state = owner.ensure_agent_state(session, &agent_id);
             prompt.set_durable_initially_queued(false);
             prompt.set_durable_delivery(
@@ -1288,7 +1350,7 @@ impl PromptStateOwner {
             prompt.set_status(PromptStatus::Running);
             state.set_active_prompt(Some(prompt.clone()));
             state.bind_sudo_work();
-            Ok(PromptSubmissionOutcome::Started { prompt })
+            Ok(PromptAdmissionOutcome::Started { prompt })
         } else {
             if stopped_start {
                 return Err(DaemonError::LocalTransport {
@@ -1359,7 +1421,7 @@ impl PromptStateOwner {
                     .unwrap_or(state.queued_prompts.len());
                 state.queued_prompts.insert(insert_at, prompt.clone());
             }
-            Ok(PromptSubmissionOutcome::Queued { prompt })
+            Ok(PromptAdmissionOutcome::Queued { prompt })
         }
     }
 
@@ -3420,6 +3482,134 @@ mod tests {
                 .id(),
             "active-prompt"
         );
+    }
+
+    #[test]
+    fn row2886_admit_requires_provider_run_only_when_starting_and_keeps_replay_idempotent() {
+        let owner = PromptStateOwner::default();
+        let session = RuntimeSession::new(
+            "session-row2886",
+            crate::session::ProjectId::test(),
+            None,
+            "workspace-row2886",
+            "worktree-row2886",
+            "machine-row2886",
+            "daemon-row2886",
+        );
+
+        let idle_prompt = PromptQueueItem::new(
+            "idle-without-run",
+            "attachment-1",
+            "agent-1",
+            "hello",
+            PromptStatus::Queued,
+        );
+        assert_eq!(
+            owner
+                .admit_prepared_prompt_with_queue_policy(
+                    &session,
+                    idle_prompt.clone(),
+                    false,
+                    true,
+                    false
+                )
+                .unwrap(),
+            PromptAdmissionOutcome::NeedsProviderRun
+        );
+        assert!(owner.active_prompt_for_agent(&session, "agent-1").is_none());
+        assert_eq!(owner.queued_prompt_count_for_agent(&session, "agent-1"), 0);
+
+        assert_eq!(
+            owner
+                .admit_prepared_prompt_with_queue_policy(&session, idle_prompt, false, false, false)
+                .unwrap(),
+            PromptAdmissionOutcome::NeedsProviderRun
+        );
+        assert!(owner.active_prompt_for_agent(&session, "agent-1").is_none());
+
+        let forced = PromptQueueItem::new(
+            "forced-without-run",
+            "attachment-1",
+            "agent-1",
+            "wait in queue",
+            PromptStatus::Queued,
+        );
+        let PromptAdmissionOutcome::Queued {
+            prompt: forced_queued,
+        } = owner
+            .admit_prepared_prompt_with_queue_policy(&session, forced, true, true, false)
+            .unwrap()
+        else {
+            panic!("forced queue must queue even without a provider run");
+        };
+        assert!(owner.active_prompt_for_agent(&session, "agent-1").is_none());
+        assert_eq!(owner.queued_prompt_count_for_agent(&session, "agent-1"), 1);
+        assert!(owner
+            .remove_queued_prompt(&session, "agent-1", forced_queued.id())
+            .is_some());
+        assert_eq!(owner.queued_prompt_count_for_agent(&session, "agent-1"), 0);
+
+        let active = PromptQueueItem::new(
+            "active-durable",
+            "attachment-1",
+            "agent-1",
+            "active work",
+            PromptStatus::Queued,
+        )
+        .with_durable_operation("op-2886", "fp-2886");
+        assert!(matches!(
+            owner
+                .admit_prepared_prompt_with_queue_policy(
+                    &session,
+                    active.clone(),
+                    false,
+                    true,
+                    true
+                )
+                .unwrap(),
+            PromptAdmissionOutcome::Started { .. }
+        ));
+
+        let concurrent = PromptQueueItem::new(
+            "concurrent-no-run",
+            "attachment-1",
+            "agent-1",
+            "while active",
+            PromptStatus::Queued,
+        );
+        assert!(owner
+            .admit_prepared_prompt_with_queue_policy(
+                &session,
+                concurrent.clone(),
+                false,
+                false,
+                false
+            )
+            .is_err());
+        assert_eq!(owner.queued_prompt_count_for_agent(&session, "agent-1"), 0);
+
+        assert!(matches!(
+            owner
+                .admit_prepared_prompt_with_queue_policy(&session, active, false, true, false)
+                .unwrap(),
+            PromptAdmissionOutcome::Replayed(PromptSubmissionOutcome::Started { ref prompt })
+                if prompt.id() == "active-durable"
+        ));
+        assert_eq!(
+            owner
+                .active_prompt_for_agent(&session, "agent-1")
+                .unwrap()
+                .id(),
+            "active-durable"
+        );
+
+        assert!(matches!(
+            owner
+                .admit_prepared_prompt_with_queue_policy(&session, concurrent, false, true, false)
+                .unwrap(),
+            PromptAdmissionOutcome::Queued { .. }
+        ));
+        assert_eq!(owner.queued_prompt_count_for_agent(&session, "agent-1"), 1);
     }
 
     #[test]

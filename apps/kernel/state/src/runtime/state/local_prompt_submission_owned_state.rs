@@ -298,9 +298,43 @@ impl KernelRuntimeOwnedState {
         };
         let sudo_deferred = self.sudo_work_defers(&session, &target_agent_id, prompt.id());
         let _admission = self.begin_managed_activity_admission()?;
-        let outcome = self
+        let outcome = match self
             .prompt_state_owner
-            .submit_prepared_prompt_with_queue_policy(&session, prompt, force_queue, allow_queue)?;
+            .admit_prepared_prompt_with_queue_policy(
+                &session,
+                prompt,
+                force_queue,
+                allow_queue,
+                provider_run_id.is_some(),
+            )? {
+            crate::runtime::prompt_state::PromptAdmissionOutcome::NeedsProviderRun => {
+                return Ok(None);
+            }
+            crate::runtime::prompt_state::PromptAdmissionOutcome::Replayed(outcome)
+                if expected_provider_run_id.is_none() && provider_run_id.is_none() =>
+            {
+                let session = if prepared.refresh_projection {
+                    self.session_snapshot(&session_id)?
+                } else {
+                    self.session_snapshot_without_projection_update(&session_id)?
+                };
+                timing.mark("projection");
+                timing.finish("prompt_admission", &target_agent_id);
+                return Ok(Some(crate::app::KernelPromptSubmission {
+                    outcome,
+                    session,
+                    dispatch: None,
+                    remote_dispatch: None,
+                }));
+            }
+            crate::runtime::prompt_state::PromptAdmissionOutcome::Replayed(outcome) => outcome,
+            crate::runtime::prompt_state::PromptAdmissionOutcome::Started { prompt } => {
+                crate::session::PromptSubmissionOutcome::Started { prompt }
+            }
+            crate::runtime::prompt_state::PromptAdmissionOutcome::Queued { prompt } => {
+                crate::session::PromptSubmissionOutcome::Queued { prompt }
+            }
+        };
         if let crate::session::PromptSubmissionOutcome::Started { prompt } = &outcome {
             if prompt.id() != prepared.prompt.id() {
                 if let Some(run_id) = provider_run_id.as_deref() {
