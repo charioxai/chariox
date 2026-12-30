@@ -29,6 +29,8 @@ export interface FilesModelOptions {
   readonly away?: () => string | null
   /** Files up to this size are sent with their sha256 for the kernel to check; 64 MiB unless a test says otherwise. */
   readonly checksumLimitBytes?: number
+  /** Marks a Files action started by the person on the affected machine(s) so watch events read at once until 0.5 s after it answers. */
+  readonly ownChange?: (kernels: readonly KernelId[]) => () => void
 }
 
 const readsInFlight = 8
@@ -87,6 +89,8 @@ export class KernelFilesModel implements KernelFiles {
   private readonly checksumLimitBytes: number
   private readonly data: DataStore
   private readonly away: () => string | null
+  private readonly ownChange: (kernels: readonly KernelId[]) => () => void
+  private readonly ownTransfers = new Map<string, readonly KernelId[]>()
   private homeFolder: Promise<string> | null = null
   private readonly listing = new Map<string, Promise<FolderListing>>()
   private readonly folderWatches = new Map<string, { readonly changed: Set<(listing: FolderListing) => void>; readonly stop: () => void }>()
@@ -110,6 +114,7 @@ export class KernelFilesModel implements KernelFiles {
     this.checksumLimitBytes = options.checksumLimitBytes ?? defaultChecksumLimitBytes
     this.data = options.data ?? createDataStore({ principal: null, persistence: null })
     this.away = options.away ?? (() => null)
+    this.ownChange = options.ownChange ?? (() => () => {})
     this.unsubscribeTransfers = this.transfers.subscribe(() => { this.data.put(filesTransfersResource, this.kernelId, undefined, this.transfers.get()); this.syncTransferPolling() })
     this.unsubscribeFolderSyncs = this.folderSyncs.subscribe(() => { this.data.put(filesFolderSyncsResource, this.kernelId, undefined, this.folderSyncs.get()) })
   }
@@ -368,32 +373,37 @@ export class KernelFilesModel implements KernelFiles {
     const uploadId = resume ? partial.id : crypto.randomUUID()
     const sha256 = file.size <= this.checksumLimitBytes ? await digestOf(file, file.size, this.checksumLimitBytes, signal) : null
     throwIfAborted(signal)
-    progress?.({ done: offset, total: file.size })
-    let sent = offset
-    // Chunks are read from the file as fast as it gives them, but go out in file order: the kernel takes a chunk only at or after what it already holds.
-    let previousIssued: Promise<void> = Promise.resolve()
-    const written = await runInOrder(Math.max(1, Math.ceil((file.size - offset) / chunkBytes)), writesInFlight, async index => {
-      const at = offset + index * chunkBytes
-      const after = previousIssued
-      let issued!: () => void
-      previousIssued = new Promise<void>(resolve => { issued = resolve })
-      let pending: Promise<Record<string, unknown>>
-      let length = 0
-      try {
-        const bytes = new Uint8Array(await file.slice(at, Math.min(file.size, at + chunkBytes)).arrayBuffer())
-        await after
-        pending = this.send(writeRequest({ path: target, upload_id: uploadId, offset: at, data_base64: encodeBase64(bytes), total_size: file.size, sha256, overwrite: conflict === "replace" }))
-        length = bytes.length
-      } finally { issued() }
-      const result = parseWritten(await pending)
-      sent += length
-      progress?.({ done: sent, total: file.size })
-      return result
-    }, signal)
-    const finished = written.find(result => result.complete)
-    if (!finished) throw Error(`The machine has not received all of ${file.name}. Upload it again to continue where it stopped.`)
-    if (sha256 && finished.sha256 && finished.sha256 !== sha256) throw Error(`${file.name} arrived changed (its checksum differs). Upload it again.`)
-    return { path: finished.path }
+    const endOwnChange = this.ownChange([this.kernelId])
+    try {
+      progress?.({ done: offset, total: file.size })
+      let sent = offset
+      // Chunks are read from the file as fast as it gives them, but go out in file order: the kernel takes a chunk only at or after what it already holds.
+      let previousIssued: Promise<void> = Promise.resolve()
+      const written = await runInOrder(Math.max(1, Math.ceil((file.size - offset) / chunkBytes)), writesInFlight, async index => {
+        const at = offset + index * chunkBytes
+        const after = previousIssued
+        let issued!: () => void
+        previousIssued = new Promise<void>(resolve => { issued = resolve })
+        let pending: Promise<Record<string, unknown>>
+        let length = 0
+        try {
+          const bytes = new Uint8Array(await file.slice(at, Math.min(file.size, at + chunkBytes)).arrayBuffer())
+          await after
+          pending = this.send(writeRequest({ path: target, upload_id: uploadId, offset: at, data_base64: encodeBase64(bytes), total_size: file.size, sha256, overwrite: conflict === "replace" }))
+          length = bytes.length
+        } finally { issued() }
+        const result = parseWritten(await pending)
+        sent += length
+        progress?.({ done: sent, total: file.size })
+        return result
+      }, signal)
+      const finished = written.find(result => result.complete)
+      if (!finished) throw Error(`The machine has not received all of ${file.name}. Upload it again to continue where it stopped.`)
+      if (sha256 && finished.sha256 && finished.sha256 !== sha256) throw Error(`${file.name} arrived changed (its checksum differs). Upload it again.`)
+      return { path: finished.path }
+    } finally {
+      endOwnChange()
+    }
   }
 
   /** Resume only the attempt identified by stat and only when its staged bytes match the source file. */
@@ -424,6 +434,13 @@ export class KernelFilesModel implements KernelFiles {
       const listed = parseTransfers(this.kernelId, response)
       // A transfer started or canceled while the list was on its way is newer than the list.
       this.transfers.update(current => changes === this.transferChanges ? listed : [...listed.map(job => current.find(known => known.jobId === job.jobId && !transferRunning(known)) ?? job), ...current.filter(known => !listed.some(job => job.jobId === known.jobId))].sort(newestFirst))
+      for (const [jobId, targets] of [...this.ownTransfers]) {
+        const seen = listed.find(job => job.jobId === jobId)
+        if (!seen || !transferRunning(seen)) {
+          this.ownTransfers.delete(jobId)
+          if (seen) this.ownChange(targets)()
+        }
+      }
     }).finally(() => { this.transferListing = null })
     this.transferListing = listing
     return listing
@@ -431,29 +448,50 @@ export class KernelFilesModel implements KernelFiles {
 
   async cancelTransfer(jobId: string): Promise<void> {
     this.refuseIfAway()
+    this.ownTransfers.delete(jobId)
     this.keepTransfer(parseTransfer(this.kernelId, await this.send(cancelTransferRequest(jobId))))
   }
 
   async startTransfer(request: { readonly sourceKernel: KernelId; readonly sourcePath: string; readonly folder: string; readonly name?: string; readonly conflict: FileConflict; readonly move: boolean }): Promise<FileTransfer> {
     this.refuseIfAway()
-    const job = parseTransfer(this.kernelId, await this.send(startTransferRequest({
-      sourceKernel: request.sourceKernel === this.kernelId ? null : request.sourceKernel, sourcePath: request.sourcePath, folder: onKernel(request.folder),
-      ...(request.name === undefined ? {} : { name: request.name }), conflict: request.conflict, move: request.move,
-    })))
+    const targets: readonly KernelId[] = request.move && request.sourceKernel !== this.kernelId ? [this.kernelId, request.sourceKernel] : [this.kernelId]
+    const endOwnChange = this.ownChange(targets)
+    let job: FileTransfer
+    try {
+      job = parseTransfer(this.kernelId, await this.send(startTransferRequest({
+        sourceKernel: request.sourceKernel === this.kernelId ? null : request.sourceKernel, sourcePath: request.sourcePath, folder: onKernel(request.folder),
+        ...(request.name === undefined ? {} : { name: request.name }), conflict: request.conflict, move: request.move,
+      })))
+    } finally {
+      endOwnChange()
+    }
+    if (transferRunning(job)) this.ownTransfers.set(job.jobId, targets)
     this.keepTransfer(job)
     return job
   }
 
   async trash(paths: readonly string[]): Promise<TrashResult> {
     this.refuseIfAway()
-    const result = parseTrashed(await this.send(trashRequest(paths.map(onKernel))))
+    const endOwnChange = this.ownChange([this.kernelId])
+    let result: TrashResult
+    try {
+      result = parseTrashed(await this.send(trashRequest(paths.map(onKernel))))
+    } finally {
+      endOwnChange()
+    }
     await this.readAgain(result.trashed.map(item => item.path))
     return result
   }
 
   async restore(items: readonly TrashedFile[]): Promise<RestoreResult> {
     this.refuseIfAway()
-    const result = parseRestored(await this.send(restoreRequest(items)))
+    const endOwnChange = this.ownChange([this.kernelId])
+    let result: RestoreResult
+    try {
+      result = parseRestored(await this.send(restoreRequest(items)))
+    } finally {
+      endOwnChange()
+    }
     await this.readAgain(result.restored)
     return result
   }
@@ -523,6 +561,7 @@ export class KernelFilesModel implements KernelFiles {
 
   close(): void {
     this.closed = true
+    this.ownTransfers.clear()
     this.unsubscribeTransfers()
     this.unsubscribeFolderSyncs()
     this.stopTransferPolling?.()
