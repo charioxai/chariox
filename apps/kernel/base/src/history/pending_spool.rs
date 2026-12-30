@@ -219,7 +219,7 @@ impl PendingHistoryOverlay {
             .collect()
     }
 
-    pub(crate) fn any_matching(&self, mut predicate: impl FnMut(&HistoryEvent) -> bool) -> bool {
+    pub(crate) fn any_matching(&self, predicate: impl FnMut(&HistoryEvent) -> bool) -> bool {
         if self.is_empty() {
             return false;
         }
