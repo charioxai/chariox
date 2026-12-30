@@ -56,7 +56,8 @@ export const workflowStyles = `
 .terminal-os .room-view-header-actions { flex: 0 0 auto; margin-left: auto; }
 .terminal-os .room-view-surface.view-dragging > .room-view-header { color: var(--muted); cursor: var(--cursor-default); }
 .terminal-os .room-view-surface.view-drop-target > .room-view-header { background: var(--pane-active-header-surface); }
-.terminal-os .window-list-overlay { background: var(--sheet-shade); backdrop-filter: none; }
+.terminal-os .window-list-overlay { background: var(--sheet-shade); backdrop-filter: blur(var(--density-gap)) saturate(.88); }
+@media (min-width: 701px) { .terminal-os .window-list-overlay { backdrop-filter: none; } }
 .terminal-os .service-window-overview { background: color-mix(in srgb, var(--chrome) 54%, transparent); }
 .terminal-os .workflow-settings input[type="checkbox"] { appearance: none; -webkit-appearance: none; box-sizing: border-box; display: inline-grid; place-items: center; flex: 0 0 auto; width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); margin: 0; padding: 0; border: var(--rule); border-color: color-mix(in srgb, var(--line) 80%, var(--ink)); border-radius: var(--density-pad-block); background: var(--panel); cursor: var(--cursor-pointer); }
 .terminal-os .workflow-settings input[type="checkbox"]:is(:checked, :indeterminate) { border-color: var(--accent); background: var(--accent); }
