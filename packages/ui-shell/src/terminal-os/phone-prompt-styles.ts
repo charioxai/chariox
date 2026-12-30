@@ -54,5 +54,7 @@ export const phonePromptStyles = `
   .terminal-os .prompt-bar .prompt-file-name { right: var(--touch-target); pointer-events: none; }
   .terminal-os .prompt-bar .prompt-file-remove { position: static; grid-column: 2; width: var(--touch-target); height: var(--touch-target); opacity: 1; }
   .terminal-os .dictation-dismiss { min-height: var(--touch-target); min-width: var(--touch-target); }
+  .terminal-os .prompt-bar .prompt-setting-workspace.editing { min-height: var(--touch-target); }
+  .terminal-os .prompt-bar .prompt-setting-workspace.editing input { min-height: var(--touch-target); }
 }
 `
