@@ -15,6 +15,7 @@ import { DictationMenu } from "./dictation-menu.js"
 import { InstalledAppIcon } from "./dock.js"
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
+import { DelayedLoadingMark } from "./programs/files/delayed-loading-mark.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { useBrowserH264 } from "./data/use-browser-h264.js"
 import { useBrowserRestart, type BrowserRestartMode, type BrowserRestartProgress } from "./data/use-browser-restart.js"
@@ -44,7 +45,7 @@ function browserStateLabel(
   if (state === "restarting") return "Restarting…"
   if (state === "restarted") return "Restarted"
   if (sitesStatus === "stopped") return "Stopped"
-  if (sitesStatus === "loading") return "Checking…"
+  if (sitesStatus === "loading") return ""
   return "Running"
 }
 
@@ -293,7 +294,7 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
                 </div>
                 {supportsSites ? (
                   <div className="settings-kernels" data-settings-browser-sites={kernel.id} aria-label="Signed-in sites">
-                    {!sitesState || sitesState.status === "loading" ? <small className="nav-row-count" data-signed-in-sites-loading>Checking signed-in sites…</small>
+                    {!sitesState || sitesState.status === "loading" ? <DelayedLoadingMark />
                       : sitesState.status === "stopped" ? <small className="nav-row-count" data-signed-in-sites-stopped>Start the browser to view signed-in sites.</small>
                       : sitesState.status === "error" ? (
                         <div className="status-row settings-kernel settings-kernel-management-row">
