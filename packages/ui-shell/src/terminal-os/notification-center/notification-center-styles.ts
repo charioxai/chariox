@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// The Notification center lays out a tiled canvas of uniform-height cards (header / title / scrollable message / actions),
+// The Notification center lays out a tiled canvas of compact-to-capped cards (header / title / scrollable message / actions),
 // standard prototype tokens, two type sizes inherited from prototype-styles.ts, zero red anywhere, and one-row card buttons.
 export const notificationCenterStyles = `
 .terminal-os .center-view .machines-tabs .window-action { width:var(--density-row-compact); height:var(--density-row-compact); margin-bottom:var(--density-pad-block); border:var(--rule); border-color:transparent; border-radius:var(--density-radius); background:transparent; color:var(--muted); }
@@ -38,19 +38,18 @@ export const notificationCenterStyles = `
 .terminal-os .center-origin-machine { color:var(--muted); font-weight:400; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .terminal-os .center-list .workflow-settings-section { display:grid; gap:var(--density-gap); min-width:0; }
 .terminal-os .center-list .workflow-settings-section > header { display:flex; align-items:center; justify-content:space-between; gap:var(--density-gap); min-height:var(--density-row-compact); margin-bottom:0; color:var(--muted); }
-.terminal-os .center-card-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(calc(var(--workflow-settings-width) - var(--top-h)), 1fr)); gap:calc(var(--density-gap) * 1.5); align-items:stretch; min-width:0; }
+.terminal-os .center-card-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(calc(var(--workflow-settings-width) - var(--top-h)), 1fr)); gap:calc(var(--density-gap) * 1.5); align-items:start; min-width:0; }
 .terminal-os .center-group-section { display:grid; gap:var(--density-gap); min-width:0; }
 .terminal-os .center-group { margin:var(--density-pad-block) 0 0; color:var(--ink); line-height:1.3; }
 .terminal-os .center-group-section:first-child .center-group { margin-top:0; }
 .terminal-os .center-card { display:flex; flex-direction:column; min-width:0; padding:calc(var(--density-gap) * 1.5); border:var(--rule); border-radius:var(--density-radius); background:var(--panel); color:var(--ink); }
-.terminal-os .center-card-grid > .center-card { display:grid; grid-template-rows:calc(var(--ui-text) * 3.1) minmax(calc(var(--ui-text) * 1.45), auto) minmax(0, 1fr) auto; row-gap:var(--density-gap); height:calc(var(--ui-text) * 16.5); min-height:calc(var(--ui-text) * 16.5); max-height:calc(var(--ui-text) * 16.5); overflow:hidden; margin-bottom:0; }
-.terminal-os .center-card-grid > .center-card:is([data-command-approval-card="true"], [data-has-inline-reply="true"]) { grid-template-rows:minmax(calc(var(--ui-text) * 2.65), auto) minmax(calc(var(--ui-text) * 1.3), auto) minmax(0, 1fr) auto; row-gap:calc(var(--density-gap) * 0.5); padding:calc(var(--density-gap) * 1.25) calc(var(--density-gap) * 1.5); }
-.terminal-os .center-card-grid > .center-card:is([data-command-approval-card="true"], [data-has-inline-reply="true"]) > .center-card-head { min-height:calc(var(--ui-text) * 2.65); }
+.terminal-os .center-card-grid > .center-card { display:grid; grid-template-rows:auto auto minmax(0, 1fr) auto; row-gap:var(--density-gap); height:auto; min-height:0; max-height:calc(var(--ui-text) * 16.5); overflow:hidden; margin-bottom:0; }
+.terminal-os .center-card-grid > .center-card:is([data-command-approval-card="true"], [data-has-inline-reply="true"]) { grid-template-rows:auto auto minmax(0, 1fr) auto; row-gap:calc(var(--density-gap) * 0.5); padding:calc(var(--density-gap) * 1.25) calc(var(--density-gap) * 1.5); }
 .terminal-os .center-card-grid > .center-card[data-has-inline-reply="true"] > .center-card-message { line-height:1.4; }
 .terminal-os .center-card-grid > .center-card:is([data-command-approval-card="true"], [data-has-inline-reply="true"]) > .center-card-foot { padding-top:0; gap:var(--density-pad-block); }
-.terminal-os .center-card-grid > .center-card[data-body-empty="true"] { grid-template-rows:calc(var(--ui-text) * 3.1) minmax(0, 1fr) auto; }
+.terminal-os .center-card-grid > .center-card[data-body-empty="true"] { grid-template-rows:auto minmax(0, 1fr) auto; }
 .terminal-os .center-card:hover { border-color:var(--pane-focus-border); background:var(--surface-hover); }
-.terminal-os .center-card-head { display:flex; flex-direction:column; justify-content:flex-start; gap:calc(var(--density-pad-block) / 2); min-width:0; min-height:calc(var(--ui-text) * 3.1); }
+.terminal-os .center-card-head { display:flex; flex-direction:column; justify-content:flex-start; gap:calc(var(--density-pad-block) / 2); min-width:0; }
 .terminal-os .center-card-top { display:flex; align-items:flex-start; justify-content:space-between; gap:var(--density-gap); min-height:calc(var(--density-gap) * 2.5); }
 .terminal-os .center-card-top[data-has-origin-badge="true"] { display:grid; grid-template-columns:minmax(0, 1fr) auto; align-items:center; column-gap:var(--density-gap); row-gap:calc(var(--density-pad-block) * 0.35); }
 .terminal-os .center-card-top[data-has-origin-badge="true"] > .center-card-kind,
@@ -186,19 +185,20 @@ export const notificationCenterStyles = `
   .terminal-os .center-card-grid {
     display:flex;
     flex-direction:column;
+    align-items:stretch;
     gap:calc(var(--density-gap) * 1.25);
   }
   .terminal-os .center-card-grid > .center-card {
     display:flex;
     flex-direction:column;
     gap:var(--density-gap);
-    height:calc(var(--ui-text) * 17.5);
-    min-height:calc(var(--ui-text) * 17.5);
+    height:auto;
+    min-height:0;
     max-height:calc(var(--ui-text) * 17.5);
     overflow:hidden;
     margin-bottom:0;
     content-visibility:auto;
-    contain-intrinsic-size:auto calc(var(--ui-text) * 17.5);
+    contain-intrinsic-size:auto calc(var(--ui-text) * 12);
     contain:layout style;
   }
   .terminal-os .center-card-grid > .center-card:is([data-command-approval-card="true"], [data-has-inline-reply="true"]) {
@@ -211,7 +211,7 @@ export const notificationCenterStyles = `
     flex:0 0 auto;
   }
   .terminal-os .center-card-grid > .center-card > .center-card-message {
-    flex:1 1 0;
+    flex:0 1 auto;
     min-height:0;
     max-height:none;
   }

@@ -137,8 +137,9 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
   const tapOpensAction = Boolean((onOpenTarget || (showAction && notice.action?.kind !== "provider_sign_in" && notice.action?.kind !== "turn_on_battery_saving" && notice.action?.kind !== "sign_out_device")) && !held)
   const onTapBody = onOpenTarget ?? onAction
 
-  const bodylessNonTap = !tapOpensAction && !notice.body
-  return <article ref={root} className={`center-card${notice.read ? " is-read" : " unread"}`} data-notice-card={noisy ? "noisy" : ""} data-card-id={cardId} data-notice-card-id={cardId} data-body-empty={bodylessNonTap ? "true" : undefined} aria-label={centerWords}>
+  const bodyless = !notice.body
+  const bodylessNonTap = !tapOpensAction && bodyless
+  return <article ref={root} className={`center-card${notice.read ? " is-read" : " unread"}`} data-notice-card={noisy ? "noisy" : ""} data-card-id={cardId} data-notice-card-id={cardId} data-body-empty={bodyless ? "true" : undefined} aria-label={centerWords}>
     <div className="center-card-head">
       <div className="center-card-top" data-has-origin-badge={originBadge ? "true" : undefined}>
         <span className="center-card-kind">
@@ -163,9 +164,11 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
           : <ActionControl action="notifications.card"><button type="button" className="center-card-body center-card-title" data-action="read-notice" aria-label={`${centerWords}. Read it`} onClick={() => setReading(true)}>
               <span>{centerWords}</span>
             </button></ActionControl>}
-        <ScrollableMessage contentKey={notice.body}>
-          {notice.body ? <span className="center-card-note">{notice.body}</span> : null}
-        </ScrollableMessage>
+        {notice.body ? (
+          <ScrollableMessage contentKey={notice.body}>
+            <span className="center-card-note">{notice.body}</span>
+          </ScrollableMessage>
+        ) : null}
       </>
     )}
     <div className={`center-card-foot${hasFooter ? "" : " is-empty"}`}>
