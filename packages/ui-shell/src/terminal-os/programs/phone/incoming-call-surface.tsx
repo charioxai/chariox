@@ -148,7 +148,7 @@ export const incomingCallStyles = `
 .terminal-os .incoming-call-screen .call-phone-prompt { grid-area: auto; position: static; inset: auto; transform: none; transition: none; padding: 0; width: 100%; min-width: 0; }
 .terminal-os .incoming-call-screen .call-phone-prompt .prompt-box { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--density-pad-block); padding: calc(var(--density-pad-block) * 1.5) var(--density-pad-inline); border-radius: calc(var(--density-radius) * 2.5); }
 .terminal-os .incoming-call-screen .call-phone-prompt .prompt-box[data-dictating="true"] { grid-template-columns: minmax(0, 1fr); }
-.terminal-os .incoming-call-screen .call-phone-prompt .call-prompt-input { width: 100%; min-width: 0; border: 0; background: transparent; color: var(--ink); font: inherit; outline: 0; padding: calc(var(--density-pad-block) * 1.25) var(--density-pad-block); }
+.terminal-os .incoming-call-screen .call-phone-prompt .call-prompt-input { box-sizing: border-box; width: 100%; min-width: 0; min-height: var(--touch-target); border: 0; background: transparent; color: var(--ink); font: inherit; outline: 0; padding: calc(var(--density-pad-block) * 1.25) var(--density-pad-block); }
 .terminal-os .incoming-call-screen .call-phone-prompt .call-prompt-input::placeholder { color: var(--muted); }
 .terminal-os .incoming-call-screen .call-phone-prompt .call-prompt-controls { display: flex; align-items: center; gap: var(--density-pad-block); min-width: 0; }
 .terminal-os .incoming-call-screen .call-phone-prompt .prompt-toolbar { display: inline-flex; align-items: center; gap: var(--density-pad-block); flex: 0 0 auto; }

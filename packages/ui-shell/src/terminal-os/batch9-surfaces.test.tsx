@@ -9,6 +9,7 @@ import { AssistantsMenuSection } from "./agents-panel/agents-panel-parts.js"
 import { overviewStyles } from "./overview-styles.js"
 import { workflowStyles } from "./workflows/workflow-styles.js"
 import { personCallBannerStyles } from "./programs/phone/person-call-banner.js"
+import { incomingCallStyles } from "./programs/phone/incoming-call-surface.js"
 import { PhoneFiles } from "./programs/files/phone-files.js"
 import { readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
@@ -77,6 +78,10 @@ test("Batch 9 #62: CompactPersonCallBanner uses <=700px breakpoint and 44px phon
   assert.match(
     personCallBannerStyles,
     /@media \(max-width: 700px\)\s*\{[\s\S]*\.person-call-banner-collapse\s*\{[^}]*min-height:\s*var\(--touch-target\);/,
+  )
+  assert.match(
+    incomingCallStyles,
+    /\.incoming-call-screen\s+\.call-phone-prompt\s+\.call-prompt-input\s*\{[^}]*min-height:\s*var\(--touch-target\);/,
   )
 })
 
