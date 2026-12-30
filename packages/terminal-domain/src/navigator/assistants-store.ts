@@ -84,3 +84,22 @@ export function personAssistantRows(
   }
   return rows
 }
+
+/**
+ * True while the Assistants section still waits for at least one machine that can actually answer its first
+ * assistants snapshot (`unknown`, `connecting`, or `connected`). Machines that are `offline`, `unreachable`,
+ * `access-expired`, `needs-update`, or `reconnecting` never hold the section without count/empty copy.
+ */
+export function isAssistantsLoading(
+  kernels: KernelsState,
+  assistantsByKernel: Readonly<Record<string, unknown>>,
+  rowCount: number,
+): boolean {
+  if (rowCount > 0) return false
+  return kernels.order.some(id => {
+    if (id in assistantsByKernel) return false
+    const item = kernels.byId[id]
+    const state = item ? kernelConnectivity(item).state : undefined
+    return state === "unknown" || state === "connecting" || state === "connected"
+  })
+}

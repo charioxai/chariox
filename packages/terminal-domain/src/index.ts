@@ -301,7 +301,7 @@ export * from "./assistants/kernel-assistants.js"
 // first load: every file this barrel imports lands in it.
 export type { AssistantChoices, AssistantsRequest, AssistantsResult } from "./requests/assistants.js"
 export * from "./requests/assistants-support.js"
-export { noAssistants, personAssistantRows, type AssistantsState } from "./navigator/assistants-store.js"
+export { isAssistantsLoading, noAssistants, personAssistantRows, type AssistantsState } from "./navigator/assistants-store.js"
 // Types only: the hub loads with the shell's UI surface chunk, which imports it from its own module.
 export type * from "./ui-surface/ui-surface-hub.js"
 export { personDocResource, type PersonDocRecord, type ResolvedPersonDoc } from "./person-doc/person-doc-resource.js"

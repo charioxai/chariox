@@ -3,7 +3,7 @@
 // The agents panel's markup that the first paint (agents-panel-first-paint.tsx) and the whole panel (agents-panel.tsx, its own
 // chunk) both draw, so the panel looks the same before and after its chunk is in and nothing moves when it takes over.
 import { memo, type ReactNode } from "react"
-import { assistantKey, assistantStatusDot, defaultAssistantOf, formatElapsed, personAgentKey, waitingForText, type AgentsPanelChoice, type AgentsPanelGroup, type KernelsState, type PersonAgentRow, type PersonAssistantRow } from "@chariox/terminal-domain"
+import { assistantKey, assistantStatusDot, defaultAssistantOf, formatElapsed, personAgentKey, waitingForText, type AgentsPanelChoice, type AgentsPanelGroup, type PersonAgentRow, type PersonAssistantRow } from "@chariox/terminal-domain"
 import { AgentDot } from "../agent-dot.js"
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
@@ -11,24 +11,6 @@ import { KernelStatus, rowConnectivity } from "../kernel-status.js"
 import { MachineName } from "../machine-name.js"
 import { useMinuteNow } from "../minute-tick.js"
 import { hasProviderIcon, ProviderIcon } from "../provider-icon.js"
-
-/**
- * True while the Assistants section still waits for at least one machine that can actually answer its first
- * assistants snapshot (`unknown`, `connecting`, or `connected`). Machines that are `offline`, `unreachable`,
- * `access-expired`, `needs-update`, or `reconnecting` never hold the section without count/empty copy.
- */
-export function isAssistantsLoading(
-  kernels: KernelsState,
-  assistantsByKernel: Readonly<Record<string, unknown>>,
-  rowCount: number,
-): boolean {
-  if (rowCount > 0) return false
-  return kernels.order.some(id => {
-    if (id in assistantsByKernel) return false
-    const state = kernels.byId[id]?.connectivity.state
-    return state === "unknown" || state === "connecting" || state === "connected"
-  })
-}
 
 export const groupLabel: Record<AgentsPanelGroup, string> = { status: "Status", room: "Room", project: "Project", machine: "Machine" }
 /** The Room panel's dot for each status: done is the kernel's unread mark, blocked the error dot; an unreachable machine's agent shows no state. */
