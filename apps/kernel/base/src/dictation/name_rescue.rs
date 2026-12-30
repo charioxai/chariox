@@ -272,9 +272,9 @@ pub fn rescue_local_names(text: &str, hints: &[String]) -> String {
         rescue_multi_word(&mut tokens, &multi_hints);
     }
 
-    // 2. Explicit compound app name "ToDo" when spoken as "to do" right after an app cue.
+    // 2. Explicit compound app name "ToDo" when spoken as "to do" in unambiguous app context.
     if has_todo_hint {
-        rescue_to_do_phrase(&mut tokens);
+        rescue_to_do_phrase(&mut tokens, &single_hints);
     }
 
     // 3. Single-word hints: exact casing restoration + high-confidence distinctive fuzzy rescue.
@@ -404,11 +404,23 @@ fn strip_multi_suffix(w2_raw: &str, l2: &str, target_p1: &str) -> (String, Strin
     (l2.to_owned(), String::new())
 }
 
-fn rescue_to_do_phrase(tokens: &mut [Tok]) {
+fn rescue_to_do_phrase(tokens: &mut [Tok], single_hints: &[(&str, String, String)]) {
+    const APP_NOUNS: &[&str] = &["app", "tab", "window", "list", "screen"];
+    const SAFE_FOLLOWERS: &[&str] = &[
+        "app", "tab", "window", "list", "screen", "for", "and", "or", "then", "now", "first",
+        "next", "please", "on", "in", "at", "before", "after", "with", "today", "tonight",
+        "tomorrow",
+    ];
+
+    let mut prev_prev_word = String::new();
     let mut prev_word = String::new();
     let mut i = 0usize;
     while i < tokens.len() {
         if !tokens[i].is_word {
+            if !tokens[i].text.chars().all(char::is_whitespace) {
+                prev_prev_word.clear();
+                prev_word.clear();
+            }
             i += 1;
             continue;
         }
@@ -419,18 +431,37 @@ fn rescue_to_do_phrase(tokens: &mut [Tok]) {
             && tokens[i + 1].text.chars().all(char::is_whitespace)
             && tokens[i + 2].is_word
             && tokens[i + 2].text.eq_ignore_ascii_case("do")
-            && matches!(
-                prev_word.as_str(),
-                "open" | "in" | "and" | "into" | "on" | "check" | "from" | "with"
-            )
         {
-            tokens[i].text = "ToDo".to_owned();
-            tokens[i + 1].text.clear();
-            tokens[i + 2].text.clear();
-            prev_word = "todo".to_owned();
-            i += 3;
-            continue;
+            // Inspect the next non-whitespace token after "do".
+            let next_tok = tokens[i + 3..]
+                .iter()
+                .find(|t| t.is_word || !t.text.chars().all(char::is_whitespace));
+            let followed_by_app_noun = next_tok
+                .is_some_and(|t| t.is_word && APP_NOUNS.contains(&t.text.to_lowercase().as_str()));
+            let followed_by_non_object = match next_tok {
+                None => true,
+                Some(t) if !t.is_word => true,
+                Some(t) => SAFE_FOLLOWERS.contains(&t.text.to_lowercase().as_str()),
+            };
+            let paired_with_hint = prev_word == "and"
+                && !prev_prev_word.is_empty()
+                && prev_prev_word != "todo"
+                && single_hints.iter().any(|(_, hl, _)| hl == &prev_prev_word);
+            let explicit_app_cue = matches!(prev_word.as_str(), "open" | "into" | "in");
+
+            if followed_by_app_noun
+                || (followed_by_non_object && (explicit_app_cue || paired_with_hint))
+            {
+                tokens[i].text = "ToDo".to_owned();
+                tokens[i + 1].text.clear();
+                tokens[i + 2].text.clear();
+                prev_prev_word = prev_word;
+                prev_word = "todo".to_owned();
+                i += 3;
+                continue;
+            }
         }
+        prev_prev_word = prev_word;
         prev_word = low;
         i += 1;
     }

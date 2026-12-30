@@ -229,6 +229,11 @@ const ORDINARY_PROSE_NO_NAMES: &[(&str, &str)] = &[
     ("es", "Avisa si el tiempo cambia esta tarde antes de salir del pueblo."),
     ("fi", "Kävin kirjastossa hakemassa uuden kirjan ja tarkistin junan aikataulun."),
     ("fi", "Koko sovellus toimii nopeasti eikä puhelin kuumene pitkässä puhelussa."),
+    // Ordinary English "to do" verb phrases must stay untouched even when "ToDo" is in hints (#5009 P2)
+    ("en", "We went on to do the dishes."),
+    ("en", "Come in to do the laundry right now."),
+    ("en", "Check on to do the review with them before Friday."),
+    ("en", "Sit down and to do the math carefully."),
 ];
 
 #[test]
@@ -251,6 +256,14 @@ fn rescues_misheard_local_names_and_preserves_finnish_suffixes() {
             &hints
         ),
         "Open Calendar and ToDo, then send an email on GitHub."
+    );
+    assert_eq!(
+        rescue_local_names("Open the to do app and add milk in to do.", &hints),
+        "Open the ToDo app and add milk in ToDo."
+    );
+    assert_eq!(
+        rescue_local_names("We went on to do the dishes.", &hints),
+        "We went on to do the dishes."
     );
     assert_eq!(
         rescue_local_names(
