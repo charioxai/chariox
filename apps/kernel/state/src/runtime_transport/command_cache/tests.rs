@@ -618,7 +618,7 @@ async fn persistent_command_cache_drops_oversized_records_on_load() {
     ));
     let stored = fs::read_to_string(&path).expect("compacted cache should exist");
     assert!(stored.contains("command-huge"));
-    assert!(stored.contains("command_result_lost"));
+    assert!(stored.contains("\"result_lost\":true"));
     assert!(!stored.contains(&oversized_payload));
     assert!(stored.contains("command-small"));
 }
