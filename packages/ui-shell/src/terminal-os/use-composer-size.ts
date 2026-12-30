@@ -3,7 +3,7 @@
 // Growing Prompt box: follows the text up to ~10 lines on desktop (~5 lines above the keyboard on phone),
 // then scrolls internally. Supports a per-window manual drag height (reset on send) and updates the
 // top-edge resize handle's ARIA value attributes directly without triggering extra React renders.
-import { useLayoutEffect, useRef, type RefObject } from "react"
+import { useCallback, useLayoutEffect, useRef, type RefObject } from "react"
 
 import { promptComposerLayout } from "@chariox/terminal-os-model"
 
@@ -91,7 +91,7 @@ export function useComposerSize(
   // The Prompt bar's redraw count. The text is read from a ref, so a redraw React drops can show newer text than the count:
   // React notes that redraw's dependencies without running the effect, and the redraw that stays must still measure.
   drawn = 0,
-): void {
+): () => void {
   const measureRef = useRef<{
     element: HTMLTextAreaElement | null
     phone: boolean
@@ -329,4 +329,7 @@ export function useComposerSize(
       },
     }
   }, [composer, text, attachments, phone, expanded, hasSkillChips, hasStorageNote, manualHeight, drawn])
+
+  // For a caller that puts off its redraw: the field must have its new height before the browser paints the letter.
+  return useCallback(() => syncRef.current(), [])
 }

@@ -1153,6 +1153,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     // On mid-word phone typing where sendability and skill context are unchanged, avoid blocking key-to-echo paint on a synchronous PromptBar re-render and localStorage write.
     const deferTyping = phone.active && !prevEmpty && !nextEmpty && !hasSkillContext && !value.includes("\n")
     put(id, { ...current, text: value }, true, deferTyping)
+    // The redraw that sizes the field may come after the browser has painted: a wrapped line would push the text out of view.
+    if (deferTyping) measureComposer()
     historyIndex.current = -1
     if (value === "/" && !phone.active) { setPlusOrigin("slash"); setPanel("plus") }
     else if (panel === "plus" && plusOrigin === "slash") setPanel(null)
@@ -2169,7 +2171,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       }
     }
   }, [id, current.text, revision, phone.active])
-  useComposerSize(input, displayedText, hasAttachments, phone.active, expanded, skills.chips.length > 0, storageUnavailable, manualHeight, revision)
+  const measureComposer = useComposerSize(input, displayedText, hasAttachments, phone.active, expanded, skills.chips.length > 0, storageUnavailable, manualHeight, revision)
   const onResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 && event.pointerType !== "touch") return
     const element = input.current
