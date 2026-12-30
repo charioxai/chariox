@@ -1357,6 +1357,12 @@ mod row_2542_tests {
                 false,
             ),
             (
+                "dropped",
+                CallEndCause::NoVoiceHere,
+                "This network carries only data here, so ordinary calls can’t be made or received.",
+                false,
+            ),
+            (
                 "remote_ended",
                 CallEndCause::NoAnswer,
                 "Nobody answered.",
