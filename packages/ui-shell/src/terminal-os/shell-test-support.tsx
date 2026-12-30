@@ -710,6 +710,10 @@ export class FakeKernel implements KernelLink {
       this.archivedRooms = this.archivedRooms.filter(each => each.id !== roomId)
       return { SessionRestored: { session: { id: roomId, status: "Parked", alias: room?.alias ?? roomId } } } as T
     }
+    if ("ListArchivedSessions" in request) {
+      if (request.ListArchivedSessions !== null) throw new Error("invalid type: expected unit struct ListArchivedSessionsRequest (null)")
+      return { ArchivedSessionsListed: { sessions: this.archivedRooms } } as T
+    }
     if ("ListSessions" in request) {
       if (request.ListSessions !== null) throw new Error("invalid type: expected unit struct ListSessionsRequest (null)")
       if (this.listSessionsGate) await this.listSessionsGate

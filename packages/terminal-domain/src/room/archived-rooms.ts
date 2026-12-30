@@ -34,6 +34,17 @@ export const archivedRoomsResource = defineResource<readonly ArchivedRoom[], und
   merge: mergeById<ArchivedRoom>(room => room.id),
 })
 
+/** Re-reads the kernel's archived Room list via `ListArchivedSessions` (local protocol 1041). Returns `null` if the kernel cannot be reached or replies with an unexpected shape. */
+export async function listArchivedRooms(navigator: Pick<Navigator, "requestKernel">, kernelId: Parameters<Navigator["requestKernel"]>[0]): Promise<readonly ArchivedRoom[] | null> {
+  try {
+    const reply = await navigator.requestKernel(kernelId, { ListArchivedSessions: null })
+    if (!isRecord(reply) || !isRecord(reply.ArchivedSessionsListed)) return null
+    return archivedRoomsResource.sanitize(reply.ArchivedSessionsListed.sessions) ?? null
+  } catch {
+    return null
+  }
+}
+
 /** Brings an archived Room back with its agents; the kernel then lists it in the Room list and drops it from `archived_rooms`. */
 export async function restoreArchivedRoom(navigator: Pick<Navigator, "requestKernel">, kernelId: Parameters<Navigator["requestKernel"]>[0], roomId: string): Promise<KernelChangeResult> {
   try {

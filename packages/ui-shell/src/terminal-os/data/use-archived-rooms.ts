@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { deviceLockResource, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 // From its own module, not the package index: it loads with Settings, not with the first paint.
-import { archivedRoomsResource, restoreArchivedRoom, type ArchivedRoom } from "@chariox/terminal-domain/dist/room/archived-rooms.js"
+import { archivedRoomsResource, listArchivedRooms, restoreArchivedRoom, type ArchivedRoom } from "@chariox/terminal-domain/dist/room/archived-rooms.js"
 
 import { useOptionalDataStore } from "./data-context.js"
 import { watchWindowPointerRelease } from "./pointer-reorder-hold.js"
@@ -27,10 +27,6 @@ function sameArchivedRooms(a: readonly ArchivedRoom[] | undefined, b: readonly A
     if (x.id !== y.id || x.alias !== y.alias || x.project_id !== y.project_id || x.archived_at_ms !== y.archived_at_ms) return false
   }
   return true
-}
-
-function alreadyGoneReason(reason: string): boolean {
-  return /\b((archived\s+)?(room|session)[_\s]+(was\s+)?(not found|already (restored|active|deleted)|does not exist|no longer exists)|no such (room|session)|already (restored|active|deleted))\b/i.test(reason)
 }
 
 /** Settings reads the feed as it opens, so the section has its rows when chosen. The rows in kernel order, each kernel's in the order its feed keeps; a Room being restored leaves at once and comes back if the kernel refuses. */
@@ -170,16 +166,21 @@ export function useArchivedRooms(navigator: Navigator, kernels: readonly Outline
   const loading = rows.length === 0 && kernels.some(kernel => kernel.connectivity.state === "connected" && roomsForKernel(kernel.id) === undefined)
   const stale = rows.length > 0 && kernels.some(kernel => kernel.connectivity.state !== "connected" && (roomsForKernel(kernel.id)?.length ?? 0) > 0)
   const restore = useKeyedAction("settings.restore-room", rowKey, async (row: ArchivedRoomRow) => {
+    const startEpoch = retireEpochRef.current
     setRestoring(current => new Set(current).add(rowKey(row)))
     const result = await restoreArchivedRoom(navigator, row.kernelId, row.room.id)
     if (result.changed) return
-    if (alreadyGoneReason(result.reason)) {
-      const current = roomsForKernel(row.kernelId) ?? []
-      commitKernelRooms(row.kernelId, current.filter(room => room.id !== row.room.id), retireEpoch)
-      return
+    const fresh = await listArchivedRooms(navigator, row.kernelId)
+    if (startEpoch !== retireEpochRef.current) return
+    if (fresh !== null) {
+      commitKernelRooms(row.kernelId, fresh, startEpoch)
+      if (!fresh.some(room => room.id === row.room.id)) {
+        setRestoring(current => { const next = new Set(current); next.delete(rowKey(row)); return next })
+        return
+      }
     }
     setRestoring(current => { const next = new Set(current); next.delete(rowKey(row)); return next })
-    navigator.roomNotice.update(() => `Couldn’t restore ${(row.room.alias ?? row.room.id)}; it stays archived. ${result.reason}`)
+    navigator.roomNotice.update(() => `Couldn’t restore ${(row.room.alias ?? row.room.id)}; it stays archived.`)
   })
   return { rows, loading, stale, holdReorder, restore }
 }
