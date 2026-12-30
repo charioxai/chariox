@@ -992,3 +992,152 @@ fn row3170_public_history_search_paginates_pending_only_and_mixed_results_withou
     lock_thread2.join().unwrap();
     wait_until_drained(&store, Duration::from_secs(5));
 }
+
+#[test]
+fn row3170_partial_drain_at_cap_shrinks_pending_bytes_and_accepts_new_message() {
+    let root = TestTempDir::new("row3170-partial-drain-cap");
+    let store = reopened_store(&root);
+
+    // Pause draining on the second chunk (after the first 256-record batch commits) so
+    // `try_drain_spool` performs a partial drain and calls `sync_after_drain` with bytes left.
+    {
+        let conn = Connection::open(store.path()).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER test_pause_chunk2 BEFORE INSERT ON history_events
+             WHEN NEW.content LIKE 'chunk2-%'
+             BEGIN SELECT RAISE(ABORT, 'simulated-partial-drain'); END;",
+        )
+        .unwrap();
+    }
+
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let lock_path = store.path().to_path_buf();
+    let lock_thread = thread::spawn(move || {
+        let conn = Connection::open(&lock_path).unwrap();
+        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+        let _ = conn.execute_batch("ROLLBACK");
+    });
+    locked_rx.recv().unwrap();
+
+    // Chunk 1: 256 records (one full OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT drain batch).
+    let chunk1_pad = "a".repeat(256);
+    for i in 0..256_usize {
+        store
+            .append_operational_event(
+                HistoryEventKind::UserPrompt,
+                Some(HistoryEventRole::User),
+                Some(format!("chunk1-{i:03}-{chunk1_pad}")),
+                Default::default(),
+                HistoryEventTurnContext {
+                    session_id: Some("room-partial".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("spool chunk1 event while locked");
+    }
+    // Chunk 2: 8 records that stay pending after chunk 1 drains.
+    let chunk2_pad = "b".repeat(256);
+    for i in 0..8_usize {
+        store
+            .append_operational_event(
+                HistoryEventKind::UserPrompt,
+                Some(HistoryEventRole::User),
+                Some(format!("chunk2-{i:02}-{chunk2_pad}")),
+                Default::default(),
+                HistoryEventTurnContext {
+                    session_id: Some("room-partial".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("spool chunk2 event while locked");
+    }
+
+    let full_bytes = store.pending_spool_bytes();
+    assert!(
+        full_bytes > 64 * 1024,
+        "expected >64 KiB spooled, got {full_bytes}"
+    );
+
+    // Place the spool cap right above the current size so a new 4 KiB message is refused.
+    store.set_pending_cap_bytes_for_test(full_bytes + 512);
+    assert!(
+        matches!(
+            store.ensure_writable_for_message(4096),
+            Err(DaemonError::HistoryWriteUnavailable { .. })
+        ),
+        "message admission must refuse at the spool cap before partial drain"
+    );
+    let new_message = format!("after-partial-drain-{}", "c".repeat(4096));
+    assert!(
+        matches!(
+            store.append_operational_event(
+                HistoryEventKind::UserPrompt,
+                Some(HistoryEventRole::User),
+                Some(new_message.clone()),
+                Default::default(),
+                HistoryEventTurnContext {
+                    session_id: Some("room-partial".to_string()),
+                    ..Default::default()
+                },
+            ),
+            Err(DaemonError::HistoryWriteUnavailable { .. })
+        ),
+        "spool append must refuse at the cap before partial drain"
+    );
+
+    // Unlock SQLite and run one drain pass: chunk 1 commits, chunk 2 hits the trigger and remains.
+    release_tx.send(()).unwrap();
+    lock_thread.join().unwrap();
+    assert!(
+        !store.trigger_pending_drain_for_test(),
+        "partial drain must leave chunk2 pending"
+    );
+    assert!(store.has_pending_events());
+
+    let spool_path = super::pending_spool::pending_spool_path(store.path());
+    let on_disk_after_partial = std::fs::metadata(&spool_path)
+        .expect("spool file must still exist after partial drain")
+        .len();
+    assert!(
+        on_disk_after_partial < full_bytes / 2,
+        "rewritten spool file should shrink sharply after chunk1 drained (before={full_bytes}, on_disk={on_disk_after_partial})"
+    );
+    assert_eq!(
+        store.pending_spool_bytes(),
+        on_disk_after_partial,
+        "published pending_spool_bytes must shrink to the rewritten spool size after partial drain"
+    );
+
+    // With chunk 1 freed, both admission pre-check and a new append must succeed again.
+    store
+        .ensure_writable_for_message(4096)
+        .expect("admission must accept a new message once partial drain frees spool space");
+    store
+        .append_operational_event(
+            HistoryEventKind::UserPrompt,
+            Some(HistoryEventRole::User),
+            Some(new_message.clone()),
+            Default::default(),
+            HistoryEventTurnContext {
+                session_id: Some("room-partial".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("new message must spool once partial drain frees space");
+
+    // Remove the trigger and confirm every remaining event drains cleanly with zero loss.
+    {
+        let conn = Connection::open(store.path()).unwrap();
+        conn.execute_batch("DROP TRIGGER test_pause_chunk2;")
+            .unwrap();
+    }
+    assert!(store.trigger_pending_drain_for_test());
+    assert!(!store.has_pending_events());
+    assert_eq!(store.pending_spool_bytes(), 0);
+    let words = stored_words(&store);
+    assert_eq!(words.len(), 256 + 8 + 1);
+    assert_eq!(words.last().map(String::as_str), Some(new_message.as_str()));
+}

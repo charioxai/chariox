@@ -158,16 +158,22 @@ impl PendingHistoryOverlay {
         committed_ids: &HashSet<String>,
         remaining_bytes: u64,
     ) {
-        if committed_ids.is_empty() && remaining_bytes > 0 {
+        if committed_ids.is_empty() {
+            self.bytes.store(remaining_bytes, Ordering::Release);
+            if remaining_bytes == 0 {
+                let guard = self
+                    .events
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.has_pending.store(!guard.is_empty(), Ordering::Release);
+            }
             return;
         }
         let mut guard = self
             .events
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !committed_ids.is_empty() {
-            guard.retain(|event| !committed_ids.contains(&event.event_id));
-        }
+        guard.retain(|event| !committed_ids.contains(&event.event_id));
         self.bytes.store(remaining_bytes, Ordering::Release);
         self.has_pending.store(!guard.is_empty(), Ordering::Release);
     }
