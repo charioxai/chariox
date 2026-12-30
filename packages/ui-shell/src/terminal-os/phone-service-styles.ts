@@ -79,6 +79,7 @@ export const phoneServiceStyles = `
   .terminal-os .phone-machine-detail :is(.nav-row,.window-action), .terminal-os .phone-workflow-picker .nav-row { min-height: var(--touch-target); }
   .terminal-os .phone-machine-detail :is(.nav-row,strong,p), .terminal-os .phone-workflow-picker .nav-row { overflow-wrap: anywhere; white-space: normal; }
   .terminal-os .shell .workflow-workbench { box-sizing: border-box; padding: 0 0 var(--phone-prompt-reserve,4rem); }
+  .terminal-os .shell .workflow-workbench .workflow-trigger-row button { height: auto; min-height: var(--touch-target); }
   .terminal-os .shell .workflow-command-bar :is(.workflow-view-tabs,.workflow-view-overflow) { display: none; }
   .terminal-os .shell .workflow-command-bar { flex-wrap: wrap; }
   .terminal-os .shell .workflow-command-bar :is(.workflow-settings-button,.workflow-run-controls button), .terminal-os .workflow-console-toggle { min-height: var(--touch-target); }

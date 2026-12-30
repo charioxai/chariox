@@ -259,6 +259,10 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell.variant-a[data-phone-window="true"] > .agents-panel-host > .agents-panel[data-phone-start-panel] { top: env(safe-area-inset-top); }
   .terminal-os .shell .window-layer { --desktop-tile-gap: 0px; }
   .terminal-os .shell .window-frame { min-width: 0; min-height: 0; border: 0; border-radius: 0; }
+  .terminal-os .session-flyout-panel[aria-label="Calendar"] :is(.bar-button, .nav-row) { height: auto; min-height: var(--touch-target); }
+  .terminal-os .agent-head .command-search.pane-find { height: auto; min-height: var(--touch-target); }
+  .terminal-os .pane-find input { min-height: var(--touch-target); }
+  .terminal-os .ds-toast[data-undo-delete] .window-tab-action { min-height: var(--touch-target); min-width: var(--touch-target); }
 }
 @media (max-width: 700px) and (prefers-reduced-motion: no-preference) {
   @keyframes phone-window-enter {
