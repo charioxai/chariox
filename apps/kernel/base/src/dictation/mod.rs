@@ -7,6 +7,7 @@
 //! authenticated user’s Vault key. The local model downloads only on first use.
 pub mod audio;
 pub mod catalog;
+pub mod digits;
 mod download;
 pub mod engine;
 pub mod hints;
@@ -1564,7 +1565,8 @@ pub fn spoken_text(raw: &str) -> String {
         }
     }
     text.push_str(rest);
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    digits::format_spoken_digits(&collapsed)
 }
 
 fn audio_refusal(error: AudioError) -> DaemonError {
@@ -1578,6 +1580,8 @@ fn audio_refusal(error: AudioError) -> DaemonError {
     }
 }
 
+#[cfg(test)]
+mod digits_tests;
 #[cfg(test)]
 mod hints_tests;
 #[cfg(test)]
