@@ -16,7 +16,7 @@ test("the code of a Room and of its text is loaded while the page is idle, befor
   for (const code of ["./room-window.js", "../markdown/markdown-library.js"]) assert.ok(asked.includes(code), code)
 })
 
-test("call screen, lock screen, Talk, and press-to-talk notices are preloaded in the first wave before secondary surfaces", async t => {
+test("shell overlays load in wave 1, call/lock/voice chunks load in wave 2, and both precede secondary surfaces", async t => {
   const asked: string[] = []
   const hooks = registerHooks({ resolve: (specifier, context, next) => { asked.push(specifier); return next(specifier, context) } })
   t.after(() => hooks.deregister())
@@ -24,6 +24,12 @@ test("call screen, lock screen, Talk, and press-to-talk notices are preloaded in
   let loaded: Promise<unknown> | undefined
   fresh.prefetchLazySurfaces(run => { loaded = run() })
   await loaded
+  const shellOverlays = [
+    "./desk-overview.js",
+    "./room-windows.js",
+    "./apps-launcher.js",
+    "./new-room-dialog.js",
+  ]
   const priority = [
     "./programs/phone/incoming-call-surface.js",
     "./lock-screen.js",
@@ -31,11 +37,18 @@ test("call screen, lock screen, Talk, and press-to-talk notices are preloaded in
     "./prompt-sound.js",
     "./device-talk-notice.js",
   ]
-  const firstSecondary = asked.indexOf("./desk-overview.js")
+  const firstSecondary = asked.indexOf("./kernel-choices.js")
   assert.ok(firstSecondary > 0, "secondary lazy surface was prefetched")
+  let firstPriority = Infinity
   for (const code of priority) {
     const idx = asked.indexOf(code)
     assert.ok(idx >= 0, `${code} must be prefetched`)
-    assert.ok(idx < firstSecondary, `${code} (index ${idx}) must load before secondary surface ./desk-overview.js (index ${firstSecondary})`)
+    assert.ok(idx < firstSecondary, `${code} (index ${idx}) must load before secondary surface ./kernel-choices.js (index ${firstSecondary})`)
+    if (idx < firstPriority) firstPriority = idx
+  }
+  for (const code of shellOverlays) {
+    const idx = asked.indexOf(code)
+    assert.ok(idx >= 0, `${code} must be prefetched`)
+    assert.ok(idx < firstPriority, `${code} (index ${idx}) must load in wave 1 before urgent wave (index ${firstPriority})`)
   }
 })
