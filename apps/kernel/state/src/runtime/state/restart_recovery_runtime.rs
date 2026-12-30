@@ -915,6 +915,27 @@ impl KernelRuntimeState {
         &self,
         queued_recovery_targets: &BTreeSet<DurableRestartRecoveryTarget>,
     ) -> BTreeSet<(String, String)> {
+        for session in self.owned.session_store.list_all_sessions() {
+            for (agent_id, prompt_state) in session.prompt_states() {
+                if self.owned.agent_moves.agent_paused(agent_id) {
+                    continue;
+                }
+                let session_had_move_wait = prompt_state.queued_prompts().iter().any(|prompt| {
+                    prompt
+                        .launch_wait()
+                        .is_some_and(crate::agent_move::AgentMoveStore::is_move_recovery_wait)
+                });
+                let owner_cleared = self
+                    .owned
+                    .prompt_state_owner
+                    .clear_resolved_move_recovery_waits(&session, agent_id);
+                if owner_cleared || session_had_move_wait {
+                    let _ = self
+                        .owned
+                        .mirror_prompt_owner_agent_state(session.id(), agent_id);
+                }
+            }
+        }
         self.owned
             .session_store
             .list_all_sessions()

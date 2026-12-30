@@ -18,6 +18,7 @@ mod agent_move_capabilities;
 mod caller_binding;
 mod file_copy;
 pub mod finished_turn_recovery;
+pub(crate) use finished_turn_recovery::load_pre_boot_remote_agent_keys;
 pub mod git_observation;
 mod held_run_stop;
 mod leased_process;
@@ -215,6 +216,11 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 machine_id: self.app.config.host_machine_id.clone(),
             });
         }
+        self.app.agent_moves.require_remote_lease_admission(
+            home_kernel_id,
+            home_session_id,
+            home_agent_id,
+        )?;
         let lease_id = loop {
             self.app.next_execution_lease_number =
                 self.app.next_execution_lease_number.wrapping_add(1);
@@ -874,6 +880,27 @@ impl<'a> RemoteLeaseRuntime<'a> {
         crate::git_worktree_placement::with_leftover(error, leftover)
     }
 
+    /// When this worker booted with an unidentified unreadable move record, a missing leased
+    /// agent that existed here before boot may belong to that damaged move target. Tell home to
+    /// keep the message waiting rather than reporting `LeasedAgentNotFound` and triggering a
+    /// binding refresh.
+    pub fn move_recovery_wait_for_missing_leased_agent(
+        &self,
+        leased_agent_id: &str,
+    ) -> Option<String> {
+        if self.app.leased_agents.contains_key(leased_agent_id)
+            || !self.app.agent_moves.has_unidentified_damage()
+        {
+            return None;
+        }
+        match self.retained_leased_agent_binding(leased_agent_id) {
+            Ok(Some(_)) | Err(_) => Some(crate::agent_move::AgentMoveStore::remote_pause_notice(
+                self.app.config.machine_name().as_deref(),
+            )),
+            Ok(None) => None,
+        }
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "The leased agent is built from the lease, its folder and the requested profile"
@@ -894,6 +921,11 @@ impl<'a> RemoteLeaseRuntime<'a> {
         permission_level: Option<crate::provider::AgentPermissionLevel>,
         workspace_live_sync_mode: Option<crate::config::WorkspaceLiveSyncMode>,
     ) -> Result<LeasedAgent, DaemonError> {
+        self.app.agent_moves.require_remote_lease_admission(
+            &lease.home_kernel_id,
+            &lease.home_session_id,
+            &lease.home_agent_id,
+        )?;
         let worktree_path = Path::new(worktree);
         if !worktree_path.exists() {
             return Err(DaemonError::LocalTransport {
