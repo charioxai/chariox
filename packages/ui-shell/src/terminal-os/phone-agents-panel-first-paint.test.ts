@@ -7,13 +7,13 @@ import { phoneShellStyles } from "./phone-shell-styles.js"
 test("phone Agents Panel keeps time labels uncut ([data-has-time=true] width: auto) and paints rows 1-8 on Frame 1", () => {
   assert.match(
     phoneShellStyles,
-    /\.agents-panel\[data-phone-start-panel\]\s+:where\(\.room-agent-primary\[data-idle-dot="true"\]\)\s*>\s*\.room-agent-state:not\(\[data-has-time="true"\]\)\s*\{\s*width:\s*var\(--density-row-compact\);/,
-    "dot-only width constraint must exclude rows with a time label so '3m' never truncates to '3..'",
+    /\.agents-panel\[data-phone-start-panel\]\s+\.room-agent-primary\[data-idle-dot="true"\]\s*\{\s*--room-agent-state-width:\s*var\(--density-row-compact\);/,
+    "idle-dot rows set compact state width via --room-agent-state-width",
   )
   assert.match(
     phoneShellStyles,
     /\.agents-panel\[data-phone-start-panel\]\s+\.room-agent-state\[data-has-time="true"\]\s*\{\s*width:\s*auto;\s*min-width:\s*var\(--density-row-compact\);\s*flex:\s*none;\s*\}/,
-    "time-bearing agent state must expand to fit its full text label",
+    "time-bearing agent state must override width/flex so '3m' never truncates to '3..'",
   )
   assert.match(
     phoneShellStyles,
