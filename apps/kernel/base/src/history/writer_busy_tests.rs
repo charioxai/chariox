@@ -622,3 +622,46 @@ fn public_history_rebuild_waits_for_another_writer_instead_of_failing_busy_at_on
         .expect("public history rebuild must acquire the write lock up front and wait");
     other.join().unwrap();
 }
+
+#[test]
+fn row3170_mark_legacy_fallback_disabled_if_writable_defers_while_locked() {
+    let root = TestTempDir::new("row3170-legacy-marker-locked");
+    let store = reopened_store(&root);
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let lock_path = store.path().to_path_buf();
+    let lock_thread = thread::spawn(move || {
+        let conn = Connection::open(&lock_path).unwrap();
+        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+        let _ = conn.execute_batch("ROLLBACK");
+    });
+    locked_rx.recv().unwrap();
+
+    let started = Instant::now();
+    store
+        .mark_legacy_fallback_disabled_if_writable("room-locked-outline")
+        .expect("read-path legacy marker update must defer instead of failing while locked");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "read-path legacy marker deferral must stay quick while locked (elapsed {:?})",
+        started.elapsed()
+    );
+    assert!(
+        !store
+            .legacy_fallback_disabled("room-locked-outline")
+            .unwrap(),
+        "deferred marker must not claim written while locked"
+    );
+
+    release_tx.send(()).unwrap();
+    lock_thread.join().unwrap();
+
+    store
+        .mark_legacy_fallback_disabled_if_writable("room-locked-outline")
+        .expect("marker update must succeed once unlocked");
+    assert!(store
+        .legacy_fallback_disabled("room-locked-outline")
+        .unwrap());
+}

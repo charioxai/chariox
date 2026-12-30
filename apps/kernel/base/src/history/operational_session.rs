@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::BTreeMap;
 use std::sync::MutexGuard;
+use std::time::Duration;
 
 use rusqlite::{params, OptionalExtension};
 
@@ -96,6 +97,51 @@ impl OperationalHistoryStore {
                 operation: "mark legacy history fallback disabled",
                 message: error.to_string(),
             })
+    }
+
+    /// Best-effort marker update for read paths (`GetSessionHistoryOutline`,
+    /// `load_session_history_entries`): if `operational.db` is currently busy or full,
+    /// defer recording the marker instead of failing a read-only history load.
+    pub fn mark_legacy_fallback_disabled_if_writable(
+        &self,
+        session_id: &str,
+    ) -> Result<(), DaemonError> {
+        if self.has_pending_events()
+            || self.writer_condition()
+                != crate::durable_state::storage_full::DurableWriterCondition::Writable
+        {
+            return Ok(());
+        }
+        let Ok(connection) = self.connection.try_lock() else {
+            return Ok(());
+        };
+        let _ = connection.busy_timeout(Duration::from_millis(50));
+        let result = connection.execute(
+            "INSERT INTO history_session_markers (
+                session_id,
+                legacy_fallback_disabled_at_ms
+             ) VALUES (?1, ?2)
+             ON CONFLICT(session_id) DO UPDATE SET
+                legacy_fallback_disabled_at_ms = excluded.legacy_fallback_disabled_at_ms",
+            params![session_id, super::unix_epoch_ms() as i64],
+        );
+        let _ = connection.busy_timeout(Duration::from_secs(5));
+        match result {
+            Ok(_) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) || crate::durable_state::storage_full::is_storage_full(&error) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "mark legacy history fallback disabled",
+                message: error.to_string(),
+            }),
+        }
     }
 
     pub fn list_session_history_agent_ids(
