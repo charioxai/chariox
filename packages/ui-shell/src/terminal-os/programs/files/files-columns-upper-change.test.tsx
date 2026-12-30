@@ -322,7 +322,7 @@ test("row 2680: 10 new files vs 10 rewritten files in /a/b list only affected co
   const bInColA = registry.forKernel(k1).cached("/a")?.entries.find(entry => entry.path === "/a/b")
   assert.equal(bInColA?.modifiedMs, 1_700_000_600_000, "date of b in column /a is updated when files are created inside /a/b")
 
-  // Case 2: 10 in-place rewrites of /a/b/existing.txt -> only /a/b re-lists (10 total, never /, /a or /a/b/c).
+  // Case 2: 10 in-place rewrites of /a/b/existing.txt (no symlinks in upper folders) -> only /a/b re-lists (10 total, never /, /a or /a/b/c).
   kernel.requests.length = 0
   for (let i = 1; i <= 10; i++) {
     kernel.put("/a/b/existing.txt", `v${i}`)
@@ -338,4 +338,35 @@ test("row 2680: 10 new files vs 10 rewritten files in /a/b list only affected co
   const rewriteLists = listRequests()
   assert.equal(rewriteLists.length, 10, `10 rewrites in /a/b must list only /a/b (got ${rewriteLists.length}: ${JSON.stringify(rewriteLists)})`)
   assert.ok(rewriteLists.every(path => path === "/a/b"), "rewrites never re-list /, /a or /a/b/c")
+
+  // Case 3: upper folder /a contains a symlink (latest.txt -> b/existing.txt): 10 in-place rewrites in /a/b
+  // re-list /a and /a/b (20 total, never / or /a/b/c) so latest.txt in column /a stays current.
+  kernel.requests.length = 0
+  for (let i = 1; i <= 10; i++) {
+    kernel.put("/a/b/existing.txt", `link-v${i}`)
+    bModifiedMs = 1_700_001_000_000 + i * 60_000
+    sequence += 1
+    listener({
+      event: "kernel_resource_changed",
+      resource: "file_changes",
+      revision: `epoch:${sequence}`,
+      body: { snapshot: { data: { resync: false, paths: ["/a", "/a/b"], error: null } } },
+    } as unknown as KernelEventRecord)
+    await settle(4)
+  }
+  const rewriteWithUpperLinkLists = listRequests()
+  assert.equal(
+    rewriteWithUpperLinkLists.length,
+    20,
+    `10 rewrites in /a/b with a symlink in /a must list only /a and /a/b (got ${rewriteWithUpperLinkLists.length}: ${JSON.stringify(rewriteWithUpperLinkLists)})`,
+  )
+  assert.ok(
+    rewriteWithUpperLinkLists.every(path => path === "/a" || path === "/a/b"),
+    "upper-folder symlink re-lists /a and /a/b, never / or /a/b/c",
+  )
+  assert.equal(
+    registry.forKernel(k1).cached("/a")?.entries.find(entry => entry.path === "/a/b")?.modifiedMs,
+    1_700_001_600_000,
+    "column /a refreshes on every rewrite when /a contains a symlink",
+  )
 })

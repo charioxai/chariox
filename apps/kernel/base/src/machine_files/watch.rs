@@ -35,8 +35,13 @@ struct ResolvedEntry {
     raw: String,
     abs: PathBuf,
     target: Option<PathBuf>,
-    parent_target: Option<PathBuf>,
     is_dir: bool,
+    /// True when any component on the way to `abs` is a symlink or its real path differs.
+    via_link: bool,
+    /// True when this watched directory contains at least one direct symlink entry.
+    contains_symlink: bool,
+    /// Marked when entries inside this watched directory change so `contains_symlink` refreshes once.
+    symlink_dirty: bool,
 }
 
 #[derive(Default)]
@@ -113,8 +118,8 @@ impl FileWatch {
         let (tx, changed) = mpsc::channel(1);
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             let effect = {
-                let guard = callback_index.lock().expect("watch index");
-                classify_event(event, &guard)
+                let mut guard = callback_index.lock().expect("watch index");
+                classify_event(event, &mut guard)
             };
             match effect {
                 EventEffect::Ignore => {}
@@ -146,7 +151,7 @@ impl FileWatch {
             changed,
             pending: false,
         };
-        watch.rearm()?;
+        watch.rearm(true)?;
         Ok(watch)
     }
 
@@ -154,7 +159,24 @@ impl FileWatch {
     /// it reads: its target, every existing ancestor of the path and of the target, and the
     /// directory holding each link on the way. Returns true when any structural target, link,
     /// or watched directory identity changed since the previous arm (forcing a full resync).
-    fn rearm(&mut self) -> Result<bool, String> {
+    fn rearm(&mut self, rescan_symlinks: bool) -> Result<bool, String> {
+        let prev_symlink_state: BTreeMap<(String, Option<PathBuf>), (bool, bool)> =
+            if rescan_symlinks {
+                BTreeMap::new()
+            } else {
+                let guard = self.index.lock().expect("watch index");
+                guard
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.is_dir)
+                    .map(|entry| {
+                        (
+                            (entry.raw.clone(), entry.target.clone()),
+                            (entry.contains_symlink, entry.symlink_dirty),
+                        )
+                    })
+                    .collect()
+            };
         let mut index = WatchIndex::default();
         let mut directories = BTreeSet::new();
         let mut resolved_targets = Vec::with_capacity(self.requested.len());
@@ -163,9 +185,10 @@ impl FileWatch {
             directories.extend(existing_ancestors(&entry.abs));
             // The links themselves are interests too: repointing one raises its event in the
             // directory that holds it, and that event must rearm the watch.
-            for link in traversed_links(&entry.abs) {
+            let entry_links = traversed_links(&entry.abs);
+            for link in &entry_links {
                 directories.extend(link.parent().map(Path::to_path_buf));
-                index.links.insert(link);
+                index.links.insert(link.clone());
             }
             // A path that is gone, or a link whose target is gone, keeps its parent watched.
             let target = match entry.abs.canonicalize() {
@@ -180,15 +203,27 @@ impl FileWatch {
                 Err(_) => None,
             };
             let is_dir = target.as_deref().is_some_and(Path::is_dir);
-            let parent_target = entry.abs.parent().and_then(|p| p.canonicalize().ok());
+            let via_link =
+                !entry_links.is_empty() || target.as_deref() != Some(entry.abs.as_path());
+            let (contains_symlink, symlink_dirty) = if !is_dir {
+                (false, false)
+            } else if let Some(&(has_link, dirty)) =
+                prev_symlink_state.get(&(entry.raw.clone(), target.clone()))
+            {
+                (has_link, dirty)
+            } else {
+                (target.as_deref().map_or(true, dir_contains_symlink), false)
+            };
             resolved_targets.push((entry.raw.clone(), target.clone()));
             let idx = index.entries.len();
             index.entries.push(ResolvedEntry {
                 raw: entry.raw.clone(),
                 abs: entry.abs.clone(),
                 target: target.clone(),
-                parent_target,
                 is_dir,
+                via_link,
+                contains_symlink,
+                symlink_dirty,
             });
             index
                 .by_interest
@@ -226,7 +261,6 @@ impl FileWatch {
         }
         self.last_targets = resolved_targets;
         self.last_links = index.links.clone();
-        *self.index.lock().expect("watch index") = index;
 
         let mut new_watched = BTreeMap::new();
         for (path, identity) in &self.watched {
@@ -256,6 +290,34 @@ impl FileWatch {
         }
         self.watched = new_watched;
         self.armed = true;
+
+        if structural_change && !rescan_symlinks {
+            for entry in &mut index.entries {
+                if entry.is_dir {
+                    entry.contains_symlink =
+                        entry.target.as_deref().map_or(true, dir_contains_symlink);
+                    entry.symlink_dirty = false;
+                }
+            }
+        }
+
+        {
+            let mut guard = self.index.lock().expect("watch index");
+            if !rescan_symlinks && !structural_change {
+                for old in &guard.entries {
+                    if old.is_dir && old.symlink_dirty {
+                        if let Some(new_entry) = index
+                            .entries
+                            .iter_mut()
+                            .find(|e| e.raw == old.raw && e.target == old.target)
+                        {
+                            new_entry.symlink_dirty = true;
+                        }
+                    }
+                }
+            }
+            *guard = index;
+        }
         Ok(structural_change)
     }
 
@@ -282,7 +344,7 @@ impl FileWatch {
             (resync, paths)
         };
         self.pending = false;
-        let structural_change = self.rearm()?;
+        let structural_change = self.rearm(resync)?;
         if resync || structural_change || paths.is_empty() {
             Ok(FileWatchBatch::Resync)
         } else {
@@ -291,30 +353,41 @@ impl FileWatch {
     }
 }
 
-fn add_watched_dirs(index: &WatchIndex, dir: &Path, matched: &mut Vec<String>) {
+/// Checks whether a directory contains any direct symlink entry by reading directory
+/// entry names and types only (no `stat` of targets). Defaults to `true` on any read error.
+fn dir_contains_symlink(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        match entry.file_type() {
+            Ok(kind) if kind.is_symlink() => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// Adds watched directory entries matching `dir` to `matched`. Returns `true` if any
+/// matched directory was reached through a symlink (forcing a full resync).
+fn add_watched_dirs(index: &WatchIndex, dir: &Path, matched: &mut Vec<String>) -> bool {
     if let Some(indices) = index.dir_by_path.get(dir) {
         for &idx in indices {
-            matched.push(index.entries[idx].raw.clone());
+            let entry = &index.entries[idx];
+            if entry.via_link {
+                return true;
+            }
+            matched.push(entry.raw.clone());
         }
     }
+    false
 }
 
-fn add_parent_dirs(index: &WatchIndex, entry: &ResolvedEntry, matched: &mut Vec<String>) {
-    let mut parent_paths: Vec<&Path> = Vec::with_capacity(2);
-    if let Some(parent) = entry.abs.parent() {
-        parent_paths.push(parent);
-    }
-    if let Some(parent) = entry.target.as_deref().and_then(Path::parent) {
-        if !parent_paths.contains(&parent) {
-            parent_paths.push(parent);
-        }
-    }
-    for parent in parent_paths {
-        add_watched_dirs(index, parent, matched);
-    }
-}
-
-fn classify_event(event: notify::Result<notify::Event>, index: &WatchIndex) -> EventEffect {
+fn classify_event(event: notify::Result<notify::Event>, index: &mut WatchIndex) -> EventEffect {
     let event = match event {
         Ok(event) if matches!(event.kind, EventKind::Access(_)) => return EventEffect::Ignore,
         Ok(event) => event,
@@ -336,6 +409,7 @@ fn classify_event(event: notify::Result<notify::Event>, index: &WatchIndex) -> E
             | EventKind::Other
     );
     let mut matched = Vec::new();
+    let mut dirty_dirs = Vec::new();
     for path in &event.paths {
         if index.links.contains(path) {
             return EventEffect::Resync;
@@ -345,7 +419,9 @@ fn classify_event(event: notify::Result<notify::Event>, index: &WatchIndex) -> E
         // an entry change inside `/a/b` updates `/a/b`'s mtime in `/a`'s listing.
         if changes_dir_mtime {
             if let Some(grandparent) = path.parent().and_then(Path::parent) {
-                add_watched_dirs(index, grandparent, &mut matched);
+                if add_watched_dirs(index, grandparent, &mut matched) {
+                    return EventEffect::Resync;
+                }
             }
         }
         for (interest, indices) in &index.by_interest {
@@ -362,40 +438,53 @@ fn classify_event(event: notify::Result<notify::Event>, index: &WatchIndex) -> E
                 }
                 for &idx in indices {
                     let entry = &index.entries[idx];
+                    if entry.via_link {
+                        return EventEffect::Resync;
+                    }
                     matched.push(entry.raw.clone());
-                    // When a watched symlink's target changes (content, permissions, mtime, or
-                    // replacement), the directory holding the link displays the target's metadata
-                    // even though Linux emits no event in the link's own directory.
-                    if entry.target.as_deref() != Some(entry.abs.as_path()) {
-                        add_parent_dirs(index, entry, &mut matched);
-                    }
-                    if changes_dir_mtime
-                        && !entry.is_dir
-                        && entry.parent_target.as_deref() == path.parent()
-                    {
-                        if let Some(grandparent) = entry.abs.parent().and_then(Path::parent) {
-                            add_watched_dirs(index, grandparent, &mut matched);
-                        }
-                    }
                 }
             } else if interest.starts_with(path) {
                 return EventEffect::Resync;
             } else if path.parent() == Some(interest.as_path()) {
                 for &idx in indices {
                     let entry = &index.entries[idx];
+                    if entry.via_link {
+                        return EventEffect::Resync;
+                    }
                     matched.push(entry.raw.clone());
                     if changes_dir_mtime && entry.is_dir {
-                        add_parent_dirs(index, entry, &mut matched);
+                        dirty_dirs.push(idx);
+                        if let Some(parent) = entry.abs.parent() {
+                            if add_watched_dirs(index, parent, &mut matched) {
+                                return EventEffect::Resync;
+                            }
+                        }
                     }
                 }
             }
         }
     }
     if matched.is_empty() {
-        EventEffect::Ignore
-    } else {
-        EventEffect::Paths(matched)
+        return EventEffect::Ignore;
     }
+    for idx in dirty_dirs {
+        index.entries[idx].symlink_dirty = true;
+    }
+    // A watched folder that contains a symlink may display target metadata for a file or
+    // folder modified elsewhere, so include it on every event (refreshing its symlink flag
+    // lazily only after its own entries changed).
+    for entry in &mut index.entries {
+        if entry.is_dir && !matched.iter().any(|p| p == &entry.raw) {
+            if entry.symlink_dirty {
+                entry.contains_symlink = entry.target.as_deref().map_or(true, dir_contains_symlink);
+                entry.symlink_dirty = false;
+            }
+            if entry.contains_symlink {
+                matched.push(entry.raw.clone());
+            }
+        }
+    }
+    EventEffect::Paths(matched)
 }
 
 /// The links on the way to `path`, whatever their depth and including those reached through
@@ -631,55 +720,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_watch_preserves_trailing_slash_and_symlink_parent_mtime() {
+    async fn native_watch_preserves_trailing_slash_on_scoped_paths() {
         let root = std::env::temp_dir().join(format!("files-watch-{}", rand::random::<u64>()));
-        let target_a = root.join("releases/a");
-        let links = root.join("links");
-        std::fs::create_dir_all(&target_a).unwrap();
-        std::fs::create_dir_all(&links).unwrap();
-        let existing = target_a.join("note.txt");
+        let a = root.join("a");
+        let b = a.join("b");
+        let unrelated = root.join("unrelated");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+        let existing = b.join("note.txt");
         std::fs::write(&existing, "v0").unwrap();
-        let current = links.join("current");
-        std::os::unix::fs::symlink(&target_a, &current).unwrap();
 
-        let links_with_slash = format!("{}/", links.display());
-        let current_raw = current.display().to_string();
+        let a_slash = format!("{}/", a.display());
+        let b_slash = format!("{}/", b.display());
+        let unrelated_slash = format!("{}/", unrelated.display());
         let mut watch = FileWatch::new(
-            &[links_with_slash.clone(), current_raw.clone()],
+            &[a_slash.clone(), b_slash.clone(), unrelated_slash],
             StateGuard::default(),
         )
         .unwrap();
 
-        // Creating a file inside the symlinked folder notifies both the symlink path and its parent folder verbatim.
-        std::fs::write(target_a.join("added.txt"), "1").unwrap();
+        // Creating a file inside /a/b/ notifies both /a/b/ and parent /a/ with exact requested strings.
+        std::fs::write(b.join("added.txt"), "1").unwrap();
         let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
             .await
-            .expect("symlink create event")
+            .expect("create event")
             .unwrap();
         match batch {
             FileWatchBatch::Paths(paths) => {
                 let got: BTreeSet<String> = paths.into_iter().collect();
-                let expected: BTreeSet<String> = [current_raw.clone(), links_with_slash.clone()]
-                    .into_iter()
-                    .collect();
+                let expected: BTreeSet<String> =
+                    [a_slash.clone(), b_slash.clone()].into_iter().collect();
                 assert_eq!(
                     got, expected,
-                    "create inside symlinked folder notifies both link path and watched parent with exact requested strings"
+                    "create inside /a/b/ notifies /a/b/ and parent /a/ verbatim"
                 );
             }
             other => panic!("expected Paths batch, got {other:?}"),
         }
 
-        // Rewriting an existing file inside the symlinked folder notifies only the symlink path verbatim.
+        // Rewriting an existing file inside /a/b/ notifies only /a/b/ verbatim.
         std::fs::write(&existing, "v1").unwrap();
         let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
             .await
-            .expect("symlink rewrite event")
+            .expect("rewrite event")
             .unwrap();
         assert_eq!(
             batch,
-            FileWatchBatch::Paths(vec![current_raw]),
-            "in-place rewrite inside symlinked folder notifies only the symlink path"
+            FileWatchBatch::Paths(vec![b_slash]),
+            "in-place rewrite inside /a/b/ notifies only /a/b/ verbatim"
         );
 
         drop(watch);
@@ -747,16 +835,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_watch_notifies_link_holder_when_file_or_dir_target_changes() {
+    async fn native_watch_notifies_link_holder_when_file_target_changes() {
         use std::os::unix::fs::PermissionsExt;
 
         let root = std::env::temp_dir().join(format!("files-watch-{}", rand::random::<u64>()));
         let dir = root.join("dir");
         let other = root.join("other");
-        let top = root.join("top");
-        let real_dir = root.join("real/dir");
         let unrelated = root.join("unrelated");
-        for d in [&dir, &other, &top, &real_dir, &unrelated] {
+        for d in [&dir, &other, &unrelated] {
             std::fs::create_dir_all(d).unwrap();
         }
         let target_file = other.join("target.txt");
@@ -764,66 +850,43 @@ mod tests {
         let link_file = dir.join("link.txt");
         std::os::unix::fs::symlink(&target_file, &link_file).unwrap();
 
-        let link_dir = top.join("link_dir");
-        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
-
-        let (root_s, dir_s, link_file_s, top_s, link_dir_s, unrelated_s) = (
+        let (root_s, dir_s, link_file_s, unrelated_s) = (
             root.display().to_string(),
             dir.display().to_string(),
             link_file.display().to_string(),
-            top.display().to_string(),
-            link_dir.display().to_string(),
             unrelated.display().to_string(),
         );
         let mut watch = FileWatch::new(
-            &[
-                root_s,
-                dir_s.clone(),
-                link_file_s.clone(),
-                top_s.clone(),
-                link_dir_s.clone(),
-                unrelated_s,
-            ],
+            &[root_s, dir_s, link_file_s, unrelated_s],
             StateGuard::default(),
         )
         .unwrap();
 
-        // 1a. Link to file: target rewritten -> both /dir and /dir/link.txt notified (not root or /unrelated).
+        // 1a. Link to file: target rewritten -> full Resync (entry reached through a symlink).
         std::fs::write(&target_file, "v1-longer").unwrap();
         let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
             .await
             .expect("target file rewrite")
             .unwrap();
-        match batch {
-            FileWatchBatch::Paths(paths) => {
-                let got: BTreeSet<String> = paths.into_iter().collect();
-                let expected: BTreeSet<String> =
-                    [dir_s.clone(), link_file_s.clone()].into_iter().collect();
-                assert_eq!(
-                    got, expected,
-                    "rewriting symlinked file notifies holder dir"
-                );
-            }
-            other => panic!("expected Paths batch, got {other:?}"),
-        }
+        assert_eq!(
+            batch,
+            FileWatchBatch::Resync,
+            "rewriting symlinked file forces full resync"
+        );
 
-        // 1b. Link to file: target permissions changed -> both /dir and /dir/link.txt notified.
+        // 1b. Link to file: target permissions changed -> full Resync.
         std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o600)).unwrap();
         let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
             .await
             .expect("target file chmod")
             .unwrap();
-        match batch {
-            FileWatchBatch::Paths(paths) => {
-                let got: BTreeSet<String> = paths.into_iter().collect();
-                let expected: BTreeSet<String> =
-                    [dir_s.clone(), link_file_s.clone()].into_iter().collect();
-                assert_eq!(got, expected, "chmod on symlinked file notifies holder dir");
-            }
-            other => panic!("expected Paths batch, got {other:?}"),
-        }
+        assert_eq!(
+            batch,
+            FileWatchBatch::Resync,
+            "chmod on symlinked file forces full resync"
+        );
 
-        // 1c. Link to file: target atomically replaced -> /dir and /dir/link.txt notified (plus root because /other's mtime changed).
+        // 1c. Link to file: target atomically replaced -> full Resync.
         let swap = other.join("target.swap");
         std::fs::write(&swap, "v2-replaced").unwrap();
         std::fs::rename(&swap, &target_file).unwrap();
@@ -831,43 +894,60 @@ mod tests {
             .await
             .expect("target file replace")
             .unwrap();
-        match batch {
-            FileWatchBatch::Paths(paths) => {
-                let got: BTreeSet<String> = paths.into_iter().collect();
-                assert!(
-                    got.contains(&dir_s) && got.contains(&link_file_s),
-                    "replacing symlinked file notifies holder dir and link (got {got:?})"
-                );
-                assert!(!got.contains(&top_s) && !got.contains(&link_dir_s));
-            }
-            other => panic!("expected Paths batch, got {other:?}"),
-        }
+        assert_eq!(
+            batch,
+            FileWatchBatch::Resync,
+            "replacing symlinked file forces full resync"
+        );
 
-        // 2a. Link to folder: target permissions changed -> both /top and /top/link_dir notified.
+        drop(watch);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_watch_notifies_link_holder_when_dir_target_changes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("files-watch-{}", rand::random::<u64>()));
+        let top = root.join("top");
+        let real_dir = root.join("real/dir");
+        let unrelated = root.join("unrelated");
+        for d in [&top, &real_dir, &unrelated] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let link_dir = top.join("link_dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let (root_s, top_s, link_dir_s, unrelated_s) = (
+            root.display().to_string(),
+            top.display().to_string(),
+            link_dir.display().to_string(),
+            unrelated.display().to_string(),
+        );
+        let mut watch = FileWatch::new(
+            &[root_s, top_s, link_dir_s, unrelated_s],
+            StateGuard::default(),
+        )
+        .unwrap();
+
+        // 2a. Link to folder: target permissions changed -> full Resync.
         std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
             .await
             .expect("target dir chmod")
             .unwrap();
-        match batch {
-            FileWatchBatch::Paths(paths) => {
-                let got: BTreeSet<String> = paths.into_iter().collect();
-                let expected: BTreeSet<String> =
-                    [top_s.clone(), link_dir_s.clone()].into_iter().collect();
-                assert_eq!(
-                    got, expected,
-                    "chmod on symlinked folder notifies holder dir"
-                );
-            }
-            other => panic!("expected Paths batch, got {other:?}"),
-        }
+        assert_eq!(
+            batch,
+            FileWatchBatch::Resync,
+            "chmod on symlinked folder forces full resync"
+        );
         std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = tokio::time::timeout(Duration::from_millis(300), watch.changed())
             .await
             .expect("restore perms")
             .unwrap();
 
-        // 2b. Link to folder: target mtime changed (`touch -m`) -> both /top and /top/link_dir notified.
+        // 2b. Link to folder: target mtime changed (`touch -m`) -> full Resync.
         let status = std::process::Command::new("touch")
             .arg("-m")
             .arg(&real_dir)
@@ -878,13 +958,138 @@ mod tests {
             .await
             .expect("target dir mtime")
             .unwrap();
+        assert_eq!(
+            batch,
+            FileWatchBatch::Resync,
+            "mtime change on symlinked folder forces full resync"
+        );
+
+        drop(watch);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_watch_resyncs_on_aliased_dir_and_nested_link_target_change() {
+        let root = std::env::temp_dir().join(format!("files-watch-{}", rand::random::<u64>()));
+        let real = root.join("real");
+        let other = root.join("other");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let target = other.join("t.txt");
+        std::fs::write(&target, "v0").unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        std::os::unix::fs::symlink(&target, real.join("link.txt")).unwrap();
+        let alias_link = alias.join("link.txt");
+
+        let mut watch = FileWatch::new(
+            &[
+                real.display().to_string(),
+                alias.display().to_string(),
+                alias_link.display().to_string(),
+            ],
+            StateGuard::default(),
+        )
+        .unwrap();
+
+        // Rewriting /other/t.txt hits /alias/link.txt (reached through symlinks) -> full Resync
+        // so /real, /alias, and /alias/link.txt all refresh.
+        std::fs::write(&target, "v1-updated").unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("aliased nested link rewrite")
+            .unwrap();
+        assert_eq!(
+            batch,
+            FileWatchBatch::Resync,
+            "rewriting target of /alias/link.txt must resync so /real is refreshed too"
+        );
+
+        drop(watch);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_watch_notifies_folder_containing_unwatched_symlink() {
+        let root = std::env::temp_dir().join(format!("files-watch-{}", rand::random::<u64>()));
+        let a = root.join("a");
+        let b = a.join("b");
+        let c = b.join("c");
+        std::fs::create_dir_all(&c).unwrap();
+        let out_log = b.join("out.log");
+        std::fs::write(&out_log, "v0").unwrap();
+        let latest = a.join("latest.txt");
+        std::os::unix::fs::symlink("b/out.log", &latest).unwrap();
+
+        let (root_s, a_s, b_s, c_s) = (
+            root.display().to_string(),
+            a.display().to_string(),
+            b.display().to_string(),
+            c.display().to_string(),
+        );
+        // Column view watches /root, /a, /a/b, /a/b/c — /a/latest.txt is NOT watched.
+        let mut watch = FileWatch::new(
+            &[root_s, a_s.clone(), b_s.clone(), c_s],
+            StateGuard::default(),
+        )
+        .unwrap();
+
+        // Rewriting /a/b/out.log must notify both /a/b and /a (because /a contains a symlink),
+        // without re-listing /root or /a/b/c.
+        std::fs::write(&out_log, "v1-longer").unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("rewrite with unwatched symlink in /a")
+            .unwrap();
         match batch {
             FileWatchBatch::Paths(paths) => {
                 let got: BTreeSet<String> = paths.into_iter().collect();
-                let expected: BTreeSet<String> = [top_s, link_dir_s].into_iter().collect();
+                let expected: BTreeSet<String> = [a_s.clone(), b_s.clone()].into_iter().collect();
                 assert_eq!(
                     got, expected,
-                    "mtime change on symlinked folder notifies holder dir"
+                    "watched folder /a containing an unwatched symlink is named on rewrites in /a/b"
+                );
+            }
+            other => panic!("expected Paths batch, got {other:?}"),
+        }
+
+        // After removing the symlink from /a, /a is re-checked once and no longer named on rewrites.
+        std::fs::remove_file(&latest).unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("remove symlink in /a")
+            .unwrap();
+
+        std::fs::write(&out_log, "v2-no-link").unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("rewrite after removing symlink")
+            .unwrap();
+        assert_eq!(
+            batch,
+            FileWatchBatch::Paths(vec![b_s.clone()]),
+            "after symlink removal, /a is no longer named on in-place rewrites in /a/b"
+        );
+
+        // Creating a symlink back in /a marks /a dirty and re-enables naming /a on rewrites.
+        std::os::unix::fs::symlink("b/out.log", &latest).unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("recreate symlink in /a")
+            .unwrap();
+
+        std::fs::write(&out_log, "v3-link-back").unwrap();
+        let batch = tokio::time::timeout(Duration::from_millis(300), watch.changed())
+            .await
+            .expect("rewrite after recreating symlink")
+            .unwrap();
+        match batch {
+            FileWatchBatch::Paths(paths) => {
+                let got: BTreeSet<String> = paths.into_iter().collect();
+                let expected: BTreeSet<String> = [a_s, b_s].into_iter().collect();
+                assert_eq!(
+                    got, expected,
+                    "after recreating symlink in /a, /a is named again on rewrites in /a/b"
                 );
             }
             other => panic!("expected Paths batch, got {other:?}"),
@@ -902,8 +1107,10 @@ mod tests {
             raw: "~/work".into(),
             abs: abs.clone(),
             target: Some(abs.clone()),
-            parent_target: abs.parent().map(Path::to_path_buf),
             is_dir: true,
+            via_link: false,
+            contains_symlink: false,
+            symlink_dirty: false,
         });
         index.by_interest.insert(abs.clone(), vec![0]);
         index.dir_by_path.insert(abs.clone(), vec![0]);
@@ -913,7 +1120,7 @@ mod tests {
             notify::event::DataChange::Any,
         )))
         .add_path(abs.join("note.txt"));
-        match classify_event(Ok(event), &index) {
+        match classify_event(Ok(event), &mut index) {
             EventEffect::Paths(paths) => assert_eq!(paths, vec!["~/work"]),
             _ => panic!("expected verbatim ~/work path"),
         }
@@ -922,11 +1129,11 @@ mod tests {
             .add_path(abs.join("note.txt"))
             .set_flag(notify::event::Flag::Rescan);
         assert!(matches!(
-            classify_event(Ok(rescan), &index),
+            classify_event(Ok(rescan), &mut index),
             EventEffect::Resync
         ));
         assert!(matches!(
-            classify_event(Err(notify::Error::generic("overflow")), &index),
+            classify_event(Err(notify::Error::generic("overflow")), &mut index),
             EventEffect::Resync
         ));
     }
@@ -961,7 +1168,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             after,
-            FileWatchBatch::Paths(vec![current.display().to_string()])
+            FileWatchBatch::Resync,
+            "change inside symlinked folder forces full resync"
         );
         std::fs::write(a.join("old"), "ignored").unwrap();
         assert!(
