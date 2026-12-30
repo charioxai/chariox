@@ -85,6 +85,8 @@ struct Settings {
     /// None migrates an already downloaded model or remote selection from earlier releases.
     configured: Option<bool>,
     service: DictationProvider,
+    /// True only when a service was chosen for dictation via `SetService`.
+    service_explicit: bool,
     /// Each person's recognition languages; without an entry, the phone's language.
     recognition: HashMap<String, languages::LanguageChoice>,
     /// The person wants the small model although the better one is there.
@@ -171,10 +173,17 @@ impl DictationService {
         engine: Arc<dyn SpeechEngine>,
         better: Option<models::Better>,
     ) -> Arc<Self> {
-        let settings: Settings = std::fs::read(dir.join("settings.json"))
+        let mut settings: Settings = std::fs::read(dir.join("settings.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        if settings.service != DictationProvider::Local && !settings.service_explicit {
+            settings.service = DictationProvider::Local;
+            settings.configured = None;
+            if let Ok(bytes) = serde_json::to_vec(&settings) {
+                let _ = crate::config::write_private_file(&dir.join("settings.json"), &bytes);
+            }
+        }
         if let Some(better) = &better {
             better
                 .unwanted
@@ -788,6 +797,7 @@ impl DictationService {
             next.configured = Some(configured);
             if !configured {
                 next.service = DictationProvider::Local;
+                next.service_explicit = false;
             }
             self.save_settings(&next)?;
             inner.settings = next;
@@ -807,6 +817,7 @@ impl DictationService {
             let mut next = inner.settings.clone();
             next.service = service;
             next.configured = Some(true);
+            next.service_explicit = true;
             self.save_settings(&next)?;
             inner.settings = next;
         }
