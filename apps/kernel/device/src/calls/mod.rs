@@ -22,6 +22,7 @@ pub mod live_voice;
 pub mod mixer;
 pub mod modem;
 mod network_answer;
+use network_answer::NetworkAnswer;
 pub mod opening;
 pub mod owner_voice;
 pub mod person_output;
@@ -205,6 +206,13 @@ struct CallServiceState {
     /// skipped it. Cleared on the next reconcile so actions that finish afterward look at the modem
     /// again and never leave a caller hang-up stuck as active (row 2094).
     reconcile_skipped_acting: bool,
+}
+
+/// A call the modem took, the number it was dialled as, and what the modem said about the network meanwhile.
+struct Dialled {
+    call: ModemCall,
+    number: String,
+    network: NetworkAnswer,
 }
 
 /// A ringing call whose card is not up yet, until this is dropped.
@@ -1332,12 +1340,17 @@ impl CallService {
         modem_id: &str,
         number: &str,
         source: dial_country::DialSource,
-    ) -> Result<(ModemCall, String), DaemonError> {
+    ) -> Result<Dialled, DaemonError> {
         // An emergency uses the short number accepted by the modem even while
         // roaming or unregistered. Keep the person's number in call history.
         if let Some(short) = self.emergency_dial_number(number) {
             let call = self.backend.create_and_start_call(modem_id, &short).await?;
-            return Ok((call, number.to_owned()));
+            return Ok(Dialled {
+                call,
+                number: number.to_owned(),
+                // Nothing is asked for an emergency: its failures keep their own words.
+                network: NetworkAnswer::default(),
+            });
         }
         let mut dial_number = number.to_owned();
         // A SIM swap can leave the watched modem voice-capable but unregistered.
@@ -1382,11 +1395,19 @@ impl CallService {
             dial_number =
                 dial_country::qualify_for_dial(number, source, modem, sim_home_mcc.as_deref());
         }
-        let call = self
+        let question = NetworkAnswer::ask(Arc::clone(&self.backend), modem_id);
+        match self
             .backend
             .create_and_start_call(modem_id, &dial_number)
-            .await?;
-        Ok((call, dial_number))
+            .await
+        {
+            Ok(call) => Ok(Dialled {
+                call,
+                number: dial_number,
+                network: question.keep(),
+            }),
+            Err(error) => Err(question.explain(error).await),
+        }
     }
 
     /// Hangs up a call and tears down its audio bridge without leaking state.

@@ -23,7 +23,7 @@ use super::emergency::{is_emergency_number, normalize_dial_number};
 use super::live_voice::{live_voice_instructions, LiveCall, LiveStart, LiveVoiceBrief, Opening};
 use super::modem::{ModemCallDirection, ModemCallState};
 use super::opening::OpeningOf;
-use super::{refuse, CallService};
+use super::{refuse, CallService, Dialled};
 use crate::voice_capabilities::{LiveVoicePick, LiveVoiceSettings};
 
 /// The agent a call is handed to and what the person asked of it.
@@ -1308,7 +1308,11 @@ impl CallService {
                 live.close().await;
             }
         }
-        let (call, dialled_number) = self.dial(&modem_id, &number, source).await?;
+        let Dialled {
+            call,
+            number: dialled_number,
+            network,
+        } = self.dial(&modem_id, &number, source).await?;
         let now_ms = crate::session::unix_epoch_ms();
         let (mut snapshot, adopted_existing) =
             self.reserve_outgoing_tracked(&modem_id, &call, &dialled_number, now_ms, true, |s| {
@@ -1322,6 +1326,7 @@ impl CallService {
                         .apply(s);
                 }
             });
+        self.keep_network_answer(&snapshot.call_id, network);
         let handle = match self
             .start_bridge_blocking(&call.id, CallAudioUse::KernelVoice)
             .await

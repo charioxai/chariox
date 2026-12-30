@@ -97,6 +97,7 @@ export type CallEndCause =
   | "no_answer"
   | "credit_or_barred"
   | "network"
+  | "call_no_voice_here"
 
 export interface CallEndCauseCopy {
   readonly listLabel: string
@@ -135,6 +136,11 @@ const CALL_END_CAUSE_COPY: Readonly<Record<CallEndCause, CallEndCauseCopy>> = {
     listLabel: "Call failed",
     detail: "The call did not go through. Check mobile service or the number and try again.",
     banner: "The call did not go through. Check mobile service or the number and try again.",
+  },
+  call_no_voice_here: {
+    listLabel: "Call failed",
+    detail: "This network carries only data here, so ordinary calls can’t be made or received.",
+    banner: "This network carries only data here, so ordinary calls can’t be made or received.",
   },
 }
 
