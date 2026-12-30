@@ -342,6 +342,14 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
   useFastTouchTap(list, Boolean(phone && showList), "[data-settings-section], [data-phone-page-back]", ".room-panel", preloadDeviceSettings)
   useFastTouchTap(workspace, Boolean(phone && showWorkspace), "[data-phone-page-back]")
   useEffect(() => {
+    void loadSettingsPages().then(() => import("./settings-pages.js").then(mod => mod.preloadSettingsSubPages())).catch(() => { /* background preload retried on section open */ })
+  }, [])
+  useEffect(() => {
+    if (!selectedKernel) return
+    // Warm provider accounts model as soon as Settings opens so tapping Accounts renders filled rows in one step.
+    services.accounts.registry.forKernel(selectedKernel.id, ProviderAccountsModel)
+  }, [services.accounts.registry, selectedKernel])
+  useEffect(() => {
     if (!selectedKernel || deviceModule) return
     if (showWorkspace && isDeviceSettingsSection(effectiveSection)) {
       deviceSettingsChunk.load().catch(error => reportUiError("device-settings.load", error))

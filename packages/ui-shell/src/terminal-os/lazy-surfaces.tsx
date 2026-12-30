@@ -105,6 +105,7 @@ export const RoomWork = roomWork.Surface
 export const RoomExtensions = roomExtensions.Surface
 export const FilesRoomView = filesRoomView.Surface
 export const SlicesWindowChunk = slicesWindow.Surface
+export const loadSlicesWindow = slicesWindow.load
 
 type RoomAgentMenuProps = ComponentProps<typeof import("./room-agent-menu.js")["RoomAgentMenu"]>
 type NotificationSourceMenuProps = Omit<ComponentProps<typeof import("./notification-source-menu.js")["NotificationSourceMenu"]>, "label"> & { readonly navigator: import("@chariox/terminal-domain").Navigator; readonly homeKernel: import("@chariox/terminal-domain").KernelId }

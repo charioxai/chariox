@@ -13,7 +13,7 @@ import { DictationSettings } from "./dictation-settings.js"
 import { sortedSettingsSubsections, type SettingsSlotContext } from "./extensions.js"
 import { Icon } from "./icon.js"
 import { KernelRows } from "./kernel-choices.js"
-import { openedSurface } from "./lazy-surfaces.js"
+import { loadSlicesWindow, openedSurface } from "./lazy-surfaces.js"
 import { LoadingMark } from "./loading-mark.js"
 import { KernelRestartButton } from "./kernel-restart-button.js"
 import type { KernelSetup, SetupKernel } from "./kernel-setup.js"
@@ -37,8 +37,15 @@ import { useStore } from "./use-store.js"
 type LockProps = ComponentProps<typeof import("./lock-settings.js")["default"]>
 type NotificationsProps = ComponentProps<typeof import("./settings-notifications.js")["default"]>
 type CallAgentProps = ComponentProps<typeof import("./programs/phone/call-agent-settings.js")["CallAgentSettings"]>
-const { Surface: LockSettingsPage } = openedSurface("lock-settings.load", () => import("./lock-settings.js"), (module, props: LockProps) => <module.default {...props} />, () => <ChunkLoadFailed message="Lock screen settings did not load." />, () => <LoadingMark />)
-const { Surface: NotificationsSettingsPage } = openedSurface("settings-notifications.load", () => import("./settings-notifications.js"), (module, props: NotificationsProps) => <module.default {...props} />, () => <ChunkLoadFailed message="Notification settings did not load." />, () => <LoadingMark />)
+const lockSettingsSurface = openedSurface("lock-settings.load", () => import("./lock-settings.js"), (module, props: LockProps) => <module.default {...props} />, () => <ChunkLoadFailed message="Lock screen settings did not load." />, () => <LoadingMark />)
+const notificationsSettingsSurface = openedSurface("settings-notifications.load", () => import("./settings-notifications.js"), (module, props: NotificationsProps) => <module.default {...props} />, () => <ChunkLoadFailed message="Notification settings did not load." />, () => <LoadingMark />)
+const LockSettingsPage = lockSettingsSurface.Surface
+const NotificationsSettingsPage = notificationsSettingsSurface.Surface
+export function preloadSettingsSubPages(): void {
+  void lockSettingsSurface.load().catch(() => {})
+  void notificationsSettingsSurface.load().catch(() => {})
+  void loadSlicesWindow().catch(() => {})
+}
 const { Surface: CallAgentSettings } = openedSurface("call-agent-settings.load", () => import("./programs/phone/call-agent-settings.js"), (module, props: CallAgentProps) => <module.CallAgentSettings {...props} />, () => <ChunkLoadFailed message="Call settings did not load." />)
 type PhoneSignInsProps = ComponentProps<typeof import("./phone-sign-ins.js")["PhoneSignIns"]>
 const { Surface: PhoneSignIns } = openedSurface("phone-sign-ins.load", () => import("./phone-sign-ins.js"), (module, props: PhoneSignInsProps) => <module.PhoneSignIns {...props} />, () => <ChunkLoadFailed message="Sign-in by phone did not load." />)
@@ -142,6 +149,7 @@ const SettingsSectionPage = memo(function SettingsSectionPage({
   readonly voiceKernel: OutlineKernel | null
   readonly archived: ReturnType<typeof useArchivedRooms>
 }) {
+  useEffect(() => { preloadSettingsSubPages() }, [])
   if (section === "appearance") return <AppearancePage services={services} onCustomize={onCustomize} phone={phone} PhoneBack={PhoneBack} />
   if (section === "notification-settings") return <NotificationsSettingsPage navigator={programs.navigator} kernels={kernels} storage={services.storage} principal={services.principal} />
   if (section === "machines") return <Machines services={services} navigator={programs.navigator} phone={phone} updateKernelId={updateRequest?.kernelId ?? null} onOpenLock={onOpenLock} />

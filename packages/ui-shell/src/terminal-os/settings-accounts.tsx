@@ -6,7 +6,9 @@ import { useCompact } from "./use-compact.js"
 // The kernel owns the accounts; the domain's account model keeps one list per kernel, so the last list shows at once
 // when the section reopens or the kernel changes and the kernel's answer replaces it in place.
 import { memo, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { useAtomicReady } from "./atomic-first-open.js"
 import { AccountMenu } from "./lazy-surfaces.js"
+import { LoadingMark } from "./loading-mark.js"
 import { reportBackgroundReadError, reportUiError } from "./ui-error.js"
 
 import {
@@ -173,6 +175,7 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
   }
   const loaded = receivedList.current || state.providers.length > 0 || state.phase === "ready"
   const waiting = (connected || connecting) && !loaded && state.phase !== "failed"
+  const { revealed, showWaiting } = useAtomicReady(!waiting, kernel.id)
   const supportedProviders = providersFor(kernel)
   const groups = [...supportedProviders.map(entry => entry.id as string), ...state.providers.map(group => group.provider).filter(provider => !supportedProviders.some(entry => entry.id === provider))]
   const choose = (account: ProviderAccountView, choice: AccountMenuChoice) => {
@@ -191,6 +194,9 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
         </button>
       ))}
   </>
+  if (!revealed) {
+    return showWaiting ? <LoadingMark /> : null
+  }
   return (
     <>
       {groups.map(provider => {
