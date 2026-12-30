@@ -2824,3 +2824,338 @@ fn person_asked_owner_agent_sends_sms_without_card_while_off_paid_guest_and_auto
     );
     assert_eq!(rig.backend.sent_messages().len(), 2);
 }
+
+#[test]
+fn row3135_text_to_contact_saved_with_00_sends_as_e164_and_shares_inbound_thread() {
+    let rig = SendPreviewRig::new_local();
+    assert_eq!(rig.agent_texts(), AgentSwitch::Allow);
+    rig.harness
+        .runtime_state()
+        .change_person_contacts(|_| {
+            Ok(vec![
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "carmen".into(),
+                    details: crate::local::ContactDetails {
+                        name: "Carmen".into(),
+                        phones: vec![crate::local::ContactPhone {
+                            number: "0034 600 555 019".into(),
+                            label: None,
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                },
+            ])
+        })
+        .unwrap();
+
+    let sent = rig
+        .text("0034 600 555 019")
+        .expect("agent text to a contact saved with 00 must send without refusal");
+    assert_eq!(sent["kind"], "sent", "got {sent:?}");
+    let out_thread_id = sent["thread"]["thread_id"]
+        .as_str()
+        .expect("thread_id")
+        .to_string();
+    assert_eq!(sent["message"]["peer"], "+34600555019");
+    assert_eq!(sent["thread"]["contact_name"], "Carmen");
+    assert_eq!(
+        rig.backend
+            .sent_messages()
+            .into_iter()
+            .map(|(_, number, body)| (number, body))
+            .collect::<Vec<_>>(),
+        vec![("+34600555019".to_string(), "Hello".to_string())]
+    );
+
+    // An incoming text from +34600555019 must land in the exact same conversation (one thread, not two).
+    rig.backend
+        .push_incoming("+34600555019", "Got it", 1_700_000_010_000);
+    rig.harness.block_on_test_task(async {
+        let state = rig.harness.runtime_state();
+        state
+            .messages_service()
+            .sync_modem_once(&rig.owner)
+            .await
+            .unwrap();
+    });
+    let MessagesResult::Threads { threads, .. } = messages(
+        &rig.harness,
+        &rig.owner,
+        MessagesCommand::ListThreads {
+            limit: None,
+            before_ms: None,
+        },
+    ) else {
+        panic!("expected Threads");
+    };
+    assert_eq!(threads.len(), 1, "expected one thread, got {threads:?}");
+    assert_eq!(threads[0].thread_id, out_thread_id);
+    assert_eq!(threads[0].peer, "+34600555019");
+    assert_eq!(threads[0].contact_name.as_deref(), Some("Carmen"));
+
+    let MessagesResult::Thread { messages: msgs, .. } = messages(
+        &rig.harness,
+        &rig.owner,
+        MessagesCommand::GetThread {
+            thread_id: out_thread_id,
+            limit: None,
+            before_seq: None,
+        },
+    ) else {
+        panic!("expected Thread");
+    };
+    assert_eq!(msgs.len(), 2);
+}
+
+#[test]
+fn row3135_text_to_saved_national_contact_uses_sim_home_country_and_shares_inbound_thread() {
+    let rig = SendPreviewRig::new_local();
+    assert_eq!(rig.agent_texts(), AgentSwitch::Allow);
+    let (modem, _) = rig.harness.runtime_state().calls().test_parts();
+    modem.simulate_network_context(Vec::new(), Some("24405"), Some("24405"), Some("home"));
+    rig.harness
+        .runtime_state()
+        .change_person_contacts(|_| {
+            Ok(vec![
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "aino".into(),
+                    details: crate::local::ContactDetails {
+                        name: "Aino".into(),
+                        phones: vec![crate::local::ContactPhone {
+                            number: "040 555 0101".into(),
+                            label: None,
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                },
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "luis".into(),
+                    details: crate::local::ContactDetails {
+                        name: "Luis".into(),
+                        phones: vec![crate::local::ContactPhone {
+                            number: "600 555 019".into(),
+                            label: None,
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                },
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "short-service".into(),
+                    details: crate::local::ContactDetails {
+                        name: "Carrier Short".into(),
+                        phones: vec![crate::local::ContactPhone {
+                            number: "1004".into(),
+                            label: None,
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                },
+            ])
+        })
+        .unwrap();
+
+    // 1. Saved contact without country code on home Finnish SIM -> +358405550101, no question, one thread.
+    let sent = rig
+        .text("040 555 0101")
+        .expect("saved Finnish national contact must qualify with SIM home country");
+    assert_eq!(sent["kind"], "sent", "got {sent:?}");
+    let aino_thread = sent["thread"]["thread_id"]
+        .as_str()
+        .expect("thread_id")
+        .to_string();
+    assert_eq!(sent["message"]["peer"], "+358405550101");
+    assert_eq!(sent["thread"]["contact_name"], "Aino");
+    rig.backend
+        .push_incoming("+358405550101", "Hei", 1_700_000_020_000);
+    rig.harness.block_on_test_task(async {
+        rig.harness
+            .runtime_state()
+            .messages_service()
+            .sync_modem_once(&rig.owner)
+            .await
+            .unwrap();
+    });
+    let MessagesResult::Thread {
+        messages: aino_msgs,
+        ..
+    } = messages(
+        &rig.harness,
+        &rig.owner,
+        MessagesCommand::GetThread {
+            thread_id: aino_thread,
+            limit: None,
+            before_seq: None,
+        },
+    )
+    else {
+        panic!("expected Thread");
+    };
+    assert_eq!(aino_msgs.len(), 2);
+
+    // 2. Hand-typed plain national number (not saved in contacts) keeps row 2464 rule: never rewritten.
+    let direct_err = rig
+        .text("030 5550123")
+        .expect_err("hand-typed national number without country code must not get SIM country");
+    assert!(!direct_err.is_empty());
+
+    // 3. Hand-typed 00 international number converts 00 -> +.
+    let sent_intl = rig
+        .text("0049 30 5550188")
+        .expect("hand-typed 00 international number must convert 00 to +");
+    assert_eq!(sent_intl["kind"], "sent", "got {sent_intl:?}");
+    assert_eq!(sent_intl["message"]["peer"], "+49305550188");
+
+    // 4. Short code (even if saved on a contact) is never rewritten.
+    assert!(
+        rig.text("1004").is_err(),
+        "short code must never be rewritten with home country"
+    );
+
+    // 5. Person send via MessagesCommand::Send while roaming on a Spanish SIM qualifies saved contact
+    //    without country code and matches inbound SMS in the same thread.
+    modem.simulate_network_context(Vec::new(), Some("21407"), Some("26201"), Some("roaming"));
+    let MessagesResult::Sent {
+        message: luis_msg,
+        thread: luis_thread,
+    } = messages(
+        &rig.harness,
+        &rig.owner,
+        MessagesCommand::Send {
+            to: "600 555 019".into(),
+            body: "Hola".into(),
+        },
+    )
+    else {
+        panic!("expected Sent");
+    };
+    assert_eq!(luis_msg.peer, "+34600555019");
+    assert_eq!(luis_thread.contact_name.as_deref(), Some("Luis"));
+    rig.backend
+        .push_incoming("+34600555019", "Buenas", 1_700_000_030_000);
+    rig.harness.block_on_test_task(async {
+        rig.harness
+            .runtime_state()
+            .messages_service()
+            .sync_modem_once(&rig.owner)
+            .await
+            .unwrap();
+    });
+    let MessagesResult::Thread {
+        messages: luis_msgs,
+        ..
+    } = messages(
+        &rig.harness,
+        &rig.owner,
+        MessagesCommand::GetThread {
+            thread_id: luis_thread.thread_id,
+            limit: None,
+            before_seq: None,
+        },
+    )
+    else {
+        panic!("expected Thread");
+    };
+    assert_eq!(luis_msgs.len(), 2);
+}
+
+#[test]
+fn row3135_ask_preview_unknown_sim_foreign_contact_and_sim_emergency_guard() {
+    let rig = SendPreviewRig::new_local();
+    rig.set_agent_texts(AgentSwitch::Ask);
+    let (modem, _) = rig.harness.runtime_state().calls().test_parts();
+    modem.simulate_network_context(Vec::new(), Some("24405"), Some("26201"), Some("roaming"));
+    modem.simulate_emergency_numbers(vec!["5550198".to_string()]);
+    rig.harness
+        .runtime_state()
+        .change_person_contacts(|_| {
+            Ok(vec![
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "aino".into(),
+                    details: crate::local::ContactDetails {
+                        name: "Aino".into(),
+                        phones: vec![crate::local::ContactPhone {
+                            number: "040 555 0101".into(),
+                            label: None,
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                },
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "berlin".into(),
+                    details: crate::local::ContactDetails {
+                        name: "Berlin Friend".into(),
+                        phones: vec![crate::local::ContactPhone {
+                            number: "+49 30 5550188".into(),
+                            label: None,
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                },
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "sim-code".into(),
+                    details: crate::local::ContactDetails {
+                        name: "Sim Listed".into(),
+                        phones: vec![crate::local::ContactPhone {
+                            number: "5550198".into(),
+                            label: None,
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                },
+            ])
+        })
+        .unwrap();
+
+    // 1. Under Ask, a saved national contact resolves to E.164 for the Send/Cancel preview and sends cleanly.
+    let preview = rig
+        .text("040 555 0101")
+        .expect("saved national contact under Ask must open a Send/Cancel preview");
+    assert_eq!(preview["kind"], "approval_requested", "{preview}");
+    let card_id = preview["card_id"].as_str().expect("card_id").to_string();
+    let card = rig.card(&card_id);
+    assert!(
+        card.title()
+            .is_some_and(|title| title.contains("Aino") && title.contains("+358405550101")),
+        "expected contact name and canonical E.164 in card title, got: {:?}",
+        card.title()
+    );
+    rig.answer(&card_id, "send");
+    let settled = rig.settled(&card_id);
+    assert_eq!(settled["status"], "sent", "{settled}");
+    assert_eq!(
+        rig.backend
+            .sent_messages()
+            .last()
+            .map(|(_, n, _)| n.as_str()),
+        Some("+358405550101")
+    );
+
+    // 2. Contact saved WITH foreign +49 must NOT make a hand-typed local 0305550188 qualify with the Finnish SIM.
+    assert!(
+        rig.text("030 5550188").is_err(),
+        "local number matching only a foreign +49 contact must not qualify with SIM country"
+    );
+
+    // 3. SIM-listed emergency number (invented 7-digit stand-in) is never rewritten or sent, bare or 00-prefixed.
+    for blocked in ["5550198", "00358 555-0198"] {
+        assert!(
+            rig.text(blocked).is_err(),
+            "SIM-listed emergency stand-in `{blocked}` must be refused without rewriting"
+        );
+    }
+
+    // 4. Unknown SIM home country while roaming on Germany (26201) never guesses +49.
+    modem.simulate_network_context(Vec::new(), None, Some("26201"), Some("roaming"));
+    assert!(
+        rig.text("040 555 0101").is_err(),
+        "unknown SIM home country must never guess visited foreign network +49"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+}

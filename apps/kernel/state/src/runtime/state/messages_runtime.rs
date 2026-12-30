@@ -301,11 +301,70 @@ impl KernelRuntimeState {
     /// Its texts are recorded as an agent's, never as the person's, and go through the person's
     /// switch like every agent's. `grant_id` says how it was admitted: under a live /sudo window
     /// of its own kernel, or as the owner's agent there without one.
+    /// Applies the shared call/text phone-number rule (rows 2464 and 3135) before SMS validation:
+    /// - Existing thread IDs pass through untouched.
+    /// - Emergency numbers (built-in or SIM-listed) are never rewritten and are refused explicitly.
+    /// - `00...` international numbers convert to `+...` (unless emergency or short).
+    /// - Plain national numbers matching a saved contact without a country code qualify with the
+    ///   SIM's home country (never the visited foreign network).
+    /// - Hand-typed plain national numbers and short/service codes stay untouched.
+    async fn resolve_outbound_sms_recipient(
+        &self,
+        owner_user_id: &str,
+        raw_to: &str,
+    ) -> Result<String, DaemonError> {
+        let trimmed = raw_to.trim();
+        if trimmed.is_empty() || self.messages_service().has_thread(owner_user_id, trimmed)? {
+            return Ok(trimmed.to_owned());
+        }
+        let Ok(normalized) = crate::phone_number::normalize_dial_number(trimmed) else {
+            return Ok(trimmed.to_owned());
+        };
+        if crate::phone_number::is_emergency_number(&normalized, &[])
+            || self.calls().is_emergency_number(&normalized)
+        {
+            return Err(crate::messages::refuse(
+                "messages_invalid_recipient",
+                "Emergency numbers cannot be texted.",
+                false,
+            ));
+        }
+        if normalized.starts_with('+') {
+            return Ok(normalized);
+        }
+        let source = if normalized.starts_with("00") {
+            crate::phone_number::DialSource::Direct
+        } else {
+            self.dial_source_for_number(&normalized).await
+        };
+        if !normalized.starts_with("00")
+            && source != crate::phone_number::DialSource::SavedContactWithoutCountryCode
+        {
+            return Ok(trimmed.to_owned());
+        }
+        let (home, sim_emergency_numbers) =
+            self.calls().sim_home_country_and_emergency_numbers().await;
+        if crate::phone_number::is_emergency_number(&normalized, &sim_emergency_numbers) {
+            return Err(crate::messages::refuse(
+                "messages_invalid_recipient",
+                "Emergency numbers cannot be texted.",
+                false,
+            ));
+        }
+        Ok(crate::phone_number::qualify_number_with_home_country(
+            &normalized,
+            source,
+            home,
+            true,
+            &sim_emergency_numbers,
+        ))
+    }
+
     pub async fn messages_for_approved_agent(
         &self,
         user: &str,
         grant_id: &str,
-        command: MessagesCommand,
+        mut command: MessagesCommand,
         forwarded_person_asked: bool,
     ) -> Result<MessagesResult, DaemonError> {
         // The phone and its texts are the kernel owner's.
@@ -316,7 +375,8 @@ impl KernelRuntimeState {
                 false,
             ));
         }
-        if let MessagesCommand::Send { to, body } = &command {
+        if let MessagesCommand::Send { to, body } = &mut command {
+            *to = self.resolve_outbound_sms_recipient(user, to).await?;
             let target = self.messages_service().outbound_target(user, to)?;
             let said = SaidBefore {
                 sudo: grant_id.starts_with("sudo:"),
@@ -341,7 +401,7 @@ impl KernelRuntimeState {
         &self,
         session: &crate::session::RuntimeSession,
         agent: &crate::agent::AgentInstance,
-        command: MessagesCommand,
+        mut command: MessagesCommand,
     ) -> Result<MessagesResult, DaemonError> {
         if agent.archived()
             || agent.session_id() != session.id()
@@ -375,8 +435,9 @@ impl KernelRuntimeState {
         let owner = session.owner_user_id();
         let agent_id = Some(agent.id().to_string());
         let session_id = Some(session.id().to_string());
-        match &command {
+        match &mut command {
             MessagesCommand::Send { to, body } => {
+                *to = self.resolve_outbound_sms_recipient(owner, to).await?;
                 // An Ask me prompt keeps the owner's choice at its delivery.
                 let ask_me = self
                     .owned
@@ -496,10 +557,20 @@ impl KernelRuntimeState {
                 Ok(MessagesResult::Thread { thread, messages })
             }
             MessagesCommand::Send { to, body } => {
+                let resolved_to = self
+                    .resolve_outbound_sms_recipient(owner_user_id, &to)
+                    .await?;
                 self.prepare_call_texts_logged();
                 let before = service.current_revision();
                 let result = service
-                    .send_message(owner_user_id, &to, &body, sent_by, agent_id, session_id)
+                    .send_message(
+                        owner_user_id,
+                        &resolved_to,
+                        &body,
+                        sent_by,
+                        agent_id,
+                        session_id,
+                    )
                     .await;
                 // Network failures also create a durable bubble for retry. Wake every
                 // subscriber before returning the modem error to the sending client.

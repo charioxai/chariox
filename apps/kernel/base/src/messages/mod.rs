@@ -925,6 +925,14 @@ impl MessagesService {
         self.backend.subscribe().await
     }
 
+    /// Whether `thread_id` matches an existing durable SMS thread for `owner_user_id`.
+    pub fn has_thread(&self, owner_user_id: &str, thread_id: &str) -> Result<bool, DaemonError> {
+        Ok(self
+            .store
+            .find_sms_thread(owner_user_id, thread_id)?
+            .is_some())
+    }
+
     /// Resolves `to`, either an E.164 phone number or an existing `thread_id`, to the peer and
     /// thread a text to it goes to.
     pub fn outbound_target(

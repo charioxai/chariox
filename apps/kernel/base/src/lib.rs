@@ -68,6 +68,7 @@ pub mod person_assets;
 pub mod person_contacts;
 pub mod person_doc;
 pub mod phone_cores;
+pub mod phone_number;
 pub mod private_directory;
 pub mod process_spawn;
 pub mod project_environment;

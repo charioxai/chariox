@@ -59,6 +59,7 @@ pub use chariox_kernel_base::person_assets;
 pub use chariox_kernel_base::person_contacts;
 pub use chariox_kernel_base::person_doc;
 pub use chariox_kernel_base::phone_cores;
+pub use chariox_kernel_base::phone_number;
 pub use chariox_kernel_base::private_directory;
 pub use chariox_kernel_base::process_spawn;
 pub use chariox_kernel_base::project_environment;
