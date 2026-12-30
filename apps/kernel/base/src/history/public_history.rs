@@ -439,8 +439,41 @@ impl OperationalHistoryStore {
             (coverage.through_sequence, 0)
         };
         let limit = limit.clamp(1, 50);
+        let pending_hits: Vec<PublicHistoryHit> = if pending_docs.is_empty() {
+            Vec::new()
+        } else {
+            let mut seen_pending = std::collections::HashSet::new();
+            let mut matched: Vec<PublicHistoryHit> = pending_docs
+                .iter()
+                .filter(|doc| {
+                    doc.sequence <= through
+                        && document_matches_terms(&doc.text, &terms)
+                        && seen_pending.insert(doc.event_ref.clone())
+                })
+                .map(|doc| PublicHistoryHit {
+                    event_ref: doc.event_ref.clone(),
+                    sequence: doc.sequence,
+                    agent_id: doc.agent_id.clone(),
+                    kind: super::history_event_kind_key(doc.kind).to_string(),
+                    snippet: doc.text.chars().take(512).collect(),
+                })
+                .collect();
+            matched.sort_by_key(|a| std::cmp::Reverse(a.sequence));
+            matched
+        };
         // Scope is joined INSIDE the query, before limit/snippets. Chronological
         // ranking avoids BM25 corpus statistics from other rooms. No global count.
+        // When matching pending hits exist, merge and deduplicate before applying
+        // the cursor offset so pages neither repeat pending rows nor skip persisted rows.
+        let (sql_limit, sql_offset) = if pending_hits.is_empty() {
+            (limit as i64 + 1, offset)
+        } else {
+            let merged_window = (offset as usize)
+                .saturating_add(limit)
+                .saturating_add(1)
+                .saturating_add(pending_hits.len());
+            (merged_window as i64, 0)
+        };
         let mut statement = connection.prepare(
             "SELECT p.event_ref,p.sequence,p.agent_id,p.kind,snippet(public_history_fts,0,'','',' … ',32)
              FROM public_history_fts JOIN public_history p ON p.sequence=public_history_fts.rowid
@@ -457,8 +490,8 @@ impl OperationalHistoryStore {
                     room,
                     agent,
                     through as i64,
-                    limit as i64 + 1,
-                    offset
+                    sql_limit,
+                    sql_offset
                 ],
                 |r| {
                     Ok(PublicHistoryHit {
@@ -473,30 +506,20 @@ impl OperationalHistoryStore {
             .map_err(public_error)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(public_error)?;
-        if !pending_docs.is_empty() {
+        if !pending_hits.is_empty() {
             let mut seen: std::collections::HashSet<String> =
                 hits.iter().map(|hit| hit.event_ref.clone()).collect();
-            let pending_hits: Vec<PublicHistoryHit> = pending_docs
-                .iter()
-                .filter(|doc| {
-                    doc.sequence <= through
-                        && !seen.contains(&doc.event_ref)
-                        && document_matches_terms(&doc.text, &terms)
-                })
-                .map(|doc| PublicHistoryHit {
-                    event_ref: doc.event_ref.clone(),
-                    sequence: doc.sequence,
-                    agent_id: doc.agent_id.clone(),
-                    kind: super::history_event_kind_key(doc.kind).to_string(),
-                    snippet: doc.text.chars().take(512).collect(),
-                })
-                .collect();
             for hit in pending_hits {
                 if seen.insert(hit.event_ref.clone()) {
                     hits.push(hit);
                 }
             }
             hits.sort_by_key(|a| std::cmp::Reverse(a.sequence));
+            hits = hits
+                .into_iter()
+                .skip(offset as usize)
+                .take(limit + 1)
+                .collect();
         }
         let next_cursor = if hits.len() > limit && (cursor.is_some() || !coverage.rebuilding) {
             hits.truncate(limit);

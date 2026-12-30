@@ -665,3 +665,330 @@ fn row3170_mark_legacy_fallback_disabled_if_writable_defers_while_locked() {
         .legacy_fallback_disabled("room-locked-outline")
         .unwrap());
 }
+
+#[test]
+fn row3170_locked_spooled_then_unlocked_storage_full_advances_deadline_and_stays_responsive() {
+    let root = TestTempDir::new("row3170-locked-then-full");
+    let store = reopened_store(&root);
+    let current_pages: i64 = {
+        let conn = Connection::open(store.path()).unwrap();
+        conn.query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap()
+    };
+    // Cap SQLite just above its current page count so a 32 KiB event triggers genuine SQLITE_FULL.
+    store.set_writer_max_page_count_for_tests(current_pages + 1);
+
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let lock_path = store.path().to_path_buf();
+    let lock_thread = thread::spawn(move || {
+        let conn = Connection::open(&lock_path).unwrap();
+        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+        let _ = conn.execute_batch("ROLLBACK");
+    });
+    locked_rx.recv().unwrap();
+
+    // Append a 32 KiB event while locked -> spools to `<db>-pending` and arms busy_probe.
+    let big_word = format!("big-payload-{}", "x".repeat(32 * 1024));
+    store
+        .append_operational_event(
+            HistoryEventKind::UserPrompt,
+            Some(HistoryEventRole::User),
+            Some(big_word.clone()),
+            Default::default(),
+            HistoryEventTurnContext {
+                session_id: Some("room-full".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("spool write while locked must succeed");
+    assert!(store.has_pending_events());
+
+    // Unlock SQLite while page cap remains full: due busy_probe triggers try_drain_spool -> SQLITE_FULL.
+    release_tx.send(()).unwrap();
+    lock_thread.join().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while store.writer_condition()
+        != crate::durable_state::storage_full::DurableWriterCondition::StorageFull
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        store.writer_condition(),
+        crate::durable_state::storage_full::DurableWriterCondition::StorageFull,
+        "unlocked-but-full drain must transition writer into StorageFull"
+    );
+
+    // Wait briefly so any unadvanced busy/storage-full probe would hot-spin and starve commands.
+    thread::sleep(Duration::from_millis(250));
+
+    // Commands (flush + another write) must still be serviced promptly instead of starving.
+    let cmd_started = Instant::now();
+    let flush_result = store.flush_public_history_appends_locked();
+    assert!(
+        flush_result.is_err(),
+        "empty flush returns busy while spool is still non-empty"
+    );
+    let responsive_word = "responsive-while-storage-full".to_string();
+    store
+        .append_operational_event(
+            HistoryEventKind::UserPrompt,
+            Some(HistoryEventRole::User),
+            Some(responsive_word.clone()),
+            Default::default(),
+            HistoryEventTurnContext {
+                session_id: Some("room-full".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("append while StorageFull must spool promptly without starving");
+    assert!(
+        cmd_started.elapsed() < Duration::from_secs(2),
+        "writer loop starved commands while StorageFull (elapsed {:?})",
+        cmd_started.elapsed()
+    );
+
+    // Free space by lifting max_page_count and confirm both spooled events drain cleanly.
+    store.set_writer_max_page_count_for_tests(1_000_000);
+    assert!(store.trigger_pending_drain_for_test());
+    assert_eq!(
+        store.writer_condition(),
+        crate::durable_state::storage_full::DurableWriterCondition::Writable
+    );
+    assert_eq!(stored_words(&store), [big_word, responsive_word]);
+
+    // Also prove shutdown (Drop) completes promptly while STILL StorageFull with pending spool.
+    let current_pages2: i64 = {
+        let conn = Connection::open(store.path()).unwrap();
+        conn.query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap()
+    };
+    store.set_writer_max_page_count_for_tests(current_pages2 + 1);
+    let (locked_tx2, locked_rx2) = mpsc::channel();
+    let (release_tx2, release_rx2) = mpsc::channel();
+    let lock_path2 = store.path().to_path_buf();
+    let lock_thread2 = thread::spawn(move || {
+        let conn = Connection::open(&lock_path2).unwrap();
+        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        locked_tx2.send(()).unwrap();
+        let _ = release_rx2.recv();
+        let _ = conn.execute_batch("ROLLBACK");
+    });
+    locked_rx2.recv().unwrap();
+    store
+        .append_operational_event(
+            HistoryEventKind::UserPrompt,
+            Some(HistoryEventRole::User),
+            Some(format!("big-shutdown-{}", "y".repeat(32 * 1024))),
+            Default::default(),
+            HistoryEventTurnContext {
+                session_id: Some("room-full".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("second spool write while locked must succeed");
+    release_tx2.send(()).unwrap();
+    lock_thread2.join().unwrap();
+    assert!(!store.trigger_pending_drain_for_test());
+    assert_eq!(
+        store.writer_condition(),
+        crate::durable_state::storage_full::DurableWriterCondition::StorageFull
+    );
+    let drop_started = Instant::now();
+    drop(store);
+    assert!(
+        drop_started.elapsed() < Duration::from_secs(2),
+        "dropping store while StorageFull must not hang (elapsed {:?})",
+        drop_started.elapsed()
+    );
+}
+
+#[test]
+fn row3170_public_history_search_paginates_pending_only_and_mixed_results_without_repeats() {
+    let root = TestTempDir::new("row3170-public-pagination");
+    let store = reopened_store(&root);
+    store.set_public_history_projector(std::sync::Arc::new(|event: &HistoryEvent| {
+        let content = event.content.as_deref()?.trim();
+        if content.is_empty() {
+            return None;
+        }
+        Some(crate::history::public_history::PublicHistoryDocument {
+            event_ref: event.event_id.clone(),
+            sequence: event.sequence,
+            timestamp_ms: event.timestamp_ms,
+            owner_user_id: "owner-1".to_string(),
+            session_id: event.session_id.clone()?,
+            agent_id: event.agent_id.clone().unwrap_or_default(),
+            kind: event.kind,
+            turn_id: event.turn_id.clone(),
+            text: content.to_string(),
+            truncated: false,
+        })
+    }));
+
+    // Part 1: Pending-only multi-page search (3 spooled docs, limit = 1).
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let lock_path = store.path().to_path_buf();
+    let lock_thread = thread::spawn(move || {
+        let conn = Connection::open(&lock_path).unwrap();
+        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+        let _ = conn.execute_batch("ROLLBACK");
+    });
+    locked_rx.recv().unwrap();
+
+    for label in ["pend-only-1", "pend-only-2", "pend-only-3"] {
+        store
+            .append_operational_event(
+                HistoryEventKind::UserPrompt,
+                Some(HistoryEventRole::User),
+                Some(format!("zephyr {label}")),
+                Default::default(),
+                HistoryEventTurnContext {
+                    session_id: Some("room-pend-only".to_string()),
+                    agent_id: Some("agent-1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("spool pending-only search doc");
+    }
+
+    let mut pend_pages = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..5 {
+        let page = store
+            .search_public_history_locked(
+                "owner-1",
+                "room-pend-only",
+                None,
+                "zephyr",
+                1,
+                cursor.as_deref(),
+            )
+            .expect("pending-only paginated search");
+        assert_eq!(page.hits.len(), 1);
+        pend_pages.push(page.hits[0].snippet.clone());
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(cursor.is_none(), "pending-only pagination must terminate");
+    assert_eq!(
+        pend_pages,
+        vec![
+            "zephyr pend-only-3",
+            "zephyr pend-only-2",
+            "zephyr pend-only-1",
+        ],
+        "pending-only pagination must return every hit once in DESC order"
+    );
+
+    release_tx.send(()).unwrap();
+    lock_thread.join().unwrap();
+    wait_until_drained(&store, Duration::from_secs(5));
+
+    // Part 2: Mixed persisted + pending multi-page search (2 persisted + 2 spooled, limit = 1 and 2).
+    for label in ["mix-db-1", "mix-db-2"] {
+        store
+            .append_operational_event(
+                HistoryEventKind::UserPrompt,
+                Some(HistoryEventRole::User),
+                Some(format!("quartz {label}")),
+                Default::default(),
+                HistoryEventTurnContext {
+                    session_id: Some("room-mixed".to_string()),
+                    agent_id: Some("agent-1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("commit persisted search doc");
+    }
+    store.flush_public_history_appends_locked().unwrap();
+    store.advance_public_history_rebuild_locked(256).unwrap();
+    let before_lock = store
+        .search_public_history_locked("owner-1", "room-mixed", None, "quartz", 10, None)
+        .expect("persisted mixed docs must be indexed before lock");
+    assert_eq!(
+        before_lock
+            .hits
+            .iter()
+            .map(|hit| hit.snippet.as_str())
+            .collect::<Vec<_>>(),
+        vec!["quartz mix-db-2", "quartz mix-db-1"]
+    );
+
+    let (locked_tx2, locked_rx2) = mpsc::channel();
+    let (release_tx2, release_rx2) = mpsc::channel();
+    let lock_path2 = store.path().to_path_buf();
+    let lock_thread2 = thread::spawn(move || {
+        let conn = Connection::open(&lock_path2).unwrap();
+        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        locked_tx2.send(()).unwrap();
+        let _ = release_rx2.recv();
+        let _ = conn.execute_batch("ROLLBACK");
+    });
+    locked_rx2.recv().unwrap();
+
+    for label in ["mix-pend-3", "mix-pend-4"] {
+        store
+            .append_operational_event(
+                HistoryEventKind::UserPrompt,
+                Some(HistoryEventRole::User),
+                Some(format!("quartz {label}")),
+                Default::default(),
+                HistoryEventTurnContext {
+                    session_id: Some("room-mixed".to_string()),
+                    agent_id: Some("agent-1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("spool mixed search doc");
+    }
+
+    for page_limit in [1_usize, 2_usize] {
+        let mut collected = Vec::new();
+        let mut next: Option<String> = None;
+        for _ in 0..8 {
+            let page = store
+                .search_public_history_locked(
+                    "owner-1",
+                    "room-mixed",
+                    None,
+                    "quartz",
+                    page_limit,
+                    next.as_deref(),
+                )
+                .expect("mixed paginated search");
+            collected.extend(page.hits.into_iter().map(|hit| hit.snippet));
+            next = page.next_cursor;
+            if next.is_none() {
+                break;
+            }
+        }
+        assert!(
+            next.is_none(),
+            "mixed pagination (limit={page_limit}) must terminate"
+        );
+        assert_eq!(
+            collected,
+            vec![
+                "quartz mix-pend-4",
+                "quartz mix-pend-3",
+                "quartz mix-db-2",
+                "quartz mix-db-1",
+            ],
+            "mixed pagination (limit={page_limit}) must visit pending and persisted hits once in DESC order without skipping persisted rows"
+        );
+    }
+
+    release_tx2.send(()).unwrap();
+    lock_thread2.join().unwrap();
+    wait_until_drained(&store, Duration::from_secs(5));
+}

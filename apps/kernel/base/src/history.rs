@@ -720,6 +720,8 @@ enum OperationalHistoryWriteCommand {
     CompactPurged,
     #[cfg(any(test, feature = "test-support"))]
     DrainNow(mpsc::Sender<bool>),
+    #[cfg(test)]
+    SetMaxPageCountForTests(i64, mpsc::Sender<()>),
 }
 
 #[derive(Debug)]
@@ -1267,6 +1269,27 @@ impl OperationalHistoryStore {
             return false;
         }
         rx.recv().unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_writer_max_page_count_for_tests(&self, max_pages: i64) {
+        let (tx, rx) = mpsc::channel();
+        let sent = self
+            .writer
+            .sender
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned())
+            .is_some_and(|sender| {
+                sender
+                    .send(OperationalHistoryWriteCommand::SetMaxPageCountForTests(
+                        max_pages, tx,
+                    ))
+                    .is_ok()
+            });
+        if sent {
+            let _ = rx.recv();
+        }
     }
 
     pub(crate) fn pending_events_matching(
@@ -1874,8 +1897,11 @@ impl OperationalHistoryWriterLoop {
             .health
             .storage_full_since_ms
             .swap(now_ms, Ordering::AcqRel);
-        if self.storage_full_probe.is_none() {
-            self.storage_full_probe = Some(WriterProbeTimer::start());
+        let now = Instant::now();
+        match self.storage_full_probe.as_mut() {
+            Some(probe) if probe.next <= now => probe.advance(),
+            Some(_) => {}
+            None => self.storage_full_probe = Some(WriterProbeTimer::start()),
         }
         if prev == 0 {
             crate::logging::error_with_fields(
@@ -1886,6 +1912,19 @@ impl OperationalHistoryWriterLoop {
                     "error": detail,
                 }),
             );
+        }
+    }
+
+    fn reschedule_due_probes(&mut self, now: Instant) {
+        if let Some(probe) = self.busy_probe.as_mut() {
+            if probe.next <= now {
+                probe.advance();
+            }
+        }
+        if let Some(probe) = self.storage_full_probe.as_mut() {
+            if probe.next <= now {
+                probe.advance();
+            }
         }
     }
 
@@ -2048,6 +2087,7 @@ impl OperationalHistoryWriterLoop {
                 }
                 Err(error) if crate::durable_state::storage_full::is_storage_full(&error) => {
                     self.enter_storage_full(&error.to_string());
+                    self.reschedule_due_probes(Instant::now());
                     break;
                 }
                 Err(error)
@@ -2058,6 +2098,7 @@ impl OperationalHistoryWriterLoop {
                     } else {
                         self.enter_busy_mode(&error.to_string());
                     }
+                    self.reschedule_due_probes(Instant::now());
                     break;
                 }
                 Err(error) => {
@@ -2075,6 +2116,7 @@ impl OperationalHistoryWriterLoop {
                     } else {
                         self.busy_probe = Some(WriterProbeTimer::start());
                     }
+                    self.reschedule_due_probes(Instant::now());
                     break;
                 }
             }
@@ -2355,25 +2397,33 @@ fn run_operational_history_writer(
         } else if let Some(deadline) = state.next_probe_deadline() {
             let now = Instant::now();
             if deadline <= now {
-                if state
-                    .busy_probe
-                    .as_ref()
-                    .is_some_and(|probe| probe.next <= now)
-                {
-                    let _ = state.try_drain_spool();
-                } else if state
-                    .storage_full_probe
-                    .as_ref()
-                    .is_some_and(|probe| probe.next <= now)
-                {
-                    state.probe_storage_full();
+                match receiver.try_recv() {
+                    Ok(command) => command,
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        if state
+                            .busy_probe
+                            .as_ref()
+                            .is_some_and(|probe| probe.next <= now)
+                        {
+                            let _ = state.try_drain_spool();
+                        } else if state
+                            .storage_full_probe
+                            .as_ref()
+                            .is_some_and(|probe| probe.next <= now)
+                        {
+                            state.probe_storage_full();
+                        }
+                        state.reschedule_due_probes(Instant::now());
+                        continue;
+                    }
                 }
-                continue;
-            }
-            match receiver.recv_timeout(deadline.saturating_duration_since(now)) {
-                Ok(command) => command,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            } else {
+                match receiver.recv_timeout(deadline.saturating_duration_since(now)) {
+                    Ok(command) => command,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         } else {
             match receiver.recv() {
@@ -2388,6 +2438,13 @@ fn run_operational_history_writer(
             OperationalHistoryWriteCommand::DrainNow(reply) => {
                 let drained = state.try_drain_spool();
                 let _ = reply.send(drained);
+            }
+            #[cfg(test)]
+            OperationalHistoryWriteCommand::SetMaxPageCountForTests(max_pages, reply) => {
+                let _ = state
+                    .connection
+                    .pragma_update(None, "max_page_count", max_pages);
+                let _ = reply.send(());
             }
             OperationalHistoryWriteCommand::Append(first) => {
                 let mut record_count = first.records.len();
