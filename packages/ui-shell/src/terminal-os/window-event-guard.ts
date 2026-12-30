@@ -10,7 +10,7 @@ const bubblePassive = { capture: false, passive: true } as const
 type Tracker = {
   count: number
   active: string | null
-  queued: boolean
+  timer: ReturnType<typeof setTimeout> | null
   readonly onCapture: (event: Event) => void
   readonly onBubble: () => void
   readonly onError: (event: ErrorEvent) => void
@@ -33,23 +33,29 @@ export function acquireWindowEventGuard(win: Window | null | undefined): () => v
   if (!win) return () => {}
   let tracker = trackers.get(win)
   if (!tracker) {
+    const clear = () => {
+      created.active = null
+      if (created.timer !== null) {
+        clearTimeout(created.timer)
+        created.timer = null
+      }
+    }
     const created: Tracker = {
       count: 0,
       active: null,
-      queued: false,
+      timer: null,
       onCapture: event => {
         created.active = windowNameFromTarget(event.target)
-        if (!created.queued) {
-          created.queued = true
-          queueMicrotask(() => { created.active = null; created.queued = false })
-        }
+        // Clear in a macrotask (not microtask): browsers run microtasks between capture and downstream listeners on native clicks.
+        if (created.timer !== null) clearTimeout(created.timer)
+        created.timer = created.active ? setTimeout(clear, 0) : null
       },
-      onBubble: () => { created.active = null },
+      onBubble: clear,
       onError: event => {
         const name = created.active
         if (!name) return
         event.preventDefault()
-        created.active = null
+        clear()
         logWindowError(name, event.error ?? new Error("Window event error"))
       },
     }
@@ -65,6 +71,10 @@ export function acquireWindowEventGuard(win: Window | null | undefined): () => v
   const current = tracker
   return () => {
     if (--current.count <= 0) {
+      if (current.timer !== null) {
+        clearTimeout(current.timer)
+        current.timer = null
+      }
       for (const type of trackedEvents) {
         win.removeEventListener(type, current.onCapture, true)
         win.removeEventListener(type, current.onBubble, false)

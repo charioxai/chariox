@@ -16,6 +16,7 @@ import { phoneShellStyles } from "./phone-shell-styles.js"
 import { memoryStorage, mount } from "./shell-test-support.js"
 import { terminalOsStyles } from "./styles.js"
 import { WindowErrorBoundary, WindowTeardownGuard, handleCaughtRootError } from "./window-error-boundary.js"
+import { acquireWindowEventGuard } from "./window-event-guard.js"
 
 const noop = () => {}
 
@@ -711,6 +712,44 @@ test("window isolation: catcher still isolates render errors and logs via fallba
     assert.ok(host.querySelector("[data-offline-recovered]"), "Open again must recover even when lazy guard chunk cannot load")
   } finally {
     await act(async () => { root.unmount() })
+    host.remove()
+  }
+})
+
+test("window isolation: event guard keeps window ownership across browser microtask checkpoints during propagation and clears after the dispatch task for stopped events", async t => {
+  const logged = captureConsoleErrors(t)
+  const host = document.createElement("div")
+  host.setAttribute("data-window-name", "Messages")
+  const btn = document.createElement("button")
+  host.append(btn)
+  document.body.append(host)
+  const stopGuard = acquireWindowEventGuard(window)
+
+  // Stop propagation on the target so bubble does not clear active early, and verify microtask checkpoint does not clear it.
+  const stopProp = (event: Event) => { event.stopPropagation() }
+  btn.addEventListener("click", stopProp)
+
+  try {
+    btn.dispatchEvent(new window.MouseEvent("click", { bubbles: true }))
+    // Simulate the HTML spec microtask checkpoint between capture and downstream listener in native browser dispatch.
+    await Promise.resolve()
+
+    const errEvt = new window.ErrorEvent("error", { error: new Error("SECRET_NATIVE_CLICK_ERR"), cancelable: true })
+    window.dispatchEvent(errEvt)
+    assert.equal(errEvt.defaultPrevented, true, "error during native event dispatch after microtask checkpoint must still be contained")
+    assert.ok(logged.some(line => line.includes("window.Messages")), "must log window name after microtask checkpoint")
+    assert.equal(logged.some(line => line.includes("SECRET_NATIVE_CLICK_ERR")), false, "must never log error message content")
+
+    // After a stopped event's dispatch task finishes (macrotask), ownership must clear so unrelated errors are not attributed to the window.
+    logged.length = 0
+    btn.dispatchEvent(new window.MouseEvent("click", { bubbles: true }))
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const unrelatedEvt = new window.ErrorEvent("error", { error: new Error("UNRELATED_SHELL_ERR"), cancelable: true })
+    window.dispatchEvent(unrelatedEvt)
+    assert.equal(unrelatedEvt.defaultPrevented, false, "unrelated error after dispatch task must not be claimed by stopped window event")
+  } finally {
+    btn.removeEventListener("click", stopProp)
+    stopGuard()
     host.remove()
   }
 })
