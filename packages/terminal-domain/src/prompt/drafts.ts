@@ -26,26 +26,8 @@ function isDraft(value: unknown): value is PromptDraft {
   const draft = value as PromptDraft
   return typeof draft.text === "string" && Array.isArray(draft.attachments) && draft.attachments.every(a => a && typeof a.url === "string" && typeof a.mime === "string" && (a.filename === null || typeof a.filename === "string") && (a.contents_base64 == null || typeof a.contents_base64 === "string"))
 }
-function combineDrafts(values: readonly StoredPromptDraft[]): StoredPromptDraft {
-  const texts = new Set<string>()
-  const files = new Map<string, PromptAttachment>()
-  const recovery = new Map<string, RecoveryPart>()
-  for (const { draft, recovery: waiting } of values) {
-    if (draft.text) texts.add(draft.text)
-    for (const file of draft.attachments) files.set(JSON.stringify(file), file)
-    for (const part of waiting) recovery.set(part.id, part)
-  }
-  // Another page may have continued the same draft. Only independent endings need separate paragraphs.
-  const words = [...texts].filter((text, _, all) => !all.some(other => other !== text && other.startsWith(text)))
+function draftKey(principal: string, id: string): ClientStorageKey<StoredPromptDraft> {
   return {
-    draft: { text: words.join("\n\n"), attachments: [...files.values()] },
-    recovery: [...recovery.values()],
-  }
-}
-
-function draftKey(principal: string, id: string, read: "display" | "current" | "all" = "current"): ClientStorageKey<StoredPromptDraft> {
-  return {
-    pages: { read, combine: combineDrafts, empty: value => !value.draft.text && !value.draft.attachments.length && !value.recovery.length },
     name: `chariox.os.v1.prompt:${encodeURIComponent(principal)}:${encodeURIComponent(id)}`,
     parse(stored) {
       try {
@@ -67,16 +49,16 @@ function destinationKey(principal: string): ClientStorageKey<readonly string[]> 
   }
 }
 /** Whether text of this destination is on its way, or came back from there: the kernel still has it as a draft, and this page has it already. */
-export const holdsUnsentPrompt = (storage: ClientStorage, principal: string, id: string): boolean => (storage.read(draftKey(principal, id, "all"))?.recovery.length ?? 0) > 0
+export const holdsUnsentPrompt = (storage: ClientStorage, principal: string, id: string): boolean => (storage.read(draftKey(principal, id))?.recovery.length ?? 0) > 0
 /** What a crash now must not lose: the text on its way to this destination, then the draft written since. */
 export function readUnacceptedPrompt(storage: ClientStorage, principal: string, id: string): PromptDraft {
-  const { draft, recovery } = storage.read(draftKey(principal, id, "all")) ?? emptyStoredDraft
+  const { draft, recovery } = storage.read(draftKey(principal, id)) ?? emptyStoredDraft
   const all = [...recovery.map(part => part.draft), draft]
   const joined: PromptDraft = { text: all.map(part => part.text).filter(Boolean).join("\n\n"), attachments: all.flatMap(part => part.attachments) }
   // Files over the limit would make the kernel refuse the words as well.
   return attachmentBytes(joined) > draftLimit ? { ...joined, attachments: draft.attachments } : joined
 }
-export const readPromptDraft = (storage: ClientStorage, principal: string, id: string): PromptDraft => storage.read(draftKey(principal, id, "display"))?.draft ?? emptyPromptDraft
+export const readPromptDraft = (storage: ClientStorage, principal: string, id: string): PromptDraft => storage.read(draftKey(principal, id))?.draft ?? emptyPromptDraft
 export function savePromptDraft(storage: ClientStorage, principal: string, id: string, draft: PromptDraft, restoredSendIds: readonly string[] = []): ClientStorageWrite {
   if (attachmentBytes(draft) > draftLimit) return { saved: false, reason: "Draft attachments exceed the 2 MB browser storage limit." }
   const current = storage.read(draftKey(principal, id)) ?? emptyStoredDraft

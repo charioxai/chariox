@@ -21,6 +21,7 @@ import {
 import {
   holdsUnsentPrompt,
   noKernels,
+  readPromptDraft,
   readUnacceptedPrompt,
   savePromptDraft,
   type ClientStorage,
@@ -202,7 +203,7 @@ export function useLocalUiContinuity({
       for (const clearedId of snapshot) {
         if (
           !syncedPayload.drafts.some(draft => draft.draft_id === clearedId)
-          && isEmptyDraft(readUnacceptedPrompt(storage, principal, clearedId))
+          && isEmptyDraft(readPromptDraft(storage, principal, clearedId))
         ) {
           clearedDraftIdsRef.current.delete(clearedId)
         }
@@ -220,7 +221,7 @@ export function useLocalUiContinuity({
           clearedHere = true
           continue
         }
-        if (holdsUnsentPrompt(storage, principal, draft.draft_id) || !isEmptyDraft(readUnacceptedPrompt(storage, principal, draft.draft_id))) continue
+        if (holdsUnsentPrompt(storage, principal, draft.draft_id) || !isEmptyDraft(readPromptDraft(storage, principal, draft.draft_id))) continue
         const saved = savePromptDraft(storage, principal, draft.draft_id, {
           text: draft.text,
           attachments: draft.attachments.map(fromWireAttachment),
@@ -334,7 +335,7 @@ export function useLocalUiContinuity({
       }
       scheduleFlush(empty || immediate)
     }
-    const stopDraftChanges = subscribePromptDraftChanges(onDraftChanged, draftId => readUnacceptedPrompt(storage, principal, draftId))
+    const stopDraftChanges = subscribePromptDraftChanges(onDraftChanged, draftId => readPromptDraft(storage, principal, draftId))
 
     const stopStoredDrafts = subscribeStoredDraftsAdded(() => { if (hydratedRef.current) void readAgain() })
 
