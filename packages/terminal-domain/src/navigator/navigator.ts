@@ -325,7 +325,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   const displayedSnapshots = new Map<KernelId, PublicSnapshot>(remembered.flatMap(entry => entry.snapshot ? [[entry.kernel.kernelId, entry.snapshot] as const] : []))
   const rooms = createStore<RoomsState>(remembered.reduce((state, entry) => entry.snapshot ? applyRooms(state, entry.kernel.kernelId, entry.snapshot) : state, noRooms))
   const agents = createStore<AgentsState>(remembered.reduce((state, entry) => entry.snapshot ? applyAgents(state, entry.kernel.kernelId, entry.snapshot) : state, noAgents))
-  const assistants = createStore<AssistantsState>(remembered.reduce((state, entry) => entry.snapshot ? applyAssistants(state, entry.kernel.kernelId, entry.snapshot) : state, noAssistants))
+  const assistants = createStore<AssistantsState>(remembered.reduce((state, entry) => entry.snapshot?.assistants?.length ? applyAssistants(state, entry.kernel.kernelId, entry.snapshot) : state, noAssistants))
   /** What every view reads: an agent of a kernel that is down is offline, never working. The kernel's own report stays in `agents`. */
   const visibleAgents = createStore<AgentsState>(agents.get())
   let shownAgents: { readonly from: AgentsState; readonly down: string; readonly starting: string; readonly state: AgentsState } | null = null
@@ -684,7 +684,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     return confirmedAt === null ? {} : { confirmedAt }
   }
 
-  const show = (kernelId: KernelId, connection: KernelConnection, snapshot: PublicSnapshot) => {
+  const show = (kernelId: KernelId, connection: KernelConnection, snapshot: PublicSnapshot, fromCache = false) => {
     connection.snapshot = snapshot
     connection.staleSnapshot = snapshot
     displayedSnapshots.set(kernelId, snapshot)
@@ -702,7 +702,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     rooms.update(state => applyStars(applyRooms(state, kernelId, snapshot), kernelId))
     if (connection.watchProblem) rooms.update(state => markRoomListFailed(state, kernelId, connection.watchProblem!))
     agents.update(state => applyAgents(state, kernelId, snapshot))
-    assistants.update(state => applyAssistants(state, kernelId, snapshot))
+    if (!fromCache || snapshot.assistants?.length) assistants.update(state => applyAssistants(state, kernelId, snapshot))
     accountIdentities.update(state => applyAccounts(state, kernelId, snapshot))
     // A list that is only a page of the kernel's Rooms is never remembered: a window would draw a partial tree.
     if (data && kernels.get().byId[kernelId] && !snapshot.sessions_next_cursor) data.put(roomListResource, kernelId, undefined, snapshot, { revision: snapshot.inventory_version, ...confirmedAtOf(connection) })
@@ -814,6 +814,9 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       connection.watchProblem = null
       // The snapshot read while the subscription was failing carries the warning; read it again to clear it.
       if (recovered) void connection.inventory.read()
+      else if (!connection.inventory.reading() && connection.snapshot && !(kernelId in assistants.get())) {
+        assistants.update(state => applyAssistants(state, kernelId, connection.snapshot!))
+      }
     }, error => {
       if (!live()) return
       // The kernel withholds Room-list watching while this device's screen is locked; unlock announces missed events and resumes it.
@@ -984,7 +987,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     connections.set(kernelId, connection)
     feeds.get(kernelId)?.attach(link)
     // The cached list stands in for the first read, so what that read would have told the other stores is told from it.
-    if (connection.snapshot) show(kernelId, connection, connection.snapshot)
+    if (connection.snapshot) show(kernelId, connection, connection.snapshot, true)
     for (const scope of launchScopes.get(kernelId)?.values() ?? []) reader.warm(scope)
     for (const workspace of launchWorkspaces.get(kernelId) ?? []) reader.warm(undefined, workspace)
     onLinkStatus(kernelId, connection)

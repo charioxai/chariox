@@ -715,3 +715,123 @@ test("row 2448: room_list_rows_changed arriving during an in-flight snapshot rea
     await navigator.close()
   }
 })
+
+test("batch 9: remembered empty assistants wait for this connection's live snapshot before claiming zero assistants, while remembered non-empty assistants paint immediately", async () => {
+  const ada = {
+    assistant_id: "asst-ada",
+    name: "Ada",
+    provider: "claude",
+    model: null,
+    account_profile: "default",
+    effort: null,
+    is_default: true,
+    default_since_ms: 1,
+    thread: { session_id: "hidden-ada", agent_id: "ada-agent" },
+    machine_alias: "k1",
+    activity: "idle" as const,
+    created_at_ms: 1,
+  }
+
+  // Case 1: Reload remembers assistants: [] (persisted snapshot, not fresh in this connection); one assistant was created while closed and the machine answers late.
+  const runReload = async (rememberedAssistants: readonly (typeof ada)[], liveAssistants: readonly (typeof ada)[]) => {
+    const clock = virtualClock()
+    const baseAt = clock.now()
+    const data = createDataStore({ principal: "user-1", persistence: null, now: clock.now })
+    const k1 = kernelId("k1")
+    data.put(kernelsResource, null, undefined, [{ kernelId: k1, displayName: "k1", issuer: "cloud", lastPresence: "online", presenceAt: baseAt }])
+    data.put(roomListResource, k1, undefined, { ...snapshot([]), assistants: [...rememberedAssistants] }, { confirmedAt: baseAt })
+    await clock.advance(60_000)
+    const directory = new FakeDirectory()
+    directory.entries = [entry("k1")]
+    const links = new Map<string, FakeLink[]>()
+    let releaseRead: ((value: unknown) => void) | null = null
+    const navigator = startNavigator({
+      directory,
+      data,
+      openKernelLink: (id: KernelId) => {
+        const link = new FakeLink(id)
+        link.answer = request => {
+          if (!("GetRoomListSnapshot" in request)) return {}
+          return new Promise(resolve => { releaseRead = resolve })
+        }
+        links.set(id, [...(links.get(id) ?? []), link])
+        return link
+      },
+      schedule: clock.schedule,
+      now: clock.now,
+      retryDelaysMs: [2_000],
+      jitter: delay => delay,
+    })
+    try {
+      const beforeConnect = { ...navigator.assistants.get() }
+      await settle()
+      links.get("k1")!.at(-1)!.setStatus({ state: "ready", protocol: 1040 })
+      await settle()
+      const whileWaiting = { ...navigator.assistants.get() }
+      assert.ok(releaseRead, "live connection requested GetRoomListSnapshot")
+      ;(releaseRead as (value: unknown) => void)(reply({ ...snapshot([]), assistants: [...liveAssistants] }))
+      await settle()
+      const afterAnswer = { ...navigator.assistants.get() }
+      return { beforeConnect, whileWaiting, afterAnswer }
+    } finally {
+      await navigator.close()
+      data.close()
+    }
+  }
+
+  const k1 = kernelId("k1")
+  const lateCreated = await runReload([], [ada])
+  assert.equal(k1 in lateCreated.beforeConnect, false, "remembered empty assistants must not mark kernel answered before connecting")
+  assert.equal(k1 in lateCreated.whileWaiting, false, "remembered empty assistants must stay unanswered while live read is in flight")
+  assert.deepEqual(lateCreated.afterAnswer[k1]?.map(a => a.name), ["Ada"], "live answer populates newly created assistant")
+
+  const stillEmpty = await runReload([], [])
+  assert.equal(k1 in stillEmpty.whileWaiting, false, "empty remembered list waits for live answer")
+  assert.equal(k1 in stillEmpty.afterAnswer, true, "live empty answer settles kernel as answered")
+  assert.deepEqual(stillEmpty.afterAnswer[k1], [])
+
+  const warmKnown = await runReload([ada], [ada])
+  assert.deepEqual(warmKnown.beforeConnect[k1]?.map(a => a.name), ["Ada"], "remembered non-empty assistants still paint immediately on reload")
+
+  // Fast reload (< 60s fresh cache, like late.mjs): while connecting/paused before watchRoomList resolves,
+  // k1 stays unanswered (no false "No assistants yet."); once watchRoomList settles with no change it settles to [].
+  const clock = virtualClock()
+  const baseAt = clock.now()
+  const data = createDataStore({ principal: "user-1", persistence: null, now: clock.now })
+  data.put(kernelsResource, null, undefined, [{ kernelId: k1, displayName: "k1", issuer: "cloud", lastPresence: "online", presenceAt: baseAt }])
+  data.put(roomListResource, k1, undefined, { ...snapshot([]), assistants: [] }, { confirmedAt: baseAt })
+  await clock.advance(500)
+  const directory = new FakeDirectory()
+  directory.entries = [entry("k1")]
+  let releaseWatch: (() => void) | null = null
+  const links: FakeLink[] = []
+  const navigator = startNavigator({
+    directory,
+    data,
+    openKernelLink: (id: KernelId) => {
+      const link = new FakeLink(id)
+      link.watchRoomList = () => new Promise<void>(resolve => { releaseWatch = resolve })
+      links.push(link)
+      return link
+    },
+    schedule: clock.schedule,
+    now: clock.now,
+    retryDelaysMs: [2_000],
+    jitter: delay => delay,
+  })
+  try {
+    await settle()
+    assert.equal(k1 in navigator.assistants.get(), false, "fast reload with empty remembered assistants stays unanswered before link connects")
+    links[0]!.setStatus({ state: "ready", protocol: 1040 })
+    await settle()
+    assert.ok(releaseWatch, "watchRoomList started on live link")
+    assert.equal(k1 in navigator.assistants.get(), false, "fast reload stays unanswered while watchRoomList is still in flight")
+    ;(releaseWatch as () => void)()
+    await settle()
+    assert.equal(k1 in navigator.assistants.get(), true, "fast reload settles empty assistants once watchRoomList confirms this connection")
+    assert.deepEqual(navigator.assistants.get()[k1], [])
+  } finally {
+    await navigator.close()
+    data.close()
+  }
+})
