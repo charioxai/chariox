@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { loadSettingsSection, saveSettingsSection, shellStateStorageKey } from "@chariox/terminal-os-model"
-import { clientStorageChoiceKey } from "@chariox/terminal-domain"
+import { clientStorageChoiceKey, holdUnsentPrompt, readPromptDraft, readUnacceptedPrompt, releaseUnsentPrompt, savePromptDraft } from "@chariox/terminal-domain"
 
 import { browserClientStorage } from "./browser-client-storage.js"
 
@@ -120,4 +120,45 @@ test("shell state read retains shared local value when tab sessionStorage is ful
 
   const crossRealmDenied = browserClientStorage(() => { throw { name: "SecurityError", message: "cross-realm blocked" } })
   assert.deepEqual(crossRealmDenied.write(key, "os"), { saved: false, reason: "cross-realm blocked", unavailable: true })
+})
+
+test("row 2991: two pages keep their own text on reload and recover both after closing", () => {
+  const local = memoryStorage(), firstTab = memoryStorage(), secondTab = memoryStorage()
+  const page = (tab = memoryStorage()) => browserClientStorage(() => local, () => tab)
+  const first = page(firstTab), second = page(secondTab)
+  const save = (client: typeof first, text: string) => assert.ok(savePromptDraft(client, "person", "agent", { text, attachments: [] }).saved)
+  const read = (client: typeof first) => readPromptDraft(client, "person", "agent").text
+  save(first, "alph")
+  assert.equal(read(second), "alph")
+  save(second, "alphaw")
+  save(first, "alpha")
+  assert.equal(read(page(secondTab)), "alphaw")
+  assert.equal(read(page(firstTab)), "alpha")
+  const both = ["alpha", "alphaw"]
+  assert.deepEqual(read(page()).split("\n\n").sort(), both)
+  assert.deepEqual(readUnacceptedPrompt(first, "person", "agent").text.split("\n\n").sort(), both)
+  assert.equal(readPromptDraft(page(), "other", "agent").text, "")
+  const held = { draftId: "agent", sendId: "send", draft: readPromptDraft(first, "person", "agent") }
+  assert.ok(holdUnsentPrompt(first, "person", held).saved)
+  assert.ok(releaseUnsentPrompt(first, "person", held.sendId).saved)
+  assert.equal(read(page()), "alphaw")
+})
+
+test("row 2991: a fresh editor replaces only the versions it read, including on simultaneous first edits", () => {
+  const local = memoryStorage()
+  const page = () => browserClientStorage(() => local, memoryStorage)
+  const a = page(), b = page()
+  const read = (client: typeof a) => readPromptDraft(client, "person", "target").text
+  const save = (client: typeof a, text: string) => assert.ok(savePromptDraft(client, "person", "target", { text, attachments: [] }).saved)
+  assert.equal(read(a), "")
+  assert.equal(read(b), "")
+  save(a, "one")
+  save(b, "two")
+  const c = page()
+  assert.deepEqual(read(c).split("\n\n").sort(), ["one", "two"])
+  save(a, "one more")
+  save(c, "revised")
+  assert.deepEqual(read(page()).split("\n\n").sort(), ["one more", "revised"])
+  save(c, "")
+  assert.equal(read(page()), "one more")
 })
