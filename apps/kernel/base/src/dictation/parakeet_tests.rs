@@ -404,3 +404,66 @@ class OfflineRecognizer:
         "transcribe_context_window must run ONE single decode without re-splitting internal pauses"
     );
 }
+
+#[test]
+fn part3a_parakeet_context_window_bounds_long_pause_free_audio_with_overlap_and_zero_doubled_words()
+{
+    let runtime = TestTempDir::new("parakeet-long-bounded");
+    std::fs::write(
+        runtime.path().join("numpy.py"),
+        "def frombuffer(audio, dtype): return audio\n",
+    )
+    .unwrap();
+    let library = r#"
+import os, types
+def note(line):
+    with open(os.path.dirname(__file__) + "/calls", "a") as f:
+        f.write(line + "\n")
+class Stream:
+    idx = 0
+    replies = [
+        ("alpha beta gamma delta epsilon", [" alpha", " beta", " gamma", " delta", " epsilon"], [1.0, 5.0, 10.0, 18.2, 19.0]),
+        ("delta epsilon zeta eta theta", [" delta", " epsilon", " zeta", " eta", " theta"], [0.2, 1.0, 8.0, 18.3, 19.1]),
+        ("eta theta iota kappa", [" eta", " theta", " iota", " kappa"], [0.3, 1.1, 3.0, 5.0]),
+    ]
+    def accept_waveform(self, rate, audio):
+        n = len(audio) // 4
+        note(f"decode:{n}")
+        text, tokens, ts = Stream.replies[Stream.idx]
+        Stream.idx += 1
+        self.result = types.SimpleNamespace(text=text, tokens=tokens, timestamps=ts)
+class OfflineRecognizer:
+    @staticmethod
+    def from_transducer(**given): return OfflineRecognizer()
+    def create_stream(self): return Stream()
+    def decode_stream(self, stream): pass
+"#;
+    std::fs::write(runtime.path().join("sherpa_onnx.py"), library).unwrap();
+
+    let (engine, _) = on_a_phone(&runtime);
+    // 42 s of pause-free speech (> 20 s MAX_CONTEXT_WINDOW_SPAN_SAMPLES): must split into 3
+    // bounded <= 20 s overlapped chunks (0..20 s, 18..38 s, 36..42 s) with zero doubled words.
+    let samples = vec![0.2_f32; 16_000 * 42];
+    let heard = engine
+        .transcribe_context_window(
+            Path::new("model"),
+            &samples,
+            &RecognitionLanguages::Auto,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        heard.text,
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa"
+    );
+    let calls: Vec<usize> = std::fs::read_to_string(runtime.path().join("calls"))
+        .unwrap()
+        .lines()
+        .map(|l| l.strip_prefix("decode:").unwrap().parse::<usize>().unwrap())
+        .collect();
+    assert_eq!(calls, vec![20 * 16_000, 20 * 16_000, 6 * 16_000]);
+    assert!(
+        calls.iter().all(|&n| n <= MAX_CONTEXT_WINDOW_SPAN_SAMPLES),
+        "every Conformer encoder call must stay <= 20 s to keep memory flat"
+    );
+}

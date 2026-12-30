@@ -452,7 +452,7 @@ async fn streaming_partial_then_append_then_final_transcribe_works_end_to_end() 
         .unwrap();
     let p1 = service.transcribe_partial(OWNER, "stream-1").await.unwrap();
     assert_eq!(p1.text, "Hello world");
-    assert_eq!(p1.stable_prefix, "Hello world");
+    assert_eq!(p1.stable_prefix, "");
     assert_eq!(p1.language, "en");
     assert_eq!(engine.calls().len(), 1);
     let mut offset = quarter_sec.len() + rest_clause1.len();
@@ -471,7 +471,7 @@ async fn streaming_partial_then_append_then_final_transcribe_works_end_to_end() 
         .unwrap();
     offset += quarter_sec.len();
     let p1_cached = service.transcribe_partial(OWNER, "stream-1").await.unwrap();
-    assert_eq!(p1_cached.text, p1.text);
+    assert_eq!(p1_cached, p1);
     assert_eq!(engine.calls().len(), 1);
 
     // Finish clause 2 (0.75 s speech + 500 ms pause): commits clause 2, strips [BLANK_AUDIO].
@@ -489,7 +489,7 @@ async fn streaming_partial_then_append_then_final_transcribe_works_end_to_end() 
     offset += rest_clause1.len();
     let p2 = service.transcribe_partial(OWNER, "stream-1").await.unwrap();
     assert_eq!(p2.text, "Hello world how are you");
-    assert_eq!(p2.stable_prefix, "Hello world how are you");
+    assert_eq!(p2.stable_prefix, "Hello world");
     assert_eq!(engine.calls().len(), 2);
     assert_eq!(service.lock().partials.len(), 1);
 
@@ -923,9 +923,9 @@ async fn transcribe_partial_stitches_long_recording_past_30s_end_to_end() {
         "dictation-streaming-stitch-e2e",
         &[
             "alpha beta gamma delta epsilon",
-            "zeta eta",
-            "theta iota",
-            "kappa lambda",
+            "delta epsilon zeta eta",
+            "zeta eta theta iota",
+            "theta iota kappa lambda",
         ],
     );
 
@@ -957,6 +957,7 @@ async fn transcribe_partial_stitches_long_recording_past_30s_end_to_end() {
         .await
         .unwrap();
     assert_eq!(p25.text, "alpha beta gamma delta epsilon");
+    assert_eq!(p25.stable_prefix, "");
 
     offset = append_clause(service.clone(), offset, 4_500).await;
     let p30 = service
@@ -964,7 +965,8 @@ async fn transcribe_partial_stitches_long_recording_past_30s_end_to_end() {
         .await
         .unwrap();
     assert_eq!(p30.text, "alpha beta gamma delta epsilon zeta eta");
-    assert_eq!(p30.stable_prefix, "alpha beta gamma delta epsilon zeta eta");
+    assert_eq!(p30.stable_prefix, "alpha beta gamma delta epsilon");
+    assert_starts_with_ci(&p30.text, &p30.stable_prefix);
 
     offset = append_clause(service.clone(), offset, 4_500).await;
     let p35 = service
@@ -975,6 +977,9 @@ async fn transcribe_partial_stitches_long_recording_past_30s_end_to_end() {
         p35.text,
         "alpha beta gamma delta epsilon zeta eta theta iota"
     );
+    assert_eq!(p35.stable_prefix, "alpha beta gamma delta epsilon zeta eta");
+    assert_starts_with_ci(&p35.text, &p35.stable_prefix);
+    assert!(p35.stable_prefix.starts_with(&p30.stable_prefix));
 
     let _offset = append_clause(service.clone(), offset, 4_500).await;
     let p40 = service
@@ -985,6 +990,13 @@ async fn transcribe_partial_stitches_long_recording_past_30s_end_to_end() {
         p40.text,
         "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda"
     );
+    assert_eq!(
+        p40.stable_prefix,
+        "alpha beta gamma delta epsilon zeta eta theta iota"
+    );
+    assert_starts_with_ci(&p40.text, &p40.stable_prefix);
+    assert!(p40.stable_prefix.starts_with(&p35.stable_prefix));
+    assert_eq!(count_doubled_words(&p40.text), 0);
 
     let calls = engine.calls();
     assert_eq!(calls.len(), 4);
@@ -2558,7 +2570,10 @@ async fn part3a_local_streaming_rehears_provisional_tail_with_context_and_restor
         partial1.text, "first clause",
         "tentative piece-end period must be withheld while listening"
     );
-    assert_eq!(partial1.stable_prefix, "first clause");
+    assert_eq!(
+        partial1.stable_prefix, "",
+        "first provisional piece must not be marked final in stable_prefix"
+    );
     assert_eq!(engine.calls().len(), 1);
     let piece1_committed_bytes = partial1.processed_bytes as usize;
     assert!(piece1_committed_bytes >= speech_1s.len());
@@ -2839,6 +2854,10 @@ fn part3a_confirmed_words_never_change_and_word_start_timestamp_keeps_trailing_p
         |raw| raw.to_owned(),
     );
     assert_eq!(h1.text, "First note about the schedule");
+    assert_eq!(
+        h1.stable_prefix, "",
+        "piece 1 is still provisional and must not enter stable_prefix yet"
+    );
 
     // Pause 1: [p1 + p2] heard together. Notice "build." starts at 4.30 s (in p2), while
     // "schedule." started at 1.68 s (< cut_s = 2.46 s) even if its '.' emitted during silence!
@@ -2901,6 +2920,10 @@ fn part3a_confirmed_words_never_change_and_word_start_timestamp_keeps_trailing_p
     assert_eq!(
         h2.text,
         "First note about the schedule. Second note about the build"
+    );
+    assert_eq!(
+        h2.stable_prefix, "First note about the schedule.",
+        "only already-confirmed words enter stable_prefix"
     );
 
     // Pause 2: [p2 + p3] heard together (`cut_s = 2.58 s`). "build." starts at 1.84 s (< 2.58 s)

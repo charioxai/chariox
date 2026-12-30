@@ -281,10 +281,13 @@ pub(crate) fn stitch_context_tail(prev_raw: &str, overlap_text: &str) -> String 
 
 /// Splits a combined `[context + new_piece]` decode into `(confirmed_left, new_provisional_right)`.
 /// Uses exact word **start** timestamps when provided (`start_secs < cut_s`, so trailing periods
-/// emitted inside the silence gap never strand a word), falling back to prefix alignment for
-/// engines without word timestamps.
+/// emitted inside the silence gap never strand a word). For engines without word timestamps
+/// (such as desktop `WhisperEngine`), uses prefix alignment when the whole previous piece was
+/// re-decoded (`!ctx_was_sliced`) or trailing-overlap alignment against the tail of `prev_raw`
+/// when only the trailing `2.0 s` overlap PCM was re-decoded (`ctx_was_sliced`).
 fn split_context_decode(
     ctx_bytes: usize,
+    ctx_was_sliced: bool,
     prev_raw: &str,
     heard_raw: &str,
     heard_words: &[TimedWord],
@@ -304,7 +307,7 @@ fn split_context_decode(
     }
     let prev_words: Vec<&str> = prev_raw.split_whitespace().collect();
     let win_words: Vec<&str> = heard_raw.split_whitespace().collect();
-    if prev_words.is_empty() || win_words.len() <= prev_words.len() {
+    if prev_words.is_empty() || win_words.is_empty() {
         return (String::new(), win_words.join(" "));
     }
     let pn: Vec<String> = prev_words
@@ -312,6 +315,39 @@ fn split_context_decode(
         .map(|w| normalize_match_token(w))
         .collect();
     let wn: Vec<String> = win_words.iter().map(|w| normalize_match_token(w)).collect();
+    if ctx_was_sliced {
+        let max_ov = pn.len().min(wn.len());
+        let mut overlap: Option<(usize, usize)> = None;
+        if max_ov >= 2 {
+            'search: for ov in (2..=max_ov).rev() {
+                let max_disc = if ov >= 3 {
+                    (pn.len() - ov).min(12)
+                } else {
+                    (pn.len() - ov).min(6)
+                };
+                for disc in 0..=max_disc {
+                    let anc = pn.len() - ov - disc;
+                    for ws in 0..=(wn.len() - ov) {
+                        if pn[anc..anc + ov] == wn[ws..ws + ov] {
+                            overlap = Some((ws, ov));
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        if overlap.is_none() && pn.last().is_some_and(|last| wn.first() == Some(last)) {
+            overlap = Some((0, 1));
+        }
+        if let Some((ws, ov)) = overlap {
+            let split = ws + ov;
+            return (win_words[..split].join(" "), win_words[split..].join(" "));
+        }
+        return (prev_words.join(" "), win_words.join(" "));
+    }
+    if win_words.len() <= prev_words.len() {
+        return (String::new(), win_words.join(" "));
+    }
     if wn.starts_with(&pn) {
         return (
             win_words[..pn.len()].join(" "),
@@ -835,7 +871,7 @@ impl StreamingPartialTracker {
         format_raw: F,
     ) -> PartialHypothesis
     where
-        F: FnOnce(&str) -> String,
+        F: Fn(&str) -> String,
     {
         let now = Instant::now();
         self.evict_expired(now);
@@ -860,6 +896,7 @@ impl StreamingPartialTracker {
                         if ctx_bytes > 0 {
                             let (left, right) = split_context_decode(
                                 ctx_bytes,
+                                ctx_was_sliced,
                                 &entry.provisional_raw_text,
                                 &raw,
                                 heard_words,
@@ -921,7 +958,11 @@ impl StreamingPartialTracker {
                     .max(scanned_bytes)
                     .max(new_committed_bytes);
                 entry.previous_text = entry.committed_text.clone();
-                entry.stable_prefix = entry.committed_text.clone();
+                entry.stable_prefix = if entry.confirmed_raw_text.is_empty() {
+                    String::new()
+                } else {
+                    format_raw(&entry.confirmed_raw_text)
+                };
                 if !language.is_empty() {
                     entry.language = language.to_string();
                 }
@@ -974,15 +1015,15 @@ impl StreamingPartialTracker {
                 committed_text: formatted.clone(),
                 owner_matched: false,
                 previous_text: formatted.clone(),
-                stable_prefix: formatted.clone(),
+                stable_prefix: String::new(),
                 language: language.to_string(),
                 slow: false,
                 touched: now,
             },
         );
         PartialHypothesis {
-            text: formatted.clone(),
-            stable_prefix: formatted,
+            text: formatted,
+            stable_prefix: String::new(),
             language: language.to_string(),
             processed_bytes: new_committed_bytes,
         }

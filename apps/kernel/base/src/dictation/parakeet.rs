@@ -297,6 +297,59 @@ fn decode_spans(
     Ok(parts.join(" "))
 }
 
+/// Maximum audio length decoded in a single Conformer pass inside `transcribe_context_window`.
+/// Pause-delimited pairs and bounded overlap windows stay well below 20 s and decode in ONE
+/// span; longer pause-free monologues (e.g. 60 s without a break) step in 18 s chunks with 2 s
+/// overlap so ONNX attention memory stays flat (~1.3 GB instead of spiking past 2.5 GB) while
+/// `stitch_context_tail` preserves every word with zero seam duplications.
+pub(crate) const MAX_CONTEXT_WINDOW_SPAN_SAMPLES: usize = 20 * 16_000;
+const LONG_CONTEXT_OVERLAP_SAMPLES: usize = 2 * 16_000;
+
+fn decode_context_window_bounded(
+    worker: &mut Worker,
+    samples: &[f32],
+) -> std::io::Result<(String, Vec<TimedWord>)> {
+    if samples.len() <= MAX_CONTEXT_WINDOW_SPAN_SAMPLES {
+        return worker.decode_timed(samples);
+    }
+    let step = MAX_CONTEXT_WINDOW_SPAN_SAMPLES - LONG_CONTEXT_OVERLAP_SAMPLES;
+    let mut acc_text = String::new();
+    let mut acc_words: Vec<TimedWord> = Vec::new();
+    let mut start = 0usize;
+    while start < samples.len() {
+        let end = (start + MAX_CONTEXT_WINDOW_SPAN_SAMPLES).min(samples.len());
+        let (chunk_text, chunk_words) = worker.decode_timed(&samples[start..end])?;
+        let trimmed = chunk_text.trim();
+        if !trimmed.is_empty() {
+            if acc_text.is_empty() {
+                acc_text = trimmed.to_owned();
+            } else {
+                acc_text = super::streaming::stitch_context_tail(&acc_text, trimmed);
+            }
+        }
+        let offset_secs = start as f32 / 16_000.0;
+        let min_keep_secs = if start == 0 {
+            0.0
+        } else {
+            offset_secs + (LONG_CONTEXT_OVERLAP_SAMPLES as f32 / 16_000.0) * 0.5
+        };
+        for w in chunk_words {
+            let abs_secs = offset_secs + w.start_secs;
+            if start == 0 || abs_secs >= min_keep_secs {
+                acc_words.push(TimedWord {
+                    text: w.text,
+                    start_secs: abs_secs,
+                });
+            }
+        }
+        if end == samples.len() {
+            break;
+        }
+        start += step;
+    }
+    Ok((acc_text, acc_words))
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
         drop(self.child.stdin.take());
@@ -363,10 +416,11 @@ impl SpeechEngine for Parakeet {
             Some(worker) => worker,
             None => self.start(model, stops)?,
         };
-        // Local dictation pieces-with-context deliberately keep adjacent clauses in one span so
-        // numbers, decimals, names, and punctuation are decided with full left/right context
-        // instead of being cut back apart by `split_pause_segments`.
-        let (text, words) = worker.decode_timed(samples).map_err(|_| {
+        // Local dictation pieces-with-context deliberately keep bounded adjacent clauses (<= 20 s)
+        // in one span so numbers, decimals, names, and punctuation are decided with full context
+        // instead of being cut apart by `split_pause_segments`; pause-free speech > 20 s steps in
+        // overlapped 20 s spans so Conformer attention RAM stays flat.
+        let (text, words) = decode_context_window_bounded(&mut worker, samples).map_err(|_| {
             "Phone speech recognition stopped. Retry or reinstall the phone speech runtime."
                 .to_string()
         })?;

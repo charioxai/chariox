@@ -1324,7 +1324,7 @@ mod row_2557_open_phone_mic_tests {
                     pcm_base64: base64::engine::general_purpose::STANDARD.encode(chunk),
                 };
                 let req = KernelCommand::from_local_request(
-                    &format!("sandwich-append-{chunk_off}-{i}"),
+                    format!("sandwich-append-{chunk_off}-{i}"),
                     None,
                     None,
                     &LocalDaemonRequest::Dictation(DictationRequest {
