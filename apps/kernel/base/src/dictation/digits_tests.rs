@@ -336,7 +336,20 @@ fn decimal_fractions_leave_sentence_conjunctions_outside_and_amounts_are_not_clo
         spoken_text("Raise the limit from 1100 to 1500 dollars."),
         "Raise the limit from 1100 to 1500 dollars."
     );
-    // Genuine clock phrases still format cleanly.
+    // Genuine clock phrases (including morning military hours without "hours") still format cleanly.
+    assert_eq!(
+        spoken_text("Meet at nine hundred tomorrow."),
+        "Meet at 09:00 tomorrow."
+    );
+    assert_eq!(
+        spoken_text("Meet at zero eight hundred and leave at ten."),
+        "Meet at 08:00 and leave at ten."
+    );
+    assert_eq!(
+        spoken_text("Cap the price at five hundred euros."),
+        "Cap the price at 500 euros."
+    );
+    assert_eq!(spoken_text("Stop at five hundred fifty."), "Stop at 550.");
     assert_eq!(
         spoken_text(
             "Meet at fourteen hundred hours and move the sync from eleven to fifteen forty five."

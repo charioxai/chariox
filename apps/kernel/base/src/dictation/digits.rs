@@ -719,6 +719,14 @@ fn is_amount_or_count_unit(w: &str) -> bool {
             | "grams"
             | "meters"
             | "kilometers"
+            | "km"
+            | "miles"
+            | "degrees"
+            | "units"
+            | "pages"
+            | "steps"
+            | "tokens"
+            | "requests"
             | "metros"
             | "veces"
             | "kertaa"
@@ -764,6 +772,21 @@ fn followed_by_amount_context(parts: &[Part], end_idx: usize) -> bool {
             } else {
                 break;
             }
+        }
+    }
+    false
+}
+
+fn followed_by_en_number_continuation(parts: &[Part], end_idx: usize) -> bool {
+    let Some((idx1, w1)) = next_word_lower_after(parts, end_idx) else {
+        return false;
+    };
+    if en_one(w1).is_some() || en_ten(w1).is_some() || w1 == "thousand" {
+        return true;
+    }
+    if w1 == "and" {
+        if let Some((_, w2)) = next_word_lower_after(parts, idx1 + 1) {
+            return en_one(w2).is_some() || en_ten(w2).is_some();
         }
     }
     false
@@ -846,8 +869,8 @@ fn try_spoken_time_en(
                 matches!(prev_cue, "at" | "before" | "after" | "until" | "around");
             if followed_by_hours
                 || (explicit_clock_cue
-                    && hh >= 10
-                    && !followed_by_amount_context(parts, rem[0].0 + 1))
+                    && !followed_by_amount_context(parts, rem[0].0 + 1)
+                    && !followed_by_en_number_continuation(parts, rem[0].0 + 1))
             {
                 return Some((format!("{hh:02}:00"), rem[0].0 + 1));
             }
