@@ -119,41 +119,118 @@ impl KernelRuntimeState {
         } else {
             Vec::new()
         };
-        let pcm_override = if from_this_device || from_device_screen {
+        let done = if (from_this_device || from_device_screen)
+            && !remote
+            && matches!(command, DictationCommand::Transcribe { .. })
+        {
             let owner_filter = self
                 .owned
                 .calls
                 .owner_voice()
                 .and_then(|voice| voice.check_for_dictation_filter(owner));
-            match &command {
-                DictationCommand::Transcribe { upload_id, .. } => {
-                    if !remote {
-                        if let Some((generation, committed_bytes, tail_pcm)) = self
-                            .owned
+            let upload_id = match &command {
+                DictationCommand::Transcribe { upload_id, .. } => upload_id.clone(),
+                _ => unreachable!(),
+            };
+            let mut attempt = 0u8;
+            loop {
+                let (pcm_override, _stop_guard) = if let Some(snap) = self
+                    .owned
+                    .dictation
+                    .snapshot_local_uncommitted_tail(owner, &upload_id)
+                {
+                    let crate::dictation::LocalUncommittedTail {
+                        generation,
+                        committed_bytes,
+                        pcm: tail_pcm,
+                        guard,
+                    } = snap;
+                    let mode = if self
+                        .owned
+                        .dictation
+                        .is_upload_owner_matched(owner, &upload_id, generation)
+                    {
+                        crate::voice::owner_segment_filter::OwnerFilterMode::DropStrangerOnly
+                    } else {
+                        crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits
+                    };
+                    let filtered = crate::voice::owner_segment_filter::filter_pcm_for_owner(
+                        tail_pcm,
+                        owner_filter.as_deref(),
+                        mode,
+                    )
+                    .await;
+                    if filtered.owner_matched {
+                        self.owned
                             .dictation
-                            .snapshot_local_uncommitted_tail(owner, upload_id)
+                            .mark_upload_owner_matched(owner, &upload_id, generation);
+                    }
+                    if filtered.segments_dropped > 0 || filtered.foreground_trimmed {
+                        crate::logging::info_with_fields(
+                            "dictation.filter",
+                            "filtered open-phone dictation audio",
+                            serde_json::json!({
+                                "segments_checked": filtered.segments_checked,
+                                "segments_dropped": filtered.segments_dropped,
+                                "foreground_trimmed": filtered.foreground_trimmed,
+                                "out_bytes": filtered.pcm.len(),
+                            }),
+                        );
+                    }
+                    (
+                        Some(crate::dictation::DictationPcmOverride::FinalTail {
+                            generation,
+                            committed_bytes,
+                            pcm: filtered.pcm,
+                        }),
+                        Some(guard),
+                    )
+                } else {
+                    (None, None)
+                };
+                let res = self
+                    .owned
+                    .dictation
+                    .handle_with_provider_hints_and_pcm(
+                        owner,
+                        command.clone(),
+                        Some(config.clone()),
+                        provider,
+                        from_device_screen,
+                        hints.clone(),
+                        pcm_override,
+                    )
+                    .await;
+                if matches!(
+                    &res,
+                    Err(DaemonError::RelayTransport { code, .. })
+                        if code == "dictation_audio_changed"
+                ) && attempt == 0
+                {
+                    attempt += 1;
+                    continue;
+                }
+                break res;
+            }
+        } else {
+            let pcm_override = if from_this_device || from_device_screen {
+                let owner_filter = self
+                    .owned
+                    .calls
+                    .owner_voice()
+                    .and_then(|voice| voice.check_for_dictation_filter(owner));
+                match &command {
+                    DictationCommand::Transcribe { upload_id, .. } => {
+                        if let Some(raw_pcm) =
+                            self.owned.dictation.snapshot_upload_pcm(owner, upload_id)
                         {
-                            let mode = if self
-                                .owned
-                                .dictation
-                                .is_upload_owner_matched(owner, upload_id, generation)
-                            {
-                                crate::voice::owner_segment_filter::OwnerFilterMode::DropStrangerOnly
-                            } else {
-                                crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits
-                            };
                             let filtered =
                                 crate::voice::owner_segment_filter::filter_pcm_for_owner(
-                                    tail_pcm,
+                                    raw_pcm,
                                     owner_filter.as_deref(),
-                                    mode,
+                                    crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits,
                                 )
                                 .await;
-                            if filtered.owner_matched {
-                                self.owned
-                                    .dictation
-                                    .mark_upload_owner_matched(owner, upload_id, generation);
-                            }
                             if filtered.segments_dropped > 0 || filtered.foreground_trimmed {
                                 crate::logging::info_with_fields(
                                     "dictation.filter",
@@ -166,130 +243,102 @@ impl KernelRuntimeState {
                                     }),
                                 );
                             }
-                            Some(crate::dictation::DictationPcmOverride::FinalTail {
-                                generation,
-                                committed_bytes,
-                                pcm: filtered.pcm,
-                            })
+                            Some(crate::dictation::DictationPcmOverride::Final(filtered.pcm))
                         } else {
                             None
                         }
-                    } else if let Some(raw_pcm) =
-                        self.owned.dictation.snapshot_upload_pcm(owner, upload_id)
-                    {
-                        let filtered = crate::voice::owner_segment_filter::filter_pcm_for_owner(
-                            raw_pcm,
-                            owner_filter.as_deref(),
-                            crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits,
-                        )
-                        .await;
-                        if filtered.segments_dropped > 0 || filtered.foreground_trimmed {
-                            crate::logging::info_with_fields(
-                                "dictation.filter",
-                                "filtered open-phone dictation audio",
-                                serde_json::json!({
-                                    "segments_checked": filtered.segments_checked,
-                                    "segments_dropped": filtered.segments_dropped,
-                                    "foreground_trimmed": filtered.foreground_trimmed,
-                                    "out_bytes": filtered.pcm.len(),
-                                }),
-                            );
-                        }
-                        Some(crate::dictation::DictationPcmOverride::Final(filtered.pcm))
-                    } else {
-                        None
                     }
-                }
-                DictationCommand::TranscribePartial { upload_id, .. } => {
-                    if !remote {
-                        // Detect >= 450 ms pause on RAW uncommitted PCM (in original upload
-                        // coordinates) BEFORE foreground trimming shortens trailing silence to
-                        // 300 ms, then owner-filter only the selected speech piece.
-                        if let Some(piece) = self
-                            .owned
-                            .dictation
-                            .snapshot_local_pause_piece(owner, upload_id)
-                        {
-                            let pcm = if piece.cut_abs_bytes.is_some() {
-                                let mode = if self.owned.dictation.is_upload_owner_matched(
-                                    owner,
-                                    upload_id,
-                                    piece.generation,
-                                ) {
-                                    crate::voice::owner_segment_filter::OwnerFilterMode::DropStrangerOnly
-                                } else {
-                                    crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits
-                                };
-                                let filtered =
-                                    crate::voice::owner_segment_filter::filter_pcm_for_owner(
-                                        piece.piece_pcm,
-                                        owner_filter.as_deref(),
-                                        mode,
-                                    )
-                                    .await;
-                                if filtered.owner_matched {
-                                    self.owned.dictation.mark_upload_owner_matched(
+                    DictationCommand::TranscribePartial { upload_id, .. } => {
+                        if !remote {
+                            // Detect >= 450 ms pause on RAW uncommitted PCM (in original upload
+                            // coordinates) BEFORE foreground trimming shortens trailing silence to
+                            // 300 ms, then owner-filter only the selected speech piece.
+                            if let Some(piece) = self
+                                .owned
+                                .dictation
+                                .snapshot_local_pause_piece(owner, upload_id)
+                            {
+                                let pcm = if piece.cut_abs_bytes.is_some() {
+                                    let mode = if self.owned.dictation.is_upload_owner_matched(
                                         owner,
                                         upload_id,
                                         piece.generation,
-                                    );
-                                }
-                                filtered.pcm
+                                    ) {
+                                        crate::voice::owner_segment_filter::OwnerFilterMode::DropStrangerOnly
+                                    } else {
+                                        crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits
+                                    };
+                                    let filtered =
+                                        crate::voice::owner_segment_filter::filter_pcm_for_owner(
+                                            piece.piece_pcm,
+                                            owner_filter.as_deref(),
+                                            mode,
+                                        )
+                                        .await;
+                                    if filtered.owner_matched {
+                                        self.owned.dictation.mark_upload_owner_matched(
+                                            owner,
+                                            upload_id,
+                                            piece.generation,
+                                        );
+                                    }
+                                    filtered.pcm
+                                } else {
+                                    Vec::new()
+                                };
+                                Some(crate::dictation::DictationPcmOverride::Partial(
+                                    crate::dictation::FilteredPartialWindow {
+                                        generation: piece.generation,
+                                        total_bytes: piece.total_bytes,
+                                        local_pause_cut_abs: Some(piece.cut_abs_bytes),
+                                        pcm,
+                                    },
+                                ))
                             } else {
-                                Vec::new()
-                            };
+                                None
+                            }
+                        } else if let Some((generation, total_bytes, raw_pcm)) = self
+                            .owned
+                            .dictation
+                            .snapshot_partial_window(owner, upload_id)
+                        {
+                            let filtered =
+                                crate::voice::owner_segment_filter::filter_pcm_for_owner(
+                                    raw_pcm,
+                                    owner_filter.as_deref(),
+                                    crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits,
+                                )
+                                .await;
                             Some(crate::dictation::DictationPcmOverride::Partial(
                                 crate::dictation::FilteredPartialWindow {
-                                    generation: piece.generation,
-                                    total_bytes: piece.total_bytes,
-                                    local_pause_cut_abs: Some(piece.cut_abs_bytes),
-                                    pcm,
+                                    generation,
+                                    total_bytes,
+                                    local_pause_cut_abs: None,
+                                    pcm: filtered.pcm,
                                 },
                             ))
                         } else {
                             None
                         }
-                    } else if let Some((generation, total_bytes, raw_pcm)) = self
-                        .owned
-                        .dictation
-                        .snapshot_partial_window(owner, upload_id)
-                    {
-                        let filtered = crate::voice::owner_segment_filter::filter_pcm_for_owner(
-                            raw_pcm,
-                            owner_filter.as_deref(),
-                            crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits,
-                        )
-                        .await;
-                        Some(crate::dictation::DictationPcmOverride::Partial(
-                            crate::dictation::FilteredPartialWindow {
-                                generation,
-                                total_bytes,
-                                local_pause_cut_abs: None,
-                                pcm: filtered.pcm,
-                            },
-                        ))
-                    } else {
-                        None
                     }
+                    _ => None,
                 }
-                _ => None,
-            }
-        } else {
-            None
+            } else {
+                None
+            };
+            self.owned
+                .dictation
+                .handle_with_provider_hints_and_pcm(
+                    owner,
+                    command,
+                    Some(config),
+                    provider,
+                    from_device_screen,
+                    hints,
+                    pcm_override,
+                )
+                .await
         };
-        let done = self
-            .owned
-            .dictation
-            .handle_with_provider_hints_and_pcm(
-                owner,
-                command,
-                Some(config),
-                provider,
-                from_device_screen,
-                hints,
-                pcm_override,
-            )
-            .await;
         if let (Some(mobile_data), Ok(_)) = (watched, &done) {
             let state = self.clone();
             tokio::spawn(async move { state.watch_better_download(mobile_data).await });
@@ -1932,7 +1981,7 @@ mod row_2557_open_phone_mic_tests {
             true,
         )
         .await;
-        let (snap_gen, snap_committed, _) = state
+        let snap = state
             .owned
             .dictation
             .snapshot_local_uncommitted_tail(owner, "stale-committed")
@@ -1951,13 +2000,14 @@ mod row_2557_open_phone_mic_tests {
                 true,
                 Vec::new(),
                 Some(DictationPcmOverride::FinalTail {
-                    generation: snap_gen,
-                    committed_bytes: snap_committed + 64,
+                    generation: snap.generation,
+                    committed_bytes: snap.committed_bytes + 64,
                     pcm: Vec::new(),
                 }),
             )
             .await
             .expect_err("stale FinalTail snapshot must be refused rather than decoding raw_pcm");
+        drop(snap);
         assert!(
             matches!(err, DaemonError::RelayTransport { ref code, .. } if code == "dictation_audio_changed"),
             "expected dictation_audio_changed, got {err:?}"
@@ -2050,8 +2100,8 @@ mod row_2557_open_phone_mic_tests {
         )
         .await;
 
-        // Stop begins and snapshots the uncommitted tail before filtering.
-        let (race_gen, race_committed, race_tail) = state_race
+        // Stop begins and snapshots the uncommitted tail before filtering, holding its RAII guard.
+        let race_snap = state_race
             .owned
             .dictation
             .snapshot_local_uncommitted_tail(owner, "race-freeze")
@@ -2083,9 +2133,9 @@ mod row_2557_open_phone_mic_tests {
                 true,
                 Vec::new(),
                 Some(DictationPcmOverride::FinalTail {
-                    generation: race_gen,
-                    committed_bytes: race_committed,
-                    pcm: race_tail,
+                    generation: race_snap.generation,
+                    committed_bytes: race_snap.committed_bytes,
+                    pcm: race_snap.pcm,
                 }),
             )
             .await
@@ -2093,8 +2143,306 @@ mod row_2557_open_phone_mic_tests {
         else {
             panic!("expected final transcript after frozen Stop snapshot");
         };
+        drop(race_snap.guard);
         assert_eq!(final_race, "Owner first clause. Owner second clause.");
         assert!(!stranger_seen_race.load(Ordering::SeqCst));
         assert_eq!(seen_race.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn part3a_stale_final_tail_keeps_upload_intact_so_fresh_snapshot_recovers_all_words() {
+        use crate::dictation::DictationPcmOverride;
+        use crate::local::DictationProvider;
+
+        // If a stale FinalTail snapshot is refused with dictation_audio_changed, the upload and
+        // committed partials must NOT be destroyed: a fresh Stop snapshot on the same upload must
+        // still succeed and return all of the person's words.
+        let (engine, seen, stranger_seen) = ScriptedUntimedEngine::new(&[
+            "Owner first clause.",
+            "Owner first clause. Owner second clause.",
+        ]);
+        let (_dir, state, root) = build_open_phone_runtime_with_engine(engine);
+        let owner = "owner-stale-keeps-upload";
+        owner_voice_fixture::put_model(&root);
+        state
+            .owned
+            .calls
+            .owner_voice()
+            .unwrap()
+            .record(owner, &owner_voice_fixture::speech(20, false))
+            .unwrap();
+
+        let mut off = 0usize;
+        let mut p1 = vec![0u8; 16_000];
+        p1.extend_from_slice(&owner_voice_fixture::speech(2, false));
+        p1.extend_from_slice(&vec![0u8; 32_000]);
+        append_pcm_from_offset(&state, owner, "stale-recover", &mut off, &p1, true).await;
+        let p_cmd = DictationCommand::TranscribePartial {
+            upload_id: "stale-recover".into(),
+            context: None,
+        };
+        let p_req = KernelCommand::from_local_request(
+            "sr-p1",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: p_cmd.clone(),
+            }),
+        );
+        let _ = state
+            .dictation_request(&p_req, owner, p_cmd, true)
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let p2 = owner_voice_fixture::speech(2, false);
+        append_pcm_from_offset(&state, owner, "stale-recover", &mut off, &p2, true).await;
+
+        // Direct call with a mismatched committed_bytes must refuse BEFORE taking the upload.
+        let err = state
+            .owned
+            .dictation
+            .handle_with_provider_hints_and_pcm(
+                owner,
+                DictationCommand::Transcribe {
+                    upload_id: "stale-recover".into(),
+                    context: None,
+                },
+                None,
+                DictationProvider::Local,
+                true,
+                Vec::new(),
+                Some(DictationPcmOverride::FinalTail {
+                    generation: 1,
+                    committed_bytes: 999_999,
+                    pcm: Vec::new(),
+                }),
+            )
+            .await
+            .expect_err("mismatched FinalTail must be refused");
+        assert!(
+            matches!(err, DaemonError::RelayTransport { ref code, .. } if code == "dictation_audio_changed"),
+            "expected dictation_audio_changed, got {err:?}"
+        );
+
+        // Immediately retrying Stop via the real runtime path must find the upload intact and
+        // return every word (nothing lost!).
+        let stop_cmd = DictationCommand::Transcribe {
+            upload_id: "stale-recover".into(),
+            context: None,
+        };
+        let stop_req = KernelCommand::from_local_request(
+            "sr-stop",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: stop_cmd.clone(),
+            }),
+        );
+        let DictationResult::Transcript { text, .. } = state
+            .dictation_request(&stop_req, owner, stop_cmd, true)
+            .await
+            .expect("upload must remain intact after dictation_audio_changed so retry succeeds")
+        else {
+            panic!("expected Transcript");
+        };
+        assert_eq!(text, "Owner first clause. Owner second clause.");
+        assert!(!stranger_seen.load(Ordering::SeqCst));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn part3a_aborted_or_refused_stop_unfreezes_partials_and_second_stop_keeps_all_words() {
+        // Subcase A: Stop is refused (dictation_model_missing) AFTER snapshot_local_uncommitted_tail
+        // froze committed_bytes. The freeze MUST be released automatically so:
+        // 1) continuing to speak in the same recording resumes live TranscribePartial updates, and
+        // 2) a second Stop succeeds and returns everything spoken before AND after the first Stop.
+        let (engine_a, seen_a, stranger_a) = ScriptedUntimedEngine::new(&[
+            "First clause.",
+            "First clause. Second clause.",
+            "Second clause. Third clause.",
+        ]);
+        let (dir_a, state_a, root_a) = build_open_phone_runtime_with_engine(engine_a);
+        let owner = "owner-stop-unfreeze";
+        owner_voice_fixture::put_model(&root_a);
+        state_a
+            .owned
+            .calls
+            .owner_voice()
+            .unwrap()
+            .record(owner, &owner_voice_fixture::speech(20, false))
+            .unwrap();
+
+        let mut off_a = 0usize;
+        let mut p1 = vec![0u8; 16_000];
+        p1.extend_from_slice(&owner_voice_fixture::speech(2, false));
+        p1.extend_from_slice(&vec![0u8; 32_000]);
+        append_pcm_from_offset(&state_a, owner, "refused-stop", &mut off_a, &p1, true).await;
+        let p_cmd_a = DictationCommand::TranscribePartial {
+            upload_id: "refused-stop".into(),
+            context: None,
+        };
+        let p_req_a = |id: &str| {
+            KernelCommand::from_local_request(
+                id,
+                None,
+                None,
+                &LocalDaemonRequest::Dictation(DictationRequest {
+                    command: p_cmd_a.clone(),
+                }),
+            )
+        };
+        let DictationResult::PartialTranscript { text: t1, .. } = state_a
+            .dictation_request(&p_req_a("rs-p1"), owner, p_cmd_a.clone(), true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected partial 1");
+        };
+        assert_eq!(t1, "First clause");
+        assert_eq!(seen_a.lock().unwrap().len(), 1);
+
+        // Simulate model missing so first Stop fails AFTER snapshot_local_uncommitted_tail.
+        let model_file = dir_a.path().join("dictation").join("model.bin");
+        std::fs::remove_file(&model_file).unwrap();
+        let stop_cmd_a = DictationCommand::Transcribe {
+            upload_id: "refused-stop".into(),
+            context: None,
+        };
+        let stop_req_a = |id: &str| {
+            KernelCommand::from_local_request(
+                id,
+                None,
+                None,
+                &LocalDaemonRequest::Dictation(DictationRequest {
+                    command: stop_cmd_a.clone(),
+                }),
+            )
+        };
+        let err = state_a
+            .dictation_request(&stop_req_a("rs-stop1"), owner, stop_cmd_a.clone(), true)
+            .await
+            .expect_err("first Stop must fail while model is missing");
+        assert!(
+            matches!(err, DaemonError::RelayTransport { ref code, .. } if code == "dictation_model_missing"),
+            "expected dictation_model_missing, got {err:?}"
+        );
+
+        // Restore model; person continues speaking in the same recording.
+        std::fs::write(&model_file, b"fake-model-bytes").unwrap();
+        let mut p2 = owner_voice_fixture::speech(2, false);
+        p2.extend_from_slice(&vec![0u8; 32_000]);
+        append_pcm_from_offset(&state_a, owner, "refused-stop", &mut off_a, &p2, true).await;
+        let DictationResult::PartialTranscript { text: t2, .. } = state_a
+            .dictation_request(&p_req_a("rs-p2"), owner, p_cmd_a.clone(), true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected partial 2 after refused Stop");
+        };
+        assert_eq!(
+            t2, "First clause. Second clause",
+            "live partials must resume after a refused Stop instead of staying frozen"
+        );
+        assert_eq!(seen_a.lock().unwrap().len(), 2);
+
+        // Person speaks a third clause and presses Stop a second time.
+        let p3 = owner_voice_fixture::speech(2, false);
+        append_pcm_from_offset(&state_a, owner, "refused-stop", &mut off_a, &p3, true).await;
+        let DictationResult::Transcript { text: final_a, .. } = state_a
+            .dictation_request(&stop_req_a("rs-stop2"), owner, stop_cmd_a, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected final transcript on second Stop");
+        };
+        assert_eq!(final_a, "First clause. Second clause. Third clause.");
+        assert!(!stranger_a.load(Ordering::SeqCst));
+        assert_eq!(seen_a.lock().unwrap().len(), 3);
+
+        // Subcase B: Stop snapshot is dropped before Transcribe runs (cancelled request /
+        // connection lost / owner-voice filter error). Freeze must unwind immediately on drop.
+        let (engine_b, seen_b, stranger_b) = ScriptedUntimedEngine::new(&[
+            "Alpha clause.",
+            "Alpha clause. Beta clause.",
+            "Beta clause. Gamma clause.",
+        ]);
+        let (_dir_b, state_b, root_b) = build_open_phone_runtime_with_engine(engine_b);
+        owner_voice_fixture::put_model(&root_b);
+        state_b
+            .owned
+            .calls
+            .owner_voice()
+            .unwrap()
+            .record(owner, &owner_voice_fixture::speech(20, false))
+            .unwrap();
+
+        let mut off_b = 0usize;
+        append_pcm_from_offset(&state_b, owner, "dropped-stop", &mut off_b, &p1, true).await;
+        let p_cmd_b = DictationCommand::TranscribePartial {
+            upload_id: "dropped-stop".into(),
+            context: None,
+        };
+        let p_req_b = |id: &str| {
+            KernelCommand::from_local_request(
+                id,
+                None,
+                None,
+                &LocalDaemonRequest::Dictation(DictationRequest {
+                    command: p_cmd_b.clone(),
+                }),
+            )
+        };
+        let _ = state_b
+            .dictation_request(&p_req_b("ds-p1"), owner, p_cmd_b.clone(), true)
+            .await
+            .unwrap();
+        assert_eq!(seen_b.lock().unwrap().len(), 1);
+
+        // Snapshot for Stop, then drop immediately (request cancelled / connection lost).
+        let _ = state_b
+            .owned
+            .dictation
+            .snapshot_local_uncommitted_tail(owner, "dropped-stop")
+            .unwrap();
+
+        // Person continues speaking: live partials must resume and second Stop must keep all words.
+        append_pcm_from_offset(&state_b, owner, "dropped-stop", &mut off_b, &p2, true).await;
+        let DictationResult::PartialTranscript { text: tb2, .. } = state_b
+            .dictation_request(&p_req_b("ds-p2"), owner, p_cmd_b, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected partial 2 after dropped Stop");
+        };
+        assert_eq!(
+            tb2, "Alpha clause. Beta clause",
+            "live partials must resume after an aborted/dropped Stop"
+        );
+        assert_eq!(seen_b.lock().unwrap().len(), 2);
+
+        append_pcm_from_offset(&state_b, owner, "dropped-stop", &mut off_b, &p3, true).await;
+        let stop_cmd_b = DictationCommand::Transcribe {
+            upload_id: "dropped-stop".into(),
+            context: None,
+        };
+        let stop_req_b = KernelCommand::from_local_request(
+            "ds-stop2",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: stop_cmd_b.clone(),
+            }),
+        );
+        let DictationResult::Transcript { text: final_b, .. } = state_b
+            .dictation_request(&stop_req_b, owner, stop_cmd_b, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected final transcript after dropped Stop");
+        };
+        assert_eq!(final_b, "Alpha clause. Beta clause. Gamma clause.");
+        assert!(!stranger_b.load(Ordering::SeqCst));
+        assert_eq!(seen_b.lock().unwrap().len(), 3);
     }
 }

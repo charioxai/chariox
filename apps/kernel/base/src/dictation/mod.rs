@@ -137,6 +137,33 @@ pub struct FilteredPartialWindow {
     pub pcm: Vec<u8>,
 }
 
+/// RAII guard that keeps `committed_bytes` frozen while Stop filters the uncommitted tail
+/// and hands it to `Transcribe`, unfreezing automatically on every exit path (normal return,
+/// early refusal, async cancellation / dropped connection, or panic).
+pub struct LocalStopGuard {
+    service: Arc<DictationService>,
+    owner: String,
+    upload_id: String,
+    generation: u64,
+}
+
+impl Drop for LocalStopGuard {
+    fn drop(&mut self) {
+        self.service
+            .lock()
+            .partials
+            .end_stopping(&self.owner, &self.upload_id, self.generation);
+    }
+}
+
+/// Snapshot of the raw uncommitted tail for local `Transcribe` plus its RAII stop guard.
+pub struct LocalUncommittedTail {
+    pub generation: u64,
+    pub committed_bytes: u64,
+    pub pcm: Vec<u8>,
+    pub guard: LocalStopGuard,
+}
+
 /// Optional pre-filtered PCM passed by the runtime into `DictationService`.
 #[derive(Debug, Clone)]
 pub enum DictationPcmOverride {
@@ -776,22 +803,32 @@ impl DictationService {
 
     /// Snapshots only the raw uncommitted tail (from `committed_bytes`) for local `Transcribe`
     /// so device-screen owner-voice filtering runs only on the tail rather than the whole upload.
-    /// Marks the upload as stopping so racing partials cannot advance `committed_bytes` while
-    /// Stop awaits owner-voice filtering.
+    /// Returns a [`LocalStopGuard`] that freezes `committed_bytes` against racing partials while
+    /// Stop awaits owner-voice filtering and automatically unfreezes on every exit path.
     pub fn snapshot_local_uncommitted_tail(
-        &self,
+        self: &Arc<Self>,
         owner: &str,
         upload_id: &str,
-    ) -> Option<(u64, u64, Vec<u8>)> {
+    ) -> Option<LocalUncommittedTail> {
         let mut inner = self.lock();
         let (generation, _) = inner.uploads.meta(owner, upload_id)?;
-        inner.partials.mark_stopping(owner, upload_id, generation);
         let committed_start = inner.partials.committed_bytes(owner, upload_id, generation);
         let (snap_gen, _, tail) =
             inner
                 .uploads
                 .snapshot_from_offset(owner, upload_id, committed_start as usize)?;
-        Some((snap_gen, committed_start, tail))
+        inner.partials.mark_stopping(owner, upload_id, snap_gen);
+        Some(LocalUncommittedTail {
+            generation: snap_gen,
+            committed_bytes: committed_start,
+            pcm: tail,
+            guard: LocalStopGuard {
+                service: Arc::clone(self),
+                owner: owner.to_owned(),
+                upload_id: upload_id.to_owned(),
+                generation: snap_gen,
+            },
+        })
     }
 
     /// True if an earlier committed piece of `(owner, upload_id, generation)` matched the enrolled owner.
@@ -998,6 +1035,31 @@ impl DictationService {
         }
         let (upload_generation, raw_pcm, language, committed_prefix) = {
             let mut inner = self.lock();
+            if let (
+                DictationProvider::Local,
+                Some(FinalPcmOverride::Tail {
+                    generation: snap_gen,
+                    committed_bytes: snap_committed,
+                    ..
+                }),
+            ) = (provider, pcm_override.as_ref())
+            {
+                let (current_gen, _) = inner
+                    .uploads
+                    .meta(owner, upload_id)
+                    .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
+                let current_committed =
+                    inner
+                        .partials
+                        .committed_bytes(owner, upload_id, current_gen);
+                if *snap_gen != current_gen || *snap_committed != current_committed {
+                    return Err(refuse(
+                        "dictation_audio_changed",
+                        "The recording changed while finalizing. Try again.",
+                        true,
+                    ));
+                }
+            }
             let (generation, pcm) = inner
                 .uploads
                 .take_with_generation(owner, upload_id)

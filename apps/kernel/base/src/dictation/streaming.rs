@@ -404,7 +404,7 @@ struct PartialState {
     window_start_bytes: u64,
     committed_bytes: u64,
     seam_uncertain: bool,
-    stopping: bool,
+    stopping_guards: usize,
     confirmed_raw_text: String,
     unconfirmed_pcm: Vec<u8>,
     provisional_pcm: Vec<u8>,
@@ -685,7 +685,7 @@ impl StreamingPartialTracker {
                 window_start_bytes,
                 committed_bytes: 0,
                 seam_uncertain: false,
-                stopping: false,
+                stopping_guards: 0,
                 confirmed_raw_text: String::new(),
                 unconfirmed_pcm: Vec::new(),
                 provisional_pcm: Vec::new(),
@@ -785,7 +785,7 @@ impl StreamingPartialTracker {
                 window_start_bytes: 0,
                 committed_bytes: 0,
                 seam_uncertain: false,
-                stopping: false,
+                stopping_guards: 0,
                 confirmed_raw_text: String::new(),
                 unconfirmed_pcm: Vec::new(),
                 provisional_pcm: Vec::new(),
@@ -804,14 +804,15 @@ impl StreamingPartialTracker {
 
     /// Freezes `committed_bytes` for `(owner, upload_id, generation)` once Stop begins filtering
     /// the uncommitted tail, so a racing `TranscribePartial` cannot advance `committed_bytes`
-    /// while Stop is awaiting owner-voice filtering.
+    /// while Stop is awaiting owner-voice filtering. Paired with [`Self::end_stopping`] via RAII
+    /// (`LocalStopGuard`) so aborted, refused, or cancelled Stops always unfreeze immediately.
     pub fn mark_stopping(&mut self, owner: &str, upload_id: &str, generation: u64) {
         let now = Instant::now();
         self.evict_expired(now);
         let key = (owner.to_string(), upload_id.to_string());
         if let Some(entry) = self.entries.get_mut(&key) {
             if entry.generation == generation {
-                entry.stopping = true;
+                entry.stopping_guards = entry.stopping_guards.saturating_add(1);
                 entry.touched = now;
                 return;
             }
@@ -838,7 +839,7 @@ impl StreamingPartialTracker {
                 window_start_bytes: 0,
                 committed_bytes: 0,
                 seam_uncertain: false,
-                stopping: true,
+                stopping_guards: 1,
                 confirmed_raw_text: String::new(),
                 unconfirmed_pcm: Vec::new(),
                 provisional_pcm: Vec::new(),
@@ -855,12 +856,23 @@ impl StreamingPartialTracker {
         );
     }
 
-    /// Returns true when Stop has snapshotted the uncommitted tail for `(owner, upload_id, generation)`.
+    /// Releases one Stop freeze guard acquired by [`Self::mark_stopping`].
+    pub fn end_stopping(&mut self, owner: &str, upload_id: &str, generation: u64) {
+        if let Some(entry) = self
+            .entries
+            .get_mut(&(owner.to_string(), upload_id.to_string()))
+            .filter(|entry| entry.generation == generation)
+        {
+            entry.stopping_guards = entry.stopping_guards.saturating_sub(1);
+        }
+    }
+
+    /// Returns true while at least one Stop guard is active for `(owner, upload_id, generation)`.
     pub fn is_stopping(&mut self, owner: &str, upload_id: &str, generation: u64) -> bool {
         self.evict_expired(Instant::now());
         self.entries
             .get(&(owner.to_string(), upload_id.to_string()))
-            .is_some_and(|entry| entry.generation == generation && entry.stopping)
+            .is_some_and(|entry| entry.generation == generation && entry.stopping_guards > 0)
     }
 
     /// Advances the scan watermark when uncommitted audio has no `>= 450 ms` pause yet,
@@ -878,7 +890,7 @@ impl StreamingPartialTracker {
         let key = (owner.to_string(), upload_id.to_string());
         if let Some(entry) = self.entries.get_mut(&key) {
             if entry.generation == generation {
-                if !entry.stopping {
+                if entry.stopping_guards == 0 {
                     entry.last_processed_bytes = entry.last_processed_bytes.max(scanned_bytes);
                 }
                 entry.touched = now;
@@ -922,7 +934,7 @@ impl StreamingPartialTracker {
                 window_start_bytes: 0,
                 committed_bytes: 0,
                 seam_uncertain: false,
-                stopping: false,
+                stopping_guards: 0,
                 confirmed_raw_text: String::new(),
                 unconfirmed_pcm: Vec::new(),
                 provisional_pcm: Vec::new(),
@@ -993,7 +1005,7 @@ impl StreamingPartialTracker {
                 };
             }
             if entry.generation == generation {
-                if entry.stopping {
+                if entry.stopping_guards > 0 {
                     entry.touched = now;
                     return PartialHypothesis {
                         text: entry.committed_text.clone(),
@@ -1145,7 +1157,7 @@ impl StreamingPartialTracker {
                 window_start_bytes: 0,
                 committed_bytes: new_committed_bytes,
                 seam_uncertain: false,
-                stopping: false,
+                stopping_guards: 0,
                 confirmed_raw_text: String::new(),
                 unconfirmed_pcm,
                 provisional_pcm,
