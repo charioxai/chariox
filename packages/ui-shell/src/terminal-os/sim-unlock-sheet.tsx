@@ -29,7 +29,7 @@ export function simTriesLabel(retriesLeft: number | undefined): string | null {
   return retriesLeft === 1 ? "1 try left" : `${retriesLeft} tries left`
 }
 
-const simUnlockStyles = `
+export const simUnlockStyles = `
 .terminal-os .shell .shell-overlay > .sim-unlock-popup,
 .terminal-os .shell .shell-overlay > .sim-unlock-popup[data-phone-sheet] {
   background: var(--lens);

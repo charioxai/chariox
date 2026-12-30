@@ -91,6 +91,7 @@ import { emptyFavoriteEntries, favoriteEntries, sameFavoriteEntries, type Favori
 import type { ShellOpeners } from "./shell-openers.js"
 import { DockLayer } from "./dock-layer.js"
 import { AgentsPanelHost, loadAgentsPanelChunk } from "./agents-panel/agents-panel-host.js"
+import { isAssistantsLoading } from "./agents-panel/agents-panel-parts.js"
 import { usePersonAgentTotals } from "./data/use-person-agents.js"
 import { useDock } from "./use-dock.js"
 import { AgentsPanelSlot, useAgentsPanel, type AgentsPanelControls } from "./agents-panel-slot.js"
@@ -291,11 +292,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const assistantsController = providedAssistants ?? ownedAssistantsController!
   const assistantRows = useStore(assistantsController.rows)
   const assistantsByKernel = useStore(navigator.assistants)
-  const assistantsPending = assistantRows.length === 0 && kernels.order.some(id => {
-    if (id in assistantsByKernel) return false
-    const state = kernels.byId[id]?.connectivity.state
-    return state !== "offline" && state !== "unreachable" && state !== "access-expired"
-  })
+  const assistantsPending = isAssistantsLoading(kernels, assistantsByKernel, assistantRows.length)
   const assistantMachinesRef = useRef<readonly { readonly id: KernelId; readonly name: string }[]>([])
   const nextAssistantMachines = useMemo(() => kernelChoicesOutline.map(kernel => ({ id: kernel.id, name: kernel.name })), [kernelChoicesOutline])
   if (nextAssistantMachines.length !== assistantMachinesRef.current.length || nextAssistantMachines.some((m, i) => m.id !== assistantMachinesRef.current[i]!.id || m.name !== assistantMachinesRef.current[i]!.name)) {
