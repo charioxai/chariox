@@ -89,17 +89,19 @@ export function createDictationCapture(params: {
   readonly onStopping?: () => void
   readonly onNotice?: (notice: DictationNotice) => void
 }): DictationCapture | null {
-  const effectiveKernelId = params.options.kernelId ?? params.options.captureKernelId ?? null
+  const effectiveKernelId = params.options.captureKernelId ?? params.options.kernelId ?? null
+  // Room/agent context belongs to the Room's kernel, not a different local device kernel.
+  const effectiveContext = effectiveKernelId === params.options.kernelId ? params.options.context : undefined
   const port = params.port ?? createKernelDictationPort({
     recorder: params.options.recorder,
     dictation: params.options.navigator.dictation,
     kernelId: effectiveKernelId,
-    ...(params.options.context ? { context: params.options.context } : {}),
+    ...(effectiveContext ? { context: effectiveContext } : {}),
     ...(params.options.maxDurationMs !== undefined ? { maxDurationMs: params.options.maxDurationMs } : {}),
     ...(params.options.maxAudioBytes !== undefined ? { maxAudioBytes: params.options.maxAudioBytes } : {}),
   })
   if (params.options.recorder?.beginLive && effectiveKernelId) {
-    return createStreamingDictationCapture({ ...params, options: { ...params.options, kernelId: effectiveKernelId }, port })
+    return createStreamingDictationCapture({ ...params, options: { ...params.options, kernelId: effectiveKernelId, context: effectiveContext }, port })
   }
   const prepared = port.createCapture({
     onWords: params.onWords,

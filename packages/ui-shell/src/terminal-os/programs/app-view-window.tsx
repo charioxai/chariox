@@ -68,7 +68,7 @@ import { InstalledAppIcon } from "../dock.js"
 import { useScreenBlanked, useScreenLocked } from "../screen-lock-context.js"
 import { useCompact } from "../use-compact.js"
 import { useAppAgentPick } from "./use-app-agent-pick.js"
-import { isDictationLive, useDictation } from "../use-dictation.js"
+import { isDictationLive, useDictation, useDictationKernel } from "../use-dictation.js"
 import { reportUiError } from "../ui-error.js"
 import { notifyEmbeddedUserActivity } from "../../embedded-user-activity.js"
 import { KioskLinkContext } from "../shell-link.js"
@@ -226,8 +226,9 @@ export const AppViewWindow = memo(function AppViewWindow({
     if (active?.trusted) active.bridge.dispatchDictation(payload)
   }
 
+  const dictationKernelId = useDictationKernel(kernelId)
   const dictation = useDictation(
-    { recorder: dictationRecorder, navigator, kernelId },
+    { recorder: dictationRecorder, navigator, kernelId: dictationKernelId },
     words => { dispatchTrustedDictation({ phase: "idle", words }) },
     message => {
       if (message) reportUiError("app-view.dictation", message)
@@ -236,7 +237,7 @@ export const AppViewWindow = memo(function AppViewWindow({
     `app-view:${kernelId}:${installationId}:${windowId}`,
     () => {
       dispatchTrustedDictation({ phase: "idle", error: "Set up dictation in Settings → Dictation, then try again." })
-      onOpenDictationSettingsRef.current?.(kernelId)
+      onOpenDictationSettingsRef.current?.(dictationKernelId)
     },
   )
   dictationActionRef.current = action => {

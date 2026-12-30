@@ -48,6 +48,11 @@ export interface BargeInHandoff {
 /** Kernel running on this browser's own hardware (phone kiosk / local machine), or null for remote browsers. */
 export const LocalDeviceKernelContext = createContext<KernelId | null>(null)
 
+/** Prefer the machine the person sits at for dictation; thin web pages without a local kernel keep the connected kernel. */
+export function useDictationKernel(targetKernelId: KernelId | null): KernelId | null {
+  return useContext(LocalDeviceKernelContext) ?? targetKernelId
+}
+
 export interface StreamingDictationOptions {
   readonly recorder: DictationRecorder | undefined
   readonly navigator: Pick<Navigator, "dictation" | "openViewLink"> & { readonly requestKernel?: Navigator["requestKernel"] }
@@ -210,7 +215,7 @@ export function useDictation(
     setMicMuted(false)
     callbacks.current.notify(null)
     const options = callbacks.current.streaming
-    const effectiveKernelId = options.kernelId ?? callbacks.current.captureKernelId
+    const effectiveKernelId = callbacks.current.captureKernelId ?? options.kernelId
     if (!options.recorder || (handoff && (!options.recorder.beginLive || !effectiveKernelId))) {
       abortHandoff(handoff)
       if (!handoff) reportNotice("unsupported")

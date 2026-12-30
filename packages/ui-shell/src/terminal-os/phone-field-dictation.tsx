@@ -26,7 +26,7 @@ import { DictationInlineControls } from "./dictation-waveform.js"
 import { Icon } from "./icon.js"
 import { outOfReach } from "./out-of-reach.js"
 import { reportUiError } from "./ui-error.js"
-import { isDictationLive, type DictationPhase, useDictation } from "./use-dictation.js"
+import { isDictationLive, type DictationPhase, useDictation, useDictationKernel } from "./use-dictation.js"
 
 export interface PhoneFieldDictationProps {
   readonly navigator?: Pick<Navigator, "dictation" | "openViewLink"> | undefined
@@ -224,11 +224,12 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
     try { writeFieldValue(field, nextText, cursor) } finally { writingProgrammaticallyRef.current = false }
   }
 
+  const dictationKernelId = useDictationKernel(kernelId)
   const dictation = useDictation(
     {
       recorder: navigator ? dictationRecorder : undefined,
       navigator: navigator ?? FALLBACK_NAVIGATOR,
-      kernelId,
+      kernelId: dictationKernelId,
     },
     words => {
       setPhoneFieldDictating(false)
@@ -278,7 +279,7 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
       setLostWords(null)
       setCopiedLostWords(false)
       setProblem("Set up dictation in Settings → Dictation, then try again.")
-      openDictationSettings?.(kernelId)
+      openDictationSettings?.(dictationKernelId)
     },
   )
   phaseRef.current = dictation.phase

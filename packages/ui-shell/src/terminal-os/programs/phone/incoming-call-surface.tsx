@@ -49,7 +49,7 @@ import { Icon } from "../../icon.js"
 import type { InteractionActions } from "../../interaction-stripes.js"
 import { CenterCallBanner, renderCenterInteractionCard, type CenterCallBannerAction } from "../../notification-center/center-interaction-card.js"
 import { notificationCenterStyles } from "../../notification-center/notification-center-styles.js"
-import { isDictationLive, useDictation } from "../../use-dictation.js"
+import { isDictationLive, useDictation, useDictationKernel } from "../../use-dictation.js"
 
 export interface IncomingCallDeviceContext {
   readonly interactionKernelId: KernelId
@@ -263,11 +263,12 @@ const CallGuidanceComposer = memo(function CallGuidanceComposer({
     return () => clearTimeout(timer)
   }, [note])
 
+  const dictationKernelId = useDictationKernel(kernelId) ?? kernelId
   const dictation = useDictation(
     {
       recorder: dictationRecorder,
       navigator: navigator ?? fallbackDictationNavigator,
-      kernelId,
+      kernelId: dictationKernelId,
     },
     words => {
       const next = insertDictatedWords(latestTextRef.current, { start: latestTextRef.current.length, end: latestTextRef.current.length }, words).text
@@ -277,7 +278,7 @@ const CallGuidanceComposer = memo(function CallGuidanceComposer({
     message => setDictationProblem(message),
     targetKey,
     () => {
-      if (onOpenDictationSettings) onOpenDictationSettings(kernelId)
+      if (onOpenDictationSettings) onOpenDictationSettings(dictationKernelId)
       else setDictationProblem("Set up dictation in Voice settings to speak guidance.")
     },
   )

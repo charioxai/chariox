@@ -329,20 +329,16 @@ async fn remote_transcribe_partial_streams_incremental_text_with_local_agreement
 }
 
 #[tokio::test]
-async fn remote_transcribe_partial_uses_shared_voice_vault_key_and_isolates_owners() {
+async fn remote_transcribe_partial_uses_dictation_vault_key_and_isolates_owners() {
     let (url, accepts, server) = scripted_keep_alive_server(vec![
         (Duration::ZERO, r#"{"text":"hola mundo"}"#.into()),
         (Duration::ZERO, r#"{"text":"hola mundo final"}"#.into()),
     ]);
-    let shared_voice_key = crate::device_shared::voice_types::vault_key(
-        OWNER,
-        crate::device_shared::voice_types::VoiceProvider::Openai,
-    )
-    .unwrap();
+    let dictation_key = vault_key(OWNER, DictationProvider::Openai).unwrap();
     let (_dir, service, vault) = live_remote_service(
-        "shared-voice-key",
+        "dictation-only-key",
         url,
-        Some((&shared_voice_key, "synthetic-voice-openai-key")),
+        Some((&dictation_key, "synthetic-dictation-openai-key")),
         true,
     );
     service
@@ -362,11 +358,11 @@ async fn remote_transcribe_partial_uses_shared_voice_vault_key_and_isolates_owne
             .await
             .unwrap()
     else {
-        panic!("expected PartialTranscript using shared Voice Vault key");
+        panic!("expected PartialTranscript using dictation Vault key");
     };
     assert_eq!(text, "hola mundo");
 
-    // Final Stop must resolve the same shared Voice Vault key end-to-end instead of failing with dictation_no_key.
+    // Final Stop must resolve the same dictation Vault key end-to-end.
     let DictationResult::Transcript { text, .. } = service
         .handle_with_vault(
             OWNER,
@@ -379,11 +375,11 @@ async fn remote_transcribe_partial_uses_shared_voice_vault_key_and_isolates_owne
         .await
         .unwrap()
     else {
-        panic!("expected final Transcript using shared Voice Vault key");
+        panic!("expected final Transcript using dictation Vault key");
     };
     assert_eq!(text, "hola mundo final");
 
-    // Different user must not borrow OWNER's shared Voice Vault key for either partials or final Stop.
+    // Different user must not borrow OWNER's dictation Vault key for either partials or final Stop.
     append(&service, "other-user", "es-2", 0, &one_sec).await;
     let err = request_partial(&service, "other-user", "es-2", &vault)
         .await
@@ -1347,8 +1343,10 @@ async fn remote_and_local_agc_lift_minus_32_dbfs_speech_despite_tap_click_and_dc
 
 #[tokio::test]
 async fn row3142_local_dictation_never_prewarms_or_streams_partials_to_openai_with_talk_key() {
+    use base64::Engine as _;
     use std::io::Read;
     use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -1375,11 +1373,7 @@ async fn row3142_local_dictation_never_prewarms_or_streams_partials_to_openai_wi
         }
     });
 
-    let dir = std::env::temp_dir().join(format!(
-        "chariox-r3142-local-no-prewarm-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TestTempDir::new("chariox-r3142-local-no-prewarm");
     let spec = ModelSpec {
         id: "r3142-local".into(),
         file_name: "model.bin".into(),
@@ -1387,19 +1381,16 @@ async fn row3142_local_dictation_never_prewarms_or_streams_partials_to_openai_wi
         sha256: String::new(),
         size_bytes: 4,
     };
-    std::fs::write(spec.path(&dir), b"tiny").unwrap();
-    let engine = Arc::new(FakeLocalEngine {
-        text: Mutex::new("local partial words".into()),
-        calls: AtomicUsize::new(0),
-        delay: Duration::ZERO,
-        loaded: AtomicBool::new(true),
+    std::fs::write(spec.path(dir.path()), b"tiny").unwrap();
+    let engine = Arc::new(CountingLocalEngine {
+        warm_calls: AtomicUsize::new(0),
+        transcribe_calls: AtomicUsize::new(0),
     });
-    let mut service = DictationService::with_parts(dir.clone(), spec, engine.clone());
-    let mut services = remote::SpeechServices::for_test(format!("http://{addr}/transcribe"));
-    services.set_allow_insecure_prewarm_for_test(true);
-    Arc::get_mut(&mut service).unwrap().services = services;
+    let mut service = DictationService::with_parts(dir.path().to_path_buf(), spec, engine.clone());
+    Arc::get_mut(&mut service).unwrap().services =
+        remote::SpeechServices::for_test_with_prewarm(format!("http://{addr}/transcribe"));
 
-    let vault_path = dir.join("vault.json");
+    let vault_path = dir.path().join("vault.json");
     crate::secret::create_chariox_encrypted_vault_for_test(&vault_path, "synthetic-passphrase")
         .unwrap();
     crate::secret::unlock_chariox_encrypted_vault(
@@ -1455,8 +1446,8 @@ async fn row3142_local_dictation_never_prewarms_or_streams_partials_to_openai_wi
     else {
         panic!("expected local PartialTranscript");
     };
-    assert_eq!(text, "local partial words");
-    assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(text, "local speech");
+    assert_eq!(engine.transcribe_calls.load(Ordering::SeqCst), 1);
 
     stop.store(true, Ordering::SeqCst);
     server.join().unwrap();
@@ -1467,5 +1458,4 @@ async fn row3142_local_dictation_never_prewarms_or_streams_partials_to_openai_wi
     );
 
     let _ = crate::secret::lock_chariox_encrypted_vault(&vault_path);
-    let _ = std::fs::remove_dir_all(dir);
 }

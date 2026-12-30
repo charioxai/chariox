@@ -5,7 +5,7 @@ import { PhoneTerminalKeys, type PhoneTerminalDictation } from "./phone-terminal
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { phoneTerminalStyles } from "./phone-terminal-styles.js"
 import { reportUiError } from "./ui-error.js"
-import { useDictation } from "./use-dictation.js"
+import { useDictation, useDictationKernel } from "./use-dictation.js"
 
 warmHeadStyle("phone-terminal", phoneTerminalStyles)
 import { Overlay } from "./overlay.js"
@@ -283,11 +283,12 @@ const TerminalScreen = memo(function TerminalScreen({ terminal, kernelId, roomId
     }
     session.current?.input(data)
   }
+  const dictationKernelId = useDictationKernel(kernelId)
   const dictation = useDictation(
     {
       recorder: phone && navigator ? dictationRecorder : undefined,
       navigator: navigator ?? FALLBACK_DICTATION_NAVIGATOR,
-      kernelId,
+      kernelId: dictationKernelId,
     },
     words => {
       const trimmed = words.trim()
@@ -303,7 +304,7 @@ const TerminalScreen = memo(function TerminalScreen({ terminal, kernelId, roomId
     `terminal:${kernelId}:${roomId ?? "machine"}:${terminal.terminal_id}`,
     () => {
       setDictationProblem("Set up dictation in Settings → Dictation, then try again.")
-      openDictationSettings?.(kernelId)
+      openDictationSettings?.(dictationKernelId)
     },
   )
   const toggleDictation = useCallback(() => {

@@ -169,6 +169,7 @@ async fn row_1142_voice_and_dictation_non_secret_settings_and_person_only_bounda
     assert!(initial.payload["dictation"]["Dictation"]["result"]["status"].is_object());
     assert!(initial.payload["voice"]["Voice"]["result"]["status"].is_object());
 
+    // Default `set_service` targets spoken voice only; dictation requires explicit `target: "dictation"`.
     let set_svc = f
         .run(
             "voice",
@@ -177,6 +178,14 @@ async fn row_1142_voice_and_dictation_non_secret_settings_and_person_only_bounda
         .await
         .unwrap();
     assert!(set_svc.ok, "{:?}", set_svc.payload);
+    let set_dict_svc = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_service", "service": "openai", "target": "dictation" }),
+        )
+        .await
+        .unwrap();
+    assert!(set_dict_svc.ok, "{:?}", set_dict_svc.payload);
 
     let set_lang = f
         .run(
@@ -296,12 +305,20 @@ async fn row_1142_voice_and_dictation_non_secret_settings_and_person_only_bounda
         );
     }
 
-    // Clear service turns both dictation and voice back off.
+    // Clear service targets spoken voice by default; clearing dictation requires `target: "dictation"`.
     let cleared = f
         .run("voice", serde_json::json!({ "action": "clear_service" }))
         .await
         .unwrap();
     assert!(cleared.ok, "{:?}", cleared.payload);
+    let cleared_dict = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "clear_service", "target": "dictation" }),
+        )
+        .await
+        .unwrap();
+    assert!(cleared_dict.ok, "{:?}", cleared_dict.payload);
     match f
         .person_request(LocalDaemonRequest::Dictation(DictationRequest {
             command: DictationCommand::Status,

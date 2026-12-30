@@ -28,7 +28,7 @@ import { DictationModelMenu } from "../../lazy-surfaces.js"
 import { reportUiError } from "../../ui-error.js"
 import { useCompact } from "../../use-compact.js"
 import { useFastTouchTap } from "../../use-fast-touch-tap.js"
-import { isDictationLive, useDictation } from "../../use-dictation.js"
+import { isDictationLive, useDictation, useDictationKernel } from "../../use-dictation.js"
 import { PlaceholderView } from "../program-window.js"
 import { MessagesRulesPanel, type AgentChoice } from "./messages-rules-panel.js"
 import { MessageBubble } from "./message-bubble.js"
@@ -184,7 +184,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
   const [dictationProblem, setDictationProblem] = useState<string | null>(null)
   const [setupMenuOpen, setSetupMenuOpen] = useState(false)
 
-  const dictationKernel = client?.kernelId ?? initial ?? kernels[0]?.id ?? null
+  const dictationKernel = useDictationKernel(client?.kernelId ?? initial ?? kernels[0]?.id ?? null)
   const dictationTarget = viewMode === "compose"
     ? `messages:compose:${dictationKernel ?? ""}`
     : viewMode === "threads"
