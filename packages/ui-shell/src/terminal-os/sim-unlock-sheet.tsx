@@ -45,6 +45,10 @@ const simUnlockStyles = `
 .sim-unlock-header { display: grid; gap: calc(var(--density-gap) / 2); }
 .sim-unlock-title { margin: 0; font-weight: 600; color: var(--ink); }
 .sim-unlock-subtitle { margin: 0; color: var(--muted); }
+@media (max-width: 700px) {
+  .terminal-os .sim-unlock-sheet .ui-input.ui-input.ui-input { height: auto; min-height: var(--touch-target); }
+  .terminal-os .sim-unlock-sheet .device-secret-field-row > button { height: auto; min-height: var(--touch-target); min-width: var(--touch-target); }
+}
 `
 warmHeadStyle("sim-unlock-sheet", simUnlockStyles)
 

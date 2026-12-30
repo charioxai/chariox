@@ -10,6 +10,11 @@ import { overviewStyles } from "./overview-styles.js"
 import { workflowStyles } from "./workflows/workflow-styles.js"
 import { personCallBannerStyles } from "./programs/phone/person-call-banner.js"
 import { PhoneFiles } from "./programs/files/phone-files.js"
+import { readFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+
+const here = dirname(fileURLToPath(import.meta.url))
 
 test.afterEach(cleanup)
 
@@ -72,5 +77,17 @@ test("Batch 9 #62: CompactPersonCallBanner uses <=700px breakpoint and 44px phon
   assert.match(
     personCallBannerStyles,
     /@media \(max-width: 700px\)\s*\{[\s\S]*\.person-call-banner-collapse\s*\{[^}]*min-height:\s*var\(--touch-target\);/,
+  )
+})
+
+test("Batch 9 #63: SimUnlockSheet gives phone SIM PIN input and visibility toggle 44px touch targets", () => {
+  const simSource = readFileSync(join(here, "sim-unlock-sheet.tsx"), "utf8")
+  assert.match(
+    simSource,
+    /@media \(max-width: 700px\)\s*\{[\s\S]*\.sim-unlock-sheet\s+\.ui-input\.ui-input\.ui-input\s*\{[^}]*min-height:\s*var\(--touch-target\);/,
+  )
+  assert.match(
+    simSource,
+    /@media \(max-width: 700px\)\s*\{[\s\S]*\.sim-unlock-sheet\s+\.device-secret-field-row\s*>\s*button\s*\{[^}]*min-height:\s*var\(--touch-target\);\s*min-width:\s*var\(--touch-target\);/,
   )
 })
