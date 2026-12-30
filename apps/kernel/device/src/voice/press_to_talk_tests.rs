@@ -1693,3 +1693,65 @@ async fn row_2557_locked_listen_with_only_stranger_shows_another_voice_and_sends
         "stranger words must never be returned as heard text"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn row_2752_spelling_extends_pause_hangover_to_four_seconds() {
+    struct SpellingPair;
+    impl CallTranscriber for SpellingPair {
+        fn early_decode(&self) -> bool {
+            true
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+            let mut has_first = false;
+            let mut has_second = false;
+            for frame in sound.chunks(VAD_FRAME_BYTES) {
+                let peak = frame
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| i16::from_le_bytes(*b).unsigned_abs())
+                    .max()
+                    .unwrap_or(0);
+                if (3800..=4200).contains(&peak) {
+                    has_first = true;
+                } else if (5000..=5400).contains(&peak) {
+                    has_second = true;
+                }
+            }
+            let text = match (has_first, has_second) {
+                (true, true) => "Message Riikka R I I K K A about dinner.",
+                (true, false) => "Message Riikka R I",
+                (false, true) => "I K K A about dinner.",
+                (false, false) => "",
+            }
+            .to_owned();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(text)
+            })
+        }
+    }
+
+    let (reader, _) = microphone(&[
+        (ROOM, 400),
+        (4000, 1600),
+        (ROOM, 3200),
+        (5200, 2000),
+        (ROOM, 6000),
+    ]);
+    let last = listen_with_owner_filter_and_noise_floor(
+        reader,
+        Arc::new(SpellingPair),
+        None,
+        None,
+        Some(-68.0),
+        |_| {},
+    )
+    .await;
+    assert_eq!(last.state, LockTalkState::Heard);
+    assert!(
+        last.words.contains("Message Riikka R I") && last.words.contains("I K K A"),
+        "spelling pause must survive 3.2 s pause (4.0 s limit): {:?}",
+        last.words
+    );
+}

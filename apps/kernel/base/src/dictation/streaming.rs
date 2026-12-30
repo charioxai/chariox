@@ -959,6 +959,12 @@ impl BargeInDetector {
         self
     }
 
+    /// Updates the silence hangover in 20 ms frames while listening (e.g. extending while spelling).
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn set_hangover_frames(&mut self, frames: usize) {
+        self.hangover_frames = frames.max(1);
+    }
+
     /// How many 20 ms frames the pause within the current utterance has lasted.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub fn pause_frames(&self) -> usize {
