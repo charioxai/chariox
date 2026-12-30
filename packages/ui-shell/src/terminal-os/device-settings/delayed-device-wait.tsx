@@ -23,7 +23,7 @@ export const DelayedDeviceWait = memo(function DelayedDeviceWait({
   }, [])
   if (!late) return null
   return (
-    <div className="status-row settings-kernel" role="status">
+    <div className="status-row" role="status">
       <span className="settings-kernel-name">{label}</span>
       {onRetry ? <ActionButton kind="secondary" data-action={action} disabled={busy} onClick={onRetry}>Try again</ActionButton> : null}
     </div>
