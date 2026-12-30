@@ -18,6 +18,7 @@ import type { ClientStorage, KernelId, Navigator, OutlineKernel } from "@chariox
 import { useOpenRoomActivities } from "./data/use-open-room-activities.js"
 import { ProviderUsage } from "./provider-usage.js"
 import { MachineChip } from "./machine-chip.js"
+import { observeMachineNameRoom } from "./machine-name-room.js"
 
 import { Icon } from "./icon.js"
 import { ActionControl } from "./action-control.js"
@@ -64,6 +65,8 @@ export const SystemBar = memo(function SystemBar({ clock, status, isPoppedOut = 
 }) {
   const area = useRef<HTMLDivElement | null>(null)
   const strip = useRef<HTMLElement | null>(null)
+  const bar = useRef<HTMLElement | null>(null)
+  useEffect(() => bar.current ? observeMachineNameRoom(bar.current) : undefined, [])
   const [collapsed, setCollapsed] = useState(false)
   const activities = useOpenRoomActivities(navigator, desk)
   const [menuOpen, setMenuOpen] = useState(false)
@@ -103,7 +106,7 @@ export const SystemBar = memo(function SystemBar({ clock, status, isPoppedOut = 
   const visibleWindows = desk ? visibleDeskWindows(desk) : []
   const openWindows = visibleWindows.map(frame => frame.id).join(" ")
   return (
-    <header className="system-bar" aria-label="System bar" data-provider-menu-open={providerMenuOpen ? "true" : undefined} {...cachedViewMarks("system-bar", true)}>
+    <header ref={bar} className="system-bar" aria-label="System bar" data-provider-menu-open={providerMenuOpen ? "true" : undefined} {...cachedViewMarks("system-bar", true)}>
       <span className="system-dock-slot"><ActionControl action="dock.hide"><button type="button" className="bar-button" data-action="toggle-dock" data-tooltip-shortcut="toggleDock" data-tooltip={dockAction} data-tooltip-placement="bottom" aria-label={dockAction} aria-expanded={!dockHidden} onClick={onToggleDock}><Icon name="panel" /></button></ActionControl></span>
       <div ref={area} className={`system-window-area${collapsed ? " collapsed" : ""}${menuOpen ? " open" : ""}`}>
         <nav ref={strip} className="system-window-strip" aria-label="Open windows">
