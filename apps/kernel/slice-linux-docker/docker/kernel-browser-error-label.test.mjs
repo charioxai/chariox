@@ -264,3 +264,17 @@ test('row 2233: Extensions.loadUnpacked and tab-groups failures retain safe meth
  assert.equal(hostErrorLabel(untrusted),'host_error Error browser_cdp_command_failed Extensions.loadUnpacked kernel-browser-tab-groups.mjs:604:29');
  assert(!hostErrorLabel(untrusted).includes('private-canary'));
 });
+
+test('row 2647: macOS Keychain waiting preserves safe code, CDP method and caller without marking the browser permanently unstartable', () => {
+ const err = {
+  name: 'Error',
+  code: 'browser_macos_keychain_waiting',
+  message: 'browser CDP method Emulation.setDeviceMetricsOverride timed out after 5000ms',
+  stack: 'Error\n at Timeout._onTimeout (/private/browser-controller-cdp.mjs:2230:11)\n at applyViewport (/private/kernel-browser-host.mjs:2135:15)',
+ };
+ assert.equal(hostErrorLabel(err), 'host_error Error browser_macos_keychain_waiting Emulation.setDeviceMetricsOverride kernel-browser-host.mjs:2135:15');
+ assert.match(hostFailureMessage(err), /browser_macos_keychain_waiting Emulation\.setDeviceMetricsOverride/);
+ assert(!hostFailureMessage(err).includes('private'));
+ assert.equal(browserLaunchFailureReason('private-canary', undefined, 'browser_macos_keychain_waiting'), 'browser_macos_keychain_waiting');
+ assert.equal(machineCannotStart(err), false);
+});

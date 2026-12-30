@@ -1400,3 +1400,72 @@ test("row 2099: the notice about input that was lost stays when the rest has gon
   assert.match(view.notices.at(-1) ?? "", /not delivered/)
   await view.runtime.close()
 })
+
+test("row 2647: waiting macOS key store window reports machine-named notice without video fallback and paints automatically once answered", async () => {
+  const { container, canvas } = fakeSurface()
+  const modes: string[] = []
+  const errors: string[] = []
+  let keychainWindowOpen = true
+  let mirrorAttempts = 0
+  let displayAttempts = 0
+  const keychainErr = new BrowserKernelRequestError({
+    code: "local_transport_error",
+    message: "local transport `kernel_browser` failed: browser_macos_keychain_waiting: Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.",
+  })
+
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1124, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 },
+      container,
+      canvas,
+      machineName: () => "Miguel's Mac",
+      mirrorRetryMs: 20,
+      mirrorBusyRetryMs: 60_000,
+      onMode: mode => modes.push(mode),
+      onError: message => errors.push(message),
+      onMirror() {},
+    },
+    {
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        mirrorAttempts++
+        if (keychainWindowOpen) throw keychainErr
+        setTimeout(() => {
+          h.packet({
+            wire: 2,
+            sequence: 1,
+            tab_id: "t",
+            generation: 1,
+            document_id: "doc-keychain",
+            reset: true,
+            snapshot_complete: true,
+            css_width: 910,
+            css_height: 460,
+            device_scale_factor: 1,
+          })
+        }, 5)
+        return { renderer: { frame: {}, painted: true }, close: async () => {} }
+      }) as any,
+      display: async () => {
+        displayAttempts++
+        throw new Error("video fallback must not run while waiting for macOS key store")
+      },
+    },
+  )
+
+  try {
+    for (let i = 0; i < 60 && errors.length === 0; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(displayAttempts, 0, "waiting for macOS key store skips video fallback")
+    assert.equal(modes[0], "unavailable", "leaves Loading page immediately")
+    assert.equal(errors[0], "Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+    assert.doesNotMatch(errors[0] ?? "", /on this Mac|browser_macos_keychain_waiting|SecurityAgent/)
+
+    // Answer the stand-in key store window: the page must open on its own without manual reload.
+    keychainWindowOpen = false
+    for (let i = 0; i < 100 && !modes.includes("mirror"); i++) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.ok(modes.includes("mirror"), "page paints automatically once the key store window is answered")
+    assert.ok(mirrorAttempts >= 2)
+  } finally {
+    await runtime.close()
+  }
+})
