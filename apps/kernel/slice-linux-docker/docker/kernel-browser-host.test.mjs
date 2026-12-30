@@ -11655,3 +11655,75 @@ test("row 2647: startup and startNow Keychain waits keep Chrome alive and dead C
   assert.notEqual(dead.error.code, "browser_macos_keychain_waiting");
   assert.equal(host.keychainWaitingError, null);
 }, { realCdp: true }));
+
+test("row 2647: deferred foreground open with inline mirror arms Keychain watcher and auto-recovers after Cancel leaves about:blank", () => using(async ({ host, connection }) => {
+  const prevMirrorEnv = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+  process.env.CHARIOX_KERNEL_BROWSER_MIRROR = "1";
+  try {
+    host.machineName = () => "Miguel's Mac";
+    host.keychainNavProbeDelayMs = 20;
+    host.keychainCookieProbeTimeoutMs = 40;
+
+    // Start browser first so op:"open" takes the foreground inline-mirror deferredSession path.
+    const started = await host.handle({ id: 830, method: "host.browser", params: { op: "start" } });
+    assert.equal(started.ok, true);
+
+    let keychainWindowOpen = true;
+    let blockNavigate = true;
+    let blockCookies = true;
+    let navigateCalls = 0;
+    host.keychainPromptWaiting = async () => keychainWindowOpen;
+    const origSend = connection.send;
+    connection.send = async (method, params, session, opts) => {
+      if (method === "Page.navigate" && params?.url === "https://example.com/") {
+        navigateCalls++;
+        if (blockNavigate) {
+          throw new BrowserControllerError("browser_cdp_timeout", "browser CDP method Page.navigate timed out after 250ms");
+        }
+        return origSend(method, params, session, opts);
+      }
+      if (method === "Network.getCookies" || method === "Storage.getCookies") {
+        if (blockCookies) {
+          throw new BrowserControllerError("browser_cdp_timeout", `browser CDP method ${method} timed out after 40ms`);
+        }
+        return { cookies: [] };
+      }
+      return origSend(method, params, session, opts);
+    };
+
+    const opened = await host.handle({
+      id: 831,
+      method: "host.browser",
+      params: {
+        op: "open",
+        url: "https://example.com/",
+        observed_by: "terminal:a",
+        mirror_subscribe: { observed_by: "terminal:a", width: 1280, height: 800 },
+      },
+    });
+    assert.equal(opened.ok, true);
+    const tabId = opened.result.tab_id;
+    assert.equal(opened.result.tabs.find(t => t.tab_id === tabId)?.url, "https://example.com/");
+
+    await new Promise(resolve => setTimeout(resolve, 80));
+
+    // Watcher must have detected the Keychain block on the deferred foreground open.
+    const blocked = await host.handle({ id: 832, method: "host.browser", params: { op: "state" } });
+    assert.equal(blocked.ok, false, "deferred foreground open blocked on Keychain must surface browser_macos_keychain_waiting");
+    assert.equal(blocked.error.code, "browser_macos_keychain_waiting");
+    assert.equal(blocked.error.message, "Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.");
+
+    // Person clicks Cancel in macOS Keychain: Chrome stayed on about:blank; host must re-navigate automatically.
+    const callsBeforeUnblock = navigateCalls;
+    blockCookies = false;
+    blockNavigate = false;
+    keychainWindowOpen = false;
+    const recovered = await host.handle({ id: 833, method: "host.browser", params: { op: "state" } });
+    assert.equal(recovered.ok, true);
+    assert.ok(navigateCalls > callsBeforeUnblock, "answering Cancel must automatically re-navigate the deferred open tab from about:blank");
+    assert.equal(recovered.result.tabs.find(t => t.tab_id === tabId)?.url, "https://example.com/");
+  } finally {
+    if (prevMirrorEnv === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+    else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = prevMirrorEnv;
+  }
+}, { realCdp: true }));

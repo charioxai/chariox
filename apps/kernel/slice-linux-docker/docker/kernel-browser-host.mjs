@@ -3816,7 +3816,7 @@ export class KernelBrowserHost {
         }
         const tab = this.tabs.get(opened.tab_id);
         if (!agentRequest && tab && navigationUrl(command.url) !== "about:blank" &&
-            (opened.still_loading || !tab.url || tab.url === "about:blank")) {
+            (deferredSession || opened.still_loading || !tab.url || tab.url === "about:blank")) {
           this.watchKeychainNavigation(tab, this.browser, navigationUrl(command.url));
         }
         if (agentRequest && tab) this.noteAgentTabActivity(tab);
