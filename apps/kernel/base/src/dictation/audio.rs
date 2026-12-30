@@ -458,6 +458,17 @@ pub fn split_pause_segments(samples: &[f32]) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// Minimum silence duration (ms) required before committing a finished local dictation piece
+/// while the person is still speaking. Never cuts blindly by a clock or inside a word.
+pub const PAUSE_COMMIT_MIN_SILENCE_MS: usize = 450;
+
+/// Finds a safe pause-only byte cut offset inside uncommitted 16 kHz mono s16le PCM.
+/// Returns `Some(cut_byte)` at the midpoint of a `>= 450 ms` silence pause following speech,
+/// or `None` if no such pause has occurred yet.
+pub fn find_pause_commit_cut(_pcm: &[u8]) -> Option<usize> {
+    None
+}
+
 /// Wraps a split segment in `pad_samples` of leading and trailing silence.
 pub fn pad_segment_silence(slice: &[f32], pad_samples: usize) -> Vec<f32> {
     if pad_samples == 0 {

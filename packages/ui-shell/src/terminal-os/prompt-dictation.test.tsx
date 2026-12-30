@@ -1459,3 +1459,53 @@ test("row 3142: person on machine A dictating into an agent on machine B transcr
   assert.equal(webField.value, "transcribed on remote B")
   assert.ok(dictationCalls.some(call => call.kernel === "B" && call.op === "transcribe"))
 })
+
+test("part3a: compact phone viewport streams live PCM past 2.5 s instead of stopping at batch MediaRecorder cap", async t => {
+  let liveStarted = false
+  let batchStarted = false
+  let push: ((pcm: Uint8Array) => void) | null = null
+  const recorder: DictationRecorder = {
+    async begin() {
+      batchStarted = true
+      throw new Error("compact phone viewport must use live O(1) PCM streaming when beginLive is available")
+    },
+    async beginLive(onPcm, _onLevel, events) {
+      liveStarted = true
+      push = onPcm
+      events?.onAudioPiece?.()
+      return { stop: async () => {}, abort() {} }
+    },
+  }
+
+  const kernel = new FakeKernel("k1" as KernelId)
+  kernel.dictation.text = "long phone dictation past two point five seconds"
+  let uploadedBytes = 0
+  const origSend = kernel.send.bind(kernel)
+  kernel.send = (async <T,>(request: Record<string, unknown>): Promise<T> => {
+    if ("Dictation" in request) {
+      const cmd = (request.Dictation as { command?: { op?: string; pcm_base64?: string } }).command
+      if (cmd?.op === "append_audio" && typeof cmd.pcm_base64 === "string") {
+        uploadedBytes += Buffer.from(cmd.pcm_base64, "base64").byteLength
+      }
+    }
+    return origSend(request as never) as Promise<T>
+  }) as typeof kernel.send
+
+  const shell = await mount(t, { compact: true, kernels: [kernel], dictation: recorder })
+  await act(async () => { kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  await shell.click(mic)
+  assert.equal(liveStarted, true, "compact phone viewport must start beginLive")
+  assert.equal(batchStarted, false, "compact phone viewport must not fall back to batch MediaRecorder")
+
+  // Stream 4.0 seconds (128,000 bytes > old 2.5 s / 80,000 byte cap) while speaking!
+  const oneSec = new Uint8Array(32_000).fill(7)
+  for (let i = 0; i < 4; i += 1) {
+    await act(async () => { push!(oneSec) })
+  }
+  assert.ok(uploadedBytes >= 128_000, `expected >= 128000 live PCM bytes uploaded before Stop, got ${uploadedBytes}`)
+
+  await shell.click(mic)
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(field.value, "long phone dictation past two point five seconds")
+})

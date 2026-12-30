@@ -2465,3 +2465,209 @@ fn hey_phone_seeded_detector_hears_quiet_54db_speech_while_calls_keep_48db_floor
         "seeded phone-mic detector must detect -54 dBFS speech starting at byte 0 without startup warmup loss"
     );
 }
+
+#[test]
+fn part3a_pause_commit_cuts_only_at_450ms_pause_and_never_by_clock() {
+    let speech_1s = sine_pcm_bytes(16_000, 0.25, 440.0);
+    let silence_400ms = vec![0u8; 16_000 * 2 * 400 / 1000];
+    let silence_500ms = vec![0u8; 16_000 * 2 * 500 / 1000];
+
+    // 1. Continuous 15 s speech with ZERO pauses must NEVER be cut by a clock (no forced 10 s cut).
+    let continuous_15s = sine_pcm_bytes(16_000 * 15, 0.25, 440.0);
+    assert_eq!(
+        super::audio::find_pause_commit_cut(&continuous_15s),
+        None,
+        "continuous speech with no pause must never be cut by a clock"
+    );
+
+    // 2. A short 400 ms pause (< 450 ms) must NOT trigger a cut.
+    let mut short_pause = Vec::new();
+    short_pause.extend_from_slice(&speech_1s);
+    short_pause.extend_from_slice(&silence_400ms);
+    short_pause.extend_from_slice(&speech_1s);
+    assert_eq!(
+        super::audio::find_pause_commit_cut(&short_pause),
+        None,
+        "400 ms dip (< 450 ms) must not cut a sentence"
+    );
+
+    // 3. A real 500 ms pause (>= 450 ms) after speech cuts cleanly inside the silence pause.
+    let mut real_pause = Vec::new();
+    real_pause.extend_from_slice(&speech_1s);
+    real_pause.extend_from_slice(&silence_500ms);
+    let cut = super::audio::find_pause_commit_cut(&real_pause)
+        .expect("500 ms pause after 1 s speech must yield a pause cut");
+    assert_eq!(cut % 2, 0, "cut must stay 2-byte PCM16 aligned");
+    assert!(
+        cut >= speech_1s.len() && cut <= real_pause.len(),
+        "cut {cut} must lie strictly inside the trailing 500 ms silence [{}, {}]",
+        speech_1s.len(),
+        real_pause.len()
+    );
+}
+
+#[tokio::test]
+async fn part3a_local_streaming_commits_on_pause_and_stop_decodes_tail_only() {
+    let (_dir, service, engine) =
+        ready_streaming_service("dictation-part3a-tail-only", &["first clause.", "second clause."]);
+
+    let speech_1s = sine_pcm_bytes(16_000, 0.25, 440.0);
+    let silence_500ms = vec![0u8; 16_000 * 2 * 500 / 1000];
+    let mut piece1 = Vec::new();
+    piece1.extend_from_slice(&speech_1s);
+    piece1.extend_from_slice(&silence_500ms);
+
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "p3a-1".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&piece1),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Pause >= 450 ms commits piece 1 once while speaking.
+    let partial1 = service.transcribe_partial(OWNER, "p3a-1").await.unwrap();
+    assert_eq!(partial1.text, "first clause.");
+    assert_eq!(partial1.stable_prefix, "first clause.");
+    assert_eq!(engine.calls().len(), 1);
+    let piece1_committed_bytes = partial1.processed_bytes as usize;
+    assert!(piece1_committed_bytes >= speech_1s.len());
+
+    // Appending 1 s of continuous speech (no second pause yet) runs ZERO extra decodes.
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "p3a-1".into(),
+                offset: piece1.len() as u64,
+                pcm_base64: encode_pcm(&speech_1s),
+            },
+        )
+        .await
+        .unwrap();
+    let partial2 = service.transcribe_partial(OWNER, "p3a-1").await.unwrap();
+    assert_eq!(partial2.text, "first clause.");
+    assert_eq!(
+        engine.calls().len(),
+        1,
+        "must not re-decode uncommitted speech when no >= 450 ms pause occurred"
+    );
+
+    // Stop decodes ONLY the uncommitted tail (not piece 1 again!) and joins both clauses.
+    let DictationResult::Transcript { text, .. } = service
+        .handle(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "p3a-1".into(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Transcript");
+    };
+    assert_eq!(text, "first clause. second clause.");
+    let calls = engine.calls();
+    assert_eq!(calls.len(), 2, "must decode piece 1 once and tail once");
+    let total_bytes = piece1.len() + speech_1s.len();
+    let expected_tail_samples = (total_bytes - piece1_committed_bytes) / 2;
+    assert_eq!(
+        calls[1].0,
+        expected_tail_samples + 2 * super::WHISPER_PAD_SAMPLES,
+        "Stop must decode ONLY the uncommitted tail after committed_bytes"
+    );
+}
+
+#[tokio::test]
+async fn part3a_no_pause_decodes_full_recording_on_stop_without_losing_words() {
+    let (_dir, service, engine) = ready_streaming_service(
+        "dictation-part3a-no-pause",
+        &["continuous utterance with zero pauses"],
+    );
+    let speech_5s = sine_pcm_bytes(16_000 * 5, 0.25, 440.0);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "p3a-nopause".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&speech_5s),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Without a >= 450 ms pause, TranscribePartial must do zero decodes (zero wasted CPU/heat).
+    let p = service.transcribe_partial(OWNER, "p3a-nopause").await.unwrap();
+    assert_eq!(p.text, "");
+    assert_eq!(engine.calls().len(), 0);
+
+    // Stop decodes the entire 5 s recording intact with zero words lost.
+    let DictationResult::Transcript { text, .. } = service
+        .handle(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "p3a-nopause".into(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Transcript");
+    };
+    assert_eq!(text, "continuous utterance with zero pauses");
+    assert_eq!(engine.calls().len(), 1);
+    assert_eq!(
+        engine.calls()[0].0,
+        speech_5s.len() / 2 + 2 * super::WHISPER_PAD_SAMPLES
+    );
+}
+
+#[tokio::test]
+async fn part3a_stop_after_committed_pause_on_trailing_silence_skips_extra_decode() {
+    let (_dir, service, engine) =
+        ready_streaming_service("dictation-part3a-silent-tail", &["already committed clause."]);
+    let speech_1s = sine_pcm_bytes(16_000, 0.25, 440.0);
+    let silence_600ms = vec![0u8; 16_000 * 2 * 600 / 1000];
+    let mut pcm = Vec::new();
+    pcm.extend_from_slice(&speech_1s);
+    pcm.extend_from_slice(&silence_600ms);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "p3a-silent-tail".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&pcm),
+            },
+        )
+        .await
+        .unwrap();
+
+    let p = service.transcribe_partial(OWNER, "p3a-silent-tail").await.unwrap();
+    assert_eq!(p.text, "already committed clause.");
+    assert_eq!(engine.calls().len(), 1);
+
+    // Stop immediately on trailing silence returns committed text with ZERO extra decode.
+    let DictationResult::Transcript { text, .. } = service
+        .handle(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "p3a-silent-tail".into(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Transcript");
+    };
+    assert_eq!(text, "already committed clause.");
+    assert_eq!(engine.calls().len(), 1, "trailing silence after committed pause needs no Stop decode");
+}
