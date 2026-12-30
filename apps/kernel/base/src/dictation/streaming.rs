@@ -339,6 +339,12 @@ fn split_context_decode(
         if overlap.is_none() && pn.last().is_some_and(|last| wn.first() == Some(last)) {
             overlap = Some((0, 1));
         }
+        if overlap.is_none() {
+            let tail_start = pn.len().saturating_sub(16);
+            if let Some((_, win_end)) = ordered_subsequence_anchor(&pn[tail_start..], &wn) {
+                overlap = Some((0, win_end));
+            }
+        }
         if let Some((ws, ov)) = overlap {
             let split = ws + ov;
             return (win_words[..split].join(" "), win_words[split..].join(" "));
@@ -1086,7 +1092,7 @@ impl StreamingPartialTracker {
 /// Normalizes a whitespace-delimited token for overlap alignment: lowercased with
 /// leading/trailing non-alphanumeric punctuation stripped (falling back to the lowercased
 /// token when it contains only punctuation).
-fn normalize_match_token(word: &str) -> String {
+pub(crate) fn normalize_match_token(word: &str) -> String {
     let trimmed = word.trim_matches(|ch: char| !ch.is_alphanumeric());
     if trimmed.is_empty() {
         word.to_lowercase()

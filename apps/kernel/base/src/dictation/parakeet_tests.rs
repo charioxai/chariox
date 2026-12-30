@@ -456,6 +456,20 @@ class OfflineRecognizer:
         heard.text,
         "alpha beta gamma delta epsilon zeta eta theta iota kappa"
     );
+    let word_texts: Vec<&str> = heard.words.iter().map(|w| w.text.as_str()).collect();
+    assert_eq!(
+        word_texts,
+        vec!["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa"],
+        "heard.words must contain each word exactly once (no duplicate epsilon@19.0 or theta@37.1)"
+    );
+    assert!(
+        heard
+            .words
+            .windows(2)
+            .all(|pair| pair[0].start_secs < pair[1].start_secs),
+        "heard.words timestamps must strictly rise: {:?}",
+        heard.words
+    );
     let calls: Vec<usize> = std::fs::read_to_string(runtime.path().join("calls"))
         .unwrap()
         .lines()
@@ -465,5 +479,226 @@ class OfflineRecognizer:
     assert!(
         calls.iter().all(|&n| n <= MAX_CONTEXT_WINDOW_SPAN_SAMPLES),
         "every Conformer encoder call must stay <= 20 s to keep memory flat"
+    );
+}
+
+#[test]
+fn part3a_merge_overlapped_timed_words_handles_midpoint_jitter_real_repeats_and_disjoint_seams() {
+    let w = |text: &str, start_secs: f32| TimedWord {
+        text: text.into(),
+        start_secs,
+    };
+
+    // 1. Word start jitters forward across midpoint 19.0 s (18.92 -> 19.06): kept once, never doubled.
+    let mut jitter_fwd = vec![w("delta", 18.20), w("epsilon", 18.92)];
+    merge_overlapped_timed_words(
+        &mut jitter_fwd,
+        vec![w("delta", 18.22), w("epsilon", 19.06), w("zeta", 20.10)],
+        18.0,
+        20.0,
+    );
+    assert_eq!(
+        jitter_fwd
+            .iter()
+            .map(|x| x.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["delta", "epsilon", "zeta"]
+    );
+    assert!(jitter_fwd
+        .windows(2)
+        .all(|p| p[0].start_secs <= p[1].start_secs));
+
+    // 2. Word start jitters backward across midpoint 19.0 s (19.06 -> 18.92): kept once, never dropped.
+    let mut jitter_back = vec![w("delta", 18.20), w("epsilon", 19.06)];
+    merge_overlapped_timed_words(
+        &mut jitter_back,
+        vec![w("delta", 18.22), w("epsilon", 18.92), w("zeta", 20.10)],
+        18.0,
+        20.0,
+    );
+    assert_eq!(
+        jitter_back
+            .iter()
+            .map(|x| x.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["delta", "epsilon", "zeta"]
+    );
+
+    // 3. Genuine spoken repeats ("no no" and "7 7") straddling midpoint 19.0 s: both kept!
+    let mut repeat_no = vec![
+        w("said", 18.20),
+        w("no", 18.80),
+        w("no", 19.15),
+        w("stop", 19.70),
+    ];
+    merge_overlapped_timed_words(
+        &mut repeat_no,
+        vec![
+            w("said", 18.22),
+            w("no", 18.84),
+            w("no", 19.18),
+            w("stop", 19.72),
+            w("now", 20.30),
+        ],
+        18.0,
+        20.0,
+    );
+    assert_eq!(
+        repeat_no
+            .iter()
+            .map(|x| x.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["said", "no", "no", "stop", "now"]
+    );
+
+    let mut repeat_seven = vec![w("code", 18.40), w("7", 18.90), w("7", 19.30)];
+    merge_overlapped_timed_words(
+        &mut repeat_seven,
+        vec![w("7", 19.04), w("7", 19.32), w("done", 19.80)],
+        18.0,
+        20.0,
+    );
+    assert_eq!(
+        repeat_seven
+            .iter()
+            .map(|x| x.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["code", "7", "7", "done"]
+    );
+
+    // 4. Disjoint wording across seam (0 matching tokens): both sides cut at exact midpoint 19.0 s.
+    let mut disjoint = vec![w("before", 18.50), w("dropped", 19.20)];
+    merge_overlapped_timed_words(
+        &mut disjoint,
+        vec![w("ignored", 18.60), w("after", 19.30)],
+        18.0,
+        20.0,
+    );
+    assert_eq!(
+        disjoint.iter().map(|x| x.text.as_str()).collect::<Vec<_>>(),
+        vec!["before", "after"]
+    );
+}
+
+#[test]
+fn part3a_42s_pause_free_piece_after_earlier_piece_shows_each_word_once_end_to_end() {
+    use super::super::streaming::StreamingPartialTracker;
+
+    let runtime = TestTempDir::new("parakeet-42s-after-piece");
+    std::fs::write(
+        runtime.path().join("numpy.py"),
+        "def frombuffer(audio, dtype): return audio\n",
+    )
+    .unwrap();
+    // Pass 0 (piece 1, 2.0 s): "Intro clause."
+    // Pass 1..3 ([piece 1 (2.0 s) + 42.0 s pause-free piece 2] = 44.0 s -> 3 chunks: 0..20, 18..38, 36..44):
+    // Includes jittered boundary word ("epsilon" at 18.92 vs 19.06) and intentional "no no" / "7 7".
+    let library = r#"
+import types
+class Stream:
+    idx = 0
+    replies = [
+        ("Intro clause.", [" Intro", " clause", "."], [0.20, 0.80, 1.30]),
+        (
+            "Intro clause. alpha beta no no epsilon",
+            [" Intro", " clause", ".", " alpha", " beta", " no", " no", " epsilon"],
+            [0.20, 0.80, 1.30, 3.00, 10.00, 18.40, 18.70, 18.92],
+        ),
+        (
+            "no no epsilon zeta 7 7 theta",
+            [" no", " no", " epsilon", " zeta", " 7", " 7", " theta"],
+            [0.42, 0.72, 1.06, 8.00, 18.40, 18.75, 19.10],
+        ),
+        (
+            "7 7 theta iota kappa.",
+            [" 7", " 7", " theta", " iota", " kappa", "."],
+            [0.42, 0.77, 1.12, 3.00, 5.50, 6.00],
+        ),
+    ]
+    def accept_waveform(self, rate, audio):
+        text, tokens, ts = Stream.replies[Stream.idx]
+        Stream.idx += 1
+        self.result = types.SimpleNamespace(text=text, tokens=tokens, timestamps=ts)
+class OfflineRecognizer:
+    @staticmethod
+    def from_transducer(**given): return OfflineRecognizer()
+    def create_stream(self): return Stream()
+    def decode_stream(self, stream): pass
+"#;
+    std::fs::write(runtime.path().join("sherpa_onnx.py"), library).unwrap();
+
+    let (engine, _) = on_a_phone(&runtime);
+    let mut tracker = StreamingPartialTracker::new();
+    let p1_pcm = vec![1u8; 16_000 * 2 * 2]; // 2.0 s
+    let p2_pcm = vec![2u8; 16_000 * 2 * 42]; // 42.0 s without pause
+
+    // Piece 1 decoded and held provisionally.
+    let samples1 = vec![0.2_f32; 16_000 * 2];
+    let heard1 = engine
+        .transcribe_context_window(
+            Path::new("model"),
+            &samples1,
+            &RecognitionLanguages::Auto,
+            &[],
+        )
+        .unwrap();
+    let h1 = tracker.record_context_piece(
+        "u1",
+        "up-42s",
+        1,
+        p1_pcm.len() as u64,
+        p1_pcm.len() as u64,
+        0,
+        false,
+        &p1_pcm,
+        &heard1.text,
+        &heard1.words,
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    assert_eq!(h1.text, "Intro clause");
+    assert_eq!(h1.stable_prefix, "");
+
+    // Piece 2 (42 s pause-free) decoded together with piece 1 context (2 s -> 44 s total),
+    // then split by `split_context_decode` via `heard2.words`.
+    let ctx = tracker.provisional_context("u1", "up-42s", 1);
+    assert_eq!(ctx.pcm.len(), p1_pcm.len());
+    assert!(!ctx.sliced);
+    let samples12 = vec![0.2_f32; 16_000 * 44];
+    let heard2 = engine
+        .transcribe_context_window(
+            Path::new("model"),
+            &samples12,
+            &RecognitionLanguages::Auto,
+            &[],
+        )
+        .unwrap();
+    let h2 = tracker.record_context_piece(
+        "u1",
+        "up-42s",
+        1,
+        (p1_pcm.len() + p2_pcm.len()) as u64,
+        (p1_pcm.len() + p2_pcm.len()) as u64,
+        ctx.pcm.len(),
+        ctx.sliced,
+        &p2_pcm,
+        &heard2.text,
+        &heard2.words,
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    assert_eq!(h2.stable_prefix, "Intro clause.");
+    assert_eq!(
+        h2.text,
+        "Intro clause. alpha beta no no epsilon zeta 7 7 theta iota kappa",
+        "42 s pause-free piece after an earlier piece must show each word once while preserving real repeats"
+    );
+    let taken = tracker.take_committed("u1", "up-42s", 1).unwrap();
+    assert_eq!(taken.confirmed_raw_text, "Intro clause.");
+    assert_eq!(
+        taken.provisional_raw_text,
+        "alpha beta no no epsilon zeta 7 7 theta iota kappa."
     );
 }

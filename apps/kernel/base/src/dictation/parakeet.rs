@@ -305,6 +305,122 @@ fn decode_spans(
 pub(crate) const MAX_CONTEXT_WINDOW_SPAN_SAMPLES: usize = 20 * 16_000;
 const LONG_CONTEXT_OVERLAP_SAMPLES: usize = 2 * 16_000;
 
+/// Merges two consecutive bounded chunks `[.., overlap_end_s]` and `[overlap_start_s, ..]` into
+/// a single monotonic `Vec<TimedWord>` with every word emitted once:
+/// - First aligns matching normalized tokens inside the overlap window under a `<= 0.6 s` time
+///   tolerance, keeping a word whose start jitters across `mid_s` exactly once (neither doubled
+///   nor dropped) while preserving genuine repeated words (`"no no"`, `"7 7"`) 1-to-1.
+/// - When wording differs completely across the seam (no token match), cuts BOTH sides at the
+///   exact same midpoint `mid_s` (`prev < mid_s`, `next >= mid_s`).
+fn merge_overlapped_timed_words(
+    acc: &mut Vec<TimedWord>,
+    next: Vec<TimedWord>,
+    overlap_start_s: f32,
+    overlap_end_s: f32,
+) {
+    if next.is_empty() {
+        return;
+    }
+    if acc.is_empty() {
+        *acc = next;
+        return;
+    }
+    let mid_s = 0.5 * (overlap_start_s + overlap_end_s);
+    let prev_begin = acc
+        .iter()
+        .position(|w| w.start_secs >= overlap_start_s - 0.5)
+        .unwrap_or(acc.len());
+    let next_end = next
+        .iter()
+        .rposition(|w| w.start_secs <= overlap_end_s + 0.5)
+        .map_or(0, |idx| idx + 1);
+
+    let prev_tail = &acc[prev_begin..];
+    let next_head = &next[..next_end];
+    let pn: Vec<String> = prev_tail
+        .iter()
+        .map(|w| super::streaming::normalize_match_token(&w.text))
+        .collect();
+    let wn: Vec<String> = next_head
+        .iter()
+        .map(|w| super::streaming::normalize_match_token(&w.text))
+        .collect();
+
+    let max_ov = pn.len().min(wn.len());
+    let mut best: Option<(usize, usize, usize, f32)> = None;
+    for ov in (1..=max_ov).rev() {
+        for rel_anc in 0..=(pn.len() - ov) {
+            for ws in 0..=(wn.len() - ov) {
+                let matched = (0..ov).all(|j| {
+                    pn[rel_anc + j] == wn[ws + j]
+                        && (prev_tail[rel_anc + j].start_secs - next_head[ws + j].start_secs).abs()
+                            <= 0.6
+                });
+                if !matched {
+                    continue;
+                }
+                let center_s =
+                    0.5 * (prev_tail[rel_anc].start_secs + next_head[ws + ov - 1].start_secs);
+                let dist = (center_s - mid_s).abs();
+                let better = match best {
+                    None => true,
+                    Some((_, _, best_ov, best_dist)) => {
+                        ov > best_ov || (ov == best_ov && dist < best_dist)
+                    }
+                };
+                if better {
+                    best = Some((rel_anc, ws, ov, dist));
+                }
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+
+    if let Some((rel_anc, ws, ov, _)) = best {
+        let anc = prev_begin + rel_anc;
+        let matched_prev: Vec<TimedWord> = acc.drain(anc..).collect();
+        let mut last_ts = acc.last().map_or(0.0_f32, |w| w.start_secs);
+        for (pw, nw) in matched_prev
+            .into_iter()
+            .take(ov)
+            .zip(next.iter().skip(ws).take(ov))
+        {
+            let chosen = if pw.start_secs < mid_s {
+                pw
+            } else {
+                nw.clone()
+            };
+            let ts = chosen.start_secs.max(last_ts);
+            last_ts = ts;
+            acc.push(TimedWord {
+                text: chosen.text,
+                start_secs: ts,
+            });
+        }
+        for nw in next.into_iter().skip(ws + ov) {
+            let ts = nw.start_secs.max(last_ts);
+            last_ts = ts;
+            acc.push(TimedWord {
+                text: nw.text,
+                start_secs: ts,
+            });
+        }
+    } else {
+        acc.retain(|w| w.start_secs < mid_s);
+        let mut last_ts = acc.last().map_or(0.0_f32, |w| w.start_secs);
+        for nw in next.into_iter().filter(|w| w.start_secs >= mid_s) {
+            let ts = nw.start_secs.max(last_ts);
+            last_ts = ts;
+            acc.push(TimedWord {
+                text: nw.text,
+                start_secs: ts,
+            });
+        }
+    }
+}
+
 fn decode_context_window_bounded(
     worker: &mut Worker,
     samples: &[f32],
@@ -313,6 +429,7 @@ fn decode_context_window_bounded(
         return worker.decode_timed(samples);
     }
     let step = MAX_CONTEXT_WINDOW_SPAN_SAMPLES - LONG_CONTEXT_OVERLAP_SAMPLES;
+    let overlap_dur_s = LONG_CONTEXT_OVERLAP_SAMPLES as f32 / 16_000.0;
     let mut acc_text = String::new();
     let mut acc_words: Vec<TimedWord> = Vec::new();
     let mut start = 0usize;
@@ -328,24 +445,34 @@ fn decode_context_window_bounded(
             }
         }
         let offset_secs = start as f32 / 16_000.0;
-        let min_keep_secs = if start == 0 {
-            0.0
+        let abs_words: Vec<TimedWord> = chunk_words
+            .into_iter()
+            .map(|w| TimedWord {
+                text: w.text,
+                start_secs: offset_secs + w.start_secs,
+            })
+            .collect();
+        if start == 0 {
+            acc_words = abs_words;
         } else {
-            offset_secs + (LONG_CONTEXT_OVERLAP_SAMPLES as f32 / 16_000.0) * 0.5
-        };
-        for w in chunk_words {
-            let abs_secs = offset_secs + w.start_secs;
-            if start == 0 || abs_secs >= min_keep_secs {
-                acc_words.push(TimedWord {
-                    text: w.text,
-                    start_secs: abs_secs,
-                });
-            }
+            merge_overlapped_timed_words(
+                &mut acc_words,
+                abs_words,
+                offset_secs,
+                offset_secs + overlap_dur_s,
+            );
         }
         if end == samples.len() {
             break;
         }
         start += step;
+    }
+    if !acc_words.is_empty() {
+        acc_text = acc_words
+            .iter()
+            .map(|w| w.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
     }
     Ok((acc_text, acc_words))
 }
