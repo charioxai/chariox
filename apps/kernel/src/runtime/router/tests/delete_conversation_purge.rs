@@ -1565,3 +1565,253 @@ async fn audit_late_task_publication_after_delete_writes_no_words_back() {
         "state.db and state.db-wal must keep 0 raw hits after late ClaimTaskPublication"
     );
 }
+
+fn copy_sqlite_files(src_db: &std::path::Path, dst_db: &std::path::Path) {
+    if let Some(parent) = dst_db.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let mut src_os = src_db.as_os_str().to_os_string();
+        src_os.push(suffix);
+        let src = std::path::PathBuf::from(src_os);
+        let mut dst_os = dst_db.as_os_str().to_os_string();
+        dst_os.push(suffix);
+        let dst = std::path::PathBuf::from(dst_os);
+        if src.is_file() {
+            std::fs::copy(&src, &dst).unwrap();
+        } else {
+            let _ = std::fs::remove_file(&dst);
+        }
+    }
+}
+
+fn copy_databases_for_backup(src_config: &DaemonConfig, dst_config: &DaemonConfig) {
+    copy_sqlite_files(
+        &src_config.durable_state_path(),
+        &dst_config.durable_state_path(),
+    );
+    copy_sqlite_files(
+        &src_config.operational_history_path(),
+        &dst_config.operational_history_path(),
+    );
+    copy_sqlite_files(
+        &src_config.operational_artifact_index_path(),
+        &dst_config.operational_artifact_index_path(),
+    );
+}
+
+fn append_extra_history_rows(
+    history: &crate::history::OperationalHistoryStore,
+    session_id: &str,
+    agent_id: &str,
+    word: &str,
+    count: usize,
+) -> String {
+    let ctx = HistoryEventTurnContext {
+        public_history_owner_user_id: Some("local".to_string()),
+        session_id: Some(session_id.to_string()),
+        agent_id: Some(agent_id.to_string()),
+        prompt_id: Some(format!("prompt-extra-{session_id}")),
+        turn_id: Some(format!("turn-extra-{session_id}")),
+        provider_run_id: Some(format!("run-extra-{session_id}")),
+        ..HistoryEventTurnContext::default()
+    };
+    let run_id = format!("run-extra-{session_id}");
+    let entries: Vec<_> = (0..count)
+        .map(|idx| {
+            SessionHistoryEntry::provider_output(
+                session_id,
+                &run_id,
+                Some(agent_id),
+                TerminalOutputKind::ProviderOutput,
+                None,
+                format!("chunk-{idx} mentioning {word}"),
+            )
+        })
+        .collect();
+    let refs: Vec<_> = entries.iter().map(|entry| (entry, ctx.clone())).collect();
+    let events = history.append_transcripts(refs).unwrap();
+    events
+        .last()
+        .map(|event| event.event_id.clone())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn large_room_delete_with_active_wal_reader_hides_words_and_finishes_on_restart_and_copy() {
+    let home = crate::test_support::TestTempDir::new("row3105-wal-reader-src");
+    let copy_home = crate::test_support::TestTempDir::new("row3105-wal-reader-copy");
+    let config = test_config_in(&home);
+    let deleted_word = "walreaderlargeword66511";
+    let kept_word = "walreaderkeepword66512";
+
+    let (sid_a, sid_b) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).expect("daemon should boot");
+        let (session_a, agent_a) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new("ws-wal-a", "wt-wal-a"))
+            .unwrap();
+        let (session_b, agent_b) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new("ws-wal-b", "wt-wal-b"))
+            .unwrap();
+        let owner_user_id = session_a.owner_user_id().to_string();
+        app.save_durable_state_snapshot().unwrap();
+        let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+
+        let _ = populate_conversation_words(
+            &router,
+            session_a.id(),
+            agent_a.id(),
+            &owner_user_id,
+            deleted_word,
+        );
+        let _ = populate_conversation_words(
+            &router,
+            session_b.id(),
+            agent_b.id(),
+            &owner_user_id,
+            kept_word,
+        );
+        let history = router.runtime_state.owned.operational_history_store.clone();
+        append_extra_history_rows(&history, session_a.id(), agent_a.id(), deleted_word, 120);
+
+        // Hold an active WAL snapshot on operational.db before deleting large Room A.
+        let wal_reader = rusqlite::Connection::open_with_flags(
+            config.operational_history_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        wal_reader.execute_batch("BEGIN DEFERRED;").unwrap();
+        let _: i64 = wal_reader
+            .query_row("SELECT COUNT(*) FROM history_events", [], |r| r.get(0))
+            .unwrap();
+
+        // Large Room delete must succeed promptly instead of blocking/failing on the WAL reader.
+        dispatch_as_owner(
+            &router,
+            LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+                session_ref: session_a.id().to_string(),
+                workspace_id: None,
+            }),
+        )
+        .await
+        .expect("large Room delete must return Ok even while a WAL reader is active");
+
+        // Room A is immediately gone from search and history reads even while WAL cleanup waits.
+        {
+            let _lock = history.lock_public_history().unwrap();
+            let hits = history
+                .search_public_history_locked("local", session_a.id(), None, deleted_word, 20, None)
+                .unwrap()
+                .hits;
+            assert!(
+                hits.is_empty(),
+                "deleted Room A must return 0 search hits immediately"
+            );
+        }
+        assert!(
+            history
+                .load_session_events(session_a.id(), None)
+                .unwrap()
+                .is_empty(),
+            "deleted Room A must return 0 events immediately"
+        );
+        assert!(
+            history
+                .query_events(crate::history::HistoryEventQuery {
+                    text: Some(deleted_word.to_string()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .is_empty(),
+            "cross-room query must return 0 hits for deleted Room A immediately"
+        );
+
+        // Take a DB copy while the purge is still pending on the WAL reader.
+        let copy_config = test_config_in(&copy_home);
+        copy_databases_for_backup(&config, &copy_config);
+
+        let sid_a = session_a.id().to_string();
+        let sid_b = session_b.id().to_string();
+        drop(router);
+        drop(wal_reader);
+        (sid_a, sid_b)
+    };
+
+    // Original kernel restarts after the WAL reader is gone -> must finish purging to (0, 0).
+    let rebooted = reboot_after_owner_release(config.clone()).await;
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(rebooted)), 4);
+    for _ in 0..200 {
+        if count_db_and_wal_bytes(&config.operational_history_path(), deleted_word) == (0, 0)
+            && count_db_and_wal_bytes(&config.durable_state_path(), deleted_word) == (0, 0)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        count_db_and_wal_bytes(&config.operational_history_path(), deleted_word),
+        (0, 0),
+        "restarted kernel must finish purging operational.db and -wal to (0, 0)"
+    );
+    assert_eq!(
+        count_db_and_wal_bytes(&config.durable_state_path(), deleted_word),
+        (0, 0),
+        "restarted kernel must finish purging state.db and -wal to (0, 0)"
+    );
+    assert!(
+        router
+            .runtime_state
+            .owned
+            .session_store
+            .get_session(&sid_a)
+            .is_err()
+            && router
+                .runtime_state
+                .owned
+                .session_store
+                .get_session(&sid_b)
+                .is_ok(),
+        "restarted kernel must keep Room A deleted and Room B alive"
+    );
+
+    // Stop original kernel, restore the mid-purge backup copy back into home, and boot:
+    // the restored mid-purge copy must NOT bring Room A back and must finish purging to (0, 0).
+    drop(router);
+    let backup_config = test_config_in(&copy_home);
+    copy_databases_for_backup(&backup_config, &config);
+    let copy_app = reboot_after_owner_release(config.clone()).await;
+    let copy_router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(copy_app)), 4);
+    for _ in 0..200 {
+        if count_db_and_wal_bytes(&config.operational_history_path(), deleted_word) == (0, 0)
+            && count_db_and_wal_bytes(&config.durable_state_path(), deleted_word) == (0, 0)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        copy_router
+            .runtime_state
+            .owned
+            .session_store
+            .get_session(&sid_a)
+            .is_err()
+            && copy_router
+                .runtime_state
+                .owned
+                .session_store
+                .get_session(&sid_b)
+                .is_ok(),
+        "database copy must not bring Room A back and must keep Room B"
+    );
+    assert_eq!(
+        count_db_and_wal_bytes(&config.operational_history_path(), deleted_word),
+        (0, 0),
+        "database copy must finish purging operational.db and -wal to (0, 0)"
+    );
+    assert_eq!(
+        count_db_and_wal_bytes(&config.durable_state_path(), deleted_word),
+        (0, 0),
+        "database copy must finish purging state.db and -wal to (0, 0)"
+    );
+}
