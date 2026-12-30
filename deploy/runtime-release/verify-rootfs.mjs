@@ -219,8 +219,10 @@ async function verifyBuilderAttestation(
     "builder attestation",
   )
   // A release with the App artifact set attests its three App binaries after the runtime binaries,
+  // a managed release then attests the command-line program it installs,
   // and a release with bundled display codecs attests its pinned FFmpeg libraries and LGPL notices.
   const attestsAppBinaries = verifiedArtifactDigests.has("chariox-app-package")
+  const attestsCli = verifiedArtifactDigests.has("chariox")
   const codecNames = [
     "libavcodec.so.61",
     "libavutil.so.59",
@@ -239,7 +241,7 @@ async function verifyBuilderAttestation(
   if (!verifiedArtifactDigests.has("chariox-builtin-apps")) {
     fail("release manifest is missing required built-in Apps tree chariox-builtin-apps")
   }
-  const expectedCount = 3 + (attestsAppBinaries ? 3 : 0) + (attestsDisplayCodecs ? codecNames.length : 0) + 1
+  const expectedCount = 3 + (attestsAppBinaries ? 3 : 0) + (attestsCli ? 1 : 0) + (attestsDisplayCodecs ? codecNames.length : 0) + 1
   if (
     attestation.schemaVersion !== 1 ||
     attestation.sourceCommit !== manifest.sourceCommit ||
@@ -262,6 +264,7 @@ async function verifyBuilderAttestation(
       ["chariox-app-wasm-worker", verifiedArtifactDigests.get("chariox-app-wasm-worker")],
       ["chariox-app-node-worker", verifiedArtifactDigests.get("chariox-app-node-worker")],
     ] : []),
+    ...(attestsCli ? [["chariox", verifiedArtifactDigests.get("chariox")]] : []),
     ...(attestsDisplayCodecs ? codecNames.map((name) => [name, verifiedArtifactDigests.get(name)]) : []),
     ["chariox-builtin-apps", verifiedArtifactDigests.get("chariox-builtin-apps")],
   ]
