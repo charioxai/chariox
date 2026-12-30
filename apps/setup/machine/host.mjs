@@ -3,7 +3,7 @@
 // MP-07 / MP-08 / MP-11: what Setup needs from the administrator of a Linux system, done in one step.
 import { spawn } from "node:child_process"
 import { closeSync, openSync } from "node:fs"
-import { lstat, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir, userInfo } from "node:os"
 import { dirname, join } from "node:path"
 
@@ -14,6 +14,7 @@ const RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
 // The Browser's and Slices' files are the ones of the root installer; Setup carries them and lists nothing a second time.
 export const BROWSER_FILES = ["install-root.sh", "install-browser-dependencies.sh", "kernel-browser-chromium.lock.json", "chariox-app-bwrap.apparmor"]
 export const SLICE_FILES = ["install-root.sh", "provision-docker-admission-locks.py", "chariox-docker-admission-locks.service"]
+export const MACOS_SLICE_FILES = ["local-macos/install-docker-admission-locks.py", "local-linux/provision-docker-admission-locks.py", "local-macos/dev.chariox.docker-admission-locks.plist"]
 const SETUP_BROWSER = "/var/lib/chariox-local-install/setup-browser"
 const UNUSED = "No enrollment code was consumed."
 const fail = message => { throw new Error(message) }
@@ -39,6 +40,7 @@ export const PREPARE = `
 umask 022
 PATH="$PATH:/usr/sbin:/usr/bin:/sbin:/bin" LC_ALL=C DEBIAN_FRONTEND=noninteractive
 export PATH LC_ALL DEBIAN_FRONTEND
+unset CHARIOX_LOCAL_INSTALL_ROOT CHARIOX_LOCAL_INSTALL_BROWSER_LOCK
 manager=$1 bwrap=$2 linger=$3 profiles=$4 text=$5 attached=$6 limit=$7
 say() { printf '%s\\n' "$*" >&2; }
 log=$(mktemp) || exit 45
@@ -114,6 +116,7 @@ exit 47
 // The profile and the Browser go with the last Chariox install of any user, and only while they are what Setup wrote.
 export const WITHDRAW = `
 PATH="$PATH:/usr/sbin:/usr/bin:/sbin:/bin"
+unset CHARIOX_LOCAL_INSTALL_ROOT CHARIOX_LOCAL_INSTALL_BROWSER_LOCK
 file=$1 text=$2
 used=$(getent passwd | cut -d: -f6 | sort -u | while read -r home; do
   for marker in "$home"/.local/share/chariox/machines/*/install.json; do [ ! -e "$marker" ] || echo yes; done
@@ -129,6 +132,20 @@ if [ "\${3:--}" != - ]; then
   rm -f "$kit"
 fi
 exit $result
+`
+// macOS Slices host preparation: installs the host-wide Docker admission locks and LaunchDaemon in one step.
+export const PREPARE_MACOS_SLICES = `
+umask 022
+PATH="$PATH:/usr/sbin:/usr/bin:/sbin:/bin" LC_ALL=C
+export PATH LC_ALL
+unset CHARIOX_LOCAL_INSTALL_ROOT CHARIOX_LOCAL_INSTALL_BROWSER_LOCK
+kit=$(mktemp -d) || exit 47
+trap 'rm -rf "$kit"' EXIT
+mkdir -p "$kit/local-linux" "$kit/local-macos" || exit 47
+printf '%s' "$1" >"$kit/${MACOS_SLICE_FILES[0]}" &&
+  printf '%s' "$2" >"$kit/${MACOS_SLICE_FILES[1]}" &&
+  printf '%s' "$3" >"$kit/${MACOS_SLICE_FILES[2]}" || exit 47
+python3 "$kit/${MACOS_SLICE_FILES[0]}" || exit 47
 `
 function terminal() {
   // sudo reads the password from the terminal itself, also when Setup came through a pipe (curl | sh).
@@ -148,26 +165,44 @@ function elevate([program, ...args]) {
 }
 const system = () => ({
   invoke: command, uid: process.getuid(), user: userInfo().username, path: process.env.PATH, profiles: PROFILES,
-  browserMark: SETUP_BROWSER, browserReady, slicesReady, terminal, elevate, notice: message => process.stderr.write(`${message}\n`),
+  browserMark: SETUP_BROWSER, browserReady, slicesReady, macosSlicesReady, terminal, elevate, notice: message => process.stderr.write(`${message}\n`),
   restricted: () => readFile(RESTRICTION, "utf8").then(value => value.trim() === "1", () => false),
 })
+// Strip test-only installer root overrides so user environment variables cannot redirect or spoof host checks.
+function cleanInstallEnv() {
+  const env = { ...process.env }
+  delete env.CHARIOX_LOCAL_INSTALL_ROOT
+  delete env.CHARIOX_LOCAL_INSTALL_BROWSER_LOCK
+  return env
+}
 // A system without sudo has an administrator who works as root.
 const sudoPrefix = async host => await onPath("sudo", host.path) ? "sudo " : ""
 /** The root installer's own look: is everything there that the Browser needs? It changes nothing. */
-async function browserReady(files) {
+export async function browserReady(files) {
   const kit = await mkdtemp(join(tmpdir(), "chariox-browser-"))
   try {
     for (const name of BROWSER_FILES) await writeFile(join(kit, name), files[name], { mode: 0o600 })
-    await command("bash", [join(kit, BROWSER_FILES[0]), "install-browser", "--check"])
+    await command("bash", [join(kit, BROWSER_FILES[0]), "install-browser", "--check"], false, undefined, cleanInstallEnv())
     return true
   } catch { return false } finally { await rm(kit, { recursive: true, force: true }) }
 }
 /** The root installer's own look: are the host-wide Docker admission locks and boot unit in place? Changes nothing. */
-async function slicesReady(files) {
+export async function slicesReady(files) {
   const kit = await mkdtemp(join(tmpdir(), "chariox-slices-"))
   try {
     for (const name of SLICE_FILES) await writeFile(join(kit, name), files[name], { mode: 0o600 })
-    await command("bash", [join(kit, SLICE_FILES[0]), "install-slices", "--check"])
+    await command("bash", [join(kit, SLICE_FILES[0]), "install-slices", "--check"], false, undefined, cleanInstallEnv())
+    return true
+  } catch { return false } finally { await rm(kit, { recursive: true, force: true }) }
+}
+/** macOS root installer's own look: are the host-wide Docker admission locks and LaunchDaemon in place? Changes nothing. */
+export async function macosSlicesReady(files) {
+  const kit = await mkdtemp(join(tmpdir(), "chariox-macos-slices-"))
+  try {
+    await mkdir(join(kit, "local-linux"), { recursive: true })
+    await mkdir(join(kit, "local-macos"), { recursive: true })
+    for (const name of MACOS_SLICE_FILES) await writeFile(join(kit, name), files[name], { mode: 0o600 })
+    await command("python3", [join(kit, MACOS_SLICE_FILES[0]), "--check"], false, undefined, cleanInstallEnv())
     return true
   } catch { return false } finally { await rm(kit, { recursive: true, force: true }) }
 }
@@ -301,6 +336,23 @@ export async function prepareHost(overrides = {}) {
   if (!await confines()) fail(`Bubblewrap is installed, but this system still does not let it make a sandbox, and agents run inside it. Ask the administrator to allow user namespaces for ${await onPath("bwrap", host.path) ?? "bwrap"}, then start Setup again. ${UNUSED}`)
   if (!await lingers()) fail(`Chariox would stop when you log out. Ask the administrator to run "loginctl enable-linger ${user}", then start Setup again. ${UNUSED}`)
   notice("That is done. Setup goes on.")
+}
+/** macOS host preparation for Slices: provisions Docker admission locks and LaunchDaemon behind one sudo when Docker is present. */
+export async function prepareMacosSlices(overrides = {}) {
+  const host = { ...system(), ...overrides }
+  const { slices, notice, uid } = host
+  if (!slices?.files || slices.done) return
+  if (await host.macosSlicesReady(slices.files)) return
+  const dockerSearchPath = host.dockerSearchPath ?? `${host.path ?? ""}:/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin`
+  if (!await onPath("docker", dockerSearchPath)) return
+  notice(`Setup needs administrator rights once, to prepare Docker for Slices.${uid !== 0 && host.terminal() ? " If sudo asks for your password, only sudo reads it." : ""}`)
+  const code = await administrator(host, PREPARE_MACOS_SLICES, MACOS_SLICE_FILES.map(name => slices.files[name]))
+  slices.done = true
+  if (code !== 0) {
+    notice(code === 47
+      ? "Slices could not be prepared for Docker; the lines above say why. Everything else works. Run ~/.local/bin/chariox-setup --repair when that is solved."
+      : "Setup could not finish preparing Docker for Slices yet. Everything else works. Run ~/.local/bin/chariox-setup --repair when ready.")
+  }
 }
 /** Only the Browser's part, for the whole system: chariox-setup --browser. True when the Browser has what it needs. */
 export async function prepareBrowser(overrides = {}) {
