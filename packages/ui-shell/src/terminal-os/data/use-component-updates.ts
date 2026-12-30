@@ -27,6 +27,8 @@ export interface ComponentUpdates {
   readonly machineIdForKernel: (kernelId: KernelId | null) => string | null
   /** Whether the selected machine (all of its currently connected capable kernels, and at least one report) has answered. */
   readonly reportedForMachine: (machineId: string | null) => boolean
+  /** Whether a connected capable kernel on the selected machine has been asked and has not yet answered. */
+  readonly pendingForMachine?: (machineId: string | null) => boolean
   /** Waiting update count for one selected kernel's machine (0 when that kernel has no machine reporting; all machines only when no kernel is asked about). */
   readonly countForKernel: (kernelId: KernelId | null) => number
   readonly outcomes: ReadonlyMap<string, ApplyOutcome>
@@ -155,6 +157,12 @@ export function useComponentUpdates(navigator: Navigator, outline: readonly Outl
       && askedOnMachine.every(kernelId => reportedKernels.has(kernelId))
   }, [own, kernelMachineMap, askedIds, reportedKernels, reported])
 
+  const pendingForMachine = useCallback((machineId: string | null): boolean => {
+    if (!machineId) return askedIds.some(kernelId => !reportedKernels.has(kernelId))
+    const machineKernels = own.filter(kernel => kernelMachineMap.get(kernel.id) === machineId)
+    return machineKernels.some(kernel => askedIds.includes(kernel.id) && !reportedKernels.has(kernel.id))
+  }, [own, kernelMachineMap, askedIds, reportedKernels])
+
   const countForKernel = useCallback((kernelId: KernelId | null): number => {
     if (kernelId === null) return view.count
     const machineId = machineIdForKernel(kernelId)
@@ -202,7 +210,7 @@ export function useComponentUpdates(navigator: Navigator, outline: readonly Outl
   }, [storage])
   const check = useCallback(() => { for (const { reader } of readers.current.values()) reader.check() }, [])
   return useMemo(
-    () => ({ view, reported, ownMachinesCount, machineIdForKernel, reportedForMachine, countForKernel, outcomes, check, apply, skip }),
-    [view, reported, ownMachinesCount, machineIdForKernel, reportedForMachine, countForKernel, outcomes, check, apply, skip],
+    () => ({ view, reported, ownMachinesCount, machineIdForKernel, reportedForMachine, pendingForMachine, countForKernel, outcomes, check, apply, skip }),
+    [view, reported, ownMachinesCount, machineIdForKernel, reportedForMachine, pendingForMachine, countForKernel, outcomes, check, apply, skip],
   )
 }

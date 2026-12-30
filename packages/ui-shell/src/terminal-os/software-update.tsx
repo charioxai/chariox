@@ -18,6 +18,7 @@ import type { ComponentUpdates } from "./data/use-component-updates.js"
 import { Icon } from "./icon.js"
 import { NotSavingContext } from "./kernel-status.js"
 import { PhoneSheet } from "./phone-sheet.js"
+import { DelayedLoadingMark } from "./programs/files/delayed-loading-mark.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { SettingsRow } from "./settings-row.js"
 import { reportUiError } from "./ui-error.js"
@@ -151,13 +152,14 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
   // The one machine the top-bar chip selected; another machine's updates are read by selecting it there.
   const selectedKernel = useSelectedMachine().kernel
   const selectedKernelId = selectedKernel?.id ?? null
-  const { view, outcomes, check, apply, skip, ownMachinesCount, machineIdForKernel, reportedForMachine } = updates
+  const { view, outcomes, check, apply, skip, ownMachinesCount, machineIdForKernel, reportedForMachine, pendingForMachine } = updates
   useEffect(check, [check])
   const outdated = Boolean(selectedKernel && needsUpdate(selectedKernel))
 
   const selectedMachineId = machineIdForKernel(selectedKernelId)
   const lines = selectedMachineId ? view.lines.filter(line => line.entry.machineId === selectedMachineId) : []
   const machineReported = reportedForMachine(selectedMachineId)
+  const pending = !machineReported && (pendingForMachine?.(selectedMachineId) ?? false)
   const notSaving = useContext(NotSavingContext).has(selectedKernelId ?? "")
 
   const charioxLine = lines.find(line => line.entry.componentId === "chariox") ?? null
@@ -303,13 +305,17 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
           <p className="software-update-note">{updateThenRestartHint}. Run Chariox Setup with --upgrade on that machine, or manage it in Machines.</p>
         </section>
       ) : lines.length === 0 ? (
-        <div className="settings-kernels">
-          <SettingsRow
-            label={!machineReported ? "No machine reports its updates yet." : notSaving ? noNewerChariox : "Everything is up to date."}
-            className="software-update-row"
-            data-update-empty
-          />
-        </div>
+        pending ? (
+          <DelayedLoadingMark />
+        ) : (
+          <div className="settings-kernels">
+            <SettingsRow
+              label={!machineReported ? "No machine reports its updates yet." : notSaving ? noNewerChariox : "Everything is up to date."}
+              className="software-update-row"
+              data-update-empty
+            />
+          </div>
+        )
       ) : (
         <>
           {charioxLine ? (
