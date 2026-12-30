@@ -30,8 +30,6 @@ export const personCallBannerStyles = `
 .terminal-os .shell.self-hosted[data-has-call-dock="true"] { grid-template: "system" var(--system-row-h) "call-bar" auto "desktop" minmax(0, 1fr) / minmax(0, 1fr); }
 @media (max-width: 700px) {
   .terminal-os .shell.variant-a[data-has-call-dock="true"] { grid-template: "system" var(--system-row-h) "call-bar" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr); }
-  .terminal-os .person-call-banner-actions > button { height: auto; min-height: var(--touch-target); }
-  .terminal-os .person-call-banner-collapse { height: auto; min-height: var(--touch-target); }
 }
 .terminal-os .person-call-dock { grid-area: call-bar; min-height: calc(var(--density-row-compact) + var(--density-gap) * 1.2 + var(--px)); min-width: 0; pointer-events: none; }
 .terminal-os .person-call-dock-layer { position: fixed; inset: auto; margin: 0; padding: 0; border: 0; top: var(--system-row-h); left: 0; right: 0; z-index: calc(var(--z-toast) + var(--z-raised)); display: grid; gap: var(--px); min-width: 0; overflow: visible; background: var(--line); border-bottom: var(--rule); color: var(--ink); }
@@ -87,6 +85,10 @@ export const personCallBannerStyles = `
 .terminal-os .person-call-banner-expanded-origin { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); min-width: 0; color: var(--muted); font-weight: 600; }
 .terminal-os .person-call-banner-expanded-origin > .icon { width: calc(var(--px) * 14); height: calc(var(--px) * 14); color: var(--status-idle); flex: 0 0 auto; }
 .terminal-os .person-call-banner-collapse { display: inline-flex; align-items: center; gap: calc(var(--px) * 4); height: calc(var(--px) * 26); padding: 0 calc(var(--px) * 10); border: var(--rule); border-radius: calc(var(--density-radius) * 0.75); background: var(--paper); color: var(--ink); font: inherit; font-weight: 600; cursor: var(--cursor-pointer); }
+@media (max-width: 700px) {
+  .terminal-os .person-call-banner-actions > button { height: auto; min-height: var(--touch-target); }
+  .terminal-os .person-call-banner-collapse { height: auto; min-height: var(--touch-target); }
+}
 `
 
 export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({

@@ -12,10 +12,8 @@ import { personCallBannerStyles } from "./programs/phone/person-call-banner.js"
 import { incomingCallStyles } from "./programs/phone/incoming-call-surface.js"
 import { PhoneFiles } from "./programs/files/phone-files.js"
 import { readFileSync } from "node:fs"
-import { dirname, join } from "node:path"
-import { fileURLToPath } from "node:url"
 
-const here = dirname(fileURLToPath(import.meta.url))
+const simUnlockSource = new URL("../../src/terminal-os/sim-unlock-sheet.tsx", import.meta.url)
 
 test.afterEach(cleanup)
 
@@ -70,14 +68,19 @@ test("Batch 9 #61: PhoneFiles stays quiet before loaderDelayMs during initial fo
   assert.equal(container.querySelector(".loading-mark"), null)
 })
 
-test("Batch 9 #62: CompactPersonCallBanner uses <=700px breakpoint and 44px phone controls", () => {
+test("Batch 9 #62: CompactPersonCallBanner phone 44px controls override base compact rules in cascade order", () => {
+  const baseActionsIndex = personCallBannerStyles.indexOf(".terminal-os .person-call-banner-actions > button {")
+  const baseCollapseIndex = personCallBannerStyles.indexOf(".terminal-os .person-call-banner-collapse {")
+  assert.ok(baseActionsIndex >= 0, "base action button rule exists")
+  assert.ok(baseCollapseIndex >= 0, "base collapse button rule exists")
+  const afterBase = personCallBannerStyles.slice(Math.max(baseActionsIndex, baseCollapseIndex))
   assert.match(
-    personCallBannerStyles,
-    /@media \(max-width: 700px\)\s*\{[\s\S]*\.person-call-banner-actions\s*>\s*button\s*\{[^}]*min-height:\s*var\(--touch-target\);/,
+    afterBase,
+    /@media \(max-width: 700px\)\s*\{[\s\S]*\.terminal-os\s+\.person-call-banner-actions\s*>\s*button\s*\{[^}]*height:\s*auto;\s*min-height:\s*var\(--touch-target\);/,
   )
   assert.match(
-    personCallBannerStyles,
-    /@media \(max-width: 700px\)\s*\{[\s\S]*\.person-call-banner-collapse\s*\{[^}]*min-height:\s*var\(--touch-target\);/,
+    afterBase,
+    /@media \(max-width: 700px\)\s*\{[\s\S]*\.terminal-os\s+\.person-call-banner-collapse\s*\{[^}]*height:\s*auto;\s*min-height:\s*var\(--touch-target\);/,
   )
   assert.match(
     incomingCallStyles,
@@ -86,13 +89,16 @@ test("Batch 9 #62: CompactPersonCallBanner uses <=700px breakpoint and 44px phon
 })
 
 test("Batch 9 #63: SimUnlockSheet gives phone SIM PIN input and visibility toggle 44px touch targets", () => {
-  const simSource = readFileSync(join(here, "sim-unlock-sheet.tsx"), "utf8")
+  const simSource = readFileSync(simUnlockSource, "utf8")
+  const baseInputIndex = simSource.indexOf(".sim-unlock-sheet .ui-input {")
+  assert.ok(baseInputIndex >= 0, "base SIM input rule exists")
+  const afterBase = simSource.slice(baseInputIndex)
   assert.match(
-    simSource,
+    afterBase,
     /@media \(max-width: 700px\)\s*\{[\s\S]*\.sim-unlock-sheet\s+\.ui-input\.ui-input\.ui-input\s*\{[^}]*min-height:\s*var\(--touch-target\);/,
   )
   assert.match(
-    simSource,
+    afterBase,
     /@media \(max-width: 700px\)\s*\{[\s\S]*\.sim-unlock-sheet\s+\.device-secret-field-row\s*>\s*button\s*\{[^}]*min-height:\s*var\(--touch-target\);\s*min-width:\s*var\(--touch-target\);/,
   )
 })
