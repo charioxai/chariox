@@ -215,8 +215,10 @@ pub fn specs_naming(off: &[String]) -> Vec<RuntimeToolSpec> {
     let mut specs = specs();
     if !off.is_empty() {
         for spec in specs.iter_mut().filter(|spec| spec.name == CATALOG) {
-            spec.description
-                .push_str(&format!(" Turned off by the person: {}.", off.join("; ")));
+            spec.description.push_str(&format!(
+                " Turned off by the person: {}. They can turn it on in Settings > Apps.",
+                off.join("; ")
+            ));
         }
     }
     specs
@@ -242,14 +244,20 @@ impl KernelRuntimeState {
             return Vec::new();
         };
         let Some(agent) = self.app_agent_for_provider_run(run).ok().filter(|agent| {
-            agent
-                .extension_grants()
-                .iter()
-                .any(|grant| grant.kind == ExtensionKind::App)
+            self.assistant_uses_person_apps(agent)
+                || agent
+                    .extension_grants()
+                    .iter()
+                    .any(|grant| grant.kind == ExtensionKind::App)
         }) else {
             return Vec::new();
         };
-        specs_naming(&self.app_control().turned_off_for(&agent))
+        let include_installed = self.assistant_uses_person_apps(&agent);
+        specs_naming(
+            &self
+                .app_control()
+                .turned_off_for_agent(&agent, include_installed),
+        )
     }
 
     pub async fn try_app_view_tool(
@@ -342,7 +350,11 @@ impl KernelRuntimeState {
     /// be read is listed with the reason instead of failing the others.
     pub async fn view_catalog(&self, agent: &crate::agent::AgentInstance) -> Value {
         let mut views = Vec::new();
-        for installation in agent.granted_extension_names(ExtensionKind::App) {
+        let include_installed = self.assistant_uses_person_apps(agent);
+        for installation in self
+            .app_control()
+            .accessible_installations(agent, include_installed)
+        {
             let entry = match self.catalog_entry(agent, &installation).await {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -415,11 +427,10 @@ impl KernelRuntimeState {
         )
     }
 
-    /// Row 1176: whether `agent` uses the App `installation`: its own App grant, or, for an
-    /// assistant, the person's App permissions (it acts as the person).
+    /// Row 1176 / Row 3147: whether `agent` uses the App `installation`: its own App grant, or,
+    /// for an eligible local Assistant acting directly for the person, the person's installed Apps.
     pub fn uses_app(&self, agent: &crate::agent::AgentInstance, installation: &str) -> bool {
-        agent.has_extension_grant(ExtensionKind::App, installation)
-            || self.owned.is_assistant_agent(agent)
+        self.agent_can_use_app(agent, installation)
     }
 
     /// Row 1176: an assistant calls an action in the person's open App view `view_id` (from
@@ -598,7 +609,7 @@ impl KernelRuntimeState {
         if let Some(context) = self.bound_user_view(agent, requested).await? {
             return Ok(context);
         }
-        if !agent.has_extension_grant(ExtensionKind::App, requested) {
+        if !self.uses_app(agent, requested) {
             return Err(failure(
                 "unknown_view",
                 "no such view is available in this Room; list them with chariox.app_view_catalog",
@@ -652,9 +663,9 @@ impl KernelRuntimeState {
                         "The App view binding changed; reopen it before using App actions",
                     ));
                 }
-                // An assistant holds no App grant: it acts in the person's view with the person's
-                // App permissions, so no grant of its own is retained (row 1176).
-                let assistant = self.owned.is_assistant_agent(agent);
+                // An eligible local assistant holds no App grant: it acts in the person's view with
+                // the person's App permissions, so no grant of its own is retained (rows 1176, 3147).
+                let assistant = self.assistant_uses_person_apps(agent);
                 let authority = AppViewAuthority::new(
                     self.owned.agent_store.clone(),
                     (!assistant).then_some(agent),

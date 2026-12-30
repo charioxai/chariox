@@ -690,8 +690,27 @@ async fn handle_json_rpc_value_with_handover(
                             .await
                             .map(tool_loading::without_alias_twins)?,
                     );
+                    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+                    let switched_off = {
+                        let state = router.runtime_state().clone();
+                        let token = auth_token.to_owned();
+                        tokio::task::spawn_blocking(move || {
+                            state.switched_off_app_notes_for_auth_token(&token)
+                        })
+                        .await
+                        .unwrap_or_default()
+                    };
                     match lean.handle(auth_token, &effective_arguments, &catalog) {
-                        Ok(lean_tools::LeanFindAction::Response(payload)) => {
+                        Ok(lean_tools::LeanFindAction::Response(mut payload)) => {
+                            #[cfg(any(
+                                target_os = "macos",
+                                all(target_os = "linux", target_env = "gnu")
+                            ))]
+                            attach_switched_off_find_notes(
+                                &mut payload,
+                                &effective_arguments,
+                                &switched_off,
+                            );
                             Some(Ok(crate::transport::runtime_tools::RuntimeToolResult {
                                 ok: true,
                                 payload,
@@ -706,6 +725,15 @@ async fn handle_json_rpc_value_with_handover(
                             None
                         }
                         Err((code, message)) => {
+                            #[cfg(any(
+                                target_os = "macos",
+                                all(target_os = "linux", target_env = "gnu")
+                            ))]
+                            if let Some(off_message) =
+                                switched_off_call_note(&effective_arguments, &switched_off)
+                            {
+                                return Ok(json_rpc_error_response(id, code, &off_message));
+                            }
                             return Ok(json_rpc_error_response(id, code, &message));
                         }
                     }
@@ -878,6 +906,90 @@ fn json_response(status: StatusCode, value: Value) -> Response<HttpBody> {
         .header(CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(body)).boxed_unsync())
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).boxed_unsync()))
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+fn attach_switched_off_find_notes(
+    payload: &mut Value,
+    arguments: &Value,
+    notes: &[crate::runtime::app_control::SwitchedOffAppNote],
+) {
+    if notes.is_empty() {
+        return;
+    }
+    let query_words: Vec<String> = arguments["query"]
+        .as_str()
+        .unwrap_or_default()
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.len() > 1)
+        .map(str::to_owned)
+        .collect();
+    let names: Vec<String> = arguments["names"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|name| name.to_lowercase())
+        .collect();
+    let matched: Vec<&str> = notes
+        .iter()
+        .filter(|note| {
+            if query_words.is_empty() && names.is_empty() {
+                return true;
+            }
+            let haystack = format!(
+                "{} {} {} {}",
+                note.installation_id,
+                note.app_name,
+                note.group_name.as_deref().unwrap_or_default(),
+                note.tool_names
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+            .to_lowercase();
+            query_words.iter().any(|word| haystack.contains(word))
+                || names.iter().any(|name| {
+                    note.tool_names.iter().any(|tool| {
+                        let lower = tool.to_lowercase();
+                        lower == *name || lower.replace('.', "_") == *name
+                    })
+                })
+        })
+        .map(|note| note.message.as_str())
+        .collect();
+    if !matched.is_empty() {
+        payload["turned_off"] = serde_json::json!(matched);
+    }
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+fn switched_off_call_note(
+    arguments: &Value,
+    notes: &[crate::runtime::app_control::SwitchedOffAppNote],
+) -> Option<String> {
+    let raw_name = arguments
+        .get("call")
+        .and_then(|call| call.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())?;
+    let bare = raw_name
+        .strip_prefix(antigravity_names::SERVER_PREFIX)
+        .or_else(|| raw_name.strip_prefix("mcp__chariox__"))
+        .unwrap_or(raw_name)
+        .to_lowercase();
+    notes.iter().find_map(|note| {
+        note.tool_names
+            .iter()
+            .any(|tool| {
+                let lower = tool.to_lowercase();
+                lower == bare || lower.replace('.', "_") == bare
+            })
+            .then(|| note.message.clone())
+    })
 }
 
 fn json_rpc_error_response(id: Option<Value>, code: i64, message: &str) -> Response<HttpBody> {

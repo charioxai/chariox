@@ -347,6 +347,7 @@ impl AppWorkerPublisher {
             dormant.remove(&key);
         }
         self.workers.started(&key);
+        let _ = crate::boundary_stores::mcp_catalog_changes().send(());
         self.event_pump.wake();
         Ok(())
     }

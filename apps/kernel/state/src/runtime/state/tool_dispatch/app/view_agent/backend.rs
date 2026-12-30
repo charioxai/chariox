@@ -108,7 +108,7 @@ impl KernelRuntimeState {
         )>,
         ViewError,
     > {
-        if !agent.has_extension_grant(ExtensionKind::App, installation) {
+        if !self.uses_app(agent, installation) {
             return Ok(None);
         }
         let store = self.owned.durable_state_store.clone();
@@ -127,9 +127,12 @@ impl KernelRuntimeState {
             }
             _ => return Ok(None),
         };
+        // An eligible local assistant holds no App grant: it acts with the person's installed Apps,
+        // so no explicit grant is retained (row 3147).
+        let assistant = self.assistant_uses_person_apps(agent);
         let authority = AppViewAuthority::new(
             self.owned.agent_store.clone(),
-            Some(agent),
+            (!assistant).then_some(agent),
             installation,
             None,
             Some(self.app_binding_epoch(agent.id(), installation)),

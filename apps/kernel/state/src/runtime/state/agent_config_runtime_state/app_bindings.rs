@@ -402,7 +402,7 @@ impl KernelRuntimeState {
             .forget_installation(owner, installation);
         for agent in self.owned.agent_store.list_agents() {
             if !self.acts_for_owner(agent.session_id(), owner, agent.owner_user_id())
-                || !agent.has_extension_grant(ExtensionKind::App, installation)
+                || !self.agent_can_use_app(&agent, installation)
             {
                 continue;
             }
@@ -425,6 +425,7 @@ impl KernelRuntimeState {
                 tracing::debug!(%error, "uninstalled App catalog refresh failed");
             }
         }
+        let _ = crate::boundary_stores::mcp_catalog_changes().send(());
     }
 
     pub async fn revoke_agent_app(

@@ -44,7 +44,12 @@ impl KernelRuntimeState {
             .app_tools_for_agent(&agent, occupied, permit)?
             .into_iter()
             .map(|tool| {
-                granted_names.insert(tool.tool_name.clone());
+                // Only explicitly granted Apps enter the upfront granted set. An assistant's
+                // implicit access to the person's installed Apps stays lazy behind
+                // `chariox.tools.find` so upfront context budgets stay unchanged (row 3147).
+                if agent.has_extension_grant(ExtensionKind::App, &tool.name) {
+                    granted_names.insert(tool.tool_name.clone());
+                }
                 RuntimeToolSpec {
                     name: tool.tool_name,
                     description: tool.description,
@@ -77,9 +82,10 @@ impl KernelRuntimeState {
             return;
         };
         let control = self.app_control().clone();
+        let include_installed = self.assistant_uses_person_apps(&agent);
         // Listed without any App: one that cannot start yet is refreshed
         // when it starts.
-        control.note_listing(&agent, &BTreeSet::new());
+        control.note_listing_with_installed(&agent, &BTreeSet::new(), include_installed);
         if !control.begin_catalog_refresh(agent.id()) {
             return;
         }
@@ -96,8 +102,13 @@ impl KernelRuntimeState {
                             .agent_store
                             .get_agent(&agent)
                             .is_ok_and(|agent| {
-                                control.seed_bound_dormant(&agent);
-                                control.has_active_apps_for_agent(&agent)
+                                let include_installed = state.assistant_uses_person_apps(&agent);
+                                control
+                                    .seed_bound_dormant_with_installed(&agent, include_installed);
+                                control.has_active_apps_for_agent_with_installed(
+                                    &agent,
+                                    include_installed,
+                                )
                             })
                     })
                     .await
@@ -115,6 +126,82 @@ impl KernelRuntimeState {
         });
     }
 
+    /// Row 3147: the single kernel guard deciding whether `agent` is the person's own local
+    /// Assistant acting directly for the person — never a visitor, never on or designated for a
+    /// phone call, never in a shared/collaborator Room, never in a guest-written turn, never a
+    /// sub-agent, and never running on another machine — so it uses this machine's installed Apps
+    /// without a Room-agent grant.
+    pub fn assistant_uses_person_apps(&self, agent: &crate::agent::AgentInstance) -> bool {
+        if !self.owned.is_assistant_agent(agent)
+            || !self.acts_for_kernel_owner(agent.owner_user_id())
+            || agent.answers_visitor()
+            || agent.remote_execution().is_some()
+            || self.slice_kernel_id().is_some()
+            || self.is_call_agent(agent.session_id(), agent.id())
+            || self
+                .owned
+                .calls
+                .agent_call_of(agent.session_id(), agent.id())
+                .is_some()
+        {
+            return false;
+        }
+        let Ok(session) = self.owned.session_store.get_session(agent.session_id()) else {
+            return false;
+        };
+        if session
+            .members()
+            .iter()
+            .any(|member| member.user_id() != agent.owner_user_id())
+        {
+            return false;
+        }
+        !self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent.id())
+            .is_some_and(|prompt| prompt.a_guest_wrote())
+    }
+
+    pub fn agent_can_use_app(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        installation: &str,
+    ) -> bool {
+        agent.has_extension_grant(ExtensionKind::App, installation)
+            || self.assistant_uses_person_apps(agent)
+    }
+
+    pub fn switched_off_app_notes_for_auth_token(
+        &self,
+        auth_token: &str,
+    ) -> Vec<crate::runtime::app_control::SwitchedOffAppNote> {
+        if self.token_belongs_to_a_visitors_agent(auth_token) {
+            return Vec::new();
+        }
+        let runs = self
+            .owned
+            .provider_store
+            .get_runs_by_runtime_mcp_auth_token(auth_token);
+        let [run] = runs.as_slice() else {
+            return Vec::new();
+        };
+        let Ok(agent) = self.app_agent_for_provider_run(run) else {
+            return Vec::new();
+        };
+        let include_installed = self.assistant_uses_person_apps(&agent);
+        if !include_installed
+            && !agent
+                .extension_grants()
+                .iter()
+                .any(|grant| grant.kind == ExtensionKind::App)
+        {
+            return Vec::new();
+        }
+        self.app_control()
+            .switched_off_notes(&agent, include_installed)
+    }
+
     /// Whether the run's agent has a running or dormant bound App.
     pub fn has_active_apps_for_auth_token(&self, auth_token: &str) -> bool {
         let runs = self
@@ -124,8 +211,11 @@ impl KernelRuntimeState {
         let [run] = runs.as_slice() else {
             return false;
         };
-        self.app_agent_for_provider_run(run)
-            .is_ok_and(|agent| self.app_control().has_active_apps_for_agent(&agent))
+        self.app_agent_for_provider_run(run).is_ok_and(|agent| {
+            let include_installed = self.assistant_uses_person_apps(&agent);
+            self.app_control()
+                .has_active_apps_for_agent_with_installed(&agent, include_installed)
+        })
     }
 
     /// A cheap snapshot only decides whether current App trust needs a bounded
@@ -142,6 +232,7 @@ impl KernelRuntimeState {
             self.app_control()
                 .dev_push()
                 .room_available(agent.owner_user_id(), agent.session_id())
+                || self.assistant_uses_person_apps(&agent)
                 || agent
                     .extension_grants()
                     .iter()
@@ -157,13 +248,19 @@ impl KernelRuntimeState {
         permit: Option<&tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<Vec<RemoteExtensionTool>, DaemonError> {
         let occupied = occupied_names(occupied);
+        let include_installed = self.assistant_uses_person_apps(agent);
         match permit {
             Some(permit) => self
                 .app_control()
-                .app_extension_listing_admitted(agent, &occupied, permit),
+                .app_extension_listing_admitted_with_installed(
+                    agent,
+                    &occupied,
+                    permit,
+                    include_installed,
+                ),
             None => self
                 .app_control()
-                .app_extension_tools_for_agent(agent, &occupied),
+                .app_extension_tools_for_agent_with_installed(agent, &occupied, include_installed),
         }
         .map_err(app_error)
     }
@@ -235,11 +332,17 @@ impl KernelRuntimeState {
         let name = tool_name.to_owned();
         let (agent, tool, published_elsewhere) = tokio::task::spawn_blocking(move || {
             let agent = state.app_agent_for_provider_run(&run)?;
+            let include_installed = state.assistant_uses_person_apps(&agent);
             let (base, _) = state.runtime_tool_catalog_without_apps_for_auth_token(&auth_token);
             let published_elsewhere = base.iter().any(|tool| tool.name == name);
             let tool = state
                 .app_control()
-                .app_extension_tools_for_agent_admitted(&agent, &occupied_names(&base), &permit)
+                .app_extension_tools_for_agent_admitted_with_installed(
+                    &agent,
+                    &occupied_names(&base),
+                    &permit,
+                    include_installed,
+                )
                 .map_err(app_error)?
                 .into_iter()
                 .find(|tool| tool.tool_name == name);
@@ -271,15 +374,17 @@ impl KernelRuntimeState {
             .map(Some)
     }
 
-    /// Whether `tool_name` names a tool of one of the agent's bound Apps whose
+    /// Whether `tool_name` names a tool of one of the agent's accessible Apps whose
     /// approved update is in progress.
     pub async fn app_tool_updating(
         &self,
         agent: &crate::agent::AgentInstance,
         tool_name: &str,
     ) -> bool {
-        let Some(installation) = agent
-            .granted_extension_names(ExtensionKind::App)
+        let include_installed = self.assistant_uses_person_apps(agent);
+        let Some(installation) = self
+            .app_control()
+            .accessible_installations(agent, include_installed)
             .into_iter()
             .find(|installation| {
                 chariox_app_runtime::app_catalog::is_installation_tool_name(tool_name, installation)
@@ -291,15 +396,17 @@ impl KernelRuntimeState {
             .await
     }
 
-    /// Whether `tool_name` names a tool of one of the agent's bound Apps whose
+    /// Whether `tool_name` names a tool of one of the agent's accessible Apps whose
     /// active release uses an older App contract that requires an update.
     pub async fn app_tool_needs_update(
         &self,
         agent: &crate::agent::AgentInstance,
         tool_name: &str,
     ) -> bool {
-        let Some(installation) = agent
-            .granted_extension_names(ExtensionKind::App)
+        let include_installed = self.assistant_uses_person_apps(agent);
+        let Some(installation) = self
+            .app_control()
+            .accessible_installations(agent, include_installed)
             .into_iter()
             .find(|installation| {
                 chariox_app_runtime::app_catalog::is_installation_tool_name(tool_name, installation)

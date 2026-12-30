@@ -1,0 +1,684 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Row 3147: an Assistant uses the person's installed Apps on its own machine without a grant,
+//! question, switch, or upfront budget growth, while visitors, phone-call agents, shared Rooms,
+//! guest-written turns, sub-agents, and remote-machine assistants get nothing more than today.
+
+use super::*;
+use crate::durable_state::app_agent_rules::{AgentRuleCommand, AgentSwitch};
+use crate::extension::ExtensionKind;
+use crate::runtime::app_operation_budget::AppOperationBudget;
+use crate::session::{CollaborationLevel, PromptWriter, SessionAssistant};
+
+const OWNER: &str = "alice";
+
+struct AssistantAppRig {
+    runtime: tokio::runtime::Runtime,
+    _scratch: Scratch,
+    router: CommandRouter,
+    app_state: Arc<Mutex<DaemonApp>>,
+    store: crate::durable_state::DurableKernelStateStore,
+    owner: Option<crate::runtime::app_worker::AppWorkerOwner>,
+    _control: tokio::sync::mpsc::Receiver<chariox_app_runtime::worker_peer::ControlEvent>,
+    _fixture: Fixture,
+    _observed: chariox_app_runtime::worker_process::test_fixture::Observation,
+    tool_name: String,
+    session_id: String,
+    assistant_id: String,
+    assistant_token: String,
+    assistant_run_id: String,
+}
+
+impl Drop for AssistantAppRig {
+    fn drop(&mut self) {
+        self.shutdown_worker();
+    }
+}
+
+impl AssistantAppRig {
+    fn shutdown_worker(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            owner.shutdown_blocking();
+        }
+    }
+    fn new() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "chariox-r3147-assistant-apps-{:016x}",
+            rand::random::<u64>()
+        )));
+        std::fs::create_dir(&scratch.0).unwrap();
+        let (router, app_state, store, catalog, session_id, assistant_id, assistant_token, run_id) = {
+            let _entered = runtime.enter();
+            let root = scratch.0.canonicalize().unwrap();
+            let mut config = DaemonConfig::for_tests();
+            config.signed_out_owner_user_id = Some(OWNER.into());
+            config.user_config.state.path = Some(root.join("state.db").to_string_lossy().into());
+            let mut app = DaemonApp::bootstrap(config).unwrap();
+            let store = app.durable_state_store();
+            let catalog = crate::durable_state::app_state::fixture_tool_catalog(&store);
+            let mut session_req =
+                CreateSessionRequest::new(root.to_string_lossy(), root.to_string_lossy())
+                    .with_hidden(true)
+                    .with_owner_user_id(OWNER);
+            session_req.assistant = Some(SessionAssistant::new("Assistant".into()));
+            let session = app.sessions_mut().create_session(session_req).unwrap();
+            let assistant = crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(
+                    CreateAgentRequest::new(session.id(), "dev-stub")
+                        .with_owner_user_id(OWNER)
+                        .with_permission_level_override(
+                            crate::provider::AgentPermissionLevel::Yolo,
+                        ),
+                )
+                .unwrap();
+            let run = launch_test_provider(
+                &mut app,
+                session.id(),
+                assistant.id(),
+                "dev-stub",
+                "dev-stub",
+                "assistant-app-test",
+            );
+            let attachment = crate::app::KernelSessionService::new(&mut app)
+                .attach(crate::attachment::AttachRequest::new(
+                    session.id(),
+                    "owner-client",
+                    crate::attachment::ClientCapabilityLevel::FullTerminal,
+                ))
+                .unwrap();
+            let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+                .submit_prompt(
+                    session.id(),
+                    attachment.id(),
+                    Some(assistant.id()),
+                    "check installed apps",
+                    Vec::new(),
+                )
+                .unwrap()
+            else {
+                panic!("assistant turn should start");
+            };
+            app.mark_active_prompt_delivery(
+                session.id(),
+                assistant.id(),
+                prompt.id(),
+                crate::session::DurablePromptDeliveryPhase::Delivered,
+                Some(run.id().to_owned()),
+                None,
+            )
+            .unwrap();
+            let token = run.runtime_mcp_auth_token().unwrap().to_owned();
+            let run_id = run.id().to_owned();
+            let session_id = session.id().to_owned();
+            let assistant_id = assistant.id().to_owned();
+            let app_state = Arc::new(Mutex::new(app));
+            let router = CommandRouter::with_interactive_capacity(app_state.clone(), 4);
+            (
+                router,
+                app_state,
+                store,
+                catalog,
+                session_id,
+                assistant_id,
+                token,
+                run_id,
+            )
+        };
+        let tool_name = catalog.app_catalog().tools().next().unwrap().name.clone();
+        let fixture = Fixture::compile().unwrap();
+        let (bytes, publisher) = crate::durable_state::app_state::fixture_tool_package();
+        let package = verify(
+            &bytes,
+            &VerificationPolicy::new(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION, vec![publisher]),
+        )
+        .unwrap();
+        chariox_app_runtime::release_store::ReleaseStore::open_or_create(store.path())
+            .unwrap()
+            .stage(
+                &package,
+                &bytes,
+                chariox_app_runtime::release_store::StageBudget {
+                    max_stage_bytes: 1024 * 1024,
+                    reserved_bytes: 1024 * 1024,
+                    host_reserve_bytes: 1024 * 1024,
+                },
+            )
+            .unwrap();
+        let (process, observed) = fixture.spawn_blocking(Mode::ToolEcho, &package).unwrap();
+        let (starting, control) = crate::runtime::app_worker::AppWorkerOwner::start_blocking(
+            process,
+            &package,
+            catalog,
+            Arc::new(RejectBroker),
+            PeerLimits::default(),
+            runtime.handle().clone(),
+        )
+        .unwrap();
+        let mut registered = starting
+            .await_registered_blocking(std::time::Duration::from_secs(3))
+            .unwrap();
+        let proof = store
+            .confirm_app_activation(
+                OWNER,
+                registered.catalog().clone(),
+                registered.take_activation_budget().unwrap(),
+            )
+            .unwrap();
+        let (owner, handle) = registered.activate_blocking(proof).unwrap();
+        router
+            .runtime_state
+            .app_control()
+            .publish_app_worker(OWNER, handle)
+            .unwrap();
+        Self {
+            runtime,
+            _scratch: scratch,
+            router,
+            app_state,
+            store,
+            owner: Some(owner),
+            _control: control,
+            _fixture: fixture,
+            _observed: observed,
+            tool_name,
+            session_id,
+            assistant_id,
+            assistant_token,
+            assistant_run_id: run_id,
+        }
+    }
+
+    fn assistant_agent(&self) -> crate::agent::AgentInstance {
+        self.router
+            .runtime_state
+            .owned
+            .agent_store
+            .get_agent(&self.assistant_id)
+            .unwrap()
+    }
+
+    fn assert_no_implicit_app_access(
+        &self,
+        label: &str,
+        agent: &crate::agent::AgentInstance,
+        token: &str,
+    ) {
+        assert!(
+            !self.router.runtime_state.uses_app(agent, "installed"),
+            "{label}: uses_app must be false without an explicit App grant"
+        );
+        let (specs, granted) = self
+            .runtime
+            .block_on(
+                self.router
+                    .runtime_tool_catalog_for_auth_token_async(token.to_owned()),
+            )
+            .unwrap();
+        assert!(
+            !specs.iter().any(|spec| spec.name == self.tool_name),
+            "{label}: installed App tool must not appear in catalog"
+        );
+        assert!(
+            !specs
+                .iter()
+                .any(|spec| spec.name
+                    == crate::runtime::state::tool_dispatch::app::view_agent::CATALOG),
+            "{label}: app_view_catalog must not appear without explicit App grant"
+        );
+        assert!(
+            !granted.contains(&self.tool_name),
+            "{label}: installed App tool must not be in granted set"
+        );
+        let call = self
+            .runtime
+            .block_on(self.router.dispatch_authenticated_runtime_tool_call(
+                token,
+                &self.tool_name,
+                serde_json::json!({"text": "blocked"}),
+            ));
+        assert!(
+            call.is_err(),
+            "{label}: direct App tool call must be refused"
+        );
+    }
+}
+
+/// Condition 3 + Addition 1 + Condition 6: visitors, designated/in-call phone agents, shared
+/// collaborator Rooms, guest-written turns, sub-agents started by an assistant, and an assistant
+/// running on another machine must get nothing more than today.
+#[test]
+fn row_3147_guards_block_visitor_call_collaborator_guest_turn_subagent_and_remote_assistant() {
+    // 1. Visitor agent (even as the single root of an assistant Room) gets nothing.
+    {
+        let rig = AssistantAppRig::new();
+        let (visitor, visitor_token) = {
+            let _entered = rig.runtime.enter();
+            let mut app = rig.runtime.block_on(rig.app_state.lock());
+            let mut visitor_room_req = CreateSessionRequest::new(
+                rig._scratch.0.to_string_lossy(),
+                rig._scratch.0.to_string_lossy(),
+            )
+            .with_hidden(true)
+            .with_owner_user_id(OWNER);
+            visitor_room_req.assistant = Some(SessionAssistant::new("VisitorAssistant".into()));
+            let visitor_room = app.sessions_mut().create_session(visitor_room_req).unwrap();
+            let mut req = CreateAgentRequest::new(visitor_room.id(), "dev-stub")
+                .with_owner_user_id(OWNER)
+                .with_permission_level_override(crate::provider::AgentPermissionLevel::Yolo);
+            req.answers_visitor = true;
+            let visitor = crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(req)
+                .unwrap();
+            let run = launch_test_provider(
+                &mut app,
+                visitor_room.id(),
+                visitor.id(),
+                "dev-stub",
+                "dev-stub",
+                "assistant-visitor",
+            );
+            (visitor, run.runtime_mcp_auth_token().unwrap().to_owned())
+        };
+        rig.assert_no_implicit_app_access("visitor assistant", &visitor, &visitor_token);
+    }
+
+    // 2. Designated phone-call agent gets nothing more than today.
+    {
+        let rig = AssistantAppRig::new();
+        let policy = crate::calls::CallPolicy {
+            call_agent: Some(crate::calls::CallAgentChoice {
+                provider: "dev-stub".into(),
+                model: "default".into(),
+                account_id: None,
+                system_prompt_additions: None,
+            }),
+            ..crate::calls::CallPolicy::default()
+        };
+        rig.router
+            .runtime_state
+            .owned
+            .calls
+            .update_policy_and_call_agent(
+                policy,
+                Some(crate::calls::CallAgentRef {
+                    session_id: rig.session_id.clone(),
+                    agent_id: rig.assistant_id.clone(),
+                }),
+            )
+            .unwrap();
+        let call_assistant = rig.assistant_agent();
+        rig.assert_no_implicit_app_access(
+            "designated call agent",
+            &call_assistant,
+            &rig.assistant_token,
+        );
+    }
+
+    // 3. Assistant Room with another person (collaborator) gets nothing more than today.
+    {
+        let rig = AssistantAppRig::new();
+        {
+            let app = rig.runtime.block_on(rig.app_state.lock());
+            let mut session = app.sessions().get_session(&rig.session_id).unwrap();
+            session.add_member("bob", Some(OWNER.into()), CollaborationLevel::Full);
+            app.sessions_mut().restore_session(session.clone());
+            app.session_state_projection_store().update(session);
+        }
+        let shared_assistant = rig.assistant_agent();
+        rig.assert_no_implicit_app_access(
+            "collaborator room assistant",
+            &shared_assistant,
+            &rig.assistant_token,
+        );
+    }
+
+    // 4. Turn where a guest wrote gets nothing more than today.
+    {
+        let rig = AssistantAppRig::new();
+        rig.router
+            .runtime_state
+            .note_someone_writes(
+                &rig.session_id,
+                &rig.assistant_id,
+                Ok((PromptWriter::Guest, None)),
+            )
+            .unwrap();
+        let guest_turn_assistant = rig.assistant_agent();
+        rig.assert_no_implicit_app_access(
+            "guest-written turn assistant",
+            &guest_turn_assistant,
+            &rig.assistant_token,
+        );
+    }
+
+    // 5. Sub-agent started by an assistant keeps Room-agent explicit-grant rules (Condition 6).
+    {
+        let rig = AssistantAppRig::new();
+        let (child, child_token) = {
+            let _entered = rig.runtime.enter();
+            let mut app = rig.runtime.block_on(rig.app_state.lock());
+            let parent = app.agents().get_agent(&rig.assistant_id).unwrap();
+            let child = crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(
+                    CreateAgentRequest::new(&rig.session_id, "dev-stub")
+                        .with_owner_user_id(OWNER)
+                        .with_parent(&parent),
+                )
+                .unwrap();
+            let run = launch_test_provider(
+                &mut app,
+                &rig.session_id,
+                child.id(),
+                "dev-stub",
+                "dev-stub",
+                "assistant-child",
+            );
+            (child, run.runtime_mcp_auth_token().unwrap().to_owned())
+        };
+        rig.assert_no_implicit_app_access("assistant sub-agent", &child, &child_token);
+    }
+
+    // 6. Assistant of the same person on ANOTHER machine uses only that machine's Apps,
+    // never automatically pulling home's installed Apps into its remote manifest (Addition 1).
+    {
+        let rig = AssistantAppRig::new();
+        {
+            let app = rig.runtime.block_on(rig.app_state.lock());
+            app.agents()
+                .bind_remote_execution(
+                    &rig.assistant_id,
+                    crate::agent::RemoteAgentBinding {
+                        worker_kernel_id: "other-machine-kernel".into(),
+                        worker_machine_id: "other-machine".into(),
+                        execution_lease_id: "lease-other".into(),
+                        leased_agent_id: "worker-assistant".into(),
+                        active_worker_provider_run_id: Some("worker-run".into()),
+                        relay_url: None,
+                        relay_token: None,
+                        relay_peer_protocol_version: Some(
+                            crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                        ),
+                        worker_worktree_id: None,
+                    },
+                )
+                .unwrap();
+        }
+        let remote_assistant = rig.assistant_agent();
+        assert!(
+            !rig.router
+                .runtime_state
+                .uses_app(&remote_assistant, "installed"),
+            "remote-machine assistant must not implicitly use home machine's installed Apps"
+        );
+        let manifest = rig
+            .router
+            .runtime_state
+            .remote_extension_manifest_for_agent(&remote_assistant)
+            .unwrap();
+        assert!(
+            !manifest
+                .tools
+                .iter()
+                .any(|tool| tool.kind == ExtensionKind::App),
+            "remote-machine assistant manifest must contain zero automatic home App tools"
+        );
+    }
+}
+
+/// Conditions 1, 2, 4, 5 + Addition 2: a local Assistant uses the person's installed Apps without
+/// an explicit grant, keeps upfront granted_names lean, honors switched-off actions and stopped
+/// Apps with plain Settings > Apps guidance, and follows live uninstall during the same run.
+#[test]
+fn row_3147_assistant_uses_installed_apps_without_grant_keeps_upfront_lean_honors_off_and_follows_remove(
+) {
+    let mut rig = AssistantAppRig::new();
+    let assistant = rig.assistant_agent();
+    assert!(
+        assistant.extension_grants().is_empty(),
+        "assistant starts with zero explicit App grants"
+    );
+
+    // 1. Catalog exposes the installed App's tool and view tools WITHOUT inflating upfront granted_names.
+    let (specs, granted) = rig
+        .runtime
+        .block_on(
+            rig.router
+                .runtime_tool_catalog_for_auth_token_async(rig.assistant_token.clone()),
+        )
+        .unwrap();
+    assert!(
+        specs.iter().any(|spec| spec.name == rig.tool_name),
+        "assistant full catalog must expose installed App tools without explicit grant"
+    );
+    assert!(
+        specs
+            .iter()
+            .any(|spec| spec.name == crate::runtime::state::tool_dispatch::app::view_agent::CATALOG),
+        "assistant full catalog must expose app_view_catalog without explicit grant"
+    );
+    assert!(
+        !granted.contains(&rig.tool_name),
+        "implicit installed App tools must stay lazy (not in upfront granted_names)"
+    );
+
+    // 2. Direct invocation runs immediately with zero question and zero request_extension.
+    let echoed = rig
+        .runtime
+        .block_on(rig.router.dispatch_authenticated_runtime_tool_call(
+            &rig.assistant_token,
+            &rig.tool_name,
+            serde_json::json!({"text": "hello-mail"}),
+        ))
+        .expect("assistant must invoke installed App tool without explicit grant");
+    assert!(echoed.ok);
+    assert_eq!(echoed.payload, serde_json::json!({"ok": true}));
+
+    // 2b. app_view_catalog includes the installed App via the same single installation list.
+    let view_catalog = rig
+        .runtime
+        .block_on(rig.router.dispatch_authenticated_runtime_tool_call(
+            &rig.assistant_token,
+            crate::runtime::state::tool_dispatch::app::view_agent::CATALOG,
+            serde_json::json!({}),
+        ))
+        .expect("assistant must read app_view_catalog without explicit grant");
+    assert!(view_catalog.ok);
+    assert!(
+        view_catalog.payload["views"]
+            .as_array()
+            .is_some_and(|views| views.iter().any(|entry| entry["app"] == "installed")),
+        "app_view_catalog must list installed App: {}",
+        view_catalog.payload
+    );
+
+    // 3. list_extensions(kind: "app") reports the installed App as ready/granted.
+    let session = rig
+        .router
+        .runtime_state
+        .owned
+        .session_store
+        .get_session(&rig.session_id)
+        .unwrap();
+    let listed = rig
+        .router
+        .runtime_state
+        .handle_list_extensions_runtime_tool(
+            &session,
+            &assistant,
+            serde_json::json!({"kind": "app"}),
+        )
+        .unwrap();
+    let app_entry = listed.payload["extensions"]["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "installed")
+        .expect("installed App listed");
+    assert_eq!(app_entry["granted"], true);
+    assert_eq!(app_entry["tools_available"], true);
+    assert_eq!(app_entry["ready_state"], "ready");
+
+    // 4. Addition 2: turning off an action group removes its tool, refuses direct call, and names Settings > Apps.
+    rig.store
+        .app_agent_rule_command(
+            OWNER,
+            "installed",
+            AgentRuleCommand::SetSwitch {
+                group: "everything".into(),
+                value: AgentSwitch::Off,
+            },
+        )
+        .unwrap();
+    let (specs_off, _) = rig
+        .runtime
+        .block_on(
+            rig.router
+                .runtime_tool_catalog_for_auth_token_async(rig.assistant_token.clone()),
+        )
+        .unwrap();
+    assert!(
+        !specs_off.iter().any(|spec| spec.name == rig.tool_name),
+        "turned-off App action must disappear from assistant catalog"
+    );
+    let refused_off = rig
+        .runtime
+        .block_on(rig.router.dispatch_authenticated_runtime_tool_call(
+            &rig.assistant_token,
+            &rig.tool_name,
+            serde_json::json!({"text": "should-not-run"}),
+        ))
+        .expect_err("turned-off App action must stay refused");
+    assert!(
+        refused_off.to_string().contains("TURNED_OFF"),
+        "expected TURNED_OFF refusal, got: {refused_off}"
+    );
+    let listed_off = rig
+        .router
+        .runtime_state
+        .handle_list_extensions_runtime_tool(
+            &session,
+            &assistant,
+            serde_json::json!({"kind": "app"}),
+        )
+        .unwrap();
+    let app_off = listed_off.payload["extensions"]["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "installed")
+        .unwrap();
+    let turned_off_notes = app_off["turned_off"]
+        .as_array()
+        .expect("list_extensions must report turned_off notes");
+    assert!(
+        turned_off_notes
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .any(|note| note.contains("Settings > Apps")),
+        "turned-off note must tell where to switch it on: {turned_off_notes:?}"
+    );
+
+    // Restore Allow, then shut down the worker and test entire App switched off (UserStopped).
+    rig.store
+        .app_agent_rule_command(
+            OWNER,
+            "installed",
+            AgentRuleCommand::SetSwitch {
+                group: "everything".into(),
+                value: AgentSwitch::Allow,
+            },
+        )
+        .unwrap();
+    rig.shutdown_worker();
+    rig.store
+        .stop_app_worker_intent(
+            OWNER,
+            "installed",
+            AppOperationBudget::from_supervisor(|| false),
+        )
+        .unwrap();
+    rig.router
+        .runtime_state
+        .app_control()
+        .forget_app_dormant(OWNER, "installed");
+    let listed_stopped = rig
+        .router
+        .runtime_state
+        .handle_list_extensions_runtime_tool(
+            &session,
+            &assistant,
+            serde_json::json!({"kind": "app"}),
+        )
+        .unwrap();
+    let app_stopped = listed_stopped.payload["extensions"]["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "installed")
+        .unwrap();
+    assert_eq!(app_stopped["ready_state"], "stopped");
+    assert!(
+        app_stopped["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("Settings > Apps")),
+        "stopped App must explain where to turn it on: {app_stopped}"
+    );
+    let stopped_notes = rig
+        .router
+        .runtime_state
+        .switched_off_app_notes_for_auth_token(&rig.assistant_token);
+    assert!(
+        stopped_notes
+            .iter()
+            .any(|note| note.message.contains("Settings > Apps") && note.group_name.is_none()),
+        "switched_off_app_notes_for_auth_token must report stopped App with Settings > Apps: {stopped_notes:?}"
+    );
+
+    // 5. Condition 5: uninstalling the App during the running conversation removes its tools and refuses calls.
+    let current = rig.store.get_app_installation(OWNER, "installed").unwrap();
+    rig.store
+        .mutate_app_installation(
+            OWNER,
+            crate::durable_state::apps::AppRegistryMutation::Uninstall {
+                installation_id: "installed".into(),
+                expected_generation: current.generation,
+                now_ms: 1,
+            },
+        )
+        .unwrap();
+    rig.runtime.block_on(
+        rig.router
+            .runtime_state
+            .refresh_uninstalled_app_bindings(OWNER, "installed"),
+    );
+    let (specs_removed, _) = rig
+        .runtime
+        .block_on(
+            rig.router
+                .runtime_tool_catalog_for_auth_token_async(rig.assistant_token.clone()),
+        )
+        .unwrap();
+    assert!(
+        !specs_removed.iter().any(|spec| spec.name == rig.tool_name),
+        "uninstalled App tool must disappear from running assistant catalog"
+    );
+    assert!(
+        rig.runtime
+            .block_on(rig.router.dispatch_authenticated_runtime_tool_call(
+                &rig.assistant_token,
+                &rig.tool_name,
+                serde_json::json!({"text": "after-uninstall"}),
+            ))
+            .is_err(),
+        "uninstalled App tool call must be refused"
+    );
+
+    // Keep compiler happy about run_id field used for sanity check.
+    assert!(!rig.assistant_run_id.is_empty());
+}
