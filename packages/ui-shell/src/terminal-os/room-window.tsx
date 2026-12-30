@@ -786,11 +786,12 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   }
   const viewContent = (id: string) => {
     switch (id) {
-      case "agents":
+      case "agents": {
+        const agentsViewVisible = deskActive && (viewLayout.groups.some(group => group.active === "agents") || (viewLayout.main === "agents" && !viewLayout.fullScreen))
         return (
           <section className="workspace-surface workspace-agents">
             <PaneStrip strip={strip} ready={state.phase === "ready"} agents={[...shownDisplay.map(agent => agent.id), ...pendingAgents.map(agent => agent.id)]} label="Agents" overviewAgents={overviewAgents}
-              renderPane={(id, drawn) => {
+              renderPane={(id, drawn, paneVisible) => {
                 if (isPendingSpawn(id)) return (
                   <article key={id} className={`agent-pane${id === selected ? " pane-active" : ""}`} data-room-pane={id} data-pending-agent-pane onPointerDown={() => chooseAgent(id)}>
                     <header className="agent-head"><strong className="agent-inline-pending" aria-hidden="true">reviewer</strong><span className="agent-config"><AgentDot status="idle" /></span></header>
@@ -800,17 +801,19 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
                 if (!drawn) return <article key={id} className="agent-pane" data-room-pane={id} />
                 const agent = shownDisplay.find(candidate => candidate.id === id)!
                 return (
-                  <AgentPane interactionBrowser={interactionBrowser} deskActive={deskActive} creation={creating} windowTab={steady.windowTab} key={agent.id} onHide={tab.kind === "room" ? steady.hide : undefined} navigator={navigator} kernelId={kernelId} roomId={roomId} agent={agent} mentions={mentioned} onMention={steady.reveal} decisions={decisions[agent.id] ?? NO_DECISIONS} subAgents={subAgentsOf.get(agent.id)} showPage={showPage && steady.showPage} transcript={state.transcripts[agent.id]} session={session} audit={audit[agent.id] ?? NO_AUDIT} active={agent.id === selected} canControlGoal={viewerOwnsRoom}
+                  <AgentPane interactionBrowser={interactionBrowser} deskActive={deskActive} paneVisible={agentsViewVisible && paneVisible} creation={creating} windowTab={steady.windowTab} key={agent.id} onHide={tab.kind === "room" ? steady.hide : undefined} navigator={navigator} kernelId={kernelId} roomId={roomId} agent={agent} mentions={mentioned} onMention={steady.reveal} decisions={decisions[agent.id] ?? NO_DECISIONS} subAgents={subAgentsOf.get(agent.id)} showPage={showPage && steady.showPage} transcript={state.transcripts[agent.id]} session={session} audit={audit[agent.id] ?? NO_AUDIT} active={agent.id === selected} canControlGoal={viewerOwnsRoom}
                   focused={focused && state.phase === "ready"} ready={state.phase === "ready"} onFocus={steady.focusAgent} holdDone={unseen.has(agent.id)} />
                 )
               }} />
           </section>
         )
-      case subAgentsView:
+      }
+      case subAgentsView: {
+        const subAgentsViewVisible = deskActive && (viewLayout.groups.some(group => group.active === subAgentsView) || (viewLayout.main === subAgentsView && !viewLayout.fullScreen))
         return (
           <section ref={subAgentCanvas} className="workspace-surface workspace-agents workspace-sub-agents" data-sub-agents-surface>
             <PaneStrip strip={subAgentStrip} ready={subAgentsRead} agents={subAgentPanes.map(({ agent }) => agent.id)} label="Sub-agents" overviewAgents={subAgentOverviewAgents}
-              renderPane={paneId => {
+              renderPane={(paneId, _drawn, paneVisible) => {
                 const entry = subAgentPanes.find(candidate => candidate.agent.id === paneId)
                 if (!entry) return null
                 const { row, settings, agent } = entry
@@ -822,13 +825,14 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
                 return row.roomId ? (
                   <CrossRoomSubAgentPane key={row.id} row={row as Partial<SubAgentRow> & typeof row} unreachable={agent.status === "unreachable"} active={isActive} onSelect={() => selectSubAgentOnly(row.id)} />
                 ) : (
-                  <AgentPane key={agent.id} deskActive={deskActive} windowTab={steady.windowTab} navigator={navigator} kernelId={kernelId} roomId={roomId} agent={agent} mentions={mentioned} onMention={steady.reveal}
+                  <AgentPane key={agent.id} deskActive={deskActive} paneVisible={subAgentsViewVisible && paneVisible} windowTab={steady.windowTab} navigator={navigator} kernelId={kernelId} roomId={roomId} agent={agent} mentions={mentioned} onMention={steady.reveal}
                     subAgent={{ path: subAgentPath(subAgentTrees, agent.id, nameOfAgent) ?? [{ id: agent.id, name: agent.name }], open: steady.openAncestor, settings, liveness: (row as Partial<SubAgentRow>).liveness, usageLimit: rowUsageLimit, reason: (row as Partial<SubAgentRow>).reason }} subAgents={subAgentsOf.get(agent.id)} decisions={subAgentDecisions(agent.id)} transcript={state.transcripts[agent.id]} session={session} audit={audit[agent.id] ?? NO_AUDIT}
                     active={isActive} focused={focused && state.phase === "ready" && isActive} ready={state.phase === "ready"} onFocus={steady.focusSubAgent} />
                 )
               }} />
           </section>
         )
+      }
       case "workflow":
       case "workflows":
         return <section className="workspace-surface workspace-workflow">{workflows && Workbench ? <Workbench deskActive={deskActive} key={String(tab.workflowId ?? "unselected")} controller={workflows} create={() => { void createWorkflow() }} creatingWorkflow={creatingWorkflow} navigator={navigator} kernelId={kernelId} roomId={roomId} tab={tab} room={session} actions={views} viewports={viewports} /> : null}</section>

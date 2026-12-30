@@ -37,6 +37,7 @@ import { useRoomState, type RoomState } from "./use-room-state.js"
 import { useFilteredStore } from "./use-store.js"
 import { createStore } from "@chariox/terminal-domain"
 import { usePasskeyHub } from "./passkey-context.js"
+import { useOpenQuestionCards } from "./passkey-card-on-screen.js"
 import { useCancelCreatingMachine } from "./creating-machine-context.js"
 import { MachineContributionsContext } from "./machine-contributions.js"
 import type { InteractionActions } from "./interaction-stripes.js"
@@ -186,7 +187,7 @@ const paneRoom = ({ interactions, sudoWindows, operationStatuses, setup, connect
   firstAgentId: agents[0]?.id, own: agents.find(agent => agent.id === agentId),
 })
 
-export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser, creation, floating, windowTab, navigator, kernelId, roomId, agent, mentions = [agent], onMention, decisions = [], subAgents, showPage, transcript: history, session, audit, active, focused, ready, deskActive = true, initialTranscriptParts, onHide, holdDone = false, onFocus, canControlGoal = false }: { readonly subAgent?: SubAgentView; readonly deskActive?: boolean; readonly initialTranscriptParts?: number | undefined; readonly onHide?: (agent: RoomAgent) => void; readonly holdDone?: boolean; readonly canControlGoal?: boolean; readonly creation?: import("@chariox/terminal-os-model").CreatingRoom | null; readonly mentions?: readonly Mentioned[]; readonly onMention?: (id: string) => void; readonly decisions?: readonly RoomDecision[]; readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void }; readonly showPage?: InteractionActions["showPage"]; readonly interactionBrowser?: InteractionActions["browser"]; readonly floating?: CarriedPaneView; /** The tab this pane belongs to, asked for when the agent is taken along from it. */ readonly windowTab: () => WindowTab;
+export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser, creation, floating, windowTab, navigator, kernelId, roomId, agent, mentions = [agent], onMention, decisions = [], subAgents, showPage, transcript: history, session, audit, active, focused, ready, deskActive = true, paneVisible = true, initialTranscriptParts, onHide, holdDone = false, onFocus, canControlGoal = false }: { readonly subAgent?: SubAgentView; readonly deskActive?: boolean; readonly paneVisible?: boolean; readonly initialTranscriptParts?: number | undefined; readonly onHide?: (agent: RoomAgent) => void; readonly holdDone?: boolean; readonly canControlGoal?: boolean; readonly creation?: import("@chariox/terminal-os-model").CreatingRoom | null; readonly mentions?: readonly Mentioned[]; readonly onMention?: (id: string) => void; readonly decisions?: readonly RoomDecision[]; readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void }; readonly showPage?: InteractionActions["showPage"]; readonly interactionBrowser?: InteractionActions["browser"]; readonly floating?: CarriedPaneView; /** The tab this pane belongs to, asked for when the agent is taken along from it. */ readonly windowTab: () => WindowTab;
   readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly agent: RoomAgent; readonly transcript: Transcript | undefined
   readonly session: RoomSession; readonly audit: readonly RoomBanner[]; readonly active: boolean; readonly focused: boolean; readonly ready: boolean; readonly onFocus?: (agentId: string) => void
 }) {
@@ -233,6 +234,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   const askedBy = (interaction: RoomInteraction) => interaction.agentId !== agent.id ? interaction.askerName : null
   // The kernel's own decisions for this agent (a blocked task, a login) ask like any other question, in the same stripes.
   const requests = useMemo(() => [...mine, ...decisions.map(decision => decisionAsRequest(decision, agent.id))], [mine, decisions, agent.id])
+  useOpenQuestionCards(kernelId, roomId, requests.map(item => item.id), deskActive && paneVisible)
   const sudo = useMemo(() => room.sudoWindows.filter(window => window.agentId === agent.id), [room.sudoWindows, agent.id])
   // A sub-agent's usage limit shows as an interactive stripe in its parent's pane and as a read-only card (no buttons) in its own pane;
   // a Room agent's own stop lives solely on its conversation card.

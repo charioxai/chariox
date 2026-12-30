@@ -29,7 +29,7 @@ export const PaneStrip = memo(function PaneStrip({ strip, agents, ready, renderP
   /** Whether the Room's conversations are read, so the panes out of view can be drawn ahead. */
   readonly ready: boolean
   /** Draws an agent's pane; `drawn` is false while it waits out of view for the page to be idle, and an empty frame holds its place. */
-  readonly renderPane: (agentId: string, drawn: boolean) => ReactNode
+  readonly renderPane: (agentId: string, drawn: boolean, visible: boolean) => ReactNode
   readonly label: string
   readonly overviewAgents: ReadonlyMap<string, OverviewAgent>
 }) {
@@ -87,9 +87,10 @@ export const PaneStrip = memo(function PaneStrip({ strip, agents, ready, renderP
               : hiddenBeforeMeasure
                 ? { transform: `translate(${box.x}px, ${box.y}px)`, width: box.w, height: box.h, visibility: "hidden" as const }
                 : { transform: `translate(${box.x}px, ${box.y}px)`, width: box.w, height: box.h }
+          const paneVisible = Boolean(box) && !off && !hiddenBeforeMeasure && !overview
           return (
             <div key={strip.paneKey(id)} className="strip-pane" data-strip-pane={id} style={paneStyle} data-out-of-view={off || undefined} inert={off && !compact || undefined} aria-hidden={off || undefined}>
-              {renderPane(id, drawn(id))}
+              {renderPane(id, drawn(id), paneVisible)}
             </div>
           )
         })}
