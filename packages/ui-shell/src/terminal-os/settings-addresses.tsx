@@ -6,7 +6,7 @@ import { memo } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { addressAudienceLabel, type KernelAddress } from "@chariox/terminal-domain/dist/room/kernel-addresses.js"
 import { ActionControl } from "./action-control.js"
-import { LoadingMark } from "./loading-mark.js"
+import { DelayedLoadingMark } from "./programs/files/delayed-loading-mark.js"
 import { useKernelAddresses } from "./data/use-kernel-addresses.js"
 
 const detailOf = (row: KernelAddress) => {
@@ -28,7 +28,7 @@ export const SettingsAddresses = memo(function SettingsAddresses({
       {kernelId === null ? (
         <p className="settings-accounts-note" data-addresses-empty>No machine selected.</p>
       ) : rows === null ? (
-        <LoadingMark />
+        <DelayedLoadingMark />
       ) : rows.length === 0 ? (
         <p className="settings-accounts-note" data-addresses-empty>No addresses on this machine yet.</p>
       ) : (
