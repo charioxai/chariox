@@ -148,8 +148,10 @@ export class Mirror2Wheel {
     if (root(el)) view(el).scrollTo(options); else el.scrollTo(options)
     glide.at = position(el)
     const moved = glide.at[0] !== px || glide.at[1] !== py
-    if (moved) this.movedEl = el
-    if (notify && moved) this.onWrite?.(el)
+    if (notify && moved) {
+      this.movedEl = el
+      this.onWrite?.(el)
+    }
   }
   // False when a native keyboard, scrollbar or layout move owns the position now. A page Chrome held in place under the glide
   // goes on from there with its remaining travel.
