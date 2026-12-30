@@ -1011,9 +1011,96 @@ test('Row 2423: uaState preserves top-layer stacking on re-entry, reverts synthe
   // 2. Failed showPopover() must revert synthetic popover="manual" so the element does not vanish as display:none.
   const failing = makeFakeEl('div', { throwOnShow: true })
   const failingRec: Mirror2Record = { id: 'n11', parent: 'n2', kind: 'element', tag: 'div', state: { fullscreen: true } }
-  renderer.dom.set('n11', failing); renderer.ids.set(failing, 'n11'); renderer.records.set('n11', failingRec)
+  renderer.dom.set('n11', failing); renderer.ids.set(failing, 'n11'); renderer.records.set(failingRec.id, failingRec)
   renderer.uaState(failing)
   assert.equal(failing.hasAttribute('chariox-fullscreen'), true)
   assert.equal(failing.hasAttribute('popover'), false, 'synthetic popover="manual" reverted when showPopover() throws')
   assert.deepEqual(failing._calls, ['showPopover'])
+})
+
+test('row 3159: wheel scroll over a region-video canvas stays on coalesced mirror_input instead of regionInput', async () => {
+  const { JSDOM } = await import('jsdom')
+  const dom = new JSDOM('<!doctype html><div id="host"></div>', { url: 'http://localhost/' })
+  const host = dom.window.document.getElementById('host') as HTMLElement
+  const mirrorSent: Array<Record<string, unknown>> = []
+  const regionCalls: Array<{ id: string; kind: string }> = []
+  const releases: Array<() => void> = []
+  const renderer = new BrowserMirror2Renderer(host, (action, _epoch, onWritten) => {
+    mirrorSent.push(action as unknown as Record<string, unknown>)
+    onWritten?.()
+    if (action.kind === 'scroll' && mirrorSent.filter(a => a.kind === 'scroll').length <= 2) {
+      return new Promise(resolve => { releases.push(() => resolve({})) })
+    }
+    return Promise.resolve({})
+  })
+  const iframe = renderer.frame
+  const innerDom = new JSDOM('<!doctype html><html><body style="margin:0"></body></html>', { url: 'http://localhost/' })
+  const innerDoc = innerDom.window.document
+  const innerWin = innerDom.window
+  Object.defineProperty(innerWin, 'innerWidth', { value: 1280, configurable: true })
+  Object.defineProperty(innerWin, 'innerHeight', { value: 634, configurable: true })
+  Object.defineProperty(iframe, 'contentDocument', { value: innerDoc, configurable: true })
+  Object.defineProperty(iframe, 'contentWindow', { value: innerWin, configurable: true })
+  Object.defineProperty(innerWin, 'frameElement', { value: iframe, configurable: true })
+
+  const r = renderer as unknown as {
+    doc: Document | null
+    documentId: string
+    sequence: number
+    dom: Map<string, Node>
+    ids: WeakMap<Node, string>
+    records: Map<string, Mirror2Record>
+    navigation: { painted: boolean }
+    bind(doc: Document): void
+  }
+  r.doc = innerDoc
+  r.documentId = 'doc1'
+  r.sequence = 1
+  r.navigation.painted = true
+  r.bind(innerDoc)
+  const prevIO = (globalThis as Record<string, unknown>).IntersectionObserver
+  ;(globalThis as Record<string, unknown>).IntersectionObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  try {
+    renderer.bindRegions('sub1', () => {}, (id, action) => {
+      regionCalls.push({ id, kind: action.kind })
+      return async () => {}
+    })
+
+    const cv = innerDoc.createElement('canvas')
+    cv.getBoundingClientRect = () => ({ left: 0, top: 0, right: 600, bottom: 600, width: 600, height: 600, x: 0, y: 0, toJSON() {} })
+    innerDoc.body.appendChild(cv)
+    r.dom.set('n10', cv); r.ids.set(cv, 'n10')
+    r.records.set('n10', { id: 'n10', parent: 'n2', kind: 'tile', tag: 'canvas', size: [600, 600] })
+
+    // Dispatch 4 rapid wheel ticks over the region-backed <canvas>:
+    for (let i = 0; i < 4; i++) {
+      const ev = new innerWin.Event('wheel', { bubbles: true, cancelable: true }) as WheelEvent
+      Object.defineProperties(ev, {
+        deltaX: { value: 0 }, deltaY: { value: 120 }, deltaMode: { value: 0 },
+        clientX: { value: 100 }, clientY: { value: 100 },
+        ctrlKey: { value: false }, shiftKey: { value: false }, buttons: { value: 0 },
+      })
+      ev.composedPath = () => [cv, innerDoc.body, innerDoc.documentElement, innerDoc, innerWin]
+      cv.dispatchEvent(ev)
+      assert.equal(ev.defaultPrevented, true, 'canvas still forwards wheel to kernel')
+    }
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(regionCalls.some(c => c.kind === 'scroll'), false, 'wheel scroll must never route to regionInput')
+    const scrollMsgs = mirrorSent.filter(a => a.kind === 'scroll')
+    assert.equal(scrollMsgs.length, 2, '4 synchronous wheel ticks coalesce into 2 bounded mirror_input scrolls')
+    assert.equal(scrollMsgs[0]?.delta_y, 120)
+    assert.equal(scrollMsgs[1]?.delta_y, 360, 'trailing ticks coalesce into a single follow-up scroll delta')
+    while (releases.length) releases.shift()?.()
+    await new Promise(resolve => setTimeout(resolve, 20))
+  } finally {
+    renderer.close()
+    if (prevIO === undefined) delete (globalThis as Record<string, unknown>).IntersectionObserver
+    else (globalThis as Record<string, unknown>).IntersectionObserver = prevIO
+    innerDom.window.close()
+    dom.window.close()
+  }
 })

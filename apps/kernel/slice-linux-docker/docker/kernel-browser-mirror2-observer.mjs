@@ -4036,7 +4036,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       style.contentVisibility === 'auto' || style.contentVisibility === 'hidden';
     const topLayer = el => { try { return el.matches(':modal, :popover-open, :fullscreen'); } catch { return false; } };
     const clip = (node, x, y, nearest = false) => {
-      const into = (value, low, high) => value >= low && value < high ? value : nearest ? Math.min(Math.max(value, low), high - 1) : null;
+      const into = (value, low, high) => value >= low && value < high ? value : nearest ? Math.max(low, Math.min(value, high - 1)) : null;
       for (let view = node.ownerDocument.defaultView; ; view = view.parent) {
         x = into(x, 0, view.innerWidth); y = into(y, 0, view.innerHeight);
         let pos = node.nodeType === 1 ? view.getComputedStyle(node).position : 'static';
@@ -4061,8 +4061,14 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if (clipX || clipY) {
             const r = el.getBoundingClientRect(), sx = el.offsetWidth > 0 ? r.width / el.offsetWidth : 1, sy = el.offsetHeight > 0 ? r.height / el.offsetHeight : 1;
             const left = r.x + el.clientLeft * sx, top = r.y + el.clientTop * sy;
-            if (clipX) x = into(x, left, left + el.clientWidth * sx);
-            if (clipY) y = into(y, top, top + el.clientHeight * sy);
+            if (clipX) {
+              const lo = nearest ? Math.max(0, left) : left, hi = nearest ? Math.min(view.innerWidth, left + el.clientWidth * sx) : left + el.clientWidth * sx;
+              if (!nearest || hi > lo) x = into(x, lo, hi);
+            }
+            if (clipY) {
+              const lo = nearest ? Math.max(0, top) : top, hi = nearest ? Math.min(view.innerHeight, top + el.clientHeight * sy) : top + el.clientHeight * sy;
+              if (!nearest || hi > lo) y = into(y, lo, hi);
+            }
           }
           if (isTopLayer) { escapedTopLayer = true; break; }
           pos = style.position;

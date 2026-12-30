@@ -674,7 +674,7 @@ export function startBrowserPage(options: {
         },
         beforeApply:(packet:Mirror2Packet)=>transition?.active?transition.quiet(packet.document_id):undefined,
         linkPress:()=>{if(active&&current)options.onNavigation?.("link")},
-        ...(regions ? { regions: slots => regions.update(slots), regionInput: (id, action) => options.inputAllowed?.()!==false&&(action.kind === 'click' || action.kind === 'scroll') ? regions.input(id, action) : false } : {}),
+        ...(regions ? { regions: slots => regions.update(slots), regionInput: (id, action) => options.inputAllowed?.()!==false&&action.kind === 'click' ? regions.input(id, action) : false } : {}),
         timing:sample=>{if(sample.stage==='mirror_navigation_paint'&&active&&current)heldClicks?.replay(()=>mirror2?.renderer.frame,()=>mirror2?.renderer.acceptsInput!==false);if(active&&current&&['apply_validate','apply_prepare','apply_build','apply_ops','apply_resources','apply_state','apply_scroll','apply_fonts','apply_present','apply_layout','apply_reset','mirror_navigation_paint','handover_wait_content','handover_wait_slices','handover_wait_image','handover_wait_fonts','handover_wait_fonts_unknown','handover_wait_fonts_missing','handover_wait_fonts_loading','handover_wait_css_image','handover_wait_decode','handover_wait_document','handover_ready'].includes(sample.stage)) diagnostic(sample.stage,'timing',{wire:2,duration_ms:sample.duration_ms,ended_ms:sample.ended_ms})},
         diagnostic:(stage,error,sequence)=>{if(stage==='mirror_failing_streak')askedLong=true;if(active&&current){
           // Keep the last frame, but take typing before the renderer's bounded

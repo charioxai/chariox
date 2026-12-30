@@ -1940,7 +1940,7 @@ export class Mirror2 {
           if (waited === MOVED) assertDocument();
           continue;
         }
-        const now = Date.now(), settle = stream.movedAt + SETTLE_MS - now, burst = (stream.inputAt ?? 0) + 250 - now;
+        const now = Date.now(), settleAt = Math.max(stream.movedAt + SETTLE_MS, stream.scrollInputAt && stream.movedAt ? Math.min(stream.scrollInputAt + QUIET_MS, stream.movedAt + QUIET_MS) : 0), settle = settleAt - now, burst = (stream.inputAt ?? 0) + 250 - now;
         const refine = Math.min(settle > 0 && (this.refinePending(stream) || stream.scrollTilesPending) ? settle + 1 : 500, burst > 0 ? burst + 1 : 500);
         await this.syncScriptFonts(world, tab);
         // Re-check kernel-side bulk eligibility after awaiting syncScriptFonts so a viewer ack that
@@ -2452,8 +2452,9 @@ export class Mirror2 {
     }
     return due;
   }
-  scrollingTiles(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt < SETTLE_MS; }
-  scrollTilesDue(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt >= SETTLE_MS; }
+  pageWheelScrolling(stream) { const now = Date.now(); return (stream.movedAt ?? 0) > 0 && (now - stream.movedAt < SETTLE_MS || stream.scrollTilesPending === true && (stream.scrollInputAt ?? 0) > 0 && now - stream.scrollInputAt < QUIET_MS && now - stream.movedAt < QUIET_MS); }
+  scrollingTiles(stream) { return stream.scrollTilesPending === true && this.pageWheelScrolling(stream); }
+  scrollTilesDue(stream) { return stream.scrollTilesPending === true && !this.pageWheelScrolling(stream); }
   tilesDue(stream) { return this.scrollTilesDue(stream) || (this.hasUnbackedTiles(stream) || stream.tilesPending) && Date.now() - stream.tilesAt >= TILE_REFRESH_MS && !this.recentInput(stream) && !this.scrollingTiles(stream); }
   hasUnbackedTiles(stream) {
     if (!stream.tileKeys) return false;
@@ -2461,11 +2462,11 @@ export class Mirror2 {
     return false;
   }
   inputTilesWaitMs(stream) {
-    if (!((stream.tilesDirtyAt ?? 0) > (stream.tilesInputAt ?? 0)) || !this.hasUnbackedTiles(stream)) return Infinity;
+    if (!((stream.tilesDirtyAt ?? 0) > (stream.tilesInputAt ?? 0)) || !this.hasUnbackedTiles(stream) || this.pageWheelScrolling(stream)) return Infinity;
     return Math.max(1, stream.tilesDirtyAt + INPUT_TILE_SETTLE_MS - Date.now());
   }
   inputTilesDue(stream) {
-    return (stream.tilesDirtyAt ?? 0) > (stream.tilesInputAt ?? 0) && this.hasUnbackedTiles(stream) && Date.now() - stream.tilesDirtyAt >= INPUT_TILE_SETTLE_MS;
+    return (stream.tilesDirtyAt ?? 0) > (stream.tilesInputAt ?? 0) && this.hasUnbackedTiles(stream) && !this.pageWheelScrolling(stream) && Date.now() - stream.tilesDirtyAt >= INPUT_TILE_SETTLE_MS;
   }
   scheduleInputTileWake(stream) {
     if (!this.hasUnbackedTiles(stream) || stream.inputTileWakeTimer) return;
@@ -3077,7 +3078,7 @@ export class Mirror2 {
     if (none && !stream.frames.size) { stream.tileKeys = ''; stream.tilesPending = false; stream.hasOpaque = false; stream.scrollTilesPending = false; return []; }
     // MP-08/MP-10: a DOM packet right after viewer input carries no still; its regions (and the 25% budget)
     // are measured by the next quiet packet, so an echo does not wait for an evaluation in a busy page.
-    if (!reset && !still && this.recentInput(stream)) { stream.tilesPending = true; return []; }
+    if (!reset && !still && (this.recentInput(stream) || this.scrollingTiles(stream))) { stream.tilesPending = true; return []; }
     if (!reset && !force && !this.scrollTilesDue(stream) && !stream.tilesPending && stream.tileKeys && !this.hasUnbackedTiles(stream)) return [];
     if (!reset && !force && (Date.now() - stream.tilesAt < TILE_REFRESH_MS || (!still && stream.tileKeys !== ''))) {
       if (!stream.tileKeys) stream.tilesPending = true;
@@ -3094,6 +3095,7 @@ export class Mirror2 {
     const clearScrollTiles = () => { if (stream.movedAt === scrollMark) stream.scrollTilesPending = false; };
     if (!boxes.length) { if (reset || force || (still && this.scrollTilesDue(stream))) clearScrollTiles(); return []; }
     if (!still) return [];
+    const pageScrolling = !reset && this.pageWheelScrolling(stream);
     clearScrollTiles();
     const tileCaptureAt = Date.now();
     stream.tilesAt = tileCaptureAt;
@@ -3152,6 +3154,12 @@ export class Mirror2 {
     // Do not block initial reset DOM delivery on a slow CDP viewport screenshot crop when a live display is present;
     // capture the crop on the immediately following credit once the page copy is already painted.
     if (reset && this.host.h264 !== false && this.host.chromium?.display) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
+    // Row 3159: never block mirror_next scroll-echo delivery on a SampleLane viewport screenshot while
+    // the page itself is scrolling; in-place WebGL map/3D wheel zoom captures directly without extra settle wait.
+    if (pageScrolling) {
+      stream.scrollTilesPending = true;
+      return out;
+    }
     if (budget <= 0) return out;
     boxes = shots;
     // A closed root's still covers what its content paints (ink), placed relative to its host's box.
@@ -3231,12 +3239,12 @@ export class Mirror2 {
     // Only interactive echo inputs (click/key/text/focus/set/selection) throttle background bytes;
     // scroll, scroll_to, move, and leave must never starve newly-visible images, stylesheets, or continuation.
     if (!['scroll', 'scroll_to', 'move', 'leave'].includes(action.kind)) stream.inputAt = inputNow;
-    else if (action.kind === 'scroll' || action.kind === 'scroll_to') stream.scrollInputAt = inputNow;
+    else if (action.kind === 'scroll') stream.scrollInputAt = inputNow;
     // Scroll inputs use scrollTilesPending (SETTLE_MS) instead of 24 ms inputTilesDue so wheel
     // glides over pages with unbacked <video>/<canvas> tiles do not flood PNG stills mid-scroll;
     // wheel events aimed directly at an opaque tile (e.g. map/chart zoom) still repaint promptly.
     const tileInput = action.kind !== 'move' && action.kind !== 'leave' && action.kind !== 'scroll_to'
-      && (action.kind !== 'scroll' || stream.regionRecords?.get(action.node_id)?.kind === 'tile');
+      && (action.kind !== 'scroll' || (stream.regionRecords?.get(action.node_id)?.kind === 'tile' && !this.pageWheelScrolling(stream)));
     if (tileInput) {
       if ((stream.tilesDirtyAt ?? 0) <= (stream.tilesInputAt ?? 0)) stream.tilesDirtyAt = inputNow;
       this.scheduleInputTileWake(stream);
@@ -3407,16 +3415,18 @@ export class Mirror2 {
           return await pointAt();
         }
       };
-      // Row 1448: a left click on the page itself asks the page once, as the last step before the press. Asking for the point
-      // here and checking it again after the capture made each press wait for two answers. The capture must be held already:
-      // else its own question about the page's visibility comes in between.
-      if (late && !entry && action.kind === 'click' && action.button === undefined && this.host.browser.inputCapture?.displayLeases?.has(world.sessionId)) {
+      // Row 1448 & Row 3159: a left click under a held capture, or a main-frame wheel scroll (which never
+      // resumes focus emulation), asks the page once right before dispatch unless an external guard runs in between.
+      if (late && !entry && (action.kind === 'scroll' || action.kind === 'click' && action.button === undefined && this.host.browser.inputCapture?.displayLeases?.has(world.sessionId))) {
+        if (action.kind === 'scroll' && (!Number.isInteger(action.delta_x) || !Number.isInteger(action.delta_y))) throw new Error('MP-11: invalid mirror input');
         let pt, recheck = true;
         return {
-          input: { kind: 'click' }, fenced: true,
+          input: action.kind === 'scroll' ? { kind: 'scroll', delta_x: action.delta_x, delta_y: action.delta_y } : { kind: 'click' },
+          fenced: true,
+          ...(action.kind === 'scroll' ? { visible: true, resumeFocus: false } : {}),
           aim: async again => { assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); const at = await askPage(); recheck = again; return pt = { x: at.x, y: at.y }; },
           guard: async () => { assertEpoch(); assertNotCancelled(signal); this.cancelPostScrollRehover(stream); if (recheck) await call(`${m}.hitCheck(${JSON.stringify(pt)},${JSON.stringify(action.node_id)})`); recheck = false; },
-          after: focusAfter,
+          ...(action.kind === 'click' ? { after: focusAfter } : {}),
         };
       }
       let at, local = null;
@@ -3483,7 +3493,7 @@ export class Mirror2 {
       };
       if (action.kind === 'click') return { input: { kind: 'click', ...pt, ...(action.button === 'middle' ? { button: 'middle' } : {}) }, fenced: true, ...(visible ? { visible: true } : {}), guard, after: focusAfter };
       if (!Number.isInteger(action.delta_x) || !Number.isInteger(action.delta_y)) throw new Error('MP-11: invalid mirror input');
-      return { input: { kind: 'scroll', ...pt, delta_x: action.delta_x, delta_y: action.delta_y }, fenced: true, ...(visible ? { visible: true } : {}), guard };
+      return { input: { kind: 'scroll', ...pt, delta_x: action.delta_x, delta_y: action.delta_y }, fenced: true, ...(visible ? { visible: true } : {}), resumeFocus: false, guard };
     }
     if (action.kind === 'scroll_to') {
       if (action.node_id !== undefined && action.node_id !== null && !validId(action.node_id) || !Number.isFinite(action.x) || !Number.isFinite(action.y) || Math.abs(action.x) > 1e7 || Math.abs(action.y) > 1e7) throw new Error('MP-11: invalid mirror input');

@@ -1163,7 +1163,9 @@ export class BrowserMirror2Renderer {
   }
   private enqueue(action: Mirror2Input, localEchoId?: string, onReply?: (reply: unknown) => void, pickedHoldId?: string, optionHoldId?: string, checkedEchoIds?: string[]): void {
     if (!this.acceptsInput) return
-    const region = action.kind === 'click' && !action.button || action.kind === 'scroll' ? this.regionInput?.(action.node_id, action) || undefined : undefined
+    // Row 3159: only clicks route through a fixed-geometry region video lease; wheel scrolling moves
+    // the page (retiring the lease and silently dropping ticks) and stays on coalesced mirror_input.
+    const region = action.kind === 'click' && !action.button ? this.regionInput?.(action.node_id, action) || undefined : undefined
     const epoch = { sequence: this.sequence, document_id: this.documentId }
     // Coalesce pointer-only actions and same-scroller scroll_to across the trailing non-barrier run
     // so interleaved scroll + hover never pile up stale positions or stall later clicks/keys.
@@ -1432,9 +1434,6 @@ export class BrowserMirror2Renderer {
         // or range written before it (the queue may change meanwhile: look again).
         if (head && unaddressed(head.action) && this.focusOutcomes.size) { await Promise.all(this.focusOutcomes.keys()); continue }
         const next = this.queue.shift(); if (!next || this.disposed) break
-        // A scroll has no dependents: it leaves behind the writes before it (a position the viewer settled is not taken back
-        // by a step it preceded) and does not wait for its reply; its refusal is the region's own failure.
-        if (next.region && next.action.kind === 'scroll') { void next.region().catch(() => {}); this.pendingInputs = Math.max(0, this.pendingInputs - 1); this.progressed(); continue }
         if (unaddressed(next.action) && this.focusBoundary && next.serial <= this.focusBoundary.refusedThrough) {
           if (next.localEchoId && this.localEcho?.id === next.localEchoId) this.clearLocalEcho(true)
           if (next.checkedEchoIds) for (const cid of next.checkedEchoIds) this.clearCheckedHold(cid, true)

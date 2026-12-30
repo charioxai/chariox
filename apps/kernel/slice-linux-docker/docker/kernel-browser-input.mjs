@@ -533,7 +533,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           assertNotCancelled(signal);
         } else throw new Error("MD-2: unsupported input");
       }
-    }, { resumeFocus: input.kind !== 'scroll' && resolved?.resumeFocus !== false && effective.kind !== 'move', knownVisible: resolved?.visible === true });
+    }, { resumeFocus: input.kind !== 'scroll' && effective.kind !== 'scroll' && resolved?.resumeFocus !== false && effective.kind !== 'move', knownVisible: resolved?.visible === true });
   }
 
 // Chromium drops unrecognized DOM `code` strings to "" and leaves `keyCode` 0

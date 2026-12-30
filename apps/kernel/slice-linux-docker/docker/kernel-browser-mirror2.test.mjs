@@ -10198,3 +10198,243 @@ test('a failed credit without changes, or on a page that is leaving, asks for no
   leaving.now = false; host.browser.documentIdsByTarget.set('T', 'D2'); mirror.received(stream, { turn: 3, ops: [{ op: 'text', id: 'n2', text: 'b' }] }, 0, false); mirror.creditFailed(stream);
   assert.equal(stream.resetAt, 1, 'a new document starts with a snapshot anyway');
 });
+
+test('row 3159: point({ wheel: true }) stays within viewport when an overflow:hidden ancestor scrolled offscreen', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const mkStyle = (extra = {}) => ({
+    display: 'block', visibility: 'visible', opacity: '1', position: 'static',
+    overflowX: 'visible', overflowY: 'visible', transform: 'none', perspective: 'none',
+    filter: 'none', backdropFilter: 'none', rotate: 'none', scale: 'none', translate: 'none',
+    contain: 'none', willChange: 'auto', contentVisibility: 'visible', clipPath: 'none',
+    mixBlendMode: 'normal', isolation: 'auto', maskImage: 'none', webkitMaskImage: 'none',
+    zIndex: 'auto', ...extra,
+  });
+  let wrapTop = -1500, canvasYOff = 0;
+  const makeNode = (tag, style, rectFn) => ({
+    nodeType: 1, localName: tag, tagName: tag.toUpperCase(), namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [], isConnected: true,
+    clientLeft: 0, clientTop: 0, clientWidth: 1220, clientHeight: 1220, offsetWidth: 1220, offsetHeight: 1220,
+    getBoundingClientRect: rectFn, getClientRects: () => [rectFn()],
+    matches: () => false, hasAttribute: () => false, getAttribute: () => null,
+    _style: style,
+  });
+  const docEl = makeNode('html', mkStyle(), () => ({ x: 0, y: 0, left: 0, top: 0, right: 1280, bottom: 634, width: 1280, height: 634 }));
+  const body = makeNode('body', mkStyle(), () => ({ x: 0, y: 0, left: 0, top: 0, right: 1280, bottom: 10000, width: 1280, height: 10000 }));
+  const wrap = makeNode('div', mkStyle({ overflowX: 'hidden', overflowY: 'hidden' }), () => ({ x: 0, y: wrapTop, left: 0, top: wrapTop, right: 1220, bottom: wrapTop + 1220, width: 1220, height: 1220 }));
+  const canvas = makeNode('canvas', mkStyle({ overflowX: 'hidden', overflowY: 'hidden' }), () => ({ x: 0, y: wrapTop + canvasYOff, left: 0, top: wrapTop + canvasYOff, right: 1220, bottom: wrapTop + canvasYOff + 1220, width: 1220, height: 1220 }));
+  const doc = {
+    nodeType: 9, documentElement: docEl, body, childNodes: [docEl], visibilityState: 'visible',
+    readyState: 'complete', styleSheets: [], adoptedStyleSheets: [], fonts: { status: 'loaded', size: 0, addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    querySelectorAll: () => [], getElementsByTagName: () => [], getElementsByTagNameNS: () => [], getSelection: () => null, addEventListener() {}, removeEventListener() {},
+  };
+  const win = {
+    document: doc, innerWidth: 1280, innerHeight: 634, scrollX: 0, scrollY: 8500, devicePixelRatio: 1,
+    getComputedStyle: el => el._style ?? mkStyle(),
+    addEventListener() {}, removeEventListener() {},
+    MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    CSSStyleSheet: class {},
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_NODE: 9, DOCUMENT_FRAGMENT_NODE: 11 },
+    Element: class {}, HTMLIFrameElement: class {}, HTMLCanvasElement: class {}, HTMLVideoElement: class {},
+    HTMLInputElement: class {}, HTMLTextAreaElement: class {}, HTMLSelectElement: class {}, HTMLOptionElement: class {},
+    ShadowRoot: class {},
+    performance: { now: () => 0, getEntriesByType: () => [] },
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    AbortController, URL, TextEncoder, Map, Set, WeakMap, WeakSet, Promise, RegExp, Math, JSON, Object, Array, Number, String, Boolean, Error,
+    requestAnimationFrame: () => 0, cancelAnimationFrame: () => {},
+  };
+  win.window = win; win.top = win; win.parent = win; win.globalThis = win;
+  doc.defaultView = win;
+  docEl.parentElement = null; docEl.parentNode = doc; docEl.ownerDocument = doc; docEl.childNodes = [body];
+  body.parentElement = docEl; body.parentNode = docEl; body.ownerDocument = doc; body.childNodes = [wrap];
+  wrap.parentElement = body; wrap.parentNode = body; wrap.ownerDocument = doc; wrap.childNodes = [canvas];
+  canvas.parentElement = wrap; canvas.parentNode = wrap; canvas.ownerDocument = doc;
+  runInNewContext('document.defaultView = window; ' + mirror2ObserverExpression('s-r3159'), win);
+  const obs = win.__charioxMirror2.get('s-r3159');
+  try {
+    const snap = obs.snapshot([]);
+    const canvasId = snap.nodes.find(n => n.tag === 'canvas')?.id;
+    assert.ok(canvasId, 'canvas present in snapshot');
+    // Scrolled completely above viewport (wrapTop=-1500, bottom=-280 < 0):
+    const above = obs.point({ node_id: canvasId, x: 600, y: 200, wheel: true });
+    assert.ok(above.x >= 0 && above.x < 1280 && above.y >= 0 && above.y < 634, `wheel point above viewport stayed in bounds: ${JSON.stringify(above)}`);
+    // Scrolled completely below viewport (wrapTop=900 > 634):
+    wrapTop = 900;
+    const below = obs.point({ node_id: canvasId, x: 600, y: 200, wheel: true });
+    assert.ok(below.x >= 0 && below.x < 1280 && below.y >= 0 && below.y < 634, `wheel point below viewport stayed in bounds: ${JSON.stringify(below)}`);
+    // Subpixel sliver left at top edge (0 < hi < 1, e.g. wrapTop = -1219.5 -> bottom = 0.5) with point below sliver:
+    wrapTop = -1219.5; canvasYOff = 5;
+    const sliver = obs.point({ node_id: canvasId, x: 600, y: 1220, wheel: true });
+    assert.ok(sliver.x >= 0 && sliver.x < 1280 && sliver.y >= 0 && sliver.y < 634, `wheel point on subpixel top sliver stayed in bounds: ${JSON.stringify(sliver)}`);
+    // Non-wheel click on the same offscreen canvas still refuses with offscreen_node:
+    wrapTop = 900; canvasYOff = 0;
+    assert.throws(() => obs.point({ node_id: canvasId, x: 600, y: 200 }), /offscreen node/);
+  } finally {
+    obs?.dispose?.();
+  }
+});
+
+test('row 3159: tiles() defers SampleLane viewport screenshot during real page scrolling, while in-place WebGL wheel zoom repaints promptly', async () => {
+  let screenshotCalls = 0, elementPixelsCalls = 0;
+  const { encodePng } = await import('./kernel-browser-pixels.mjs');
+  const samplePng = encodePng(4, 4, Buffer.alloc(4 * 4 * 4, 200));
+  const world = { ref: 'obs', connection: { isOpen: () => true, send: async () => ({ result: { value: null } }) }, sessionId: 's1', frame: { id: 'T1', loaderId: 'D1' } };
+  const tab = { tab_id: 't1', target_id: 'T1', document_id: 'D1' };
+  const host = {
+    generation: 1, protection: { unknown: false, targets: [], values: [] },
+    pageSize: () => ({ width: 1280, height: 634 }),
+    scales: new Map([['t1', 1]]),
+    screenshot: async () => { screenshotCalls++; return { data_base64: samplePng }; },
+    browser: { connection: world.connection, documentIdsByTarget: new Map([['T1', 'D1']]), sessionsByTarget: new Map([['T1', 's1']]), inputCapture: { displayLeases: new Map() } },
+  };
+  const service = { host, streams: new Map(), require: () => stream };
+  const mirror = new Mirror2(service);
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.opaqueBoxes()')) return [{ id: 'n5', box: [0, 0, 4, 4], distorted: 'canvas' }];
+    if (expr.includes('.elementPixels(')) { elementPixelsCalls++; return null; } // unreadable WebGL canvas -> falls back to shots/host.screenshot
+    return null;
+  };
+  const now = Date.now();
+  const stream = {
+    id: 's', tab_id: 't1', document_id: 'D1', policy: host.protection, issued: 1, resetAt: 1, world,
+    tileHashes: new Map(), opaqueStills: new Set(), realStills: new Set(),
+    regionRecords: new Map([['n5', { kind: 'tile', tag: 'canvas' }]]),
+    frames: new Map(), frameSlots: new Map(), scrollInputAt: now, movedAt: now, scrollTilesPending: true, tilesAt: 0, tilesPending: false,
+  };
+  service.streams.set('s', stream);
+  try {
+    // 1) Active page scroll over WebGL canvas (recent movedAt, even if scrollTilesPending was cleared by an earlier tile-free packet):
+    //    defers viewport screenshot and suppresses wheel tileInput.
+    const out = await mirror.tiles(world, tab, stream, false, true, false, true);
+    assert.deepEqual(out, []);
+    assert.equal(screenshotCalls, 0, 'viewport screenshot must not contend with SampleLane during real page scrolling');
+    assert.equal(elementPixelsCalls, 1, 'probes elementPixels before discovering screenshot fallback');
+    assert.equal(stream.scrollTilesPending, true, 'deferred screenshot stays scheduled via scrollTilesPending after scroll settles');
+    assert.equal(stream.tilesPending, false, 'does not re-arm immediate tilesPending loop during active scroll');
+    stream.scrollTilesPending = false;
+    stream.tilesDirtyAt = 0;
+    await mirror.resolveInput(stream, tab, { subscription_id: 's', sequence: 1, action: { kind: 'scroll', node_id: 'n5', x: 100, y: 100, delta_x: 0, delta_y: -120 } }, 'owner', undefined, { late: true });
+    assert.equal(stream.tilesDirtyAt, 0, 'wheel over canvas during active page scroll stays suppressed even if scrollTilesPending was cleared');
+    await mirror.tiles(world, tab, stream, false, true, false, true);
+    assert.equal(screenshotCalls, 0);
+    assert.equal(mirror.pageWheelScrolling(stream), true);
+    assert.equal(mirror.scrollingTiles(stream), true);
+    assert.equal(mirror.scrollTilesDue(stream), false);
+
+    // 2) Wheel starting right on a WebGL canvas after a >1 s pause (movedAt aged out):
+    //    in-place WebGL map/3D wheel zoom arms tileInput wake, waits INPUT_TILE_SETTLE_MS (24 ms),
+    //    and captures host.screenshot() promptly without waiting QUIET_MS (even if the next wheel tick
+    //    arrives while opaqueBoxes() is in flight).
+    stream.movedAt = Date.now() - 2000;
+    stream.scrollTilesPending = false;
+    stream.tilesDirtyAt = 0;
+    stream.tilesInputAt = 0;
+    stream.tilesAt = 12345;
+    stream.tileKeys = 'n5';
+    await mirror.resolveInput(stream, tab, { subscription_id: 's', sequence: 1, action: { kind: 'scroll', node_id: 'n5', x: 100, y: 100, delta_x: 0, delta_y: -120 } }, 'owner', undefined, { late: true });
+    assert.ok((stream.tilesDirtyAt ?? 0) > 0, 'in-place wheel on a WebGL preserveDrawingBuffer:false tile arms tileInput wake');
+    assert.equal(mirror.inputTilesDue(stream), false, 'waits INPUT_TILE_SETTLE_MS (24 ms) before triggering tile capture');
+
+    stream.scrollInputAt = Date.now() - 40;
+    stream.tilesDirtyAt = stream.scrollInputAt;
+    stream.tilesInputAt = 0;
+    assert.equal(mirror.inputTilesDue(stream), true, 'after 24 ms without page movement, wheel zoom tile capture is due');
+    const origEval = mirror.evaluate;
+    mirror.evaluate = async (w, expr) => {
+      if (expr.includes('.opaqueBoxes()')) stream.scrollInputAt = Date.now();
+      return origEval.call(mirror, w, expr);
+    };
+    const zoomOut = await mirror.tiles(world, tab, stream, false, true, false, true);
+    mirror.evaluate = origEval;
+    assert.equal(screenshotCalls, 1, 'in-place WebGL wheel zoom captures viewport screenshot promptly without waiting QUIET_MS');
+    assert.equal(zoomOut.length, 1, 'in-place WebGL wheel zoom emits the new tile still');
+    assert.equal(mirror.scrollingTiles(stream), false);
+
+    // 3) Continuous trackpad wheel gesture (< 24 ms between ticks) on an in-place WebGL map with unchanged
+    //    page scroll and no active region video: tilesDirtyAt stays anchored to the first dirty tick so
+    //    inputTilesDue() and tiles() still capture periodic stills even when the latest wheel was 10 ms ago.
+    stream.movedAt = Date.now() - 2000;
+    stream.scrollTilesPending = false;
+    stream.tilesInputAt = 0;
+    stream.tilesDirtyAt = Date.now() - 40; // first dirty tick 40 ms ago
+    stream.scrollInputAt = Date.now() - 10; // latest continuous trackpad tick only 10 ms ago (< 24 ms)
+    stream.tileHashes.clear();
+    assert.equal(mirror.inputTilesDue(stream), true, 'continuous trackpad wheel ticks bound repaint delay from first dirty tick');
+    const contOut = await mirror.tiles(world, tab, stream, false, true, false, true);
+    assert.equal(screenshotCalls, 2, 'continuous in-place WebGL wheel zoom captures periodic viewport screenshot');
+    assert.equal(contOut.length, 1, 'continuous in-place WebGL wheel zoom emits the new tile still');
+
+    // 4) Click right after a wheel keeps the fast 24 ms INPUT_TILE_SETTLE_MS.
+    stream.scrollInputAt = Date.now() - 30;
+    stream.tilesInputAt = 0;
+    stream.tilesDirtyAt = Date.now() - 26;
+    assert.equal(mirror.inputTilesDue(stream), true, 'non-wheel input after wheel keeps 24 ms settle');
+
+    // 5) If the page had scrolled briefly earlier (scrollTilesPending=true) and then stopped moving while the user
+    //    keeps wheel-zooming on the canvas, movedAt is never artificially bumped by scrollInputAt, so scrollingTiles() clears.
+    stream.scrollTilesPending = true;
+    stream.movedAt = Date.now() - 2000;
+    stream.scrollInputAt = Date.now();
+    assert.equal(mirror.scrollingTiles(stream), false, 'stale movedAt clears scrollingTiles even while wheel zoom continues');
+    assert.equal(mirror.scrollTilesDue(stream), true);
+  } finally {
+    if (stream.inputTileWakeTimer) clearTimeout(stream.inputTileWakeTimer);
+  }
+});
+
+test('row 3159: main-frame mirror scroll resolves in a single aim() evaluate without resuming focus', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const asked = [];
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'T', loaderId: 'D' } } };
+      if (method !== 'Runtime.evaluate') return {};
+      const question = ['.point(', '.hitCheck('].find(name => params.expression.includes(name));
+      if (!question) return { result: { value: true } };
+      asked.push(question);
+      return { result: { value: question === '.point(' ? { x: 40, y: 20, visible: true } : true } };
+    },
+  };
+  const host = {
+    generation: 1, protection: { unknown: false, targets: [], values: [] },
+    pageSize: () => ({ width: 1280, height: 800 }), scales: new Map(),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D']]), sessionsByTarget: new Map([['T', 's1']]), inputCapture: { displayLeases: new Map() } },
+  };
+  const service = new MirrorService(host);
+  const stream = service.v2.stream({
+    id: 'm1', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60000, policy: host.protection,
+    releaseRender: async () => {}, initialDocument: 'D', density: 1,
+  });
+  Object.assign(stream, { wire: 2, document_id: 'D', issued: 1, resetAt: 1, world: { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } } });
+  service.streams.set('m1', stream);
+  try {
+    const scroll = await service.resolveInput(
+      { tab_id: 't1', target_id: 'T', document_id: 'D' },
+      { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'scroll', node_id: 'n1', x: 5, y: 5, delta_x: 0, delta_y: 120 } },
+      'owner',
+    );
+    assert.equal(scroll.resumeFocus, false, 'mirror scroll never asks to resume focus emulation');
+    assert.equal(scroll.visible, true);
+    assert.deepEqual(asked, [], 'nothing is evaluated until aim() runs right before dispatch');
+    assert.deepEqual(await scroll.aim(false), { x: 40, y: 20 });
+    await scroll.guard();
+    assert.deepEqual(asked, ['.point('], 'single Runtime.evaluate answers point and fence when no external guard intervened');
+
+    asked.length = 0;
+    const withGuard = await service.resolveInput(
+      { tab_id: 't1', target_id: 'T', document_id: 'D' },
+      { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'scroll', node_id: 'n1', x: 5, y: 5, delta_x: 0, delta_y: 120 } },
+      'owner',
+    );
+    await withGuard.aim(true);
+    await withGuard.guard();
+    assert.deepEqual(asked, ['.point(', '.hitCheck('], 'external guard in between still triggers hitCheck re-validation');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});

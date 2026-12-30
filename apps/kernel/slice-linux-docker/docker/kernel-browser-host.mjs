@@ -4214,6 +4214,7 @@ export class KernelBrowserHost {
         this.inputEpochs.set(tab.tab_id, (this.inputEpochs.get(tab.tab_id) ?? 0) + 1);
         (nativeDisplay?.regionSource??this.compositors.get(tab.tab_id)?.source)?.wake?.();
       };
+      const mirrorScroll=command.input?.kind==='mirror'&&command.input?.action?.kind==='scroll'&&!agentRequest&&!command._agent_input&&!command.focused_agent;
       try {
         // MP-08/MP-10/MP-11: agent and ordinary input must await CDP's ack,
         // including the lifetime of hidden-target focus emulation. Only an
@@ -4245,11 +4246,11 @@ export class KernelBrowserHost {
         const nativeKey=viewerActive()&&owned?.attested&&typeof owned.key==='function'?traced((keysym,shift)=>viewerActive()&&owned.key(keysym,shift)):null;
         const documentCurrent=(nativeKey&&command.input?.kind==='key'||nativeWheel&&command.input?.kind==='scroll')?await slowMark(this.timing,'input_wait document_guard',this.displayDocuments.guard(this.browser,tab)):undefined;
         const laneAt=timestamp();
-        const deferred=await this.sampleLane(tab).run("input", async () => {
+        const deferred=await this.sampleLane(tab).run(mirrorScroll || command.input?.kind === "scroll" ? "wheel" : "input", async () => {
           if(timestamp()-laneAt>250)this.timing('input_wait sample_lane',laneAt);
           const dispatch = async (inputTimestamp, inputToken) => {
             await this.paymentActions.beforeInput(this.browser, tab, command);
-            if (command.input.kind !== "scroll") await this.tabGroups?.openingInput?.(tab.target_id, Boolean(agentRequest));
+            if (command.input.kind !== "scroll" && !mirrorScroll) await this.tabGroups?.openingInput?.(tab.target_id, Boolean(agentRequest));
             return this.popupEvidence.capture(this.browser, tab, historyKey ? null : popupActionId(command), beginDispatch => inputHostTab(this.browser, tab, command.input, { uploadRoots: command._upload_roots, signal, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused: () => Boolean(this.arbiter?.chromeFocus), slow: (name, operation) => slowMark(this.timing, `input_wait ${name}`, operation), onDispatch: () => { onDispatch(); return beginDispatch(); }, viewport:{css_width:this.pageSize(tab.tab_id).width,css_height:this.pageSize(tab.tab_id).height}, asyncScroll: ()=>viewerActive()&&(handoverOrdered||owned?.attested&&typeof owned.valid==='function'&&owned.valid()), nativeWheel, nativeClick, nativeKey, resolveMirror: input => this.mirror.resolveInput(tab,input,scope,signal), navigateHistory: (direction, context) => this.tabHistory.navigateHistory(tab.tab_id, direction, { ...context, deferred: this.webBotAuthRestoreUrls.has(tab.tab_id) }) }));
           };
           if (command.input.kind === 'upload') this.activeUploads.add(tab.tab_id);
@@ -4297,13 +4298,19 @@ export class KernelBrowserHost {
         throw error;
       }
       const post = timestamp();
-      if(command.input.kind === 'scroll')this.scrolling.set(tab.tab_id,{document_id:tab.document_id,until:performance.now()+400});
+      if(command.input.kind === 'scroll' || mirrorScroll)this.scrolling.set(tab.tab_id,{document_id:tab.document_id,until:performance.now()+400});
       // MP-08/MP-10: a person's wheel cannot add, close or retarget a Tab; the state events and the next state read do.
       // A viewer's key is the same: no input-lane reconcile (the lane serializes the next key behind it).
       if (historyKey) this.header.invalidate(tab.tab_id);
       if (['scroll', 'key'].includes(command.input.kind) && command._display_input === true && !historyKey) return this.observe(this.tabState(), null, scope);
       // B3-perf: a hover move cannot open, close or retarget a Tab either (up to one per frame while the pointer moves).
       if (hoverMove(command)) return this.observe(this.tabState(), null, scope);
+      // Row 3159: a human mirror wheel scroll or scroll_to cannot add, close or retarget a Tab either; never block
+      // wheel throughput on a synchronous all-tab reconcile when tabGroups.cachedActive() is unavailable.
+      if (!agentRequest && !uploadResult && command.input.kind === 'mirror' && ['scroll', 'scroll_to'].includes(command.input.action?.kind)) {
+        if (selection && this.pendingActive === selection) this.pendingActive = null;
+        return this.observe(this.tabState(), null, scope);
+      }
       // Mirror inputs on a Tab confirmed to be in front by the cached native active snapshot do not need
       // a synchronous all-tab reconcile blocking the input lane (target/frame events update state).
       const activeMirrorFront = !agentRequest && !uploadResult && typeof this.tabGroups?.cachedActive === 'function' && this.activeTarget === tab.target_id && this.tabGroups.cachedActive() === tab.target_id;
