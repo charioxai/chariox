@@ -127,7 +127,39 @@ impl KernelRuntimeState {
                 .and_then(|voice| voice.check_for_dictation_filter(owner));
             match &command {
                 DictationCommand::Transcribe { upload_id, .. } => {
-                    if let Some(raw_pcm) =
+                    if !remote {
+                        if let Some((generation, committed_bytes, tail_pcm)) = self
+                            .owned
+                            .dictation
+                            .snapshot_local_uncommitted_tail(owner, upload_id)
+                        {
+                            let filtered = crate::voice::owner_segment_filter::filter_pcm_for_owner(
+                                tail_pcm,
+                                owner_filter.as_deref(),
+                                crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits,
+                            )
+                            .await;
+                            if filtered.segments_dropped > 0 || filtered.foreground_trimmed {
+                                crate::logging::info_with_fields(
+                                    "dictation.filter",
+                                    "filtered open-phone dictation audio",
+                                    serde_json::json!({
+                                        "segments_checked": filtered.segments_checked,
+                                        "segments_dropped": filtered.segments_dropped,
+                                        "foreground_trimmed": filtered.foreground_trimmed,
+                                        "out_bytes": filtered.pcm.len(),
+                                    }),
+                                );
+                            }
+                            Some(crate::dictation::DictationPcmOverride::FinalTail {
+                                generation,
+                                committed_bytes,
+                                pcm: filtered.pcm,
+                            })
+                        } else {
+                            None
+                        }
+                    } else if let Some(raw_pcm) =
                         self.owned.dictation.snapshot_upload_pcm(owner, upload_id)
                     {
                         let filtered = crate::voice::owner_segment_filter::filter_pcm_for_owner(
@@ -154,7 +186,38 @@ impl KernelRuntimeState {
                     }
                 }
                 DictationCommand::TranscribePartial { upload_id, .. } => {
-                    if let Some((generation, total_bytes, raw_pcm)) = self
+                    if !remote {
+                        // Detect >= 450 ms pause on RAW uncommitted PCM (in original upload
+                        // coordinates) BEFORE foreground trimming shortens trailing silence to
+                        // 300 ms, then owner-filter only the selected speech piece.
+                        if let Some(piece) = self
+                            .owned
+                            .dictation
+                            .snapshot_local_pause_piece(owner, upload_id)
+                        {
+                            let pcm = if piece.cut_abs_bytes.is_some() {
+                                crate::voice::owner_segment_filter::filter_pcm_for_owner(
+                                    piece.piece_pcm,
+                                    owner_filter.as_deref(),
+                                    crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits,
+                                )
+                                .await
+                                .pcm
+                            } else {
+                                Vec::new()
+                            };
+                            Some(crate::dictation::DictationPcmOverride::Partial(
+                                crate::dictation::FilteredPartialWindow {
+                                    generation: piece.generation,
+                                    total_bytes: piece.total_bytes,
+                                    local_pause_cut_abs: Some(piece.cut_abs_bytes),
+                                    pcm,
+                                },
+                            ))
+                        } else {
+                            None
+                        }
+                    } else if let Some((generation, total_bytes, raw_pcm)) = self
                         .owned
                         .dictation
                         .snapshot_partial_window(owner, upload_id)
@@ -169,6 +232,7 @@ impl KernelRuntimeState {
                             crate::dictation::FilteredPartialWindow {
                                 generation,
                                 total_bytes,
+                                local_pause_cut_abs: None,
                                 pcm: filtered.pcm,
                             },
                         ))
@@ -483,8 +547,9 @@ mod row_2557_open_phone_mic_tests {
             .unwrap();
 
         // A guest holds the open phone and deliberately presses the microphone button:
-        // no segment fits the owner, so both TranscribePartial and Transcribe must keep the speech.
-        let guest_pcm = owner_voice_fixture::speech(4, true);
+        // no segment fits the owner, so both TranscribePartial (after a pause) and Transcribe must keep the speech.
+        let mut guest_pcm = owner_voice_fixture::speech(4, true);
+        guest_pcm.extend(std::iter::repeat_n(0_u8, 16_000 * 2 * 600 / 1000));
         upload_pcm(&state, owner, "guest-only", &guest_pcm).await;
 
         let partial_cmd = DictationCommand::TranscribePartial {
@@ -665,21 +730,26 @@ mod row_2557_open_phone_mic_tests {
             .record(owner, &owner_voice_fixture::speech(20, false))
             .unwrap();
 
-        // Upload initial 2 s of owner speech (64,000 bytes).
-        let first_chunk = owner_voice_fixture::speech(2, false);
+        // Upload initial 2 s of owner speech + 600 ms pause (83,200 bytes).
+        let mut first_chunk = owner_voice_fixture::speech(2, false);
+        first_chunk.extend(std::iter::repeat_n(0_u8, 16_000 * 2 * 600 / 1000));
         let first_len = first_chunk.len() as u64;
         upload_pcm(&state, owner, "watermark-upload", &first_chunk).await;
 
-        // Snapshot watermark BEFORE concurrent append, then append 2 s more (total 128,000 bytes)
-        // to reproduce an AppendAudio landing while the async owner comparison is suspended.
-        let (snap_gen, snap_total, raw_window) = state
+        // Snapshot pause piece BEFORE concurrent append, then append a second 2 s + 600 ms
+        // pause clause to reproduce an AppendAudio landing while async owner filtering suspends.
+        let piece = state
             .owned
             .dictation
-            .snapshot_partial_window(owner, "watermark-upload")
+            .snapshot_local_pause_piece(owner, "watermark-upload")
             .expect("partial snapshot exists");
-        assert_eq!(snap_total, first_len);
+        assert_eq!(piece.total_bytes, first_len);
+        let first_cut = piece
+            .cut_abs_bytes
+            .expect("first pause-terminated clause must yield a cut");
 
-        let second_chunk = owner_voice_fixture::speech(2, false);
+        let mut second_chunk = owner_voice_fixture::speech(2, false);
+        second_chunk.extend(std::iter::repeat_n(0_u8, 16_000 * 2 * 600 / 1000));
         {
             use base64::Engine as _;
             let append_cmd = DictationCommand::AppendAudio {
@@ -701,10 +771,10 @@ mod row_2557_open_phone_mic_tests {
                 .unwrap();
         }
 
-        // Now deliver the pre-append filtered partial paired with its original watermark.
+        // Now deliver the pre-append filtered partial paired with its original watermark & cut.
         let owner_filter = owner_voice.check_for_dictation_filter(owner);
         let filtered = crate::voice::owner_segment_filter::filter_pcm_for_owner(
-            raw_window,
+            piece.piece_pcm,
             owner_filter.as_deref(),
             crate::voice::owner_segment_filter::OwnerFilterMode::KeepUnlessOwnerFits,
         )
@@ -724,8 +794,9 @@ mod row_2557_open_phone_mic_tests {
                 Vec::new(),
                 Some(crate::dictation::DictationPcmOverride::Partial(
                     crate::dictation::FilteredPartialWindow {
-                        generation: snap_gen,
-                        total_bytes: snap_total,
+                        generation: piece.generation,
+                        total_bytes: piece.total_bytes,
+                        local_pause_cut_abs: Some(Some(first_cut)),
                         pcm: filtered.pcm,
                     },
                 )),
@@ -740,12 +811,12 @@ mod row_2557_open_phone_mic_tests {
             panic!("expected partial transcript");
         };
         assert_eq!(
-            first_processed, first_len,
-            "partial must record its original pre-append watermark ({first_len}), never the later upload length"
+            first_processed, first_cut,
+            "partial must record its original pre-append commit cut ({first_cut}), never the later upload length"
         );
 
         // Immediate catch-up TranscribePartial must NOT hit the stale cache: it must decode the
-        // full 4 s (first + appended second chunk) and advance processed_bytes to 128,000.
+        // newly appended second clause and advance processed_bytes past first_len.
         let catchup_cmd = DictationCommand::TranscribePartial {
             upload_id: "watermark-upload".into(),
             context: None,
@@ -769,10 +840,10 @@ mod row_2557_open_phone_mic_tests {
         else {
             panic!("expected catch-up partial transcript");
         };
-        assert_eq!(
-            catchup_processed,
-            first_len + second_chunk.len() as u64,
-            "catch-up partial must decode the newly appended trailing audio"
+        assert!(
+            catchup_processed > first_len
+                && catchup_processed <= first_len + second_chunk.len() as u64,
+            "catch-up partial must commit the newly appended second clause: got {catchup_processed} (first_len={first_len})"
         );
         let samples_seen = seen.lock().unwrap().clone();
         assert_eq!(
@@ -780,9 +851,215 @@ mod row_2557_open_phone_mic_tests {
             2,
             "catch-up partial must invoke STT a second time instead of returning stale cache"
         );
+    }
+
+    #[tokio::test]
+    async fn part3a_dictation_request_preserves_pause_before_foreground_trimming_and_stop_decodes_tail_only(
+    ) {
+        // Reviewer P2 #2: even without an enrolled voice print, filter_pcm_for_owner foreground
+        // trimming keeps only 300 ms of trailing silence. dictation_request must detect the
+        // >= 450 ms pause on raw PCM BEFORE filtering so the clause commits while speaking, and
+        // Stop filters/decodes only the uncommitted tail.
+        let (_dir, state, stt_calls, seen, _state_root) = build_open_phone_runtime();
+        let owner = "owner-p2-raw-pause";
+        let mut clause1 = owner_voice_fixture::speech(1, false);
+        clause1.extend(std::iter::repeat_n(0_u8, 16_000 * 2 * 600 / 1000));
+        upload_pcm(&state, owner, "p2-pause", &clause1).await;
+
+        let partial_cmd = DictationCommand::TranscribePartial {
+            upload_id: "p2-pause".into(),
+            context: None,
+        };
+        let partial_req = KernelCommand::from_local_request(
+            "open-phone-p2-partial",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: partial_cmd.clone(),
+            }),
+        );
+        let DictationResult::PartialTranscript {
+            text,
+            processed_bytes,
+            ..
+        } = state
+            .dictation_request(&partial_req, owner, partial_cmd, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected partial transcript");
+        };
         assert!(
-            samples_seen[1] > samples_seen[0],
-            "catch-up partial must decode more samples than pre-append partial: {samples_seen:?}"
+            !text.is_empty(),
+            "clause followed by 600 ms pause must commit through dictation_request despite 300 ms foreground trim"
+        );
+        assert!(
+            processed_bytes >= 32_000 && processed_bytes <= clause1.len() as u64,
+            "commit watermark {processed_bytes} must fall inside clause 1's trailing pause"
+        );
+        assert_eq!(stt_calls.load(Ordering::SeqCst), 1);
+
+        // Append 1 s tail and call Transcribe (Stop) through dictation_request: must decode ONLY the tail.
+        let tail = owner_voice_fixture::speech(1, false);
+        {
+            use base64::Engine as _;
+            let append_cmd = DictationCommand::AppendAudio {
+                upload_id: "p2-pause".into(),
+                offset: clause1.len() as u64,
+                pcm_base64: base64::engine::general_purpose::STANDARD.encode(&tail),
+            };
+            let append_req = KernelCommand::from_local_request(
+                "open-phone-p2-tail-append",
+                None,
+                None,
+                &LocalDaemonRequest::Dictation(DictationRequest {
+                    command: append_cmd.clone(),
+                }),
+            );
+            state
+                .dictation_request(&append_req, owner, append_cmd, true)
+                .await
+                .unwrap();
+        }
+        let stop_cmd = DictationCommand::Transcribe {
+            upload_id: "p2-pause".into(),
+            context: None,
+        };
+        let stop_req = KernelCommand::from_local_request(
+            "open-phone-p2-stop",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: stop_cmd.clone(),
+            }),
+        );
+        let DictationResult::Transcript {
+            text: final_text, ..
+        } = state
+            .dictation_request(&stop_req, owner, stop_cmd, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected final transcript");
+        };
+        assert_eq!(stt_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            final_text.contains(' '),
+            "final transcript must join committed piece and Stop tail: {final_text:?}"
+        );
+        let samples = seen.lock().unwrap().clone();
+        assert!(
+            samples[1] < 32_000,
+            "Stop through dictation_request must decode ONLY the ~1 s tail, got {} samples",
+            samples[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn part3a_dictation_request_beyond_30s_keeps_original_upload_commit_coordinates() {
+        // Reviewer P2 #3: 35 s continuous speech + 550 ms pause + 1 s new speech (> 30 s window).
+        // First pause commit must record exact original upload byte offset (~35.27 s, NOT ~28.7 s),
+        // and the next pause must decode only the ~1 s second clause without duplicating speech.
+        let (_dir, state, stt_calls, seen, _state_root) = build_open_phone_runtime();
+        let owner = "owner-p2-beyond30s";
+        let speech_35s = owner_voice_fixture::speech(35, false);
+        let pause_550ms = vec![0_u8; 16_000 * 2 * 550 / 1000];
+        let speech_1s = owner_voice_fixture::speech(1, false);
+        let mut initial =
+            Vec::with_capacity(speech_35s.len() + pause_550ms.len() + speech_1s.len());
+        initial.extend_from_slice(&speech_35s);
+        initial.extend_from_slice(&pause_550ms);
+        initial.extend_from_slice(&speech_1s);
+        upload_pcm(&state, owner, "p2-long", &initial).await;
+
+        let partial_cmd = DictationCommand::TranscribePartial {
+            upload_id: "p2-long".into(),
+            context: None,
+        };
+        let partial_req = KernelCommand::from_local_request(
+            "open-phone-p2-long-1",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: partial_cmd.clone(),
+            }),
+        );
+        let DictationResult::PartialTranscript {
+            processed_bytes: first_cut,
+            ..
+        } = state
+            .dictation_request(&partial_req, owner, partial_cmd.clone(), true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected partial transcript");
+        };
+        let min_expected = speech_35s.len() as u64;
+        let max_expected = (speech_35s.len() + pause_550ms.len()) as u64;
+        assert!(
+            first_cut >= min_expected && first_cut <= max_expected,
+            "commit watermark {first_cut} must stay in original upload coordinates ({min_expected}..={max_expected}), not 30 s window-relative"
+        );
+        assert_eq!(stt_calls.load(Ordering::SeqCst), 1);
+
+        // Append another 550 ms pause so the 1 s clause commits on the second partial.
+        {
+            use base64::Engine as _;
+            let append_cmd = DictationCommand::AppendAudio {
+                upload_id: "p2-long".into(),
+                offset: initial.len() as u64,
+                pcm_base64: base64::engine::general_purpose::STANDARD.encode(&pause_550ms),
+            };
+            let append_req = KernelCommand::from_local_request(
+                "open-phone-p2-long-append",
+                None,
+                None,
+                &LocalDaemonRequest::Dictation(DictationRequest {
+                    command: append_cmd.clone(),
+                }),
+            );
+            state
+                .dictation_request(&append_req, owner, append_cmd, true)
+                .await
+                .unwrap();
+        }
+        let partial_req2 = KernelCommand::from_local_request(
+            "open-phone-p2-long-2",
+            None,
+            None,
+            &LocalDaemonRequest::Dictation(DictationRequest {
+                command: partial_cmd.clone(),
+            }),
+        );
+        let DictationResult::PartialTranscript {
+            processed_bytes: second_cut,
+            ..
+        } = state
+            .dictation_request(&partial_req2, owner, partial_cmd, true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected second partial transcript");
+        };
+        assert!(
+            second_cut >= initial.len() as u64,
+            "second commit watermark {second_cut} must advance past the 1 s new speech ({})",
+            initial.len()
+        );
+        assert_eq!(stt_calls.load(Ordering::SeqCst), 2);
+        let samples = seen.lock().unwrap().clone();
+        assert!(
+            samples[0] >= 480_000,
+            "first piece must cover the ~35 s clause, got {} samples",
+            samples[0]
+        );
+        // Second piece is ~1 s new speech + ~0.55 s flanking pause halves + ~0.5 s prepare_local_samples
+        // silence padding (~33 k samples), nowhere near the >115 k samples a window-relative offset would duplicate.
+        assert!(
+            samples[1] < 48_000 && samples[1] * 4 < samples[0],
+            "second piece after 35 s commit must decode ONLY the ~1 s new speech (no duplicated prior speech), got {} samples (first={})",
+            samples[1],
+            samples[0]
         );
     }
 }

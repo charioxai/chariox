@@ -108,6 +108,20 @@ pub struct Inner {
     partials_slow_until: Option<std::time::Instant>,
 }
 
+/// Raw uncommitted PCM cut at a real `>= 450 ms` pause BEFORE foreground trimming,
+/// carrying exact original upload byte coordinates so owner-voice filtering never trims away
+/// the pause or shifts commit watermarks past 30 s.
+#[derive(Debug, Clone)]
+pub struct LocalPausePiece {
+    pub generation: u64,
+    pub total_bytes: u64,
+    /// Exact byte offset in the original upload (`committed_start + cut_rel`), or `None`
+    /// if no `>= 450 ms` pause has occurred yet in the uncommitted audio.
+    pub cut_abs_bytes: Option<u64>,
+    /// Raw PCM slice `committed_start..cut_abs_bytes` ready for optional owner-voice filtering.
+    pub piece_pcm: Vec<u8>,
+}
+
 /// Pre-filtered partial audio paired with the exact `(generation, total_bytes)` upload watermark
 /// from which it was snapshotted, so concurrent appends during async filtering are never marked
 /// as processed.
@@ -115,6 +129,11 @@ pub struct Inner {
 pub struct FilteredPartialWindow {
     pub generation: u64,
     pub total_bytes: u64,
+    /// When `Some`, local pause detection already ran on raw uncommitted PCM before filtering:
+    /// `Some(Some(cut_abs))` carries the exact original-upload commit byte offset for `pcm`,
+    /// and `Some(None)` means no `>= 450 ms` pause occurred yet (skip decode).
+    /// `None` is the remote rolling-window path.
+    pub local_pause_cut_abs: Option<Option<u64>>,
     pub pcm: Vec<u8>,
 }
 
@@ -122,7 +141,22 @@ pub struct FilteredPartialWindow {
 #[derive(Debug, Clone)]
 pub enum DictationPcmOverride {
     Final(Vec<u8>),
+    /// Filtered uncommitted tail for local dictation (`committed_bytes` at snapshot time).
+    FinalTail {
+        generation: u64,
+        committed_bytes: u64,
+        pcm: Vec<u8>,
+    },
     Partial(FilteredPartialWindow),
+}
+
+enum FinalPcmOverride {
+    Full(Vec<u8>),
+    Tail {
+        generation: u64,
+        committed_bytes: u64,
+        pcm: Vec<u8>,
+    },
 }
 
 pub struct DictationService {
@@ -378,7 +412,16 @@ impl DictationService {
             }
             DictationCommand::Transcribe { upload_id, .. } => {
                 let final_override = match pcm_override {
-                    Some(DictationPcmOverride::Final(pcm)) => Some(pcm),
+                    Some(DictationPcmOverride::Final(pcm)) => Some(FinalPcmOverride::Full(pcm)),
+                    Some(DictationPcmOverride::FinalTail {
+                        generation,
+                        committed_bytes,
+                        pcm,
+                    }) => Some(FinalPcmOverride::Tail {
+                        generation,
+                        committed_bytes,
+                        pcm,
+                    }),
                     _ => None,
                 };
                 self.transcribe_with_provider_hints_and_pcm(
@@ -691,6 +734,55 @@ impl DictationService {
             .map(|(generation, total_bytes, pcm)| (generation, total_bytes as u64, pcm))
     }
 
+    /// Inspects raw uncommitted PCM (from `committed_bytes` in original upload coordinates) for a
+    /// `>= 450 ms` pause BEFORE foreground trimming or owner-voice filtering can shorten silence.
+    pub fn snapshot_local_pause_piece(
+        &self,
+        owner: &str,
+        upload_id: &str,
+    ) -> Option<LocalPausePiece> {
+        let mut inner = self.lock();
+        let (generation, _) = inner.uploads.meta(owner, upload_id)?;
+        let committed_start = inner.partials.committed_bytes(owner, upload_id, generation);
+        let (snap_gen, snap_total, uncommitted) =
+            inner
+                .uploads
+                .snapshot_from_offset(owner, upload_id, committed_start as usize)?;
+        let cut_rel =
+            audio::find_pause_commit_cut(&uncommitted).filter(|&cut| cut >= MIN_SPEECH_BYTES);
+        match cut_rel {
+            Some(cut) => Some(LocalPausePiece {
+                generation: snap_gen,
+                total_bytes: snap_total as u64,
+                cut_abs_bytes: Some(committed_start + cut as u64),
+                piece_pcm: uncommitted[..cut].to_vec(),
+            }),
+            None => Some(LocalPausePiece {
+                generation: snap_gen,
+                total_bytes: snap_total as u64,
+                cut_abs_bytes: None,
+                piece_pcm: Vec::new(),
+            }),
+        }
+    }
+
+    /// Snapshots only the raw uncommitted tail (from `committed_bytes`) for local `Transcribe`
+    /// so device-screen owner-voice filtering runs only on the tail rather than the whole upload.
+    pub fn snapshot_local_uncommitted_tail(
+        &self,
+        owner: &str,
+        upload_id: &str,
+    ) -> Option<(u64, u64, Vec<u8>)> {
+        let mut inner = self.lock();
+        let (generation, _) = inner.uploads.meta(owner, upload_id)?;
+        let committed_start = inner.partials.committed_bytes(owner, upload_id, generation);
+        let (snap_gen, _, tail) =
+            inner
+                .uploads
+                .snapshot_from_offset(owner, upload_id, committed_start as usize)?;
+        Some((snap_gen, committed_start, tail))
+    }
+
     pub fn status(&self, owner: &str) -> DictationStatus {
         let inner = self.lock();
         let used = self.model();
@@ -865,7 +957,7 @@ impl DictationService {
         vault: Option<crate::config::UserCredentialVaultConfig>,
         provider: DictationProvider,
         hints: Vec<String>,
-        pcm_override: Option<Vec<u8>>,
+        pcm_override: Option<FinalPcmOverride>,
     ) -> Result<DictationResult, DaemonError> {
         let service_changed = self.lock().settings.service != provider;
         if service_changed {
@@ -879,7 +971,7 @@ impl DictationService {
                 false,
             ));
         }
-        let (raw_pcm, language, committed_prefix) = {
+        let (upload_generation, raw_pcm, language, committed_prefix) = {
             let mut inner = self.lock();
             let (generation, pcm) = inner
                 .uploads
@@ -887,27 +979,48 @@ impl DictationService {
                 .map_err(audio_refusal)?;
             let committed = inner.partials.take_committed(owner, upload_id, generation);
             (
+                generation,
                 pcm,
                 languages::RecognitionLanguages::of(inner.settings.recognition.get(owner)),
                 committed,
             )
         };
         let filtered = pcm_override.is_some();
-        let (committed_text, committed_lang, pcm) =
-            if provider == DictationProvider::Local && pcm_override.is_none() {
+        let (committed_text, committed_lang, pcm) = match (provider, pcm_override) {
+            (
+                DictationProvider::Local,
+                Some(FinalPcmOverride::Tail {
+                    generation: snap_gen,
+                    committed_bytes: snap_committed,
+                    pcm: filtered_tail,
+                }),
+            ) => match committed_prefix {
+                Some((committed_bytes, text, lang))
+                    if snap_gen == upload_generation && snap_committed == committed_bytes =>
+                {
+                    (text, lang, filtered_tail)
+                }
+                Some((committed_bytes, text, lang)) => {
+                    let offset = (committed_bytes as usize).min(raw_pcm.len()) & !1;
+                    (text, lang, raw_pcm[offset..].to_vec())
+                }
+                None if snap_gen == upload_generation && snap_committed == 0 => {
+                    (String::new(), String::new(), filtered_tail)
+                }
+                None => (String::new(), String::new(), raw_pcm),
+            },
+            (DictationProvider::Local, None) => {
                 if let Some((committed_bytes, text, lang)) = committed_prefix {
                     let offset = (committed_bytes as usize).min(raw_pcm.len()) & !1;
                     (text, lang, raw_pcm[offset..].to_vec())
                 } else {
                     (String::new(), String::new(), raw_pcm)
                 }
-            } else {
-                (
-                    String::new(),
-                    String::new(),
-                    pcm_override.unwrap_or(raw_pcm),
-                )
-            };
+            }
+            (_, Some(FinalPcmOverride::Full(pcm))) => (String::new(), String::new(), pcm),
+            (_, Some(FinalPcmOverride::Tail { pcm, .. })) => (String::new(), String::new(), pcm),
+            (_, None) => (String::new(), String::new(), raw_pcm),
+        };
         let started = std::time::Instant::now();
         let pcm_bytes = pcm.len();
         let duration_ms = (pcm_bytes as u64 * 1000) / (DICTATION_SAMPLE_RATE_HZ as u64 * 2);
@@ -1243,7 +1356,14 @@ impl DictationService {
                 ));
             }
         };
-        let (generation, total_bytes, committed_start_bytes, window_pcm, language) = {
+        let (
+            generation,
+            total_bytes,
+            committed_start_bytes,
+            window_pcm,
+            precomputed_cut_abs,
+            language,
+        ) = {
             let mut inner = self.lock();
             let (current_gen, current_total_bytes) = inner
                 .uploads
@@ -1274,22 +1394,12 @@ impl DictationService {
                     }
                     return Ok(hypothesis);
                 }
-                let slice_pcm = if provider == DictationProvider::Local && committed_start > 0 {
-                    let window_origin = window.total_bytes.saturating_sub(window.pcm.len() as u64);
-                    let rel = committed_start.saturating_sub(window_origin) as usize & !1;
-                    if rel < window.pcm.len() {
-                        window.pcm[rel..].to_vec()
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    window.pcm
-                };
                 (
                     window.generation,
                     window.total_bytes,
                     committed_start,
-                    slice_pcm,
+                    window.pcm,
+                    window.local_pause_cut_abs,
                     language,
                 )
             } else {
@@ -1315,6 +1425,7 @@ impl DictationService {
                         snap_total as u64,
                         committed_start,
                         uncommitted_pcm,
+                        None,
                         language,
                     )
                 } else {
@@ -1322,19 +1433,40 @@ impl DictationService {
                         .uploads
                         .snapshot_window(owner, upload_id, PARTIAL_WINDOW_BYTES)
                         .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
-                    (snap_gen, snap_total as u64, 0, raw_window_pcm, language)
+                    (
+                        snap_gen,
+                        snap_total as u64,
+                        0,
+                        raw_window_pcm,
+                        None,
+                        language,
+                    )
                 }
             }
         };
         // Local streaming cuts ONLY at a real >= 450 ms silence pause (never by clock or mid-word).
-        // When no pause has happened yet, return already-committed text with zero model decode.
+        // When the runtime pre-cut raw uncommitted PCM before owner-voice filtering, trust that
+        // exact original-upload coordinate instead of re-scanning foreground-trimmed audio.
         let (piece_pcm, local_commit_end) = if provider == DictationProvider::Local {
-            match audio::find_pause_commit_cut(&window_pcm) {
-                Some(cut_rel) if cut_rel >= MIN_SPEECH_BYTES => (
-                    window_pcm[..cut_rel].to_vec(),
-                    Some(committed_start_bytes + cut_rel as u64),
-                ),
-                _ => {
+            match precomputed_cut_abs {
+                Some(Some(cut_abs)) if cut_abs > committed_start_bytes => {
+                    if window_pcm.len() < MIN_SPEECH_BYTES {
+                        // Owner-voice filter dropped this non-owner piece: advance the commit
+                        // watermark past it so it is never re-scanned or re-decoded later.
+                        let mut inner = self.lock();
+                        return Ok(inner.partials.record_committed_piece(
+                            owner,
+                            upload_id,
+                            generation,
+                            cut_abs,
+                            total_bytes,
+                            "",
+                            &language.label(),
+                        ));
+                    }
+                    (window_pcm, Some(cut_abs))
+                }
+                Some(_) => {
                     let mut inner = self.lock();
                     return Ok(inner.partials.mark_scanned(
                         owner,
@@ -1344,6 +1476,22 @@ impl DictationService {
                         &language.label(),
                     ));
                 }
+                None => match audio::find_pause_commit_cut(&window_pcm) {
+                    Some(cut_rel) if cut_rel >= MIN_SPEECH_BYTES => (
+                        window_pcm[..cut_rel].to_vec(),
+                        Some(committed_start_bytes + cut_rel as u64),
+                    ),
+                    _ => {
+                        let mut inner = self.lock();
+                        return Ok(inner.partials.mark_scanned(
+                            owner,
+                            upload_id,
+                            generation,
+                            total_bytes,
+                            &language.label(),
+                        ));
+                    }
+                },
             }
         } else {
             (window_pcm, None)
