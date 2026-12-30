@@ -174,34 +174,29 @@ test('mail_draft resolves spoken and spelled contact names directly, and disting
   });
   assert.deepEqual(spelled.sendSnapshot.to, ['veikko.halonen.test@example.fi']);
 
-  // One near match asks to retry with exact name.
-  await assert.rejects(
-    () =>
-      actions.mailDraft({
-        accountId: 'acc-1',
-        to: ['Aino Koronen Test'],
-        subject: 'Illallinen',
-        textBody: 'Nähdään kahdeksalta.',
-      }),
-    (err) => err.code === 'RECIPIENT_NEAR_MATCH' && /Aino Korhonen Test/.test(err.message),
-  );
+  // One near match asks to retry with exact name (ordinary non-error answer, nothing drafted).
+  const nearAino = await actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Aino Koronen Test'],
+    subject: 'Illallinen',
+    textBody: 'Nähdään kahdeksalta.',
+  });
+  assert.equal(nearAino.drafted, false);
+  assert.equal(nearAino.code, 'RECIPIENT_NEAR_MATCH');
+  assert.match(nearAino.message, /Aino Korhonen Test/);
 
-  // Single-token AND multi-token prefix hits with a close-spelling sibling ask ONE short question.
+  // Single-token AND multi-token prefix hits with a close-spelling sibling ask with clickable choices.
   for (const query of ['Sanna', 'Sanna Lind']) {
-    await assert.rejects(
-      () =>
-        actions.mailDraft({
-          accountId: 'acc-1',
-          to: [query],
-          subject: 'Kokous',
-          textBody: 'Huomenna kymmeneltä.',
-        }),
-      (err) =>
-        err.code === 'RECIPIENT_AMBIGUOUS' &&
-        /Sanna Lind Test/.test(err.message) &&
-        /Zanna Lindholm Test/.test(err.message),
-      `expected ambiguity for ${query}`,
-    );
+    const ambig = await actions.mailDraft({
+      accountId: 'acc-1',
+      to: [query],
+      subject: 'Kokous',
+      textBody: 'Huomenna kymmeneltä.',
+    });
+    assert.equal(ambig.drafted, false, `expected drafted:false for ${query}`);
+    assert.equal(ambig.code, 'RECIPIENT_AMBIGUOUS', `expected ambiguity for ${query}`);
+    assert.match(ambig.message, /Sanna Lind Test/);
+    assert.match(ambig.message, /Zanna Lindholm Test/);
   }
 
   // Hit past the 50-contact cap in search('', 50) still merges with the 1-edit sibling and asks.
@@ -215,15 +210,13 @@ test('mail_draft resolves spoken and spelled contact names directly, and disting
       },
     },
   });
-  await assert.rejects(
-    () => cappedActions.mailDraft({ accountId: 'acc-1', to: ['Zanna'], subject: 'Kokoontuminen', textBody: 'Hei.' }),
-    (err) =>
-      err.code === 'RECIPIENT_AMBIGUOUS' &&
-      /Sanna Lind Test/.test(err.message) &&
-      /Zanna Lindholm Test/.test(err.message),
-  );
+  const capped = await cappedActions.mailDraft({ accountId: 'acc-1', to: ['Zanna'], subject: 'Kokoontuminen', textBody: 'Hei.' });
+  assert.equal(capped.drafted, false);
+  assert.equal(capped.code, 'RECIPIENT_AMBIGUOUS');
+  assert.match(capped.message, /Sanna Lind Test/);
+  assert.match(capped.message, /Zanna Lindholm Test/);
 
-  // Unknown name and punctuation-only input refuse as RECIPIENT_NOT_FOUND (never scanning all contacts on "...").
+  // Unknown name and punctuation-only input return RECIPIENT_NOT_FOUND (never scanning all contacts on "...").
   let emptyQueries = 0;
   const punctActions = new MailActions({
     db,
@@ -235,22 +228,20 @@ test('mail_draft resolves spoken and spelled contact names directly, and disting
       },
     },
   });
-  await assert.rejects(
-    () => punctActions.mailDraft({ accountId: 'acc-1', to: ['...'], subject: 'Testi', textBody: 'Hei.' }),
-    (err) => err.code === 'RECIPIENT_NOT_FOUND',
-  );
+  const punct = await punctActions.mailDraft({ accountId: 'acc-1', to: ['...'], subject: 'Testi', textBody: 'Hei.' });
+  assert.equal(punct.drafted, false);
+  assert.equal(punct.code, 'RECIPIENT_NOT_FOUND');
   assert.equal(emptyQueries, 0, 'punctuation-only input must not trigger empty contacts search');
 
-  await assert.rejects(
-    () =>
-      actions.mailDraft({
-        accountId: 'acc-1',
-        to: ['Tapio Koskinen Test'],
-        subject: 'Hei',
-        textBody: 'Lyhyt viesti.',
-      }),
-    (err) => err.code === 'RECIPIENT_NOT_FOUND' && /spelled/i.test(err.message),
-  );
+  const notFound = await actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Tapio Koskinen Test'],
+    subject: 'Hei',
+    textBody: 'Lyhyt viesti.',
+  });
+  assert.equal(notFound.drafted, false);
+  assert.equal(notFound.code, 'RECIPIENT_NOT_FOUND');
+  assert.match(notFound.message, /spelled/i);
 
   // Contacts broker failure reports CONTACTS_UNAVAILABLE instead of false RECIPIENT_NOT_FOUND.
   const brokenActions = new MailActions({
@@ -303,7 +294,9 @@ test('mail_draft resolves spoken and spelled contact names directly, and disting
   const draftUi = uiActionsJson.uiActions.find((act) => act.name === 'mail_draft');
   assert.match(draftTool.description, /Never check contacts first/i);
   assert.match(draftTool.description, /differs only by sound or accent/i);
-  assert.match(draftTool.description, /ONE short question/i);
+  assert.match(draftTool.description, /clickable choices/i);
+  assert.match(draftTool.description, /Cancel/i);
+  assert.match(draftTool.description, /question tool/i);
   assert.doesNotMatch(draftTool.description, /Send\/Cancel/i);
   assert.doesNotMatch(sendTool.description, /Send\/Cancel/i);
   assert.match(sendTool.description, /to whom you sent it/i);
@@ -323,7 +316,7 @@ test('mail_draft accent-folds exact matches without asking and guards sound-only
 
   const book = [
     { name: 'José Morales Test', emails: [{ address: 'jose.morales.test@example.test' }], otherNames: [] },
-    { name: 'Miika Halonen Test', emails: [{ address: 'miika.halonen.test@example.fi' }], otherNames: [] },
+    { name: 'Henrik Halonen Test', emails: [{ address: 'henrik.halonen.test@example.fi' }], otherNames: [] },
   ];
   const contacts = {
     search: async (query) => {
@@ -352,25 +345,22 @@ test('mail_draft accent-folds exact matches without asking and guards sound-only
   });
   assert.deepEqual(accented.sendSnapshot.to, ['jose.morales.test@example.test']);
 
-  // Single sound/spelling near match refuses with RECIPIENT_NEAR_MATCH and sound/accent guard.
+  // Single sound/spelling near match returns RECIPIENT_NEAR_MATCH with sound/accent guard and 0 drafts.
   const draftsBefore = db.listDrafts({ accountId: 'acc-1' }).length;
-  await assert.rejects(
-    () =>
-      actions.mailDraft({
-        accountId: 'acc-1',
-        to: ['Mikka Halonen Test'],
-        subject: 'Hei',
-        textBody: 'Tavataan pian.',
-      }),
-    (err) =>
-      err.code === 'RECIPIENT_NEAR_MATCH' &&
-      /Miika Halonen Test/.test(err.message) &&
-      /differs only by sound or accent/i.test(err.message) &&
-      /Nothing was drafted/.test(err.message),
-  );
+  const nearHenrik = await actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Henrick Halonen Test'],
+    subject: 'Hei',
+    textBody: 'Tavataan pian.',
+  });
+  assert.equal(nearHenrik.drafted, false);
+  assert.equal(nearHenrik.code, 'RECIPIENT_NEAR_MATCH');
+  assert.match(nearHenrik.message, /Henrik Halonen Test/);
+  assert.match(nearHenrik.message, /differs only by sound or accent/i);
+  assert.match(nearHenrik.message, /Nothing was drafted/);
   assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, draftsBefore);
 
-  // A near-matched contact with 2+ distinct email addresses must refuse as RECIPIENT_AMBIGUOUS
+  // A near-matched contact with 2+ distinct email addresses must return RECIPIENT_AMBIGUOUS
   // listing all unique emails (never RECIPIENT_NEAR_MATCH inviting silent retry with emails[0]).
   const multiBook = [
     {
@@ -399,20 +389,17 @@ test('mail_draft accent-folds exact matches without asking and guards sound-only
       },
     },
   });
-  await assert.rejects(
-    () =>
-      multiNearOnlyActions.mailDraft({
-        accountId: 'acc-1',
-        to: ['Tumas Multi Test'],
-        subject: 'Hei',
-        textBody: 'Viesti.',
-      }),
-    (err) =>
-      err.code === 'RECIPIENT_AMBIGUOUS' &&
-      /tuomas\.home@example\.fi/.test(err.message) &&
-      /tuomas\.work@example\.fi/.test(err.message) &&
-      /Nothing was drafted/.test(err.message),
-  );
+  const multiNear = await multiNearOnlyActions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Tumas Multi Test'],
+    subject: 'Hei',
+    textBody: 'Viesti.',
+  });
+  assert.equal(multiNear.drafted, false);
+  assert.equal(multiNear.code, 'RECIPIENT_AMBIGUOUS');
+  assert.match(multiNear.message, /tuomas\.home@example\.fi/);
+  assert.match(multiNear.message, /tuomas\.work@example\.fi/);
+  assert.match(multiNear.message, /Nothing was drafted/);
   // Multi-candidate ambiguity also lists all unique emails for each candidate.
   const multiAmbigActions = new MailActions({
     db,
@@ -425,21 +412,18 @@ test('mail_draft accent-folds exact matches without asking and guards sound-only
       },
     },
   });
-  await assert.rejects(
-    () =>
-      multiAmbigActions.mailDraft({
-        accountId: 'acc-1',
-        to: ['Tuomas'],
-        subject: 'Hei',
-        textBody: 'Viesti.',
-      }),
-    (err) =>
-      err.code === 'RECIPIENT_AMBIGUOUS' &&
-      /tuomas\.home@example\.fi/.test(err.message) &&
-      /tuomas\.work@example\.fi/.test(err.message) &&
-      /tuomas\.other@example\.fi/.test(err.message) &&
-      /Nothing was drafted/.test(err.message),
-  );
+  const multiAmbig = await multiAmbigActions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Tuomas'],
+    subject: 'Hei',
+    textBody: 'Viesti.',
+  });
+  assert.equal(multiAmbig.drafted, false);
+  assert.equal(multiAmbig.code, 'RECIPIENT_AMBIGUOUS');
+  assert.match(multiAmbig.message, /tuomas\.home@example\.fi/);
+  assert.match(multiAmbig.message, /tuomas\.work@example\.fi/);
+  assert.match(multiAmbig.message, /tuomas\.other@example\.fi/);
+  assert.match(multiAmbig.message, /Nothing was drafted/);
   assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, draftsBefore);
 });
 
@@ -490,54 +474,46 @@ test('mail_draft refuses ambiguous multi-email, duplicate-name, and cc/bcc names
 
   assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, 0);
 
-  // 1. One contact with two distinct email addresses must refuse without saving any draft.
-  await assert.rejects(
-    () =>
-      actions.mailDraft({
-        accountId: 'acc-1',
-        to: ['Matti Meikäläinen Test'],
-        subject: 'Kokous',
-        textBody: 'Hei Matti.',
-      }),
-    (err) =>
-      err.code === 'RECIPIENT_AMBIGUOUS' &&
-      /matti\.home@example\.fi/.test(err.message) &&
-      /matti\.work@example\.fi/.test(err.message) &&
-      /Nothing was drafted/.test(err.message),
-  );
+  // 1. One contact with two distinct email addresses must return RECIPIENT_AMBIGUOUS without saving any draft.
+  const mattiRes = await actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Matti Meikäläinen Test'],
+    subject: 'Kokous',
+    textBody: 'Hei Matti.',
+  });
+  assert.equal(mattiRes.drafted, false);
+  assert.equal(mattiRes.code, 'RECIPIENT_AMBIGUOUS');
+  assert.match(mattiRes.message, /matti\.home@example\.fi/);
+  assert.match(mattiRes.message, /matti\.work@example\.fi/);
+  assert.match(mattiRes.message, /Nothing was drafted/);
   assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, 0);
 
-  // 2. Two contacts sharing the exact same name must refuse without saving any draft.
-  await assert.rejects(
-    () =>
-      actions.mailDraft({
-        accountId: 'acc-1',
-        to: ['Kaisa Korhonen Test'],
-        subject: 'Kokous',
-        textBody: 'Hei Kaisa.',
-      }),
-    (err) =>
-      err.code === 'RECIPIENT_AMBIGUOUS' &&
-      /kaisa\.one@example\.fi/.test(err.message) &&
-      /kaisa\.two@example\.fi/.test(err.message) &&
-      /Nothing was drafted/.test(err.message),
-  );
+  // 2. Two contacts sharing the exact same name must return RECIPIENT_AMBIGUOUS without saving any draft.
+  const kaisaRes = await actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Kaisa Korhonen Test'],
+    subject: 'Kokous',
+    textBody: 'Hei Kaisa.',
+  });
+  assert.equal(kaisaRes.drafted, false);
+  assert.equal(kaisaRes.code, 'RECIPIENT_AMBIGUOUS');
+  assert.match(kaisaRes.message, /kaisa\.one@example\.fi/);
+  assert.match(kaisaRes.message, /kaisa\.two@example\.fi/);
+  assert.match(kaisaRes.message, /Nothing was drafted/);
   assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, 0);
 
-  // 3. Ambiguous recipient in cc or bcc (even with valid `to`) must refuse without saving any draft.
+  // 3. Ambiguous recipient in cc or bcc (even with valid `to`) must return RECIPIENT_AMBIGUOUS without saving any draft.
   for (const field of ['cc', 'bcc']) {
-    await assert.rejects(
-      () =>
-        actions.mailDraft({
-          accountId: 'acc-1',
-          to: ['Aino Korhonen Test'],
-          [field]: ['Sanna'],
-          subject: 'Kokous',
-          textBody: 'Hei kaikille.',
-        }),
-      (err) => err.code === 'RECIPIENT_AMBIGUOUS' && /Nothing was drafted/.test(err.message),
-      `ambiguous ${field} must refuse`,
-    );
+    const ccRes = await actions.mailDraft({
+      accountId: 'acc-1',
+      to: ['Aino Korhonen Test'],
+      [field]: ['Sanna'],
+      subject: 'Kokous',
+      textBody: 'Hei kaikille.',
+    });
+    assert.equal(ccRes.drafted, false, `ambiguous ${field} must not draft`);
+    assert.equal(ccRes.code, 'RECIPIENT_AMBIGUOUS', `ambiguous ${field} must return RECIPIENT_AMBIGUOUS`);
+    assert.match(ccRes.message, /Nothing was drafted/);
   }
   assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, 0);
 
@@ -564,19 +540,16 @@ test('mail_draft refuses ambiguous multi-email, duplicate-name, and cc/bcc names
       },
     },
   });
-  await assert.rejects(
-    () =>
-      prefixActions.mailDraft({
-        accountId: 'acc-1',
-        to: ['Al'],
-        subject: 'Hello',
-        textBody: 'Quick note.',
-      }),
-    (err) =>
-      err.code === 'RECIPIENT_NEAR_MATCH' &&
-      /Alice Jones/.test(err.message) &&
-      /Nothing was drafted/.test(err.message),
-  );
+  const alRes = await prefixActions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Al'],
+    subject: 'Hello',
+    textBody: 'Quick note.',
+  });
+  assert.equal(alRes.drafted, false);
+  assert.equal(alRes.code, 'RECIPIENT_NEAR_MATCH');
+  assert.match(alRes.message, /Alice Jones/);
+  assert.match(alRes.message, /Nothing was drafted/);
   assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, 1);
 
   // 6. Non-exact whole-token match in a capped (>50) book must return RECIPIENT_NEAR_MATCH instead
@@ -596,19 +569,16 @@ test('mail_draft refuses ambiguous multi-email, duplicate-name, and cc/bcc names
       },
     },
   });
-  await assert.rejects(
-    () =>
-      largeBookActions.mailDraft({
-        accountId: 'acc-1',
-        to: ['Alice'],
-        subject: 'Hello',
-        textBody: 'Quick note.',
-      }),
-    (err) =>
-      err.code === 'RECIPIENT_NEAR_MATCH' &&
-      /Alice Jones/.test(err.message) &&
-      /Nothing was drafted/.test(err.message),
-  );
+  const aliceRes = await largeBookActions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Alice'],
+    subject: 'Hello',
+    textBody: 'Quick note.',
+  });
+  assert.equal(aliceRes.drafted, false);
+  assert.equal(aliceRes.code, 'RECIPIENT_NEAR_MATCH');
+  assert.match(aliceRes.message, /Alice Jones/);
+  assert.match(aliceRes.message, /Nothing was drafted/);
   assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, 1);
 });
 
@@ -644,39 +614,33 @@ test('M2755: second request after near match (cancel, changed name, existing dra
     smtp: { host: 'smtp.example.test', port: 465, tls: true },
   });
 
-  // M1 (Cancel after near match): refuses cleanly with 0 drafts and no active Compose draft.
-  await assert.rejects(
-    () =>
-      actions.mailDraft({
-        accountId: 'acc-1',
-        to: ['Aino Koronen Test'],
-        subject: 'Hei',
-        textBody: 'Nähdään pian.',
-      }),
-    (err) =>
-      err.code === 'RECIPIENT_NEAR_MATCH' &&
-      /Aino Korhonen Test/.test(err.message) &&
-      /Nothing was drafted/.test(err.message),
-  );
+  // M1 (Cancel after near match): returns non-error RECIPIENT_NEAR_MATCH with 0 drafts and no active Compose draft.
+  const m1Res = await actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Aino Koronen Test'],
+    subject: 'Hei',
+    textBody: 'Nähdään pian.',
+  });
+  assert.equal(m1Res.drafted, false);
+  assert.equal(m1Res.code, 'RECIPIENT_NEAR_MATCH');
+  assert.match(m1Res.message, /Aino Korhonen Test/);
+  assert.match(m1Res.message, /Nothing was drafted/);
   assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, 0);
   assert.equal(actions.activeComposeDraft, null);
 
-  // M2a (Fresh second request changes recipient name): different near-match refuses cleanly,
+  // M2a (Fresh second request changes recipient name): different near-match returns cleanly,
   // then exact second recipient drafts ONLY to Veikko (0 drafts to Aino).
-  await assert.rejects(
-    () =>
-      actions.mailDraft({
-        accountId: 'acc-1',
-        to: ['Veiko Halonen Test'],
-        subject: 'Hei',
-        textBody: 'Tulen pian.',
-      }),
-    (err) =>
-      err.code === 'RECIPIENT_NEAR_MATCH' &&
-      /Veikko Halonen Test/.test(err.message) &&
-      !/Aino Korhonen Test/.test(err.message) &&
-      /Nothing was drafted/.test(err.message),
-  );
+  const m2aRes = await actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Veiko Halonen Test'],
+    subject: 'Hei',
+    textBody: 'Tulen pian.',
+  });
+  assert.equal(m2aRes.drafted, false);
+  assert.equal(m2aRes.code, 'RECIPIENT_NEAR_MATCH');
+  assert.match(m2aRes.message, /Veikko Halonen Test/);
+  assert.doesNotMatch(m2aRes.message, /Aino Korhonen Test/);
+  assert.match(m2aRes.message, /Nothing was drafted/);
   assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, 0);
 
   const veikkoDraft = await actions.mailDraft({
@@ -705,18 +669,17 @@ test('M2755: second request after near match (cancel, changed name, existing dra
   assert.equal(ainoV1.draftVersion, 1);
   assert.deepEqual(ainoV1.sendSnapshot.to, ['aino.korhonen.test@example.fi']);
 
-  await assert.rejects(
-    () =>
-      actions.mailDraft({
-        draftId: ainoV1.draftId,
-        accountId: 'acc-1',
-        to: ['Veiko Halonen Test'],
-        subject: 'Kokous',
-        textBody: 'Huomenna klo 10.',
-      }),
-    (err) => err.code === 'RECIPIENT_NEAR_MATCH' && /Veikko Halonen Test/.test(err.message),
-  );
-  assert.equal(db.getDraft(ainoV1.draftId).version, 1, 'failed near-match update must leave draft at v1');
+  const m2bNear = await actions.mailDraft({
+    draftId: ainoV1.draftId,
+    accountId: 'acc-1',
+    to: ['Veiko Halonen Test'],
+    subject: 'Kokous',
+    textBody: 'Huomenna klo 10.',
+  });
+  assert.equal(m2bNear.drafted, false);
+  assert.equal(m2bNear.code, 'RECIPIENT_NEAR_MATCH');
+  assert.match(m2bNear.message, /Veikko Halonen Test/);
+  assert.equal(db.getDraft(ainoV1.draftId).version, 1, 'unconfirmed near-match update must leave draft at v1');
 
   const veikkoV2 = await actions.mailDraft({
     draftId: ainoV1.draftId,
@@ -757,29 +720,25 @@ test('M2755: second request after near match (cancel, changed name, existing dra
     },
   });
   const draftsBeforeM3 = db.listDrafts({ accountId: 'acc-1' }).length;
-  await assert.rejects(
-    () =>
-      largeBookActions.mailDraft({
-        accountId: 'acc-1',
-        to: ['Alice'],
-        subject: 'Hello',
-        textBody: 'Note 1.',
-      }),
-    (err) => err.code === 'RECIPIENT_NEAR_MATCH' && /Alice Jones/.test(err.message),
-  );
-  await assert.rejects(
-    () =>
-      largeBookActions.mailDraft({
-        accountId: 'acc-1',
-        to: ['Bob'],
-        subject: 'Hello',
-        textBody: 'Note 2.',
-      }),
-    (err) =>
-      err.code === 'RECIPIENT_NEAR_MATCH' &&
-      /Bob Smith/.test(err.message) &&
-      !/Alice Jones/.test(err.message),
-  );
+  const m3Alice = await largeBookActions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Alice'],
+    subject: 'Hello',
+    textBody: 'Note 1.',
+  });
+  assert.equal(m3Alice.drafted, false);
+  assert.equal(m3Alice.code, 'RECIPIENT_NEAR_MATCH');
+  assert.match(m3Alice.message, /Alice Jones/);
+  const m3Bob = await largeBookActions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Bob'],
+    subject: 'Hello',
+    textBody: 'Note 2.',
+  });
+  assert.equal(m3Bob.drafted, false);
+  assert.equal(m3Bob.code, 'RECIPIENT_NEAR_MATCH');
+  assert.match(m3Bob.message, /Bob Smith/);
+  assert.doesNotMatch(m3Bob.message, /Alice Jones/);
   assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, draftsBeforeM3);
 
   const bobExact = await largeBookActions.mailDraft({
@@ -820,23 +779,19 @@ test('M2755: second request after near match (cancel, changed name, existing dra
     },
   });
   const draftsBeforeM3b = db.listDrafts({ accountId: 'acc-1' }).length;
-  await assert.rejects(
-    () =>
-      overflowActions.mailDraft({
-        accountId: 'acc-1',
-        to: ['Aino. Korhonen'],
-        subject: 'Hei',
-        textBody: 'Tärkeä viesti.',
-      }),
-    (err) =>
-      err.code === 'RECIPIENT_AMBIGUOUS' &&
-      /Aino, Korhonen/.test(err.message) &&
-      /Aino Korhonen/.test(err.message) &&
-      /Nothing was drafted/.test(err.message),
-    'punctuation-variant duplicate across book must refuse as RECIPIENT_AMBIGUOUS instead of drafting to #52',
-  );
+  const m3bRes = await overflowActions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Aino. Korhonen'],
+    subject: 'Hei',
+    textBody: 'Tärkeä viesti.',
+  });
+  assert.equal(m3bRes.drafted, false);
+  assert.equal(m3bRes.code, 'RECIPIENT_AMBIGUOUS');
+  assert.match(m3bRes.message, /Aino, Korhonen/);
+  assert.match(m3bRes.message, /Aino Korhonen/);
+  assert.match(m3bRes.message, /Nothing was drafted/);
   // M3c (52-entry book with zero direct hits & duplicate punctuation variant past entry #50):
-  // exactFallback scans only 50 entries and MUST refuse with RECIPIENT_NEAR_MATCH when capped,
+  // exactFallback scans only 50 entries and MUST return RECIPIENT_NEAR_MATCH when capped,
   // instead of silently auto-drafting to entry #10 while missing entry #52.
   const overflowFallbackBook = [
     ...Array.from({ length: 9 }, (_, idx) => ({
@@ -863,19 +818,151 @@ test('M2755: second request after near match (cancel, changed name, existing dra
       },
     },
   });
+  const m3cRes = await overflowFallbackActions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Aino. Korhonen'],
+    subject: 'Hei',
+    textBody: 'Tärkeä viesti.',
+  });
+  assert.equal(m3cRes.drafted, false);
+  assert.equal(m3cRes.code, 'RECIPIENT_NEAR_MATCH');
+  assert.match(m3cRes.message, /Aino, Korhonen/);
+  assert.match(m3cRes.message, /Nothing was drafted/);
+  assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, draftsBeforeM3b);
+});
+
+test('mail_draft returns ordinary non-error button-choice answers for ambiguous/near contacts while real faults still throw', async (t) => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { MailDatabase } = await import('../runtime/db.mjs');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mail-draft-buttons-nonfault-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const db = new MailDatabase(tmp);
+  t.after(() => db.close());
+
+  const book = [
+    { name: 'Henrik Halonen Test', emails: [{ address: 'henrik.halonen@example.invalid' }], otherNames: [] },
+    { name: 'Sami Korhonen Test', emails: [{ address: 'sami.korhonen@example.invalid' }], otherNames: [] },
+    { name: 'Sani Korhonen Test', emails: [{ address: 'sani.korhonen@example.invalid' }], otherNames: [] },
+    {
+      name: 'Nora Salminen Test',
+      emails: [
+        { address: 'nora.home@example.invalid' },
+        { address: 'nora.work@example.invalid' },
+      ],
+      otherNames: [],
+    },
+  ];
+  const contacts = {
+    search: async (query) => {
+      const q = String(query ?? '').trim().toLowerCase();
+      if (!q) return book;
+      return book.filter((p) => p.name.toLowerCase().includes(q));
+    },
+  };
+  const actions = new MailActions({ db, log: { write() {} }, contacts });
+  await actions.mailAccountRegister({
+    id: 'acc-1',
+    email: 'owner@example.invalid',
+    displayName: 'Owner Test',
+    vaultAccountLabel: 'owner-mail',
+    imap: { host: 'imap.example.invalid', port: 993, tls: true },
+    smtp: { host: 'smtp.example.invalid', port: 465, tls: true },
+  });
+
+  // 1. Near contact with two addresses -> ordinary answer (NOT throw), 0 drafts, button guidance.
+  const twoAddr = await actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Norra Salminen Test'],
+    subject: 'Notes',
+    textBody: 'Uploaded the notes.',
+  });
+  assert.equal(twoAddr.drafted, false);
+  assert.equal(twoAddr.status, 'needs_choice');
+  assert.equal(twoAddr.code, 'RECIPIENT_AMBIGUOUS');
+  assert.deepEqual(
+    twoAddr.candidates.map((c) => c.email),
+    ['nora.home@example.invalid', 'nora.work@example.invalid'],
+  );
+  assert.match(twoAddr.message, /Nothing was drafted/);
+  assert.match(twoAddr.message, /button|choice/i);
+  assert.match(twoAddr.message, /Cancel/i);
+  assert.match(twoAddr.message, /question tool/i);
+  assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, 0);
+
+  // 2. Two near contacts -> ordinary answer (NOT throw), 0 drafts, button guidance.
+  const twoContacts = await actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Sari Korhonen Test'],
+    subject: 'Draft',
+    textBody: 'Please take a look.',
+  });
+  assert.equal(twoContacts.drafted, false);
+  assert.equal(twoContacts.status, 'needs_choice');
+  assert.equal(twoContacts.code, 'RECIPIENT_AMBIGUOUS');
+  assert.deepEqual(
+    twoContacts.candidates.map((c) => c.email),
+    ['sami.korhonen@example.invalid', 'sani.korhonen@example.invalid'],
+  );
+  assert.match(twoContacts.message, /Nothing was drafted/);
+  assert.match(twoContacts.message, /Cancel/i);
+  assert.match(twoContacts.message, /question tool/i);
+  assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, 0);
+
+  // 3. Single near match (Henrick -> Henrik) -> ordinary answer (NOT throw), 0 drafts, sound/accent guard + button fallback.
+  const near = await actions.mailDraft({
+    accountId: 'acc-1',
+    to: ['Henrick Halonen Test'],
+    subject: 'Schedule',
+    textBody: 'Thursday works for me.',
+  });
+  assert.equal(near.drafted, false);
+  assert.equal(near.status, 'needs_confirmation');
+  assert.equal(near.code, 'RECIPIENT_NEAR_MATCH');
+  assert.deepEqual(near.candidates, [
+    { name: 'Henrik Halonen Test', email: 'henrik.halonen@example.invalid' },
+  ]);
+  assert.match(near.message, /Henrik Halonen Test/);
+  assert.match(near.message, /differs only by sound or accent/i);
+  assert.match(near.message, /Cancel/i);
+  assert.match(near.message, /Nothing was drafted/);
+  assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, 0);
+
+  // 4. Real faults (unknown account, unavailable contacts) STILL throw.
   await assert.rejects(
     () =>
-      overflowFallbackActions.mailDraft({
-        accountId: 'acc-1',
-        to: ['Aino. Korhonen'],
-        subject: 'Hei',
-        textBody: 'Tärkeä viesti.',
+      actions.mailDraft({
+        accountId: 'missing-acc',
+        to: ['Norra Salminen Test'],
+        subject: 'Notes',
+        textBody: 'Test.',
       }),
-    (err) =>
-      err.code === 'RECIPIENT_NEAR_MATCH' &&
-      /Aino, Korhonen/.test(err.message) &&
-      /Nothing was drafted/.test(err.message),
-    'exactFallback at BOOK_SCAN_LIMIT must not silently auto-draft when a duplicate past #50 could be missed',
+    (err) => err.code === 'ACCOUNT_UNKNOWN',
   );
-  assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, draftsBeforeM3b);
+  const broken = new MailActions({
+    db,
+    log: { write() {} },
+    contacts: { search: async () => { throw new Error('contacts offline'); } },
+  });
+  await assert.rejects(
+    () =>
+      broken.mailDraft({
+        accountId: 'acc-1',
+        to: ['Henrik Halonen Test'],
+        subject: 'Hi',
+        textBody: 'Test.',
+      }),
+    (err) => err.code === 'CONTACTS_UNAVAILABLE',
+  );
+
+  // 5. Tool description instructs using buttons + Cancel via the question tool.
+  const toolsJson = JSON.parse(
+    fs.readFileSync(new URL('../schemas/tools.json', import.meta.url), 'utf8'),
+  );
+  const draftTool = toolsJson.tools.find((tool) => tool.name === 'mail_draft');
+  assert.match(draftTool.description, /button|clickable choice/i);
+  assert.match(draftTool.description, /Cancel/i);
+  assert.match(draftTool.description, /question tool/i);
 });

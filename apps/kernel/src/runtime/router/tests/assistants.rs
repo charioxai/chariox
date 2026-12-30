@@ -3156,9 +3156,11 @@ fn row_2755_assistant_instructions_pass_spoken_name_straight_to_mail_draft() {
         "assistant instructions must not contradict mail_draft by telling the assistant to check mail_people first"
     );
     assert!(
-        instructions.contains("ONE short question")
+        instructions.contains("clickable choices")
+            && instructions.contains("Cancel")
+            && instructions.contains("question tool")
             && instructions.contains("have the name spelled"),
-        "assistant instructions must ask one short question on multiple/missing matches and offer spelling"
+        "assistant instructions must ask with clickable button choices + Cancel via the question tool and offer spelling"
     );
     assert!(
         instructions.contains("differs by sound or accent"),

@@ -839,12 +839,19 @@ export class MailActions {
     if (!needsLookup) {
       return this.#createMailDraft(input);
     }
-    return this.#resolveMailDraftRecipients(input).then((resolved) => this.#createMailDraft(resolved));
+    return this.#resolveMailDraftRecipients(input).then((resolution) =>
+      resolution.ok ? this.#createMailDraft(resolution.input) : resolution.outcome,
+    );
   }
 
   async #resolveMailDraftRecipients(input) {
+    if (!this.db.getAccount(input.accountId)) {
+      const err = new Error(`Unknown mail account: ${input.accountId}`);
+      err.code = 'ACCOUNT_UNKNOWN';
+      throw err;
+    }
     const resolveList = async (list) => {
-      if (!Array.isArray(list)) return list;
+      if (!Array.isArray(list)) return { ok: true, list };
       const out = [];
       for (const raw of list) {
         const s = String(raw ?? '').trim();
@@ -852,16 +859,22 @@ export class MailActions {
           out.push(raw);
           continue;
         }
-        out.push(await this.#resolveContactEmail(s));
+        const resolved = await this.#resolveContactEmail(s);
+        if (!resolved.ok) {
+          return resolved;
+        }
+        out.push(resolved.email);
       }
-      return out;
+      return { ok: true, list: out };
     };
-    return {
-      ...input,
-      ...(Array.isArray(input.to) ? { to: await resolveList(input.to) } : {}),
-      ...(Array.isArray(input.cc) ? { cc: await resolveList(input.cc) } : {}),
-      ...(Array.isArray(input.bcc) ? { bcc: await resolveList(input.bcc) } : {}),
-    };
+    const next = { ...input };
+    for (const field of ['to', 'cc', 'bcc']) {
+      if (!Array.isArray(input[field])) continue;
+      const res = await resolveList(input[field]);
+      if (!res.ok) return res;
+      next[field] = res.list;
+    }
+    return { ok: true, input: next };
   }
 
   async #searchContactsStrict(query, limit) {
@@ -901,11 +914,7 @@ export class MailActions {
         .trim();
     const wanted = fold(query);
     if (!wanted) {
-      const err = new Error(
-        `No saved contact with an email address matches '${said}'. Tell the person nobody in their contacts matched and offer to have the name spelled or ask for their email address. Nothing was drafted.`,
-      );
-      err.code = 'RECIPIENT_NOT_FOUND';
-      throw err;
+      return { ok: false, outcome: recipientNotFoundOutcome(said) };
     }
 
     const people = await this.#searchContactsStrict(query, 20);
@@ -950,12 +959,12 @@ export class MailActions {
         ),
       ]);
       if (exactMerged.length > 1) {
-        throw recipientAmbiguousError(said, exactMerged);
+        return { ok: false, outcome: recipientAmbiguousOutcome(said, exactMerged) };
       }
       return formatSingleContactEmail(said, exactMerged[0]);
     }
     if (exact.length > 1) {
-      throw recipientAmbiguousError(said, exact);
+      return { ok: false, outcome: recipientAmbiguousOutcome(said, exact) };
     }
 
     if (candidates.length === 1) {
@@ -974,15 +983,15 @@ export class MailActions {
         ...withEmail(all).filter((p) => isNearNameMatch(wanted, fold(p.name), p.otherNames.map(fold))),
       ]);
       if (near.length > 1) {
-        throw recipientAmbiguousError(said, near);
+        return { ok: false, outcome: recipientAmbiguousOutcome(said, near) };
       }
       if (isWholeTokenMatch && all.length < BOOK_SCAN_LIMIT) {
         return formatSingleContactEmail(said, hit);
       }
-      throw recipientNearMatchError(said, hit);
+      return { ok: false, outcome: recipientNearMatchOutcome(said, hit) };
     }
     if (candidates.length > 1) {
-      throw recipientAmbiguousError(said, candidates);
+      return { ok: false, outcome: recipientAmbiguousOutcome(said, candidates) };
     }
 
     // No direct search hit: check full contact list (up to BOOK_SCAN_LIMIT) for exact punctuation-folded or near matches.
@@ -995,26 +1004,22 @@ export class MailActions {
       if (all.length < BOOK_SCAN_LIMIT) {
         return formatSingleContactEmail(said, exactFallback[0]);
       }
-      throw recipientNearMatchError(said, exactFallback[0]);
+      return { ok: false, outcome: recipientNearMatchOutcome(said, exactFallback[0]) };
     }
     if (exactFallback.length > 1) {
-      throw recipientAmbiguousError(said, exactFallback);
+      return { ok: false, outcome: recipientAmbiguousOutcome(said, exactFallback) };
     }
     const near = dedupPeople(
       allWithEmail.filter((p) => isNearNameMatch(wanted, fold(p.name), p.otherNames.map(fold))),
     );
     if (near.length === 1) {
-      throw recipientNearMatchError(said, near[0]);
+      return { ok: false, outcome: recipientNearMatchOutcome(said, near[0]) };
     }
     if (near.length > 1) {
-      throw recipientAmbiguousError(said, near);
+      return { ok: false, outcome: recipientAmbiguousOutcome(said, near) };
     }
 
-    const err = new Error(
-      `No saved contact with an email address matches '${said}'. Tell the person nobody in their contacts matched and offer to have the name spelled or ask for their email address. Nothing was drafted.`,
-    );
-    err.code = 'RECIPIENT_NOT_FOUND';
-    throw err;
+    return { ok: false, outcome: recipientNotFoundOutcome(said) };
   }
 
   #createMailDraft(input) {
@@ -2290,41 +2295,68 @@ function uniqueEmails(emails) {
 function formatSingleContactEmail(said, person) {
   const unique = uniqueEmails(person.emails);
   if (unique.length > 1) {
-    const err = new Error(
-      `'${person.name}' has more than one email address (${unique.join(', ')}). Ask the person one short question to pick which one, then call mail_draft again with that email address. Nothing was drafted.`,
-    );
-    err.code = 'RECIPIENT_AMBIGUOUS';
-    throw err;
+    return {
+      ok: false,
+      outcome: {
+        drafted: false,
+        status: 'needs_choice',
+        code: 'RECIPIENT_AMBIGUOUS',
+        query: said,
+        candidates: unique.map((email) => ({ name: person.name, email })),
+        message: `'${person.name}' has more than one email address (${unique.join(', ')}). Nothing was drafted. Ask with clickable choices (one per address plus Cancel, using your question tool; plain text only if no buttons exist), then call mail_draft again with that email address.`,
+      },
+    };
   }
-  return unique[0];
+  return { ok: true, email: unique[0] };
 }
 
-function recipientNearMatchError(said, person) {
+function recipientNearMatchOutcome(said, person) {
   const unique = uniqueEmails(person.emails);
   if (unique.length > 1) {
-    const err = new Error(
-      `No exact contact named '${said}'; the closest saved contact '${person.name}' has more than one email address (${unique.join(', ')}). Ask the person one short question to pick which one, then call mail_draft again with that email address. Nothing was drafted.`,
-    );
-    err.code = 'RECIPIENT_AMBIGUOUS';
-    return err;
+    return {
+      drafted: false,
+      status: 'needs_choice',
+      code: 'RECIPIENT_AMBIGUOUS',
+      query: said,
+      candidates: unique.map((email) => ({ name: person.name, email })),
+      message: `No exact contact named '${said}'; the closest saved contact '${person.name}' has more than one email address (${unique.join(', ')}). Nothing was drafted. Ask with clickable choices (one per address plus Cancel, using your question tool; plain text only if no buttons exist), then call mail_draft again with that email address.`,
+    };
   }
-  const err = new Error(
-    `No contact named '${said}' with an email address; the closest saved contact is '${person.name}' (${unique[0]}). If that is the sole near match and differs only by sound or accent, call mail_draft again with that exact name or email address; otherwise ask them one short question. Nothing was drafted.`,
-  );
-  err.code = 'RECIPIENT_NEAR_MATCH';
-  return err;
+  return {
+    drafted: false,
+    status: 'needs_confirmation',
+    code: 'RECIPIENT_NEAR_MATCH',
+    query: said,
+    candidates: [{ name: person.name, email: unique[0] }],
+    message: `No contact named '${said}' with an email address; the closest saved contact is '${person.name}' (${unique[0]}). Nothing was drafted. If that is the sole near match and differs only by sound or accent, call mail_draft again with that exact name or email address; otherwise ask with clickable choices (that address plus Cancel, using your question tool; plain text only if no buttons exist).`,
+  };
 }
 
-function recipientAmbiguousError(said, people) {
-  const list = people
-    .slice(0, 5)
-    .map((p) => `${p.name} (${uniqueEmails(p.emails).join(', ')})`)
-    .join(', ');
-  const err = new Error(
-    `More than one contact matches '${said}': ${list}. Ask the person one short question to pick which one, then call mail_draft again with that exact name or email address. Nothing was drafted.`,
+function recipientAmbiguousOutcome(said, people) {
+  const shown = people.slice(0, 5);
+  const candidates = shown.flatMap((p) =>
+    uniqueEmails(p.emails).map((email) => ({ name: p.name, email })),
   );
-  err.code = 'RECIPIENT_AMBIGUOUS';
-  return err;
+  const list = shown.map((p) => `${p.name} (${uniqueEmails(p.emails).join(', ')})`).join(', ');
+  return {
+    drafted: false,
+    status: 'needs_choice',
+    code: 'RECIPIENT_AMBIGUOUS',
+    query: said,
+    candidates,
+    message: `More than one contact matches '${said}': ${list}. Nothing was drafted. Ask with clickable choices (one per address plus Cancel, using your question tool; plain text only if no buttons exist), then call mail_draft again with that exact name or email address.`,
+  };
+}
+
+function recipientNotFoundOutcome(said) {
+  return {
+    drafted: false,
+    status: 'not_found',
+    code: 'RECIPIENT_NOT_FOUND',
+    query: said,
+    candidates: [],
+    message: `No saved contact with an email address matches '${said}'. Nothing was drafted. Tell the person nobody in their contacts matched and offer to have the name spelled or ask for their email address.`,
+  };
 }
 
 function isNearNameMatch(wanted, name, otherNames) {

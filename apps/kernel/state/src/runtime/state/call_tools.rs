@@ -27,6 +27,15 @@ pub const CALL_NOTE: &str = "chariox.call.note";
 pub const CALL_REQUEST: &str = "chariox.call.request";
 pub const CALL_LET_AGENT_TAKE_OVER: &str = "chariox.call.let_agent_take_over";
 pub const CALL_READ: &str = "chariox.call.read";
+
+struct ContactPhonePolicy {
+    operation: &'static str,
+    code_prefix: &'static str,
+    nothing_done: &'static str,
+    retry_verb: &'static str,
+    allow_single_near_auto: bool,
+    ask_with_buttons: bool,
+}
 const IN_CALL: [&str; 5] = [
     CALL_SPEAK,
     CALL_HANG_UP,
@@ -797,11 +806,14 @@ impl KernelRuntimeState {
     pub async fn number_to_dial(&self, said: &str) -> Result<String, DaemonError> {
         self.resolve_contact_phone(
             said,
-            "calls",
-            "call",
-            "Nothing was dialled.",
-            "call again",
-            true,
+            ContactPhonePolicy {
+                operation: "calls",
+                code_prefix: "call",
+                nothing_done: "Nothing was dialled.",
+                retry_verb: "call again",
+                allow_single_near_auto: true,
+                ask_with_buttons: false,
+            },
         )
         .await
     }
@@ -812,11 +824,14 @@ impl KernelRuntimeState {
     pub(crate) async fn number_to_text(&self, said: &str) -> Result<String, DaemonError> {
         self.resolve_contact_phone(
             said,
-            "messages",
-            "messages",
-            "Nothing was sent.",
-            "text again",
-            false,
+            ContactPhonePolicy {
+                operation: "messages",
+                code_prefix: "messages",
+                nothing_done: "Nothing was sent.",
+                retry_verb: "text again",
+                allow_single_near_auto: false,
+                ask_with_buttons: true,
+            },
         )
         .await
     }
@@ -824,12 +839,16 @@ impl KernelRuntimeState {
     async fn resolve_contact_phone(
         &self,
         said: &str,
-        operation: &'static str,
-        code_prefix: &str,
-        nothing_done: &str,
-        retry_verb: &str,
-        allow_single_near_auto: bool,
+        policy: ContactPhonePolicy,
     ) -> Result<String, DaemonError> {
+        let ContactPhonePolicy {
+            operation,
+            code_prefix,
+            nothing_done,
+            retry_verb,
+            allow_single_near_auto,
+            ask_with_buttons,
+        } = policy;
         if crate::calls::emergency::normalize_dial_number(said).is_ok() {
             return Ok(said.to_owned());
         }
@@ -878,29 +897,44 @@ impl KernelRuntimeState {
                     } else {
                         near[0].told_apart()
                     };
+                    let ask = if ask_with_buttons {
+                        "ask with clickable choices (this choice plus Cancel, using your question tool; plain text only if no buttons exist)"
+                    } else {
+                        "ask the person one short question"
+                    };
                     (
                         not_found_code,
                         format!(
-                            "No exact saved contact for heard as \"{}\". Nearest saved contact: {}. {nothing_done} If this is the sole near match and spelling differs only by sound or accent, {retry_verb} with \"{}\"; otherwise ask the person one short question.",
+                            "No exact saved contact for heard as \"{}\". Nearest saved contact: {}. {nothing_done} If this is the sole near match and spelling differs only by sound or accent, {retry_verb} with \"{}\"; otherwise {ask}.",
                             said.trim(),
                             near[0].told_apart(),
                             call_with
                         ),
                     )
                 } else if distinct_contacts.len() == 1 {
+                    let ask = if ask_with_buttons {
+                        "Ask with clickable choices (one per number plus Cancel, using your question tool; plain text only if no buttons exist)"
+                    } else {
+                        "Ask the person one short question which one"
+                    };
                     (
                         unclear_code,
                         format!(
-                            "More than one saved number fits \"{}\": {}. {nothing_done} Ask the person one short question which one, then {retry_verb} with exactly those words.",
+                            "More than one saved number fits \"{}\": {}. {nothing_done} {ask}, then {retry_verb} with exactly those words.",
                             said.trim(),
                             told_apart(&near)
                         ),
                     )
                 } else {
+                    let ask = if ask_with_buttons {
+                        "Ask with clickable choices (one per contact plus Cancel, using your question tool; plain text only if no buttons exist)"
+                    } else {
+                        "Ask the person one short question which one"
+                    };
                     (
                         unclear_code,
                         format!(
-                            "More than one saved contact fits \"{}\": {}. {nothing_done} Ask the person one short question which one, then {retry_verb} with that exact name.",
+                            "More than one saved contact fits \"{}\": {}. {nothing_done} {ask}, then {retry_verb} with that exact name.",
                             said.trim(),
                             told_apart(&near)
                         ),
@@ -909,14 +943,21 @@ impl KernelRuntimeState {
                 Err(refuse_phone(code, message))
             }
             1 => Ok(found.remove(0).number),
-            _ => Err(refuse_phone(
-                unclear_code,
-                format!(
-                    "More than one saved number fits \"{}\": {}. {nothing_done} Ask the person one short question which one, then {retry_verb} with exactly those words.",
-                    said.trim(),
-                    told_apart(&found)
-                ),
-            )),
+            _ => {
+                let ask = if ask_with_buttons {
+                    "Ask with clickable choices (one per number plus Cancel, using your question tool; plain text only if no buttons exist)"
+                } else {
+                    "Ask the person one short question which one"
+                };
+                Err(refuse_phone(
+                    unclear_code,
+                    format!(
+                        "More than one saved number fits \"{}\": {}. {nothing_done} {ask}, then {retry_verb} with exactly those words.",
+                        said.trim(),
+                        told_apart(&found)
+                    ),
+                ))
+            }
         }
     }
 

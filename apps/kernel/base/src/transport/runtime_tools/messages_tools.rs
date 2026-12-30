@@ -50,7 +50,7 @@ pub fn messages_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: MESSAGES_SEND.into(),
-            description: "Text a saved contact by name, an E.164 phone number, or an existing thread_id. Call this at once with the name or spelled letters as heard; the machine looks up spelled rows first, then exact and sound-matching contacts. Never look in contacts first, never say somebody is missing without trying, and never ask for a number first. Only this tool's answer decides: one exact match sends at once; a sole near match -> text again with that exact name only if spelling differs by sound or accent (otherwise ask ONE short question); if two or more fit, ask ONE short question; if nobody fits, say so and offer to have the name spelled. Tell the person to whom you sent it. Sends at once when the person asked in this turn while unlocked, when agents may text while unlocked, under /sudo, or under an auto_reply rule. Do not add a closing signature or the owner's name unless the person asked for one. Otherwise (autonomous sends without a person's turn, locked phone, ask_me rule, or paid numbers) returns approval_requested with card_id and sends sms_send_answered to your inbox; only mention a Send/Cancel card if approval_requested is returned.".into(),
+            description: "Text a saved contact by name, an E.164 phone number, or an existing thread_id. Call this at once with the name or spelled letters as heard; the machine looks up spelled rows first, then exact and sound-matching contacts. Never look in contacts first, never say somebody is missing without trying, and never ask for a number first. Only this tool's answer decides: one exact match sends at once; a sole near match -> text again with that exact name only if spelling differs by sound or accent (otherwise ask with clickable choices: that choice plus Cancel using your question tool, plain text only if no buttons exist); if two or more fit, ask with clickable choices (one per contact or number plus Cancel using your question tool, plain text only if no buttons exist); if nobody fits, say so and offer to have the name spelled. Tell the person to whom you sent it. Sends at once when the person asked in this turn while unlocked, when agents may text while unlocked, under /sudo, or under an auto_reply rule. Do not add a closing signature or the owner's name unless the person asked for one. Otherwise (autonomous sends without a person's turn, locked phone, ask_me rule, or paid numbers) returns approval_requested with card_id and sends sms_send_answered to your inbox; only mention a Send/Cancel card if approval_requested is returned.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["to", "body"],
@@ -163,7 +163,9 @@ mod row_2759_messages_send_spec_tests {
             .description
             .contains("Never look in contacts first"));
         assert!(send_spec.description.contains("differs by sound or accent"));
-        assert!(send_spec.description.contains("ONE short question"));
+        assert!(send_spec.description.contains("clickable choices"));
+        assert!(send_spec.description.contains("Cancel"));
+        assert!(send_spec.description.contains("question tool"));
         assert!(send_spec.description.contains("to whom you sent it"));
         assert!(send_spec
             .description
