@@ -6,7 +6,7 @@
 // "Open windows" menu.
 import { SteadyTitle } from "../design-system/SteadyTitle.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
-import { Fragment, memo, useEffect, useRef, useState, type ReactNode } from "react"
+import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import type { TopBarExtensionItem, TopBarSlotContext } from "./extensions.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
@@ -66,7 +66,7 @@ export const SystemBar = memo(function SystemBar({ clock, status, isPoppedOut = 
   const area = useRef<HTMLDivElement | null>(null)
   const strip = useRef<HTMLElement | null>(null)
   const bar = useRef<HTMLElement | null>(null)
-  useEffect(() => bar.current ? observeMachineNameRoom(bar.current) : undefined, [])
+  useLayoutEffect(() => bar.current ? observeMachineNameRoom(bar.current) : undefined, [])
   const [collapsed, setCollapsed] = useState(false)
   const activities = useOpenRoomActivities(navigator, desk)
   const [menuOpen, setMenuOpen] = useState(false)
