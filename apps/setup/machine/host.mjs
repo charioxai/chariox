@@ -354,6 +354,41 @@ export async function prepareMacosSlices(overrides = {}) {
       : "Setup could not finish preparing Docker for Slices yet. Everything else works. Run ~/.local/bin/chariox-setup --repair when ready.")
   }
 }
+/** Only the Slices part, for the whole system: chariox-setup --slices. True when Slices are ready. */
+export async function prepareSlices(overrides = {}) {
+  const host = { ...system(), ...overrides }
+  const { slices, notice } = host
+  if (!slices?.files) {
+    notice("This installation does not include the Slices setup files.")
+    return false
+  }
+  const isMac = (slices.platform ?? "").startsWith("darwin")
+  if (isMac) {
+    if (await host.macosSlicesReady(slices.files)) return true
+    const dockerSearchPath = host.dockerSearchPath ?? `${host.path ?? ""}:/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin`
+    if (!await onPath("docker", dockerSearchPath)) {
+      notice("Docker isn’t installed on this machine.")
+      return false
+    }
+    const code = await administrator(host, PREPARE_MACOS_SLICES, MACOS_SLICE_FILES.map(name => slices.files[name]))
+    if (code === 0) return true
+    notice("Slices could not be set up for Docker yet.")
+    return false
+  }
+  if (await host.slicesReady(slices.files)) return true
+  if (!await onPath("docker", host.path)) {
+    notice("Docker isn’t installed on this machine.")
+    return false
+  }
+  const code = await administrator(host, PREPARE, [
+    "-", "-", "-", host.profiles, "", "", "600",
+    "-", "-", "-", "-",
+    ...SLICE_FILES.map(name => slices.files[name]),
+  ])
+  if (code === 0) return true
+  notice("Slices could not be set up for Docker yet.")
+  return false
+}
 /** Only the Browser's part, for the whole system: chariox-setup --browser. True when the Browser has what it needs. */
 export async function prepareBrowser(overrides = {}) {
   const host = { ...system(), ...overrides }

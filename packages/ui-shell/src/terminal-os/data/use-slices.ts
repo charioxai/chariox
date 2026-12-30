@@ -7,6 +7,7 @@ import {
   getSliceRequest,
   isKernelAwayMessage,
   listSlicesRequest,
+  repairMachineSlicesRequest,
   slicesResource,
   startSliceRequest,
   stopSliceRequest,
@@ -159,6 +160,16 @@ async function deleteKernelSlice(navigator: Navigator, kernelId: KernelId, slice
   return readSingleSlice(await navigator.requestKernel(kernelId, deleteSliceRequest(sliceRef)), "SliceDeleted")
 }
 
+async function repairKernelSlices(navigator: Navigator, kernelId: KernelId): Promise<void> {
+  const reply = asRecord(await navigator.requestKernel(kernelId, repairMachineSlicesRequest()))
+  const err = asRecord(reply?.Error)
+  if (typeof err?.message === "string" && err.message.trim()) throw new Error(err.message.trim())
+  const repaired = asRecord(reply?.MachineSlicesRepaired)
+  if (!repaired || repaired.status !== "repaired") {
+    throw new Error("Slices could not be set up on this machine yet.")
+  }
+}
+
 /** How long a failure may wait for the slice's own state before the person reads about it. */
 const SETTLED_STATE_MS = 1_500
 
@@ -216,6 +227,8 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
   const [loadError, setLoadError] = useState<string | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [pendingById, setPendingById] = useState<Readonly<Record<string, "starting" | "stopping" | "removing">>>({})
+  const [repairing, setRepairing] = useState(false)
+  const [repairError, setRepairError] = useState<string | null>(null)
   const [inspection, setInspection] = useState<SliceInspection | null>(null)
   const [starts, setStarts] = useState<KernelSlices["starts"]>({})
   const inspectSeq = useRef(0)
@@ -498,6 +511,28 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
     },
   )
 
+  const repair = useCallback(
+    async (sliceId?: string) => {
+      const targetKernel = kernelId
+      if (!targetKernel || repairing) return
+      setRepairing(true)
+      setRepairError(null)
+      try {
+        await repairKernelSlices(navigator, targetKernel)
+        if (!mountedRef.current || activeKernelRef.current !== targetKernel) return
+        setRepairing(false)
+        if (sliceId) await startAction.run(sliceId)
+        else await refreshAction.run()
+      } catch (error) {
+        if (!mountedRef.current || activeKernelRef.current !== targetKernel) return
+        const message = error instanceof Error ? error.message.trim() : String(error)
+        setRepairError(message || "Slices could not be set up on this machine yet.")
+        setRepairing(false)
+      }
+    },
+    [navigator, kernelId, repairing, startAction, refreshAction],
+  )
+
   const selected = selectedId ? slices.find(entry => entry.id === selectedId) ?? null : null
 
   return {
@@ -505,11 +540,14 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
     loaded,
     loadError,
     refreshing: refreshAction.busy,
+    repairing,
+    repairError,
     selected,
     inspection,
     pendingById,
     starts,
     refresh: refreshAction.run,
+    repair,
     inspect: loadInspection,
     closeInspection,
     start: startAction.run,

@@ -339,6 +339,7 @@ pub enum LocalDaemonRequest {
     ResetSliceState(SliceStateResetRequest),
     CreateSliceBackup(CreateSliceBackupRequest),
     RestoreSliceBackup(RestoreSliceBackupRequest),
+    RepairMachineSlices(RepairMachineSlicesRequest),
     ListRemoteMachines(ListRemoteMachinesRequest),
     ListRemoteMachineKernels(ListRemoteMachineKernelsRequest),
     QueryFreshRemoteMachineKernels(ListRemoteMachineKernelsRequest),

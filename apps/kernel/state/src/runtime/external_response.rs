@@ -452,6 +452,7 @@ response_policies! {
         SliceStateReset,
         SliceBackupCreated,
         SliceBackupRestored,
+        MachineSlicesRepaired,
         RemoteMachinesListed,
         RemoteMachineKernelsListed,
         FreshRemoteMachineKernelsObserved,

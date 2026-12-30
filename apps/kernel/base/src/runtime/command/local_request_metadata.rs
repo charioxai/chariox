@@ -1097,6 +1097,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::ResetSliceState(_) => "slice.state.reset",
         LocalDaemonRequest::CreateSliceBackup(_) => "slice.backup.create",
         LocalDaemonRequest::RestoreSliceBackup(_) => "slice.backup.restore",
+        LocalDaemonRequest::RepairMachineSlices(_) => "slice.repair",
         LocalDaemonRequest::ListRemoteMachines(_) => "remote_machine.list",
         LocalDaemonRequest::ListRemoteMachineKernels(_) => "remote_machine.kernel.list",
         LocalDaemonRequest::QueryFreshRemoteMachineKernels(_) => {

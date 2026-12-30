@@ -87,6 +87,18 @@ export function deleteSliceRequest(sliceRef: string) {
   return { DeleteSlice: { slice_ref: sliceRef } }
 }
 
+export function repairMachineSlicesRequest(options?: {
+  readonly credentialId?: string
+  readonly timeoutSeconds?: number
+}) {
+  return {
+    RepairMachineSlices: {
+      ...(options?.credentialId ? { credential_id: options.credentialId } : {}),
+      ...(options?.timeoutSeconds !== undefined ? { timeout_seconds: options.timeoutSeconds } : {}),
+    },
+  }
+}
+
 export function importSliceProviderAuthRequest(sliceRef: string, provider: string, accountProfile: string) {
   return {
     ImportSliceProviderAuth: {

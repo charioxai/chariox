@@ -53,7 +53,16 @@ function makeLaunch(overrides: Partial<KernelLaunch> = {}): KernelLaunch {
   }
 }
 
-async function mountNewRoom(t: test.TestContext, launch: KernelLaunch, initialPicks?: NewRoomPicks) {
+async function mountNewRoom(
+  t: test.TestContext,
+  launch: KernelLaunch,
+  initialPicks?: NewRoomPicks,
+  options?: {
+    restored?: Parameters<typeof NewRoom>[0]["restored"]
+    requestKernel?: (kernelId: KernelId, request: unknown) => Promise<unknown>
+    onBegin?: (kernel: KernelId) => void
+  },
+) {
   const previousRegistry = registeredProviders()
   setProviderRegistry(testRegistry)
   t.after(() => {
@@ -79,6 +88,7 @@ async function mountNewRoom(t: test.TestContext, launch: KernelLaunch, initialPi
     },
     warmLaunch: () => {},
     reconnectKernel: () => {},
+    requestKernel: options?.requestKernel ?? (async () => ({})),
   } as unknown as Parameters<typeof NewRoom>[0]["navigator"]
 
   const memStorage: ClientStorage = { read: () => undefined, write: () => ({ saved: true }) }
@@ -102,8 +112,8 @@ async function mountNewRoom(t: test.TestContext, launch: KernelLaunch, initialPi
           principal="person-1"
           preferred={"k1" as KernelId}
           initialPicks={initialPicks}
-          restored={null}
-          begin={() => {}}
+          restored={options?.restored ?? null}
+          begin={kernel => { options?.onBegin?.(kernel) }}
           close={() => { closed += 1 }}
           openAccounts={kernelId => { openedAccounts.push(kernelId) }}
         />
@@ -197,4 +207,47 @@ test("row 2221: ready New Room hides the unready status and enables Create Room"
   const createBtn = document.querySelector<HTMLButtonElement>(".new-room-popup .create-room-button")!
   assert.equal(createBtn.disabled, false)
   assert.equal(document.querySelector('.new-room-popup [data-new-room-status="unready"]'), null)
+})
+
+test("row 3136: New Room admission-lock retry shows one Repair button, sends RepairMachineSlices, and continues creating the room automatically", async t => {
+  const readyLaunch = makeLaunch({
+    catalog: {
+      ...makeLaunch().catalog!,
+      accounts: [account("claude", "claude-1", "claude-1", true, "authenticated")],
+    },
+  })
+  const requests: Array<{ kernel: KernelId; request: unknown }> = []
+  const begun: KernelId[] = []
+  await mountNewRoom(t, readyLaunch, undefined, {
+    restored: {
+      kernel: "k1" as KernelId,
+      picks: { project: "existing:p1", worktree: "existing:/w1", provider: "claude-p", model: "claude-haiku-5-5", slice: "new-headless" },
+      alias: "my-room",
+      agentName: "helper",
+      sliceRepairNeeded: true,
+    },
+    requestKernel: async (kernel, request) => {
+      requests.push({ kernel, request })
+      return { MachineSlicesRepaired: { machine: "studio", status: "repaired", detail: "Slices are ready on this machine." } }
+    },
+    onBegin: kernel => { begun.push(kernel) },
+  })
+
+  const status = document.querySelector<HTMLElement>('.new-room-popup [data-new-room-status="slice-repair"]')
+  assert.ok(status, "slice-repair status renders on restored admission-lock retry")
+  assert.match(status.textContent ?? "", /Slices aren’t set up on studio yet\./)
+  assert.doesNotMatch(status.textContent ?? "", /administrator|chariox-setup/i)
+  const repairBtns = document.querySelectorAll<HTMLButtonElement>('.new-room-popup [data-slice-action="repair"]')
+  assert.equal(repairBtns.length, 1, "exactly one Repair button")
+  assert.equal(repairBtns[0]!.textContent, "Repair")
+
+  await act(async () => {
+    repairBtns[0]!.click()
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0]!.kernel, "k1")
+  assert.deepEqual(requests[0]!.request, { RepairMachineSlices: {} })
+  assert.deepEqual(begun, ["k1"], "room creation continues automatically after repair succeeds")
 })

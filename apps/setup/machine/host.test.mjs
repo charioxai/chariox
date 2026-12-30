@@ -7,7 +7,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
-import { BROWSER_FILES, MACOS_SLICE_FILES, PREPARE, PREPARE_MACOS_SLICES, SLICE_FILES, WITHDRAW, attachment, browserReady, bubblewrapProfile, macosSlicesReady, prepareBrowser, prepareHost, prepareMacosSlices, slicesReady, withdrawHost } from "./host.mjs"
+import { BROWSER_FILES, MACOS_SLICE_FILES, PREPARE, PREPARE_MACOS_SLICES, SLICE_FILES, WITHDRAW, attachment, browserReady, bubblewrapProfile, macosSlicesReady, prepareBrowser, prepareHost, prepareMacosSlices, prepareSlices, slicesReady, withdrawHost } from "./host.mjs"
 
 async function folder(t) {
   const dir = await mkdtemp(join(process.env.CHARIOX_BYOM_TEST_STATE ?? tmpdir(), "setup-host-"))
@@ -470,4 +470,59 @@ pathlib.Path(${JSON.stringify(log)}).write_text("macos-slices-ok")
   })
   assert.equal(runMac.status, 0, runMac.stderr)
   assert.equal(await readFile(log, "utf8"), "macos-slices-ok")
+})
+
+test("row 3136: prepareSlices (--slices) repairs Linux and macOS Slices directly as root without sudo and fails cleanly without Docker", async t => {
+  const dir = await folder(t), emptyBin = join(dir, "empty-bin"), dockerBin = join(dir, "docker-bin")
+  await mkdir(emptyBin); await mkdir(dockerBin)
+  await tool(dockerBin, "docker", "exit 0")
+
+  // Linux: already ready skips elevation.
+  const readyElevated = []
+  assert.equal(await prepareSlices({
+    uid: 0, path: dockerBin, slices: { files: sliceFiles, platform: "linux-x64" },
+    slicesReady: async () => true, elevate: async argv => { readyElevated.push(argv); return 0 },
+    notice: () => { throw new Error("unexpected notice when already ready") },
+  }), true)
+  assert.equal(readyElevated.length, 0)
+
+  // Linux: missing Docker reports plain sentence without "administrator" or commands.
+  const noDockerNotices = []
+  assert.equal(await prepareSlices({
+    uid: 0, path: emptyBin, slices: { files: sliceFiles, platform: "linux-x64" },
+    slicesReady: async () => false, elevate: async () => { throw new Error("must not elevate without Docker") },
+    notice: line => noDockerNotices.push(line),
+  }), false)
+  assert.deepEqual(noDockerNotices, ["Docker isn’t installed on this machine."])
+
+  // Linux: running as root (uid 0) invokes /bin/sh directly (no nested sudo) with only SLICE_FILES.
+  const linuxCalls = []
+  assert.equal(await prepareSlices({
+    uid: 0, path: dockerBin, profiles: dir, slices: { files: sliceFiles, platform: "linux-x64" },
+    slicesReady: async () => false, elevate: async argv => { linuxCalls.push(argv); return 0 },
+    notice: () => {},
+  }), true)
+  assert.equal(linuxCalls.length, 1)
+  assert.equal(linuxCalls[0][0], "/bin/sh")
+  assert.deepEqual(linuxCalls[0].slice(-3), SLICE_FILES.map(name => sliceFiles[name]))
+
+  // macOS: running as root (uid 0) invokes PREPARE_MACOS_SLICES directly, and failure avoids "administrator" (not tried on a Mac).
+  const macCalls = []
+  assert.equal(await prepareSlices({
+    uid: 0, path: dockerBin, dockerSearchPath: dockerBin, slices: { files: macosSliceFiles, platform: "darwin-arm64" },
+    macosSlicesReady: async () => false, elevate: async argv => { macCalls.push(argv); return 0 },
+    notice: () => {},
+  }), true)
+  assert.equal(macCalls.length, 1)
+  assert.equal(macCalls[0][0], "/bin/sh")
+  assert.deepEqual(macCalls[0].slice(-3), MACOS_SLICE_FILES.map(name => macosSliceFiles[name]))
+
+  const macFailNotices = []
+  assert.equal(await prepareSlices({
+    uid: 0, path: dockerBin, dockerSearchPath: dockerBin, slices: { files: macosSliceFiles, platform: "darwin-arm64" },
+    macosSlicesReady: async () => false, elevate: async () => 47,
+    notice: line => macFailNotices.push(line),
+  }), false)
+  assert.equal(macFailNotices.length, 1)
+  assert.doesNotMatch(macFailNotices[0], /administrator|--repair|sudo/i)
 })

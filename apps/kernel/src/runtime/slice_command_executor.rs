@@ -177,6 +177,27 @@ pub(crate) async fn execute_slice_request(
         LocalDaemonRequest::RestoreSliceBackup(request) => {
             execute_restore_slice_backup_request(runtime_state, config_projection, request).await
         }
+        LocalDaemonRequest::RepairMachineSlices(request) => {
+            if caller.metaagent_id.is_some()
+                || caller.connection_class == Some(crate::local::KernelConnectionClass::KernelAgent)
+                || caller.connection_class
+                    == Some(crate::local::KernelConnectionClass::ExternalAgent)
+            {
+                return Err(DaemonError::LocalTransport {
+                    operation: "slice.repair",
+                    message: "Agents repair Slices through the chariox.slices.repair tool."
+                        .to_string(),
+                });
+            }
+            let outcome = runtime_state
+                .owner_repair_machine_slices(request.credential_id, request.timeout_seconds)
+                .await?;
+            Ok(LocalDaemonResponse::MachineSlicesRepaired {
+                machine: outcome.machine,
+                status: outcome.status,
+                detail: outcome.detail,
+            })
+        }
         _ => Err(DaemonError::LocalTransport {
             operation: "slice request",
             message: "unsupported slice request".to_string(),

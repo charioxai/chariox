@@ -32,6 +32,7 @@ pub(crate) fn is_slice_request(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::ResetSliceState(_)
             | LocalDaemonRequest::CreateSliceBackup(_)
             | LocalDaemonRequest::RestoreSliceBackup(_)
+            | LocalDaemonRequest::RepairMachineSlices(_)
     )
 }
 
