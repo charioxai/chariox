@@ -10198,3 +10198,204 @@ test('a failed credit without changes, or on a page that is leaving, asks for no
   leaving.now = false; host.browser.documentIdsByTarget.set('T', 'D2'); mirror.received(stream, { turn: 3, ops: [{ op: 'text', id: 'n2', text: 'b' }] }, 0, false); mirror.creditFailed(stream);
   assert.equal(stream.resetAt, 1, 'a new document starts with a snapshot anyway');
 });
+
+test('Row 3138: observer mirrors selected <picture><source> width/height onto <img> across initial load, resize, and mutations', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  let moCallback = null;
+  class FakeMutationObserver {
+    constructor(cb) { moCallback = cb; }
+    observe() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const winListeners = new Map();
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, parentElement: null, childNodes: [],
+      get children() { return this.childNodes.filter(c => c.nodeType === 1); },
+      isConnected: true, baseURI: 'https://example.test/',
+      get attributes() { return [...map.entries()].map(([name, value]) => ({ name, value })); },
+      getAttribute: name => (map.has(name) ? map.get(name) : null),
+      setAttribute: (name, value) => { map.set(name, String(value)); },
+      removeAttribute: name => { map.delete(name); },
+      hasAttribute: name => map.has(name),
+      matches: () => false,
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 84, height: 29, top: 0, left: 0, right: 84, bottom: 29 }),
+      complete: true, naturalWidth: 84, naturalHeight: 29,
+      get src() { return map.get('src') ?? ''; },
+      get currentSrc() { return this._currentSrc ?? map.get('src') ?? ''; },
+      referrerPolicy: '', crossOrigin: null,
+    };
+    return el;
+  };
+  const wire = (parent, ...children) => {
+    parent.childNodes.push(...children);
+    for (const c of children) { c.parentNode = c.parentElement = parent; }
+    return parent;
+  };
+
+  const html = mkEl('html'), head = mkEl('head'), body = mkEl('body');
+  wire(html, head, body);
+
+  // Wikipedia-style wide <source> (min-width: 500px) with square fallback <img>
+  const srcWm = mkEl('source', { media: '(min-width: 500px)', srcset: 'https://example.test/wm-wide.svg', width: '84', height: '29' });
+  const imgWm = mkEl('img', { id: 'wm', src: 'https://example.test/wm-icon.svg', width: '25', height: '25' });
+  imgWm._currentSrc = 'https://example.test/wm-wide.svg';
+  const picWm = wire(mkEl('picture'), srcWm, imgWm);
+
+  // Reverse direction: narrow <source> (max-width: 500px) with wide fallback <img>
+  const srcRev = mkEl('source', { media: '(max-width: 500px)', srcset: 'https://example.test/wm-icon.svg', width: '25', height: '25' });
+  const imgRev = mkEl('img', { id: 'rev', src: 'https://example.test/wm-wide.svg', width: '84', height: '29' });
+  imgRev._currentSrc = 'https://example.test/wm-wide.svg';
+  const picRev = wire(mkEl('picture'), srcRev, imgRev);
+
+  // Single-dimension <source width="88"> omits <img>'s fallback height="25"
+  const srcWOnly = mkEl('source', { media: '(min-width: 500px)', srcset: 'https://example.test/big.svg', width: '88' });
+  const imgWOnly = mkEl('img', { id: 'wonly', src: 'https://example.test/wm-icon.svg', width: '25', height: '25' });
+  imgWOnly._currentSrc = 'https://example.test/big.svg';
+  const picWOnly = wire(mkEl('picture'), srcWOnly, imgWOnly);
+
+  // <source> with neither width nor height preserves <img>'s own width/height
+  const srcNeither = mkEl('source', { media: '(min-width: 500px)', srcset: 'https://example.test/big.svg' });
+  const imgNeither = mkEl('img', { id: 'neither', src: 'https://example.test/wm-icon.svg', width: '25', height: '25' });
+  imgNeither._currentSrc = 'https://example.test/big.svg';
+  const picNeither = wire(mkEl('picture'), srcNeither, imgNeither);
+
+  // <source> with valid width and invalid height falls back to <img>'s height
+  const srcBadH = mkEl('source', { media: '(min-width: 500px)', srcset: 'https://example.test/big.svg', width: '88', height: 'abc' });
+  const imgBadH = mkEl('img', { id: 'badh', src: 'https://example.test/wm-icon.svg', width: '25', height: '25' });
+  imgBadH._currentSrc = 'https://example.test/big.svg';
+  const picBadH = wire(mkEl('picture'), srcBadH, imgBadH);
+
+  // Same URL across <source> and <img> (no load event on resize)
+  const srcSame = mkEl('source', { media: '(min-width: 500px)', srcset: 'https://example.test/wm-wide.svg', width: '84', height: '29' });
+  const imgSame = mkEl('img', { id: 'same', src: 'https://example.test/wm-wide.svg', width: '25', height: '25' });
+  imgSame._currentSrc = 'https://example.test/wm-wide.svg';
+  const picSame = wire(mkEl('picture'), srcSame, imgSame);
+
+  wire(body, picWm, picRev, picWOnly, picNeither, picBadH, picSame);
+  const all = [html, head, body, picWm, srcWm, imgWm, picRev, srcRev, imgRev, picWOnly, srcWOnly, imgWOnly, picNeither, srcNeither, imgNeither, picBadH, srcBadH, imgBadH, picSame, srcSame, imgSame];
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    createElement: tag => mkEl(tag),
+    getSelection: () => null, getElementsByTagName: () => all,
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc;
+  for (const n of all) n.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync(t) { this.cssRules = [{ cssText: t }]; } },
+    CSSLayerStatementRule: class {},
+    devicePixelRatio: 1, innerWidth: 1440, innerHeight: 900, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    matchMedia: q => {
+      const min = /\(min-width:\s*(\d+)px\)/.exec(q);
+      if (min) return { matches: win.innerWidth >= Number(min[1]) };
+      const max = /\(max-width:\s*(\d+)px\)/.exec(q);
+      if (max) return { matches: win.innerWidth <= Number(max[1]) };
+      return { matches: true };
+    },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener(type, fn) { if (!winListeners.has(type)) winListeners.set(type, []); winListeners.get(type).push(fn); },
+    removeEventListener() {}, URL,
+    setTimeout: () => 1, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression('s-r3138'), win);
+  const obs = win.__charioxMirror2.get('s-r3138');
+  try {
+    const snap = obs.snapshot([]);
+    const state = new Map();
+    const idByDomId = new Map();
+    for (const rec of snap.nodes) {
+      if (rec.tag === 'img' && rec.attrs?.id) {
+        idByDomId.set(rec.attrs.id, rec.id);
+        state.set(rec.id, { width: rec.attrs.width ?? null, height: rec.attrs.height ?? null });
+      }
+    }
+    const dims = domId => state.get(idByDomId.get(domId));
+    const apply = ops => {
+      for (const op of ops) {
+        if (op.op === 'attr' && (op.name === 'width' || op.name === 'height') && state.has(op.id)) {
+          state.get(op.id)[op.name] = op.value;
+        }
+      }
+    };
+
+    // 1. Initial 1440px viewport
+    assert.deepEqual(dims('wm'), { width: '84', height: '29' }, '1440: matching <source> width/height overrides <img> 25x25');
+    assert.deepEqual(dims('rev'), { width: '84', height: '29' }, '1440: non-matching <source> keeps <img> 84x29');
+    assert.deepEqual(dims('wonly'), { width: '88', height: null }, '1440: width-only <source> omits <img> fallback height');
+    assert.deepEqual(dims('neither'), { width: '25', height: '25' }, '1440: dimension-less <source> keeps <img> 25x25');
+    assert.deepEqual(dims('badh'), { width: '88', height: '25' }, '1440: unparseable <source height> falls back to <img> height');
+    assert.deepEqual(dims('same'), { width: '84', height: '29' }, '1440: same-URL <source> overrides <img> 25x25');
+
+    // 2. Resize to 390px without firing <img> load events
+    win.innerWidth = 390;
+    imgWm._currentSrc = 'https://example.test/wm-icon.svg';
+    imgRev._currentSrc = 'https://example.test/wm-icon.svg';
+    for (const fn of winListeners.get('resize') ?? []) fn();
+    apply(obs.drain().ops);
+    assert.deepEqual(dims('wm'), { width: '25', height: '25' }, '390: wm falls back to <img> 25x25');
+    assert.deepEqual(dims('rev'), { width: '25', height: '25' }, '390: rev takes narrow <source> 25x25');
+    assert.deepEqual(dims('wonly'), { width: '25', height: '25' }, '390: wonly restores <img> 25x25');
+    assert.deepEqual(dims('same'), { width: '25', height: '25' }, '390: same-URL <picture> updates on resize without load');
+
+    // 3. Resize back to 1440px
+    win.innerWidth = 1440;
+    imgWm._currentSrc = 'https://example.test/wm-wide.svg';
+    imgRev._currentSrc = 'https://example.test/wm-wide.svg';
+    for (const fn of winListeners.get('resize') ?? []) fn();
+    apply(obs.drain().ops);
+    assert.deepEqual(dims('wm'), { width: '84', height: '29' }, 'back-1440: wm restores 84x29');
+    assert.deepEqual(dims('rev'), { width: '84', height: '29' }, 'back-1440: rev restores 84x29');
+    assert.deepEqual(dims('wonly'), { width: '88', height: null }, 'back-1440: wonly drops height again');
+    assert.deepEqual(dims('same'), { width: '84', height: '29' }, 'back-1440: same-URL restores 84x29');
+
+    // 4. Mutating <source width> updates sibling <img>; mutating <img width> does not clobber active <source>
+    srcWm.setAttribute('width', '100');
+    moCallback([{ type: 'attributes', target: srcWm, attributeName: 'width' }]);
+    apply(obs.drain().ops);
+    assert.deepEqual(dims('wm'), { width: '100', height: '29' }, 'mutating <source width> updates mirrored <img>');
+
+    imgWm.setAttribute('width', '40');
+    moCallback([{ type: 'attributes', target: imgWm, attributeName: 'width' }]);
+    const dClobber = obs.drain();
+    apply(dClobber.ops);
+    assert.deepEqual(dims('wm'), { width: '100', height: '29' }, 'mutating <img width> does not override active <source width>');
+
+    // 5. Non-crossing resize steps deduplicate matchMedia and do zero dirty.attrs / attributes / img getComputedStyle work.
+    let mmCalls = 0, imgCsCalls = 0, imgAttrReads = 0;
+    const origMatchMedia = win.matchMedia;
+    const origCs = win.getComputedStyle;
+    const origWmGetAttr = imgWm.getAttribute;
+    win.matchMedia = q => { mmCalls++; return origMatchMedia(q); };
+    win.getComputedStyle = (el, ...rest) => { if (el?.localName === 'img') imgCsCalls++; return origCs(el, ...rest); };
+    imgWm.getAttribute = name => { imgAttrReads++; return origWmGetAttr(name); };
+    win.innerWidth = 1360;
+    for (const fn of winListeners.get('resize') ?? []) fn();
+    const mmAfterResize = mmCalls;
+    const attrReadsBeforeDrain = imgAttrReads;
+    const csBeforeDrain = imgCsCalls;
+    const dSame = obs.drain();
+    assert.equal(dSame.ops.length, 0, 'non-crossing resize emits zero ops');
+    assert.ok(mmAfterResize <= 2, `distinct media queries checked at most once per resize (got ${mmAfterResize})`);
+    assert.equal(imgAttrReads - attrReadsBeforeDrain, 0, 'non-crossing resize does zero dirty.attrs/attributes reads in drain()');
+    assert.equal(imgCsCalls - csBeforeDrain, 0, 'non-crossing resize does zero img getComputedStyle work in drain()');
+    win.matchMedia = origMatchMedia;
+    win.getComputedStyle = origCs;
+    imgWm.getAttribute = origWmGetAttr;
+  } finally {
+    obs.dispose();
+  }
+});
