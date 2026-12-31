@@ -114,14 +114,6 @@ pub fn ask_claude_question(
     Ok(QuestionOutcome::Answered(chosen.join(", ")))
 }
 
-fn distinct_option_description(label: &str, description: Option<&str>) -> Option<String> {
-    let trimmed = description?.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(label.trim()) {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
 fn claude_question_interaction(
     id: String,
     agent_id: &str,
@@ -129,6 +121,11 @@ fn claude_question_interaction(
     chosen: &[String],
 ) -> RuntimeInteraction {
     let mut message = question.question.clone();
+    for option in &question.options {
+        if let Some(description) = &option.description {
+            message.push_str(&format!("\n\n{}: {description}", option.label));
+        }
+    }
     if !chosen.is_empty() {
         message.push_str(&format!("\n\nChosen: {}", chosen.join(", ")));
     }
@@ -138,16 +135,12 @@ fn claude_question_interaction(
         .enumerate()
         .filter(|(_, option)| !chosen.contains(&option.label))
         .map(|(index, option)| {
-            let choice = RuntimeInteractionChoice::new(
+            RuntimeInteractionChoice::new(
                 format!("option-{index}"),
                 option.label.clone(),
                 option.label.clone(),
                 None,
-            );
-            match distinct_option_description(&option.label, option.description.as_deref()) {
-                Some(description) => choice.with_description(description),
-                None => choice,
-            }
+            )
         })
         .collect::<Vec<_>>();
     if !chosen.is_empty() {
@@ -193,44 +186,4 @@ pub fn claude_question_updated_input(event: &Value, answers: &[(String, String)]
             .collect(),
     );
     input
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn claude_question_card_keeps_option_descriptions_off_message_and_on_distinct_choices() {
-        let question = ClaudeQuestion {
-            question: "Which address should I use?".into(),
-            header: Some("Which address?".into()),
-            options: vec![
-                ClaudeQuestionOption {
-                    label: "Sami Korhonen Test".into(),
-                    description: Some("sami.korhonen@example.invalid".into()),
-                },
-                ClaudeQuestionOption {
-                    label: "Sani Korhonen Test".into(),
-                    description: Some("  Sani Korhonen Test  ".into()),
-                },
-                ClaudeQuestionOption {
-                    label: "Work".into(),
-                    description: None,
-                },
-            ],
-            multi_select: false,
-        };
-        let card = claude_question_interaction("q-1".into(), "agent-q", &question, &[]);
-        assert_eq!(
-            card.message(),
-            "Which address should I use?",
-            "Claude question card message must carry only the question"
-        );
-        assert_eq!(
-            card.choices()[0].description(),
-            Some("sami.korhonen@example.invalid")
-        );
-        assert_eq!(card.choices()[1].description(), None);
-        assert_eq!(card.choices()[2].description(), None);
-    }
 }
