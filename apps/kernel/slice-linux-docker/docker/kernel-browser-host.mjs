@@ -122,8 +122,18 @@ const LEAVING_PROBE_MS = 250;
 export const PERSON_IDLE_MS = 2000;
 // B3: a viewer's hover move or leave (no button) is the person's pointer, not the person acting in the Tab.
 const hoverMove = command => command.op === 'input' && command.input?.kind === 'mirror' && ['move', 'leave'].includes(command.input.action?.kind);
-// Passive DOM-mirror teardown/hover/selection signals must not hijack pendingActive after a foreground open or show_tab.
-const passiveMirrorInput = command => command.op === 'input' && command.input?.kind === 'mirror' && ['move', 'leave', 'blur', 'selection'].includes(command.input.action?.kind);
+// Passive DOM-mirror teardown/hover/selection and pointer move signals must not hijack pendingActive after a foreground open or show_tab.
+const passiveMirrorInput = command => command.op === 'input' && (
+  command.input?.kind === 'move'
+  || (command.input?.kind === 'mirror' && ['move', 'leave', 'blur', 'selection'].includes(command.input.action?.kind))
+);
+// Scroll/wheel inputs still claim foreground for a background tab (2nd viewer, agent tab, reconnect),
+// except briefly on an opener tab whose newly opened popup currently owns Chrome's foreground.
+const POPUP_SCROLL_SUPERSESSION_MS = 2_500;
+const isScrollInput = command => command.op === 'input' && (
+  command.input?.kind === 'scroll'
+  || (command.input?.kind === 'mirror' && ['scroll', 'scroll_to'].includes(command.input.action?.kind))
+);
 const SHOW_TAB_WAIT_MS = 1000;
 // The answer to a Show tab carries the state read if it finishes in time; a busy renderer of another Tab never holds it.
 const SHOW_TAB_OBSERVE_MS = 500;
@@ -384,6 +394,8 @@ export class KernelBrowserHost {
     this.lastCrashAtMs = null;
     this.pendingCrashExit = null;
     this.adoptedByInput = new WeakSet();
+    this.supersededByPopup = new Map();
+    this.lastDeliberateInput = null;
     this.keepaliveTarget = null;
     this.replacingKeepalive = null;
     this.keepaliveReplacements = 0;
@@ -1997,7 +2009,42 @@ export class KernelBrowserHost {
     }
     if (observation < this.observed) return this.tabState();
     const fallbackActive = previous && [...this.tabs.values()].some(tab => tab.target_id === previous) ? previous : null;
-    this.activeTarget = restored?.target_id ?? nativeActive ?? fallbackActive;
+    const nowMs = Date.now();
+    const prevTab = previous ? byTarget.get(previous) : null;
+    let selfClosedPopup = null;
+    if (!restored && prevTab && !this.tabs.has(prevTab.tab_id)) {
+      const sup = this.supersededByPopup.get(prevTab.tab_id);
+      const isFreshChild = tab => !byTarget.has(tab.target_id) && tab.opened_by?.kind !== 'agent' && (tab.opener_target_id === previous || (this.lastDeliberateInput?.tabId === prevTab.tab_id && nowMs - this.lastDeliberateInput.at < POPUP_SCROLL_SUPERSESSION_MS));
+      const nativeTab = nativeActive ? [...this.tabs.values()].find(tab => tab.target_id === nativeActive) : null;
+      const nativeIsChild = Boolean(nativeTab && (nativeTab.opener_target_id === previous || isFreshChild(nativeTab)));
+      if (!nativeIsChild) {
+        const supTab = sup && nowMs < sup.until ? [...this.tabs.values()].find(tab => tab.target_id === sup.targetId) : null;
+        const freshChild = [...this.tabs.values()].find(isFreshChild);
+        selfClosedPopup = supTab ?? freshChild ?? null;
+        if (selfClosedPopup && selfClosedPopup.target_id !== nativeActive) {
+          const connection = await this.browser.ensureConnection().catch(() => null);
+          if (connection?.isOpen?.() !== false) await connection?.send('Target.activateTarget', { targetId: selfClosedPopup.target_id }).catch(() => {});
+        }
+      }
+    }
+    this.activeTarget = restored?.target_id ?? selfClosedPopup?.target_id ?? nativeActive ?? fallbackActive;
+    const activeTab = [...this.tabs.values()].find(tab => tab.target_id === this.activeTarget) ?? null;
+    if (activeTab && activeTab.target_id !== previous && activeTab.opened_by?.kind !== 'agent') {
+      const prevTabId = prevTab?.tab_id ?? (previous ? tabIdByTarget.get(previous) : null);
+      const recentClickOnPrev = Boolean(prevTabId && this.lastDeliberateInput?.tabId === prevTabId && nowMs - this.lastDeliberateInput.at < POPUP_SCROLL_SUPERSESSION_MS);
+      const isPagePopup = Boolean(openedByInput || (previous && activeTab.opener_target_id === previous) || (!byTarget.has(activeTab.target_id) && (typeof activeTab.opener_target_id === 'string' || recentClickOnPrev)));
+      if (isPagePopup) {
+        const openerTabId = intent?.tab_id
+          ?? (typeof activeTab.opener_target_id === 'string' ? tabIdByTarget.get(activeTab.opener_target_id) : null)
+          ?? prevTabId;
+        if (openerTabId && openerTabId !== activeTab.tab_id) {
+          this.supersededByPopup.set(openerTabId, { targetId: activeTab.target_id, until: nowMs + POPUP_SCROLL_SUPERSESSION_MS });
+        }
+      }
+    }
+    for (const [openerId, entry] of [...this.supersededByPopup]) {
+      if (!this.tabs.has(openerId) || entry.targetId !== this.activeTarget || nowMs >= entry.until) this.supersededByPopup.delete(openerId);
+    }
     if (this.activeTarget !== previous) {
       await this.retireNativeForeground(this.activeTarget);
       this.holdWatchedBackground(previous);
@@ -2053,8 +2100,9 @@ export class KernelBrowserHost {
     const tab = this.tabs.get(tabId);
     const loadError = created?.load_error ?? null;
     // Only after an admitted foreground open succeeds, supersede stale pendingActive so open() can take the fast path.
-    if (!background && tab && !this.restoring && this.pendingActive) {
-      this.pendingActive = null;
+    if (!background && tab && !this.restoring) {
+      this.supersededByPopup.clear();
+      if (this.pendingActive) this.pendingActive = null;
     }
     const frame = tab && this.browser?.currentPageFrame?.(tab.target_id);
     const committedDoc = frame?.frame?.loaderId ?? (tab && this.browser?.committedPageDocument?.(tab.target_id)?.document_id);
@@ -3926,12 +3974,18 @@ export class KernelBrowserHost {
       this.pausedMedia.delete(tab.target_id);
       this.releaseBackground(tab.target_id);
       if (this.tabs.size > 1 && (this.activeTarget === tab.target_id || !this.activeTarget)) {
-        const list = [...this.tabs.values()];
-        const idx = list.findIndex(t => t.tab_id === tab.tab_id);
-        const fallback = idx > 0 ? list[idx - 1] : list[idx + 1];
-        if (fallback?.target_id && fallback.target_id !== tab.target_id) {
-          const connection = await this.browser.ensureConnection().catch(() => null);
-          if (connection?.isOpen?.() !== false) await connection?.send("Target.activateTarget", { targetId: fallback.target_id }).catch(() => {});
+        const liveNativeActive = await this.tabGroups?.active?.().catch(() => null) ?? null;
+        if (!liveNativeActive || liveNativeActive === tab.target_id) {
+          const list = [...this.tabs.values()];
+          const sup = this.supersededByPopup.get(tab.tab_id);
+          const popupFallback = (sup && Date.now() < sup.until ? list.find(t => t.target_id === sup.targetId) : null)
+            ?? list.find(t => t.target_id !== tab.target_id && t.opener_target_id === tab.target_id);
+          const idx = list.findIndex(t => t.tab_id === tab.tab_id);
+          const fallback = popupFallback ?? (idx > 0 ? list[idx - 1] : list[idx + 1]);
+          if (fallback?.target_id && fallback.target_id !== tab.target_id) {
+            const connection = await this.browser.ensureConnection().catch(() => null);
+            if (connection?.isOpen?.() !== false) await connection?.send("Target.activateTarget", { targetId: fallback.target_id }).catch(() => {});
+          }
         }
       }
       try {
@@ -4032,6 +4086,7 @@ export class KernelBrowserHost {
       try { await (await this.browser.ensureConnection()).send("Target.activateTarget", { targetId: tab.target_id }); }
       catch (error) { throw /no target/i.test(error?.message) ? new UserDomainRefusal("stale_reference", "display_retired") : error; }
       this.pendingActive = null;
+      this.supersededByPopup.delete(tab.tab_id);
       // The answer names the Tab Chrome now shows: wait (bounded) until its own report agrees.
       // When the tabGroups extension is absent, Target.activateTarget already confirmed the activation.
       let confirmed = !this.tabGroups;
@@ -4072,6 +4127,7 @@ export class KernelBrowserHost {
           this.activeTarget = tab.target_id;
           this.observed = ++this.observations;
           this.pendingActive = null;
+          this.supersededByPopup.delete(tab.tab_id);
           this.holdWatchedBackground(previousTarget);
           await this.releaseBackground(tab.target_id).catch(() => {});
           void this.save().catch(() => {});
@@ -4196,6 +4252,18 @@ export class KernelBrowserHost {
         // MP-08/MP-10/MP-11: CDP can type into a background window. Its
         // admitted human selection supersedes older native restore intent.
         if (agentRequest || command._agent_input || command.focused_agent || passiveMirrorInput(command)) return;
+        if (isScrollInput(command)) {
+          // Scrolling a tab Chrome already considers active never needs a new pendingActive selection:
+          // during the pre-reconcile window after a popup click, a scroll's known-target set could
+          // already include the new popup and yank Chrome back over it (PDF / video popups).
+          if (this.activeTarget === tab.target_id) return;
+          const sup = this.supersededByPopup.get(tab.tab_id);
+          if (sup && sup.targetId === this.activeTarget && Date.now() < sup.until) return;
+          if (this.pendingActive?.tab_id === tab.tab_id) return;
+        } else {
+          this.supersededByPopup.delete(tab.tab_id);
+          this.lastDeliberateInput = { tabId: tab.tab_id, at: Date.now() };
+        }
         // A newer observation that adopted a popup retired this intent for good.
         if (selection && (this.pendingActive === selection || this.adoptedByInput.has(selection))) return;
         const intent = this.pendingActive;

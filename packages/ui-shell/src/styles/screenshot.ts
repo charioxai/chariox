@@ -94,6 +94,7 @@ export const browserStyles = `
 /* The page runtime shows its frame with an inline visibility: visible, which would show a retained Tab through its hidden layer (and make a region capture refuse the overlap). */
 .kernel-browser-layer[data-background] iframe { visibility: hidden !important; }
 .kernel-browser-layer[data-left], .kernel-browser-layer[data-left] * { visibility: hidden !important; }
+.kernel-browser-layer[data-cover], .kernel-browser-layer[data-cover] * { pointer-events: none !important; }
 .kernel-browser-tab-loading { position: absolute; inset: 0; z-index: calc(var(--z-raised) + 2); pointer-events: none; }
 .kernel-browser-tab-loading-bar { position: absolute; left: 0; top: 0; height: var(--density-pad-block); width: 40%; background: var(--accent); animation: kernel-browser-tab-loading-bar calc(var(--ms) * 1100) ease-in-out infinite; }
 .kernel-browser-tab-loading-spinner { position: absolute; left: 50%; top: 40%; width: calc(var(--ui-text-small) * 2); height: calc(var(--ui-text-small) * 2); margin: calc(var(--ui-text-small) * -1) 0 0 calc(var(--ui-text-small) * -1); border-radius: 50%; border: calc(var(--px) * 2) solid color-mix(in srgb, var(--text) 12%, transparent); border-top-color: var(--accent); animation: kernel-browser-tab-loading-spin calc(var(--ms) * 800) linear infinite; }

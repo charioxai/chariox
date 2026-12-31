@@ -27,7 +27,7 @@ const DIVERGENCE_MS = 2500
 export type ChromePopup = { auxiliary_id: number; x: number; y: number; width: number; height: number }
 export type ChromeWindow = { window_generation: number; active_tab_id: string | null; auxiliary?: ChromePopup[] }
 type Result = { revision?: string; /** A navigation whose server has not answered yet. */ still_loading?: true; unchanged?: true; dialogs?: KernelBrowserDialog[]; active_tab_id?: string | null; generation: number; tabs: Tab[]; tab_id?: string; agent_activity?: AgentActivity | null; chrome_window?: ChromeWindow | null; browser_lockdown?: "managed" | "unavailable" | null; mirror_subscription?: Record<string, unknown> }
-export type BrowserView = { tab: Tab; generation: number; client: UserAppKernelClient; deviceScaleFactor: 1 | 2; attachmentRevision?: number; /** Row 486 / 1066: warmed in the background: fetches while hidden. */ warming?: true; /** Protocol 1024: inline Mirror2 subscription returned by foreground `open`. */ initialMirrorSubscription?: Record<string, unknown> }
+export type BrowserView = { tab: Tab; generation: number; client: UserAppKernelClient; deviceScaleFactor: 1 | 2; attachmentRevision?: number; /** Row 486 / 1066: warmed in the background: fetches while hidden. */ warming?: true; /** Protocol 1024: inline Mirror2 subscription returned by foreground `open`. */ initialMirrorSubscription?: Record<string, unknown>; /** Row 3123: hold this opener tab's last painted picture visually in front (inert) until this click-opened tab paints, at most 1.5 s. */ readonly coverOpenerTabId?: string }
 
 /** Validate new metadata once; legacy kernels never select a Tab by an unknown field. */
 function headerTabs(tabs: Tab[], protocol: number | undefined, icons: Map<string, string>): Tab[] {
@@ -72,6 +72,8 @@ const stoppedPollMs = 3000
 const idleStateWaitMs = 10_000
 /** Row 1449: pause proactive background tab prewarming until foreground pointer/key/wheel input has been quiet this long. */
 const backgroundPrewarmQuietMs = 1_500
+/** A new tab arriving within this window after a pointer/key activation in its opener keeps the opener's frozen picture as a cover until it paints. */
+const popupClickWindowMs = 2_500
 
 /** Temporary presentation of the shared sessionless kernel browser contract. */
 export class KernelBrowserController {
@@ -132,6 +134,7 @@ export class KernelBrowserController {
     return retained?.attachmentRevision !== undefined && this.paintedRevisions.has(retained.attachmentRevision)
   }
   private foregroundQuietUntil = 0
+  private lastPageActivation: { readonly tabId: string; readonly at: number } | null = null
   private warmRetryTimer: ReturnType<typeof setTimeout> | undefined
   private clearWarmRetryTimer(): void {
     if (this.warmRetryTimer !== undefined) { clearTimeout(this.warmRetryTimer); this.warmRetryTimer = undefined }
@@ -314,6 +317,8 @@ export class KernelBrowserController {
   private rotationSeen: { view: BrowserView; at: number } | null = null
   private nativeSelection: object | null = null
   private activeTabId: string | null = null
+  /** Last raw active_tab_id reported by the kernel (even in withoutBand Room views where activeTabId falls back to current). */
+  private kernelActiveTabId: string | null = null
   /** The Tab Chrome's strip names instead of the shown one, and since when it has named that same Tab. */
   private divergedSince: { tabId: string; at: number } | null = null
   private recovering: Promise<void> | null = null
@@ -573,6 +578,7 @@ export class KernelBrowserController {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.clearWarmRetryTimer()
     this.accessWait?.abort()
     for (const wake of this.disposeWaiters) wake()
     this.disposeWaiters.clear()
@@ -611,7 +617,7 @@ export class KernelBrowserController {
     if (this.binding && (this.binding !== this.deps.bindingKey() || this.client !== this.deps.client())) {
       this.accessWait?.abort(); this.tabsCleared(this.binding !== this.deps.bindingKey() ? "machine binding changed" : "link replaced"); this.stateRevision = ""; this.lastState = null
       this.activeDisplays.clear()
-      this.actingAgents.clear(); this.tabOrder = []; this.activeTabId = null; this.nativeSelection = null; this.restoreFence = null; this.openFocusFence = null
+      this.actingAgents.clear(); this.tabOrder = []; this.activeTabId = null; this.kernelActiveTabId = null; this.nativeSelection = null; this.restoreFence = null; this.openFocusFence = null; this.lastPageActivation = null
       this.releaseUnusedSubscription(this.current)
       this.clearPageCaches()
       ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.cannotStart = this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeOpening = false; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
@@ -635,18 +641,20 @@ export class KernelBrowserController {
   }
   /** Rows 497/489: the person picked (`deliberate`) or points at a Tab of this Browser: Chrome's one window shows it, so its
    * canvas, video and PDF viewer reach this view as video (foreground-claim.ts). Never called for an agent's action. */
-  claimTab(tabId: string, deliberate = false): void {
+  claimTab(tabId: string, deliberate = false, pageInput = !deliberate): void {
     // Passive mirror/pointer activity from an outgoing or retained surface must not reclaim foreground during open/close or for a non-current tab.
     if (!deliberate && (this.busy || this.current?.tab.tab_id !== tabId)) return
     if (!this.tabs.some(tab => tab.tab_id === tabId)) return
     if (!deliberate) this.noteForegroundInput()
-    // A single-tab browser whose only tab is already active never needs a passive pointerdown show_tab refresh
-    // that races ahead of the user's click on the same kernel link.
-    if (!deliberate && this.activeTabId === tabId && this.tabs.length <= 1) return
+    if (pageInput) this.lastPageActivation = { tabId, at: this.deps.now?.() ?? Date.now() }
+    // A tab already known to be Chrome's active tab never needs a passive show_tab refresh
+    // that can arrive after a click-opened popup and yank Chrome back to the opener.
+    // Compare against the raw kernel active_tab_id so withoutBand Room views still claim when another Room's tab is in front.
+    if (!deliberate && this.kernelActiveTabId === tabId) return
     void claimForeground(this.bandClient(), tabId, this.generation, deliberate)
   }
   /** The Tab this Browser shows now, as claimTab. Ignored while an open/close is in flight so the outgoing tab cannot reclaim foreground. */
-  claimShown(): void { if (this.current && !this.busy) this.claimTab(this.current.tab.tab_id) }
+  claimShown(): void { if (this.current && !this.busy) this.claimTab(this.current.tab.tab_id, false, false) }
   /** Chrome itself shows the Tab, so its strip, its keys and the page all name the same one. A refusal is left to the next state read. */
   private async nativeShow(tab: Tab): Promise<void> {
     const client = this.bandClient()
@@ -666,6 +674,7 @@ export class KernelBrowserController {
     const tab = this.tabs.find(tab => tab.tab_id === tabId)
     const client = this.deps.client()
     if (!tab || !client || this.busy) return
+    this.lastPageActivation = null
     ++this.mutations; this.accessWait?.abort()
     const forceReattach = this.restarting || !!this.reconnectView?.restarted
     this.reconnectView = null; this.nativeSelection = null; this.openFocusFence = null; this.restarting = false; this.restartReason = null; this.targetDisconnected = false; this.stoppedNotice = false
@@ -675,7 +684,7 @@ export class KernelBrowserController {
     }
     this.publish()
   }
-  private attach(tab: Tab, generation: number, client: UserAppKernelClient, force = false): void {
+  private attach(tab: Tab, generation: number, client: UserAppKernelClient, force = false, coverOpenerTabId?: string): void {
     if (!force && this.current?.tab.tab_id === tab.tab_id && this.current.generation === generation) {this.current.tab = tab; return}
     if (force) this.clearResizeCache()
     this.error = null; this.actionError = null
@@ -685,7 +694,7 @@ export class KernelBrowserController {
     const retained = retain ? this.retained : []
     const kept = retain && !force ? retained.find(view => view.tab.tab_id === tab.tab_id && view.generation === generation && view.deviceScaleFactor === deviceScaleFactor) : undefined
     this.recent = retain ? this.warm([...(previous && !force ? [previous] : []), ...retained].filter(view => view !== kept && view.tab.tab_id !== tab.tab_id), kept?.deviceScaleFactor ?? deviceScaleFactor) : []
-    this.current = kept ? {...kept, tab} : {tab, generation, client, deviceScaleFactor, attachmentRevision: ++this.revision}
+    this.current = kept ? (({ warming: _warming, coverOpenerTabId: _cover, ...rest }) => ({ ...rest, tab }))(kept) : {tab, generation, client, deviceScaleFactor, attachmentRevision: ++this.revision, ...(coverOpenerTabId ? { coverOpenerTabId } : {})}
   }
   /** Row 924 (M6e): when the display's DPR changes (Retina <-> 1x), re-attach the shown Tab at the new scale
    * (double-buffered by attachmentRevision so the current picture stays until painted) and evict stale-DPR retained Tabs. */
@@ -866,7 +875,7 @@ export class KernelBrowserController {
         this.publish(); return
       }
       const changedGeneration = this.generation !== result.generation
-      if (changedGeneration) {this.clearResizeCache();this.pruneStaleDisplays(result.generation);this.activeTabId=null;this.openFocusFence=null;this.actingAgents.clear()}
+      if (changedGeneration) {this.clearResizeCache();this.pruneStaleDisplays(result.generation);this.activeTabId=null;this.kernelActiveTabId=null;this.openFocusFence=null;this.actingAgents.clear()}
       this.generation = result.generation
       const scopedTabs = this.filterScopedTabs(result.tabs, client.localDaemonProtocolVersion)
       const listed = this.tabs
@@ -917,6 +926,7 @@ export class KernelBrowserController {
       const previousActive = this.activeTabId
       let switched = active && (nativeSelection || active !== previousActive) ? this.tabs.find(tab => tab.tab_id === active) : undefined
       this.activeTabId = active ?? null
+      this.kernelActiveTabId = result.active_tab_id ?? native?.active_tab_id ?? null
       const suppressAgent = !(personScoped && switched && !switched.owner_room_id)
       if (switched && !nativeSelection && suppressAgent && (switched.tab_id === actingTabId || (switched.opened_by?.kind === "agent" && !listed.some(tab => tab.tab_id === switched!.tab_id)))) switched = undefined
       const fence = this.restoreFence
@@ -949,7 +959,16 @@ export class KernelBrowserController {
       this.lockdownUnavailable = result.browser_lockdown === "unavailable"
       const backToOpener = closedOpener ? this.tabs.find(tab => tab.tab_id === closedOpener) : undefined
       if (backToOpener && !this.reconnectView) switched = backToOpener
-      if (switched && !this.reconnectView && switched.tab_id !== this.current?.tab.tab_id) { this.openFocusFence = null; this.attach(switched, result.generation, this.guarded(client, binding)) }
+      if (switched && !this.reconnectView && switched.tab_id !== this.current?.tab.tab_id) {
+        const isNewTab = !listed.some(tab => tab.tab_id === switched!.tab_id)
+        const recentClick = Boolean(shownTab && this.lastPageActivation?.tabId === shownTab && now - this.lastPageActivation.at <= popupClickWindowMs)
+        const coverOpenerTabId = !native && isNewTab && recentClick && this.isTabWarm(shownTab!) && !this.isTabWarm(switched.tab_id)
+          ? shownTab
+          : undefined
+        if (coverOpenerTabId) this.lastPageActivation = null
+        this.openFocusFence = null
+        this.attach(switched, result.generation, this.guarded(client, binding), false, coverOpenerTabId)
+      }
       if (!this.reconnectView && !this.current && !(retired && changedGeneration) && this.tabs.length) {
         const tab = (personActive ? this.tabs.find(tab => tab.tab_id === personActive) : undefined) ?? this.tabs[0]!
         this.attach(tab, result.generation, this.guarded(client, binding))
@@ -1246,6 +1265,7 @@ export class KernelBrowserController {
     this.sync()
     const view = this.current
     if (!view || this.busy) return
+    this.lastPageActivation = null
     if ((view.client.localDaemonProtocolVersion ?? 0) < browserHeaderMinimumProtocol) {
       this.error = "Update the connected machine to use browser history (protocol 577)."; this.publish(); return
     }
@@ -1287,13 +1307,16 @@ export class KernelBrowserController {
     if (!this.writable(tabId)) return
     const visible = this.tabs.filter(tab => !this.closing.has(tab.tab_id)), index = visible.findIndex(tab => tab.tab_id === tabId)
     const next = visible[index + 1] ?? visible[index - 1]
+    const now = this.deps.now?.() ?? Date.now()
+    const recentOpenerClick = Boolean(this.lastPageActivation?.tabId === tabId && now - this.lastPageActivation.at <= popupClickWindowMs)
     this.closing.add(tabId); this.publish()
     try {
-      if (this.current?.tab.tab_id === tabId && next) { this.selectTab(next.tab_id); await this.waitPainted(this.current?.attachmentRevision, 2000) }
+      if (this.current?.tab.tab_id === tabId && next && !recentOpenerClick) { this.selectTab(next.tab_id); await this.waitPainted(this.current?.attachmentRevision, 2000) }
       await this.run("close", undefined, tabId)
     } finally { this.closing.delete(tabId); this.publish() }
   }
   private async run(op: "open" | "navigate" | "close", url?: string, tabId?: string, activate = false): Promise<void> {
+    this.lastPageActivation = null
     this.historyAttempt++
     this.sync()
     // Navigations and closes may wait for a pending open/close instead of dropping silently.
@@ -1360,14 +1383,24 @@ export class KernelBrowserController {
         }
       }
       if (!current()) { await closeInlineSubscription(); return }
+      const beforeCloseIds = op === "close" ? new Set(this.tabs.map(tab => tab.tab_id)) : null
       const scopedTabs = this.filterScopedTabs(result?.tabs ?? [], client.localDaemonProtocolVersion)
       this.icons = tabIcons(scopedTabs, this.icons); this.tabs = this.orderedTabs(headerTabs(scopedTabs, client.localDaemonProtocolVersion, this.icons)); this.generation = result?.generation ?? 0; this.stateLoaded = true; if (this.tabs.length) this.tabsSeen = true
       if (op === "close") {
         // Clear cached state_wait baseline so a following unchanged reply can never resurrect the closed tab.
         this.stateRevision = ""; this.lastState = null; this.tabsSeen = true; this.homeOpened = true; this.openFocusFence = null
         this.activeTabId = result?.active_tab_id ?? (this.tabs.length ? this.activeTabId : null)
+        this.kernelActiveTabId = result?.active_tab_id ?? (this.tabs.length ? this.kernelActiveTabId : null)
         this.recent = this.recent.filter(view => view.tab.tab_id !== tabId)
         if (this.current?.tab.tab_id === tabId) { this.releaseUnusedSubscription(this.current); this.current = null }
+        const openedDuringClose = result?.active_tab_id && beforeCloseIds && !beforeCloseIds.has(result.active_tab_id)
+          ? this.tabs.find(tab => tab.tab_id === result.active_tab_id)
+          : undefined
+        const nextAfterClose = openedDuringClose
+          ?? (!this.current ? (result?.active_tab_id ? this.tabs.find(tab => tab.tab_id === result.active_tab_id) : undefined) ?? this.tabs[0] : undefined)
+        if (nextAfterClose && this.current?.tab.tab_id !== nextAfterClose.tab_id) {
+          this.attach(nextAfterClose, this.generation, this.guarded(client, binding))
+        }
       } else {
         const priorActive = this.activeTabId
         if (op === "open") { this.stateRevision = ""; this.lastState = null }
@@ -1392,6 +1425,7 @@ export class KernelBrowserController {
           if (priorActive && priorActive !== tab.tab_id) ignoredActiveIds.add(priorActive)
           if (result?.active_tab_id && result.active_tab_id !== tab.tab_id) ignoredActiveIds.add(result.active_tab_id)
           this.activeTabId = result?.active_tab_id ?? priorActive ?? tab.tab_id
+          this.kernelActiveTabId = result?.active_tab_id ?? this.kernelActiveTabId
           this.openFocusFence = ignoredActiveIds.size > 0 || activate
             ? { tabId: tab.tab_id, generation: result.generation, ignoredActiveIds, until: (this.deps.now?.() ?? Date.now()) + openFocusFenceMs, retryClaim: activate, reclaimed: false }
             : null
@@ -1403,6 +1437,7 @@ export class KernelBrowserController {
           if (current() && this.current?.tab.tab_id === tab.tab_id && this.generation === result.generation) {
             if (typeof claimedActive === "string" && claimedActive.length > 0) {
               this.activeTabId = claimedActive
+              this.kernelActiveTabId = claimedActive
               if (claimedActive !== tab.tab_id) this.openFocusFence?.ignoredActiveIds.add(claimedActive)
             }
           }

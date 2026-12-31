@@ -2227,12 +2227,18 @@ export class BrowserMirror2Renderer {
   private clearAtRestAnchor(): void {
     if (this.atRestAnchor) { clearTimeout(this.atRestAnchor.timer); this.atRestAnchor = null }
   }
+  private scrollFrozen = false
+  /** Freeze the current painted scroll position while this surface acts as a visual cover over a loading tab. */
+  setScrollFrozen(frozen: boolean): void {
+    this.scrollFrozen = frozen
+    if (frozen) { this.wheel.stop(); this.clearAtRestAnchor() }
+  }
   private holdAtRestAnchor(base: [number, number]): void {
     this.clearAtRestAnchor()
     const timer = setTimeout(() => {
       if (!this.atRestAnchor || this.atRestAnchor.timer !== timer) return
       this.atRestAnchor = null
-      if (this.disposed || !this.doc || this.targetScrolling(this.doc) || !this.lastKernelRootScroll) return
+      if (this.disposed || this.scrollFrozen || !this.doc || this.targetScrolling(this.doc) || !this.lastKernelRootScroll) return
       const view = this.frame.contentWindow
       if (!view) return
       const [kx, ky] = this.lastKernelRootScroll
@@ -2293,6 +2299,7 @@ export class BrowserMirror2Renderer {
     this.keepPlaceWhileScrolling()
   }
   private applyElementScroll(element: Element, x: number, y: number): void {
+    if (this.scrollFrozen) return
     const doc = (element as Node).nodeType === 9 ? element as unknown as Document : element === element.ownerDocument.documentElement ? element.ownerDocument : null
     if (doc) {
       const view = doc.defaultView
@@ -4164,7 +4171,7 @@ export class BrowserMirror2Renderer {
       // scroller positions, without laying out the growing tree per packet.
       const prevKernelRoot = this.lastKernelRootScroll
       if (!outdatedScroll) this.lastKernelRootScroll = [packet.scroll[0]!, packet.scroll[1]!]
-      if (!this.navigation.holding || packet.snapshot_complete === true || packet.snapshot_viewport_complete === true) {
+      if (!this.scrollFrozen && (!this.navigation.holding || packet.snapshot_complete === true || packet.snapshot_viewport_complete === true)) {
         const force = packet.reset === true
         // The layout of what this packet changed, with Chrome's correction of the position.
         const held = placeBefore !== null && this.placeKept && this.doc.documentElement.offsetHeight ? this.doc.defaultView!.scrollY - placeBefore : 0
@@ -4210,7 +4217,7 @@ export class BrowserMirror2Renderer {
         this.outdatedRoot = outdatedScroll && (Math.abs(view.scrollX - packet.scroll[0]!) >= 1 || Math.abs(view.scrollY - packet.scroll[1]!) >= 1)
         this.scheduleDeferredScrollFlush()
       }
-      this.keepPlaceWhileScrolling()
+      if (!this.scrollFrozen) this.keepPlaceWhileScrolling()
       mark('apply_scroll')
       this.navigation.present(packet.snapshot_complete === true || packet.snapshot_viewport_complete === true)
       mark('apply_present')
@@ -4610,7 +4617,7 @@ function mirrorTransportAction(action:Mirror2Input):Mirror2Action|null {
   if (!('modifiers' in action)) return action
   return { kind: 'key', key: mirrorChordKey(action) }
 }
-type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'pressedAt' | 'holdPendingTyping' | 'pin' | 'point' | 'resolve' | 'isTextEditable' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'onMaterialize' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'typeFor' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'takeTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
+type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'pressedAt' | 'holdPendingTyping' | 'pin' | 'point' | 'resolve' | 'isTextEditable' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'onMaterialize' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'typeFor' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'takeTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll' | 'setScrollFrozen'>>
 // A failure streak that outlives this with no packet is terminal (the runtime then
 // shows protected video and retries later); shorter streaks back off.
 const FAILING_MS = 15_000

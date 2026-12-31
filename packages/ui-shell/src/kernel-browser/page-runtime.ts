@@ -175,7 +175,7 @@ export function startBrowserPage(options: {
   /** Row 668: initial backoff before standalone display-readiness `state` probes (default 1000 ms). */
   displayReadyProbeMs?: number
 }, adapters: {mirror2?:typeof attachBrowserMirror2;display:(...args:Parameters<typeof attachBrowserDisplay>)=>Promise<Display>;preloadDisplay?:(document:Document)=>void} = {mirror2:attachBrowserMirror2,display:attachOptionalDisplay,preloadDisplay:preloadOptionalDisplay}) {
-  let active=true, mirror2: Mirror2|undefined, display: NavigationDisplay|undefined, endedDisplay: NavigationDisplay|undefined
+  let active=true, scrollFrozen=false, mirror2: Mirror2|undefined, display: NavigationDisplay|undefined, endedDisplay: NavigationDisplay|undefined
   let resumedFrame:Promise<boolean|void>|undefined
   let resumedNext:Promise<boolean|void>|undefined
   let retiringMirror:Promise<void>|undefined
@@ -698,6 +698,7 @@ export function startBrowserPage(options: {
       if (!active) { await attached.close().catch(() => {}); return {failure:"closed",painted:false,completed:false} }
       if (!bgMode) {
         mirror2=attached
+        if (scrollFrozen) mirror2.renderer.setScrollFrozen?.(true)
         promotePendingMirror=()=>{
           if(!active||!current||replacementReady||!mirror2?.renderer.handover)return
           replacementReady=true
@@ -1285,6 +1286,7 @@ export function startBrowserPage(options: {
       else if(display)await Promise.all([...displayInputs])
       else throw Error("Browser selection unavailable while reconnecting")
     },
+    setScrollFrozen(frozen: boolean) { scrollFrozen = frozen; mirror2?.renderer.setScrollFrozen?.(frozen) },
     pasteText(text: string, targetNodeId?: string) {
       if (!active || !text || options.inputAllowed?.() === false) return
       if (mirror2 && !transition?.showing && mirror2.renderer.pasteText) { mirror2.renderer.pasteText(text, targetNodeId); return }

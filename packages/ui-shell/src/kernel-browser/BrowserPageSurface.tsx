@@ -86,7 +86,7 @@ export class SurfacePlayback {
 }
 
 const LOST_TYPING_NOTICE_MS=12_000
-export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor="center",current=true,covered=false,suspended=false,layoutSettled=true,pointer=null,quiet=false,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onInputLost,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity}: {
+export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor="center",current=true,covered=false,suspended=false,frozen=false,layoutSettled=true,pointer=null,quiet=false,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onInputLost,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity}: {
   /** "top": the page hangs from the Chrome band above it instead of floating centred in a taller panel. */
   view: BrowserView; anchor?: "center"|"top"
   /** The shown, interactive Tab: it takes the person's input and sizes the shared browser window; a retained Tab follows when it becomes current. */
@@ -95,6 +95,8 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   covered?: boolean
   /** Row 2253: phone off-screen/locked/blanked suspension: release streams immediately while keeping the painted frame hidden for instant return. */
   suspended?: boolean
+  /** Row 3123: true while this surface holds a frozen visual cover over a newly opened loading tab (no scroll jumps or wheel glide). */
+  frozen?: boolean
   /** The layout around the page settled (Chrome's band painted or gave up). Sizing waits for it, the person's input does not:
    *  keys typed on the painted page while the band is still coming must reach the page (VF-R11). */
   layoutSettled?: boolean
@@ -127,7 +129,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   /** Row 486: whether this page plays video or audio now (a warm Tab that plays is never evicted). */
   onPlaying?(view:BrowserView,playing:boolean):void
   /** Rows 497/489: the person's pointer or key in this page (in the mirrored documents too). */
-  onActivity?(view:BrowserView):void
+  onActivity?(view:BrowserView,activation?:boolean):void
 }) {
   const inputs=useRef<HTMLDivElement>(null),host=useRef<HTMLDivElement>(null)
   // Row 486: whether the kernel's page plays video or audio comes from the mirror (its own copy never plays the page's
@@ -310,7 +312,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     setVideoMoving(false)
     runtime.current=startBrowserPage({client:view.client,binding:{tab_id:view.tab.tab_id,generation:view.generation,device_scale_factor:view.deviceScaleFactor},container:element,shownPage:shownPageOfTab(view.tab.tab_id),displayRoot:root,fixedViewport:!!fixedViewport,canvas:screen,watched:watch,hideGraceMs:()=>suspendedRef.current?0:60_000,displayReady,retention,prefetch:view.warming===true,initialMirrorSubscription,onMediaPlaying:notePlaying,onVideoMoving:moving=>{if(active)setVideoMoving(moving)},onContextMenu:request=>{if(active)setContextMenu(request)},inputAllowed:()=>(currentRef.current||!!fixedViewport),
       // Protocol 482 renderers own wheel/selection handling inside the sandbox.
-      onMirror:mirror=>{if(!active)return;frame=mirror.renderer.frame;thumbs.attach(frame);releaseActivity?.();const noteActivity=()=>{if(active){notifyEmbeddedUserActivity(root.ownerDocument);activity.current?.(latest.current)}};releaseActivity=watchMirrorActivity(frame,noteActivity);zoom?.attach();mirror.renderer.activity=()=>{runtime.current?.pressed();zoom?.attach();unlockRemoteBrowserAudio();noteActivity()};frame.title="Browser page";lastPlacedViewport="";resize()},
+      onMirror:mirror=>{if(!active)return;frame=mirror.renderer.frame;thumbs.attach(frame);releaseActivity?.();const noteActivity=(activation=true)=>{if(active){notifyEmbeddedUserActivity(root.ownerDocument);activity.current?.(latest.current,activation)}};releaseActivity=watchMirrorActivity(frame,noteActivity);zoom?.attach();mirror.renderer.activity=()=>{runtime.current?.pressed();zoom?.attach();unlockRemoteBrowserAudio();noteActivity(true)};frame.title="Browser page";lastPlacedViewport="";resize()},
       // A navigation is page activity: the cached view (os-view-cache-page) never copies a page mid-navigation.
       onNavigation:(phase,document)=>{if(active){setContextMenu(null);if(phase==="committed")zoom?.reset();root.dispatchEvent(new Event("chariox:browser-navigated",{bubbles:true}));onNavigation?.(phase,view,document)}},
       onMode:(value,preview)=>{if(active){const first=!painted,vpKey=viewportKey(),needsResize=first||value!==lastPlacedMode||vpKey!==lastPlacedViewport;paintMode=value;screen.hidden=value!=="video";if(value!==lastPlacedMode||first)thumbs.attach(value==="mirror"?frame:undefined);painted=value==="mirror"||value==="video";if(!suspendedRef.current&&((value==="mirror"&&!runtime.current?.isParked)||value==="video"))suspendedOriginRef.current=null;setMode(value);if(needsResize){lastPlacedMode=value;lastPlacedViewport=vpKey;resize()}onMode(value,view,preview??null);if(first&&painted)onPainted?.(view)
@@ -354,6 +356,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
       }
     }
   },[suspended,view.tab.document_id,view.tab.url])
+  useLayoutEffect(()=>{runtime.current?.setScrollFrozen(frozen)},[frozen])
   useLayoutEffect(()=>{if(!current||covered||suspended){setContextMenu(null);if(!current||suspended)deactivateSize.current?.()}},[current,covered,suspended])
   const wasInteractive=useRef(current&&!covered)
   // A selected cached page must own its keyboard before its first visible frame.

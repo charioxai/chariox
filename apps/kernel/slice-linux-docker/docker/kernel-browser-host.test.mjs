@@ -6531,6 +6531,178 @@ test('row 1374: passive mirror leave/blur does not hijack pendingActive after fo
   }
 }));
 
+test('Row 3123: scroll/wheel on opener after popup takes front never pulls Chrome back, while scrolling an unrelated background tab still claims front', () => using(async ({ host, connection, sent, pages }) => {
+  await host.request({ op: 'start' });
+  let activeNative = null;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === 'Target.activateTarget' && params?.targetId) activeNative = params.targetId;
+    return await origSend(method, params, session);
+  };
+  host.tabGroups = {
+    personSelection: async () => {},
+    active: async () => activeNative,
+    close() {},
+  };
+  const opener = await host.request({ op: 'open', url: 'https://example.com/src' });
+  const other = await host.request({ op: 'open', url: 'https://example.com/other-pdf' });
+  const openerTab = host.tabs.get(opener.tab_id);
+  const otherTab = host.tabs.get(other.tab_id);
+  activeNative = openerTab.target_id;
+  await host.request({ op: 'show_tab', tab_id: opener.tab_id, generation: opener.generation });
+  assert.equal(host.activeTarget, openerTab.target_id);
+
+  // Page click in opener creates a new popup target (e.g. PDF/video) that Chrome activates before the viewer switches.
+  const popupTarget = 'target-popup-pdf';
+  pages.set(popupTarget, { targetId: popupTarget, url: 'https://example.com/sample.pdf', title: 'sample.pdf', opener_target_id: openerTab.target_id, documentId: 'doc-popup' });
+  activeNative = popupTarget;
+  await host.reconcile();
+  assert.equal(host.activeTarget, popupTarget, 'reconcile adopts newly opened popup target as activeTarget');
+
+  // 1. Scroll/wheel/move continuing on the superseded opener must NOT pull Chrome back from the new popup.
+  host.mirror.resolveInput = async () => ({ perform: (_send, mark) => { mark?.(); return {}; } });
+  const openerInputs = [
+    ['mirror scroll_to', { kind: 'mirror', action: { kind: 'scroll_to', node_id: null, x: 0, y: 120 } }],
+    ['mirror scroll', { kind: 'mirror', action: { kind: 'scroll', node_id: 'n1', delta_x: 0, delta_y: 80 } }],
+    ['mirror move', { kind: 'mirror', action: { kind: 'move', node_id: 'n1', x: 10, y: 10 } }],
+    ['coordinate scroll', { kind: 'scroll', x: 100, y: 100, delta_x: 0, delta_y: 80 }],
+    ['coordinate move', { kind: 'move', x: 100, y: 100 }],
+  ];
+  for (const [label, input] of openerInputs) {
+    const before = sent.length;
+    await host.request({
+      op: 'input',
+      tab_id: opener.tab_id,
+      generation: opener.generation,
+      document_id: openerTab.document_id,
+      input,
+    });
+    assert.equal(host.pendingActive, null, `${label} on superseded opener must not set pendingActive`);
+    await host.reconcile();
+    const pulled = sent.slice(before).filter(c => c.method === 'Target.activateTarget').map(c => c.params?.targetId);
+    assert.deepEqual(pulled, [], `${label} on superseded opener must not send Target.activateTarget`);
+    assert.equal(host.activeTarget, popupTarget, `${label} on superseded opener must keep popup active`);
+  }
+
+  // 2. Condition B: scrolling an UNRELATED background tab (e.g. 2nd viewer or agent-backgrounded PDF/video) MUST still bring it to front as on main.
+  const beforeOther = sent.length;
+  await host.request({
+    op: 'input',
+    tab_id: other.tab_id,
+    generation: other.generation,
+    document_id: otherTab.document_id,
+    input: { kind: 'scroll', x: 100, y: 100, delta_x: 0, delta_y: 80 },
+  });
+  await host.reconcile();
+  const pulledOther = sent.slice(beforeOther).filter(c => c.method === 'Target.activateTarget').map(c => c.params?.targetId);
+  assert.ok(pulledOther.includes(otherTab.target_id), 'scrolling an unrelated background tab still brings it to front in Chrome');
+  assert.equal(host.activeTarget, otherTab.target_id);
+
+  // 3. agy4 review: (a) explicit op="open" must NOT mark the previous tab superseded for wheel; (b) popup supersession expires cleanly so a 2nd viewer scrolling the opener later still reclaims front.
+  const explicit = await host.request({ op: 'open', url: 'https://example.com/explicit' });
+  const explicitTab = host.tabs.get(explicit.tab_id);
+  activeNative = explicitTab.target_id;
+  await host.reconcile();
+  assert.equal(host.supersededByPopup.has(other.tab_id), false, 'explicit op=open must not mark previous tab superseded');
+
+  const popup2 = 'target-popup-2';
+  pages.set(popup2, { targetId: popup2, url: 'https://example.com/video', title: 'video', opener_target_id: explicitTab.target_id, documentId: 'doc-popup-2' });
+  activeNative = popup2;
+  await host.reconcile();
+  const supEntry = host.supersededByPopup.get(explicit.tab_id);
+  assert.ok(supEntry && typeof supEntry.until === 'number', 'popup supersession carries a bounded until timestamp');
+  supEntry.until = Date.now() - 1;
+  const beforeExpired = sent.length;
+  await host.request({
+    op: 'input',
+    tab_id: explicit.tab_id,
+    generation: explicit.generation,
+    document_id: explicitTab.document_id,
+    input: { kind: 'scroll', x: 100, y: 100, delta_x: 0, delta_y: 80 },
+  });
+  await host.reconcile();
+  const pulledExpired = sent.slice(beforeExpired).filter(c => c.method === 'Target.activateTarget').map(c => c.params?.targetId);
+  assert.ok(pulledExpired.includes(explicitTab.target_id), 'wheel on opener after supersession expiry reclaims Chrome front');
+
+  // 4. l22net live cases 1, 3, 4:
+  // (a) Case 1 PDF/video pre-reconcile race: scroll on already-active opener BEFORE reconcile updates activeTarget
+  //     (even while popup target already exists in Chrome/tabs) must never set pendingActive or yank Chrome back.
+  const srcOpen = await host.request({ op: 'open', url: 'https://example.com/src-pdf' });
+  const srcTab = host.tabs.get(srcOpen.tab_id);
+  activeNative = srcTab.target_id;
+  await host.reconcile();
+  const pdfTarget = 'target-popup-pdf-slow';
+  pages.set(pdfTarget, { targetId: pdfTarget, url: 'https://example.com/sample.pdf?delay=450', title: 'sample.pdf', opener_target_id: srcTab.target_id, documentId: 'doc-pdf-slow' });
+  activeNative = pdfTarget;
+  // Scroll arrives on opener while host.activeTarget is STILL srcTab.target_id (pre-reconcile window).
+  const beforePreRec = sent.length;
+  await host.request({
+    op: 'input',
+    tab_id: srcOpen.tab_id,
+    generation: srcOpen.generation,
+    document_id: srcTab.document_id,
+    input: { kind: 'mirror', action: { kind: 'scroll_to', node_id: null, x: 0, y: 120 } },
+  });
+  assert.equal(host.pendingActive, null, 'scroll on already-active opener before reconcile must not set pendingActive');
+  await host.reconcile();
+  const pulledPreRec = sent.slice(beforePreRec).filter(c => c.method === 'Target.activateTarget').map(c => c.params?.targetId);
+  assert.deepEqual(pulledPreRec, [], 'pre-reconcile opener scroll must not yank Chrome back from PDF popup');
+  assert.equal(host.activeTarget, pdfTarget, 'PDF popup stays active after pre-reconcile opener scroll');
+
+  // (b) Case 4 X-close on opener with /third neighbour while popup is live must NOT activate /third before closing opener.
+  const thirdOpen = await host.request({ op: 'open', url: 'https://example.com/third-x' });
+  const thirdTab = host.tabs.get(thirdOpen.tab_id);
+  const srcXOpen = await host.request({ op: 'open', url: 'https://example.com/src-x' });
+  const srcXTab = host.tabs.get(srcXOpen.tab_id);
+  activeNative = srcXTab.target_id;
+  await host.reconcile();
+  const xPopupTarget = 'target-popup-xclose';
+  pages.set(xPopupTarget, { targetId: xPopupTarget, url: 'https://example.com/dest-x', title: 'dest-x', opener_target_id: srcXTab.target_id, documentId: 'doc-dest-x' });
+  activeNative = xPopupTarget;
+  // Close opener BEFORE reconcile ran (host.activeTarget is still srcXTab.target_id, live nativeActive is already xPopupTarget).
+  const beforeXClose = sent.length;
+  const afterXClose = await host.request({ op: 'close', tab_id: srcXOpen.tab_id, generation: srcXOpen.generation });
+  const xCloseActivates = sent.slice(beforeXClose).filter(c => c.method === 'Target.activateTarget').map(c => c.params?.targetId);
+  assert.equal(xCloseActivates.includes(thirdTab.target_id), false, 'closing opener while popup is live in Chrome must never flash /third via Target.activateTarget');
+  assert.equal(host.activeTarget, xPopupTarget, 'popup remains active after X-close on opener');
+  assert.equal(host.tabs.get(afterXClose.active_tab_id)?.target_id, xPopupTarget);
+
+  // (c) Case 3 Phone self-close (window.close()): opener closes itself after opening popup and Chrome falls back to /third -> reconcile promotes popup over /third.
+  const srcSelfOpen = await host.request({ op: 'open', url: 'https://example.com/src-self' });
+  const srcSelfTab = host.tabs.get(srcSelfOpen.tab_id);
+  activeNative = srcSelfTab.target_id;
+  await host.reconcile();
+  const selfPopupTarget = 'target-popup-selfclose';
+  pages.set(selfPopupTarget, { targetId: selfPopupTarget, url: 'https://example.com/dest-self', title: 'dest-self', opener_target_id: srcSelfTab.target_id, documentId: 'doc-dest-self' });
+  pages.delete(srcSelfTab.target_id);
+  activeNative = thirdTab.target_id; // Chrome closed active opener and fell back to neighbour /third
+  const beforeSelf = sent.length;
+  const afterSelf = await host.reconcile();
+  const selfActivates = sent.slice(beforeSelf).filter(c => c.method === 'Target.activateTarget').map(c => c.params?.targetId);
+  assert.ok(selfActivates.includes(selfPopupTarget), 'reconcile activates newly opened popup when opener self-closes and Chrome falls back to /third');
+  assert.equal(host.activeTarget, selfPopupTarget);
+  assert.equal(host.tabs.get(afterSelf.active_tab_id)?.target_id, selfPopupTarget);
+
+  // (d) Two children opened from one press before opener self-closes with second child (B) selected in Chrome:
+  //     reconcile must preserve Chrome's selected child B instead of overriding it with target-list-first child A.
+  const srcTwoOpen = await host.request({ op: 'open', url: 'https://example.com/src-two' });
+  const srcTwoTab = host.tabs.get(srcTwoOpen.tab_id);
+  activeNative = srcTwoTab.target_id;
+  await host.reconcile();
+  const childA = 'target-popup-child-a';
+  const childB = 'target-popup-child-b';
+  pages.set(childA, { targetId: childA, url: 'https://example.com/child-a', title: 'child-a', opener_target_id: srcTwoTab.target_id, documentId: 'doc-child-a' });
+  pages.set(childB, { targetId: childB, url: 'https://example.com/child-b', title: 'child-b', opener_target_id: srcTwoTab.target_id, documentId: 'doc-child-b' });
+  pages.delete(srcTwoTab.target_id);
+  activeNative = childB;
+  const beforeTwo = sent.length;
+  const afterTwo = await host.reconcile();
+  const twoActivates = sent.slice(beforeTwo).filter(c => c.method === 'Target.activateTarget').map(c => c.params?.targetId);
+  assert.deepEqual(twoActivates, [], 'reconcile must not override Chrome-selected second child B with first child A');
+  assert.equal(host.activeTarget, childB);
+  assert.equal(host.tabs.get(afterTwo.active_tab_id)?.target_id, childB);
+}));
+
 test("row 1374: show_tab updates activeTarget and active_tab_id even when tabGroups extension is absent", () => using(async ({ host }) => {
   await host.request({ op: "start" });
   host.tabGroups = null;
