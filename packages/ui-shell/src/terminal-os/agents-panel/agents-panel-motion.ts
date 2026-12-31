@@ -9,6 +9,7 @@ export const MIN_CROSSING_MS = 240
 export const MAX_CROSSING_MS = 1200
 export const NEIGHBOR_SWAP_MS = 180
 export const ENTER_FADE_MS = 240
+export const CROSSING_SURFACE_FADE_MS = 100
 export const MAX_FRAME_STEP_MS = 20
 
 const PHONE_PANEL_OPEN_FALLBACK_MS = 460
@@ -54,9 +55,11 @@ interface PlannedItem {
   readonly delay: number
   readonly duration: number
   readonly crossing: boolean
+  readonly continuingCrossing: boolean
   readonly entering: boolean
   lastTransform: string
   lastOpacity: string
+  lastSurface: string
 }
 
 function headerKey(section: string): string {
@@ -101,6 +104,7 @@ function resetMotionStyles(element: HTMLElement): void {
   element.style.transition = ""
   element.style.transform = ""
   element.style.opacity = ""
+  element.style.removeProperty("--crossing-surface")
   delete element.dataset.moving
   delete element.dataset.crossing
   delete element.dataset.entering
@@ -417,9 +421,11 @@ export function useStatusRowFlip(
         delay,
         duration,
         crossing: isCrossing,
+        continuingCrossing: isCrossing && liveCrossingKeys.has(entry.key),
         entering: isEntering,
         lastTransform: "",
         lastOpacity: "",
+        lastSurface: "",
       })
     }
     if (!anyAnimated || totalDuration <= 0) return
@@ -471,6 +477,28 @@ export function useStatusRowFlip(
           if (transform !== item.lastTransform) {
             item.entry.element.style.transform = transform
             item.lastTransform = transform
+          }
+          if (item.crossing) {
+            const localElapsed = elapsed - item.delay
+            const remaining = item.duration - localElapsed
+            const fadeMs = Math.min(CROSSING_SURFACE_FADE_MS, item.duration / 2)
+            let surfaceOpacity: number
+            if (remaining <= 0 || fadeMs <= 0) {
+              surfaceOpacity = 0
+            } else if (!item.continuingCrossing && localElapsed <= 0) {
+              surfaceOpacity = 0
+            } else if (!item.continuingCrossing && localElapsed < fadeMs) {
+              surfaceOpacity = evalGentleEase(localElapsed / fadeMs)
+            } else if (remaining < fadeMs) {
+              surfaceOpacity = evalGentleEase(remaining / fadeMs)
+            } else {
+              surfaceOpacity = 1
+            }
+            const nextSurface = surfaceOpacity <= 0.005 ? "0" : surfaceOpacity >= 0.995 ? "1" : surfaceOpacity.toFixed(3)
+            if (nextSurface !== item.lastSurface) {
+              item.entry.element.style.setProperty("--crossing-surface", nextSurface)
+              item.lastSurface = nextSurface
+            }
           }
         }
         if (item.entering) {

@@ -7,7 +7,7 @@ import { act, useRef } from "react"
 import { agentsSearchParams, agentsSearchResource, noAgentsPanelFilters, type AgentSearchHit, type AgentsPanelChoices, type DataStore, type KernelId, type Navigator, type PersonAgentRow, type PersonAgents, type PersonAgentStatus } from "@chariox/terminal-domain"
 import { DataProvider } from "../data/data-context.js"
 import { AgentsPanel } from "./agents-panel.js"
-import { MAX_CROSSING_MS, MIN_CROSSING_MS, STEP_MS_PER_NEIGHBOR, useScrollIndicator } from "./agents-panel-motion.js"
+import { CROSSING_SURFACE_FADE_MS, MAX_CROSSING_MS, MIN_CROSSING_MS, STEP_MS_PER_NEIGHBOR, useScrollIndicator } from "./agents-panel-motion.js"
 import { agentsPanelStyles } from "./agents-panel-styles.js"
 import { agentsPanelMoreStyles } from "./agents-panel-more-styles.js"
 
@@ -75,6 +75,7 @@ interface FrameItem {
   readonly dx: number
   readonly dy: number
   readonly opacity: number
+  readonly crossingSurface: number
   readonly moving: boolean
   readonly crossing: boolean
   readonly entering: boolean
@@ -176,6 +177,8 @@ async function runScenario(
       const { x: dx, y: dy } = parseTranslate(el.style.transform)
       const rawOpacity = el.style.opacity
       const opacity = rawOpacity === "" ? 1 : Number(rawOpacity)
+      const rawSurface = el.style.getPropertyValue("--crossing-surface")
+      const crossingSurface = rawSurface === "" ? 0 : Number(rawSurface)
       return {
         element: el,
         kind: isHeader ? "header" : isMatch ? "match" : "row",
@@ -188,6 +191,7 @@ async function runScenario(
         dx,
         dy,
         opacity,
+        crossingSurface,
         moving: el.dataset.moving === "true",
         crossing: el.dataset.crossing === "true",
         entering: el.dataset.entering === "true",
@@ -504,6 +508,7 @@ test("Row 3287: a second change mid-flight continues smoothly without snapping a
   const shown3 = await run.show(step3)
   const interruptedA5 = shown3.frame0.find(i => !i.isHeader && i.label.includes("a-5"))!
   assert.ok(interruptedA5.moving && interruptedA5.crossing, "interruption by another agent preserves a-5's crossing layer until its flight ends")
+  assert.equal(interruptedA5.crossingSurface, 1, "interruption by another agent keeps a-5's crossing surface solid without blinking")
   const movedA2 = shown3.frame0.find(i => !i.isHeader && i.label.includes("a-2"))!
   assert.ok(movedA2.moving && movedA2.crossing, "newly moved agent a-2 also gets crossing layer")
 
@@ -797,10 +802,48 @@ test("Row 3287: a hitched frame never teleports a travelling row by more than ha
   assert.ok(frames.at(-1)!.items.every(i => i.opacity === 1 && !i.moving && !i.crossing && i.dy === 0), "hitched move settles cleanly at rest")
 })
 
-test("Row 3287: crossing rows lie on top with the panel's solid surface so nothing shines through", () => {
+test("Row 3287: crossing surface and thin border fade in and out softly within the movement (~100 ms each) with no flash", async t => {
   assert.match(
     agentsPanelMoreStyles,
-    /\.terminal-os \.agents-item\[data-crossing="true"\],\s*\.terminal-os \.agents-row-match\[data-crossing="true"\]\s*\{\s*z-index:\s*2;\s*border-radius:\s*var\(--density-radius\);\s*background:\s*var\(--tint,\s*var\(--panel\)\);\s*\}/,
-    "crossing layer uses z-index 2 and the panel's solid surface token",
+    /\.terminal-os \.agents-item\[data-crossing="true"\],\s*\.terminal-os \.agents-row-match\[data-crossing="true"\]\s*\{\s*z-index:\s*2;\s*isolation:\s*isolate;\s*\}/,
+    "crossing layer isolates its backing pseudo-element at z-index 2",
   )
+  assert.match(
+    agentsPanelMoreStyles,
+    /\.terminal-os \.agents-item\[data-crossing="true"\]::before,\s*\.terminal-os \.agents-row-match\[data-crossing="true"\]::before\s*\{[^}]*background:\s*var\(--tint,\s*var\(--panel\)\);\s*border:\s*var\(--px\)\s+solid\s+var\(--panel-edge,\s*var\(--edge,\s*var\(--line\)\)\);\s*opacity:\s*var\(--crossing-surface,\s*0\);\s*\}/,
+    "crossing backing uses the panel's solid surface and thin edge line driven by --crossing-surface",
+  )
+
+  const initial = makeAgents([
+    makeRow("a-1", "One", "working"),
+    makeRow("a-2", "Two", "waiting"),
+    makeRow("a-3", "Three", "waiting"),
+    makeRow("a-4", "Four", "blocked"),
+    makeRow("a-5", "Five", "done"),
+    makeRow("a-6", "Six", "idle"),
+  ])
+  const movedUp = makeAgents([
+    makeRow("a-1", "One", "working"),
+    makeRow("a-6", "Six", "working"),
+    makeRow("a-2", "Two", "waiting"),
+    makeRow("a-3", "Three", "waiting"),
+    makeRow("a-4", "Four", "blocked"),
+    makeRow("a-5", "Five", "done"),
+  ])
+  const run = await runScenario(t, { phone: false, reducedMotion: false, initial, next: movedUp })
+  const frames = await run.stepThroughAnimation(16)
+  const samples = frames.map(f => ({
+    t: f.elapsedMs,
+    row: f.items.find(i => !i.isHeader && i.label.includes("a-6"))!,
+  }))
+  const totalMs = frames.at(-1)!.elapsedMs
+  assert.equal(samples[0]!.row.crossingSurface, 0, "surface starts at 0 on frame 0 (no abrupt flash)")
+  const rampIn = samples.find(s => s.t > 30 && s.t < CROSSING_SURFACE_FADE_MS - 15)!
+  assert.ok(rampIn.row.crossingSurface > 0.1 && rampIn.row.crossingSurface < 0.9, `surface fades in gradually at ${rampIn.t}ms, got ${rampIn.row.crossingSurface}`)
+  const middle = samples.find(s => s.t >= CROSSING_SURFACE_FADE_MS + 32 && s.t <= totalMs - CROSSING_SURFACE_FADE_MS - 32)!
+  assert.equal(middle.row.crossingSurface, 1, `surface is fully solid in mid-travel at ${middle.t}ms`)
+  const rampOut = samples.find(s => s.t > totalMs - CROSSING_SURFACE_FADE_MS + 15 && s.t < totalMs - 20)!
+  assert.ok(rampOut.row.crossingSurface > 0.1 && rampOut.row.crossingSurface < 0.9, `surface fades out gradually before landing at ${rampOut.t}ms, got ${rampOut.row.crossingSurface}`)
+  assert.equal(samples.at(-1)!.row.crossingSurface, 0, "surface cleanly cleared at rest without extra wait")
+  assert.equal(samples.at(-1)!.row.element.style.getPropertyValue("--crossing-surface"), "", "inline custom property cleaned up")
 })
