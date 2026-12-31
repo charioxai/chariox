@@ -598,3 +598,66 @@ fn mp11_registry_fifo_staging_cannot_block_publication() {
         atomic_write_private(&destination, b"synthetic", "test").is_ok()
     });
 }
+
+// Row 3274: one entry this kernel cannot read never locks the others.
+#[cfg(test)]
+mod unreadable_entry_tests {
+    use super::*;
+
+    fn entry(id: &str, key: &str) -> UserCredentialConfig {
+        serde_yaml::from_str(&format!(
+            "id: {id}\nsource:\n  type: vault\n  key: {key}\ninjection:\n  kind: provider\n"
+        ))
+        .unwrap()
+    }
+
+    /// Two good entries, one with a word this kernel does not know, one cut off, one empty.
+    fn folder(name: &str) -> (crate::test_support::TestWorktree, CharioxCredentialRegistry) {
+        let root = crate::test_support::TestWorktree::new(name);
+        let registry = CharioxCredentialRegistry::new(root.path().join("credentials"));
+        registry.upsert(entry("good-one", "good-one")).unwrap();
+        registry.upsert(entry("good-two", "good-two")).unwrap();
+        for (id, contents) in DAMAGED {
+            fs::write(registry.path_for(id).unwrap(), contents).unwrap();
+        }
+        (root, registry)
+    }
+
+    const DAMAGED: [(&str, &str); 3] = [
+        (
+            "cut-off",
+            "id: cut-off\nsource:\n  type: vault\n  key: cut-off\ninjec",
+        ),
+        ("empty", ""),
+        (
+            "newer-word",
+            "id: newer-word\nsource:\n  type: vault\n  key: shared-slot\ninjection:\n  kind: from_a_newer_version\n",
+        ),
+    ];
+
+    fn assert_damaged_files_unchanged(registry: &CharioxCredentialRegistry) {
+        for (id, contents) in DAMAGED {
+            assert_eq!(
+                fs::read_to_string(registry.path_for(id).unwrap()).unwrap(),
+                contents
+            );
+        }
+    }
+
+    #[test]
+    fn readable_entries_stay_usable_beside_unreadable_ones() {
+        let (_root, registry) = folder("credential-unreadable-list");
+        let ids = |entries: Vec<UserCredentialConfig>| {
+            entries
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(registry.list().unwrap()), ["good-one", "good-two"]);
+        assert!(registry.get("good-one").unwrap().is_some());
+        registry.upsert(entry("good-three", "good-three")).unwrap();
+        registry.remove("good-two").unwrap();
+        assert_eq!(ids(registry.list().unwrap()), ["good-one", "good-three"]);
+        assert_damaged_files_unchanged(&registry);
+    }
+}
