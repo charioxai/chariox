@@ -40,6 +40,8 @@ const FIRST_PARTS = 12
 /** Each later frame draws as many more parts as fit in about this long, measured from the frame before. */
 const CHUNK_MS = 8
 
+export const hasStoredAnswer = (turn: SessionHistoryOutlineTurn) => turn.blobs?.some(blob => blob.kind === "provider_output") === true
+
 export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript, roomNotices, session, catalog, mentions, onMention, onContinue, status, statusSinceMs, liveness, hideClock = false, usageLimit, usageLimitControls, agentWorking = false, readOnly = false, progressive = false, initialParts = FIRST_PARTS, suppressLiveWait = false, wholeAnswers = true }: { /** Show older answers in full for find, restoration and non-pane readers. */ readonly wholeAnswers?: boolean; /** The agent's liveness, passed only to the newest turn's clock so settled turns stay memoized. */ readonly liveness?: RoomLiveness | undefined; /** The agent's active usage-limit stop so the stopped turn's card reflects the newest known reset time or manual-wait state. */ readonly usageLimit?: RoomUsageLimit | null | undefined; /** When set, the stopped turn's usage-limit card carries the Cancel / Resume control on its right end. */ readonly usageLimitControls?: UsageLimitCardControls | undefined; /** True while the agent is actively working on a turn (including a usage-limit retry before its outline turn arrives). */ readonly agentWorking?: boolean; /** Draw the newest turn's tail first and the rest in later frames (a pane that opens); off for a pane restoring a saved place. */ readonly progressive?: boolean; readonly initialParts?: number | undefined; readonly readOnly?: boolean; /** Row 1256: true inside AgentPane where TranscriptWaitRow owns the active wait at the end of the transcript. */ readonly suppressLiveWait?: boolean; readonly statusSinceMs?: number | undefined; /** Suppress the bottom TurnClock while an inline confirmation card sits right below the transcript. */ readonly hideClock?: boolean; readonly onContinue?: () => Promise<void>; /** What the running turn says instead of its step: a Stop in progress, or what a stripe of this agent waits on the person for. */ readonly status?: string; readonly agentId: string; readonly transcript: Transcript; readonly roomNotices?: readonly SessionHistoryPageEntry[] | undefined; readonly session: RoomSession; readonly catalog?: ProviderCatalog | null | undefined; readonly mentions?: readonly Mentioned[]; readonly onMention?: (id: string) => void }) {
   // Stable per agent, so a re-render does not read the same image again.
   const readImage = useCallback((path: string) => session.readImage(agentId, path), [session, agentId])
@@ -152,8 +154,8 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
       if (!whole && !limits.has(turn.turn_id)) return null
       const isLatest = transcript.turns.at(-1)?.turn_id === turn.turn_id
       const isUsageTurn = turn.turn_id === activeUsageTurnId
-      const Turn = !readOnly && turn.blobs?.some(blob => blob.kind === "provider_output") ? LongAnswerTurn : RoomTurn
-      return <Turn key={turn.turn_id} {...whole ? {} : { limit: limits.get(turn.turn_id), onParts }} latest={isLatest} onContinue={isLatest ? onContinue : undefined} status={isLatest ? status : undefined} statusSinceMs={isLatest ? statusSinceMs : undefined} liveness={isLatest ? liveness : undefined} hideClock={isLatest && hideClock} hideOutcome={supersededOutcomes.has(turn.turn_id)} hideErrorNotices={recoveredErrorTurns.has(turn.turn_id)} usageLimit={isUsageTurn ? usageLimit : undefined} usageLimitControls={isUsageTurn ? ownUsageControls : undefined} turn={turn} agentId={agentId} transcript={transcript} session={session} catalog={catalog} readOnly={readOnly} suppressLiveWait={suppressLiveWait} wholeAnswers={!readOnly && Turn === RoomTurn || wholeAnswers} />
+      const Turn = !readOnly && hasStoredAnswer(turn) ? LongAnswerTurn : RoomTurn
+      return <Turn key={turn.turn_id} {...whole ? {} : { limit: limits.get(turn.turn_id), onParts }} latest={isLatest} onContinue={isLatest ? onContinue : undefined} status={isLatest ? status : undefined} statusSinceMs={isLatest ? statusSinceMs : undefined} liveness={isLatest ? liveness : undefined} hideClock={isLatest && hideClock} hideOutcome={supersededOutcomes.has(turn.turn_id)} hideErrorNotices={recoveredErrorTurns.has(turn.turn_id)} usageLimit={isUsageTurn ? usageLimit : undefined} usageLimitControls={isUsageTurn ? ownUsageControls : undefined} turn={turn} agentId={agentId} transcript={transcript} session={session} catalog={catalog} readOnly={readOnly} suppressLiveWait={suppressLiveWait} {...turn.blobs?.length ? { wholeAnswers } : {}} />
     })}
     {!agentWorking && usageLimit && !activeUsageTurnId && !usageLimitSuperseded ? <TurnFailure outcome={{ kind: "usage_limit", retryable: true, reason: "" }} kernelId={session.kernelId} agentId={agentId} session={session} usageLimit={usageLimit} usageLimitControls={ownUsageControls} /> : null}
   </PaneOpenRowsContext.Provider></PaneMentionContext.Provider>
@@ -170,7 +172,7 @@ type RoomTurnProps = {
   readonly onParts?: (turnId: string, parts: number) => void
   readonly readOnly: boolean
   readonly suppressLiveWait: boolean
-  readonly wholeAnswers: boolean
+  readonly wholeAnswers?: boolean
   readonly comeNear?: (article: HTMLElement) => void
   readonly statusSinceMs?: number | undefined
   readonly liveness?: RoomLiveness | undefined
@@ -244,9 +246,11 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   const outcome = turn.lifecycle !== "open" ? turn.outcome : undefined
   const failed = outcome ? turnOutcomeFailed(outcome) : false
   useEffect(() => { if (outcome && failed) reportUiError("turn.failed", `${outcome.kind}${outcome.reason ? ` · ${outcome.reason}` : ""}`) }, [turn.turn_id, outcome?.kind, failed])
-  const whole = wholeAnswers || latest || readOnly || turn.lifecycle === "open"
+  const whole = !comeNear || wholeAnswers || latest || readOnly || turn.lifecycle === "open"
   // Every Room update renders every turn; a turn whose rows and loaded blobs are unchanged keeps its projection.
-  const { absorbed, entries, content } = useUnchanged([turn, agentId, catalog, whole, ...(turn.blobs ?? []).map(blob => transcript.blobs[blob.blob_id])], () => turnContent(turn, transcript, agentId, catalog, whole))
+  const inputs: unknown[] = [turn, agentId, catalog, ...(turn.blobs ?? []).map(blob => transcript.blobs[blob.blob_id])]
+  if (comeNear) inputs.push(whole)
+  const { absorbed, entries, content } = useUnchanged(inputs, () => turnContent(turn, transcript, agentId, catalog, whole))
   const prompt = entries.find(entry => entry.role === "user")
   const usageResumePrompt = isUsageResumePrompt(turn, prompt?.sourceText ?? prompt?.text ?? "")
   const wakePrompt = prompt !== undefined && !usageResumePrompt ? visibleKernelWakePrompt(turn, prompt.sourceText ?? prompt.text) : undefined
