@@ -243,7 +243,7 @@ fn emit_part_delta(
     emit_authoritative_part_text(state, &part_id, &cumulative, kind, chunks);
 }
 
-fn emit_tool_summary(
+pub(super) fn emit_tool_summary(
     state: &mut OpenCodeRuntimeState,
     remote_extension_manifest: &RemoteExtensionManifest,
     part: &OpenCodePart,
@@ -252,6 +252,9 @@ fn emit_tool_summary(
     let summary = render_tool_transcript_update(part, remote_extension_manifest);
     let previous = state.emitted_tool_summaries.get(&part.id);
     if previous.map(String::as_str) != Some(summary.as_str()) {
+        if let Some(shell) = super::background::timed_out(part) {
+            state.background_shells.push(shell);
+        }
         state
             .emitted_tool_summaries
             .insert(part.id.clone(), summary.clone());

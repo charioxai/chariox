@@ -699,6 +699,15 @@ pub fn drain_opencode_events(
         );
     }
 
+    for shell in state.background_shells.drain(..) {
+        crate::runtime::process_resources::background::watch(
+            run,
+            shell.pid,
+            shell.id,
+            shell.started,
+            shell.ended,
+        );
+    }
     Ok(OpenCodeEventDrainResult {
         chunks,
         completions,

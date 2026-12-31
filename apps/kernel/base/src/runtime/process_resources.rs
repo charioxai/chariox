@@ -7,6 +7,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+pub mod background;
 mod control;
 mod disk_use;
 mod exhaustion;
@@ -109,13 +110,16 @@ pub fn check_kernel_protection() {
 
 mod projection;
 mod sampling;
+mod tool_commands;
+pub use tool_commands::ToolCommand;
+use tool_commands::{MatchedCommands, OpenTools};
 mod session_sweep;
 mod still;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub use still::hold_ticking_command_at_for_test;
 pub use still::{
-    still_command_for_key, still_command_for_key_with_output, StillCommand, QUIET_AFTER_MS,
-    STILL_AFTER_MS,
+    still_command_for_key, still_command_for_key_with_output, CommandDecisions, StillCommand,
+    QUIET_AFTER_MS, STILL_AFTER_MS,
 };
 mod submissions;
 mod terminal_groups;
@@ -189,6 +193,8 @@ pub fn signal_notice(signal: i32) -> String {
 mod exhaustion_tests;
 #[cfg(test)]
 mod pressure_tests;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod started_ways_tests;
 #[cfg(test)]
 mod tests;
 
@@ -1018,7 +1024,7 @@ impl PreparedDomain {
                 let open_tools_active = !watched
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .open_tool_keys
+                    .calls.open
                     .is_empty();
                 let sample_result = if quiet_ticks >= IDLE_BACKOFF_TICKS && !open_tools_active {
                     tree.sample_idle()
@@ -1083,12 +1089,26 @@ impl PreparedDomain {
                     .map(|(pid, _)| *pid)
                     .collect::<std::collections::BTreeSet<_>>();
                 let stands_still = still.due(sampled_at).then(|| {
-                    still.look(
-                        tree.whole_commands(&samples),
-                        &samples,
-                        sampled_at,
-                        still::ran,
-                    )
+                    let (calls, mut matched, untold) = {
+                        let state = watched.lock().unwrap_or_else(|e| e.into_inner());
+                        let calls = state.provider.then(|| state.calls.clone());
+                        (calls, state.matched.clone(), !state.untold.is_empty())
+                    };
+                    let mut groups = match calls.as_ref() {
+                        Some(calls) => tree.provider_commands(calls, &samples, &mut matched),
+                        None => tree.whole_commands(&samples),
+                    };
+                    if untold {
+                        for (top, pids) in tree.whole_commands(&samples) {
+                            groups.entry(top).or_insert(pids);
+                        }
+                    }
+                    for pid in background::pids_for_tree(&tree) {
+                        if !tree.in_harness(pid) {
+                            groups.entry(pid).or_insert_with(|| tree.command_subtree(pid));
+                        }
+                    }
+                    (calls, matched, still.look(groups, &samples, sampled_at, still::ran))
                 });
                 let commands = tree
                     .commands(&samples)
@@ -1257,8 +1277,11 @@ impl PreparedDomain {
                         .retain(|pid| samples.iter().any(|sample| sample.pid == *pid));
                     observation.samples = samples;
                     observation.commands = commands;
-                    if let Some(stands_still) = stands_still {
-                        observation.still = stands_still;
+                    if let Some((calls, matched, stands_still)) = stands_still {
+                        if calls.as_ref() == observation.provider.then_some(&observation.calls) {
+                            observation.matched = matched;
+                            observation.still = stands_still;
+                        }
                     }
                     observation.disk_writes = disk_writes;
                     observation.owned = Some(tree.owned());
@@ -1278,7 +1301,7 @@ impl PreparedDomain {
                             let line_active = observation
                                 .submissions
                                 .line_active(std::time::Instant::now());
-                            let open_tools = !observation.open_tool_keys.is_empty();
+                            let open_tools = !observation.calls.open.is_empty();
                             (
                                 !line_active
                                     && observation.frozen.is_empty()
@@ -1945,9 +1968,29 @@ struct Observation {
     /// Workloads their owner started again by hand: never held again.
     exempt: std::collections::BTreeSet<u32>,
     /// Keys bound to this domain that currently have at least one open provider tool call.
-    open_tool_keys: std::collections::BTreeSet<String>,
+    calls: tool_commands::Calls,
+    /// Provider work has an explicit tool stream. Terminals and standalone
+    /// process domains still group their own jobs at the shell boundary.
+    provider: bool,
+    matched: MatchedCommands,
+    /// Runs whose open calls stayed with the kernel program that handed them over: until such a run
+    /// tells of a call again, what its provider runs counts as its command.
+    untold: std::collections::BTreeSet<String>,
 }
 impl Observation {
+    fn set_calls(&mut self, key: &str, tools: Option<Vec<Arc<ToolCommand>>>) {
+        self.calls.set(key, tools);
+        self.matched.retain_open(&self.calls);
+        self.untold.remove(key);
+    }
+
+    fn begin_provider_watch(&mut self) {
+        if !self.provider {
+            self.still.clear();
+            self.provider = true;
+        }
+    }
+
     fn resident(&self) -> u64 {
         self.samples.iter().map(|p| p.resident_set_bytes).sum()
     }
@@ -2486,6 +2529,28 @@ impl ProcessDomain {
             opened_by: None,
         });
     }
+    /// A provider may start its own helpers even before the first tool call
+    /// or after handover. Never expose those as foreground commands.
+    pub fn bind_provider_key(&self, key: &str) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.begin_provider_watch();
+        }
+        self.bind_key(key);
+    }
+
+    /// As [`Self::bind_provider_key`], for a run another kernel program handed over in the middle
+    /// of its turn: its open calls are not known here.
+    pub fn bind_adopted_provider_key(&self, key: &str) {
+        self.bind_provider_key(key);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.calls.open.contains_key(key) {
+            state.untold.insert(key.to_owned());
+            // Any process may be one of the calls before.
+            state.calls.first_command_at_ms = Some(0);
+        }
+    }
+
     pub fn bind_key(&self, key: &str) {
         let wake = {
             let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
@@ -2495,17 +2560,17 @@ impl ProcessDomain {
                 .insert(key.to_string(), Arc::downgrade(&self.state))
                 .and_then(|old| old.upgrade())
                 .filter(|old| !Arc::ptr_eq(old, &self.state));
-            let has_open_tools = open_tool_keys.contains(key);
+            let tools = open_tool_keys.get(key).cloned();
             drop(registry);
             if let Some(old) = previous {
                 old.lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .open_tool_keys
-                    .remove(key);
+                    .set_calls(key, None);
             }
-            if has_open_tools {
+            if let Some(tools) = tools {
                 let mut observation = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                observation.open_tool_keys.insert(key.to_string());
+                observation.begin_provider_watch();
+                observation.set_calls(key, Some(tools));
                 observation.control.clone()
             } else {
                 None
@@ -2528,8 +2593,7 @@ impl ProcessDomain {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .open_tool_keys
-            .remove(key);
+            .set_calls(key, None);
     }
 }
 impl Drop for ProcessDomain {
@@ -2565,9 +2629,8 @@ fn registry(
 /// Keys with at least one open provider tool call, kept across domain spawns or
 /// replacements so `bind_key` preserves the capped backoff window.
 /// Lock order: always acquire `registry()` before `open_tool_keys()`, then `Observation`.
-fn open_tool_keys() -> &'static Mutex<std::collections::BTreeSet<String>> {
-    static OPEN_TOOL_KEYS: std::sync::OnceLock<Mutex<std::collections::BTreeSet<String>>> =
-        std::sync::OnceLock::new();
+fn open_tool_keys() -> &'static Mutex<OpenTools> {
+    static OPEN_TOOL_KEYS: std::sync::OnceLock<Mutex<OpenTools>> = std::sync::OnceLock::new();
     OPEN_TOOL_KEYS.get_or_init(Mutex::default)
 }
 
@@ -2576,12 +2639,12 @@ fn open_tool_keys() -> &'static Mutex<std::collections::BTreeSet<String>> {
 /// heavy child that starts late inside the tool is noticed well within the 5 s
 /// runaway horizon; when `wake` is `true` (e.g. a newly opened tool), any
 /// backed-off watch also wakes immediately.
-pub fn set_open_tools_for_key(key: &str, has_open_tools: bool, wake: bool) {
+pub fn set_open_tools_for_key(key: &str, tools: Option<Vec<Arc<ToolCommand>>>, wake: bool) {
     let control = {
         let registry = registry().lock().unwrap_or_else(|e| e.into_inner());
         let mut open_tool_keys = open_tool_keys().lock().unwrap_or_else(|e| e.into_inner());
-        if has_open_tools {
-            open_tool_keys.insert(key.to_owned());
+        if let Some(tools) = &tools {
+            open_tool_keys.insert(key.to_owned(), tools.clone());
         } else {
             open_tool_keys.remove(key);
         }
@@ -2589,11 +2652,8 @@ pub fn set_open_tools_for_key(key: &str, has_open_tools: bool, wake: bool) {
         drop(registry);
         state.and_then(|state| {
             let mut observation = state.lock().unwrap_or_else(|e| e.into_inner());
-            if has_open_tools {
-                observation.open_tool_keys.insert(key.to_owned());
-            } else {
-                observation.open_tool_keys.remove(key);
-            }
+            observation.begin_provider_watch();
+            observation.set_calls(key, tools);
             wake.then(|| observation.control.clone()).flatten()
         })
     };
@@ -2608,11 +2668,11 @@ pub fn wake_for_key(key: &str) {
     let Some(state) = observation_for_key(key) else {
         return;
     };
-    let control = state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .control
-        .clone();
+    let control = {
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        state.begin_provider_watch();
+        state.control.clone()
+    };
     if let Some(control) = control {
         let _ = control.send(WatchCommand::Wake);
     }
@@ -2687,19 +2747,30 @@ pub fn samples_for_key(key: &str) -> Vec<ProcessSample> {
 const COMMAND_START_SLACK_MS: u64 = 2_000;
 
 fn running_command_in_observation(
+    foreground: Option<&str>,
     observation: &Observation,
     turn_started_at_ms: Option<u64>,
     now_ms: u64,
 ) -> Option<(String, u64)> {
     observation
-        .commands
+        .samples
         .iter()
-        .filter(|command| !command.root)
-        .filter_map(|command| {
-            let sample = observation
-                .samples
-                .iter()
-                .find(|sample| sample.pid == command.pid)?;
+        .filter_map(|sample| {
+            let effective = if let Some(key) =
+                foreground.filter(|key| observation.provider && !observation.untold.contains(*key))
+            {
+                let command = observation.matched.roots.get(&sample.pid)?;
+                if !command.owns(key, &sample.process_id) {
+                    return None;
+                }
+                command.effective
+            } else {
+                observation
+                    .commands
+                    .iter()
+                    .find(|c| !c.root && c.pid == sample.pid)?
+                    .effective
+            };
             if sample.outlived || !observation.counts(sample, now_ms) {
                 return None;
             }
@@ -2712,7 +2783,7 @@ fn running_command_in_observation(
             let effective = observation
                 .samples
                 .iter()
-                .find(|candidate| candidate.pid == command.effective)
+                .find(|candidate| candidate.pid == effective)
                 .unwrap_or(sample);
             let name = effective.command.trim();
             let label = if name.is_empty() {
@@ -2741,7 +2812,17 @@ pub fn running_command_for_key(
 ) -> Option<(String, u64)> {
     let state = observation_for_key(key)?;
     let observation = state.lock().unwrap_or_else(|e| e.into_inner());
-    running_command_in_observation(&observation, turn_started_at_ms, now_ms)
+    running_command_in_observation(Some(key), &observation, turn_started_at_ms, now_ms)
+}
+
+/// Resume must not interrupt a child left running after its tool returned.
+/// Keep the whole-domain check separate from the turn's foreground wait.
+pub fn has_running_child_for_key(key: &str, turn_started_at_ms: Option<u64>, now_ms: u64) -> bool {
+    let Some(state) = observation_for_key(key) else {
+        return false;
+    };
+    let observation = state.lock().unwrap_or_else(|e| e.into_inner());
+    running_command_in_observation(None, &observation, turn_started_at_ms, now_ms).is_some()
 }
 
 /// Non-blocking variant of `running_command_for_key` for wake-scheduler tree publication:
@@ -2761,6 +2842,7 @@ pub fn try_running_command_for_key(
     };
     let observation = state.try_lock().ok()?;
     Some(running_command_in_observation(
+        Some(key),
         &observation,
         turn_started_at_ms,
         now_ms,

@@ -14,12 +14,14 @@ pub struct BackgroundToolActivity {
     /// True for providers (Antigravity ACP) that emit no later completion update for background
     /// launches; cleared as soon as the provider resumes turn progress.
     pub ephemeral: bool,
+    command: Arc<crate::runtime::process_resources::ToolCommand>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolOutputActivity {
     pub last_output_at_ms: Option<u64>,
     pub last_output_line: Option<String>,
+    command: Option<Arc<crate::runtime::process_resources::ToolCommand>>,
     last_output_fingerprint: Option<(usize, u64)>,
 }
 
@@ -44,9 +46,12 @@ pub struct ActivePromptState {
 }
 
 impl ActivePromptState {
-    pub fn clear_ephemeral_background_tools(&mut self) {
+    /// Whether there was one.
+    pub fn clear_ephemeral_background_tools(&mut self) -> bool {
+        let before = self.active_background_tools.len();
         self.active_background_tools
             .retain(|_, tool| !tool.ephemeral);
+        self.active_background_tools.len() != before
     }
     pub fn request_settlement(&mut self) {
         if self.settlement_requested {
@@ -78,6 +83,7 @@ impl ActivePromptState {
             return false;
         };
         let mut newly_opened = false;
+        let mut known_command = None;
         match provider_tool_phase(&status) {
             Some(ProviderToolPhase::Open) => {
                 // Any new foreground tool step means the provider resumed turn progress, so
@@ -87,6 +93,21 @@ impl ActivePromptState {
                 self.active_tool_started_at_ms
                     .entry(id.to_string())
                     .or_insert_with(crate::session::unix_epoch_ms);
+                let command = crate::runtime::process_resources::ToolCommand::from_tool(
+                    id,
+                    &provider_tool_name(record),
+                    record,
+                    self.active_tool_started_at_ms[id],
+                );
+                // Output-only updates keep the command the tool originally reported.
+                let known = &mut self
+                    .active_tool_output
+                    .entry(id.to_owned())
+                    .or_default()
+                    .command;
+                if known.is_none() || command.is_told() {
+                    *known = Some(command);
+                }
                 if let Some(output_text) = extract_provider_tool_output_text(record) {
                     let fingerprint = output_text_fingerprint(&output_text);
                     let entry = self.active_tool_output.entry(id.to_string()).or_default();
@@ -113,7 +134,8 @@ impl ActivePromptState {
             Some(ProviderToolPhase::Ended) => {
                 self.active_tools.remove(id);
                 self.active_tool_started_at_ms.remove(id);
-                self.active_tool_output.remove(id);
+                let ended = self.active_tool_output.remove(id);
+                known_command = ended.and_then(|output| output.command);
             }
             None => {}
         }
@@ -139,6 +161,15 @@ impl ActivePromptState {
                         existing.ephemeral = ephemeral;
                     })
                     .or_insert(BackgroundToolActivity {
+                        // The same command as while its step was open, so its process stays known.
+                        command: known_command.unwrap_or_else(|| {
+                            crate::runtime::process_resources::ToolCommand::from_tool(
+                                id,
+                                &name,
+                                record,
+                                started_at_ms,
+                            )
+                        }),
                         name,
                         started_at_ms,
                         ephemeral,
@@ -199,6 +230,23 @@ impl ActivePromptState {
             .iter()
             .min_by_key(|(id, tool)| (tool.started_at_ms, (*id).clone()))
             .map(|(_, tool)| (tool.name.clone(), tool.started_at_ms))
+    }
+
+    /// The steps the turn waits for, as in [`Self::running_tool`].
+    pub fn open_tools(&self) -> Option<Vec<Arc<crate::runtime::process_resources::ToolCommand>>> {
+        let open = self
+            .active_tools
+            .keys()
+            .filter_map(|id| self.active_tool_output.get(id)?.command.clone())
+            .collect::<Vec<_>>();
+        if !open.is_empty() {
+            return Some(open);
+        }
+        let background = self.active_background_tools.values();
+        let background = background
+            .map(|tool| tool.command.clone())
+            .collect::<Vec<_>>();
+        (!background.is_empty()).then_some(background)
     }
 
     /// Last observed output timestamp and redacted last non-empty output line for the currently
@@ -576,7 +624,7 @@ impl ActiveTurnStore {
         for replaced_turn in replaced {
             crate::runtime::process_resources::set_open_tools_for_key(
                 &replaced_turn.provider_run_id,
-                false,
+                None,
                 false,
             );
             record_active_turn_clear(replaced_turn);
@@ -682,7 +730,7 @@ impl ActiveTurnStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(provider_run_id);
-        crate::runtime::process_resources::set_open_tools_for_key(provider_run_id, false, false);
+        crate::runtime::process_resources::set_open_tools_for_key(provider_run_id, None, false);
         if let Some(turn) = removed {
             record_active_turn_clear(turn);
         }
@@ -724,7 +772,7 @@ impl ActiveTurnStore {
         for turn in removed {
             crate::runtime::process_resources::set_open_tools_for_key(
                 &turn.provider_run_id,
-                false,
+                None,
                 false,
             );
             record_active_turn_clear(turn);

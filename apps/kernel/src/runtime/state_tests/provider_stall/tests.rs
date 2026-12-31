@@ -99,6 +99,11 @@ async fn running_step(label: &str) -> Step {
         agent.id().to_string(),
         run.id().to_string(),
     );
+    // Processes are kept by run, for the whole program: steps side by side need runs of their own.
+    static STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    for _ in 0..STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+        app.providers_mut().next_run_id();
+    }
     // The step runs as the agent's active turn on a real stub run, as an admitted turn does.
     let provider_run = app
         .launch_provider(
@@ -347,7 +352,7 @@ async fn row1964_a_command_that_stands_still_is_told_and_only_it_is_ended() {
     owned.note_prompt_tool_output(
         &run,
         Some("toolu-search"),
-        br#"{"id":"toolu-search","tool":"Bash","status":"running","input":{"command":"cat"}}"#,
+        br#"{"id":"toolu-search","tool":"Bash","status":"running","input":{"command":"cat; true"}}"#,
     );
     let later = crate::session::unix_epoch_ms() + STALLED_AFTER_MS + 60_000;
     let cards = || {
@@ -378,7 +383,18 @@ async fn row1964_a_command_that_stands_still_is_told_and_only_it_is_ended() {
     let raised = cards();
     assert_eq!(raised.len(), 1, "one decision: {raised:?}");
     assert_eq!(raised[0].title(), Some("Command stands still"));
-    assert!(raised[0].message().contains(": cat."), "{raised:?}");
+    assert!(
+        raised[0]
+            .message()
+            .contains("is waiting for a command started "),
+        "{raised:?}"
+    );
+    assert!(
+        raised[0]
+            .message()
+            .contains(" ago: cat. It has done nothing for "),
+        "{raised:?}"
+    );
     let answers = raised[0]
         .choices()
         .iter()
@@ -477,7 +493,7 @@ async fn row2548_low_cpu_hung_command_reports_name_age_and_last_output_and_ends_
     owned.note_prompt_tool_output(
         &run,
         Some("toolu-trial"),
-        br#"{"id":"toolu-trial","tool":"Bash","status":"running","input":{"command":"trial_script.sh"},"output":"booting...\nVERDICT: PASS (trial-2548)\n"}"#,
+        br#"{"id":"toolu-trial","tool":"Bash","status":"running","input":{"command":"while :; do sleep 0.05; done; true"},"output":"booting...\nVERDICT: PASS (trial-2548)\n"}"#,
     );
     let cards = || {
         owned
@@ -531,11 +547,11 @@ async fn row2548_low_cpu_hung_command_reports_name_age_and_last_output_and_ends_
     assert_eq!(raised[0].title(), Some("Command stands still"));
     let message = raised[0].message();
     assert!(
-        message.contains("running for 16 minutes") || message.contains("running for 15 minutes"),
+        message.contains("started 16 minutes ago") || message.contains("started 15 minutes ago"),
         "card must include command age: {message}"
     );
     assert!(
-        message.contains("has produced no output for"),
+        message.contains("It has printed nothing for"),
         "card must explain quiet without output: {message}"
     );
     assert!(
@@ -581,6 +597,100 @@ async fn row2548_low_cpu_hung_command_reports_name_age_and_last_output_and_ends_
     let _ = provider.wait();
 }
 
+/// Row 3125: two calls are open and one process runs. Which call it belongs to cannot be told: the
+/// person hears that it stands still, once, and is not offered to end what may be the other's.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn row3125_a_command_whose_process_is_not_certain_is_told_without_an_end() {
+    use std::process::Stdio;
+    let step = running_step("row3125-uncertain").await;
+    let owned = &step.runtime.owned;
+    let run = owned
+        .provider_store
+        .get_run_for_agent(&step.room, &step.agent)
+        .expect("agent has a provider run")
+        .id()
+        .to_owned();
+    let mut provider = crate::process_spawn::command("sh")
+        .args(["-c", "read go; cat -v; true"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let domain = crate::runtime::process_resources::PreparedDomain::for_tests()
+        .start(provider.id())
+        .unwrap();
+    domain.bind_provider_key(&run);
+    owned.note_prompt_started(&run);
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    for (id, line) in [("one", "cat $FIRST"), ("two", "cat $SECOND")] {
+        let call = serde_json::json!({
+            "id": id, "tool": "Bash", "status": "running", "input": {"command": line}
+        });
+        owned.note_prompt_tool_output(&run, Some(id), call.to_string().as_bytes());
+    }
+    std::io::Write::write_all(provider.stdin.as_mut().unwrap(), b"go\n").unwrap();
+    let cards = || {
+        owned
+            .session_store
+            .get_session(&step.room)
+            .unwrap()
+            .active_interactions()
+            .iter()
+            .filter(|card| is_provider_stall_decision(card))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let later = crate::session::unix_epoch_ms() + STALLED_AFTER_MS + 60_000;
+    for _ in 0..100 {
+        step.runtime.reconcile_provider_stalls(later).await.unwrap();
+        if !cards().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let raised = cards();
+    assert_eq!(raised.len(), 1, "one decision: {raised:?}");
+    let message = raised[0].message();
+    assert!(message.contains(" ago: cat $FIRST. "), "{message}");
+    assert!(message.contains("cannot be ended here"), "{message}");
+    let answers = raised[0]
+        .choices()
+        .iter()
+        .map(|choice| choice.id().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(answers, ["keep_waiting"]);
+
+    // An End that comes in all the same reaches nothing.
+    let notice = owned.provider_stalls.lock().unwrap()[&step.agent]
+        .notice
+        .clone();
+    step.runtime
+        .apply_stall_action_at(&notice, RecoveryAction::EndCommand, later)
+        .await
+        .unwrap();
+    assert!(provider.try_wait().unwrap().is_none());
+
+    // One answer is enough, though two calls may be meant.
+    owned
+        .timeout_runtime_interaction(&step.room, raised[0].id())
+        .unwrap();
+    step.runtime
+        .apply_stall_action_at(&notice, RecoveryAction::KeepWaiting, later)
+        .await
+        .unwrap();
+    for _ in 0..5 {
+        step.runtime.reconcile_provider_stalls(later).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(cards().is_empty(), "asked twice about one process");
+    drop(provider.stdin.take());
+    provider.wait().unwrap();
+    owned.clear_prompt_activity(&run);
+    domain.unbind_key(&run);
+}
+
 /// Row 2548: when a running command produces fresh tool output, any "Command stands still" card
 /// clears automatically instead of lingering over active work.
 #[cfg(target_os = "linux")]
@@ -611,7 +721,7 @@ async fn row2548_fresh_tool_output_clears_quiet_command_card() {
     owned.note_prompt_tool_output(
         &run,
         Some("toolu-stream"),
-        br#"{"id":"toolu-stream","tool":"Bash","status":"running","output":"line 1"}"#,
+        br#"{"id":"toolu-stream","tool":"Bash","status":"running","input":{"command":"while :; do sleep 0.05; done"},"output":"line 1"}"#,
     );
     let cards = || {
         owned
@@ -717,4 +827,322 @@ async fn a_visitors_stalled_agent_is_not_replaced_by_one_without_its_walls() {
         owned.agent_store.get_session_agents(&desk.session).len(),
         agents
     );
+}
+
+#[cfg(target_os = "linux")]
+mod command_identity;
+#[cfg(target_os = "linux")]
+mod every_wait;
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row3221_opencode_timeout_keeps_the_command_under_watch() {
+    use crate::runtime::process_resources::{samples_for_key, PreparedDomain};
+    use std::process::Stdio;
+    let step = running_step("row3221").await;
+    let owned = &step.runtime.owned;
+    let run = owned
+        .provider_store
+        .get_run_for_agent(&step.room, &step.agent)
+        .unwrap();
+    let dir = crate::test_support::TestWorktree::new("row3221-shell");
+    let daemon = dir.path().join("opencode-pty");
+    std::os::unix::fs::symlink("/bin/sh", &daemon).unwrap();
+    let started = crate::session::unix_epoch_ms();
+    let mut provider = crate::process_spawn::command("sh")
+        .args(["-c", r#""$0" -c 'cat; true' daemon; true"#])
+        .arg(&daemon)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let domain = PreparedDomain::for_tests().start(provider.id()).unwrap();
+    domain.bind_key(run.id());
+    let mut child = None;
+    for _ in 0..100 {
+        child = samples_for_key(run.id())
+            .into_iter()
+            .find(|p| p.command == "cat");
+        if child.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let child = child.expect("the shell's child is in this provider's process tree");
+    owned.note_prompt_started(run.id());
+    let updates = crate::provider::opencode_shell_updates_for_test(&run, child.pid, started, false);
+    assert_eq!(updates.len(), 2);
+    for bytes in updates {
+        owned.note_prompt_tool_output(run.id(), Some("shell-call"), &bytes);
+    }
+    let cards = || {
+        owned
+            .session_store
+            .get_session(&step.room)
+            .unwrap()
+            .active_interactions()
+            .iter()
+            .filter(|card| is_provider_stall_decision(card))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    step.runtime
+        .reconcile_provider_stalls(started + 60_000)
+        .await
+        .unwrap();
+    assert!(cards().is_empty());
+    let later = started + STALLED_AFTER_MS + 60_000;
+    for _ in 0..100 {
+        step.runtime.reconcile_provider_stalls(later).await.unwrap();
+        if !cards().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let raised = cards();
+    assert_eq!(raised.len(), 1, "expected one command notice: {raised:?}");
+    assert_eq!(raised[0].title(), Some("Command stands still"));
+    assert!(raised[0].message().contains("cat"), "{raised:?}");
+    let notice = owned.provider_stalls.lock().unwrap()[&step.agent]
+        .notice
+        .clone();
+    assert_eq!(notice.still.as_ref().unwrap().process_id, child.process_id);
+    step.runtime
+        .apply_stall_action_at(&notice, RecoveryAction::KeepWaiting, later)
+        .await
+        .unwrap();
+    step.runtime
+        .reconcile_provider_stalls(later + STALLED_AFTER_MS)
+        .await
+        .unwrap();
+    assert!(cards().is_empty());
+    assert!(provider.try_wait().unwrap().is_none());
+    drop(provider.stdin.take());
+    provider.wait().unwrap();
+    domain.unbind_key(run.id());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row3221_keep_waiting_before_opencode_timeout_does_not_reappear_after_turn_settles() {
+    use crate::runtime::process_resources::{samples_for_key, PreparedDomain};
+    use std::process::Stdio;
+    let step = running_step("row3221-keep-waiting-before-timeout").await;
+    let owned = &step.runtime.owned;
+    let run = owned
+        .provider_store
+        .get_run_for_agent(&step.room, &step.agent)
+        .unwrap();
+    let dir = crate::test_support::TestWorktree::new("row3221-keep-waiting-shell");
+    let daemon = dir.path().join("opencode-pty");
+    std::os::unix::fs::symlink("/bin/sh", &daemon).unwrap();
+    let started = crate::session::unix_epoch_ms();
+    let mut provider = crate::process_spawn::command("sh")
+        .args(["-c", r#""$0" -c 'cat; true' daemon; true"#])
+        .arg(&daemon)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let domain = PreparedDomain::for_tests().start(provider.id()).unwrap();
+    domain.bind_key(run.id());
+    let mut child = None;
+    for _ in 0..100 {
+        child = samples_for_key(run.id())
+            .into_iter()
+            .find(|p| p.command == "cat");
+        if child.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let child = child.expect("the shell's child is in this provider's process tree");
+    owned.note_prompt_started(run.id());
+    let running_update = serde_json::json!({
+        "id": "shell-call",
+        "tool": "bash",
+        "status": "running",
+        "input": { "command": "cat" }
+    })
+    .to_string();
+    owned.note_prompt_tool_output(run.id(), Some("shell-call"), running_update.as_bytes());
+    let cards = || {
+        owned
+            .session_store
+            .get_session(&step.room)
+            .unwrap()
+            .active_interactions()
+            .iter()
+            .filter(|card| is_provider_stall_decision(card))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let later = started + STALLED_AFTER_MS + 60_000;
+    for _ in 0..100 {
+        step.runtime.reconcile_provider_stalls(later).await.unwrap();
+        if !cards().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let raised = cards();
+    assert_eq!(
+        raised.len(),
+        1,
+        "expected foreground command notice: {raised:?}"
+    );
+    let notice = owned.provider_stalls.lock().unwrap()[&step.agent]
+        .notice
+        .clone();
+    assert_eq!(notice.still.as_ref().unwrap().process_id, child.process_id);
+    // Person clicks Keep waiting BEFORE OpenCode's foreground bash timeout fires.
+    step.runtime
+        .apply_stall_action_at(&notice, RecoveryAction::KeepWaiting, later)
+        .await
+        .unwrap();
+    // Now OpenCode's foreground bash call times out and hands the running shell to background.
+    let updates = crate::provider::opencode_shell_updates_for_test(&run, child.pid, started, false);
+    for bytes in updates {
+        owned.note_prompt_tool_output(run.id(), Some("shell-call"), &bytes);
+    }
+    // Turn 1 settles.
+    let session = owned.session_store.get_session(&step.room).unwrap();
+    assert!(owned
+        .prompt_state_owner
+        .complete_active_prompt_only(&session, &step.agent)
+        .is_some());
+    let _ = owned.clear_prompt_activity(run.id());
+    // Sweep 1 drops the stale per-prompt silence entry; Sweep 2 must NOT re-raise the card.
+    step.runtime
+        .reconcile_provider_stalls(later + 10_000)
+        .await
+        .unwrap();
+    assert!(
+        cards().is_empty(),
+        "dismissed card must stay gone on sweep 1"
+    );
+    step.runtime
+        .reconcile_provider_stalls(later + 20_000)
+        .await
+        .unwrap();
+    assert!(
+        cards().is_empty(),
+        "dismissed card must stay gone on sweep 2"
+    );
+    drop(provider.stdin.take());
+    provider.wait().unwrap();
+    domain.unbind_key(run.id());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row3221_previous_turn_background_shell_does_not_suppress_next_turn_agent_stalled() {
+    use crate::runtime::process_resources::{samples_for_key, PreparedDomain};
+    use std::process::Stdio;
+    let step = running_step("row3221-next-turn-stalled").await;
+    let owned = &step.runtime.owned;
+    let run = owned
+        .provider_store
+        .get_run_for_agent(&step.room, &step.agent)
+        .unwrap();
+    let dir = crate::test_support::TestWorktree::new("row3221-next-turn-shell");
+    let daemon = dir.path().join("opencode-pty");
+    std::os::unix::fs::symlink("/bin/sh", &daemon).unwrap();
+    let started = crate::session::unix_epoch_ms();
+    let mut provider = crate::process_spawn::command("sh")
+        .args(["-c", r#""$0" -c 'cat; true' daemon; true"#])
+        .arg(&daemon)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let domain = PreparedDomain::for_tests().start(provider.id()).unwrap();
+    domain.bind_key(run.id());
+    let mut child = None;
+    for _ in 0..100 {
+        child = samples_for_key(run.id())
+            .into_iter()
+            .find(|p| p.command == "cat");
+        if child.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let child = child.expect("the shell's child is in this provider's process tree");
+    owned.note_prompt_started(run.id());
+    let updates = crate::provider::opencode_shell_updates_for_test(&run, child.pid, started, false);
+    for bytes in updates {
+        owned.note_prompt_tool_output(run.id(), Some("shell-call"), &bytes);
+    }
+    let cards = || {
+        owned
+            .session_store
+            .get_session(&step.room)
+            .unwrap()
+            .active_interactions()
+            .iter()
+            .filter(|card| is_provider_stall_decision(card))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let later = started + STALLED_AFTER_MS + 60_000;
+    for _ in 0..100 {
+        step.runtime.reconcile_provider_stalls(later).await.unwrap();
+        if !cards().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let notice = owned.provider_stalls.lock().unwrap()[&step.agent]
+        .notice
+        .clone();
+    step.runtime
+        .apply_stall_action_at(&notice, RecoveryAction::KeepWaiting, later)
+        .await
+        .unwrap();
+    // Turn 1 settles while its timed-out shell keeps running in the background.
+    let session = owned.session_store.get_session(&step.room).unwrap();
+    assert!(owned
+        .prompt_state_owner
+        .complete_active_prompt_only(&session, &step.agent)
+        .is_some());
+    let _ = owned.clear_prompt_activity(run.id());
+    step.runtime
+        .reconcile_provider_stalls(later + 10_000)
+        .await
+        .unwrap();
+    assert!(cards().is_empty());
+
+    // Turn 2 starts on the same reused OpenCode run and hangs waiting on the provider.
+    let session = owned.session_store.get_session(&step.room).unwrap();
+    let prompt2 = crate::session::PromptQueueItem::new(
+        "turn-2-after-background-shell",
+        "attachment-turn-2",
+        &step.agent,
+        "follow up",
+        crate::session::PromptStatus::Queued,
+    );
+    let crate::session::PromptSubmissionOutcome::Started { .. } = owned
+        .prompt_state_owner
+        .submit_prepared_prompt(&session, prompt2, false)
+        .expect("turn 2 starts")
+    else {
+        panic!("turn 2 should start immediately");
+    };
+    owned.note_prompt_started(run.id());
+    let turn2_later = crate::session::unix_epoch_ms() + STALLED_AFTER_MS + 60_000;
+    step.runtime
+        .reconcile_provider_stalls(turn2_later)
+        .await
+        .unwrap();
+    let raised = cards();
+    assert_eq!(
+        raised.len(),
+        1,
+        "turn 2 must still raise Agent stalled: {raised:?}"
+    );
+    assert_eq!(raised[0].title(), Some("Agent stalled"));
+    drop(provider.stdin.take());
+    provider.wait().unwrap();
+    domain.unbind_key(run.id());
 }

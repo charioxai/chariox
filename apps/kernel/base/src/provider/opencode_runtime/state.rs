@@ -44,6 +44,7 @@ pub struct OpenCodeRuntimeState {
     // SSE cumulative position is independent of snapshots: HTTP can observe
     // text that is still queued in the event subscription.
     pub streamed_text_by_part: BTreeMap<String, String>,
+    pub(super) background_shells: Vec<super::background::Shell>,
     pub emitted_tool_summaries: BTreeMap<String, String>,
     pub live_text_from_start: bool,
     pub message_roles: BTreeMap<String, String>,
@@ -86,6 +87,7 @@ impl OpenCodeRuntimeState {
             emitted_text_by_part: BTreeMap::new(),
             finalized_text_part_ids: BTreeSet::new(),
             streamed_text_by_part: BTreeMap::new(),
+            background_shells: Vec::new(),
             emitted_tool_summaries: BTreeMap::new(),
             live_text_from_start: false,
             message_roles: BTreeMap::new(),

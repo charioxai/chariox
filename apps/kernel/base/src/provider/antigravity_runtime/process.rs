@@ -314,7 +314,7 @@ pub fn spawn_antigravity_child(
         }
     };
     if bind_resource_key {
-        resources.bind_key(provider_run_id);
+        resources.bind_provider_key(provider_run_id);
     }
     let Some(stdin) = stdin else {
         stop_child(&mut child, Some(&domain_run), true);
