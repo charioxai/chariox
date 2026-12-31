@@ -49,12 +49,13 @@ function parseTranslate(raw: string): [number, number] {
   return m ? [parseFloat(m[1]!), parseFloat(m[2]!)] : [0, 0]
 }
 
-function makeHarness(opts: { popover?: boolean; cbOffset?: [number, number]; zoom?: number } = {}) {
+function makeHarness(opts: { popover?: boolean; cbOffset?: [number, number]; zoom?: number; dpr?: number } = {}) {
   const listeners = new Map<string, Set<() => void>>()
   const rafQueue: Array<() => void> = []
   const usePopover = opts.popover ?? true
   const [cbX, cbY] = opts.cbOffset ?? [0, 0]
   const zoom = opts.zoom ?? 1
+  const dpr = opts.dpr ?? 1
 
   const makeEl = (localName: string, doc: any, rectFn?: () => { x: number; y: number; width: number; height: number }) => {
     const attrs = new Map<string, string>()
@@ -154,7 +155,7 @@ function makeHarness(opts: { popover?: boolean; cbOffset?: [number, number]; zoo
     innerHeight: 800,
     scrollX: 0,
     scrollY: 0,
-    devicePixelRatio: 1,
+    devicePixelRatio: dpr,
     frameElement: null,
     parent: null as any,
     addEventListener: () => {},
@@ -279,4 +280,62 @@ test('Row 2687: non-top-layer containing block correction adjusts transform with
   assert.equal(heldRect.y, 200)
 
   releasePatch(canvas)
+})
+
+test('Row 2687: writePatchBox and correctPatchBox keep translate on whole device pixels with sub-pixel remainder in left/top (base, scroll, zoom, dpr=2)', async () => {
+  // 1. Half-pixel element at x=312.5, y=120.5 with zoom=1.25 and scrollY=120 (dpr=1)
+  {
+    const { doc, owner, html, body, view, makeEl, triggerScroll } = makeHarness({ zoom: 1.25, dpr: 1 })
+    let box = { x: 312.5, y: 120.5, width: 200, height: 100 }
+    const canvas = makeEl('canvas', doc, () => ({ ...box }))
+    body.append(canvas)
+
+    const surface = await openMirror2RegionSurface(canvas, [200, 100], owner, () => () => {}, undefined, true)
+    surface.present({ width: 200, height: 100 } as any, { x: 0, y: 0, width: 200, height: 100, scale: 1 }, { sequence: 1, stream: 1, snapshot: () => true })
+    const live = html.children.find((c: any) => c.hasAttribute('data-chariox-region-video'))
+    assert.ok(live)
+    // docX=312.5 -> 312 whole device px in translate (312/1.25 = 249.6px) + 0.5 device px in left (0.4px)
+    const [tx0, ty0] = parseTranslate(live.style.getPropertyValue('transform'))
+    const lx0 = parseFloat(live.style.getPropertyValue('left'))
+    const ly0 = parseFloat(live.style.getPropertyValue('top'))
+    assert.equal(Math.round(tx0 * 1.25 * 1000) / 1000, 312, `translate X must be whole device px (got ${tx0 * 1.25})`)
+    assert.equal(Math.round(ty0 * 1.25 * 1000) / 1000, 120, `translate Y must be whole device px (got ${ty0 * 1.25})`)
+    assert.equal(Math.round(lx0 * 1.25 * 1000) / 1000, 0.5, `left must hold sub-pixel remainder (got ${lx0 * 1.25})`)
+    assert.equal(Math.round(ly0 * 1.25 * 1000) / 1000, 0.5, `top must hold sub-pixel remainder (got ${ly0 * 1.25})`)
+
+    // Scroll by 120.25 -> docY=240.75 -> translate Y = 240 whole dev px, top = 0.75 dev px (< 1 px)
+    view.scrollY = 120.25
+    triggerScroll()
+    const [tx1, ty1] = parseTranslate(live.style.getPropertyValue('transform'))
+    const ly1 = parseFloat(live.style.getPropertyValue('top'))
+    assert.equal(Math.round(tx1 * 1.25 * 1000) / 1000, 312)
+    assert.equal(Math.round(ty1 * 1.25 * 1000) / 1000, 240)
+    assert.equal(Math.round(ly1 * 1.25 * 1000) / 1000, 0.75)
+
+    surface.close()
+    releasePatch(canvas)
+  }
+
+  // 2. Non-top-layer correctPatchBox with fractional containing-block offset (dpr=2)
+  {
+    const { doc, owner, html, body, makeEl } = makeHarness({ popover: false, cbOffset: [20.25, 35.75], zoom: 1, dpr: 2 })
+    const canvas = makeEl('canvas', doc, () => ({ x: 100.5, y: 200.5, width: 240, height: 120 }))
+    body.append(canvas)
+
+    const surface = await openMirror2RegionSurface(canvas, [240, 120], owner, () => () => {}, undefined, true)
+    surface.present({ width: 240, height: 120 } as any, { x: 0, y: 0, width: 240, height: 120, scale: 1 }, { sequence: 1, stream: 1, snapshot: () => true })
+    const live = html.children.find((c: any) => c.hasAttribute('data-chariox-region-video'))
+    assert.ok(live)
+    // Target offset from cb: x = 100.5 - 20.25 = 80.25 (160.5 dev px -> 80 CSS px translate + 0.25 CSS px left)
+    //                        y = 200.5 - 35.75 = 164.75 (329.5 dev px -> 164.5 CSS px translate + 0.25 CSS px top)
+    assert.equal(live.style.getPropertyValue('transform'), 'translate(80px, 164.5px)')
+    assert.equal(live.style.getPropertyValue('left'), '0.25px')
+    assert.equal(live.style.getPropertyValue('top'), '0.25px')
+    const rect = live.getBoundingClientRect()
+    assert.equal(rect.x, 100.5)
+    assert.equal(rect.y, 200.5)
+
+    surface.close()
+    releasePatch(canvas)
+  }
 })
