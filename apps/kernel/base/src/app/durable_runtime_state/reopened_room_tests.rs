@@ -118,3 +118,25 @@ fn restart(reason: &str, close_again: bool) {
         assert_eq!(first[0].sequence, reopen);
     }
 }
+
+#[test]
+fn a_room_never_reopened_stays_closed_across_two_starts() {
+    let config = DaemonConfig::for_tests();
+    let (room_id, agent_id) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let mut service = KernelSessionService::new(&mut app);
+        let (room, agent) = service
+            .create_session(CreateSessionRequest::new("orchard", "orchard"))
+            .unwrap();
+        service.end_session(room.id()).unwrap();
+        (room.id().to_owned(), agent.id().to_owned())
+    };
+
+    for _ in 0..2 {
+        let app = DaemonApp::bootstrap(config.clone()).expect("restart after permanent close");
+        let closed = app.sessions().get_session(&room_id).unwrap();
+        assert_eq!(closed.status(), SessionStatus::Ended);
+        assert!(!app.sessions().has_session(&room_id));
+        assert!(app.agents.get_agent(&agent_id).is_err());
+    }
+}
