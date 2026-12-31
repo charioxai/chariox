@@ -327,34 +327,16 @@ impl KernelRuntimeOwnedState {
         agent_id: &str,
         stale_run_id: &str,
     ) -> Result<Option<String>, DaemonError> {
-        let ended_run_id =
-            self.prompt_state_owner
-                .with_active_prompt(session, agent_id, |active| {
-                    if active.is_some() {
-                        return Ok(None);
-                    }
-                    let agent = self.agent_store.get_agent(agent_id)?;
-                    let Some(run) = self
-                        .provider_store
-                        .get_run_for_agent(session.id(), agent_id)
-                        .filter(|run| {
-                            run.id() == stale_run_id
-                                && super::agent_settings_change::run_profile_is_stale_for_agent(
-                                    run, &agent,
-                                )
-                        })
-                    else {
-                        return Ok(None);
-                    };
-                    let ended = self.terminate_run_for_profile_change(session.id(), run.id())?;
-                    let ended_id = ended.id().to_string();
-                    self.provider_run_projection.update(ended);
-                    Ok(Some(ended_id))
-                })?;
-        if let Some(ended_run_id) = &ended_run_id {
-            self.clear_active_provider_run_session_pointer(session.id(), ended_run_id)?;
+        match self.try_terminate_idle_run_for_profile_change(session, agent_id, |run| {
+            let agent = self.agent_store.get_agent(agent_id)?;
+            Ok(run.id() == stale_run_id
+                && super::agent_settings_change::run_profile_is_stale_for_agent(run, &agent))
+        })? {
+            super::agent_profile_owned_state::IdleRunTermination::Terminated(ended_id) => {
+                Ok(Some(ended_id))
+            }
+            _ => Ok(None),
         }
-        Ok(ended_run_id)
     }
 
     pub fn persist_agent_profile_record(&self, agent: &AgentInstance) -> Result<(), DaemonError> {

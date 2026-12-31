@@ -176,6 +176,15 @@ impl KernelRuntimeState {
                 operation: "submit structured prompt",
                 message: reason.to_string(),
             })?;
+        let current = owned
+            .ensure_provider_run_in_session(&dispatch.session_id, &dispatch.provider_run_id)?;
+        if current.state() != crate::provider::ProviderRunState::Running {
+            return Err(DaemonError::InvalidProviderRunState {
+                provider_run_id: dispatch.provider_run_id.clone(),
+                state: current.state(),
+                operation: "submit prompt",
+            });
+        }
         if !owned.bind_agent_event_submission(dispatch)? {
             return Ok(false);
         }

@@ -604,6 +604,16 @@ impl KernelRuntimeState {
         {
             return Ok(false);
         }
+        // Auth refused the previous run before the prompt ran; reset the delivery phase to
+        // Accepted on the fresh post-login run so handover reroutes see it as unwritten.
+        let _ = self.owned.mark_active_prompt_delivery(
+            run.session_id(),
+            agent_id_for(run),
+            prompt.id(),
+            crate::session::DurablePromptDeliveryPhase::Accepted,
+            Some(run.id().into()),
+            None,
+        );
         let dispatch = crate::app::KernelPromptDispatch {
             session_id: run.session_id().into(),
             provider_run_id: run.id().into(),

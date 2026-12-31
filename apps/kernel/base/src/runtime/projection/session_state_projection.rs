@@ -488,6 +488,14 @@ impl SessionStateProjectionStore {
         }
     }
 
+    pub fn is_starting_prompt_run(&self, session_id: &str, agent_id: &str) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .starting_prompt_activity
+            .contains_key(&(session_id.to_string(), agent_id.to_string()))
+    }
+
     fn end_starting_prompt_run(&self, session_id: &str, agent_id: &str) {
         let key = (session_id.to_string(), agent_id.to_string());
         let cleared = {

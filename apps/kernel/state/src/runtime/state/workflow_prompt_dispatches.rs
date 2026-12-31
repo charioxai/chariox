@@ -11,6 +11,7 @@ pub struct WorkflowPromptDispatches {
     // MP-08/MP-10/MP-11: synchronous publication settlement defers Project
     // activation to the same Vault-aware runtime boundary as ordinary turns.
     pub project_queue_promotions: Vec<(String, String)>,
+    pub interrupted_inbox_deliveries: Vec<(String, String, String, String)>,
     pub provider_auth_failures: Vec<crate::provider::FinishedProviderPromptSubmitJob>,
     pub call_agent_turn_failures: Vec<CallAgentTurnFailure>,
     pub completed_prompt_aborts: Vec<crate::app::KernelPromptAbortDispatch>,
@@ -43,6 +44,7 @@ impl WorkflowPromptDispatches {
     #[cfg(any(test, feature = "test-support"))]
     pub fn is_empty(&self) -> bool {
         self.project_queue_promotions.is_empty()
+            && self.interrupted_inbox_deliveries.is_empty()
             && self.provider_auth_failures.is_empty()
             && self.call_agent_turn_failures.is_empty()
             && self.completed_prompt_aborts.is_empty()
@@ -61,6 +63,8 @@ impl WorkflowPromptDispatches {
             .extend(other.completed_prompt_aborts);
         self.project_queue_promotions
             .extend(other.project_queue_promotions);
+        self.interrupted_inbox_deliveries
+            .extend(other.interrupted_inbox_deliveries);
         self.provider_auth_failures
             .extend(other.provider_auth_failures);
         self.call_agent_turn_failures
