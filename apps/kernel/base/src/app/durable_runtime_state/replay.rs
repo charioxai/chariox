@@ -271,6 +271,7 @@ impl<'a> ReplayState<'a> {
                     replay_cursor = replay_cursor.max(loaded.sequence());
                     match loaded {
                         crate::durable_state::ResilientReplayEvent::CorruptJson {
+                            sequence,
                             kind,
                             subject_id,
                             ..
@@ -280,6 +281,8 @@ impl<'a> ReplayState<'a> {
                                 &kind,
                                 subject_id.as_deref(),
                                 None,
+                                (replay_after_sequence, sequence),
+                                &mut diagnostics,
                             );
                         }
                         crate::durable_state::ResilientReplayEvent::Valid(event) => {
@@ -318,6 +321,8 @@ impl<'a> ReplayState<'a> {
                                         &event.kind,
                                         event.subject_id.as_deref(),
                                         Some(&event.payload),
+                                        (replay_after_sequence, event.sequence),
+                                        &mut diagnostics,
                                     );
                                 }
                             }
@@ -377,7 +382,33 @@ impl<'a> ReplayState<'a> {
         kind: &str,
         subject_id: Option<&str>,
         payload: Option<&serde_json::Value>,
+        sequence_window: (u64, u64),
+        diagnostics: &mut DurableRestoreDiagnostics,
     ) {
+        let (replay_after_sequence, event_sequence) = sequence_window;
+        // Because resilient restore coalesces `session.updated` and
+        // `agent.runtime_profile_updated` to the highest stored sequence per subject,
+        // a damaged newest row would hide earlier healthy updates. Walk backwards and
+        // apply the latest readable earlier update before applying fail-closed guards.
+        if matches!(kind, "session.updated" | "agent.runtime_profile_updated") {
+            if let Some(subject) = subject_id {
+                if let Ok(candidates) = durable_state.load_prior_subject_events_desc(
+                    kind,
+                    subject,
+                    replay_after_sequence,
+                    event_sequence,
+                ) {
+                    for candidate in candidates {
+                        if self
+                            .restore_durable_state_event(&candidate, diagnostics)
+                            .is_ok()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let mut room_id = crate::durable_state::startup_set_aside::extract_event_room_id(
             kind, subject_id, payload,
         );

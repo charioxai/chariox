@@ -1388,6 +1388,55 @@ impl DurableKernelStateStore {
         Ok(events)
     }
 
+    /// Walks backwards through prior events for one `(kind, subject_id)` strictly between
+    /// `after_sequence` and `before_sequence`, skipping rows with corrupt JSON. Called only
+    /// when a coalesced newest `session.updated` or `agent.runtime_profile_updated` row fails
+    /// to decode or apply, so healthy startups pay zero cost.
+    pub fn load_prior_subject_events_desc(
+        &self,
+        kind: &str,
+        subject_id: &str,
+        after_sequence: u64,
+        before_sequence: u64,
+    ) -> Result<Vec<DurableStateEvent>, DaemonError> {
+        let connection = self.lock_connection("durable_state.load_prior_subject_events_desc")?;
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT sequence, event_id, kind, subject_id, timestamp_ms, payload_json
+                 FROM durable_state_events
+                 WHERE kind = ?1
+                   AND subject_id = ?2
+                   AND sequence > ?3
+                   AND sequence < ?4
+                 ORDER BY sequence DESC",
+            )
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.load_prior_subject_events_desc",
+                message: error.to_string(),
+            })?;
+        let mut rows = statement
+            .query(params![
+                kind,
+                subject_id,
+                after_sequence as i64,
+                before_sequence as i64
+            ])
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.load_prior_subject_events_desc",
+                message: error.to_string(),
+            })?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next().map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.load_prior_subject_events_desc",
+            message: error.to_string(),
+        })? {
+            if let ResilientReplayEvent::Valid(event) = decode_resilient_replay_event(row) {
+                events.push(event);
+            }
+        }
+        Ok(events)
+    }
+
     pub fn load_events_by_kind(&self, kind: &str) -> Result<Vec<DurableStateEvent>, DaemonError> {
         self.load_restore_events_by_kind(kind)
             .map_err(|failure| *failure.error)

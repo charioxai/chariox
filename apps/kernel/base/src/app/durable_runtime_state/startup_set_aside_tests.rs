@@ -630,3 +630,97 @@ fn fatal_wrong_database_user_version_still_stops_startup() {
         .expect("wrong database version must still stop startup");
     assert!(!err.to_string().is_empty());
 }
+
+#[test]
+fn damaged_newest_session_and_profile_updates_keep_last_readable_updates() {
+    let config = DaemonConfig::for_tests();
+    let (room_id, agent_id, bad_session_seq, bad_profile_seq) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, mut agent) = svc
+            .create_session(CreateSessionRequest::new("alpha", "alpha"))
+            .unwrap();
+
+        // Healthy intermediate Room update: rename to "beta-renamed" and pin it.
+        let mut renamed = room.clone();
+        renamed.set_alias(Some("beta-renamed".into()));
+        renamed.set_pinned(true);
+        store
+            .append_event(
+                "session.updated",
+                Some(room.id().to_string()),
+                json!({ "session": renamed, "reason": "rename_room" }),
+            )
+            .unwrap();
+
+        // Healthy intermediate agent runtime profile update: switch model to "model-b".
+        agent.set_model(Some("model-b".into()));
+        agent.set_permission_level_override(Some(AgentPermissionLevel::Yolo));
+        store
+            .append_event(
+                "agent.runtime_profile_updated",
+                Some(agent.id().to_string()),
+                json!({ "agent": agent }),
+            )
+            .unwrap();
+
+        // Later updates for both subjects become unreadable on disk (one truncated JSON,
+        // one valid JSON with invalid schema).
+        let bad_session = store
+            .append_event("session.updated", Some(room.id().to_string()), json!({}))
+            .unwrap();
+        let bad_profile = store
+            .append_event(
+                "agent.runtime_profile_updated",
+                Some(agent.id().to_string()),
+                json!({ "agent": { "broken": true } }),
+            )
+            .unwrap();
+        (
+            room.id().to_string(),
+            agent.id().to_string(),
+            bad_session.sequence,
+            bad_profile.sequence,
+        )
+    };
+    corrupt_event_payload(
+        &config.durable_state_path(),
+        bad_session_seq,
+        "{truncated-latest-session",
+    );
+
+    let app = DaemonApp::bootstrap(config.clone())
+        .expect("startup must recover last readable updates when newest update is damaged");
+    let room = app.sessions().get_session(&room_id).unwrap();
+    assert_eq!(
+        room.alias(),
+        Some("beta-renamed"),
+        "healthy Room rename before damaged newest update must be preserved"
+    );
+    assert!(
+        room.pinned(),
+        "healthy Room pin before damaged newest update must be preserved"
+    );
+
+    let agent = app.agents.get_agent(&agent_id).unwrap();
+    assert_eq!(
+        agent.model(),
+        Some("model-b"),
+        "healthy agent runtime profile before damaged newest update must be preserved"
+    );
+    assert_eq!(
+        agent.permission_level_override(),
+        Some(AgentPermissionLevel::Required),
+        "fail-closed permission restriction must still apply after recovering prior profile"
+    );
+
+    let notices = room_notices(&app, &room_id);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("could not be read"));
+    assert_eq!(
+        raw_event_payload(&config.durable_state_path(), bad_session_seq).as_deref(),
+        Some("{truncated-latest-session")
+    );
+    assert!(raw_event_payload(&config.durable_state_path(), bad_profile_seq).is_some());
+}
