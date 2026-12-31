@@ -157,31 +157,43 @@ function sameScrollSnapshot(a, b) {
 
 const HIDDEN_POLL_MS = 20;
 
+async function boundedEvaluate(connection, params, sessionId, { timeoutMs, signal }) {
+  const budgetMs = Math.ceil(timeoutMs);
+  if (budgetMs <= 0) return null;
+  let timeoutId;
+  const hostCap = new Promise(resolve => {
+    timeoutId = setTimeout(() => resolve(null), budgetMs);
+    timeoutId.unref?.();
+  });
+  try {
+    const evalPromise = connection.send("Runtime.evaluate", params, sessionId, {
+      timeoutMs: budgetMs,
+      signal,
+    });
+    evalPromise.catch(() => {});
+    const pending = Promise.race([evalPromise, hostCap]);
+    return await (signal ? raceNotCancelled(pending, signal) : pending);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 /** Wait until the document and any scrolled element keep identical offsets across two drawn frames (or two host-timed polls when the tab is hidden), bounded by maxWaitMs. */
 export async function waitForScrollSettle(connection, sessionId, { signal, contextId, maxWaitMs = SCROLL_SETTLE_MAX_MS } = {}) {
   assertNotCancelled(signal);
   const start = performance.now();
-  let timeoutId;
-  const hostCap = new Promise(resolve => {
-    timeoutId = setTimeout(() => resolve(null), maxWaitMs + 250);
-    timeoutId.unref?.();
-  });
+  const deadline = start + maxWaitMs;
   let first;
   try {
-    const evalPromise = connection.send("Runtime.evaluate", {
+    first = await boundedEvaluate(connection, {
       ...(contextId ? { contextId } : {}),
       expression: scrollSettleExpression(maxWaitMs),
       awaitPromise: true,
       returnByValue: true,
-    }, sessionId);
-    evalPromise.catch(() => {});
-    const pending = Promise.race([evalPromise, hostCap]);
-    first = await (signal ? raceNotCancelled(pending, signal) : pending);
+    }, sessionId, { timeoutMs: maxWaitMs + 250, signal });
   } catch (error) {
     assertNotCancelled(signal);
     return;
-  } finally {
-    clearTimeout(timeoutId);
   }
   // Row 2990: a background tab draws no rAF frames and throttles page timers to ~1 Hz.
   // Poll offsets from the unthrottled host until two consecutive readings match.
@@ -189,8 +201,10 @@ export async function waitForScrollSettle(connection, sessionId, { signal, conte
   if (!firstValue?.hidden) return;
   let last = Array.isArray(firstValue.snapshot) ? firstValue.snapshot : null;
   let quietPolls = 0;
-  while (performance.now() - start < maxWaitMs) {
-    const stepMs = Math.min(HIDDEN_POLL_MS, Math.max(1, maxWaitMs - (performance.now() - start)));
+  while (true) {
+    const remainingBeforeSleep = deadline - performance.now();
+    if (remainingBeforeSleep <= 0) return;
+    const stepMs = Math.min(HIDDEN_POLL_MS, Math.max(1, remainingBeforeSleep));
     let pollTimer;
     const sleep = new Promise(resolve => {
       pollTimer = setTimeout(resolve, stepMs);
@@ -202,14 +216,15 @@ export async function waitForScrollSettle(connection, sessionId, { signal, conte
       clearTimeout(pollTimer);
     }
     assertNotCancelled(signal);
+    const remainingForRead = deadline - performance.now();
+    if (remainingForRead <= 0) return;
     let reply;
     try {
-      const readPromise = connection.send("Runtime.evaluate", {
+      reply = await boundedEvaluate(connection, {
         ...(contextId ? { contextId } : {}),
         expression: READ_SCROLL_STATE_EXPRESSION,
         returnByValue: true,
-      }, sessionId);
-      reply = await (signal ? raceNotCancelled(readPromise, signal) : readPromise);
+      }, sessionId, { timeoutMs: remainingForRead, signal });
     } catch (error) {
       assertNotCancelled(signal);
       return;

@@ -1,7 +1,7 @@
 // MP-08/MP-11: authority-sensitive native dispatch, without page values.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { inputHostTab, settleTabScroll } from "./kernel-browser-input.mjs";
+import { inputHostTab, settleTabScroll, waitForScrollSettle } from "./kernel-browser-input.mjs";
 
 function fixture(protectedTarget = false) {
   const sent = [];
@@ -1335,6 +1335,37 @@ test('row 2990: settleScroll awaits frame-quiet scroll settlement after wheel an
   await assert.rejects(
     inputHostTab(cancellingBrowser, tab, { kind: 'scroll', x: 10, y: 20, delta_x: 0, delta_y: 80 }, { settleScroll: true, signal: ac.signal }),
     error => error?.code === 'browser_action_cancelled',
+  );
+
+  // Row 2990: a hidden-tab follow-up poll that never answers must still stay within maxWaitMs
+  // and pass a bounded timeoutMs to CDP so it never waits for the 5s default request timeout.
+  let stalledEvalCalls = 0;
+  const evalOptions = [];
+  const stalledHiddenConn = {
+    send: (method, _params, _sessionId, options) => {
+      if (method === 'Runtime.evaluate') {
+        stalledEvalCalls += 1;
+        evalOptions.push(options);
+        if (stalledEvalCalls === 1) {
+          return Promise.resolve({ result: { value: { hidden: true, snapshot: [0, 0, 0, 0, 0] } } });
+        }
+        return new Promise(() => {});
+      }
+      return Promise.resolve({});
+    },
+  };
+  const tStalled = performance.now();
+  const stalledWait = waitForScrollSettle(stalledHiddenConn, 's', { contextId: 7, maxWaitMs: 120 });
+  const stalledOutcome = await Promise.race([
+    stalledWait.then(() => 'settled'),
+    new Promise(resolve => setTimeout(() => resolve('exceeded'), 400)),
+  ]);
+  const stalledMs = performance.now() - tStalled;
+  assert.equal(stalledOutcome, 'settled', `unanswered hidden-tab poll must not exceed maxWaitMs (took ${Math.round(stalledMs)}ms)`);
+  assert.equal(stalledEvalCalls, 2, 'hidden-tab poll should stop after the unanswered follow-up look times out');
+  assert.ok(
+    Number.isFinite(evalOptions[1]?.timeoutMs) && evalOptions[1].timeoutMs > 0 && evalOptions[1].timeoutMs <= 120,
+    `follow-up poll must pass remaining timeoutMs <= maxWaitMs to CDP, got ${JSON.stringify(evalOptions[1])}`,
   );
 });
 
