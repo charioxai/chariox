@@ -1272,6 +1272,78 @@ test("row 3268: a process that keeps its environment to itself keeps the release
   assert.notEqual(fourth, fifth)
 })
 
+// A second Chariox of the same person goes on with the old release after the update of the first one. Only when it has
+// moved on too has that release ended: until then it starts agents that name it.
+test("row 3268: a release that a second kernel still runs has not ended, and the agent that kernel starts keeps it", async t => {
+  const { base, lib, install, environment, releases } = await updates(t)
+  const first = await install("one")
+  const kernel = `
+import ctypes, os, subprocess, sys, time
+libc = ctypes.CDLL(None)
+if sys.argv[1] == "agent":
+    libc.prctl(4, 0, 0, 0, 0)
+    open(sys.argv[2] + ".agent-up", "w").close()
+    while True: time.sleep(1)
+libc.prctl(15, b"chariox-kernel", 0, 0, 0)
+open(sys.argv[2] + "." + sys.argv[1], "w").close()
+while not os.path.exists(sys.argv[2] + ".go"): time.sleep(0.02)
+if sys.argv[1] == "old":
+    agent = subprocess.Popen([sys.executable, "-c", os.environ["CODE"], "agent", sys.argv[2]])
+    with open(sys.argv[2] + ".pid", "w") as f: f.write(str(agent.pid))
+    while not os.path.exists(sys.argv[2] + ".agent-up"): time.sleep(0.02)
+    os.execve(sys.executable, [sys.executable, "-c", os.environ["CODE"], "moved", sys.argv[2]], {"CODE": os.environ["CODE"], "PATH": "/usr/bin:/bin"})
+while True: time.sleep(1)
+`
+  const mark = join(base, "second")
+  const second = spawn("/usr/bin/python3", ["-c", kernel, "old", mark], { stdio: "ignore", env: { ...environment(first), CODE: kernel } })
+  const ended = new Promise(resolve => second.once("exit", resolve))
+  const appears = async path => { for (let i = 0; i < 200 && !existsSync(path); i++) await new Promise(resolve => setTimeout(resolve, 25)); assert.ok(existsSync(path), path) }
+  let agent
+  const end = async () => {
+    if (agent) try { process.kill(agent, "SIGKILL") } catch {}
+    second.kill("SIGKILL")
+    await ended
+  }
+  t.after(end)
+  await appears(`${mark}.old`)
+
+  await install("two")
+  const third = await install("three")
+  assert.ok((await releases()).includes(first), "the second kernel runs it")
+  assert.equal(existsSync(join(lib, first, ".chariox-ended")), false, "what still runs has not ended")
+
+  // The agent begins after both updates; then its kernel takes the new version.
+  await new Promise(resolve => setTimeout(resolve, 100))
+  await writeFile(`${mark}.go`, "")
+  await appears(`${mark}.moved`)
+  agent = Number(await readFile(`${mark}.pid`, "utf8"))
+  if (await readFile(`/proc/${agent}/environ`).then(() => true, () => false)) return t.skip("this user reads every process")
+  const fourth = await install("four")
+  assert.deepEqual(await releases(), [first, third, fourth].sort(), "the agent may still name it")
+  const fifth = await install("five")
+  assert.ok((await releases()).includes(first), "for as long as the agent lives")
+
+  await end()
+  const sixth = await install("six")
+  assert.deepEqual(await releases(), [fifth, sixth].sort(), "with the agent it goes")
+})
+
+test("row 3268: when the machine does not say which start this is, a release may still be named", async t => {
+  const { base } = await harness(t)
+  const source = await readFile(installer, "utf8")
+  const taken = source.match(/^release_may_be_held\(\) \{\n[\s\S]*?^\}$/m)[0]
+  await mkdir(join(base, "r/one"), { recursive: true })
+  await writeFile(join(base, "r/one/.chariox-ended"), "this-start 5\n")
+  const held = boot => spawnSync("bash", ["-c", `set -euo pipefail
+RELEASES_DIR='${join(base, "r")}' RELEASE_ENDED=.chariox-ended HELD_SINCE=9
+this_boot() { printf '%s' '${boot}'; }
+${taken}
+release_may_be_held one`]).status === 0
+  assert.equal(held("another-start"), false)
+  assert.equal(held("this-start"), false, "it ended before the oldest such process began")
+  assert.equal(held(""), true)
+})
+
 // On Ubuntu 24.04 the user's own systemd keeps its environment to itself on every machine, for as long as the user is
 // logged in: it must not hold every release for ever. The processes here are only names in a table.
 test("row 3268: the user's own systemd names no release, and what looks like it still may", async () => {

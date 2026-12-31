@@ -797,11 +797,13 @@ note_release_ended() {
 
 # Returns 0 if a process whose environment cannot be read may name release $1.
 release_may_be_held() {
-  local note="$RELEASES_DIR/$1/$RELEASE_ENDED" boot ended
+  local note="$RELEASES_DIR/$1/$RELEASE_ENDED" boot ended now
   [[ -n "$HELD_SINCE" ]] || return 1
   [[ -f "$note" && ! -L "$note" ]] && read -r boot ended < "$note" || return 0
   [[ -n "$boot" && "$ended" =~ ^[0-9]+$ ]] || return 0
-  [[ "$boot" == "$(this_boot)" ]] || return 1
+  now=$(this_boot)
+  [[ -n "$now" ]] || return 0
+  [[ "$boot" == "$now" ]] || return 1
   (( ended >= HELD_SINCE ))
 }
 
@@ -995,21 +997,17 @@ prune_old_releases() {
     is_installer_owned_release_dir "$entry" || continue
     name=$(basename -- "$entry")
     keep=0
-    if [[ "$name" == "$keep_active" || ( -n "$keep_running" && "$name" == "$keep_running" ) ]]; then
-      keep=1
-    else
-      note_release_ended "$name"
-      [[ "$previous" != "releases/$name" ]] || keep=1
+    [[ "$name" != "$keep_active" && ( -z "$keep_running" || "$name" != "$keep_running" ) ]] || keep=1
+    for in_use_rel in "${IN_USE_RELEASES[@]}"; do
+      [[ "$name" != "$in_use_rel" ]] || keep=1
+    done
+    if (( keep == 1 )); then
+      # A second kernel may still run it and start agents that name it, so it has not ended yet.
+      rm -f -- "$entry/$RELEASE_ENDED" 2>/dev/null || true
+      continue
     fi
-    if (( keep == 0 )); then
-      for in_use_rel in "${IN_USE_RELEASES[@]}"; do
-        if [[ "$name" == "$in_use_rel" ]]; then
-          keep=1
-          break
-        fi
-      done
-    fi
-    (( keep == 0 )) || continue
+    note_release_ended "$name"
+    [[ "$previous" != "releases/$name" ]] || continue
     if release_may_be_held "$name"; then
       say "keep $entry: $HELD_BY may still use it"
       continue
