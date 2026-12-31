@@ -216,11 +216,13 @@ export interface UiSurfaceProps {
   readonly ReloadNotice?: (props: ReloadNoticeProps) => ReactElement
   /** True for a mounted shell so it uses the chunk-local ReloadNotice without pulling it into the initial bundle. */
   readonly presentNotices?: boolean
+  /** Reports connected machines refused as older than this page so Software Update reads the same source as ReloadNotice. */
+  readonly onOlderMachinesChange?: ((kernelIds: ReadonlySet<KernelId>) => void) | undefined
   readonly onReloadPage?: () => void
 }
 
 /** Draws nothing unless a kernel refused this page's version, in which case it names the side that needs updating. */
-export const UiSurface = memo(function UiSurface({ host, navigator, outline, enabled, principal, componentUpdates, context, snapshot, presence, onSurfaceOpened, panelShows, ReloadNotice, presentNotices, onReloadPage }: UiSurfaceProps): ReactElement | null {
+export const UiSurface = memo(function UiSurface({ host, navigator, outline, enabled, principal, componentUpdates, context, snapshot, presence, onSurfaceOpened, panelShows, ReloadNotice, presentNotices, onOlderMachinesChange, onReloadPage }: UiSurfaceProps): ReactElement | null {
   const view = host.ownerDocument.defaultView!
   const data = useOptionalDataStore()
   const latest = useRef<ShellUiContext | null>(null)
@@ -246,9 +248,11 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
   })
   const latestSurfaceOpened = useRef(onSurfaceOpened)
   const latestReloadPage = useRef<() => void>(() => view.location.reload())
+  const latestOnOlderMachinesChange = useRef(onOlderMachinesChange)
   useLayoutEffect(() => {
     latestSurfaceOpened.current = onSurfaceOpened
     latestReloadPage.current = onReloadPage ?? (() => view.location.reload())
+    latestOnOlderMachinesChange.current = onOlderMachinesChange
   })
   const seenStorageKey = mismatchSeenStorageKey(principal)
   const latestSeenStorageKey = useRef(seenStorageKey)
@@ -494,6 +498,15 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
   const unseen = [...mismatches.entries()].filter(([, entry]) =>
     !seenMismatchKeys.has(entry.key) && !(entry.older === "machine" && machineNoticeSpentThisPage),
   )
+  const olderMachineKey = [...mismatches.entries()]
+    .filter(([, entry]) => entry.older === "machine")
+    .map(([id]) => id)
+    .sort()
+    .join("\n")
+  useEffect(() => {
+    latestOnOlderMachinesChange.current?.(new Set(olderMachineKey ? (olderMachineKey.split("\n") as KernelId[]) : []))
+  }, [olderMachineKey])
+  useEffect(() => () => { latestOnOlderMachinesChange.current?.(new Set()) }, [])
   const unseenMachineGroup = unseen.filter(([, entry]) => entry.older === "machine")
   const unseenMachineGroupRef = useRef(unseenMachineGroup)
   unseenMachineGroupRef.current = unseenMachineGroup

@@ -81,6 +81,9 @@ export function useKernelRoster(store: Pick<Store<KernelsState>, "get" | "subscr
 /** The machines that can no longer save (row 2135), from their own notice: they are connected and not well, so their dot is not the green one. */
 export const NotSavingContext = createContext<ReadonlySet<string>>(new Set())
 
+/** Connected machines whose UI surface registration was refused as older than this page; ReloadNotice and Software Update both read it. */
+export const OlderMachineUpdateContext = createContext<ReadonlySet<string>>(new Set())
+
 const noSubscription = () => () => {}
 
 /** One kernel's connection, or null without one; draws again only when that connection changes. */

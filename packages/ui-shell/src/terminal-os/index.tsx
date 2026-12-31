@@ -117,7 +117,7 @@ import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { Clock } from "./calendar-clock.js"
 import { SystemBar } from "./system-bar.js"
 import { locateAudibleSources, muteAudibleSources, useAudibleBrowserTabs, type LocatedAudibleSource } from "./browser-audio.js"
-import { NotSavingContext, sameOutlineKernelChoices } from "./kernel-status.js"
+import { NotSavingContext, OlderMachineUpdateContext, sameOutlineKernelChoices } from "./kernel-status.js"
 import { MachineChip, machineChipFocusedRoom, machineChipInSettings, type MachineChipFocusedRoom } from "./machine-chip.js"
 import { AgentPresenceLayer, AgentPresencePill } from "./ui-actions/agent-presence-chunk.js"
 import { CameraInUsePill } from "./camera-indicator.js"
@@ -424,6 +424,17 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     (entry.card.interaction.cardType !== "incoming_call" && !activeAgentCalls.entries.some(call => call.handover === entry)))), [cards, activeAgentCalls.entries, localKernelId])
   const notSavingKey = inbox.filter(isSavingStopped).map(entry => entry.kernel.id).sort().join("\n")
   const notSaving = useMemo<ReadonlySet<string>>(() => new Set(notSavingKey ? notSavingKey.split("\n") : []), [notSavingKey])
+  const [olderMachineUpdates, setOlderMachineUpdates] = useState<ReadonlySet<string>>(() => new Set())
+  const handleOlderMachinesChange = useCallback((next: ReadonlySet<KernelId>) => {
+    setOlderMachineUpdates(current => {
+      if (current.size === next.size) {
+        let same = true
+        for (const id of next) if (!current.has(id)) { same = false; break }
+        if (same) return current
+      }
+      return new Set(next)
+    })
+  }, [])
   const componentUpdates = useComponentUpdates(navigator, kernelChoicesOutline, storage, notSaving)
   const handset = compact && topInset ? localKernelId : null
   const rawSelectedMachine = useSelectedMachineState(storage, shellPrincipal, kernelChoicesOutline, localKernelId, !!handset)
@@ -1088,7 +1099,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     notice: shownNotice,
     desktopApps: machineApps,
   } : null, [readyState, uiSurfaceOutline, dock.preferences.kept, dock.preferences.hidden, dock.reveal.revealed, badges, agentsPanel.open, agentsPanel.controls.pinned, agentsPanel.controls.width, uiSurfaceTheme, compact, effectiveDesktopPromptHidden, totals, topBarAutoHide, headersHidden, fullscreen.active, shownNotice, machineApps])
-  const uiSurface = <UiSurface presentNotices host={host} navigator={navigator} outline={kernelChoicesOutline} enabled={session.status === "ready" && !popouts.child} principal={session.status === "ready" ? session.principal : null} componentUpdates={componentUpdates} presence={uiPresence} panelShows={panelShows}
+  const uiSurface = <UiSurface presentNotices host={host} navigator={navigator} outline={kernelChoicesOutline} enabled={session.status === "ready" && !popouts.child} principal={session.status === "ready" ? session.principal : null} componentUpdates={componentUpdates} presence={uiPresence} panelShows={panelShows} onOlderMachinesChange={handleOlderMachinesChange}
     onSurfaceOpened={floating ? parkPhoneAssistant : undefined}
     context={session.status === "ready" && change ? {
       state: session.state, change: edit => flushSync(() => change(edit)), outline, currentKernel: selectedMachine.kernel, openers: actions,
@@ -1837,6 +1848,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       hostWindow={host.ownerDocument.defaultView} hostDocument={host.ownerDocument} />}
     <LocalDeviceKernelContext.Provider value={localKernelId}>
     <NotSavingContext.Provider value={notSaving}>
+    <OlderMachineUpdateContext.Provider value={olderMachineUpdates}>
     <KioskLinkContext.Provider value={kioskLink}>
     <ScreenLockedContext.Provider value={screenLocked}>
     <ScreenBlankedContext.Provider value={screenBlanked}>
@@ -2026,6 +2038,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     </ScreenBlankedContext.Provider>
     </ScreenLockedContext.Provider>
     </KioskLinkContext.Provider>
+    </OlderMachineUpdateContext.Provider>
     </NotSavingContext.Provider>
     </LocalDeviceKernelContext.Provider>
     </KioskWifiContext.Provider>
