@@ -44,7 +44,8 @@ export function useAgentsPanel({ device, section, change }: PersonLayout, compac
   const canPin = !compact && !overlay
   const [open, setOpen] = useState(canPin && preferences.pinned)
   const pinned = useRef(preferences.pinned)
-  useEffect(() => {
+  // Before the frame is painted: a panel the person's document closes must not stand open in it.
+  useLayoutEffect(() => {
     if (pinned.current === preferences.pinned) return
     pinned.current = preferences.pinned
     setOpen(canPin && preferences.pinned)

@@ -164,7 +164,7 @@ export type RoomViewActions = WorkflowActions & {
   readonly openApp: (installationId: string, name: string, windowMode?: AppWindowMode) => void
 }
 
-export const RoomWindow = memo(function RoomWindow({ favorite, prepared, navigator, tab, deskActive, focused, onTarget, onClose, onRenamed, roomBrowser, files, views, storage, principal, rememberedPrincipal = null, dictationRecorder, openDictationSettings }: { /** The Room's star, offered in the gear menu once the Room is listed. */ readonly favorite?: RoomFavorite; readonly files?: FilesRegistryApi; readonly storage: ClientStorage | null; readonly principal: string | null; readonly rememberedPrincipal?: string | null; readonly prepared?: { readonly room: RoomSession; readonly workflows: WorkflowSession }; readonly onClose: () => void; readonly onRenamed: (title: string) => void; readonly navigator: Navigator; readonly tab: WindowTab; readonly deskActive: boolean; readonly focused: boolean; readonly onTarget: (agentId: string | null) => void; readonly roomBrowser: RoomBrowserHost | undefined; readonly views: RoomViewActions; readonly dictationRecorder?: DictationRecorder | undefined; readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined }) {
+export const RoomWindow = memo(function RoomWindow({ deferMount = true, favorite, prepared, navigator, tab, deskActive, focused, onTarget, onClose, onRenamed, roomBrowser, files, views, storage, principal, rememberedPrincipal = null, dictationRecorder, openDictationSettings }: { /** Defer mounting the Room body behind `useFirstPicture` on compact viewports (true for interactive opens after reveal; false during initial hidden boot reload). */ readonly deferMount?: boolean; /** The Room's star, offered in the gear menu once the Room is listed. */ readonly favorite?: RoomFavorite; readonly files?: FilesRegistryApi; readonly storage: ClientStorage | null; readonly principal: string | null; readonly rememberedPrincipal?: string | null; readonly prepared?: { readonly room: RoomSession; readonly workflows: WorkflowSession }; readonly onClose: () => void; readonly onRenamed: (title: string) => void; readonly navigator: Navigator; readonly tab: WindowTab; readonly deskActive: boolean; readonly focused: boolean; readonly onTarget: (agentId: string | null) => void; readonly roomBrowser: RoomBrowserHost | undefined; readonly views: RoomViewActions; readonly dictationRecorder?: DictationRecorder | undefined; readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined }) {
   const kernelId = typeof tab.kernel === "string" ? tab.kernel as KernelId : null
   const roomId = typeof tab.roomId === "string" ? tab.roomId : null
   const creating = creatingRoomOf(tab)
@@ -173,7 +173,7 @@ export const RoomWindow = memo(function RoomWindow({ favorite, prepared, navigat
   const [session, setSession] = useState<RoomSession | null>(null)
   // The agent the window opens on: the kernel's attach brings that agent's history group (a later agent choice does not reopen the Room).
   const [openedOn] = useState(() => typeof tab.agentId === "string" ? tab.agentId : undefined)
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (prepared || !kernelId || !roomId || creating) return
     const room = navigator.openRoom(kernelId, roomId, openedOn)
     setSession(room)
@@ -184,9 +184,10 @@ export const RoomWindow = memo(function RoomWindow({ favorite, prepared, navigat
   const steadyViews = useSteadyActions(views)
   const favoriteOn = favorite?.on
   const steadyFavorite = useMemo(() => favoriteOn === undefined ? undefined : { on: favoriteOn, toggle: steady.toggleFavorite }, [favoriteOn, steady])
-  // On the phone the window shows first and its Room, the largest single drawing there is, right after that picture: a tap is answered before the
-  // Room is built. A wide screen builds it at once, so a Room moved to another window is not empty for a moment.
-  const windowShown = useFirstPicture(useCompact())
+  // On the phone an interactive open shows the window first and its Room right after that picture so a tap is answered at once;
+  // during initial hidden boot reload (`deferMount=false`), render synchronously so the first revealed frame is never an empty Room.
+  const [shouldDefer] = useState(() => deferMount)
+  const windowShown = useFirstPicture(useCompact() && shouldDefer)
   if (!kernelId || !roomId || !windowShown) return null
   const active = prepared?.room ?? (creating ? waiting : session ?? waiting)
   return active ? <ConnectedRoom {...(steadyFavorite ? { favorite: steadyFavorite } : {})} preparedWorkflows={prepared?.workflows} onClose={steady.onClose} onRenamed={steady.onRenamed} navigator={navigator} session={active} kernelId={kernelId} roomId={roomId} live={creating === null} tab={tab} deskActive={deskActive} focused={focused} onTarget={steady.onTarget} roomBrowser={roomBrowser} files={files} views={steadyViews} storage={storage} principal={principal} rememberedPrincipal={rememberedPrincipal} dictationRecorder={dictationRecorder} openDictationSettings={openDictationSettings} /> : null

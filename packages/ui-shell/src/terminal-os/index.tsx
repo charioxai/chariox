@@ -4,7 +4,8 @@ import { forgetBrowserRoomPictures, setBrowserPicturesSuspended } from "../kerne
 import { clearKeptTerminalScreensForRoom, keepTerminalScreensOf, setKeptTerminalScreensSuspended } from "./kept-terminal-screens.js"
 import { focusKey } from "./prompt-focus.js"
 import { KioskLinkContext, KioskWifiContext } from "./shell-link.js"
-import { mountLandscape } from "../landscape.js"
+import type { PersonLook } from "@chariox/terminal-os-model"
+import { createLandscape, type PreparedLandscape } from "../landscape.js"
 import { DownloadAnnouncementContext, useDownloadQueue } from "./download-announcement.js"
 import { RemoteJobsContext, type RemoteJobsHost } from "./data/remote-jobs-context.js"
 import type { MachinesFocus } from "./machines/machines-window.js"
@@ -231,6 +232,35 @@ export type TerminalOsOptions = {
   readonly assistants?: AssistantsController
   /** Optional server-announced web build source for silent auto-updates when idle. */
   readonly pageUpdate?: PageUpdateSource
+  /** Fail-open cap for waiting on the first person-doc look sync on a fresh browser. */
+  readonly initialLookTimeoutMs?: number
+}
+
+// Fail-open cap for waiting on the first person-doc look sync on a fresh browser (wide 1440 / phone 390 dark-first worst sync measured at 313 ms).
+export const DEFAULT_INITIAL_LOOK_TIMEOUT_MS = 1000
+
+const sameLookBackground = (a: PersonLook, b: PersonLook): boolean =>
+  a.theme === b.theme
+  && a.background?.sha256 === b.background?.sha256
+  && a.background?.type === b.background?.type
+
+function raceTimeout<T>(promise: Promise<T>, ms: number, fallback: T, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.resolve(fallback)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  return new Promise<T>(resolve => {
+    let done = false
+    const onAbort = () => finish(fallback)
+    const finish = (value: T) => {
+      if (done) return
+      done = true
+      if (timer !== undefined) clearTimeout(timer)
+      signal.removeEventListener("abort", onAbort)
+      resolve(value)
+    }
+    signal.addEventListener("abort", onAbort, { once: true })
+    timer = setTimeout(() => finish(fallback), ms)
+    void promise.then(finish, () => finish(fallback))
+  })
 }
 
 export function startTerminalOs(document: Document, options: TerminalOsOptions): () => void {
@@ -256,41 +286,126 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   const root = document.createElement("div")
   root.setAttribute("data-terminal-os", "")
   root.className = "terminal-os"
-  // The look is on the root before React renders, so the first paint already wears it; every later change repaints it without a reload.
-  paintLook(root, options.look.current())
-  const stopLandscape = mountLandscape(root)
-  const stopLook = options.look.subscribe(look => paintLook(root, look))
+  const landscape = createLandscape(root, { backgroundBlob: options.look.backgroundBlob })
   // Attach at its final size so panes can measure before the existing startup surface is replaced.
   root.style.visibility = "hidden"
   app.append(root)
+  let disposed = false
   let revealed = false
-  const reveal = () => {
-    if (disposed || revealed) return
+  let layoutPrepared = false
+  // No picture keeps the desk shut. It opens over a plain wall unless the picture is ready by then, and the picture follows, once.
+  // A browser that does not know the person yet takes their colours from the kernel's first answer, in the same step as the places
+  // of the dock and the agents panel.
+  let lookKnown = false
+  let appliedLook: PersonLook = options.look.current()
+  let switchAbort: AbortController | undefined
+  let revealNotify: (() => void) | null = null
+  const commitReveal = () => {
+    if (disposed || revealed || !layoutPrepared) return
     revealed = true
     const active = document.activeElement
-    if (active && root.contains(active) && active.closest?.("[data-prompt-bar]")) {
-      for (const child of [...app.childNodes]) if (child !== root) child.remove()
+    // Keep root attached when focus is already inside the prompt bar or a top-layer dialog (such as a ringing call) is open;
+    // otherwise replace startup children in one call.
+    if ((active && root.contains(active) && active.closest?.("[data-prompt-bar]")) || root.querySelector("dialog[open]")) {
+      for (let child = app.firstChild; child;) {
+        const next = child.nextSibling
+        if (child !== root) child.remove()
+        child = next
+      }
       if (root.parentNode !== app) app.append(root)
     } else {
       app.replaceChildren(root)
     }
-    root.style.removeProperty("visibility"); app.inert = false; app.removeAttribute("aria-hidden"); document.documentElement.dataset.terminalBoot = "ready"; document.querySelector("[data-terminal-boot-placeholder]")?.remove(); document.querySelector("[data-terminal-loading-delay]")?.remove()
+    root.style.removeProperty("visibility")
+    app.inert = false
+    app.removeAttribute("aria-hidden")
+    document.documentElement.dataset.terminalBoot = "ready"
+    document.querySelector("[data-terminal-boot-placeholder]")?.remove()
+    document.querySelector("[data-terminal-loading-delay]")?.remove()
+    revealNotify?.()
+  }
+  const onLayoutPrepared = () => {
+    layoutPrepared = true
+    commitReveal()
+  }
+  /** Leaves the wall plain and hangs the applied look's picture whenever it arrives. */
+  const hangPicture = () => {
+    const look = appliedLook
+    landscape.commit({ kind: "none" }, look)
+    switchAbort?.abort()
+    const abort = new AbortController()
+    switchAbort = abort
+    void landscape.prepare(look, abort.signal).then(prepared => {
+      if (abort.signal.aborted) landscape.discard(prepared)
+      else landscape.commit(prepared, look)
+    })
+  }
+  /** Paints a look at once, in the same step as places that came with it, and never over another look's picture; its own follows. */
+  const applyLook = (nextLook: PersonLook) => {
+    if (disposed) return
+    const samePicture = sameLookBackground(nextLook, appliedLook)
+    appliedLook = nextLook
+    paintLook(root, nextLook)
+    if (!samePicture) hangPicture()
+  }
+  const stopLook = options.look.subscribe(nextLook => {
+    if (disposed || !lookKnown) return
+    applyLook(nextLook)
+  })
+  // The desk takes typing at once: a known look opens it in its own colours, one that is not known yet in the theme's while the kernel answers.
+  const lookTimeoutMs = options.initialLookTimeoutMs ?? DEFAULT_INITIAL_LOOK_TIMEOUT_MS
+  const needsLookWait = options.look.known === false && typeof options.look.settled === "function"
+  paintLook(root, appliedLook)
+  const ready = needsLookWait ? null : landscape.takePreparedSync(appliedLook)
+  lookKnown = !needsLookWait
+  if (ready) landscape.commit(ready, appliedLook)
+  else if (lookKnown) hangPicture()
+  else {
+    const waiting = new AbortController()
+    switchAbort = waiting
+    void (async () => {
+      let stopEmptyWatch = () => {}
+      const emptyDirectory = new Promise<void>(resolve => {
+        const check = () => {
+          if (options.navigator.directoryPhase.get().state === "ready" && options.navigator.kernels.get().order.length === 0) {
+            stopEmptyWatch(); resolve()
+          }
+        }
+        const stopDir = options.navigator.directoryPhase.subscribe(check)
+        const stopKernels = options.navigator.kernels.subscribe(check)
+        const onAbort = () => { stopEmptyWatch(); resolve() }
+        stopEmptyWatch = () => { stopDir(); stopKernels(); waiting.signal.removeEventListener("abort", onAbort) }
+        waiting.signal.addEventListener("abort", onAbort, { once: true })
+        check()
+      })
+      try {
+        await raceTimeout(Promise.race([options.look.settled!(), emptyDirectory]), lookTimeoutMs, undefined, waiting.signal)
+      } finally {
+        stopEmptyWatch()
+      }
+      if (disposed || waiting.signal.aborted) return
+      // From here on every look is painted as it comes.
+      lookKnown = true
+      appliedLook = options.look.current()
+      paintLook(root, appliedLook)
+      hangPicture()
+    })()
   }
   // A locked phone starts locked: the live state, not the end of a wait, opens it.
   const lock = options.localKernelId && options.screenLock ? deviceLockResource.sanitize(options.screenLock) : undefined
   if (lock?.locked) options.data.put(deviceLockResource, options.localKernelId!, undefined, lock)
   const reactRoot = createRoot(root)
-  let disposed = false
   // Owned here, not by a render: the first render opens the remembered Rooms, and React may start that render over, which must reuse them.
   const roomViews = new RoomViewRegistry()
-  const shell = <RoomViewRegistryContext.Provider value={roomViews}><PaneClipboardContext.Provider value={options.clipboard ?? null}><TerminalOs href={document.URL} {...options} host={root} roomViews={roomViews} onPrepared={reveal} /></PaneClipboardContext.Provider></RoomViewRegistryContext.Provider>
+  const shell = <RoomViewRegistryContext.Provider value={roomViews}><PaneClipboardContext.Provider value={options.clipboard ?? null}><TerminalOs href={document.URL} {...options} host={root} roomViews={roomViews} onPrepared={onLayoutPrepared} onRevealListener={listener => { revealNotify = listener; if (revealed) listener() }} /></PaneClipboardContext.Provider></RoomViewRegistryContext.Provider>
   const stopPresses = bindPressFeedback(document)
   // The prepared desktop reveals the shell from its layout effect. Until React commits it,
   // the startup surface can stay visible without forcing the first render into this task.
   reactRoot.render(<DataProvider store={options.data}>{shell}</DataProvider>)
   return () => {
     disposed = true
-    stopLandscape()
+    switchAbort?.abort()
+    landscape.dispose()
     stopPresses()
     stopLook()
     reactRoot.unmount(); roomViews.closeAll(); root.remove(); unmountSheets()
@@ -299,7 +414,9 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   }
 }
 
-function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringingCalls, assistants: providedAssistants, pageUpdate, ownerViewTab, machines, remoteJobs, machineEnrollment, identity, storage, navigator, extensions, shellNotices, roomBrowser, promptCapture, promptNotes, invites, dictation, voicePlayer, voiceAudioDriver, linkCarriers, host, roomViews, onPrepared, href }: TerminalOsOptions & { readonly href: string; readonly host: HTMLElement; readonly roomViews: RoomViewRegistry; readonly onPrepared: () => void }) {
+function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringingCalls, assistants: providedAssistants, pageUpdate, ownerViewTab, machines, remoteJobs, machineEnrollment, identity, storage, navigator, extensions, shellNotices, roomBrowser, promptCapture, promptNotes, invites, dictation, voicePlayer, voiceAudioDriver, linkCarriers, host, roomViews, onPrepared, onRevealListener, href }: TerminalOsOptions & { readonly href: string; readonly host: HTMLElement; readonly roomViews: RoomViewRegistry; readonly onPrepared: () => void; readonly onRevealListener?: (listener: () => void) => void }) {
+  const [shellRevealed, setShellRevealed] = useState(false)
+  useEffect(() => { onRevealListener?.(() => setShellRevealed(true)) }, [onRevealListener])
   // The press-opened surfaces' styles are asked for at once, not at the first idle moment, so that an early press does not wait for them.
   useEffect(() => { void pressStylesReady(); prefetchLazySurfaces() }, [])
   useCloseShellRegistries(navigator)
@@ -1807,7 +1924,12 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   if (compact && !prevCompact.current && phoneFrame) phoneResizedFrameId.current = phoneFrame.id
   else if (!compact || phoneFrame?.id !== phoneResizedFrameId.current) phoneResizedFrameId.current = null
   prevCompact.current = compact
-  const phoneResized = phoneResizedFrameId.current !== null && phoneResizedFrameId.current === phoneFrame?.id
+  // A Room restored during initial boot reload must paint at full opacity on frame 1 (no phone-window-enter fade-in).
+  const phoneBootFrameId = useRef<string | null | undefined>(undefined)
+  if (phoneBootFrameId.current === undefined && shown) phoneBootFrameId.current = compact && phoneFrame ? phoneFrame.id : null
+  else if (!compact || phoneFrame?.id !== phoneBootFrameId.current) phoneBootFrameId.current = null
+  const phoneResized = (phoneResizedFrameId.current !== null && phoneResizedFrameId.current === phoneFrame?.id)
+    || (phoneBootFrameId.current !== null && phoneBootFrameId.current !== undefined && phoneBootFrameId.current === phoneFrame?.id)
   useLayoutEffect(() => {
     if (!hasPhoneWindow) return
     host.dataset.phoneWindow = "true"
@@ -1920,7 +2042,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       ) : null}
       {needsEnvironmentBridge ? <Suspense fallback={null}><LazyEnvironmentPopoutsBridge navigator={navigator} kernels={outline} state={environmentState} onState={handleEnvironmentState} /></Suspense> : null}
       {needsPopoutsBridge ? <Suspense fallback={null}><LazyWindowPopoutsBridge session={session} href={href} content={environment.content} initialPopups={initialPopups} onState={handlePopoutsState} /></Suspense> : null}
-      {shown ? <ReadyDesktop directoryReady={directoryState === "ready"} rememberedPrincipal={session.status === "loading" ? identity.lastPrincipal() : null} environment={environment} machines={machines} machinesFocus={machinesFocus} extensions={extensions} notify={announce} withdraw={withdraw} dictationRecorder={dictation} openDictationSettings={openDictationSettings} openVault={onDeskOpenVault} favorites={favorites} favoriteActions={stableFavoriteActions} builtins={desktopBuiltins} machineApps={machineApps} onAppUninstalled={handleAppUninstalled} appUninstallRevision={appUninstallRevision} roomViews={roomViews} openRoom={openRoom} onCloseWindow={windowClose.requestClose} state={shown} focusPopout={popouts.focus} changeWindows={popouts.changeWindows} popOutWindow={popOutWindowForDesktop} returnWindow={popouts.child ? popouts.returnWindow : undefined} change={session.status === "ready" ? session.change : previewChange} compact={compact || popouts.child} sidePanelOpen={!compact && !popouts.child && agentsPanel.open} desktopCovered={overlay !== null || Boolean(phoneAssistant?.focused) || uninstallTarget !== null || windowClose.confirmation !== null} navigator={navigator} data={data} outline={desktopNeedsFullOutline(shown) ? outline : kernelChoicesOutline} kernelChoices={kernelChoicesOutline} roomBrowser={roomBrowser} storage={storage} look={look} principal={noticePrincipal} settingsRequest={settingsRequest} hasEnrollment={hasEnrollment} settingsFor={settingsFor} providerUsageState={providerUsageState} files={filesRegistry} inbox={inbox} focusedInboxCardId={focusedInboxCardId} clearFocusedInboxCard={clearFocusedInboxCard} onNewRoom={onNewRoom} assistants={assistantRows} onCreateAssistant={createAssistant} onSetDefaultAssistant={setDefaultAssistant} onClearDefaultAssistant={clearDefaultAssistant} onRenameAssistant={renameAssistant} onDeleteAssistant={deleteAssistant} onOpenAssistantBrowserTab={openAssistantBrowserTab} onOpenMachineUpdate={openMachineUpdate} hasCharioxUpdateForKernel={componentUpdates.hasCharioxUpdateForKernel} onOpenAppSettings={openAppSettings} onClaimRemoteCall={claimRemoteCall} onReleaseRemoteCall={releaseRemoteCall} tabAudio={tabAudioFor} registerOpenApp={registerBannerOpenApp} /> : popouts.child ? <main className="popout-unavailable"><h1>Window unavailable</h1><p>Return to the original Chariox tab and open it again.</p></main> : <main className="desktop" aria-label="Desktop" />}
+      {shown ? <ReadyDesktop shellRevealed={shellRevealed} directoryReady={directoryState === "ready"} rememberedPrincipal={session.status === "loading" ? identity.lastPrincipal() : null} environment={environment} machines={machines} machinesFocus={machinesFocus} extensions={extensions} notify={announce} withdraw={withdraw} dictationRecorder={dictation} openDictationSettings={openDictationSettings} openVault={onDeskOpenVault} favorites={favorites} favoriteActions={stableFavoriteActions} builtins={desktopBuiltins} machineApps={machineApps} onAppUninstalled={handleAppUninstalled} appUninstallRevision={appUninstallRevision} roomViews={roomViews} openRoom={openRoom} onCloseWindow={windowClose.requestClose} state={shown} focusPopout={popouts.focus} changeWindows={popouts.changeWindows} popOutWindow={popOutWindowForDesktop} returnWindow={popouts.child ? popouts.returnWindow : undefined} change={session.status === "ready" ? session.change : previewChange} compact={compact || popouts.child} sidePanelOpen={!compact && !popouts.child && agentsPanel.open} desktopCovered={overlay !== null || Boolean(phoneAssistant?.focused) || uninstallTarget !== null || windowClose.confirmation !== null} navigator={navigator} data={data} outline={desktopNeedsFullOutline(shown) ? outline : kernelChoicesOutline} kernelChoices={kernelChoicesOutline} roomBrowser={roomBrowser} storage={storage} look={look} principal={noticePrincipal} settingsRequest={settingsRequest} hasEnrollment={hasEnrollment} settingsFor={settingsFor} providerUsageState={providerUsageState} files={filesRegistry} inbox={inbox} focusedInboxCardId={focusedInboxCardId} clearFocusedInboxCard={clearFocusedInboxCard} onNewRoom={onNewRoom} assistants={assistantRows} onCreateAssistant={createAssistant} onSetDefaultAssistant={setDefaultAssistant} onClearDefaultAssistant={clearDefaultAssistant} onRenameAssistant={renameAssistant} onDeleteAssistant={deleteAssistant} onOpenAssistantBrowserTab={openAssistantBrowserTab} onOpenMachineUpdate={openMachineUpdate} hasCharioxUpdateForKernel={componentUpdates.hasCharioxUpdateForKernel} onOpenAppSettings={openAppSettings} onClaimRemoteCall={claimRemoteCall} onReleaseRemoteCall={releaseRemoteCall} tabAudio={tabAudioFor} registerOpenApp={registerBannerOpenApp} /> : popouts.child ? <main className="popout-unavailable"><h1>Window unavailable</h1><p>Return to the original Chariox tab and open it again.</p></main> : <main className="desktop" aria-label="Desktop" />}
       {session.status === "ready" && (!popouts.child || shown) ? <PromptBar machineContributions={machines} assistants={assistantRows} assistantFocus={exposed ? null : assistantFocus} exposed={exposed} lockKernel={lockKernel} shellPerson={shellPerson}
         desktopPromptHidden={effectiveDesktopPromptHidden}
         desktopPromptHidePending={desktopPromptHidePending}
@@ -2218,7 +2340,7 @@ export const SettingsWindowSlot = memo(function SettingsWindowSlot({ entry, sett
   return <entry.SettingsWindow services={services} programs={programs} request={request} section={section} />
 })
 
-const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrincipal, environment, machines, machinesFocus, extensions, focusPopout, changeWindows, popOutWindow, returnWindow, favorites, favoriteActions, builtins, machineApps, onAppUninstalled, appUninstallRevision = 0, roomViews, openRoom, onCloseWindow, state, change, compact, sidePanelOpen, desktopCovered = false, navigator, data, outline, kernelChoices = outline, roomBrowser, storage, look, principal, settingsRequest, hasEnrollment, settingsFor, providerUsageState, files, inbox, focusedInboxCardId, clearFocusedInboxCard, onNewRoom, onOpenMachineUpdate, hasCharioxUpdateForKernel, onOpenAppSettings, onClaimRemoteCall, onReleaseRemoteCall, notify, withdraw, dictationRecorder, openDictationSettings, openVault, tabAudio, assistants, onCreateAssistant, onSetDefaultAssistant, onClearDefaultAssistant, onRenameAssistant, onDeleteAssistant, onOpenAssistantBrowserTab, registerOpenApp }: { /** Whose saved Room layouts the Desks draw until the session confirms the person. */ readonly rememberedPrincipal: string | null; readonly directoryReady: boolean; readonly files: FilesRegistryApi | undefined; readonly inbox: readonly InboxEntry[]; readonly focusedInboxCardId: string | null; readonly clearFocusedInboxCard: () => void; readonly environment: EnvironmentPopoutsState; readonly machines?: MachineContributions; readonly machinesFocus: MachinesFocus | null; readonly extensions?: TerminalOsExtensions; readonly focusPopout: (frameId: string) => boolean; readonly changeWindows: (action: WindowPopoutAction) => void; readonly popOutWindow: (deskId: string, frameId: string) => void; readonly returnWindow?: () => void; readonly favorites: FavoriteEntries; readonly favoriteActions: ShellOpeners; readonly builtins: DesktopBuiltins; readonly machineApps: readonly MachineAppEntry[]; readonly onAppUninstalled?: (target: UninstallAppTarget, watchReinstall: WatchReinstall) => void; readonly appUninstallRevision?: number; readonly roomViews: RoomViewRegistry; readonly openRoom: (room: RoomLaunch) => Promise<void>; readonly onCloseWindow: (windowId: string) => void; readonly outline: readonly OutlineKernel[]; readonly kernelChoices?: readonly OutlineKernel[]; readonly storage: ClientStorage; readonly look: SettingsServices["look"]; readonly principal: string | null; readonly settingsRequest: SettingsRequest | null; readonly hasEnrollment: boolean; readonly settingsFor: (accountRegistry: ProviderAccountsRegistry, usage?: ProviderUsageAccountsSlice) => SettingsServices; readonly providerUsageState: ProviderUsageStateStore; readonly state: ShellState; readonly change: Change; readonly compact: boolean; readonly sidePanelOpen: boolean; readonly desktopCovered?: boolean; readonly navigator: Navigator; readonly data: DataStore; readonly roomBrowser: RoomBrowserHost | undefined; readonly onNewRoom: () => void; readonly onOpenMachineUpdate?: (kernelId: KernelId) => void; readonly hasCharioxUpdateForKernel?: (kernelId: KernelId | null) => boolean; readonly onOpenAppSettings?: (kernelId: KernelId) => void; readonly onClaimRemoteCall: (claim: { readonly kernelId: KernelId; readonly callId: string; readonly streamId?: string }) => void; readonly onReleaseRemoteCall: (kernelId: KernelId, callId: string) => void; readonly notify: (message: string) => void; readonly withdraw: (message: string) => void; readonly dictationRecorder?: DictationRecorder | undefined; readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined; readonly openVault?: ((kernelId: KernelId) => void) | undefined; readonly assistants: readonly PersonAssistantRow[]; readonly onCreateAssistant: (machineId: KernelId | null) => void; readonly onSetDefaultAssistant: (key: string) => void; readonly onClearDefaultAssistant: (key: string) => void; readonly onRenameAssistant: (key: string, name: string) => void; readonly onDeleteAssistant: (key: string) => void; readonly onOpenAssistantBrowserTab?: ((kernelId: KernelId, tabId: string) => void) | undefined; readonly tabAudio?: ((tab: WindowTab) => { readonly playing: boolean; readonly mute: () => void } | null) | undefined; readonly registerOpenApp?: (fn: ((kernelId: KernelId, appId: string, item?: OpenAppItem) => boolean) | null) => void }) {
+const ReadyDesktop = memo(function ReadyDesktop({ shellRevealed = true, directoryReady, rememberedPrincipal, environment, machines, machinesFocus, extensions, focusPopout, changeWindows, popOutWindow, returnWindow, favorites, favoriteActions, builtins, machineApps, onAppUninstalled, appUninstallRevision = 0, roomViews, openRoom, onCloseWindow, state, change, compact, sidePanelOpen, desktopCovered = false, navigator, data, outline, kernelChoices = outline, roomBrowser, storage, look, principal, settingsRequest, hasEnrollment, settingsFor, providerUsageState, files, inbox, focusedInboxCardId, clearFocusedInboxCard, onNewRoom, onOpenMachineUpdate, hasCharioxUpdateForKernel, onOpenAppSettings, onClaimRemoteCall, onReleaseRemoteCall, notify, withdraw, dictationRecorder, openDictationSettings, openVault, tabAudio, assistants, onCreateAssistant, onSetDefaultAssistant, onClearDefaultAssistant, onRenameAssistant, onDeleteAssistant, onOpenAssistantBrowserTab, registerOpenApp }: { readonly shellRevealed?: boolean; /** Whose saved Room layouts the Desks draw until the session confirms the person. */ readonly rememberedPrincipal: string | null; readonly directoryReady: boolean; readonly files: FilesRegistryApi | undefined; readonly inbox: readonly InboxEntry[]; readonly focusedInboxCardId: string | null; readonly clearFocusedInboxCard: () => void; readonly environment: EnvironmentPopoutsState; readonly machines?: MachineContributions; readonly machinesFocus: MachinesFocus | null; readonly extensions?: TerminalOsExtensions; readonly focusPopout: (frameId: string) => boolean; readonly changeWindows: (action: WindowPopoutAction) => void; readonly popOutWindow: (deskId: string, frameId: string) => void; readonly returnWindow?: () => void; readonly favorites: FavoriteEntries; readonly favoriteActions: ShellOpeners; readonly builtins: DesktopBuiltins; readonly machineApps: readonly MachineAppEntry[]; readonly onAppUninstalled?: (target: UninstallAppTarget, watchReinstall: WatchReinstall) => void; readonly appUninstallRevision?: number; readonly roomViews: RoomViewRegistry; readonly openRoom: (room: RoomLaunch) => Promise<void>; readonly onCloseWindow: (windowId: string) => void; readonly outline: readonly OutlineKernel[]; readonly kernelChoices?: readonly OutlineKernel[]; readonly storage: ClientStorage; readonly look: SettingsServices["look"]; readonly principal: string | null; readonly settingsRequest: SettingsRequest | null; readonly hasEnrollment: boolean; readonly settingsFor: (accountRegistry: ProviderAccountsRegistry, usage?: ProviderUsageAccountsSlice) => SettingsServices; readonly providerUsageState: ProviderUsageStateStore; readonly state: ShellState; readonly change: Change; readonly compact: boolean; readonly sidePanelOpen: boolean; readonly desktopCovered?: boolean; readonly navigator: Navigator; readonly data: DataStore; readonly roomBrowser: RoomBrowserHost | undefined; readonly onNewRoom: () => void; readonly onOpenMachineUpdate?: (kernelId: KernelId) => void; readonly hasCharioxUpdateForKernel?: (kernelId: KernelId | null) => boolean; readonly onOpenAppSettings?: (kernelId: KernelId) => void; readonly onClaimRemoteCall: (claim: { readonly kernelId: KernelId; readonly callId: string; readonly streamId?: string }) => void; readonly onReleaseRemoteCall: (kernelId: KernelId, callId: string) => void; readonly notify: (message: string) => void; readonly withdraw: (message: string) => void; readonly dictationRecorder?: DictationRecorder | undefined; readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined; readonly openVault?: ((kernelId: KernelId) => void) | undefined; readonly assistants: readonly PersonAssistantRow[]; readonly onCreateAssistant: (machineId: KernelId | null) => void; readonly onSetDefaultAssistant: (key: string) => void; readonly onClearDefaultAssistant: (key: string) => void; readonly onRenameAssistant: (key: string, name: string) => void; readonly onDeleteAssistant: (key: string) => void; readonly onOpenAssistantBrowserTab?: ((kernelId: KernelId, tabId: string) => void) | undefined; readonly tabAudio?: ((tab: WindowTab) => { readonly playing: boolean; readonly mute: () => void } | null) | undefined; readonly registerOpenApp?: (fn: ((kernelId: KernelId, appId: string, item?: OpenAppItem) => boolean) | null) => void }) {
   const { drafts: environmentDrafts, models: environmentModels } = environment
   const { kernel: machine, select: selectMachine } = useSelectedMachine()
   usePreparedWindowData(navigator, data, machine?.id ?? null, compact)
@@ -2381,7 +2503,7 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
     return awaitsWorkflowRoom(tab)
     ? <ChunkedWindow key={tab.id} render={windows => <windows.NewWorkflowCanvas kernels={outline} newRoom={onNewRoom} create={room => createWorkflowIn(navigator, roomViews, room, workflow => change(current => placeNewWorkflow(current, tab.id, workflow))).catch(error => notify(failureText(error)))} />} />
     : (key === "room" || key === "workflow")
-    ? <RoomWindow key={tab.id} {...roomFavorite(tab)} deskActive={deskActive} prepared={prepared.views(tab)} navigator={navigator} tab={tab} focused={deskActive && focused} files={files} onClose={() => actions.closeTab(windowId, tab.id)} onRenamed={title => change(current => retitleWindowTab(current, windowId, tab.id, title))} roomBrowser={roomBrowser} onTarget={id => change(current => selectWindowPromptTarget(current, windowId, tab.id, "promptAgentId", id))}
+    ? <RoomWindow key={tab.id} deferMount={shellRevealed} {...roomFavorite(tab)} deskActive={deskActive} prepared={prepared.views(tab)} navigator={navigator} tab={tab} focused={deskActive && focused} files={files} onClose={() => actions.closeTab(windowId, tab.id)} onRenamed={title => change(current => retitleWindowTab(current, windowId, tab.id, title))} roomBrowser={roomBrowser} onTarget={id => change(current => selectWindowPromptTarget(current, windowId, tab.id, "promptAgentId", id))}
       storage={storage} principal={principal} rememberedPrincipal={rememberedPrincipal} dictationRecorder={dictationRecorder} openDictationSettings={openDictationSettings}
       views={{ openWorkflow: (id, title) => change(current => openWorkflowWindow(current, { id: "", title, kernel: tab.kernel, roomId: tab.roomId, workflowId: id })), workflow: id => change(current => selectRoomWorkflow(current, windowId, tab.id, id)), surface: surface => change(current => setWorkflowSurface(current, windowId, tab.id, surface)), run: (workflowId, runId) => change(current => showWorkflowRun(current, windowId, tab.id, workflowId, runId)), node: id => change(current => selectWindowPromptTarget(current, windowId, tab.id, "selectedNodeId", id)), select: view => change(current => selectRoomView(current, windowId, tab.id, view)), selectSubAgent: id => change(current => selectRoomSubAgent(current, windowId, tab.id, id)), takeBrowserPage: () => change(current => takeRoomBrowserPage(current, windowId, tab.id)), takeRevealHit: () => change(current => takeRoomRevealHit(current, windowId, tab.id)), subAgents: agents => change(current => setRoomSubAgents(current, windowId, tab.id, agents)), filesSplit: ratio => change(current => setFilesSplit(current, windowId, tab.id, ratio)), open: view => change(current => openRoomView(current, windowId, tab.id, view)), remove: view => change(current => removeRoomView(current, windowId, tab.id, view)), closeTile: view => change(current => closeRoomViewTile(current, windowId, tab.id, view)), arrange: () => change(current => arrangeRoomViewTiles(current, windowId, tab.id)), move: (view, tile, options) => change(current => moveRoomView(current, windowId, tab.id, view, tile, options)), fullScreen: () => change(current => toggleRoomViewsFullScreen(current, windowId, tab.id)), resize: (first, second, ratio) => change(current => resizeRoomViews(current, windowId, tab.id, first, second, ratio)), openRoom: title => change(current => openOrRevealRoomWindow(current, { id: "", title, kind: "room", kernel: tab.kernel, roomId: tab.roomId })), openApp: (installationId, name, windowMode) => openAppView(tab.kernel as KernelId, installationId, name, windowMode, undefined, typeof tab.roomId === "string" ? tab.roomId : undefined) }} />
     : key === "project"

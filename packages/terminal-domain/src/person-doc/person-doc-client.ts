@@ -49,6 +49,10 @@ export interface PersonDocClient {
   resetLook(values: (document: ResolvedPersonDoc) => readonly PersonDocValue[]): Promise<void>
   /** The resolved document of the signed-in person's copy, or null before it is read. */
   resolved(): ResolvedPersonDoc | null
+  /** Resolves once the person's saved document is read locally (when non-empty) or the first kernel sync attempt completes. */
+  readonly initialSync: Promise<void>
+  /** Reads a person asset's bytes (from this browser's store or a linked kernel) as a Blob; null when unavailable. */
+  assetBlob(reference: { readonly sha256: string; readonly type: string }): Promise<Blob | null>
   /** The person's files: put one the person picked, show one a reference names. */
   readonly assets: PersonAssets
   close(): void
@@ -66,7 +70,7 @@ export function startPersonDocClient(options: {
   readonly kernels: PersonDocKernels
   /** A new random replica id (16 lowercase hex digits) for a copy made here. */
   readonly replica: () => string
-  readonly onResolved?: (document: ResolvedPersonDoc) => void
+  readonly onResolved?: (document: ResolvedPersonDoc, noLook: boolean) => void
   /** An agent's appearance preview on one of the kernels, or its end (null): shown over the document, never written to it. */
   readonly onPreview?: (kernel: KernelId, preview: PersonDocPreview | null) => void
   readonly now?: () => number
@@ -79,6 +83,24 @@ export function startPersonDocClient(options: {
   let principal: string | null = null
   let shown: { readonly copy: PersonDocCopy; readonly document: ResolvedPersonDoc } | null = null
   let closed = false
+  let initialSettled = false
+  let resolveInitial!: () => void
+  const initialSync = new Promise<void>(resolve => {
+    resolveInitial = () => {
+      if (initialSettled) return
+      initialSettled = true
+      resolve()
+    }
+  })
+  let carrierSettled = false
+  let resolveCarrier!: () => void
+  const carrierReady = new Promise<void>(resolve => {
+    resolveCarrier = () => {
+      if (carrierSettled) return
+      carrierSettled = true
+      resolve()
+    }
+  })
 
   /** Shows a copy that is the newest one read for the person signed in now; an older read finishing late is dropped. */
   const show = (copy: PersonDocCopy | undefined) => {
@@ -87,10 +109,13 @@ export function startPersonDocClient(options: {
     const document = resolvedPersonDoc(copy)
     shown = { copy, document }
     data.put(options.resource, null, undefined, { ...document, deviceOnly: Object.keys(copy.deviceOnly) }, { revision: String(copy.sequence) })
-    options.onResolved?.(document)
+    options.onResolved?.(document, !copy.entries.some(({ entry }) => entry.path.startsWith("appearance.") || entry.path.startsWith("themes.")))
   }
   // No stored copy is an empty document, which the person has: the record Settings reads then says so (the default theme).
-  const reread = (owner: string) => persistence.read(owner).then(copy => show(copy ?? newPersonDocCopy(owner, options.replica())), error => report("the person document copy was not read", error))
+  const reread = (owner: string) => persistence.read(owner).then(copy => {
+    show(copy ?? newPersonDocCopy(owner, options.replica()))
+    if (copy && copy.entries.length > 0) resolveInitial()
+  }, error => report("the person document copy was not read", error))
   const update = (owner: string, change: (copy: PersonDocCopy) => PersonDocCopy) =>
     persistence.update(owner, stored => change(stored ?? newPersonDocCopy(owner, options.replica())))
 
@@ -104,18 +129,33 @@ export function startPersonDocClient(options: {
     kernels: options.kernels,
     files,
     report,
+    onInitialAttempt: () => { resolveInitial(); resolveCarrier() },
     ...(options.onPreview ? { onPreview: options.onPreview } : {}),
     ...(options.schedule ? { schedule: options.schedule } : {}),
     copy: {
-      outgoing: async (kernel: KernelId) => {
+      outgoing: async (kernel: KernelId, firstContact = false) => {
         const owner = data.principal()
         if (owner === null) return null
+        // On a brand-new browser with no remembered person_doc, first contact sends no entries anyway;
+        // send SyncPersonDoc(0, []) immediately instead of blocking on IndexedDB database creation.
+        if (firstContact && shown === null && data.view(options.resource, null, undefined).state !== "data") {
+          return { after: 0, upTo: 0, entries: [] }
+        }
         const copy = await persistence.read(owner) ?? newPersonDocCopy(owner, options.replica())
         return personDocOutgoing(copy, kernel)
       },
       synced: async (kernel, upTo, synced) => {
         const owner = data.principal()
         if (owner === null) return null
+        // Paint and resolve initialSync immediately on first contact before awaiting the IndexedDB write
+        // so first-load desk reveal is not stalled behind IndexedDB upgrade/commit latency. A browser that holds nothing may
+        // have shown its empty copy already (reread): that one is no look of the person's, so the kernel's answer still comes first.
+        if (!initialSettled && upTo === 0 && (shown === null || shown.copy.entries.length === 0)) {
+          const quick = personDocSynced(newPersonDocCopy(owner, options.replica()), kernel, 0, synced, now()).copy
+          show(quick)
+          resolveInitial()
+          resolveCarrier()
+        }
         let kernelReset = false, received = false
         const copy = await update(owner, stored => {
           const result = personDocSynced(stored, kernel, upTo, synced, now())
@@ -124,7 +164,8 @@ export function startPersonDocClient(options: {
           return result.copy
         })
         show(copy)
-        return { kernelReset, received }
+        const hasUnsent = personDocOutgoing(copy, kernel).entries.length > 0
+        return { kernelReset, received, hasUnsent }
       },
     },
   })
@@ -164,6 +205,16 @@ export function startPersonDocClient(options: {
 
   return {
     assets,
+    initialSync,
+    assetBlob: async reference => {
+      const settledBefore = carrierSettled
+      let bytes = await carrier.assetBytes(reference.sha256)
+      if (!bytes && !settledBefore) {
+        await carrierReady
+        bytes = await carrier.assetBytes(reference.sha256)
+      }
+      return bytes ? new Blob([bytes], { type: reference.type }) : null
+    },
     set: values => change(copy => writePersonDoc(copy, typeof values === "function" ? values(resolvedPersonDoc(copy)) : values, now())),
     write: writes => change(copy => writePersonDoc(copy, typeof writes === "function" ? writes(resolvedPersonDoc(copy), { storedPaths: prefix => storedPersonDocPaths(copy, prefix), storedThemeIds: storedPersonDocThemeIds(copy) }) : writes, now())),
     layout: layoutChange => change(copy => writePersonDoc(copy, personLayoutWrites(resolvedPersonDoc(copy), layoutChange), now())),
@@ -172,6 +223,8 @@ export function startPersonDocClient(options: {
     resolved: () => shown?.copy.principal === data.principal() ? shown.document : null,
     close() {
       closed = true
+      resolveInitial()
+      resolveCarrier()
       stopData(); stopExternal(); carrier.close(); assets.close()
     },
   }

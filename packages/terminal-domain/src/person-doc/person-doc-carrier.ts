@@ -29,9 +29,9 @@ export interface PersonDocKernels {
 
 /** The client's copy as the carrier changes it. Both return null when nobody is signed in. */
 export interface CarriedCopy {
-  outgoing(kernel: KernelId): Promise<PersonDocOutgoing | null>
-  /** `received`: the answer brought entries this copy did not hold. */
-  synced(kernel: KernelId, upTo: number, synced: PersonDocSynced): Promise<{ readonly kernelReset: boolean; readonly received: boolean } | null>
+  outgoing(kernel: KernelId, firstContact?: boolean): Promise<PersonDocOutgoing | null>
+  /** `received`: the answer brought entries this copy did not hold. `hasUnsent`: local entries remain to push to this kernel. */
+  synced(kernel: KernelId, upTo: number, synced: PersonDocSynced): Promise<{ readonly kernelReset: boolean; readonly received: boolean; readonly hasUnsent?: boolean } | null>
 }
 
 export interface PersonDocCarrier {
@@ -68,6 +68,8 @@ export function startPersonDocCarrier(options: {
   readonly files: CarriedFiles
   /** The preview a kernel's resource shows now, null when it ends or the kernel is no longer synced. */
   readonly onPreview?: (kernel: KernelId, preview: PersonDocPreview | null) => void
+  /** Fires once after the first sync attempt finishes (either an owned kernel synced, or all ready kernels failed/refused/locked). */
+  readonly onInitialAttempt?: () => void
   readonly schedule?: (run: () => void, delayMs: number) => () => void
   readonly report?: (message: string, error?: unknown) => void
 }): PersonDocCarrier {
@@ -81,6 +83,17 @@ export function startPersonDocCarrier(options: {
   const owned = new Set<KernelId>()
   let cancelEdit: (() => void) | null = null
   let closed = false
+  let initialSettled = false
+  const settleInitial = () => {
+    if (initialSettled) return
+    initialSettled = true
+    options.onInitialAttempt?.()
+  }
+  const settleIfIdle = () => {
+    if (initialSettled) return
+    for (const candidate of linked.values()) if (candidate.running) return
+    settleInitial()
+  }
   const notOwner = (kernel: KernelId) => {
     if (refused.has(kernel)) return
     refused.add(kernel)
@@ -104,15 +117,17 @@ export function startPersonDocCarrier(options: {
     state.cancelRetry?.(); state.cancelRetry = null
     let kernelReset = false
     try {
-      const outgoing = await copy.outgoing(kernel)
-      if (!outgoing) return
       const firstContact = !owned.has(kernel)
+      const outgoing = await copy.outgoing(kernel, firstContact)
+      if (!outgoing) return
       const answer = await kernels.send(kernel, syncPersonDocRequest(outgoing.after, firstContact ? [] : outgoing.entries))
       const synced = readPersonDocSynced((answer as { readonly PersonDocSynced?: unknown } | null)?.PersonDocSynced)
+      // Mark the kernel owned as soon as PersonDocSynced succeeds so immediate asset reads (e.g. a custom background painted on first contact) see it as a source.
+      owned.add(kernel)
       // Nothing was sent on first contact, so the kernel's cursor keeps what it had been sent (upTo 0 moves it nowhere).
       const result = await copy.synced(kernel, firstContact ? 0 : outgoing.upTo, synced)
-      owned.add(kernel)
-      if (firstContact && outgoing.entries.length > 0) state.again = true
+      settleInitial()
+      if (firstContact && (outgoing.entries.length > 0 || result?.hasUnsent === true)) state.again = true
       state.failures = 0
       state.locked = false
       state.after = synced.sequence
@@ -133,6 +148,7 @@ export function startPersonDocCarrier(options: {
       if (linked.get(kernel) === state) state.cancelRetry = schedule(() => { state.cancelRetry = null; void sync(kernel) }, retryDelaysMs[Math.min(state.failures++, retryDelaysMs.length - 1)]!)
     } finally {
       state.running = false
+      settleIfIdle()
       const missed = state.heard !== null && state.heard !== state.after
       state.heard = null
       if (linked.get(kernel) === state && !state.locked && (state.again || kernelReset || missed)) { state.again = false; void sync(kernel) }
@@ -154,8 +170,10 @@ export function startPersonDocCarrier(options: {
     if (closed) return
     const ready = kernels.ready()
     for (const kernel of [...linked.keys()]) if (!ready.has(kernel)) drop(kernel)
+    let startedAny = false
     for (const [kernel, protocol] of ready) {
       if (linked.has(kernel) || refused.has(kernel) || !supportsPersonDoc(protocol)) continue
+      startedAny = true
       const state: KernelState = { stopWatch: () => {}, stopUnlock: () => {}, after: null, running: false, again: false, locked: false, heard: null, failures: 0, cancelRetry: null }
       linked.set(kernel, state)
       // On connect; then each time the kernel's copy moves past what this page synced.
@@ -178,6 +196,8 @@ export function startPersonDocCarrier(options: {
         else void sync(kernel)
       })
     }
+    // If kernels are ready but none supports person_doc (older kernel) and nothing is syncing, don't wait for a timeout.
+    if (ready.size > 0 && !startedAny) settleIfIdle()
   }
   const stopKernels = kernels.onChange(follow)
   follow()
@@ -193,6 +213,7 @@ export function startPersonDocCarrier(options: {
     assetBytes: sha256 => assets.bytes(sha256),
     close() {
       closed = true
+      settleInitial()
       assets.close()
       stopKernels()
       cancelEdit?.(); cancelEdit = null

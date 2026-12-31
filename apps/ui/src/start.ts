@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { phoneMediaQuery } from "@chariox/terminal-os-model"
+import { lookKit, lookStorageName, phoneMediaQuery, type PersonLook } from "@chariox/terminal-os-model"
+import { preloadLandscape } from "@chariox/ui-shell/landscape"
 import { isLocalUiBootCandidate } from "@chariox/ui-web-platform/local-ui-boot"
 import { connectLocalUi } from "@chariox/ui-web-platform/local-ui-session"
 import { isFailedLoad, mayReloadForScreens, startLoadFailedEvent } from "./start-reload.js"
@@ -34,13 +35,47 @@ export async function waitForOnDemandScreens(
 export async function startTerminalOs(document: Document, onFailure = showTerminalStartupFailure): Promise<void> {
   const local = isLocalUiBootCandidate(document.location, document.documentElement)
   try {
-    // Exchange the short-lived ticket before loading the shell. A failed
-    // exchange must never open the pairing page or try a hosted session.
-    const connection = local ? await connectLocalUi(document) : null
-    // Asked while the shell loads: the page shows nothing stored before it knows whose it is.
-    void connection?.identity.principal()
+    const view = document.defaultView
     const phone = new URLSearchParams(document.location.search).has("top_inset")
-    const narrow = phone || (document.defaultView?.matchMedia?.(phoneMediaQuery)?.matches ?? false)
+    const narrow = phone || (view?.matchMedia?.(phoneMediaQuery)?.matches ?? false)
+    let storedRaw: string | null = null
+    try { storedRaw = view?.localStorage?.getItem(lookStorageName) ?? null } catch { storedRaw = null }
+    const hasStoredLook = storedRaw !== null
+    // Warm the predicted full background image at t=0 (stored theme on second load, built-in "original" on first load)
+    // in parallel with session bootstrap and bundle loading so decode adds ~0 ms to reveal.
+    let preloadTheme: string | null = "original"
+    if (storedRaw !== null) {
+      try {
+        const parsed = JSON.parse(storedRaw) as { readonly theme?: unknown; readonly background?: unknown } | null
+        preloadTheme = parsed && typeof parsed.theme === "string" && !parsed.background ? parsed.theme : null
+      } catch {
+        preloadTheme = "original"
+      }
+    }
+    if (preloadTheme) preloadLandscape(view, preloadTheme, narrow)
+
+    // Exchange the short-lived ticket in parallel with loading the shell bundles. A failed
+    // exchange still aborts before mount and never opens the pairing page or tries a hosted session.
+    const personDocPreload = hasStoredLook ? null : import("@chariox/ui-web-platform/person-doc-start").catch(() => null)
+    let resolvedEarlyLook: PersonLook | undefined
+    const connectionPromise = local
+      ? connectLocalUi(document).then(conn => {
+          // Asked as soon as the session answers: the page shows nothing stored before it knows whose it is.
+          void conn.identity.principal()
+          if (!hasStoredLook) {
+            const earlyReply = conn.prefetchPersonDoc()
+            // Derive the confirmed look as soon as the early SyncPersonDoc reply returns side-by-side with bundle loading,
+            // and preload its background image immediately (e.g. catppuccin-mocha on dark-first) before mount() even runs.
+            void Promise.all([earlyReply, personDocPreload]).then(([reply, pdMod]) => {
+              const look = pdMod?.lookFromSyncedReply(reply, conn.localKernelId, lookKit) ?? null
+              if (!look) return
+              resolvedEarlyLook = look
+              if (!look.background) preloadLandscape(view, look.theme, narrow)
+            }, () => {})
+          }
+          return conn
+        })
+      : Promise.resolve(null)
     const phoneLayoutChunks = narrow
       ? Promise.all([
           import("@chariox/ui-shell/terminal-os/phone-bar-chunk").then(part => part.phoneBarChunk.load()),
@@ -48,9 +83,16 @@ export async function startTerminalOs(document: Document, onFailure = showTermin
         ]).catch(() => null)
       : null
     const screens = local ? import("./device-screens.js") : null
+    const mountImport = import("./mount.js")
+    // Prevent unhandled rejections on parallel loads if connectionPromise rejects first.
+    void mountImport.catch(() => {})
+    void screens?.catch(() => {})
     const onDemand = screens?.then(part => part.loadScreensOnDemand(phone)).then(() => null, (error: unknown) => ({ error }))
-    const [{ mount }] = await Promise.all([import("./mount.js"), screens?.then(part => part.loadScreensOfEveryStart(phone)), phoneLayoutChunks])
-    const lost = await waitForOnDemandScreens(onDemand, document.defaultView ?? (globalThis as unknown as Window))
+    const everyStart = screens?.then(part => part.loadScreensOfEveryStart(phone))
+    void everyStart?.catch(() => {})
+    const connection = await connectionPromise
+    const [{ mount }] = await Promise.all([mountImport, everyStart, phoneLayoutChunks])
+    const lost = await waitForOnDemandScreens(onDemand, view ?? (globalThis as unknown as Window))
     if (lost) {
       if ("timedOut" in lost) {
         console.error("[ui] started without waiting for a part it draws on demand (call screen, keyboard, SIM sheet): still loading after 10 s")
@@ -60,7 +102,7 @@ export async function startTerminalOs(document: Document, onFailure = showTermin
         console.error("[ui] started without a part it draws on demand (call screen, keyboard, SIM sheet): the code did not load", lost.error)
       }
     }
-    await mount(document, connection)
+    await mount(document, connection, undefined, () => resolvedEarlyLook)
   } catch (error) {
     console.error("[ui] startup failed", error)
     onFailure(document, local

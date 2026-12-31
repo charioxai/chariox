@@ -5,7 +5,7 @@ import { DEFAULT_CONTROL_PLANE_URL } from "@chariox/kernel-client/default-contro
 import { browserRelayKeyStore } from "@chariox/kernel-transport/browser-relay-identity"
 import { createDataStore, personDocResource, RelayAccessEndedError, startNavigator, whenKernelReady, type ClientStorage } from "@chariox/terminal-domain"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
-import { closeOtherMachineWindows, loadShellState, lookKit, saveShellState, type ShellState } from "@chariox/terminal-os-model"
+import { closeOtherMachineWindows, loadShellState, lookKit, saveShellState, type PersonLook, type ShellState } from "@chariox/terminal-os-model"
 import { startTerminalOs } from "@chariox/ui-shell"
 import { promptCaptureHost } from "@chariox/ui-shell/platform/prompt-capture"
 import { promptNotesHost } from "@chariox/ui-shell/platform/prompt-notes"
@@ -106,7 +106,7 @@ function deviceAccount(view: Window, storage: ClientStorage, principal: string, 
 }
 
 /** Starts the shell on the local kernel's session, or without one on the machines this browser paired, whose links `openLinks` opens. Returns its stop. */
-export async function mount(document: Document, local: Awaited<ReturnType<typeof connectLocalUi>> | null, openLinks: typeof browserKernelLinks = browserKernelLinks) {
+export async function mount(document: Document, local: Awaited<ReturnType<typeof connectLocalUi>> | null, openLinks: typeof browserKernelLinks = browserKernelLinks, confirmedLook?: () => PersonLook | undefined) {
   const view = document.defaultView!
   const storage = browserClientStorage()
   const connection = local ?? pairedMachines(storage, openLinks)
@@ -122,7 +122,7 @@ export async function mount(document: Document, local: Awaited<ReturnType<typeof
     const { startPersonDoc, navigatorPersonDocKernels } = await import("@chariox/ui-web-platform/person-doc-start")
     return startPersonDoc({ kernels: navigatorPersonDocKernels(navigator), data, resource: personDocResource, lookKit, show, preview,
       store: globalThis.indexedDB ? { database: personDocDatabase() } : null })
-  })
+  }, undefined, confirmedLook?.())
   const accountUrl = new URL("/terminal", local?.accountOrigin ?? DEFAULT_CONTROL_PLANE_URL)
   // Only a page of the device's own kernel that names its Cloud signs that device in; any other page links to Cloud.
   const account = local?.accountOrigin ? deviceAccount(view, storage, principal, local.localKernelId, local.accountOrigin, navigator) : null
