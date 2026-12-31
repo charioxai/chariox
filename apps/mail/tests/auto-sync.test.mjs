@@ -7,7 +7,7 @@ import { MailActions } from '../runtime/actions.mjs';
 import { MailDatabase } from '../runtime/db.mjs';
 import { MailSyncEngine, syncWhole } from '../runtime/sync-engine.mjs';
 import { createMessageListView } from '../ui/components/message-list.mjs';
-import { createSettingsController } from '../ui/components/settings.mjs';
+import { createSettingsController, describeOAuthErrorCode } from '../ui/components/settings.mjs';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -806,6 +806,15 @@ describe('Row 1381: Mail auto first sync, visible progress, and reliable backgro
       assert.equal(listEl.children[0].classList.contains('list-empty'), false, 'shows good mailbox message');
     } finally {
       globalThis.document = origDocument;
+    }
+  });
+
+  it('OAuth fallback error copy points to Manual setup before App password', () => {
+    for (const code of ['redirect_rejected', 'client_not_configured', 'unexpected_error']) {
+      const text = describeOAuthErrorCode(code, 'google');
+      assert.match(text, /Manual setup/i, `${code} names Manual setup`);
+      assert.match(text, /App password/i, `${code} names App password`);
+      assert.doesNotMatch(text, /choose "App password" below/i, `${code} does not send the person to a hidden control`);
     }
   });
 });

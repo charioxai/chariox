@@ -62,9 +62,9 @@ export function describeOAuthErrorCode(errorCode, providerId) {
     case 'imap_disabled_by_tenant':
       return `Your ${label} organization does not let mail apps read this mailbox. Ask its administrator to allow IMAP, or use another mailbox.`;
     case 'redirect_rejected':
-      return `${label} did not accept the sign-in from this machine. Choose "App password" below instead.`;
+      return `${label} did not accept the sign-in from this machine. Open "Manual setup" below and choose "App password" instead.`;
     case 'client_not_configured':
-      return `Sign-in with ${label} is not set up on this machine. Choose "App password" below instead.`;
+      return `Sign-in with ${label} is not set up on this machine. Open "Manual setup" below and choose "App password" instead.`;
     case 'vault_locked':
       return 'Vault is locked. Unlock it, then sign in again.';
     case 'callback_timeout':
@@ -72,7 +72,7 @@ export function describeOAuthErrorCode(errorCode, providerId) {
     case 'reauth_required':
       return `${label} did not allow Mail to stay signed in. Sign in again and allow it.`;
     default:
-      return `The sign-in with ${label} could not be completed. Try again, or choose "App password" below.`;
+      return `The sign-in with ${label} could not be completed. Try again, or open "Manual setup" below and choose "App password".`;
   }
 }
 
