@@ -10,7 +10,9 @@ use super::launch_args::{normalized_claude_model, request_uses_metaagent_tools_o
 use super::mcp_config::{
     create_claude_runtime_files_root, materialize_request_claude_mcp_config, ClaudeRuntimeFilesRoot,
 };
-use super::native_hook::{CLAUDE_NATIVE_HOOK_ARG, CLAUDE_NATIVE_HOOK_BINARY_NAME};
+use super::native_hook::{
+    CLAUDE_NATIVE_HOOK_ARG, CLAUDE_NATIVE_HOOK_BINARY_NAME, CLAUDE_NATIVE_HOOK_STANDALONE_NAME,
+};
 use super::usage_capture::materialize_claude_usage_capture;
 
 pub const CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS: usize = 8;
@@ -36,6 +38,13 @@ pub const CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS: u64 =
 const CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_SECS: u64 = 86_400;
 const _: () =
     assert!(CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_SECS > CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS);
+const _: () = assert!(
+    chariox_claude_hook::CLAUDE_NATIVE_CONTEXT_CHUNK_BYTES == CLAUDE_NATIVE_CONTEXT_CHUNK_BYTES
+);
+const _: () = assert!(
+    chariox_claude_hook::CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS
+        == CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS
+);
 
 /// The bytes one more section can add to `hidden_context`, separator included,
 /// and still fit the chunked hook delivery. Every chunk but the last closes at
@@ -405,15 +414,49 @@ pub fn prepare_claude_native_tui_files_with_hook_binary(
     })
 }
 
+fn sibling_standalone_hook(kernel_binary: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        format!("{CLAUDE_NATIVE_HOOK_STANDALONE_NAME}.exe")
+    } else {
+        CLAUDE_NATIVE_HOOK_STANDALONE_NAME.to_string()
+    };
+    let sibling = kernel_binary.parent()?.join(name);
+    sibling.is_file().then_some(sibling)
+}
+
+fn is_standalone_hook_binary(target: &Path) -> bool {
+    target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name == CLAUDE_NATIVE_HOOK_STANDALONE_NAME
+                || name == format!("{CLAUDE_NATIVE_HOOK_STANDALONE_NAME}.exe")
+        })
+}
+
 pub(in crate::provider) fn preferred_claude_hook_target() -> Result<PathBuf, DaemonError> {
-    #[cfg(unix)]
-    if let Some(program) = crate::hot_reload::start_program().filter(|path| path.is_file()) {
-        return Ok(program);
-    }
-    std::env::current_exe().map_err(|error| DaemonError::LocalTransport {
-        operation: "resolve claude native hook executable",
-        message: error.to_string(),
-    })
+    let kernel_binary = {
+        #[cfg(unix)]
+        {
+            if let Some(program) = crate::hot_reload::start_program().filter(|path| path.is_file())
+            {
+                program
+            } else {
+                std::env::current_exe().map_err(|error| DaemonError::LocalTransport {
+                    operation: "resolve claude native hook executable",
+                    message: error.to_string(),
+                })?
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::env::current_exe().map_err(|error| DaemonError::LocalTransport {
+                operation: "resolve claude native hook executable",
+                message: error.to_string(),
+            })?
+        }
+    };
+    Ok(sibling_standalone_hook(&kernel_binary).unwrap_or(kernel_binary))
 }
 
 /// Materializes `<root>/chariox-hook` so Claude's `settings.json` hook path
@@ -507,13 +550,15 @@ fn shell_quote_path(path: &Path) -> String {
 }
 
 fn hook_invocation_args(target: &Path) -> &'static str {
+    if is_standalone_hook_binary(target) {
+        return "";
+    }
     #[cfg(any(test, feature = "test-support"))]
     {
         if is_cargo_test_harness_binary(target) {
             return "claude_native_hook_test_subprocess --ignored --nocapture";
         }
     }
-    let _ = target;
     CLAUDE_NATIVE_HOOK_ARG
 }
 
@@ -546,15 +591,21 @@ fn claude_native_hook_command(
     let context_chunk = context_chunk_index
         .map(|index| format!(" CHARIOX_CLAUDE_NATIVE_CONTEXT_CHUNK={index}"))
         .unwrap_or_default();
+    let args = hook_invocation_args(hook_target);
+    let args_suffix = if args.is_empty() {
+        String::new()
+    } else {
+        format!(" {args}")
+    };
     format!(
-        "CHARIOX_CLAUDE_NATIVE_EVENTS={} CHARIOX_CLAUDE_NATIVE_CONTEXT={} CHARIOX_CLAUDE_NATIVE_CONTEXT_RESPONSES={} CHARIOX_CLAUDE_NATIVE_PERMISSION_RESPONSES={}{} {} {}",
+        "CHARIOX_CLAUDE_NATIVE_EVENTS={} CHARIOX_CLAUDE_NATIVE_CONTEXT={} CHARIOX_CLAUDE_NATIVE_CONTEXT_RESPONSES={} CHARIOX_CLAUDE_NATIVE_PERMISSION_RESPONSES={}{} {}{}",
         shell_quote_path(events_file),
         shell_quote_path(context_file),
         shell_quote_path(context_response_dir),
         shell_quote_path(permission_response_dir),
         context_chunk,
         shell_quote_path(hook_binary_file),
-        hook_invocation_args(hook_target),
+        args_suffix,
     )
 }
 
@@ -2458,6 +2509,53 @@ mod tests {
             "must trim only the missing bytes: {} vs {}",
             fitted.len(),
             CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES
+        );
+    }
+
+    #[test]
+    fn row_3205_standalone_claude_hook_binary_is_preferred_when_present_next_to_kernel() {
+        let dir = crate::test_support::TestTempDir::new("standalone-claude-hook-resolve");
+        let kernel = dir.path().join("chariox-kernel");
+        fs::write(&kernel, b"kernel").unwrap();
+        assert_eq!(super::sibling_standalone_hook(&kernel), None);
+
+        let standalone = dir.path().join(super::CLAUDE_NATIVE_HOOK_STANDALONE_NAME);
+        fs::write(&standalone, b"hook").unwrap();
+        assert_eq!(
+            super::sibling_standalone_hook(&kernel).as_deref(),
+            Some(standalone.as_path())
+        );
+
+        let standalone_cmd = super::claude_native_hook_command(
+            &dir.path().join("chariox-hook"),
+            &standalone,
+            &dir.path().join("events.jsonl"),
+            &dir.path().join("context.txt"),
+            &dir.path().join("ctx"),
+            &dir.path().join("perm"),
+            Some(0),
+        );
+        assert!(
+            !standalone_cmd.contains(super::CLAUDE_NATIVE_HOOK_ARG),
+            "standalone binary invocation should not need --claude-native-hook: {standalone_cmd}"
+        );
+        assert!(
+            !standalone_cmd.ends_with(' '),
+            "standalone binary invocation should not leave a trailing space: {standalone_cmd:?}"
+        );
+
+        let fallback_cmd = super::claude_native_hook_command(
+            &dir.path().join("chariox-hook"),
+            &kernel,
+            &dir.path().join("events.jsonl"),
+            &dir.path().join("context.txt"),
+            &dir.path().join("ctx"),
+            &dir.path().join("perm"),
+            Some(0),
+        );
+        assert!(
+            fallback_cmd.ends_with(super::CLAUDE_NATIVE_HOOK_ARG),
+            "kernel fallback must keep --claude-native-hook: {fallback_cmd}"
         );
     }
 }
