@@ -34,7 +34,7 @@ import { inventoryTableStyles } from "../table-styles.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
 import { useHalfMinuteNow } from "../minute-tick.js"
 import { useStore } from "../use-store.js"
-import { AgentRow, AssistantsMenuSection, CompactFilter, filterSummaries, groupLabel, PanelTop, RoomsSectionHeader, rowPlace, SectionTitle, type RowPlace } from "./agents-panel-parts.js"
+import { AgentRow, AssistantsMenuSection, CompactFilter, filterSummaries, groupLabel, PanelTop, PHONE_FIRST_PAINT_ROWS, RoomsSectionHeader, rowPlace, SectionTitle, type RowPlace } from "./agents-panel-parts.js"
 import { AssistantRowMenu } from "./assistant-row-menu.js"
 import type { RevealHit } from "../prepared-rooms.js"
 import { installAgentsPanelStyles } from "../shell-sheets.js"
@@ -141,6 +141,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
   // On the phone Start opens where the person left its list, already in its first picture. That is no scroll of theirs, so the mark at the side stays away.
   const [left] = useState(() => place.phone?.place)
   const opened = useRef<ListPlace | null>(undefined)
+  const openedRowStart = useRef(0)
   const placing = useRef(false)
   const onListScroll = () => { if (placing.current) placing.current = false; else showScrollPlace() }
   useLayoutEffect(() => {
@@ -325,7 +326,10 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
     if (opened.current === undefined) opened.current = left?.find(each => drawn.some(row => row.id === each.id && row.section === each.section)) ?? left?.find(each => drawn.some(row => row.id === each.id)) ?? null
     // A list that opens further down has the rows above that place in its first picture too, and below it enough for the whole screen: a shorter list could not be moved that far.
     const above = drawn.findIndex(row => row.id === opened.current?.id)
-    if (above >= 0) firstRows = above + Math.max(PHONE_INITIAL_ROWS, Math.ceil(window.innerHeight / PHONE_ROW_MIN_PX))
+    if (above >= 0) {
+      openedRowStart.current = above
+      firstRows = above + Math.max(PHONE_INITIAL_ROWS, Math.ceil(window.innerHeight / PHONE_ROW_MIN_PX))
+    }
   }
   const [assistantMachineId, setAssistantMachineId] = useState<string | null>(null)
   const [assistantMenu, setAssistantMenu] = useState<{ readonly key: string; readonly anchor: HTMLElement } | null>(null)
@@ -454,6 +458,10 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
           />
         ) : (() => {
           let rowBudget = place.phone && !phoneFullRows && !query ? firstRows : Infinity
+          let rowIndex = 0
+          // Keep Frame 1 rows painted synchronously while !phoneFullRows, then let content-visibility: auto skip off-screen rows once the full list mounts.
+          const firstPaintStart = place.phone && !phoneFullRows ? openedRowStart.current : -1
+          const firstPaintEnd = firstPaintStart >= 0 ? firstPaintStart + PHONE_FIRST_PAINT_ROWS : -1
           return view.sections.map(section => {
             const isStatus = group === "status" && !section.hidden && section.key !== "unreachable"
             const collapsed = folded(section)
@@ -475,16 +483,20 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
                     <ActionControl action="room.archive"><ToolbarButton className="agents-section-action" data-tooltip="Archive Room" label={`Archive Room ${section.room.name}`} aria-haspopup="menu" onClick={event => { ensureAgentsPanelMoreStyles(); setRoomMenu({ room: section.room!, anchor: event.currentTarget, action: "archive" }) }}><Icon name="archive" /></ToolbarButton></ActionControl>
                   </span> : null}
                 </header>
-                {collapsed ? null : visibleRows.map(({ row, hit }) => (
-                  <Fragment key={personAgentKey(row)}>
-                    <AgentRow row={row} where={rowPlace(view.show, row)} chip={chip} active={personAgentKey(row) === selected} menuOpen={rowMenu !== null && personAgentKey(rowMenu.row) === personAgentKey(row)} now={waitClock} matchBelow={Boolean(hit)}
-                      onMenu={anchorElement => { ensureAgentsPanelMoreStyles(); setRowMenu(current => current && personAgentKey(current.row) === personAgentKey(row) ? null : { row, anchor: anchorElement }) }}
-                      onOpen={() => open(row, null)} />
-                    {hit ? <ActionControl action="room.open"><NavRowButton className="agents-row-match" data-agent-match={personAgentKey(row)} onClick={() => open(row, hit)}>
-                      <span><Highlight line={hit.line} query={query} /></span>
-                    </NavRowButton></ActionControl> : null}
-                  </Fragment>
-                ))}
+                {collapsed ? null : visibleRows.map(({ row, hit }) => {
+                  const firstPaintRow = firstPaintStart >= 0 && rowIndex >= firstPaintStart && rowIndex < firstPaintEnd
+                  rowIndex += 1
+                  return (
+                    <Fragment key={personAgentKey(row)}>
+                      <AgentRow row={row} where={rowPlace(view.show, row)} chip={chip} active={personAgentKey(row) === selected} firstPaintRow={firstPaintRow} menuOpen={rowMenu !== null && personAgentKey(rowMenu.row) === personAgentKey(row)} now={waitClock} matchBelow={Boolean(hit)}
+                        onMenu={anchorElement => { ensureAgentsPanelMoreStyles(); setRowMenu(current => current && personAgentKey(current.row) === personAgentKey(row) ? null : { row, anchor: anchorElement }) }}
+                        onOpen={() => open(row, null)} />
+                      {hit ? <ActionControl action="room.open"><NavRowButton className="agents-row-match" data-agent-match={personAgentKey(row)} onClick={() => open(row, hit)}>
+                        <span><Highlight line={hit.line} query={query} /></span>
+                      </NavRowButton></ActionControl> : null}
+                    </Fragment>
+                  )
+                })}
               </section>
             )
           })

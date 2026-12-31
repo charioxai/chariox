@@ -230,6 +230,11 @@ ${shell} .agent-pane.pane-active {
     filter: var(--frost);
     pointer-events: none;
   }
+  ${frosted} .desktop-home[inert] + .window-layer::before {
+    background: var(--wall-frosted), var(--desktop);
+    background-attachment: fixed;
+    filter: none;
+  }
   /* Tiled windows drop backdrop-filter (shared ::before blurs once). Promote only active,
      visible tiled frames to their own composited layer (not inactive desks or hidden
      preserveAppLayout frames) without a filter pass so asymmetric border-radius on frames

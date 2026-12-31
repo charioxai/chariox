@@ -91,12 +91,15 @@ export const SectionTitle = memo(function SectionTitle({ label, count, hidden, c
   return <span className="agents-section-title"><span>{label}</span><small>{count}</small></span>
 })
 
+/** First rows of the whole phone list painted on Frame 1 before content-visibility skips off-screen rows (440x956: ceil(672px / 44px min row) = 16). */
+export const PHONE_FIRST_PAINT_ROWS = 16
+
 /**
  * One agent: the Room panel's row (room-agent-rows.tsx: name with its time or dot; worktree with the provider; the route chip,
  * here with the machine and the Room), then the expanded columns (`columns`: what it does now and where it lives), which only the
  * whole panel draws: compact hides them, and the first paint is compact or about to be the whole panel.
  */
-export const AgentRow = memo(function AgentRow({ row, where, chip, active, columns, menuOpen, matchBelow = false, onMenu, onOpen, now = Date.now() }: { readonly row: PersonAgentRow; readonly where: RowPlace; readonly chip: boolean; readonly active: boolean; readonly columns?: ReactNode; /** A search line stands below the row. */ readonly matchBelow?: boolean; readonly menuOpen: boolean; readonly onMenu?: (anchor: HTMLElement) => void; readonly onOpen?: () => void; readonly now?: number }) {
+export const AgentRow = memo(function AgentRow({ row, where, chip, active, columns, menuOpen, matchBelow = false, firstPaintRow = false, onMenu, onOpen, now = Date.now() }: { readonly row: PersonAgentRow; readonly where: RowPlace; readonly chip: boolean; readonly active: boolean; readonly columns?: ReactNode; /** A search line stands below the row. */ readonly matchBelow?: boolean; /** Painted on Frame 1 on phone before content-visibility skips off-screen rows. */ readonly firstPaintRow?: boolean; readonly menuOpen: boolean; readonly onMenu?: (anchor: HTMLElement) => void; readonly onOpen?: () => void; readonly now?: number }) {
   const dot = dotOf(row)
   const settled = row.last_active_ms
   const elapsed = dot === "idle" && settled !== null && now - settled >= 60_000 ? formatElapsed(settled, now) : null
@@ -106,7 +109,7 @@ export const AgentRow = memo(function AgentRow({ row, where, chip, active, colum
     <MachineName name={where.machine ?? where.room ?? ""} />{where.machine && where.room ? <small>· {where.room}</small> : null}</span> : null
   const inlineRoute = !row.worktree && routeChip !== null
   return (
-    <div className={`room-agent-item has-agent-menu agents-item${menuOpen ? " menu-open" : ""}`} data-match-below={matchBelow ? "true" : undefined}>
+    <div className={`room-agent-item has-agent-menu agents-item${menuOpen ? " menu-open" : ""}`} data-match-below={matchBelow ? "true" : undefined} data-first-paint-row={firstPaintRow ? "true" : undefined}>
       <ActionControl action="room.open"><button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`} data-agent={personAgentKey(row)} data-status={dot} data-waiting-line={waitText ? "true" : undefined} aria-pressed={active} onClick={onOpen}>
         <span className="room-agent-content agents-cell-agent">
           <span className="room-agent-primary" data-idle-dot={dot === "idle" ? "true" : undefined} data-active-dot={dot !== "idle" ? "true" : undefined}><strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong><span className="room-agent-state" data-has-time={elapsed !== null ? "true" : undefined}>{elapsed === null ? null : <time dateTime={new Date(settled!).toISOString()} aria-label={`Updated ${elapsed} ago`}>{elapsed}</time>}<AgentDot status={dot} /></span></span>

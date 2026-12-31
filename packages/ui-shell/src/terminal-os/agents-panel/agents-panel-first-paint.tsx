@@ -9,7 +9,7 @@ import { memo } from "react"
 import { agentsPanelView, assistantKey, defaultAssistantOf, narrowFilters, personAgentKey, sortAssistants, type AgentSearchHit, type AgentsPanelChoices, type AgentsPanelProjectRef, type AgentsPanelRoomRef, type PersonAgentRow, type PersonAgents, type PersonAgentStatus, type PersonAssistantRow } from "@chariox/terminal-domain"
 import { ActionControl } from "../action-control.js"
 import { ChunkLoadFailed } from "../chunk-load-failed.js"
-import { AgentRow, AssistantsMenuSection, CompactFilter, filterSummaries, PanelTop, RoomsSectionHeader, rowPlace, SectionTitle } from "./agents-panel-parts.js"
+import { AgentRow, AssistantsMenuSection, CompactFilter, filterSummaries, PanelTop, PHONE_FIRST_PAINT_ROWS, RoomsSectionHeader, rowPlace, SectionTitle } from "./agents-panel-parts.js"
 import type { AgentsPanelPlace } from "./agents-panel.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
 
@@ -78,6 +78,7 @@ export const AgentsPanelFirstPaint = memo(function AgentsPanelFirstPaint({ agent
           : view.empty === "filters" ? <div className="agents-empty" data-empty="filters"><p>No agents in this selection.</p><ActionControl action="panel.filter"><SettingButton onClick={showAll}>Show all</SettingButton></ActionControl></div>
           : (() => {
             let rowBudget = place.phone ? 8 : Infinity
+            let firstPaintRemaining = place.phone ? PHONE_FIRST_PAINT_ROWS : 0
             const now = Date.now()
             return view.sections.map(section => {
               const isStatus = choices.group === "status" && !section.hidden && section.key !== "unreachable"
@@ -91,8 +92,11 @@ export const AgentsPanelFirstPaint = memo(function AgentsPanelFirstPaint({ agent
                     onToggle={isStatus ? () => onToggleStatus?.(section.key as PersonAgentStatus) : undefined}
                     openKind={section.project ? "project" : section.room ? "room" : undefined}
                     onOpen={() => { if (section.room) open.room(section.room); else if (section.project) open.project(section.project) }} /></header>
-                  {collapsed ? null : visibleRows.map(({ row }) =>
-                    <AgentRow key={personAgentKey(row)} row={row} where={rowPlace(view.show, row)} chip={chip} active={personAgentKey(row) === selected} menuOpen={false} now={now} onOpen={() => open.agent(row)} />)}
+                  {collapsed ? null : visibleRows.map(({ row }) => {
+                    const firstPaintRow = firstPaintRemaining > 0
+                    if (firstPaintRow) firstPaintRemaining -= 1
+                    return <AgentRow key={personAgentKey(row)} row={row} where={rowPlace(view.show, row)} chip={chip} active={personAgentKey(row) === selected} firstPaintRow={firstPaintRow} menuOpen={false} now={now} onOpen={() => open.agent(row)} />
+                  })}
                 </section>
               )
             })
