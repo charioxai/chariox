@@ -1189,6 +1189,20 @@ impl DurableKernelStateStore {
                          AND latest.subject_id = event.subject_id
                          AND latest.kind = 'session.updated'
                      )
+                     -- The first update after a close reopens the Room. Its agents
+                     -- must see it before any later pin or schedule snapshot.
+                     OR EXISTS (
+                       SELECT 1 FROM durable_state_events closed
+                       WHERE closed.kind = 'session.ended'
+                         AND closed.subject_id = event.subject_id
+                         AND closed.sequence < event.sequence
+                         AND closed.sequence > COALESCE((
+                           SELECT MAX(prior.sequence) FROM durable_state_events prior
+                           WHERE prior.kind = 'session.updated'
+                             AND prior.subject_id = event.subject_id
+                             AND prior.sequence < event.sequence
+                         ), 0)
+                     )
                    )
                    AND (
                      event.kind <> 'agent.runtime_profile_updated'

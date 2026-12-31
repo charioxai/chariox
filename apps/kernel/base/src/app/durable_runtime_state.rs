@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+#[cfg(test)]
+mod reopened_room_tests;
 mod replay;
 pub use replay::check_durable_replay;
 #[cfg(test)]
