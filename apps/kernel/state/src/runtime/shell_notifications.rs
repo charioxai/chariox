@@ -64,7 +64,7 @@ struct InboxRead<'a> {
     waiting: Vec<Waiting>,
     /// The cards that arrived during Do Not Disturb.
     quiet: std::collections::BTreeSet<&'a str>,
-    /// The open questions agents hold, whether or not the Inbox shows them.
+    /// The open questions the Inbox leaves to the agents holding them.
     held_by_agents: &'a std::collections::HashSet<String>,
 }
 
@@ -670,7 +670,7 @@ impl KernelRuntimeState {
     }
 
     /// The Inbox of the kernel's owner, as their own client reads it, and the open questions
-    /// agents hold; `None` when the read failed, which is logged.
+    /// it leaves to the agents holding them; `None` when the read failed, which is logged.
     fn owner_inbox_cards(
         &self,
     ) -> Option<(Vec<PersonInboxCard>, std::collections::HashSet<String>)> {
@@ -680,11 +680,17 @@ impl KernelRuntimeState {
         };
         // Read before the Inbox: a decision only moves up, so a card missing below because an
         // agent holds it is among these.
-        let held = self
+        let mut held = self
             .owned
             .cards_agents_hold(&self.list_inbox_session_snapshots());
         match crate::runtime::person_inbox::execute_person_inbox_request(self, &caller) {
-            Ok(LocalDaemonResponse::PersonInbox { cards, .. }) => Some((cards, held)),
+            Ok(LocalDaemonResponse::PersonInbox { cards, .. }) => {
+                // One the Inbox lists is the person's to snooze, and notifies again after that.
+                for card in &cards {
+                    held.remove(&card.card_id);
+                }
+                Some((cards, held))
+            }
             Ok(_) => None,
             Err(error) => {
                 // The failure's code only: its text could quote a card.
