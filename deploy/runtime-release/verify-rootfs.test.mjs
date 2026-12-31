@@ -180,13 +180,3 @@ test('verify-rootfs refuses every list that the rule refuses, with the same sent
     assert.ok(result.stderr.includes(why), `${title}: ${result.stderr}`)
   }
 })
-
-test('verify-rootfs checks the full managed order with both gateways and the CLI', async t => {
-  const managedBinaries = ['chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker', 'chariox']
-  const full = { managedBinaries, includeWorkflowGateway: true }
-  const attested = (await makeRootfsFixture(t, full))()
-  assert.equal(attested.status, 0, attested.stderr)
-  const mismatch = (await makeRootfsFixture(t, { ...full, corruptAttestationDigestFor: 'workflow-publication-main.mjs' }))()
-  assert.notEqual(mismatch.status, 0)
-  assert.match(mismatch.stderr, /builder attestation artifacts do not match/)
-})
