@@ -232,6 +232,7 @@ impl KernelRuntimeState {
             authority.check().map_err(domain_refusal)?;
             return result;
         }
+        let action = tool;
         let tool = view_call_tool(lease.catalog(), binding.generation, tool).map_err(|err| {
             if err.code == "APP_VIEW_STALE" {
                 not_admitted(err)
@@ -268,6 +269,11 @@ impl KernelRuntimeState {
         let _press = tracked
             .screen()
             .map(|screen| self.app_sounds().pressed(&caller.operation_id, screen));
+        let _recipient = self.app_control().approved_operations().recipient(
+            &caller.operation_id,
+            action,
+            &input,
+        );
         let tool_name = tool;
         let still_granted = authority.clone();
         let response = tokio::task::spawn_blocking(move || {

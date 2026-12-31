@@ -132,6 +132,17 @@ impl KernelRuntimeState {
                 .approved_operations()
                 .approve(&operation_id)
         });
+        let _recipient = lease
+            .catalog()
+            .app_catalog()
+            .tool(&tool.tool_name)
+            .and_then(|entry| {
+                self.app_control().approved_operations().recipient(
+                    &operation_id,
+                    &entry.local_name,
+                    &input,
+                )
+            });
         let response = tokio::task::spawn_blocking(move || {
             // The blocking closure retains admission even if the awaiting MCP
             // connection closes. No guard is held while awaiting App execution.

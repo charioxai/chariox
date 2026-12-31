@@ -292,7 +292,11 @@ async fn call(
             let target = state
                 .app_routing_bind_agent(
                     scope,
-                    &Acting::of(callers, approved)?,
+                    &Acting::for_recipient(
+                        callers,
+                        approved,
+                        &json!({"kind":"agent","agentId":input.agent_id}),
+                    )?,
                     input.event,
                     input.agent_id,
                 )
@@ -304,7 +308,14 @@ async fn call(
             let target = state
                 .app_routing_bind_workflow(
                     scope,
-                    &Acting::of(callers, approved)?,
+                    &Acting::for_recipient(
+                        callers,
+                        approved,
+                        &json!({
+                            "kind":"workflow", "sessionId":input.session_id,
+                            "publicationRef":input.publication_ref, "queueRef":input.queue_ref
+                        }),
+                    )?,
                     input.event,
                     input.session_id,
                     input.publication_ref,
