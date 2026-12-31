@@ -86,6 +86,10 @@ export const phoneServiceStyles = `
   .terminal-os .phone-machine-detail .phone-machine-child > small { color: var(--muted); line-height: 1.3; }
   .terminal-os .shell .workflow-workbench { box-sizing: border-box; padding: 0 0 var(--phone-prompt-reserve,4rem); }
   .terminal-os .shell .workflow-workbench .workflow-trigger-row button { height: auto; min-height: var(--touch-target); }
+  /* Row 1600: keep the Room footer bar at its compact height while giving the gear button a 44 px finger hit target. */
+  .terminal-os .room-window-footer { overflow-x: clip; overflow-y: visible; }
+  .terminal-os .room-window-footer .room-footer-settings { position: relative; }
+  .terminal-os .room-window-footer .room-footer-settings::after { content: ""; position: absolute; top: 50%; right: calc(var(--density-pad-inline) * -1); width: var(--touch-target); height: var(--touch-target); transform: translateY(-50%); }
   .terminal-os .shell .workflow-command-bar :is(.workflow-view-tabs,.workflow-view-overflow) { display: none; }
   .terminal-os .shell .workflow-command-bar { flex-wrap: wrap; }
   .terminal-os .shell .workflow-command-bar :is(.workflow-settings-button,.workflow-run-controls button), .terminal-os .workflow-console-toggle { min-height: var(--touch-target); }
