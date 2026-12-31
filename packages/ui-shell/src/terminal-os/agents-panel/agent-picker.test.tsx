@@ -7,7 +7,7 @@ import { act, cleanup, fireEvent, render } from "@testing-library/react"
 import { createDataStore, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { appAgentPermissionsResource } from "@chariox/terminal-domain/dist/data/app-agent-permissions-resource.js"
 import { DataProvider } from "../data/data-context.js"
-import { createAppChromeBridge, type AppKnownAgent, type AppPickedAgent } from "../programs/app-view-chrome-bridge.js"
+import { createAppChromeBridge, type AppKnownAgent, type AppPickedAgent, type AppRecipient } from "../programs/app-view-chrome-bridge.js"
 import { useAppAgentPick } from "../programs/use-app-agent-pick.js"
 import { AgentPicker } from "./agent-picker.js"
 
@@ -62,7 +62,7 @@ const settle = () => act(async () => { await new Promise(resolve => setTimeout(r
 
 function open(known?: AppKnownAgent) {
   const chosen: (AppPickedAgent | null)[] = []
-  render(<DataProvider store={store}><AgentPicker navigator={navigator} kernelId={here} installationId="app-todo" appName="Todo" phone={false} known={known} done={agent => chosen.push(agent)} /></DataProvider>)
+  render(<DataProvider store={store}><AgentPicker navigator={navigator} kernelId={here} installationId="app-todo" appName="Todo" phone={false} known={known} done={agent => { if (agent?.kind === "workflow") assert.fail("unexpected workflow"); chosen.push(agent) }} /></DataProvider>)
   const names = () => [...document.querySelectorAll("[data-agent] strong, [data-assistant] strong")].map(name => name.textContent)
   return { chosen, names }
 }
@@ -176,7 +176,7 @@ test("Esc and a click beside the list choose nobody", () => {
 })
 
 test("the App's call waits for the person, a second one is refused, and closing the window answers with nobody", async () => {
-  let pickAgent!: () => Promise<AppPickedAgent | null>
+  let pickAgent!: () => Promise<AppRecipient | null>
   let returned = 0
   function Window() {
     const pick = useAppAgentPick({ navigator, kernelId: here, installationId: "app-todo", appName: "Todo", phone: false, onClosed: () => { returned += 1 } })
@@ -241,9 +241,69 @@ test("row 2046: AgentPicker waits for a fresh ListAppAgentPermissions check inst
   // Non-permissions reply (e.g. refusal) must NOT trust stale cached "always" in DataStore.
   store.put(appAgentPermissionsResource, here, { installationId: "app-todo" }, [{ agentId: "a9", agentName: "Deployer", decision: "always", decidedAtMs: 1 }])
   const nonPermNav = { ...navigator, requestKernel: async () => ({ AppRequestFailed: { code: "unknown_request" } }) } as unknown as Navigator
-  const chosenOnRefusal: (AppPickedAgent | null)[] = []
+  const chosenOnRefusal: (AppRecipient | null)[] = []
   render(<DataProvider store={store}><AgentPicker navigator={nonPermNav} kernelId={here} installationId="app-todo" appName="Todo" phone={false} known={{ id: "a9", machineId: away }} done={entry => chosenOnRefusal.push(entry)} /></DataProvider>)
   await settle()
   assert.deepEqual(chosenOnRefusal, [], "non-permissions reply must not auto-return stale cached always permission")
   assert.ok(document.querySelector("[data-agent-picker]"), "picker opens instead of trusting stale cache on refusal reply")
+})
+
+const published = (count: number) => ({
+  ...navigator,
+  rooms: still({
+    [here]: { phase: { state: "ready" }, projects: [], rooms: [
+      { ...room(here, "r1", "Launch"), workflows: [{ id: "w", name: "Run tests", working: false }] },
+      room(here, "empty", "Empty"),
+    ] },
+  }),
+  requestKernel: async (kernel: KernelId, request: Record<string, any>) => {
+    if (!request.ListWorkflowPublications) return answers(kernel, request)
+    assert.equal(kernel, here)
+    assert.equal(request.ListWorkflowPublications.session_id, "r1")
+    const publication = { id: "pub", workflow_id: "w", enabled: true, kind: "event_based", queue_ref: "in" }
+    return { WorkflowPublicationsListed: { publications: [
+      { ...publication, enabled: false }, { ...publication, kind: "schedule_only" },
+      ...Array.from({ length: count }, (_, n) => ({ ...publication, id: "pub" + n, alias: "Check " + n })),
+    ] } }
+  },
+}) as unknown as Navigator
+
+async function recipients(count: number) {
+  const selected: unknown[] = []
+  const call = createAppChromeBridge({
+    onSetFooter: () => {}, onSetAgentPane: () => {},
+    onPickAgent: async known => {
+      render(<DataProvider store={store}><AgentPicker navigator={published(count)} kernelId={here} installationId="app-todo" appName="GitHub" phone={false} known={known} done={agent => selected.push(agent)} /></DataProvider>)
+      return null
+    },
+  }).wrapCall(async () => { throw new Error("picker left the window") })
+  await call("chariox.ui.pickAgent", { includeWorkflows: true })
+  await settle()
+  return selected
+}
+
+test("one notification list offers only local agents, assistants and enabled event workflows with their Room", async () => {
+  const chosen = await recipients(1)
+  const list = document.querySelector("[data-recipients]")!
+  assert.ok(list)
+  assert.deepEqual([...list.querySelectorAll("h3")].map(el => el.textContent), ["Agents", "Assistants", "Workflows"])
+  assert.equal(list.querySelectorAll("[data-recipient]").length, 4)
+  assert.match(list.textContent!, /Planner.*Launch.*Ada.*Run tests.*Launch/)
+  assert.doesNotMatch(list.textContent!, /Deployer|Shelved|Their helper|Bob/)
+  assert.equal(list.querySelector("input"), null)
+  click('[data-recipient="workflow"]')
+  assert.deepEqual(chosen, [{ kind: "workflow", sessionId: "r1", publicationRef: "pub0", queueRef: "in", name: "Run tests", roomName: "Launch" }])
+  assert.deepEqual(sent, [])
+})
+
+test("recipient search starts at ten and narrows across groups", async () => {
+  await recipients(6)
+  assert.equal(document.querySelector("[data-recipients] input"), null)
+  cleanup()
+  const chosen = await recipients(7)
+  fireEvent.input(document.querySelector("[data-recipients] input")!, { target: { value: "ada" } })
+  assert.equal(document.querySelectorAll("[data-recipient]").length, 1)
+  click('[data-recipient="assistant"]')
+  await settle()
+  assert.equal((chosen[0] as AppPickedAgent).id, "a-ada")
 })
