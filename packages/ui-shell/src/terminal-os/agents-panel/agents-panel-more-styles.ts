@@ -72,7 +72,7 @@ export const agentsPanelMoreStyles = `
 /* The row's menu button sits flush at the agent column's end, whatever that column's width: placed in the item's first grid track. */
 .terminal-os .agents-panel[data-width="expanded"] .agents-row ~ .room-agent-menu-trigger { grid-column: 1 / 2; grid-row: 1 / 2; left: auto; right: 0; }
 .terminal-os .agents-item[data-moving="true"], .terminal-os .agents-row-match[data-moving="true"], .terminal-os .agents-section-header[data-moving="true"] { position: relative; z-index: 1; will-change: transform; }
-.terminal-os .agents-item[data-crossing="true"], .terminal-os .agents-row-match[data-crossing="true"] { z-index: 2; }
+.terminal-os .agents-item[data-crossing="true"], .terminal-os .agents-row-match[data-crossing="true"] { z-index: 2; border-radius: var(--density-radius); background: var(--tint, var(--panel)); }
 .terminal-os .agents-item[data-entering="true"], .terminal-os .agents-row-match[data-entering="true"], .terminal-os .agents-section-header[data-entering="true"] { will-change: opacity, transform; }
 .terminal-os .agents-list-wrap { position: relative; display: flex; flex: 1; min-height: 0; flex-direction: column; }
 .terminal-os .agents-scroll-thumb { position: absolute; top: 0; right: calc(var(--density-pad-block) / 2); width: var(--density-pad-block); border-radius: var(--density-radius); background: color-mix(in srgb, var(--muted) 52%, transparent); pointer-events: none; opacity: 0; transition: opacity var(--desk-slide-duration) ease; }

@@ -281,21 +281,33 @@ async function runScenario(
   }
 }
 
-/** Asserts that in NO frame do two readable items (opacity > 0) overlap vertically by more than 25% of the shorter item. */
-function assertNoReadableOverlap(frames: readonly { readonly elapsedMs: number; readonly items: readonly FrameItem[] }[], label: string): void {
+/** Asserts that NO existing row or heading ever drops below full visibility (opacity 1), and no crossing traveller steps more than half a row per 60fps frame. */
+function assertAlwaysVisibleAndSmooth(
+  frames: readonly { readonly elapsedMs: number; readonly items: readonly FrameItem[] }[],
+  label: string,
+  travellerIds: readonly string[],
+): void {
   for (const frame of frames) {
-    const readable = frame.items.filter(item => item.opacity > 0.05)
-    for (let i = 0; i < readable.length; i += 1) {
-      for (let j = i + 1; j < readable.length; j += 1) {
-        const a = readable[i]!
-        const b = readable[j]!
-        const overlap = Math.min(a.visualBottom, b.visualBottom) - Math.max(a.visualTop, b.visualTop)
-        const minH = Math.min(a.height, b.height)
-        assert.ok(
-          overlap <= minH * 0.25,
-          `${label} at ${frame.elapsedMs}ms: readable texts overlap by ${((overlap / minH) * 100).toFixed(1)}% (> 25%): ${a.label} [${a.visualTop.toFixed(1)}..${a.visualBottom.toFixed(1)}] vs ${b.label} [${b.visualTop.toFixed(1)}..${b.visualBottom.toFixed(1)}]`,
-        )
-      }
+    for (const item of frame.items) {
+      if (item.entering) continue
+      assert.equal(
+        item.opacity,
+        1,
+        `${label} at ${frame.elapsedMs}ms: ${item.label} must stay at full visibility (opacity 1), got ${item.opacity}`,
+      )
+      assert.equal(item.covered, false, `${label} at ${frame.elapsedMs}ms: ${item.label} must never be hidden/covered`)
+    }
+  }
+  for (const id of travellerIds) {
+    for (let f = 1; f < frames.length; f += 1) {
+      const prev = frames[f - 1]!.items.find(i => !i.isHeader && i.kind === "row" && i.label.includes(id))
+      const cur = frames[f]!.items.find(i => !i.isHeader && i.kind === "row" && i.label.includes(id))
+      if (!prev || !cur) continue
+      const step = Math.abs(cur.visualTop - prev.visualTop)
+      assert.ok(
+        step <= cur.height * 0.5,
+        `${label} at ${frames[f]!.elapsedMs}ms: ${id} stepped ${step.toFixed(2)}px (> half row ${(cur.height * 0.5).toFixed(1)}px)`,
+      )
     }
   }
 }
@@ -306,7 +318,7 @@ function itemName(element: HTMLElement): string {
   return `${element.classList.contains("agents-row-match") ? "match line" : "row"} ${agent?.split("/").at(-1)}`
 }
 
-test("Row 3287: no two readable texts overlap by more than a quarter in any frame while a row crosses neighbours and headings", async t => {
+test("Row 3287: no row or heading ever drops below opacity 1 while travelling, and every 60fps step is at most half a row", async t => {
   const initial = makeAgents([
     makeRow("a-1", "One", "working"),
     makeRow("a-2", "Two", "waiting"),
@@ -343,25 +355,43 @@ test("Row 3287: no two readable texts overlap by more than a quarter in any fram
     const startItem = run.frame0.find(i => !i.isHeader && i.label.includes(movedId))!
     assert.ok(startItem.moving && startItem.crossing && !startItem.entering, `${label}: moved row starts crossing`)
     assert.equal(startItem.dx, 0, `${label}: zero sideways motion`)
-    assert.equal(startItem.opacity, 1, `${label}: travelling row stays fully readable`)
+    assert.equal(startItem.opacity, 1, `${label}: travelling row stays fully visible`)
 
     const frames = await run.stepThroughAnimation(16)
     assert.ok(frames.length > 10, `${label}: motion runs across animation frames (${frames.length})`)
-    assertNoReadableOverlap(frames, label)
-
-    // Travelling row stays readable (opacity 1) in every frame, and covered items come right back after.
-    let sawCoveredNeighbor = false
-    for (const frame of frames) {
-      const traveler = frame.items.find(i => !i.isHeader && i.label.includes(movedId))!
-      assert.equal(traveler.opacity, 1, `${label} at ${frame.elapsedMs}ms: travelling row must stay readable`)
-      if (frame.items.some(i => i.covered && i.opacity === 0)) sawCoveredNeighbor = true
-    }
-    assert.ok(sawCoveredNeighbor, `${label}: passed neighbours/headings hide while covered by the travelling row`)
+    assertAlwaysVisibleAndSmooth(frames, label, [movedId])
 
     // Final frame leaves every item fully visible and cleanly reset.
     const last = frames.at(-1)!.items
-    assert.ok(last.every(i => i.opacity === 1 && !i.covered && !i.moving && !i.crossing && i.dy === 0), `${label}: all items restored at rest`)
+    assert.ok(last.every(i => i.opacity === 1 && !i.moving && !i.crossing && i.dy === 0), `${label}: all items restored at rest`)
   }
+})
+
+test("Row 3287: two simultaneous opposite moves stay at full visibility with smooth 60fps steps", async t => {
+  const initial = makeAgents([
+    makeRow("a-1", "One", "working"),
+    makeRow("a-2", "Two", "waiting"),
+    makeRow("a-3", "Three", "waiting"),
+    makeRow("a-4", "Four", "blocked"),
+    makeRow("a-5", "Five", "done"),
+    makeRow("a-6", "Six", "idle"),
+  ])
+  const twoMoves = makeAgents([
+    makeRow("a-6", "Six", "working"),
+    makeRow("a-2", "Two", "waiting"),
+    makeRow("a-3", "Three", "waiting"),
+    makeRow("a-4", "Four", "blocked"),
+    makeRow("a-5", "Five", "done"),
+    makeRow("a-1", "One", "idle"),
+  ])
+  const run = await runScenario(t, { phone: false, reducedMotion: false, initial, next: twoMoves })
+  for (const id of ["a-1", "a-6"]) {
+    const startItem = run.frame0.find(i => !i.isHeader && i.label.includes(id))!
+    assert.ok(startItem.moving && startItem.crossing, `${id} crosses simultaneously`)
+  }
+  const frames = await run.stepThroughAnimation(16)
+  assertAlwaysVisibleAndSmooth(frames, "two-simultaneous-moves", ["a-1", "a-6"])
+  assert.ok(frames.at(-1)!.items.every(i => i.opacity === 1 && !i.moving && !i.crossing && i.dy === 0))
 })
 
 test("Row 3287: neighbours give way strictly one after the other as the travelling row reaches them, and duration grows with count up to cap", async t => {
@@ -398,7 +428,7 @@ test("Row 3287: neighbours give way strictly one after the other as the travelli
   const longRun = await runScenario(t, { phone: false, reducedMotion: false, initial, next: longMove })
   const longFrames = await longRun.stepThroughAnimation(16)
   const longEndMs = longFrames.at(-1)!.elapsedMs
-  assertNoReadableOverlap(longFrames, "long-move")
+  assertAlwaysVisibleAndSmooth(longFrames, "long-move", ["a-1"])
 
   // Duration grows with the number of neighbours passed, up to MAX_CROSSING_MS.
   assert.ok(shortEndMs >= MIN_CROSSING_MS, `short move duration (${shortEndMs}ms) >= ${MIN_CROSSING_MS}ms`)
@@ -478,7 +508,7 @@ test("Row 3287: a second change mid-flight continues smoothly without snapping a
   assert.ok(movedA2.moving && movedA2.crossing, "newly moved agent a-2 also gets crossing layer")
 
   const finishFrames = await run.stepThroughAnimation(16)
-  assertNoReadableOverlap(finishFrames, "mid-flight-interruption")
+  assertAlwaysVisibleAndSmooth(finishFrames, "mid-flight-interruption", ["a-5", "a-2"])
 })
 
 test("Row 3287: 30 agents with 10 simultaneous changes settle calmly within the upper limit with zero readable text overlap", async t => {
@@ -513,8 +543,8 @@ test("Row 3287: 30 agents with 10 simultaneous changes settle calmly within the 
   const frames = await run.stepThroughAnimation(16)
   const endMs = frames.at(-1)!.elapsedMs
   assert.ok(endMs <= MAX_CROSSING_MS + 32, `10 simultaneous changes settle calmly within cap (${endMs}ms <= ${MAX_CROSSING_MS + 32}ms)`)
-  assertNoReadableOverlap(frames, "30-agents-10-changes")
-  assert.ok(frames.at(-1)!.items.every(i => i.opacity === 1 && !i.covered && i.dy === 0), "all 30 rows settle cleanly at rest")
+  assertAlwaysVisibleAndSmooth(frames, "30-agents-10-changes", changedIdx.map(idx => `a-${idx}@`))
+  assert.ok(frames.at(-1)!.items.every(i => i.opacity === 1 && i.dy === 0), "all 30 rows settle cleanly at rest")
 })
 
 test("Row 1717 / 3287: prefers-reduced-motion disables all status-group movement and fades", async t => {
@@ -580,7 +610,7 @@ test("Row 1717 / 3287: with conversation search active, each agent travels toget
     assert.equal(w1Match.crossing, true, `${label}: moved row's search-match line shares crossing layer`)
 
     const frames = await run.stepThroughAnimation(16)
-    assertNoReadableOverlap(frames, label)
+    assertAlwaysVisibleAndSmooth(frames, label, ["a-w1"])
   }
 })
 
@@ -608,7 +638,7 @@ test("row 2993 / 3287: a change of state never fades in an existing row or group
         const shown = await run.show(agents)
         assert.ok(shown.itemsAfter.some(element => itemName(element) === "row a-boss"), `${label} ${step}: the row is in the list`)
         const frames = await run.stepThroughAnimation(16)
-        assertNoReadableOverlap(frames, `${label} ${step}`)
+        assertAlwaysVisibleAndSmooth(frames, `${label} ${step}`, ["a-boss"])
         for (const frame of frames) {
           assert.deepEqual(frame.items.filter(i => i.entering || i.dx !== 0), [], `${label} ${step} at ${frame.elapsedMs}ms: no fade-in or sideways shift`)
         }
@@ -632,7 +662,7 @@ test("row 2993: an agent that leaves a folded group is not new, and what is real
     const run = await runScenario(t, { phone, reducedMotion: false, initial: before, next: before, collapsed: ["idle"] })
     await run.show(after)
     const frames = await run.stepThroughAnimation(16)
-    assertNoReadableOverlap(frames, `folded-${phone ? "phone" : "desktop"}`)
+    assertAlwaysVisibleAndSmooth(frames, `folded-${phone ? "phone" : "desktop"}`, ["a-idle", "a-boss"])
     for (const frame of frames) {
       assert.deepEqual(frame.items.filter(i => i.entering || i.dx !== 0), [], `${phone ? "phone" : "desktop"}: no fade-in or sideways shift`)
     }
@@ -732,15 +762,45 @@ test("row 2476: useScrollIndicator coalesces within one animation frame without 
   assert.match(agentsPanelMoreStyles, /\.agents-scroll-thumb\[data-scrolling="true"\]\s*\{[^}]*will-change:\s*transform,\s*opacity/)
 })
 
-test("Row 3287: crossing rows apply no painted background or shadow override, avoiding white bands across every appearance", () => {
-  assert.doesNotMatch(
-    agentsPanelMoreStyles,
-    /\[data-crossing="true"\][^}]*background:/,
-    "crossing rows rely on hiding covered rows instead of painting an opaque background strip",
-  )
+test("Row 3287: a hitched frame never teleports a travelling row by more than half a row", async t => {
+  const initial = makeAgents([
+    makeRow("a-1", "One", "working"),
+    makeRow("a-2", "Two", "waiting"),
+    makeRow("a-3", "Three", "waiting"),
+    makeRow("a-4", "Four", "blocked"),
+    makeRow("a-5", "Five", "done"),
+    makeRow("a-6", "Six", "idle"),
+  ])
+  const movedUp = makeAgents([
+    makeRow("a-1", "One", "working"),
+    makeRow("a-6", "Six", "working"),
+    makeRow("a-2", "Two", "waiting"),
+    makeRow("a-3", "Three", "waiting"),
+    makeRow("a-4", "Four", "blocked"),
+    makeRow("a-5", "Five", "done"),
+  ])
+  const run = await runScenario(t, { phone: false, reducedMotion: false, initial, next: movedUp })
+  const frames: { readonly elapsedMs: number; readonly items: readonly FrameItem[] }[] = [
+    { elapsedMs: 0, items: run.frame0 },
+  ]
+  let elapsed = 0
+  let stepIdx = 0
+  while (run.hasPendingRaf() && stepIdx < 200) {
+    // Inject 200 ms stalls on frame 1 and mid-flight frame 10.
+    const dt = stepIdx === 0 || stepIdx === 10 ? 200 : 16
+    await run.stepRaf(dt)
+    elapsed += dt
+    stepIdx += 1
+    frames.push({ elapsedMs: elapsed, items: run.sampleFrame() })
+  }
+  assertAlwaysVisibleAndSmooth(frames, "hitched-frame", ["a-6"])
+  assert.ok(frames.at(-1)!.items.every(i => i.opacity === 1 && !i.moving && !i.crossing && i.dy === 0), "hitched move settles cleanly at rest")
+})
+
+test("Row 3287: crossing rows lie on top with the panel's solid surface so nothing shines through", () => {
   assert.match(
     agentsPanelMoreStyles,
-    /\.terminal-os \.agents-item\[data-crossing="true"\],\s*\.terminal-os \.agents-row-match\[data-crossing="true"\]\s*\{\s*z-index:\s*2;\s*\}/,
-    "crossing layer raises z-index cleanly without painting a box",
+    /\.terminal-os \.agents-item\[data-crossing="true"\],\s*\.terminal-os \.agents-row-match\[data-crossing="true"\]\s*\{\s*z-index:\s*2;\s*border-radius:\s*var\(--density-radius\);\s*background:\s*var\(--tint,\s*var\(--panel\)\);\s*\}/,
+    "crossing layer uses z-index 2 and the panel's solid surface token",
   )
 })

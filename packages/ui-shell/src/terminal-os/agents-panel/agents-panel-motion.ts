@@ -9,8 +9,7 @@ export const MIN_CROSSING_MS = 240
 export const MAX_CROSSING_MS = 1200
 export const NEIGHBOR_SWAP_MS = 180
 export const ENTER_FADE_MS = 240
-/** Hide any covered row or heading once overlap exceeds 20% (safely below a quarter) so text never lies on text. */
-export const OVERLAP_HIDE_RATIO = 0.20
+export const MAX_FRAME_STEP_MS = 20
 
 const PHONE_PANEL_OPEN_FALLBACK_MS = 460
 
@@ -27,12 +26,13 @@ interface ItemRect {
 }
 
 interface ActiveFlight {
+  readonly runId: number
   readonly startTop: number
   readonly targetTop: number
-  readonly startTime: number
   readonly delay: number
   readonly duration: number
   readonly crossing: boolean
+  elapsed: number
 }
 
 interface Snapshot {
@@ -51,17 +51,12 @@ interface PlannedItem {
   readonly entry: MeasuredEntry
   readonly startTop: number
   readonly targetTop: number
-  readonly height: number
   readonly delay: number
   readonly duration: number
   readonly crossing: boolean
   readonly entering: boolean
-  readonly priority: number
-  visualTop: number
-  visualBottom: number
   lastTransform: string
   lastOpacity: string
-  lastCovered: boolean
 }
 
 function headerKey(section: string): string {
@@ -72,25 +67,33 @@ function matchKey(agentKey: string): string {
   return `match:${agentKey}`
 }
 
-/** Symmetric cosine ease-in-out in [0, 1]: unhurried start and landing with steady mid-travel pace. */
+const EASE_RAMP = 0.2
+const EASE_CRUISE = 1 / (1 - EASE_RAMP)
+const EASE_EDGE_PROGRESS = 0.5 * EASE_CRUISE * EASE_RAMP
+
+/** Smooth C1 ease-in / steady-cruise / ease-out in [0, 1]: gentle start and landing with calm, steady mid-travel pace. */
 export function evalGentleEase(u: number): number {
   if (u <= 0) return 0
   if (u >= 1) return 1
-  return 0.5 - 0.5 * Math.cos(Math.PI * u)
+  if (u < EASE_RAMP) return (0.5 * EASE_CRUISE * u * u) / EASE_RAMP
+  if (u <= 1 - EASE_RAMP) return EASE_EDGE_PROGRESS + EASE_CRUISE * (u - EASE_RAMP)
+  const rem = 1 - u
+  return 1 - (0.5 * EASE_CRUISE * rem * rem) / EASE_RAMP
 }
 
 /** Exact inverse of evalGentleEase: returns normalized time u where evalGentleEase(u) === progress. */
 export function invertGentleEase(progress: number): number {
   if (progress <= 0) return 0
   if (progress >= 1) return 1
-  return Math.acos(1 - 2 * progress) / Math.PI
+  if (progress < EASE_EDGE_PROGRESS) return Math.sqrt((2 * EASE_RAMP * progress) / EASE_CRUISE)
+  if (progress <= 1 - EASE_EDGE_PROGRESS) return EASE_RAMP + (progress - EASE_EDGE_PROGRESS) / EASE_CRUISE
+  return 1 - Math.sqrt((2 * EASE_RAMP * (1 - progress)) / EASE_CRUISE)
 }
 
-function evalFlightTop(flight: ActiveFlight, nowMs: number): number {
-  const elapsed = nowMs - flight.startTime
-  if (elapsed <= flight.delay) return flight.startTop
-  if (elapsed >= flight.delay + flight.duration || flight.duration <= 0) return flight.targetTop
-  const progress = evalGentleEase((elapsed - flight.delay) / flight.duration)
+function evalFlightTop(flight: ActiveFlight): number {
+  if (flight.elapsed <= flight.delay) return flight.startTop
+  if (flight.elapsed >= flight.delay + flight.duration || flight.duration <= 0) return flight.targetTop
+  const progress = evalGentleEase((flight.elapsed - flight.delay) / flight.duration)
   return flight.startTop + (flight.targetTop - flight.startTop) * progress
 }
 
@@ -101,16 +104,15 @@ function resetMotionStyles(element: HTMLElement): void {
   delete element.dataset.moving
   delete element.dataset.crossing
   delete element.dataset.entering
-  delete element.dataset.covered
 }
 
 /**
  * Animates agents-panel rows, search-match lines, and headers when an agent moves between status groups
- * (Row 3287): a moved row travels at a calm neighbour-by-neighbour pace (duration grows with passed neighbours
- * up to MAX_CROSSING_MS), each passed neighbour gives way in order right as the travelling row reaches it,
- * and any row or heading covered by more than OVERLAP_HIDE_RATIO temporarily hides so two readable texts never
- * lie over each other in any frame or appearance. A second change mid-flight continues smoothly from each row's
- * live position. Only truly new agents fade in. Skips all motion under prefers-reduced-motion.
+ * (Row 3287): a moved row travels on the panel's solid surface above neighbours at a calm neighbour-by-neighbour
+ * pace (150 ms per neighbour, up to MAX_CROSSING_MS), while every passed neighbour and heading stays at full
+ * visibility (opacity 1) and slides once by one row height right as the traveller passes its middle. A second
+ * change mid-flight continues smoothly from each row's live position. Only truly new agents fade in. Skips all
+ * motion under prefers-reduced-motion.
  */
 export function useStatusRowFlip(
   listRef: RefObject<HTMLElement | null>,
@@ -129,13 +131,13 @@ export function useStatusRowFlip(
   const mountedRef = useRef(false)
   const cleanupsRef = useRef<Set<() => void>>(new Set())
   const flightsRef = useRef<Map<string, ActiveFlight>>(new Map())
+  const runIdRef = useRef(0)
 
   useLayoutEffect(() => {
     const list = listRef.current
     if (!list) return
     const view = list.ownerDocument.defaultView
     const combinedSelector = [headerSelector, rowSelector, matchSelector].filter(Boolean).join(", ")
-    const nowMs = performance.now()
 
     // Capture live visual tops and crossing flags of any items currently in flight before clearing inline transforms,
     // so a second change arriving mid-flight continues smoothly from where each row stands right now.
@@ -143,8 +145,8 @@ export function useStatusRowFlip(
     const liveCrossingKeys = new Set<string>()
     if (flightsRef.current.size > 0) {
       for (const [key, flight] of flightsRef.current) {
-        if (nowMs - flight.startTime < flight.delay + flight.duration) {
-          liveVisualTops.set(key, evalFlightTop(flight, nowMs))
+        if (flight.elapsed < flight.delay + flight.duration) {
+          liveVisualTops.set(key, evalFlightTop(flight))
           if (flight.crossing) liveCrossingKeys.add(key)
         }
       }
@@ -155,7 +157,7 @@ export function useStatusRowFlip(
     if (cleanupsRef.current.size > 0) {
       for (const cleanup of cleanupsRef.current) cleanup()
       cleanupsRef.current.clear()
-      for (const el of list.querySelectorAll<HTMLElement>('[data-moving="true"], [data-crossing="true"], [data-entering="true"], [data-covered="true"]')) {
+      for (const el of list.querySelectorAll<HTMLElement>('[data-moving="true"], [data-crossing="true"], [data-entering="true"]')) {
         resetMotionStyles(el)
       }
     }
@@ -331,10 +333,14 @@ export function useStatusRowFlip(
       durations[c] = cDuration
       if (cDuration > maxCrossingDuration) maxCrossingDuration = cDuration
 
+      const span = cTargetMid - cStartMid
       for (let k = 0; k < passed.length; k += 1) {
-        const j = passed[k]!.idx
+        const passedItem = passed[k]!
+        const j = passedItem.idx
         if (crossing[j]) continue
-        const fraction = (k + 0.5) / passed.length
+        const fraction = Math.abs(span) > 0.5
+          ? Math.max(0, Math.min(1, (passedItem.startMid - cStartMid) / span))
+          : (k + 0.5) / passed.length
         const tReach = cDuration * invertGentleEase(fraction)
         if (tReach < neighborReachMs[j]!) neighborReachMs[j] = tReach
       }
@@ -404,28 +410,23 @@ export function useStatusRowFlip(
         anyAnimated = true
         if (ENTER_FADE_MS > totalDuration) totalDuration = ENTER_FADE_MS
       }
-      const priority = isCrossing ? 0 : (!hasTransform && !isEntering ? 1 : (hasTransform ? 2 : 3))
       plan.push({
         entry,
         startTop: startTops[i]!,
         targetTop: entry.top,
-        height: entry.height,
         delay,
         duration,
         crossing: isCrossing,
         entering: isEntering,
-        priority,
-        visualTop: startTops[i]!,
-        visualBottom: startTops[i]! + entry.height,
         lastTransform: "",
         lastOpacity: "",
-        lastCovered: false,
       })
     }
     if (!anyAnimated || totalDuration <= 0) return
 
-    const priorityOrder = [...plan].sort((a, b) => a.priority - b.priority)
+    const runId = ++runIdRef.current
     const startTime = performance.now()
+    const runFlights: ActiveFlight[] = []
 
     for (const item of plan) {
       const { element, key } = item.entry
@@ -433,24 +434,27 @@ export function useStatusRowFlip(
       if (item.duration > 0) {
         element.dataset.moving = "true"
         if (item.crossing) element.dataset.crossing = "true"
-        flightsRef.current.set(key, {
+        const flight: ActiveFlight = {
+          runId,
           startTop: item.startTop,
           targetTop: item.targetTop,
-          startTime,
           delay: item.delay,
           duration: item.duration,
           crossing: item.crossing,
-        })
+          elapsed: 0,
+        }
+        flightsRef.current.set(key, flight)
+        runFlights.push(flight)
       }
       if (item.entering) {
         element.dataset.entering = "true"
       }
     }
 
-    const visibleRects: { top: number; bottom: number; height: number }[] = []
-
-    const applyFrame = (now: number) => {
-      const elapsed = Math.max(0, now - startTime)
+    const applyFrame = (elapsed: number) => {
+      for (let i = 0; i < runFlights.length; i += 1) {
+        runFlights[i]!.elapsed = elapsed
+      }
       for (let i = 0; i < plan.length; i += 1) {
         const item = plan[i]!
         if (item.duration > 0) {
@@ -468,51 +472,20 @@ export function useStatusRowFlip(
             item.entry.element.style.transform = transform
             item.lastTransform = transform
           }
-          item.visualTop = item.targetTop + curDy
-          item.visualBottom = item.visualTop + item.height
-        } else {
-          item.visualTop = item.targetTop
-          item.visualBottom = item.targetTop + item.height
         }
-      }
-
-      visibleRects.length = 0
-      for (let i = 0; i < priorityOrder.length; i += 1) {
-        const item = priorityOrder[i]!
-        let covered = false
-        for (let k = 0; k < visibleRects.length; k += 1) {
-          const v = visibleRects[k]!
-          const overlap = Math.min(item.visualBottom, v.bottom) - Math.max(item.visualTop, v.top)
-          const minH = Math.min(item.height, v.height)
-          if (minH > 0 && overlap > minH * OVERLAP_HIDE_RATIO) {
-            covered = true
-            break
-          }
-        }
-        let nextOpacity = ""
-        if (covered) {
-          nextOpacity = "0"
-        } else if (item.entering) {
+        if (item.entering) {
           const op = evalGentleEase(Math.min(1, elapsed / ENTER_FADE_MS))
-          nextOpacity = op >= 0.995 ? "" : op.toFixed(3)
-          if (op > 0.05) visibleRects.push({ top: item.visualTop, bottom: item.visualBottom, height: item.height })
-        } else {
-          visibleRects.push({ top: item.visualTop, bottom: item.visualBottom, height: item.height })
-        }
-        if (nextOpacity !== item.lastOpacity) {
-          item.entry.element.style.opacity = nextOpacity
-          item.lastOpacity = nextOpacity
-        }
-        if (covered !== item.lastCovered) {
-          if (covered) item.entry.element.dataset.covered = "true"
-          else delete item.entry.element.dataset.covered
-          item.lastCovered = covered
+          const nextOpacity = op >= 0.995 ? "" : op.toFixed(3)
+          if (nextOpacity !== item.lastOpacity) {
+            item.entry.element.style.opacity = nextOpacity
+            item.lastOpacity = nextOpacity
+          }
         }
       }
     }
 
     // Apply frame 0 synchronously before first paint so moved rows start cleanly at their prior visual positions.
-    applyFrame(startTime)
+    applyFrame(0)
     if (list.scrollTop !== savedScrollTop) list.scrollTop = savedScrollTop
 
     let rafId = 0
@@ -527,7 +500,7 @@ export function useStatusRowFlip(
     const finish = () => {
       cleanup()
       for (const item of plan) {
-        if (flightsRef.current.get(item.entry.key)?.startTime === startTime) {
+        if (flightsRef.current.get(item.entry.key)?.runId === runId) {
           flightsRef.current.delete(item.entry.key)
         }
         resetMotionStyles(item.entry.element)
@@ -539,14 +512,20 @@ export function useStatusRowFlip(
       return
     }
 
-    const tick = () => {
+    let elapsed = 0
+    let lastFrameTime: number | null = null
+    const tick = (frameNow: number) => {
       if (done) return
-      const now = performance.now()
-      if (now - startTime >= totalDuration) {
+      const now = Number.isFinite(frameNow) ? frameNow : performance.now()
+      const rawDt = lastFrameTime === null ? now - startTime : now - lastFrameTime
+      lastFrameTime = now
+      // Clamp per-frame advancement so a busy/hitched frame never teleports a travelling row across neighbours.
+      if (rawDt > 0) elapsed += Math.min(rawDt, MAX_FRAME_STEP_MS)
+      if (elapsed >= totalDuration) {
         finish()
         return
       }
-      applyFrame(now)
+      applyFrame(elapsed)
       rafId = view.requestAnimationFrame(tick)
     }
     rafId = view.requestAnimationFrame(tick)
