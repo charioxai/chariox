@@ -2890,6 +2890,14 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       wake();
     };
+    // Row 3277: synchronous harvest after a shadow mouseWheel dispatched from scroll_to (whose native dispatch already finished).
+    const drainWheelOutcomes = () => {
+      if (wheelCheckTimer) { clearTimeout(wheelCheckTimer); flushWheelChecks(); }
+      else if (pendingWheelChecks.length) flushWheelChecks();
+      const out = wheelOutcomes;
+      wheelOutcomes = [];
+      return out;
+    };
     const mediaPlaying = () => { for (const id of opaque) { const node = nodes.get(id); if (node?.isConnected && node.namespaceURI === HTML && (node.localName === 'video' || node.localName === 'audio') && !node.paused && !node.ended && node.readyState > 2) return true; } return false; };
     // The room the page's own scrollbar takes beside each document, measured, and the axes whose bar the page itself hides. The
     // viewer gives its copy exactly this room; a document that was never named has neither.
@@ -4705,6 +4713,25 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       for (const id of request.watch) { try { regions.push(regionShape(id)); } catch {} }
       return clamped ? { pos, clamped, regions } : { pos, regions };
     };
+    const scrollPos = (nodeId = null, copy = null, markDirty = false) => {
+      if (!nodeId) {
+        const pos = [scrollX, scrollY];
+        cachedScroll = pos;
+        if (markDirty) dirty.scroll.add(document.documentElement);
+        return pos;
+      }
+      const node = copyOf(copy ?? copyNumber)?.nodes.get(nodeId);
+      if (node?.nodeType === 9 && node.defaultView) {
+        const pos = [node.defaultView.scrollX, node.defaultView.scrollY];
+        if (node === document) cachedScroll = pos;
+        if (markDirty) dirty.scroll.add(node === document ? document.documentElement : node);
+        return pos;
+      }
+      const element = live(nodeId, copy);
+      const pos = [element.scrollLeft, element.scrollTop];
+      if (markDirty) dirty.scroll.add(element);
+      return pos;
+    };
     // Trusted-side (DOM.resolveNode): the mirror id of a frame owner element.
     const idOfNode = function () { return this && mirrored(this) || null; };
     // Content-box origin of a cross-origin frame element in this viewport.
@@ -5061,6 +5088,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const node = nodes.get(id);
       return node?.isConnected && kindOf.get(id) === 'tile' && node.namespaceURI === HTML && node.localName === 'video' ? layersOver(node) : [];
     };
-    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, waitBlockingSheets, waitPendingImports, wake: wakeWaiters, flushAll, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, lossyRootNodes, applyConstructedSources, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, frameRects, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, emptyInk, videoLayers, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, focusedNode, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuationDue() || deferred.size > 0 || records.length > 0 || overflow });
+    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, waitBlockingSheets, waitPendingImports, wake: wakeWaiters, flushAll, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, lossyRootNodes, applyConstructedSources, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, frameRects, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, emptyInk, videoLayers, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, focusedNode, ancestry, focus, blur, set, select, scrollTo, scrollPos, drainWheelOutcomes, protect, textCoverage, textCodePoints, pending: () => continuationDue() || deferred.size > 0 || records.length > 0 || overflow });
   }
 }

@@ -2031,10 +2031,8 @@ export class Mirror2 {
       for (const op of delta.ops) {
         if (op.op === 'scroll') {
           stream.scrollEpoch = (stream.scrollEpoch ?? 0) + 1;
-          if (stream.deferredFrames?.size > 0) {
-            this.noteElementScrollDirection(stream, op.id, op.scroll);
-            stream.scrollRebalancePending = true;
-          }
+          this.noteElementScrollDirection(stream, op.id, op.scroll);
+          if (stream.deferredFrames?.size > 0) stream.scrollRebalancePending = true;
           if (stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)) continue; // this viewer's own scroll
           stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
           if (stream.hasOpaque) { stream.movedAt = Date.now(); stream.scrollTilesPending = true; }
@@ -4185,6 +4183,41 @@ export class Mirror2 {
         // An element the rebuilt copy has not reached yet has no regions in it.
         const watch = action.node_id && !shownId ? [] : this.regions?.prepareScroll?.(stream, shownId) ?? [];
         const prevPosKey = stream.ownScrolls.get(action.node_id ?? null) ?? (!action.node_id ? stream.pageScroll : undefined);
+        // Row 3277: while a non-passive wheel listener is optimistically demoted for 60fps local scrolling, keep
+        // delivering real wheel events to Chrome on local scroll deltas so conditional listeners (mid-page hijackers,
+        // scroll-end traps, sideways/timer-armed handlers) still hear the wheel and re-promote on their first preventDefault().
+        const wheelProbe = stream.wheelProbe;
+        if (wheelProbe && (wheelProbe.pageDemoted || wheelProbe.passiveNodes.size > 0)) {
+          const prevPos = !action.node_id
+            ? (stream.lastScrollPos ?? (Array.isArray(stream.sentScroll) ? stream.sentScroll : [0, 0]))
+            : (stream.lastElementScrollPos?.get(action.node_id) ?? [0, 0]);
+          const dx = Math.round(action.x - (prevPos?.[0] ?? 0));
+          const dy = Math.round(action.y - (prevPos?.[1] ?? 0));
+          if ((dx !== 0 || dy !== 0) && typeof world?.connection?.send === 'function') {
+            const size = this.host.pageSize(tab.tab_id);
+            const lp = stream.lastPointer?.document_id === tab.document_id ? stream.lastPointer : null;
+            const wx = lp && lp.x >= 0 && lp.x < size.width ? lp.x : Math.floor(size.width / 2);
+            const wy = lp && lp.y >= 0 && lp.y < size.height ? lp.y : Math.floor(size.height / 2);
+            await world.connection.send('Input.dispatchMouseEvent', {
+              type: 'mouseWheel', x: wx, y: wy, deltaX: dx, deltaY: dy,
+            }, world.sessionId, { timeoutMs: world.patience?.() }).catch(() => {});
+            const outcomes = await call(`${m}.drainWheelOutcomes()`).catch(() => null);
+            if (Array.isArray(outcomes) && outcomes.length) {
+              this.recordWheelOutcomes(stream, outcomes);
+              if (outcomes.some(o => o && o.prevented === true)) {
+                const actualPos = await call(`${m}.scrollPos(${JSON.stringify(action.node_id ?? null)},${JSON.stringify(earlier ? earlier.copy : null)},true)`).catch(() => prevPos);
+                stream.ownScrolls.delete(action.node_id ?? null);
+                if (!action.node_id) { stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); }
+                if (Array.isArray(actualPos) && actualPos.length === 2) {
+                  if (!action.node_id) stream.lastScrollPos = [actualPos[0], actualPos[1]];
+                  else (stream.lastElementScrollPos ??= new Map()).set(action.node_id, [actualPos[0], actualPos[1]]);
+                }
+                this.wake(stream);
+                return;
+              }
+            }
+          }
+        }
         const payload = { node_id: action.node_id ?? null, x: action.x, y: action.y, ...(earlier ? { copy: earlier.copy } : {}), ...(watch.length ? { watch } : {}) };
         stream.scrollToInFlight = (stream.scrollToInFlight ?? 0) + 1;
         let out;

@@ -399,3 +399,258 @@ test('observer reads wheel defaultPrevented after native dispatch macrotask even
   assert.ok(drained.wheel_outcomes[1].ids.includes(mainId));
   obs.dispose();
 });
+
+test('demoted page wheel listener still receives real mouseWheel during scroll_to and re-promotes immediately on mid-page preventDefault (case a) and timer-armed preventDefault (case c)', async () => {
+  const wheels = [];
+  const scrollTos = [];
+  let pageY = 0;
+  let wakes = 0;
+  let armedByTimer = false;
+  let pendingOutcomes = [];
+
+  const { mirror, stream, world, tab } = makeHarness({
+    globalListeners: [{ type: 'wheel', passive: false }],
+    docListeners: [],
+  });
+  mirror.service.streams.set('sub1', stream);
+  stream.scope = 'owner';
+  stream.generation = 1;
+  stream.policy = mirror.host.protection;
+  mirror.world = async () => world;
+  stream.lastPointer = { document_id: tab.document_id, x: 420, y: 310, scrollEpoch: 0 };
+  stream.lastScrollPos = [0, 0];
+  stream.sentScroll = [0, 0];
+  stream.pageScroll = '[0,0]';
+  stream.resetAt = 1;
+  stream.issued = 2;
+  mirror.wake = () => { wakes += 1; };
+
+  const origSend = world.connection.send;
+  world.connection.send = async (method, params, ...rest) => {
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseWheel') {
+      wheels.push(params);
+      // Case (a): mid-page section takes wheel once scrollY >= 600, or Case (c): timer arms preventDefault.
+      const prevented = pageY >= 600 || armedByTimer;
+      pendingOutcomes.push({ prevented, ids: ['n2'] });
+      return {};
+    }
+    return origSend(method, params, ...rest);
+  };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.drainWheelOutcomes()')) {
+      const out = pendingOutcomes;
+      pendingOutcomes = [];
+      return out;
+    }
+    if (expr.includes('.scrollPos(')) return [0, pageY];
+    if (expr.includes('.scrollTo(')) {
+      const m = /\.scrollTo\((.*)\)$/.exec(expr);
+      const req = JSON.parse(m[1]);
+      scrollTos.push(req);
+      pageY = req.y;
+      return [req.x, req.y];
+    }
+    return null;
+  };
+
+  // Discover page wheel listener and demote after 2 un-prevented turns.
+  await mirror.askWheel(stream, world);
+  assert.equal(mirror.effectivePageWheel(stream), true);
+  mirror.register(stream, {
+    resources: [],
+    ops: [],
+    wheel_outcomes: [{ prevented: false, ids: ['n2'] }, { prevented: false, ids: ['n2'] }],
+  });
+  await stream.wheelPending;
+  assert.equal(mirror.effectivePageWheel(stream), false, 'page listener demotes after 2 un-prevented ticks');
+
+  // Turns 3..5 via local scroll_to reach y = 600: page hears every wheel and scrollTo syncs position.
+  for (const y of [360, 480, 600]) {
+    const res = await mirror.resolveInput(stream, tab, { subscription_id: 'sub1', generation: 1, sequence: 2, document_id: 'D1', action: { kind: 'scroll_to', node_id: null, x: 0, y } }, 'owner');
+    await res.perform();
+  }
+  assert.equal(wheels.length, 3);
+  assert.equal(pageY, 600);
+  assert.equal(mirror.effectivePageWheel(stream), false);
+
+  // Turn 6 at y = 600: conditional listener calls preventDefault -> scrollTo skipped, page_wheel re-promoted immediately!
+  const beforeScrollTos = scrollTos.length;
+  const beforeWakes = wakes;
+  const res6 = await mirror.resolveInput(stream, tab, { subscription_id: 'sub1', generation: 1, sequence: 2, document_id: 'D1', action: { kind: 'scroll_to', node_id: null, x: 0, y: 720 } }, 'owner');
+  await res6.perform();
+  assert.equal(scrollTos.length, beforeScrollTos, 'prevented wheel must not force scrollTo past the barrier');
+  assert.equal(pageY, 600, 'Chrome stays at prevented barrier y=600');
+  assert.equal(mirror.effectivePageWheel(stream), true, 'first prevented turn re-promotes page_wheel immediately');
+  assert.equal(stream.ownScrolls.has(null), false, 'ownScrolls cleared so viewer reconciles back to prevented scroll');
+  assert.ok(wakes > beforeWakes, 're-promotion wakes stream immediately');
+});
+
+test('demoted wheel listener that only takes sideways turns or timer-armed state re-promotes on the first prevented turn (case c)', async () => {
+  // Part 1: timer-armed listener ignores 4 vertical turns (demotes), then timer flips and next scroll_to re-promotes immediately.
+  {
+    let pageY = 0;
+    let armedByTimer = false;
+    let pendingOutcomes = [];
+    const { mirror, stream, world, tab } = makeHarness({ globalListeners: [{ type: 'wheel', passive: false }], docListeners: [] });
+    mirror.service.streams.set('sub1', stream);
+    stream.scope = 'owner';
+    stream.generation = 1;
+    stream.policy = mirror.host.protection;
+    mirror.world = async () => world;
+    stream.lastPointer = { document_id: tab.document_id, x: 400, y: 300, scrollEpoch: 0 };
+    stream.lastScrollPos = [0, 0];
+    stream.sentScroll = [0, 0];
+    stream.pageScroll = '[0,0]';
+    stream.resetAt = 1;
+    stream.issued = 2;
+    mirror.wake = () => {};
+    const origSend = world.connection.send;
+    world.connection.send = async (method, params, ...rest) => {
+      if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseWheel') {
+        pendingOutcomes.push({ prevented: armedByTimer, ids: ['n2'] });
+        return {};
+      }
+      return origSend(method, params, ...rest);
+    };
+    mirror.evaluate = async (_w, expr) => {
+      if (expr.includes('.drainWheelOutcomes()')) { const out = pendingOutcomes; pendingOutcomes = []; return out; }
+      if (expr.includes('.scrollPos(')) return [0, pageY];
+      if (expr.includes('.scrollTo(')) { const req = JSON.parse(/\.scrollTo\((.*)\)$/.exec(expr)[1]); pageY = req.y; return [req.x, req.y]; }
+      return null;
+    };
+    await mirror.askWheel(stream, world);
+    mirror.register(stream, { resources: [], ops: [], wheel_outcomes: [{ prevented: false, ids: ['n2'] }, { prevented: false, ids: ['n2'] }] });
+    await stream.wheelPending;
+    assert.equal(mirror.effectivePageWheel(stream), false);
+    for (const y of [360, 480]) {
+      const res = await mirror.resolveInput(stream, tab, { subscription_id: 'sub1', generation: 1, sequence: 2, document_id: 'D1', action: { kind: 'scroll_to', node_id: null, x: 0, y } }, 'owner');
+      await res.perform();
+    }
+    assert.equal(pageY, 480);
+    armedByTimer = true;
+    const resArmed = await mirror.resolveInput(stream, tab, { subscription_id: 'sub1', generation: 1, sequence: 2, document_id: 'D1', action: { kind: 'scroll_to', node_id: null, x: 0, y: 600 } }, 'owner');
+    await resArmed.perform();
+    assert.equal(pageY, 480, 'timer-armed preventDefault keeps page at y=480');
+    assert.equal(mirror.effectivePageWheel(stream), true, 'timer-armed preventDefault re-promotes page_wheel immediately');
+  }
+  // Part 2: sideways-only carousel listener ignores 4 vertical turns (demotes), then prevents a horizontal wheel (either via forwarded scroll or horizontal scroll_to) and re-promotes immediately.
+  {
+    let pageX = 0, pageY = 0;
+    let pendingOutcomes = [];
+    const { mirror, stream, world, tab } = makeHarness({ globalListeners: [{ type: 'wheel', passive: false }], docListeners: [] });
+    mirror.service.streams.set('sub1', stream);
+    stream.scope = 'owner';
+    stream.generation = 1;
+    stream.policy = mirror.host.protection;
+    mirror.world = async () => world;
+    stream.lastPointer = { document_id: tab.document_id, x: 400, y: 300, scrollEpoch: 0 };
+    stream.lastScrollPos = [0, 0];
+    stream.sentScroll = [0, 0];
+    stream.pageScroll = '[0,0]';
+    stream.resetAt = 1;
+    stream.issued = 2;
+    mirror.wake = () => {};
+    const origSend = world.connection.send;
+    world.connection.send = async (method, params, ...rest) => {
+      if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseWheel') {
+        pendingOutcomes.push({ prevented: params.deltaX !== 0, ids: ['n2'] });
+        return {};
+      }
+      return origSend(method, params, ...rest);
+    };
+    mirror.evaluate = async (_w, expr) => {
+      if (expr.includes('.drainWheelOutcomes()')) { const out = pendingOutcomes; pendingOutcomes = []; return out; }
+      if (expr.includes('.scrollPos(')) return [pageX, pageY];
+      if (expr.includes('.scrollTo(')) { const req = JSON.parse(/\.scrollTo\((.*)\)$/.exec(expr)[1]); pageX = req.x; pageY = req.y; return [req.x, req.y]; }
+      return null;
+    };
+    await mirror.askWheel(stream, world);
+    mirror.register(stream, { resources: [], ops: [], wheel_outcomes: [{ prevented: false, ids: ['n2'] }, { prevented: false, ids: ['n2'] }] });
+    await stream.wheelPending;
+    assert.equal(mirror.effectivePageWheel(stream), false);
+    const resSideways = await mirror.resolveInput(stream, tab, { subscription_id: 'sub1', generation: 1, sequence: 2, document_id: 'D1', action: { kind: 'scroll_to', node_id: null, x: 120, y: 0 } }, 'owner');
+    await resSideways.perform();
+    assert.equal(pageX, 0, 'sideways carousel preventDefault stops horizontal scroll');
+    assert.equal(mirror.effectivePageWheel(stream), true, 'sideways preventDefault re-promotes page_wheel immediately');
+  }
+});
+
+test('demoted scrollable list listener traps scroll at its end and keeps outer page still while re-promoting chariox-wheel (case b)', async () => {
+  const wheels = [];
+  const scrollTos = [];
+  let listY = 0;
+  let outerY = 0;
+  let pendingOutcomes = [];
+
+  const { mirror, stream, world, tab } = makeHarness({
+    docListeners: [{ type: 'wheel', passive: false, backendNodeId: 100 }], // #list -> n5
+    resolveMap: new Map([[100, 'n5']]),
+  });
+  mirror.service.streams.set('sub1', stream);
+  stream.scope = 'owner';
+  stream.generation = 1;
+  stream.policy = mirror.host.protection;
+  mirror.world = async () => world;
+  stream.lastPointer = { document_id: tab.document_id, x: 200, y: 200, scrollEpoch: 0 };
+  stream.lastScrollPos = [0, 0];
+  stream.sentScroll = [0, 0];
+  stream.pageScroll = '[0,0]';
+  stream.resetAt = 1;
+  stream.issued = 2;
+  mirror.wake = () => {};
+
+  const origSend = world.connection.send;
+  world.connection.send = async (method, params, ...rest) => {
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseWheel') {
+      wheels.push(params);
+      // #list lets turns through while listY < 480, then calls preventDefault at its end (listY >= 480).
+      const prevented = listY >= 480 && params.deltaY > 0;
+      pendingOutcomes.push({ prevented, ids: ['n5', 'n2'] });
+      return {};
+    }
+    return origSend(method, params, ...rest);
+  };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.drainWheelOutcomes()')) {
+      const out = pendingOutcomes;
+      pendingOutcomes = [];
+      return out;
+    }
+    if (expr.includes('.scrollPos(')) return expr.includes('"n5"') ? [0, listY] : [0, outerY];
+    if (expr.includes('.scrollTo(')) {
+      const m = /\.scrollTo\((.*)\)$/.exec(expr);
+      const req = JSON.parse(m[1]);
+      scrollTos.push(req);
+      if (req.node_id === 'n5') listY = req.y;
+      else outerY = req.y;
+      return [req.x, req.y];
+    }
+    return null;
+  };
+
+  await mirror.askWheel(stream, world);
+  assert.deepEqual([...mirror.effectiveWheelNodes(stream)], ['n5']);
+  // Turns 1..2 inside #list (not at end) -> demotes n5.
+  mirror.register(stream, {
+    resources: [],
+    ops: [],
+    wheel_outcomes: [{ prevented: false, ids: ['n5', 'n2'] }, { prevented: false, ids: ['n5', 'n2'] }],
+  });
+  assert.deepEqual([...mirror.effectiveWheelNodes(stream)], [], 'n5 demotes after 2 un-prevented turns');
+
+  // Turns 3..4 scroll #list locally to its end (480).
+  for (const y of [360, 480]) {
+    const res = await mirror.resolveInput(stream, tab, { subscription_id: 'sub1', generation: 1, sequence: 2, document_id: 'D1', action: { kind: 'scroll_to', node_id: 'n5', x: 0, y } }, 'owner');
+    await res.perform();
+  }
+  assert.equal(listY, 480);
+  assert.equal(outerY, 0);
+
+  // Turn 5: pointer still over #list at bottom; viewer chains scroll to outer document (node_id: null, y: 120).
+  const resChain = await mirror.resolveInput(stream, tab, { subscription_id: 'sub1', generation: 1, sequence: 2, document_id: 'D1', action: { kind: 'scroll_to', node_id: null, x: 0, y: 120 } }, 'owner');
+  await resChain.perform();
+  assert.equal(outerY, 0, 'outer page must stay still when #list prevents wheel at its end');
+  assert.deepEqual([...mirror.effectiveWheelNodes(stream)], ['n5'], 'n5 must re-promote chariox-wheel="1" immediately');
+  assert.equal(wheels.at(-1).x, 200, 'shadow mouseWheel must aim at lastPointer over #list');
+  assert.equal(wheels.at(-1).y, 200);
+});
