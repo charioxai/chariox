@@ -357,3 +357,100 @@ test("Row 3231: filtering fetch/XHR/beacon/script from loadedCount never loses a
     await rm(apps, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("Row 3231: translating an SVG ancestor of an offscreen <image> into view invalidates nearImages and delivers the image", async () => {
+  const root = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "mirror2-r3231-svgimg-"));
+  const apps = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "mirror2-r3231-svgimg-apps-"));
+
+  const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+    body { margin: 0; }
+    svg { display: block; width: 1200px; height: 600px; overflow: visible; }
+  </style></head><body>
+    <svg viewBox="0 0 1200 600" width="1200" height="600">
+      <g id="deco" transform="rotate(0 50 50)"><path d="M10 10 L90 90" stroke="#00684a" stroke-width="4"/></g>
+      <g id="carrier" transform="translate(2400, 0)">
+        <image id="svg-pic" href="/offscreen-svg.png" x="0" y="0" width="120" height="80"/>
+      </g>
+    </svg>
+  </body></html>`;
+
+  const server = createServer((req, res) => {
+    if (req.url === "/") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(html);
+      return;
+    }
+    if (req.url === "/offscreen-svg.png") {
+      res.writeHead(200, { "content-type": "image/png", "cache-control": "public, max-age=60" });
+      res.end(PNG_1X1);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+
+  const host = new KernelBrowserHost(root, {
+    appStorageRoot: apps,
+    chromium: new HostChromium(root, { appStorageRoot: apps, environment: process.env }),
+  });
+  if (process.platform === "linux") {
+    host.chromium.scale = 1;
+    host.viewport = () => hostViewport(false);
+  }
+
+  try {
+    const opened = await host.request({ op: "open", url: `${origin}/` });
+    const { subscription_id } = await host.request({
+      op: "mirror_subscribe", tab_id: opened.tab_id, generation: opened.generation,
+      device_scale_factor: 1, wire: 2, viewport_width: 1280, viewport_height: 700,
+    });
+    const stream = host.mirror.streams.get(subscription_id);
+
+    let seq = 0, ctx = Buffer.alloc(0);
+    const next = async (wait_ms = 400) => {
+      const raw = await host.request({
+        op: "mirror_next", subscription_id, generation: opened.generation,
+        after_sequence: seq, drift_nodes: [], wait_ms,
+      });
+      seq = raw.sequence;
+      if (raw.reset) ctx = Buffer.alloc(0);
+      let pkt = raw;
+      if (raw.encoding === "deflate") {
+        ctx = Buffer.concat([ctx, Buffer.from(raw.packet_base64, "base64")]);
+        const out = inflateRawSync(ctx, { finishFlush: zlib.Z_SYNC_FLUSH });
+        pkt = { ...raw, ...JSON.parse(out.subarray(out.length - raw.packet_bytes).toString("utf8")) };
+      }
+      return pkt;
+    };
+
+    // Wait for initial snapshot + idle nearStamp cache while <image> sits >800px offscreen (x=2400).
+    await next(500);
+    for (let i = 0; i < 3; i++) await next(250);
+    const svgPic = [...stream.resources.values()].find(r => r.url.includes("offscreen-svg.png"));
+    assert.ok(svgPic, "SVG <image> resource must be registered in stream.resources");
+    assert.equal(svgPic.sent, false, "offscreen SVG <image> at x=2400 should not be materialized yet");
+    assert.ok(stream.nearStamp, "nearStamp should be cached while <image> is offscreen");
+
+    // Translate the ancestor <g id="carrier"> into view by changing ONLY its transform attribute.
+    const { connection, sessionId } = await host.browser.resolvePageTarget(host.tabs.get(opened.tab_id).target_id);
+    await connection.send("Runtime.evaluate", {
+      expression: `document.getElementById("carrier").setAttribute("transform", "translate(40, 40)")`,
+    }, sessionId);
+
+    let delivered = false;
+    const deadline = Date.now() + 3000;
+    while (!delivered && Date.now() < deadline) {
+      const p = await next(250);
+      if ((p.resources ?? []).some(r => r.key === svgPic.key)) delivered = true;
+    }
+    assert.equal(delivered, true, "SVG <image> translated into view by ancestor <g transform> must be delivered");
+  } finally {
+    await host.stop().catch(() => {});
+    if (host.chromium.browserUser) await rm(host.chromium.browserUser.root, { recursive: true, force: true }).catch(() => {});
+    await new Promise(resolve => server.close(resolve));
+    await rm(root, { recursive: true, force: true }).catch(() => {});
+    await rm(apps, { recursive: true, force: true }).catch(() => {});
+  }
+});

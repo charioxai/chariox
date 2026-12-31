@@ -53,15 +53,65 @@ const NON_GLYPH_ATTRS = new Set([
 const NON_IMAGE_LAYOUT_ATTRS = new Set([
   'aria-valuenow', 'aria-valuetext', 'aria-valuemin', 'aria-valuemax', 'aria-activedescendant',
   'chariox-density', 'chariox-intrinsic', 'chariox-wheel', 'chariox-password',
-  'transform', 'opacity', 'fill', 'stroke', 'stroke-dashoffset', 'stroke-dasharray', 'stroke-width',
+  'opacity', 'fill', 'stroke', 'stroke-dashoffset', 'stroke-dasharray', 'stroke-width',
 ]);
-export function packetMayAffectImageLayout(packet) {
+const TRANSFORM_IMAGE_TAGS = new Set(['image', 'feimage', 'img', 'foreignobject', 'use']);
+const recordMayCarryTransformImage = record => {
+  if (!record || record.kind === 'text') return false;
+  if (typeof record.tag === 'string' && TRANSFORM_IMAGE_TAGS.has(record.tag.toLowerCase())) return true;
+  if (record.attrs && typeof record.attrs === 'object') {
+    for (const val of Object.values(record.attrs)) {
+      if (typeof val === 'string' && (val.includes('chariox-res:') || val.includes('url(#'))) return true;
+    }
+  }
+  return false;
+};
+export function noteImageTransformTree(stream, reset, nodes, ops) {
+  if (!stream) return;
+  if (reset || !stream.nodeParents) stream.nodeParents = new Map();
+  if (reset || !stream.imageTransformTargets) stream.imageTransformTargets = new Set();
+  const parents = stream.nodeParents, targets = stream.imageTransformTargets;
+  const toMark = [];
+  const visit = (list, fallbackParent) => {
+    if (!Array.isArray(list)) return;
+    for (const record of list) {
+      if (!record?.id) continue;
+      const parent = record.parent ?? fallbackParent ?? null;
+      if (parent !== null) parents.set(record.id, parent);
+      if (recordMayCarryTransformImage(record) || targets.has(record.id)) toMark.push(record.id);
+    }
+  };
+  visit(nodes, null);
+  for (const op of ops ?? []) {
+    if (!op) continue;
+    if (op.op === 'children') {
+      visit(op.nodes, op.id);
+      for (const cid of op.children ?? []) {
+        if (typeof cid !== 'string') continue;
+        parents.set(cid, op.id);
+        if (targets.has(cid)) toMark.push(cid);
+      }
+    } else if (op.op === 'attr' && op.id && typeof op.value === 'string' && (op.value.includes('chariox-res:') || op.value.includes('url(#'))) {
+      toMark.push(op.id);
+    }
+  }
+  for (const id of toMark) {
+    targets.add(id);
+    for (let cur = parents.get(id), depth = 0; cur && depth < 512 && !targets.has(cur); depth++, cur = parents.get(cur)) {
+      targets.add(cur);
+    }
+  }
+}
+export function packetMayAffectImageLayout(packet, imageTransformTargets = null) {
   if (!packet) return true;
   if (packet.reset || (packet.nodes?.length ?? 0) > 0 || (packet.resources?.length ?? 0) > 0) return true;
   for (const op of packet.ops ?? []) {
     if (!op) continue;
     if (op.op === 'fonts' || op.op === 'gutter' || op.op === 'fragment') continue;
-    if (op.op === 'attr' && NON_IMAGE_LAYOUT_ATTRS.has(op.name)) continue;
+    if (op.op === 'attr') {
+      if (NON_IMAGE_LAYOUT_ATTRS.has(op.name)) continue;
+      if (op.name === 'transform' && imageTransformTargets && !imageTransformTargets.has(op.id)) continue;
+    }
     return true;
   }
   return false;
@@ -2190,6 +2240,7 @@ export class Mirror2 {
     }
     this.regions.record(stream, packet);
     if (!reset && attrChangedIds.length) this.regions?.noteAttrNodes?.(stream, attrChangedIds, sequence);
+    if (!fallback) noteImageTransformTree(stream, reset, reset ? packet.nodes : null, packet.ops);
     if (reset) stream.sheetRefs = new Set(stream.knownSheets ?? []);
     dedupeMirrorSheets(packet, stream.sheetRefs ??= new Set());
     if (packet.nodes) packet.nodes = encodeMirrorRecords(packet.nodes, null);
@@ -2200,7 +2251,7 @@ export class Mirror2 {
     // The sequence is spent from here on: until the encoded packet is kept for a resend, a failure leaves the viewer a gap.
     stream.handed = true;
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
-    if (reset || packetMayAffectImageLayout(packet)) stream.imageLayoutSeq = sequence;
+    if (reset || packetMayAffectImageLayout(packet, stream.imageTransformTargets)) stream.imageLayoutSeq = sequence;
     // Row 1870: which copy of the page the viewer saw at which sequence, and what changed in it since.
     if (reset && stream.snapshotCopy !== undefined) stream.copies = [...(stream.copies ?? []), { sequence, copy: stream.snapshotCopy, introduced: stream.introduced, identity: stream.identity, lists: stream.lists }].slice(-3);
     if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); }

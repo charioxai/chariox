@@ -8,7 +8,7 @@ import { sanitizeMirrorCss } from './kernel-browser-mirror2-observer.mjs';
 import { BrowserResponseBodies } from './browser-controller-response-bodies.mjs';
 import { inflateRawSync, constants as zlib } from 'node:zlib';
 import { createHash } from 'node:crypto';
-import { Mirror2, ParsedSheets, sheetDigest, cssRules, prunedCss, BUSY_RENDERER_MS, KERNEL_CONTROLLER_DEADLINE_MS, mirrorResourceType, transcodableImageType, encodeMirrorRecords, dedupeMirrorSheets, opsMayNeedFontGlyphs, packetMayAffectImageLayout, regionArea, regionOverBudget, cssImports, svgTargetPinned } from './kernel-browser-mirror2.mjs';
+import { Mirror2, ParsedSheets, sheetDigest, cssRules, prunedCss, BUSY_RENDERER_MS, KERNEL_CONTROLLER_DEADLINE_MS, mirrorResourceType, transcodableImageType, encodeMirrorRecords, dedupeMirrorSheets, noteImageTransformTree, opsMayNeedFontGlyphs, packetMayAffectImageLayout, regionArea, regionOverBudget, cssImports, svgTargetPinned } from './kernel-browser-mirror2.mjs';
 const pageSize=()=>({width:1280,height:800});
 
 const keys = () => { const seen = []; return { seen, resource: (url, base, kind) => { const href = new URL(url, base).href; if (!/^(https?|data):/.test(href)) return null; seen.push([href, kind]); return `r${seen.length}`; } }; };
@@ -10289,7 +10289,18 @@ test('Row 3231: SVG geometry/presentation and ASCII CSS-variable styles do not m
   assert.equal(opsMayNeedFontGlyphs([{ op: 'attr', id: 'n8', name: 'style', value: 'content: "\\e900"' }]), true);
   assert.equal(opsMayNeedFontGlyphs([{ op: 'attr', id: 'n9', name: 'style', value: '--label: "你好"' }]), true);
 
-  assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n5', name: 'transform', value: 'rotate(12.5 100 100)' }] }), false);
+  const tree = {};
+  noteImageTransformTree(tree, true, [
+    { id: 'n1', parent: null, kind: 'element', tag: 'svg' },
+    { id: 'n5', parent: 'n1', kind: 'element', tag: 'g' },
+    { id: 'n6', parent: 'n5', kind: 'element', tag: 'path' },
+    { id: 'n10', parent: 'n1', kind: 'element', tag: 'g' },
+    { id: 'n11', parent: 'n10', kind: 'element', tag: 'image', attrs: { href: 'chariox-res:img1' } },
+  ], []);
+  assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n5', name: 'transform', value: 'rotate(12.5 100 100)' }] }, tree.imageTransformTargets), false);
+  assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n10', name: 'transform', value: 'translate(40, 40)' }] }, tree.imageTransformTargets), true);
+  assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n11', name: 'transform', value: 'translate(40, 40)' }] }, tree.imageTransformTargets), true);
+  assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n5', name: 'transform', value: 'rotate(12.5 100 100)' }] }), true);
   assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n5', name: 'opacity', value: '0.5' }] }), false);
   assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n5', name: 'class', value: 'visible' }] }), true);
   assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n5', name: 'style', value: 'display:block' }] }), true);
