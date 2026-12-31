@@ -157,6 +157,11 @@ fn mirror_reply(input: bool, result: Value) -> Value {
         {
             reply["mirror_focused"] = focused.clone();
         }
+        // Row 3177 Part B (protocol 1153): kernel-measured scroll_to evaluation time lets far
+        // viewers compare eval latency against network RTT without slowing high-RTT links.
+        if let Some(eval_ms) = result.get("eval_ms").and_then(Value::as_u64) {
+            reply["eval_ms"] = json!(eval_ms);
+        }
         reply
     } else {
         result
@@ -187,6 +192,16 @@ mod tests {
         }
         let malformed = json!({"tabs":[],"mirror_focused":{"url":"https://example.com/"}});
         assert_eq!(mirror_reply(true, malformed), json!({"accepted": true}));
+        assert_eq!(
+            mirror_reply(true, json!({"accepted": true, "eval_ms": 14})),
+            json!({"accepted": true, "eval_ms": 14})
+        );
+        for bad_eval in [json!(-1), json!("14"), json!(1.5), json!(true), json!({})] {
+            assert_eq!(
+                mirror_reply(true, json!({"accepted": true, "eval_ms": bad_eval})),
+                json!({"accepted": true})
+            );
+        }
         let packet = json!({"wire":2,"sequence":4,"encoding":"deflate","packet_bytes":900,"packet_base64":"AAAA"});
         assert_eq!(mirror_reply(false, packet.clone()), packet);
     }

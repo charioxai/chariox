@@ -4397,6 +4397,12 @@ export class KernelBrowserHost {
         if (selection && this.pendingActive === selection) this.pendingActive = null;
         const actionKind = command.input.action?.kind;
         const mirrorExtra = hasMirrorFocused ? { mirror_focused: mirrorFocused } : {};
+        if (actionKind === 'scroll_to' && !hasMirrorFocused) {
+          // Row 3177 Part B (protocol 1153): scroll_to already finished evaluating in Chrome; return a slim
+          // ack (with kernel eval_ms for far-viewer RTT vs eval pacing) without tabState(), while still
+          // recording observedDocuments for this tab and scope.
+          return this.observe({ accepted: true, eval_ms: Math.max(0, Math.round(timestamp() - at)) }, tab, scope);
+        }
         if (['key', 'text', 'composition', 'set', 'scroll', 'scroll_to', 'selection', 'move', 'leave', 'focus', 'blur'].includes(actionKind)) {
           return this.observe(hasMirrorFocused ? { ...this.tabState(), ...mirrorExtra } : this.tabState(), null, scope);
         }

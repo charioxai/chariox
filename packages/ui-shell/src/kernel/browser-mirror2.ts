@@ -463,6 +463,10 @@ export class BrowserMirror2Renderer {
   private inputReplies = new Set<Promise<void>>() // at most two written, unacknowledged inputs
   // B3: hover moves are not inputs a click, a key or the kernel's focus waits for: one unanswered move at a time, its own set.
   private moveReplies = new Set<Promise<void>>()
+  // Row 3177 Part B: at most one scroll_to in flight when kernel page eval dominates RTT (zero timer);
+  // default false so first flicks and older kernels without eval_ms keep main's depth 2 on high-RTT links.
+  private scrollReplyPromises = new Set<Promise<void>>()
+  private scrollEvalSlow = false
   private queueWake: (() => void) | undefined
   private leaveTimer: ReturnType<typeof setTimeout> | undefined
   private moveTimer: ReturnType<typeof setTimeout> | undefined
@@ -1427,6 +1431,15 @@ export class BrowserMirror2Renderer {
         const move = this.queue[0] !== undefined && pointerOnly(this.queue[0].action)
         // B3: a move waits for the previous move's reply only while nothing follows it; an input queued behind it sends it at once.
         if (move && this.moveReplies.size && this.queue.length === 1) { await Promise.race([...this.moveReplies, new Promise<void>(resolve => { this.queueWake = resolve })]); this.queueWake = undefined; continue }
+        const scroll = this.queue[0]?.action.kind === 'scroll_to'
+        // Row 3177 Part B: keep at most one scroll_to in flight when kernel eval dominates RTT and
+        // no non-scroll input (click/key/hover) is waiting behind it. On a far viewer with a fast page
+        // (netRtt > eval_ms), keep depth 2 so far viewers match baseline cadence.
+        if (scroll && this.scrollEvalSlow && this.scrollReplyPromises.size > 0 && this.queue.every(entry => entry.action.kind === 'scroll_to')) {
+          await Promise.race([...this.scrollReplyPromises, new Promise<void>(resolve => { this.queueWake = resolve })])
+          this.queueWake = undefined
+          continue
+        }
         if (!move && this.inputReplies.size >= 2) await Promise.race(this.inputReplies)
         const head = this.queue[0]
         // An edit without a target goes to whatever the kernel has focused, so it waits for the outcome of the click, focus
@@ -1450,9 +1463,26 @@ export class BrowserMirror2Renderer {
         // encryption/admission. The kernel has ordered this viewer's input since
         // protocol516 (v2 requires517). Legacy transports release only on reply.
         let echoFailed = false
+        const scrollSentAt = next.action.kind === 'scroll_to' ? performance.now() : 0
         const replied:Promise<void> = Promise.resolve().then(() => {
           if (!this.disposed) return this.deliver(next, written)
-        }).then(reply => { if (!this.disposed && next.resetSerial === this.resetSerial) { this.holdFocus(next.action, before, this.focusBoundary !== boundary || this.queue.some(later => FOCUS_STEPS.includes(later.action.kind)) ? undefined : reply); if (next.action.kind === 'selection' && this.selectionHold?.key === JSON.stringify(next.action) && this.selectionHold.epoch === next.epoch.sequence && next.epoch.document_id === this.documentId) this.selectionHold.until = this.sequence + CREDIT_WINDOW; next.onReply?.(reply) } })
+        }).then(reply => {
+          if (!this.disposed && next.resetSerial === this.resetSerial) {
+            if (next.action.kind === 'scroll_to') {
+              const replyMs = Math.max(0, performance.now() - scrollSentAt)
+              const rawEval = (reply as { eval_ms?: unknown } | undefined)?.eval_ms
+              if (typeof rawEval === 'number' && Number.isFinite(rawEval) && rawEval >= 0) {
+                const netRttMs = Math.max(0, replyMs - rawEval)
+                this.scrollEvalSlow = rawEval >= netRttMs
+              } else {
+                this.scrollEvalSlow = false
+              }
+            }
+            this.holdFocus(next.action, before, this.focusBoundary !== boundary || this.queue.some(later => FOCUS_STEPS.includes(later.action.kind)) ? undefined : reply)
+            if (next.action.kind === 'selection' && this.selectionHold?.key === JSON.stringify(next.action) && this.selectionHold.epoch === next.epoch.sequence && next.epoch.document_id === this.documentId) this.selectionHold.until = this.sequence + CREDIT_WINDOW
+            next.onReply?.(reply)
+          }
+        })
           .catch(error => { echoFailed = true; if (next.resetSerial === this.resetSerial && next.action.kind === 'selection' && this.selectionHold?.key === JSON.stringify(next.action) && this.selectionHold.epoch === next.epoch.sequence && next.epoch.document_id === this.documentId) { this.selectionFailure = true; this.selectionHold = null; this.selectionSent = '' } if (boundary) { boundary.refusedThrough = this.enqueued; boundary.error = error } if (!this.disposed) this.frame.dataset.mirrorRefusals = String(Number(this.frame.dataset.mirrorRefusals ?? 0) + 1) })
           .finally(() => {
             if (next.localEchoId && this.localEcho?.id === next.localEchoId) {
@@ -1503,7 +1533,7 @@ export class BrowserMirror2Renderer {
               if (echoFailed) this.refusePickedHold(next.action.node_id)
               else this.settlePickedHold(next.action.node_id)
             }
-            this.inputReplies.delete(replied); this.moveReplies.delete(replied); this.focusOutcomes.delete(replied); this.rootScrollReplies.delete(next)
+            this.inputReplies.delete(replied); this.moveReplies.delete(replied); this.scrollReplyPromises.delete(replied); this.focusOutcomes.delete(replied); this.rootScrollReplies.delete(next)
             const scrollDone = this.scrollReplies.delete(next)
             if (next.action.kind === 'scroll_to') {
               const target = next.action.node_id === null ? this.doc : this.dom.get(next.action.node_id)
@@ -1527,7 +1557,7 @@ export class BrowserMirror2Renderer {
             if (!move) this.pendingInputs = Math.max(0, this.pendingInputs - 1)
             written(); this.settleFocus(); this.progressed(); if (scrollDone && !this.scrollSyncPending()) this.regionSlots?.scrollSynced?.()
           })
-        ;(move ? this.moveReplies : this.inputReplies).add(replied); this.progressed()
+        ;(move ? this.moveReplies : this.inputReplies).add(replied); if (next.action.kind === 'scroll_to') this.scrollReplyPromises.add(replied); this.progressed()
         if (boundary) this.focusOutcomes.set(replied, boundary)
         await (next.action.kind === 'drag' ? replied : sent)
       }
@@ -4323,6 +4353,7 @@ export class BrowserMirror2Renderer {
   }
   private reset(packet: Mirror2Packet, scrolls: Array<[Element, number, number]>): void {
     const doc = this.doc!
+    this.scrollEvalSlow = false
     this.composingId = null
     this.releaseMirrorPhoneKeyboard(true)
     this.clearLocalEcho(false)
@@ -4616,6 +4647,7 @@ export class BrowserMirror2Renderer {
    * has no outcome yet: `awaiting` carries it, so the edits handed over behind it follow its outcome (they are never aimed). */
   holdPendingTyping(hold: (action: Extract<Mirror2Action,{kind:'text'|'key'|'selection'|'click'|'focus'|'blur'}>, page: string, pin?: Pin, at?: PagePoint) => void, awaiting?: (outcome: Promise<void>) => void): void {
     const queued = this.queue; this.queue = []
+    this.queueWake?.()
     this.pendingInputs -= queued.filter(item => !pointerOnly(item.action)).length; this.progressed()
     const outstanding = [...this.focusOutcomes], latest = outstanding.at(-1)?.[1]
     if (latest) {
@@ -4678,6 +4710,7 @@ export class BrowserMirror2Renderer {
     const pressed = options?.preserveFrame ? this.pressedAt : undefined
     this.releaseMirrorPhoneKeyboard(true)
     if(options?.preserveFrame&&options.holdTyping)this.holdPendingTyping(options.holdTyping)
+    this.scrollEvalSlow = false
     this.composingId = null
     this.clearLocalEcho(false)
     this.scrollCooldownSuppressed = false
@@ -4693,7 +4726,7 @@ export class BrowserMirror2Renderer {
     this.clearAllCheckedHolds()
     this.cancelPendingMove(); if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
     this.previewUrl = undefined
-    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.pointerReported = false; this.disposed = true; clearTimeout(this.placeTimer); this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.pressedAt = pressed; this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
+    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.pointerReported = false; this.disposed = true; this.queueWake?.(); clearTimeout(this.placeTimer); this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.pressedAt = pressed; this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
     const owner = this.container.ownerDocument
     owner.removeEventListener('keydown', this.holdKeys, true)
     owner.removeEventListener('pointerdown', this.arrestWheelOnThumb, true)

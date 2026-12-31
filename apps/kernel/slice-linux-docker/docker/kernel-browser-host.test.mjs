@@ -11913,3 +11913,102 @@ test("Row 3011: deferred tab with saved form draft stays unattached until visibl
   }
 }));
 
+test("Row 3177 Part B: scroll_to returns slim {accepted:true} only after eval, keeps errors, and preserves observedDocuments across navigation", () => using(async ({ host, pages }) => {
+  const opened = await host.request({ op: "open", url: "https://example.com/doc1", observed_by: "viewer-1" });
+  const tab = host.tabs.get(opened.tab_id);
+  host.activeTarget = tab.target_id;
+  host.tabGroups = { cachedActive: () => tab.target_id };
+  let evalDone = false;
+  let releaseEval;
+  let failEval = false;
+  host.mirror.resolveInput = async () => ({
+    fenced: true,
+    visible: true,
+    resumeFocus: false,
+    perform: async () => {
+      if (failEval) throw new Error("MP-11: changed mirror input target");
+      await new Promise(resolve => { releaseEval = resolve; });
+      evalDone = true;
+    },
+  });
+
+  // 1. Slow scroll_to must NOT ack on arrival; only after Chrome eval finishes, returning slim { accepted: true }.
+  const pending = host.request({
+    op: "input",
+    tab_id: tab.tab_id,
+    generation: host.generation,
+    document_id: tab.document_id,
+    observed_by: "viewer-1",
+    input: { kind: "mirror", subscription_id: "m1", sequence: 1, action: { kind: "scroll_to", node_id: null, x: 0, y: 320 } },
+  });
+  let settled = false;
+  void pending.then(() => { settled = true; }, () => { settled = true; });
+  for (let i = 0; i < 10 && !releaseEval; i++) await new Promise(r => setTimeout(r, 5));
+  assert.ok(releaseEval, "scroll_to reached perform()");
+  assert.equal(settled, false, "slim ack must not resolve before scroll eval completes");
+  assert.equal(evalDone, false);
+
+  releaseEval();
+  const reply = await pending;
+  assert.equal(evalDone, true);
+  assert.equal(reply.accepted, true, "active front scroll_to returns slim accepted:true without tabState");
+  assert.ok(Number.isInteger(reply.eval_ms) && reply.eval_ms >= 0, "slim scroll_to ack carries non-negative integer eval_ms");
+  assert.deepEqual(Object.keys(reply).sort(), ["accepted", "eval_ms"], "slim scroll_to ack carries only accepted and eval_ms");
+  assert.equal(host.observedDocuments.get("viewer-1")?.get(tab.tab_id), tab.document_id, "observedDocuments updated for tab");
+
+  // 2. Refused scroll_to still throws an error, never { accepted: true }.
+  failEval = true;
+  await assert.rejects(
+    host.request({
+      op: "input",
+      tab_id: tab.tab_id,
+      generation: host.generation,
+      document_id: tab.document_id,
+      observed_by: "viewer-1",
+      input: { kind: "mirror", subscription_id: "m1", sequence: 1, action: { kind: "scroll_to", node_id: null, x: 0, y: 400 } },
+    }),
+    /changed mirror input target/,
+  );
+
+  // 3. After scrolling on doc-1, page navigates to doc-2 -> inputs without document_id behave identically to today.
+  const oldDoc = tab.document_id;
+  const nextDoc = `${oldDoc}-next`;
+  pages.set(tab.target_id, { ...pages.get(tab.target_id), url: "https://example.com/doc2", document_id: nextDoc });
+  tab.document_id = nextDoc;
+  assert.equal(host.observedDocuments.get("viewer-1")?.get(tab.tab_id), oldDoc);
+
+  // Non-history input without document_id is still refused as stale_reference.
+  await assert.rejects(
+    host.request({
+      op: "input",
+      tab_id: tab.tab_id,
+      generation: host.generation,
+      observed_by: "viewer-1",
+      input: { kind: "key", key: "Enter" },
+    }),
+    err => err?.code === "user_domain_stale_reference",
+  );
+
+  // Agent input without document_id is still refused as stale_reference.
+  await assert.rejects(
+    host.request({
+      op: "input",
+      tab_id: tab.tab_id,
+      generation: host.generation,
+      observed_by: "viewer-1",
+      _agent_input: true,
+      input: { kind: "key", key: "BrowserBack" },
+    }),
+    err => err?.code === "user_domain_stale_reference",
+  );
+
+  // Human toolbar BrowserBack without document_id still targets live doc-2.
+  const backReply = await host.request({
+    op: "input",
+    tab_id: tab.tab_id,
+    generation: host.generation,
+    observed_by: "viewer-1",
+    input: { kind: "key", key: "BrowserBack" },
+  });
+  assert.equal(backReply.generation, host.generation, "human toolbar BrowserBack without document_id still works on new document");
+}));

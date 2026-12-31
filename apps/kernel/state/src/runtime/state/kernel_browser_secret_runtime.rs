@@ -287,6 +287,10 @@ impl KernelRuntimeState {
             return Ok(result);
         }
         if browser_state {
+            // Row 3177 Part B (protocol 1153): slim scroll_to ack carries no browser state or strings to scrub.
+            if is_slim_scroll_ack(&result) {
+                return Ok(result);
+            }
             return protection.scrub_kernel_browser_state(&scope, result);
         }
         scrub_browser_result(
@@ -1532,4 +1536,29 @@ mod tests {
             "snapshot scrubbing must preserve the host-owned tab_id"
         );
     }
+
+    #[test]
+    fn row_3177_part_b_slim_scroll_ack_skips_state_scrub_only_for_exact_ack() {
+        assert!(is_slim_scroll_ack(&json!({"accepted": true})));
+        assert!(is_slim_scroll_ack(
+            &json!({"accepted": true, "eval_ms": 12})
+        ));
+        assert!(!is_slim_scroll_ack(
+            &json!({"accepted": true, "eval_ms": -1})
+        ));
+        assert!(!is_slim_scroll_ack(
+            &json!({"accepted": true, "eval_ms": "12"})
+        ));
+        assert!(!is_slim_scroll_ack(&json!({"accepted": false})));
+        assert!(!is_slim_scroll_ack(&json!({"accepted": true, "tabs": []})));
+        assert!(!is_slim_scroll_ack(&json!({"generation": 1, "tabs": []})));
+    }
+}
+
+fn is_slim_scroll_ack(result: &Value) -> bool {
+    result.get("accepted").and_then(Value::as_bool) == Some(true)
+        && result.as_object().is_some_and(|map| {
+            map.len() == 1
+                || (map.len() == 2 && map.get("eval_ms").and_then(Value::as_u64).is_some())
+        })
 }
