@@ -181,8 +181,11 @@ test('row 1448 a second click before the switch does not forget the picture that
 // while preserving live captures for a second video viewer, an agent screenshot, a newcomer's first picture,
 // and a mid-scroll switch to video.
 function mirrorRig(displays = []) {
-  const connection = { isOpen: () => true, send: async () => ({}) };
   const tab = { tab_id: 't', target_id: 'tgt-1', document_id: 'd', url: 'https://example.test/' };
+  const connection = {
+    isOpen: () => true,
+    send: async method => method === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'f1', loaderId: 'd', url: tab.url } } } : {},
+  };
   const world = { connection, sessionId: 's1', ref: 'm', frame: { id: 'f1', loaderId: 'd', url: tab.url }, patience: 1000 };
   const host = {
     generation: 1,
@@ -204,7 +207,6 @@ function mirrorRig(displays = []) {
     ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), resources: new Map(),
     header: { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
     pageScroll: '[0,0]', sentScroll: [0, 0], layoutKey: '1280x800#1',
-    seenTabScrollInputs: 0,
   };
   const service = { host, streams: new Map([['m1', stream]]), require: () => stream };
   const mirror = new Mirror2(service);
@@ -228,9 +230,19 @@ function mirrorRig(displays = []) {
       const plan = await mirror.resolveInput(stream, tab, { subscription_id: 'm1', sequence: stream.issued, action: { kind: 'scroll_to', node_id: null, x: 0, y } }, 'viewer-1');
       if (plan.perform) await plan.perform();
     },
-    drainPacket: async (ops = [{ op: 'attr', id: 'n1', name: 'class', value: 'sticky' }]) => {
+    wheelScroll: async (dy = 120) => {
+      const plan = await mirror.resolveInput(stream, tab, { subscription_id: 'm1', sequence: stream.issued, action: { kind: 'scroll', node_id: 'n1', delta_x: 0, delta_y: dy } }, 'viewer-1');
+      assert.equal(stream.scrollToInFlight ?? 0, 0, 'native wheel scroll path keeps scrollToInFlight at 0');
+      if (plan.perform) await plan.perform();
+    },
+    keyInput: async (key = 'Escape') => {
+      const plan = await mirror.resolveInput(stream, tab, { subscription_id: 'm1', sequence: stream.issued, action: { kind: 'key', key } }, 'viewer-1');
+      if (plan.perform) await plan.perform();
+    },
+    drainPacket: async (ops = [{ op: 'attr', id: 'n1', name: 'class', value: 'sticky' }], { scrollY = nextScrollY, waitMs = 0 } = {}) => {
+      nextScrollY = scrollY;
       nextOps = ops;
-      return mirror.packet(stream, { subscription_id: 'm1', generation: 1, after_sequence: stream.issued, wait_ms: 0 }, 'viewer-1', undefined, Date.now() + 100);
+      return mirror.packet(stream, { subscription_id: 'm1', generation: 1, after_sequence: stream.issued, wait_ms: waitMs }, 'viewer-1', undefined, Date.now() + waitMs);
     },
   };
 }
@@ -246,22 +258,36 @@ test('row 3238 active Mirror2 scrolling stops parked standby captures without a 
   const encodesBefore = parked.keys.length;
 
   const m = mirrorRig([parked.stream]);
-  // Simulate 5 seconds of active scrolling with DOM/scroll deltas on every step: ZERO standby captures.
+  // Simulate 5 seconds of active scrolling with MULTIPLE scroll-caused packets per input
+  // (smooth scrolling, sticky elements, lazy content), including the native wheel path where
+  // scrollToInFlight is zero, advancing display credit past the 150 ms standby delay before the next input.
   for (let step = 1; step <= 25; step++) {
-    await m.scrollTo(step * 120);
-    await m.drainPacket([{ op: 'attr', id: 'n1', name: 'class', value: `s${step}` }]);
-    parked.after(200);
-    assert.equal(await parked.credit(), null, `no standby capture on scroll step ${step}`);
+    if (step % 2 === 1) await m.wheelScroll(120);
+    else await m.scrollTo(step * 120);
+    // Packet 1: initial scroll/sticky update
+    await m.drainPacket([{ op: 'attr', id: 'n1', name: 'class', value: `sticky-${step}` }], { scrollY: step * 120 });
+    parked.after(20);
+    assert.equal(await parked.credit(), null, `no standby on first drain of step ${step}`);
+    // Packet 2: follow-up lazy-content / DOM mutation caused by the same scroll (no new scroll coordinate)
+    await m.drainPacket([{ op: 'attr', id: 'n1', name: 'class', value: `lazy-${step}` }], { scrollY: step * 120 });
+    // Packet 3: third follow-up mutation from the same scroll, then advance past 150 ms STANDBY_DELAY_MS
+    await m.drainPacket([{ op: 'attr', id: 'n1', name: 'class', value: `settled-${step}` }], { scrollY: step * 120 });
+    parked.after(180);
+    assert.equal(await parked.credit(), null, `no standby capture after multiple drains and 180 ms delay on step ${step}`);
   }
   assert.equal(parked.log.filter(x => x === 'run').length, runsBefore, 'source stayed paused during entire scroll');
   assert.equal(parked.keys.length, encodesBefore, 'zero H.264 encodes during active scroll');
 
-  // Also test deferStandby() cancels a queued (not yet open) standby without breaking the chain,
-  // and if an un-armed standby already has 1 picture in flight, lets that 1 finish cleanly with no 2nd encode.
-  await m.drainPacket([{ op: 'text', id: 'n1', value: 'non-scroll update' }]);
-  assert.notEqual(parked.stream.standbyDueAt, undefined, 'non-scroll delta queues standby again after scrolling stops');
+  // Once scrolling actually settles to quiet (empty drain), a later non-scroll DOM change resumes standby upkeep.
+  await m.drainPacket([], { scrollY: 25 * 120 });
+  await m.drainPacket([{ op: 'text', id: 'n1', value: 'non-scroll update' }], { scrollY: 25 * 120 });
+  assert.notEqual(parked.stream.standbyDueAt, undefined, 'non-scroll delta queues standby again after scrolling settles');
   await m.scrollTo(3200);
   assert.equal(parked.stream.standbyDueAt, undefined, 'new scroll immediately defers queued standby');
+  // A non-scroll interactive input (e.g. key) also ends scroll suppression immediately.
+  await m.keyInput('Escape');
+  await m.drainPacket([{ op: 'text', id: 'n1', value: 'after key' }], { scrollY: 3200 });
+  assert.notEqual(parked.stream.standbyDueAt, undefined, 'non-scroll input ends scroll suppression immediately');
   assert.deepEqual(parked.invalidated, [], 'deferring standby never invalidates the codec chain');
 });
 
