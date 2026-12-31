@@ -950,3 +950,748 @@ async fn row2995_cross_room_child_transition_refreshes_child_room_before_parent_
         "parent room projection must return to Idle once cross-room child ends, even when parent_room < child_room"
     );
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObservedRow2448Status {
+    Working,
+    Waiting,
+    Done,
+    Idle,
+    Error,
+}
+
+fn observe_row2448_all_views(
+    state: &crate::runtime::state::KernelRuntimeState,
+    session: &crate::session::RuntimeSession,
+    agent: &crate::agent::AgentInstance,
+    owner: &str,
+    processes: &[crate::runtime::process_resources::SessionProcess],
+) -> (
+    ObservedRow2448Status,
+    ObservedRow2448Status,
+    Option<crate::local::AssistantActivity>,
+    ObservedRow2448Status,
+) {
+    use chariox_kernel_state::runtime::assistant_view::assistant_view_of;
+    use crate::runtime::projection::{AgentRuntimeStatus, AgentWaitKind};
+    use crate::runtime::room_list_activity::{
+        room_list_agent_activity_summary, room_list_session_activity_summary,
+    };
+
+    let page_row = room_list_agent_activity_summary(session, agent, owner);
+    let page = if page_row.error {
+        ObservedRow2448Status::Error
+    } else if page_row.working {
+        ObservedRow2448Status::Working
+    } else if page_row.unread_idle_output {
+        ObservedRow2448Status::Done
+    } else if page_row.waiting {
+        ObservedRow2448Status::Waiting
+    } else {
+        ObservedRow2448Status::Idle
+    };
+
+    let totals = room_list_session_activity_summary(session, owner);
+    let totals_status = if totals.error_agent_count > 0 {
+        ObservedRow2448Status::Error
+    } else if totals.working_agent_count > 0 {
+        ObservedRow2448Status::Working
+    } else if totals.unread_idle_agent_count > 0 {
+        ObservedRow2448Status::Done
+    } else if totals.waiting_agent_count > 0 {
+        ObservedRow2448Status::Waiting
+    } else {
+        ObservedRow2448Status::Idle
+    };
+
+    let assistant = assistant_view_of(session, "local").map(|view| view.activity);
+
+    let pane_map = if processes.is_empty() {
+        state.agent_activity_for_session_with_unread(session, Some(owner))
+    } else {
+        state
+            .agent_activity_for_tree_with_processes(session, processes, false)
+            .expect("blocking pane activity projection")
+    };
+    let pane_entry = pane_map.get(agent.id()).expect("agent in pane activity");
+    let pane_has_wait = pane_entry.waiting
+        || pane_entry
+            .liveness
+            .waiting_on
+            .as_ref()
+            .is_some_and(|w| w.kind != AgentWaitKind::Provider);
+    let pane = match pane_entry.status {
+        AgentRuntimeStatus::Error => ObservedRow2448Status::Error,
+        AgentRuntimeStatus::Working => ObservedRow2448Status::Working,
+        AgentRuntimeStatus::Idle | AgentRuntimeStatus::EndedDeadline => {
+            if pane_has_wait {
+                ObservedRow2448Status::Waiting
+            } else if pane_entry.unread_idle_output {
+                ObservedRow2448Status::Done
+            } else {
+                ObservedRow2448Status::Idle
+            }
+        }
+    };
+
+    (page, totals_status, assistant, pane)
+}
+
+/// Row 2448 Gap A: when a detached one-shot timer wake fires, `tick_timer_wakes` commits
+/// `wake.state = "fired"` and synchronously runs `wake_notice -> refresh_wake_projection`
+/// before `tokio::spawn(deliver_agent_inbox)` runs. Every snapshot published to clients across
+/// page row, totals, assistant view, and pane must stay active (`Waiting` or `Working`) and
+/// never drop to `Idle`.
+#[tokio::test]
+async fn row2448_gap_a_detached_wake_fire_must_not_publish_idle_before_delivery() {
+    use crate::durable_state::agent_lifecycle::Outcome;
+    use crate::session::SessionAssistant;
+
+    for as_assistant in [false, true] {
+        let state = crate::test_support::allocation::runtime_with_rooms(1);
+        let mut room = state.owned.session_store.list_all_sessions().pop().unwrap();
+        let owner = room.owner_user_id().to_owned();
+        if as_assistant {
+            room.set_assistant(Some(SessionAssistant::new("Assistant".into())));
+            state
+                .owned
+                .session_store
+                .write()
+                .restore_session(room.clone());
+        }
+        let agent = state
+            .owned
+            .agent_store
+            .get_session_agents(room.id())
+            .pop()
+            .unwrap();
+        let now = crate::session::unix_epoch_ms();
+        let due_ms = now + 5_000;
+
+        let Outcome::Task(task) = state
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Begin {
+                owner: owner.clone(),
+                room: room.id().into(),
+                agent: agent.id().into(),
+                prompt: "turn-gap-a".into(),
+                run: None,
+                now,
+            })
+            .unwrap()
+        else {
+            panic!("expected task");
+        };
+        let wake: AgentWake = serde_json::from_value(serde_json::json!({
+            "id": "wake-gap-a",
+            "task_id": task.task_id,
+            "room_id": room.id(),
+            "agent_id": agent.id(),
+            "registration_id": "completion-wake-gap-a",
+            "kind": "timer",
+            "label": "gap-a check",
+            "state": "scheduled",
+            "created_at_ms": now,
+            "verified_at_ms": now,
+            "next_due_ms": due_ms,
+            "interval_ms": null,
+            "command": [],
+            "match_text": null,
+            "matched_at_ms": null,
+            "pid": null,
+            "exit_code": null,
+            "fire_count": 0,
+            "missed_fires": 0,
+            "last_fired_at_ms": null,
+            "last_sequence": null,
+            "last_delivery": null,
+            "last_delivered_at_ms": null,
+            "last_acknowledged_at_ms": null,
+            "alerted_sequence": null
+        }))
+        .unwrap();
+        state
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::ArmWake {
+                task: task.task_id.clone(),
+                prompt: "turn-gap-a".into(),
+                wake: Box::new(wake),
+            })
+            .unwrap();
+        // Settle the turn WITHOUT yielding so the timer is a detached wake (task is Done,
+        // wake is scheduled, unread output cleared at turn end).
+        state
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Settle {
+                room: room.id().into(),
+                agent: agent.id().into(),
+                prompt: "turn-gap-a".into(),
+                run: "run-gap-a".into(),
+                has_answer: true,
+                cancelled: false,
+                now: now + 10,
+            })
+            .unwrap();
+        let _ = state
+            .owned
+            .session_store
+            .clear_agent_unread_output(room.id(), agent.id());
+
+        // Snapshot 1: before timer fires -> Waiting everywhere.
+        let before = state.owned.session_snapshot(room.id()).unwrap();
+        let (page, totals, assistant, pane) =
+            observe_row2448_all_views(&state, &before, &agent, &owner, &[]);
+        assert_eq!(
+            page,
+            ObservedRow2448Status::Waiting,
+            "before fire (as_assistant={as_assistant})"
+        );
+        assert_eq!(totals, ObservedRow2448Status::Waiting);
+        assert_eq!(pane, ObservedRow2448Status::Waiting);
+        if as_assistant {
+            assert_eq!(assistant, Some(crate::local::AssistantActivity::Waiting));
+        }
+
+        // Fire the due timer via the real wake scheduler. `tick_timer_wakes` synchronously
+        // refreshes and publishes the Room projection BEFORE the spawned delivery task runs.
+        state.tick_timer_wakes(due_ms + 1, false).unwrap();
+
+        // Snapshot 2: the exact published snapshot clients receive right after fire,
+        // before deliver_agent_inbox activates the next prompt.
+        let after_fire = state
+            .owned
+            .session_projection
+            .get(room.id())
+            .expect("published snapshot after wake fire");
+        let (page, totals, assistant, pane) =
+            observe_row2448_all_views(&state, &after_fire, &agent, &owner, &[]);
+        assert!(
+            matches!(
+                page,
+                ObservedRow2448Status::Waiting | ObservedRow2448Status::Working
+            ),
+            "Gap A (as_assistant={as_assistant}): page dropped to {page:?} right after wake fire"
+        );
+        assert!(
+            matches!(
+                totals,
+                ObservedRow2448Status::Waiting | ObservedRow2448Status::Working
+            ),
+            "Gap A (as_assistant={as_assistant}): totals dropped to {totals:?} right after wake fire"
+        );
+        assert!(
+            matches!(
+                pane,
+                ObservedRow2448Status::Waiting | ObservedRow2448Status::Working
+            ),
+            "Gap A (as_assistant={as_assistant}): pane dropped to {pane:?} right after wake fire"
+        );
+        if as_assistant {
+            assert!(
+                matches!(
+                    assistant,
+                    Some(
+                        crate::local::AssistantActivity::Waiting
+                            | crate::local::AssistantActivity::Working
+                    )
+                ),
+                "Gap A: assistant dropped to {assistant:?} right after wake fire"
+            );
+        }
+    }
+}
+
+/// Row 2448 Gap B:
+/// 1. When a yielded Waiting task's wake is admitted via `Operation::TryAttempt`, `admit` flips
+///    `task.state = ExecutionState::Working` and sets `pending_prompt_id = Some(...)` before
+///    `activate_prompt` runs. Every published view must show `Working` (start accepted and on its
+///    way), never `Idle`.
+/// 2. When a prompt is already accepted in `queued_prompts` with no active prompt yet (e.g., cold
+///    start or between two turns), every published view must show `Working`, never `Idle`.
+#[tokio::test]
+async fn row2448_gap_b_try_attempt_working_task_and_queued_prompt_must_not_drop_to_idle() {
+    use crate::durable_state::agent_lifecycle::Outcome;
+    use crate::session::{PromptQueueItem, PromptStatus, SessionAssistant};
+
+    for as_assistant in [false, true] {
+        let state = crate::test_support::allocation::runtime_with_rooms(1);
+        let mut room = state.owned.session_store.list_all_sessions().pop().unwrap();
+        let owner = room.owner_user_id().to_owned();
+        if as_assistant {
+            room.set_assistant(Some(SessionAssistant::new("Assistant".into())));
+            state
+                .owned
+                .session_store
+                .write()
+                .restore_session(room.clone());
+        }
+        let agent = state
+            .owned
+            .agent_store
+            .get_session_agents(room.id())
+            .pop()
+            .unwrap();
+        let now = crate::session::unix_epoch_ms();
+        let due_ms = now + 5_000;
+
+        let Outcome::Task(task) = state
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Begin {
+                owner: owner.clone(),
+                room: room.id().into(),
+                agent: agent.id().into(),
+                prompt: "turn-gap-b".into(),
+                run: None,
+                now,
+            })
+            .unwrap()
+        else {
+            panic!("expected task");
+        };
+        let wake: AgentWake = serde_json::from_value(serde_json::json!({
+            "id": "wake-gap-b",
+            "task_id": task.task_id,
+            "room_id": room.id(),
+            "agent_id": agent.id(),
+            "registration_id": "completion-wake-gap-b",
+            "kind": "timer",
+            "label": "gap-b yield timer",
+            "state": "scheduled",
+            "created_at_ms": now,
+            "verified_at_ms": now,
+            "next_due_ms": due_ms,
+            "interval_ms": null,
+            "command": [],
+            "match_text": null,
+            "matched_at_ms": null,
+            "pid": null,
+            "exit_code": null,
+            "fire_count": 0,
+            "missed_fires": 0,
+            "last_fired_at_ms": null,
+            "last_sequence": null,
+            "last_delivery": null,
+            "last_delivered_at_ms": null,
+            "last_acknowledged_at_ms": null,
+            "alerted_sequence": null
+        }))
+        .unwrap();
+        state
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::ArmWake {
+                task: task.task_id.clone(),
+                prompt: "turn-gap-b".into(),
+                wake: Box::new(wake),
+            })
+            .unwrap();
+        state
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Yield {
+                task: task.task_id.clone(),
+                prompt: "turn-gap-b".into(),
+                registrations: vec!["completion-wake-gap-b".into()],
+                cursor: 0,
+                deadline: Some(due_ms + 60_000),
+                reason: "Wait for timer".into(),
+                now: now + 5,
+            })
+            .unwrap();
+        state
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Settle {
+                room: room.id().into(),
+                agent: agent.id().into(),
+                prompt: "turn-gap-b".into(),
+                run: "run-gap-b".into(),
+                has_answer: true,
+                cancelled: false,
+                now: now + 10,
+            })
+            .unwrap();
+        let _ = state
+            .owned
+            .session_store
+            .clear_agent_unread_output(room.id(), agent.id());
+
+        // Step 1: yielded wait -> Waiting everywhere.
+        let snap1 = state.owned.session_snapshot(room.id()).unwrap();
+        let (page, totals, _, pane) =
+            observe_row2448_all_views(&state, &snap1, &agent, &owner, &[]);
+        assert_eq!(page, ObservedRow2448Status::Waiting);
+        assert_eq!(totals, ObservedRow2448Status::Waiting);
+        assert_eq!(pane, ObservedRow2448Status::Waiting);
+
+        // Step 2: timer fires -> inbox row is pending.
+        let Outcome::Wakes(fired) = state
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::FireWakes { now: due_ms + 1 })
+            .unwrap()
+        else {
+            panic!("expected fired wakes");
+        };
+        let sequence = fired[0].last_sequence.expect("fired wake sequence");
+        let snap2 = state.owned.session_snapshot(room.id()).unwrap();
+        let (page, totals, assistant, pane) =
+            observe_row2448_all_views(&state, &snap2, &agent, &owner, &[]);
+        assert!(
+            matches!(
+                page,
+                ObservedRow2448Status::Waiting | ObservedRow2448Status::Working
+            ),
+            "Gap B step 2 (as_assistant={as_assistant}): page={page:?}"
+        );
+        assert!(matches!(
+            totals,
+            ObservedRow2448Status::Waiting | ObservedRow2448Status::Working
+        ));
+        assert!(matches!(
+            pane,
+            ObservedRow2448Status::Waiting | ObservedRow2448Status::Working
+        ));
+        if as_assistant {
+            assert!(matches!(
+                assistant,
+                Some(
+                    crate::local::AssistantActivity::Waiting
+                        | crate::local::AssistantActivity::Working
+                )
+            ));
+        }
+
+        // Step 3: TryAttempt admits the wake into `submitting` and flips `task.state = Working`
+        // + `pending_prompt_id = Some(...)`, BEFORE `activate_prompt` has run.
+        state
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::TryAttempt {
+                room: room.id().into(),
+                agent: agent.id().into(),
+                sequence,
+                prompt: "prompt-gap-b-wake".into(),
+                target: None,
+                run: None,
+                now: due_ms + 2,
+                work: None,
+                through: sequence,
+            })
+            .unwrap();
+        let snap3 = state.owned.session_snapshot(room.id()).unwrap();
+        let (page, totals, assistant, pane) =
+            observe_row2448_all_views(&state, &snap3, &agent, &owner, &[]);
+        assert_eq!(
+            page,
+            ObservedRow2448Status::Working,
+            "Gap B step 3 (as_assistant={as_assistant}): page dropped to {page:?} after TryAttempt before activate_prompt"
+        );
+        assert_eq!(
+            totals,
+            ObservedRow2448Status::Working,
+            "Gap B step 3 (as_assistant={as_assistant}): totals dropped to {totals:?}"
+        );
+        assert_eq!(
+            pane,
+            ObservedRow2448Status::Working,
+            "Gap B step 3 (as_assistant={as_assistant}): pane dropped to {pane:?}"
+        );
+        if as_assistant {
+            assert_eq!(
+                assistant,
+                Some(crate::local::AssistantActivity::Working),
+                "Gap B step 3: assistant dropped to {assistant:?}"
+            );
+        }
+
+        // Part 2: accepted queued prompt with no active prompt yet (cold start / between turns).
+        let state2 = crate::test_support::allocation::runtime_with_rooms(1);
+        let mut room2 = state2
+            .owned
+            .session_store
+            .list_all_sessions()
+            .pop()
+            .unwrap();
+        let owner2 = room2.owner_user_id().to_owned();
+        if as_assistant {
+            room2.set_assistant(Some(SessionAssistant::new("Assistant".into())));
+            state2
+                .owned
+                .session_store
+                .write()
+                .restore_session(room2.clone());
+        }
+        let agent2 = state2
+            .owned
+            .agent_store
+            .get_session_agents(room2.id())
+            .pop()
+            .unwrap();
+        state2
+            .owned
+            .prompt_state_owner
+            .submit_prepared_prompt(
+                &room2,
+                PromptQueueItem::new(
+                    "queued-cold-start",
+                    "att-1",
+                    agent2.id(),
+                    "hello",
+                    PromptStatus::Queued,
+                ),
+                true,
+            )
+            .unwrap();
+        let snap_q = state2.owned.session_snapshot(room2.id()).unwrap();
+        let (page, totals, assistant, pane) =
+            observe_row2448_all_views(&state2, &snap_q, &agent2, &owner2, &[]);
+        assert_eq!(
+            page,
+            ObservedRow2448Status::Working,
+            "Gap B queued prompt (as_assistant={as_assistant}): page={page:?}"
+        );
+        assert_eq!(totals, ObservedRow2448Status::Working);
+        assert_eq!(pane, ObservedRow2448Status::Working);
+        if as_assistant {
+            assert_eq!(assistant, Some(crate::local::AssistantActivity::Working));
+        }
+    }
+}
+
+/// Row 2448 Gap C: what the pane counts as waiting (held/paused agent command in `SessionProcess`,
+/// or a live `AwaitedWorker` in `agent_run_waiters`) must match page row, totals, and assistant.
+#[tokio::test]
+async fn row2448_gap_c_pane_process_wait_and_awaited_worker_must_match_page_and_totals() {
+    use crate::runtime::process_resources::{
+        ProcessSample, SessionProcess, SessionProcessOwner, SessionProcessState, WaitReason,
+        Waiting,
+    };
+
+    // Sub-case C1: held/paused SessionProcess owned by an idle agent.
+    let state = crate::test_support::allocation::runtime_with_rooms(1);
+    let room = state.owned.session_store.list_all_sessions().pop().unwrap();
+    let owner = room.owner_user_id().to_owned();
+    let agent = state
+        .owned
+        .agent_store
+        .get_session_agents(room.id())
+        .pop()
+        .unwrap();
+    let held_process = SessionProcess {
+        owner: SessionProcessOwner::Agent(agent.id().to_owned()),
+        process: ProcessSample {
+            process_id: "proc-held-1".into(),
+            pid: 99999,
+            command: "cargo test".into(),
+            resident_set_bytes: 0,
+            cpu_millis: 0,
+            disk_io_bytes: None,
+            disk_written_bytes: None,
+            deleted_open_bytes: 0,
+            age_ms: 0,
+            outlived: false,
+            sampled_at_ms: 1_000,
+        },
+        state: SessionProcessState::Held(Waiting {
+            reason: WaitReason::Memory,
+            position: 1,
+            need_bytes: 1_024,
+            free_bytes: 512,
+            command_line: "cargo test".into(),
+            cwd: None,
+            since_ms: 1_000,
+        }),
+        remote_available: false,
+        remote_refusal: None,
+        estimate: None,
+        placement: None,
+    };
+    let snap = state.owned.session_snapshot(room.id()).unwrap();
+    let (page, totals, _, pane) =
+        observe_row2448_all_views(&state, &snap, &agent, &owner, &[held_process]);
+    assert_eq!(
+        pane,
+        ObservedRow2448Status::Waiting,
+        "pane sees held agent process as Waiting"
+    );
+    assert_eq!(
+        page, pane,
+        "Gap C1: page ({page:?}) disagrees with pane ({pane:?}) for held SessionProcess"
+    );
+    assert_eq!(
+        totals, pane,
+        "Gap C1: totals ({totals:?}) disagrees with pane ({pane:?}) for held SessionProcess"
+    );
+
+    // Sub-case C2: live AwaitedWorker in agent_run_waiters with no active prompt.
+    let _rx = state
+        .owned
+        .agent_run_waiters
+        .register(agent.id(), "worker-1", "helper");
+    let snap_w = state.owned.session_snapshot(room.id()).unwrap();
+    let (page_w, totals_w, _, pane_w) =
+        observe_row2448_all_views(&state, &snap_w, &agent, &owner, &[]);
+    assert_eq!(
+        pane_w,
+        ObservedRow2448Status::Waiting,
+        "pane sees live AwaitedWorker as Waiting"
+    );
+    assert_eq!(
+        page_w, pane_w,
+        "Gap C2: page ({page_w:?}) disagrees with pane ({pane_w:?}) for AwaitedWorker"
+    );
+    assert_eq!(
+        totals_w, pane_w,
+        "Gap C2: totals ({totals_w:?}) disagrees with pane ({pane_w:?}) for AwaitedWorker"
+    );
+}
+
+/// Row 2448 + Row 2995 verification: a parent (with unread output from its finished turn, matching
+/// the 35-minute 20A7 observation) that has 4 running direct sub-agents must stay `Waiting` across
+/// page row, totals, pane, and assistant view while any sub-agent runs, and leave `Waiting` once
+/// all 4 finish.
+#[tokio::test]
+async fn row2448_row2995_four_running_direct_sub_agents_keep_parent_waiting_everywhere() {
+    use crate::agent::{AgentInstance, AgentRef, GridPosition};
+    use crate::durable_state::agent_lifecycle::Outcome;
+    use crate::session::SessionAssistant;
+
+    for as_assistant in [false, true] {
+        let state = crate::test_support::allocation::runtime_with_rooms(1);
+        let mut room = state.owned.session_store.list_all_sessions().pop().unwrap();
+        let owner = room.owner_user_id().to_owned();
+        if as_assistant {
+            room.set_assistant(Some(SessionAssistant::new("Assistant".into())));
+            state
+                .owned
+                .session_store
+                .write()
+                .restore_session(room.clone());
+        }
+        let parent = state
+            .owned
+            .agent_store
+            .get_session_agents(room.id())
+            .pop()
+            .unwrap();
+
+        // Record unread output on the parent's finished turn (exact 20A7 condition where page
+        // showed `done` while pane showed `waiting: sub_agent x4`).
+        {
+            let mut sessions = state.owned.session_store.write();
+            let mut s = sessions.get_session(room.id()).unwrap();
+            s.note_agent_output_sequence(parent.id(), 42);
+            sessions.restore_session(s);
+        }
+
+        let now = crate::session::unix_epoch_ms();
+        let mut children = Vec::new();
+        for idx in 1..=4 {
+            let mut child = AgentInstance::new(
+                format!("agent-child-{idx}"),
+                format!("ref-child-{idx}"),
+                room.id(),
+                Some(format!("Child{idx}")),
+                "codex",
+                None,
+                None,
+                None,
+                GridPosition::new(idx, 0, 1, 1),
+            );
+            child.set_parent_agent(Some(AgentRef::local(parent.id())));
+            state.owned.agent_store.write().restore_agent(child.clone());
+            let Outcome::Task(task) = state
+                .owned
+                .durable_state_store
+                .agent_lifecycle(Operation::Begin {
+                    owner: owner.clone(),
+                    room: room.id().into(),
+                    agent: child.id().into(),
+                    prompt: format!("child-prompt-{idx}"),
+                    run: Some(format!("child-run-{idx}")),
+                    now: now + idx as u64,
+                })
+                .unwrap()
+            else {
+                panic!("expected child task");
+            };
+            children.push((child, task));
+
+            // Check every intermediate state as children 1..=4 start.
+            let snap = state.owned.session_snapshot(room.id()).unwrap();
+            let (page, totals, assistant, pane) =
+                observe_row2448_all_views(&state, &snap, &parent, &owner, &[]);
+            assert_eq!(
+                page,
+                ObservedRow2448Status::Waiting,
+                "child {idx} running (as_assistant={as_assistant})"
+            );
+            assert_eq!(totals, ObservedRow2448Status::Waiting, "child {idx} totals");
+            assert_eq!(pane, ObservedRow2448Status::Waiting, "child {idx} pane");
+            if as_assistant {
+                assert_eq!(assistant, Some(crate::local::AssistantActivity::Waiting));
+            }
+        }
+
+        // Finish children 1..=3: parent must remain Waiting on child 4.
+        for (idx, (child, task)) in children.iter().take(3).enumerate() {
+            state
+                .owned
+                .durable_state_store
+                .agent_lifecycle(Operation::Settle {
+                    room: room.id().into(),
+                    agent: child.id().into(),
+                    prompt: task.prompt_id.clone(),
+                    run: format!("child-run-{}", idx + 1),
+                    has_answer: true,
+                    cancelled: false,
+                    now: now + 100 + idx as u64,
+                })
+                .unwrap();
+            let snap = state.owned.session_snapshot(room.id()).unwrap();
+            let (page, totals, assistant, pane) =
+                observe_row2448_all_views(&state, &snap, &parent, &owner, &[]);
+            assert_eq!(
+                page,
+                ObservedRow2448Status::Waiting,
+                "after child {} ended",
+                idx + 1
+            );
+            assert_eq!(totals, ObservedRow2448Status::Waiting);
+            assert_eq!(pane, ObservedRow2448Status::Waiting);
+            if as_assistant {
+                assert_eq!(assistant, Some(crate::local::AssistantActivity::Waiting));
+            }
+        }
+
+        // Finish child 4: parent leaves Waiting everywhere.
+        let (last_child, last_task) = &children[3];
+        state
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Settle {
+                room: room.id().into(),
+                agent: last_child.id().into(),
+                prompt: last_task.prompt_id.clone(),
+                run: "child-run-4".into(),
+                has_answer: true,
+                cancelled: false,
+                now: now + 200,
+            })
+            .unwrap();
+        let snap_done = state.owned.session_snapshot(room.id()).unwrap();
+        let (page, totals, assistant, pane) =
+            observe_row2448_all_views(&state, &snap_done, &parent, &owner, &[]);
+        assert_eq!(page, ObservedRow2448Status::Done);
+        assert_eq!(totals, ObservedRow2448Status::Done);
+        assert_eq!(pane, ObservedRow2448Status::Done);
+        if as_assistant {
+            assert_eq!(assistant, Some(crate::local::AssistantActivity::Idle));
+        }
+    }
+}
