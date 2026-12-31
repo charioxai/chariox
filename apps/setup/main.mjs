@@ -5,7 +5,7 @@ import { createInterface } from "node:readline/promises"
 import { stdin, stdout } from "node:process"
 import { hostname } from "node:os"
 import { completionText, installLocal, openPage, publicUrl, targetPlatform, webAppUrl } from "./installer.mjs"
-import { prepareBrowser } from "./machine/host.mjs"
+import { prepareBrowser, prepareSlices } from "./machine/host.mjs"
 import { buildToolchainHelp, runBuildToolchain } from "./build-toolchain.mjs"
 import { ensureSupportedOpencode } from "./providers.mjs"
 
@@ -17,6 +17,12 @@ export async function runSetup(build, argv = process.argv.slice(2)) {
       env: process.env,
     })
     if (path) stdout.write(`${path}\n`)
+    return
+  }
+  if (argv[0] === "--slices" && argv.length === 1) {
+    if (!build.sliceFiles) throw new Error("this installation does not include the Slices setup files")
+    if (!await prepareSlices({ slices: { files: build.sliceFiles, platform: targetPlatform() } })) process.exitCode = 1
+    else stdout.write("Slices are ready on this machine.\n")
     return
   }
   if (argv[0] === "--browser" && argv.length === 1) {
@@ -31,7 +37,7 @@ export async function runSetup(build, argv = process.argv.slice(2)) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === "--version") { stdout.write(`Chariox Setup ${build.version}\n`); return }
-    if (arg === "--help") { stdout.write("Chariox Setup [--repair|--upgrade|--uninstall|--browser] [--enroll] [--install-only --login] [--id ID --port PORT]\n--enroll reads a single-use code from stdin or a hidden terminal prompt; codes are never accepted in argv.\n--browser brings only what the Browser needs on Linux, once for the whole system.\n"); stdout.write(buildToolchainHelp); return }
+    if (arg === "--help") { stdout.write("Chariox Setup [--repair|--upgrade|--uninstall|--browser|--slices] [--enroll] [--install-only --login] [--id ID --port PORT]\n--enroll reads a single-use code from stdin or a hidden terminal prompt; codes are never accepted in argv.\n--browser brings only what the Browser needs on Linux, once for the whole system.\n--slices sets up Docker admission locks for Slices once for the whole system.\n"); stdout.write(buildToolchainHelp); return }
     if (arg === "--enroll") { enroll = true; continue }
     if (arg === "--login") { login = true; continue }
     if (arg === "--install-only") { options.installOnly = true; continue }

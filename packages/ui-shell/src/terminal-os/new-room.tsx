@@ -11,6 +11,7 @@ import { useStillLoading } from "./loading-patience.js"
 import { reportUiError } from "./ui-error.js"
 import { KernelStatusOf, useKernelRoster } from "./kernel-status.js"
 import { newRoomKernelConnected, newRoomMachineChoices } from "./data/new-room-machines.js"
+import { repairKernelSlices, sliceRepairFailureText } from "./data/use-slices.js"
 import { createPortal } from "react-dom"
 import { memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { createWorktreeValue, defaultAgentName, defaultKernel, existingWorktreeValue, formatServiceTierLabel, kernelEntrySupportsServiceTier, providerCatalogBackendOptions, listedKernelIds, readNewRoomPicks, type LaunchWorktrees, launchOf, resolveNewRoom, type Collaborator, type CollaborationLevel, type ClientStorage, type KernelId, type Navigator, type NewRoomOptions, type NewRoomPicks, type NewRoomSlice, type NewRoomRow, type NewRoomRowKey } from "@chariox/terminal-domain"
@@ -42,6 +43,7 @@ const rowIcons: Readonly<Record<NewRoomRowKey, string>> = {
 export interface NewRoomDraft { readonly kernel: KernelId; readonly picks: NewRoomPicks; readonly alias: string; readonly agentName: string; readonly directory?: string }
 export interface NewRoomRetry extends NewRoomDraft {
   readonly preparation?: { readonly requested: NewRoomOptions; readonly ready: NewRoomOptions }
+  readonly sliceRepairNeeded?: boolean
 }
 
 export const NewRoom = memo(function NewRoom({ navigator, storage, principal, preferred, chooseMachine, initialPicks, restored, begin, close, openAccounts, setupActions, autoCreate = false, landed, initialNames }: {readonly initialNames?: { readonly alias: string; readonly agentName: string };  readonly setupActions?: MachineSetupActions; readonly autoCreate?: boolean; /** The Project a Cloud machine launch carried to its kernel, which that kernel confirmed. */ readonly landed?: PreparedProject; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string; readonly preferred: KernelId | null; /** The machine the dialog shows is the prompt bar's too: it follows every change made here. */ readonly chooseMachine?: (kernel: KernelId) => void; readonly initialPicks?: NewRoomPicks; readonly restored: NewRoomRetry | null; readonly begin: (kernel: KernelId, options: NewRoomOptions, projectName: string | null, draft: NewRoomDraft) => void; readonly close: () => void; readonly openAccounts: (kernel: KernelId) => void }) {
@@ -63,6 +65,14 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   const offered = answering
   const choices = directory.state === "ready" || kernels.order.length > 0 ? offered.map(id => ({ id, name: kernels.byId[id]?.name ?? id, machineId: kernels.byId[id]?.machineId, machineName: kernels.byId[id]?.machineName })) : []
   const [alias, setAlias] = useState(restored?.alias ?? initialNames?.alias ?? "")
+  const [sliceRepairing, setSliceRepairing] = useState(false)
+  const [sliceRepairCleared, setSliceRepairCleared] = useState(false)
+  const [sliceRepairError, setSliceRepairError] = useState<string | null>(null)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
   const [agentName, setAgentName] = useState(restored?.agentName ?? initialNames?.agentName ?? "")
   const [savedPicks, setPicks] = useState<NewRoomPicks>(restored && restored.kernel === openedOn ? restored.picks : { ...(openedOn === null || openedOn === remembered.on ? remembered.picks : {}), ...initialPicks })
   const [leavingMachine, setLeavingMachine] = useState<string | null>(null)
@@ -215,6 +225,16 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
     if (unfinished) { setPendingCreate(() => startAfterUnfinished); setLeavingMachine(unfinished); return }
     startAfterUnfinished()
   }
+  const repairChoiceSnapshot = JSON.stringify({
+    kernel,
+    pendingMachine: pendingMachine?.label ?? null,
+    alias: currentAlias,
+    agentName: currentAgentName,
+    folder: directoryPath.trim(),
+    picks,
+  })
+  const latestCreateRef = useRef({ create, snapshot: repairChoiceSnapshot })
+  latestCreateRef.current = { create, snapshot: repairChoiceSnapshot }
   // A Room that follows a Cloud machine launch opens by itself as soon as the new machine can create it.
   const autoCreated = useRef(false)
   useEffect(() => { if (autoCreate && !waiting && !autoCreated.current) { autoCreated.current = true; create() } })
@@ -318,6 +338,44 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
         {setupActions?.refusal ? <p className="machine-setup-error" role="alert">{setupActions.refusal.message}</p> : pendingMachine && setupActions?.busy ? <p className="machine-setup-error" role="alert">Another new machine is already starting. Wait for it or cancel it first.</p> : null}
         {!pendingMachine && launch.catalog !== null && launch.refreshing ? <p className="new-room-status" data-new-room-status="refreshing">Refreshing…</p> : null}
         {!pendingMachine && launch.catalog === null && !loading && kernel !== "" && !needsProvider ? <p className="new-room-status" data-new-room-status="cold-retry"><span>Providers not ready yet.</span><button type="button" className="new-room-retry" data-new-room-retry onClick={retryCatalog}>Retry</button></p> : null}
+        {restored?.sliceRepairNeeded && !sliceRepairCleared && kernel === restored.kernel ? (
+          <p className="new-room-status" role="alert" data-new-room-status="slice-repair">
+            <span>{sliceRepairError ?? `Slices aren’t set up on ${kernelName || "the machine"} yet.`}</span>
+            <button
+              type="button"
+              className="new-room-retry"
+              data-slice-action="repair"
+              disabled={sliceRepairing}
+              onClick={() => {
+                if (sliceRepairing || !kernel) return
+                const targetKernel = kernel
+                const choicesAtPress = latestCreateRef.current.snapshot
+                setSliceRepairing(true)
+                setSliceRepairError(null)
+                void (async () => {
+                  let succeeded = false
+                  try {
+                    await repairKernelSlices(navigator, targetKernel as KernelId)
+                    succeeded = true
+                  } catch (error) {
+                    if (!mountedRef.current) return
+                    setSliceRepairError(sliceRepairFailureText(error))
+                  } finally {
+                    if (mountedRef.current) setSliceRepairing(false)
+                  }
+                  if (succeeded && mountedRef.current) {
+                    setSliceRepairCleared(true)
+                    if (latestCreateRef.current.snapshot === choicesAtPress) {
+                      latestCreateRef.current.create()
+                    }
+                  }
+                })()
+              }}
+            >
+              {sliceRepairing ? "Repairing…" : "Repair"}
+            </button>
+          </p>
+        ) : null}
         {unreadyReason ? <p id={unreadyId} className="new-room-status" role="status" data-new-room-status="unready"><span>{unreadyReason}</span>{form.createAction === "accounts" ? <ActionControl action="settings.open"><button type="button" className="new-room-retry" data-new-room-accounts onClick={setupAccounts}>Accounts</button></ActionControl> : null}</p> : null}
         <button type="submit" className="create-room-button" disabled={waiting} aria-describedby={unreadyReason ? unreadyId : undefined}><Icon name="plus" /><span>Create Room</span></button>
       </form>

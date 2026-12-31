@@ -561,7 +561,7 @@ fn mp08_browser_state_wait_unchanged_1008_snapshot() {
     let bytes = include_bytes!("browser-state-wait-unchanged-1008.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "847bd965378591ec00b9047502ae48da13b57e9d259fcaa66b702037d56c5ac2"
+        "b2b1bda016ac8861e7c2b0f27e3987620cc4955a09b396edc1b1b78a4323e9e9"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(snapshot["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -611,7 +611,7 @@ fn browser_display_layers_1088_shape_is_pinned() {
     let bytes = include_bytes!("browser-display-layers-1088.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "297fa909591d678b3bc1fa3e162950481e780bc6d994124f219aa790bba38e63"
+        "71cb52194d4cbfd5dd7d292912d481a3fb1aaa47a9c9885f8bd23d5b791c287a"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -634,7 +634,7 @@ fn mp08_mp10_mp11_mirror_completion_550_158_snapshot_hash() {
     let bytes = include_bytes!("browser-mirror2-completion-550.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "f3a6324694830b3cbc0fdf8f56be735f5c4a7f03f85de58990ec32ca6b96dada"
+        "96ba20f2fb9e00f4a29871cb7c10112a60bab801eaf29dda0350336824fd4df0"
     );
     let value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(value["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -795,7 +795,7 @@ fn mp08_mp10_browser_favicon_cache_1012_shape_and_hash() {
     let bytes = include_bytes!("browser-favicon-cache-1012.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "ef767f7c49c7e4b19160e9fe9fc326d27914c9221b673128ba13f2515aa049f1"
+        "ef6f3c51e42ef72ca9bf9bcfc4b46088ab30d3ddd5304d22cac65dfc2e7e0cd5"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     let request: LocalDaemonRequest = serde_json::from_value(fixture["request"].clone()).unwrap();
@@ -822,7 +822,7 @@ fn mp08_mp11_vault_fill_941_shape_and_hash() {
     let bytes = include_bytes!("kernel-browser-vault-fill-941.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "b26bcef87c7f6eaebdcce238e8d491f100440e58e21be75ad20077cba557da73"
+        "cb3729cd93b65d80a5b12399b6f031bb618df2e976a2f39b08f840f25775b925"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     let request: LocalDaemonRequest = serde_json::from_value(fixture["request"].clone()).unwrap();

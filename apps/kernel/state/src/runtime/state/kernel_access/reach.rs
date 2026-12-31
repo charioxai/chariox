@@ -68,6 +68,7 @@ pub fn reach_need(request: &LocalDaemonRequest) -> ReachNeed {
             LocalDaemonRequest::RespondToInteraction(_)
                 | LocalDaemonRequest::StartProviderLogin(_)
                 | LocalDaemonRequest::StartSliceProviderLogin(_)
+                | LocalDaemonRequest::RepairMachineSlices(_)
                 | LocalDaemonRequest::SendProviderLoginVaultEntry(_)
         )
     {

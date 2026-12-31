@@ -4,10 +4,12 @@ import "../test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act, cleanup, fireEvent, render } from "@testing-library/react"
+import { BrowserKernelRequestError } from "@chariox/kernel-transport/browser-kernel-errors"
 import { createDataStore, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { ActionNoticeProvider, DataProvider } from "../data/data-context.js"
 import { formatRollbackReason } from "../data/use-action.js"
 import { sliceFailureReason } from "../data/slice-failure.js"
+import { slicesStyles } from "./slices-styles.js"
 import { SlicesWindow } from "./slices-window.js"
 
 test.afterEach(cleanup)
@@ -15,19 +17,27 @@ test.afterEach(cleanup)
 const kernelId = "k1" as KernelId
 const lockMissing = "local transport `slice.memory.admission` failed: cannot safely admit a slice because failed to open Docker engine admission lock /tmp/chariox-docker-memory-admission.lock: failed to open admission lock: No such file or directory (os error 2) [chariox.docker-admission-locks.read-only.v1]; provision the host-wide locks as root"
 
-function machine(startAnswer: () => unknown, slice: Record<string, unknown> = { id: "s1", name: "check-320", status: "stopped" }, getAnswer?: () => unknown) {
+function machine(
+  startAnswer: () => unknown,
+  slice: Record<string, unknown> = { id: "s1", name: "check-320", status: "stopped" },
+  getAnswer?: () => unknown,
+  repairAnswer?: () => unknown,
+) {
+  const calls: Array<{ kernel: KernelId; kind: string }> = []
   const navigator = {
     kernels: { get: () => ({ byId: { [kernelId]: { id: kernelId, name: "builder" } } }), subscribe: () => () => {} },
-    requestKernel: async (_kernel: KernelId, request: Record<string, unknown> | string) => {
+    requestKernel: async (kernel: KernelId, request: Record<string, unknown> | string) => {
       const kind = typeof request === "string" ? request : Object.keys(request)[0]!
+      calls.push({ kernel, kind })
       if (kind === "ListSlices") return { SlicesListed: { slices: [slice] } }
       if (kind === "GetSlice") return getAnswer?.() ?? { Slice: { slice } }
       if (kind === "StartSlice") return startAnswer()
+      if (kind === "RepairMachineSlices") return repairAnswer ? repairAnswer() : { MachineSlicesRepaired: { machine: "builder", status: "repaired", detail: "Slices are ready on this machine." } }
       if (kind === "GetSliceLogs") return { SliceLogs: { entries: [] } }
       throw new Error(`unexpected ${kind}`)
     },
   } as unknown as Navigator
-  return { navigator, slice }
+  return { navigator, slice, calls }
 }
 
 async function open(navigator: Navigator) {
@@ -89,4 +99,95 @@ test("a file, program or container the machine misses never reads as the thing b
   assert.equal(formatRollbackReason("Couldn’t start a", new Error("local transport `slice.resolve` failed: unknown slice `a`")), "Couldn’t start a: it no longer exists.")
   assert.equal(formatRollbackReason("Couldn’t stop a", new Error("local transport `slice.local_docker` failed: slice Docker provisioner not found at /usr/lib/chariox/provision.sh; install the release's slice build context"), { machineName: "builder", reason: sliceFailureReason }), "Couldn’t stop a: the Chariox installation on builder is incomplete. Install Chariox there again.")
   assert.equal(sliceFailureReason("anything else"), null)
+})
+
+test("row 3136: admission-lock failure offers one Repair button, sends RepairMachineSlices to the target machine, and starts the slice automatically on success", async () => {
+  let repaired = false
+  const { navigator, slice, calls } = machine(
+    () => {
+      if (!repaired) {
+        Object.assign(slice, { status: "unhealthy", last_operation: "start", last_error: lockMissing })
+        return { Error: { message: lockMissing } }
+      }
+      Object.assign(slice, { status: "running", last_operation: "start", last_error: undefined })
+      return { SliceStarted: { slice } }
+    },
+    { id: "s1", name: "check-320", status: "stopped" },
+    undefined,
+    () => {
+      repaired = true
+      return { MachineSlicesRepaired: { machine: "builder", status: "repaired", detail: "Slices are ready on this machine." } }
+    },
+  )
+
+  const page = await open(navigator)
+  assert.equal(page.view.container.querySelectorAll("[data-slice-action='repair']").length, 0, "no Repair button before admission-lock failure")
+
+  await act(async () => { fireEvent.click(page.find("[data-slice-action='start']")!) })
+  const rowButtons = page.view.container.querySelectorAll("[data-slice-action='repair']")
+  assert.equal(rowButtons.length, 1, "exactly one Repair button at the failure")
+  assert.equal(rowButtons[0]!.textContent, "Repair")
+  assert.doesNotMatch(page.view.container.textContent!, /administrator|chariox-setup/i)
+
+  // Inspecting the failed slice keeps exactly one Repair button (moved to the detail failure, not duplicated).
+  await act(async () => { fireEvent.click(page.find("[data-slice-inspect='s1']")!) })
+  assert.equal(page.view.container.querySelectorAll("[data-slice-action='repair']").length, 1, "still only one Repair button when detail is open")
+
+  // Clicking Repair sends RepairMachineSlices to builder and then automatically runs StartSlice.
+  await act(async () => { fireEvent.click(page.find("[data-slice-action='repair']")!) })
+  const actionKinds = calls.filter(c => c.kind === "RepairMachineSlices" || c.kind === "StartSlice").map(c => `${c.kernel}:${c.kind}`)
+  assert.deepEqual(actionKinds, ["k1:StartSlice", "k1:RepairMachineSlices", "k1:StartSlice"])
+  assert.equal(page.find("[data-slice-row='s1']")!.dataset.sliceStatus, "running")
+  assert.equal(page.view.container.querySelectorAll("[data-slice-action='repair']").length, 0, "Repair button clears once started")
+})
+
+test("row 3136: locked-Vault repair refusal names the Vault inline without administrator or commands, and non-admission failures show no Repair button", async () => {
+  const locked = machine(
+    () => ({ Error: { message: lockMissing } }),
+    { id: "s1", name: "check-320", status: "unhealthy", last_operation: "start", last_error: lockMissing },
+    undefined,
+    () => ({ Error: { message: "The Vault is locked. Unlock the Vault to use its saved machine sign-in, then try again." } }),
+  )
+  const page = await open(locked.navigator)
+  await act(async () => { fireEvent.click(page.find("[data-slice-action='repair']")!) })
+  const errText = page.find("[data-slice-repair-error]")!.textContent!
+  assert.match(errText, /Vault is locked/)
+  assert.doesNotMatch(errText, /administrator|sudo|chariox-setup/i)
+  cleanup()
+
+  // Non-admission failure (disk full) must NOT show a Repair button.
+  const diskFull = machine(
+    () => ({ Error: { message: "no space left on device" } }),
+    { id: "s1", name: "check-320", status: "unhealthy", last_operation: "start", last_error: "no space left on device" },
+  )
+  const page2 = await open(diskFull.navigator)
+  assert.equal(page2.view.container.querySelectorAll("[data-slice-action='repair']").length, 0)
+})
+
+test("row 3136: SlicesWindow Repair strips transport framing from real BrowserKernelRequestError refusals", async () => {
+  for (const sentence of ["Slices repair was cancelled.", "Slices repair could not be started."]) {
+    const refused = machine(
+      () => ({ Error: { message: lockMissing } }),
+      { id: "s1", name: "check-320", status: "unhealthy", last_operation: "start", last_error: lockMissing },
+      undefined,
+      () => {
+        throw new BrowserKernelRequestError({
+          code: "local_transport_error",
+          message: `local transport \`slice.repair\` failed: ${sentence}`,
+          retryable: true,
+        })
+      },
+    )
+    const page = await open(refused.navigator)
+    await act(async () => { fireEvent.click(page.find("[data-slice-action='repair']")!) })
+    const errText = page.find("[data-slice-repair-error]")!.textContent!
+    assert.equal(errText, sentence)
+    assert.doesNotMatch(errText, /local transport|code=|retryable=/i)
+    cleanup()
+  }
+})
+
+test("row 3136: slices row wraps actions under text in narrow desktop panes via container query", () => {
+  assert.match(slicesStyles, /\.slices-window\s*\{[^}]*container-type:\s*inline-size/s)
+  assert.match(slicesStyles, /@container\s*\(max-width:\s*\d+px\)\s*\{[^}]*\.slices-row\s*\{[^}]*flex-wrap:\s*wrap/s)
 })

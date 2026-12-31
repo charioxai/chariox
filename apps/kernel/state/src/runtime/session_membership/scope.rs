@@ -1006,6 +1006,7 @@ pub fn request_session_scope(request: &LocalDaemonRequest) -> Option<SessionMemb
         | LocalDaemonRequest::ResetSliceState(_)
         | LocalDaemonRequest::CreateSliceBackup(_)
         | LocalDaemonRequest::RestoreSliceBackup(_)
+        | LocalDaemonRequest::RepairMachineSlices(_)
         | LocalDaemonRequest::ListRemoteMachines(_)
         | LocalDaemonRequest::ListRemoteMachineKernels(_)
         | LocalDaemonRequest::GetRoomListSnapshot(_)

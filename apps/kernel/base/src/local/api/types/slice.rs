@@ -147,6 +147,14 @@ pub struct StartSliceProviderLoginRequest {
     pub account_profile: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairMachineSlicesRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+}
+
 fn default_slice_os() -> String {
     "linux".to_string()
 }

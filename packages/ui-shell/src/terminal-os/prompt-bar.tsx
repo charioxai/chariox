@@ -7,6 +7,7 @@ import { assistantStatusDot, createWorktreeValue, promptStarting, defaultKernel,
 import { isUnlockedTalkRunning, UnlockedTalkGlassMark, unlockedTalkLabel, unlockedTalkLevels, unlockedTalkProblemText, useAutoClearNothingHeardTalk, type UnlockedTalk } from "./unlocked-talk-state.js"
 import { sendDeviceLockAction } from "./data/use-lock-enforcement.js"
 import { flushSync } from "react-dom"
+import { isSlicesNotSetUpFailure } from "./data/slice-failure.js"
 import { reportUiError } from "./ui-error.js"
 import { notifyPromptDraftChanged, subscribeHydratedPromptDrafts } from "./data/prompt-draft-events.js"
 import { memo, startTransition, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type Dispatch, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject, type SetStateAction } from "react"
@@ -2061,7 +2062,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     }, error => {
       reportUiError("prompt-bar.create-room", error)
       creation.drop(creating.id)
-      setRetries(previous => [...previous, { ...draft, draftId, creatingId: null, sendFirstPrompt: shouldSend, ...(error instanceof PreparedRoomCreationError ? { preparation: { requested: options, ready: error.prepared } } : {}) }])
+      const sliceRepairNeeded = isSlicesNotSetUpFailure(error instanceof Error ? error.message : String(error))
+      setRetries(previous => [...previous, { ...draft, draftId, creatingId: null, sendFirstPrompt: shouldSend, ...(sliceRepairNeeded ? { sliceRepairNeeded: true } : {}), ...(error instanceof PreparedRoomCreationError ? { preparation: { requested: options, ready: error.prepared } } : {}) }])
       setPanel("newRoom")
     })
   }
