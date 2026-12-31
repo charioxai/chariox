@@ -8,6 +8,7 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use super::release_list::{release_list_problem, shown, MAX_RELEASE_FILES};
 use crate::error::DaemonError;
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -28,20 +29,9 @@ const BUILD_ATTESTATION_SIGNATURE_PATH: &str = "/usr/lib/chariox/build-attestati
 const BUILDER_PUBLIC_KEY_PATH: &str = "/usr/lib/chariox/builder-public-key";
 const BUILTIN_APPS_ARTIFACT_NAME: &str = "chariox-builtin-apps";
 const BUILTIN_APPS_PATH: &str = "/usr/local/share/chariox/apps";
-const WORKFLOW_PUBLICATION_GATEWAY_ARTIFACT_NAME: &str = "workflow-publication-main.mjs";
-const WORKFLOW_PUBLICATION_GATEWAY_PATH: &str =
-    "/usr/local/share/chariox/agent-trigger-gateway/workflow-publication-main.mjs";
-const AGENT_TRIGGER_GATEWAY_ARTIFACT_NAME: &str = "agent-trigger-main.mjs";
-const AGENT_TRIGGER_GATEWAY_PATH: &str =
-    "/usr/local/share/chariox/agent-trigger-gateway/agent-trigger-main.mjs";
-/// The built-in Apps of a managed machine, which its boot release lists file by file: exactly
-/// these, in this order (`deploy/runtime-release/boot-release.mjs` holds the same list).
-const BOOT_BUILTIN_APP_ARTIFACT_NAMES: [&str; 4] = [
-    "com.chariox.calendar.chariox-app",
-    "com.chariox.calendar.publisher.json",
-    "com.chariox.mail.chariox-app",
-    "com.chariox.mail.publisher.json",
-];
+const KERNEL_ARTIFACT_NAME: &str = "chariox-kernel";
+/// The relay lies inside a signed folder of a shared machine, not in the signed list.
+const RELAY_ARTIFACT_NAME: &str = "chariox-relay";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedRelease {
@@ -152,7 +142,7 @@ fn verify_release_with_kernel_manifest_path(
 
     let manifest: ReleaseManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|_| release_error("release manifest is invalid"))?;
-    if manifest.artifacts.is_empty() || manifest.artifacts.len() > 32 {
+    if manifest.artifacts.is_empty() || manifest.artifacts.len() > MAX_RELEASE_FILES {
         return Err(release_error("release manifest schema is unsupported"));
     }
     match manifest.schema_version {
@@ -245,6 +235,16 @@ pub fn verify_release_evidence_with_kernel_manifest_path(
         read_bounded_regular_file(&resolved.manifest, MAX_MANIFEST_BYTES, "release manifest")?;
     let manifest: ReleaseManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|_| release_error("release manifest is invalid"))?;
+    if let Some(problem) = release_list_problem(
+        manifest
+            .artifacts
+            .iter()
+            .map(|artifact| (artifact.name.as_str(), artifact.path.as_path())),
+        expected_kernel_manifest_path,
+        true,
+    ) {
+        return Err(release_error(&problem));
+    }
     let source_commit = manifest
         .source_commit
         .clone()
@@ -333,197 +333,80 @@ pub fn verify_release_evidence_with_kernel_manifest_path(
         .map_err(|_| release_error("build attestation signature is invalid"))?;
     let attestation: BuildAttestation = serde_json::from_slice(&attestation_bytes)
         .map_err(|_| release_error("build attestation is invalid"))?;
-    let app_names = [
-        "chariox-app-package",
-        "chariox-app-wasm-worker",
-        "chariox-app-node-worker",
-    ];
-    let app_count = manifest
-        .artifacts
-        .iter()
-        .filter(|artifact| app_names.contains(&artifact.name.as_str()))
-        .count();
-    if app_count != 0 && app_count != app_names.len() {
-        return Err(release_error(
-            "release manifest contains an incomplete App artifact set",
-        ));
-    }
-    let codec_names = [
-        "libavcodec.so.61",
-        "libavutil.so.59",
-        "libva.so.2",
-        "libva-drm.so.2",
-        "libdrm.so.2",
-        "COPYING.LGPLv2.1",
-        "COPYING.VAAPI-MIT",
-        "FFMPEG-NOTICE.txt",
-    ];
-    let codec_count = manifest
-        .artifacts
-        .iter()
-        .filter(|artifact| codec_names.contains(&artifact.name.as_str()))
-        .count();
-    if codec_count != 0 && codec_count != codec_names.len() {
-        return Err(release_error(
-            "release manifest contains an incomplete display codec artifact set",
-        ));
-    }
-    let has_builtin_apps_tree = manifest
-        .artifacts
-        .iter()
-        .any(|artifact| artifact.name == BUILTIN_APPS_ARTIFACT_NAME);
-    let mut boot_apps = manifest
-        .artifacts
-        .iter()
-        .filter(|artifact| {
-            artifact.name != BUILTIN_APPS_ARTIFACT_NAME
-                && artifact.path.starts_with(BUILTIN_APPS_PATH)
-        })
-        .map(|artifact| artifact.name.as_str())
-        .collect::<Vec<_>>();
-    boot_apps.sort_unstable();
-    if has_builtin_apps_tree && !boot_apps.is_empty() {
-        return Err(release_error(
-            "release manifest built-in Apps artifact layout is ambiguous",
-        ));
-    }
-    if !has_builtin_apps_tree && boot_apps != BOOT_BUILTIN_APP_ARTIFACT_NAMES {
-        return Err(release_error(
-            "release manifest must list exactly the built-in Apps com.chariox.calendar and com.chariox.mail",
-        ));
-    }
-    let mut expected_names = vec![
-        "chariox-kernel",
-        "chariox-managed-bootstrap",
-        "chariox-relay",
-    ];
-    if app_count == app_names.len() {
-        expected_names.extend(app_names);
-    }
-    if manifest
-        .artifacts
-        .iter()
-        .any(|artifact| artifact.name == "chariox")
-    {
-        expected_names.push("chariox");
-    }
-    if codec_count == codec_names.len() {
-        expected_names.extend(codec_names);
-    }
-    if manifest
-        .artifacts
-        .iter()
-        .any(|artifact| artifact.name == WORKFLOW_PUBLICATION_GATEWAY_ARTIFACT_NAME)
-    {
-        expected_names.push(WORKFLOW_PUBLICATION_GATEWAY_ARTIFACT_NAME);
-    }
-    if manifest
-        .artifacts
-        .iter()
-        .any(|artifact| artifact.name == AGENT_TRIGGER_GATEWAY_ARTIFACT_NAME)
-    {
-        expected_names.push(AGENT_TRIGGER_GATEWAY_ARTIFACT_NAME);
-    }
-    expected_names.push(BUILTIN_APPS_ARTIFACT_NAME);
     if attestation.schema_version != 1
         || !is_git_object_id(&attestation.source_commit)
         || !is_git_object_id(&attestation.source_tree)
         || attestation.source_commit != source_commit
         || attestation.source_tree != source_tree
         || attestation.target != expected_release_target()
-        || attestation.artifacts.len() != expected_names.len()
     {
         return Err(release_error(
             "build attestation source identity or target is invalid",
         ));
     }
-    for (artifact, expected_name) in attestation.artifacts.iter().zip(expected_names) {
-        if artifact.name != expected_name {
-            return Err(release_error(
-                "build attestation artifact order or identity is invalid",
-            ));
-        }
+    // The record is compared with the signed list by name and sum, in any order.
+    let mismatch = |name: &str, why: &str| {
+        release_error(&format!(
+            "build attestation does not match the signed release: {} {why}",
+            shown(name)
+        ))
+    };
+    let mut recorded = BTreeSet::new();
+    for artifact in &attestation.artifacts {
+        let name = artifact.name.as_str();
         validate_digest(&artifact.sha256)?;
-    }
-    let kernel_artifact = &attestation.artifacts[0];
-    let manifest_kernel = manifest
-        .artifacts
-        .iter()
-        .find(|artifact| artifact.name == "chariox-kernel")
-        .ok_or_else(|| release_error("release manifest does not contain the kernel artifact"))?;
-    if kernel_artifact.sha256 != manifest_kernel.sha256 {
-        return Err(release_error(
-            "build attestation kernel artifact does not match the signed release",
-        ));
-    }
-    let manifest_supervisor = manifest
-        .artifacts
-        .iter()
-        .find(|artifact| artifact.name == "chariox-managed-bootstrap")
-        .ok_or_else(|| {
-            release_error("release manifest does not contain the managed bootstrap artifact")
-        })?;
-    let _supervisor = read_pinned_release_artifact(
-        &manifest,
-        "chariox-managed-bootstrap",
-        MANAGED_BOOTSTRAP_PATH,
-        &active_release_path,
-    )?;
-    if manifest_supervisor.path != Path::new(MANAGED_BOOTSTRAP_PATH)
-        || manifest_supervisor.sha256 != attestation.artifacts[1].sha256
-    {
-        return Err(release_error(
-            "build attestation supervisor artifact does not match the signed release",
-        ));
-    }
-    for artifact in &attestation.artifacts[3..] {
-        if artifact.name == BUILTIN_APPS_ARTIFACT_NAME {
-            let apps_dir = active_release_path.join("usr/local/share/chariox/apps");
-            let actual_tree_digest = digest_builtin_apps_tree(&apps_dir)?;
-            if has_builtin_apps_tree {
-                verify_pinned_release_tree_artifact(
-                    &manifest,
-                    BUILTIN_APPS_ARTIFACT_NAME,
-                    BUILTIN_APPS_PATH,
-                    &actual_tree_digest,
-                )?;
-            } else {
-                for name in BOOT_BUILTIN_APP_ARTIFACT_NAMES {
-                    read_pinned_release_artifact(
-                        &manifest,
-                        name,
-                        &format!("{BUILTIN_APPS_PATH}/{name}"),
-                        &active_release_path,
-                    )?;
-                }
-            }
-            if actual_tree_digest != artifact.sha256 {
-                return Err(release_error(
-                    "build attestation chariox-builtin-apps artifact does not match the signed release",
-                ));
+        if !recorded.insert(name) {
+            return Err(mismatch(name, "is in it twice"));
+        }
+        if name == BUILTIN_APPS_ARTIFACT_NAME {
+            if verify_builtin_apps(&manifest, &active_release_path)? != artifact.sha256 {
+                return Err(mismatch(name, "has another sha256"));
             }
             continue;
         }
-        let installed_path = if codec_names.contains(&artifact.name.as_str()) {
-            format!("/usr/local/lib/chariox/display-codecs/{}", artifact.name)
-        } else if artifact.name == WORKFLOW_PUBLICATION_GATEWAY_ARTIFACT_NAME {
-            WORKFLOW_PUBLICATION_GATEWAY_PATH.to_string()
-        } else if artifact.name == AGENT_TRIGGER_GATEWAY_ARTIFACT_NAME {
-            AGENT_TRIGGER_GATEWAY_PATH.to_string()
-        } else {
-            format!("/usr/local/bin/{}", artifact.name)
+        let Some(signed) = manifest.artifacts.iter().find(|file| file.name == name) else {
+            if name == RELAY_ARTIFACT_NAME {
+                continue;
+            }
+            return Err(mismatch(name, "is not in the signed release"));
         };
-        let path = read_pinned_release_artifact(
-            &manifest,
-            &artifact.name,
-            &installed_path,
-            &active_release_path,
-        )?;
-        if digest_regular_file(&path)? != artifact.sha256 {
-            return Err(release_error(&format!(
-                "build attestation {} artifact does not match the signed release",
-                artifact.name
-            )));
+        if signed.sha256 != artifact.sha256 {
+            return Err(mismatch(name, "has another sha256"));
+        }
+        // The kernel's own file was read above, where this machine has it.
+        if name != KERNEL_ARTIFACT_NAME {
+            read_pinned_release_artifact(
+                &manifest,
+                name,
+                &signed.path.to_string_lossy(),
+                &active_release_path,
+            )?;
+        }
+    }
+    // Everything the builder makes must be in its record. Its own three files, the services, the
+    // licences and the folders of the slice are not.
+    let made_by_builder = |file: &&ReleaseArtifact| {
+        [
+            "/usr/local/bin",
+            "/usr/local/lib",
+            "/usr/local/share/chariox",
+        ]
+        .iter()
+        .any(|folder| file.path.starts_with(folder))
+            && !(file.path.starts_with(BUILTIN_APPS_PATH)
+                && recorded.contains(BUILTIN_APPS_ARTIFACT_NAME))
+    };
+    let built = manifest
+        .artifacts
+        .iter()
+        .filter(made_by_builder)
+        .map(|file| file.name.as_str());
+    for name in [KERNEL_ARTIFACT_NAME, RELAY_ARTIFACT_NAME]
+        .into_iter()
+        .chain(built)
+    {
+        if !recorded.contains(name) {
+            return Err(mismatch(name, "is missing in it"));
         }
     }
     Ok(VerifiedReleaseEvidence {
@@ -726,6 +609,52 @@ fn read_pinned_release_artifact(
     Ok(path)
 }
 
+/// The built-in Apps, signed as one folder on a shared machine and file by file on a rented one.
+/// Returns the digest of the whole folder.
+fn verify_builtin_apps(
+    manifest: &ReleaseManifest,
+    release_root: &Path,
+) -> Result<String, DaemonError> {
+    let folder = release_root.join(BUILTIN_APPS_PATH.trim_start_matches('/'));
+    let digest = digest_builtin_apps_tree(&folder)?;
+    if manifest
+        .artifacts
+        .iter()
+        .any(|artifact| artifact.name == BUILTIN_APPS_ARTIFACT_NAME)
+    {
+        verify_pinned_release_tree_artifact(
+            manifest,
+            BUILTIN_APPS_ARTIFACT_NAME,
+            BUILTIN_APPS_PATH,
+            &digest,
+        )?;
+        return Ok(digest);
+    }
+    for entry in
+        fs::read_dir(&folder).map_err(|error| release_io_error("built-in Apps tree", error))?
+    {
+        let entry = entry.map_err(|error| release_io_error("built-in Apps tree", error))?;
+        let path = Path::new(BUILTIN_APPS_PATH).join(entry.file_name());
+        let signed = manifest
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.path == path)
+            .ok_or_else(|| {
+                release_error(&format!(
+                    "built-in Apps file {} is not in the signed release",
+                    shown(&entry.file_name().to_string_lossy())
+                ))
+            })?;
+        read_pinned_release_artifact(
+            manifest,
+            &signed.name,
+            &path.to_string_lossy(),
+            release_root,
+        )?;
+    }
+    Ok(digest)
+}
+
 fn verify_pinned_release_tree_artifact(
     manifest: &ReleaseManifest,
     name: &str,
@@ -866,11 +795,6 @@ fn digest_builtin_apps_tree(dir: &Path) -> Result<String, DaemonError> {
     if archives != pins {
         return Err(release_error(
             "built-in Apps tree contains unpaired archive or publisher pin files",
-        ));
-    }
-    if !archives.contains("com.chariox.mail") {
-        return Err(release_error(
-            "built-in Apps tree must include com.chariox.mail.chariox-app and com.chariox.mail.publisher.json",
         ));
     }
     Ok(format!("sha256:{:x}", hash.finalize()))

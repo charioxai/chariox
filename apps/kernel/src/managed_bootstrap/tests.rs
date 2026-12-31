@@ -1982,6 +1982,11 @@ impl AttestedReleaseFixture {
                     "sha256": supervisor_digest,
                 },
                 {
+                    "name": "chariox-managed-bootstrap.service",
+                    "path": "/etc/systemd/system/chariox-managed-bootstrap.service",
+                    "sha256": format!("sha256:{:x}", Sha256::digest(b"[Service]")),
+                },
+                {
                     "name": "chariox-build-attestation",
                     "path": "/usr/lib/chariox/build-attestation.json",
                     "sha256": format!("sha256:{:x}", Sha256::digest(&attestation)),
@@ -2666,16 +2671,19 @@ fn managed_release_evidence_verifies_display_codec_attestation() {
         ("valid", None),
         (
             "incomplete-libs",
-            Some("incomplete display codec artifact set"),
+            Some("\"libavutil.so.59\" is not in the signed release"),
         ),
         (
             "missing-notice",
-            Some("incomplete display codec artifact set"),
+            Some("\"FFMPEG-NOTICE.txt\" is not in the signed release"),
         ),
-        ("wrong-path", Some("libavcodec.so.61 artifact is ambiguous")),
+        (
+            "wrong-path",
+            Some("/usr/local/bin/libavcodec.so.61 is outside the folders of Chariox"),
+        ),
         (
             "wrong-digest",
-            Some("libavcodec.so.61 artifact does not match"),
+            Some("\"libavcodec.so.61\" has another sha256"),
         ),
         (
             "tampered-codec",
@@ -2683,7 +2691,7 @@ fn managed_release_evidence_verifies_display_codec_attestation() {
         ),
         (
             "partial-attestation",
-            Some("source identity or target is invalid"),
+            Some("\"FFMPEG-NOTICE.txt\" is missing in it"),
         ),
     ] {
         let fixture = AttestedReleaseFixture::with_codecs(
@@ -2735,26 +2743,18 @@ fn managed_release_evidence_verifies_display_codec_attestation() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
-fn managed_release_evidence_verifies_builtin_apps_and_refuses_absent_or_tampered() {
+fn managed_release_evidence_takes_the_signed_builtin_apps_and_refuses_unsigned_or_tampered() {
     for (case, expected_error) in [
         ("tree", None),
         ("boot-release", None),
-        ("absent", Some("must list exactly the built-in Apps")),
-        (
-            "boot-without-calendar",
-            Some("must list exactly the built-in Apps"),
-        ),
-        (
-            "boot-without-mail",
-            Some("must list exactly the built-in Apps"),
-        ),
+        // The packagers decide which Apps a release has; the machine takes what is signed.
+        ("absent", None),
+        ("boot-without-calendar", None),
+        ("boot-without-mail", None),
+        ("boot-with-camera", None),
         (
             "boot-without-calendar-pin",
-            Some("must list exactly the built-in Apps"),
-        ),
-        (
-            "boot-with-camera",
-            Some("must list exactly the built-in Apps"),
+            Some("\"com.chariox.calendar.publisher.json\" is not in the signed release"),
         ),
         (
             "boot-tampered-calendar",
@@ -2762,7 +2762,7 @@ fn managed_release_evidence_verifies_builtin_apps_and_refuses_absent_or_tampered
         ),
         (
             "missing-attestation",
-            Some("source identity or target is invalid"),
+            Some("\"chariox-builtin-apps\" is missing in it"),
         ),
         ("wrong-attestation-digest", Some("chariox-builtin-apps")),
         ("wrong-path", Some("chariox-builtin-apps")),

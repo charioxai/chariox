@@ -683,9 +683,9 @@ fn row3009_resolves_shipped_workflow_publication_gateway_matching_release_manife
         .expect("workspace root");
     let release_bundle = fs::read_to_string(repo_root.join("scripts/release-bundle.mjs"))
         .expect("read release-bundle.mjs");
-    let boot_release =
-        fs::read_to_string(repo_root.join("deploy/runtime-release/boot-release.mjs"))
-            .expect("read boot-release.mjs");
+    let release_files =
+        fs::read_to_string(repo_root.join("deploy/runtime-release/release-files.json"))
+            .expect("read release-files.json");
     let extract_quoted = |source: &str, needle: &str| -> String {
         let after = source
             .split_once(needle)
@@ -704,8 +704,10 @@ fn row3009_resolves_shipped_workflow_publication_gateway_matching_release_manife
     let shipped_relative = format!("{gateway_dir}/{gateway_file}");
     let expected_boot_path = format!("/usr/local/{shipped_relative}");
     assert!(
-        boot_release.contains(&format!("['{gateway_file}', '{expected_boot_path}']")),
-        "boot-release.mjs must ship {gateway_file} at {expected_boot_path}"
+        release_files.contains(&format!(
+            r#""name": "{gateway_file}", "path": "{expected_boot_path}", "signed": ["rented", "shared"]"#
+        )),
+        "the release list must ship {gateway_file} at {expected_boot_path}"
     );
 
     let temp = crate::test_support::TestTempDir::new("row3009-pub-gateway");
