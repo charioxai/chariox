@@ -3147,7 +3147,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const tileNow = performance.now();
       for (const id of shapes.keys()) {
         const node = nodes.get(id), kind = kindOf.get(id); if (!node?.isConnected) continue;
-        if (kind === 'tile') {
+        if (kind === 'tile' || kind === 'frame') {
           if (urgent && !dirty.attrs.has(node)) {
             const since = tileDeferredSince.get(id) ?? tileNow;
             if (!tileDeferredSince.has(id)) tileDeferredSince.set(id, since);

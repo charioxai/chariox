@@ -265,11 +265,12 @@ test('row 3079: cross-origin iframe starting at height 0 is re-announced when it
   const vm = await import('node:vm');
   const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
 
+  const observers = [];
   class FakeMutationObserver {
-    constructor(cb) { this.cb = cb; }
+    constructor(cb) { this.cb = cb; this.pending = []; observers.push(this); }
     observe() {}
     disconnect() {}
-    takeRecords() { return []; }
+    takeRecords() { const out = this.pending; this.pending = []; return out; }
   }
   class FakePerformanceObserver { observe() {} disconnect() {} }
   const defaultStyle = {
@@ -319,21 +320,29 @@ test('row 3079: cross-origin iframe starting at height 0 is re-announced when it
   doc.getElementsByTagName = () => allNodes;
 
   const frameRect = { x: 20, y: 40, width: 400, height: 0 };
+  let frameRectReads = 0;
   const signInFrame = makeNode('iframe', body, frameRect, { id: 'signInFrame', contentDocument: null });
-  signInFrame.getBoundingClientRect = () => ({
-    x: frameRect.x, y: frameRect.y, left: frameRect.x, top: frameRect.y,
-    width: frameRect.width, height: frameRect.height,
-    right: frameRect.x + frameRect.width, bottom: frameRect.y + frameRect.height,
-  });
+  signInFrame.getBoundingClientRect = () => {
+    frameRectReads += 1;
+    return {
+      x: frameRect.x, y: frameRect.y, left: frameRect.x, top: frameRect.y,
+      width: frameRect.width, height: frameRect.height,
+      right: frameRect.x + frameRect.width, bottom: frameRect.y + frameRect.height,
+    };
+  };
 
+  let nowMs = 100;
+  const scheduledTimers = [];
   const win = {
     document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
     AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 }, ShadowRoot: function ShadowRoot() {},
     devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
     getComputedStyle: (el) => el._style ?? defaultStyle,
     addEventListener() {}, removeEventListener() {},
-    setTimeout, clearTimeout, requestAnimationFrame: (fn) => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
-    performance: { now: () => 0 },
+    setTimeout: (fn, ms) => { const id = scheduledTimers.length + 1; scheduledTimers.push({ id, fn, ms, cleared: false }); return id; },
+    clearTimeout: (id) => { const entry = scheduledTimers.find(t => t.id === id); if (entry) entry.cleared = true; },
+    requestAnimationFrame: (fn) => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
+    performance: { now: () => nowMs },
   };
   win.window = win; win.top = win; win.parent = win;
   doc.defaultView = win;
@@ -347,8 +356,19 @@ test('row 3079: cross-origin iframe starting at height 0 is re-announced when it
     assert.ok(initialFrame && initialFrame.foreign === true, 'initial snapshot reports foreign iframe');
     assert.deepEqual(Array.from(initialFrame.size), [400, 0]);
 
-    // 2. Frame grows to 300 px tall -> next drain must re-announce it in a children op with foreign:true & size [400, 300]
-    // so processDelta() attaches it as a live cross-origin frame instead of leaving it opaque.
+    // 2. Urgent DOM echo (typing/hover attribute mutation on an unrelated node) must NOT call
+    // getBoundingClientRect() on a hidden 0x0 foreign iframe (avoids forcing full-document layout).
+    frameRectReads = 0;
+    body.attributes.push({ name: 'class', value: 'hovered' });
+    observers[0].cb([{ type: 'attributes', target: body, attributeName: 'class' }]);
+    const urgentDelta = obs.drain(false, true);
+    assert.equal(frameRectReads, 0, 'urgent drain must defer getBoundingClientRect() on untouched 0x0 foreign iframe');
+    assert.ok(urgentDelta.ops.some(op => op.op === 'attr' && op.name === 'class'), 'urgent echo still ships immediately');
+    assert.ok(scheduledTimers.some(t => !t.cleared && t.ms === 100), 'deferred frame check must schedule the 100ms idle wake');
+
+    // 3. Frame grows to 300 px tall -> after the idle wake, non-urgent drain reads its box and
+    // re-announces it via op:children with foreign:true & size [400, 300] so processDelta() attaches it live.
+    nowMs += 100;
     frameRect.height = 300;
     const delta = obs.drain();
     const childrenOp = delta.ops.find(op => op.op === 'children' && op.nodes?.some(n => n.attrs?.id === 'signInFrame'));
@@ -358,14 +378,14 @@ test('row 3079: cross-origin iframe starting at height 0 is re-announced when it
     assert.deepEqual(Array.from(grownNode.size), [400, 300]);
     assert.notEqual(grownNode.id, initialFrame.id, 'replaceNode issues a fresh node id for live attach');
 
-    // 3. Verify Mirror2.processDelta-style attach filter treats the re-announced [400, 300] frame as visible (live), not zeroArea!
+    // 4. Verify Mirror2.processDelta-style attach filter treats the re-announced [400, 300] frame as visible (live), not zeroArea!
     const foreign = childrenOp.nodes.filter(r => r.foreign);
     const zeroArea = foreign.filter(r => Array.isArray(r.size) && (r.size[0] <= 0 || r.size[1] <= 0)).map(r => r.id);
     const visible = foreign.filter(r => !(Array.isArray(r.size) && (r.size[0] <= 0 || r.size[1] <= 0))).map(r => r.id);
     assert.deepEqual(Array.from(zeroArea), []);
     assert.deepEqual(Array.from(visible), [grownNode.id]);
 
-    // 4. Subsequent resizes once visible must NOT keep replacing the live attached frame.
+    // 5. Subsequent resizes once visible must NOT keep replacing the live attached frame.
     frameRect.height = 360;
     const delta2 = obs.drain();
     const repeatedChildren = delta2.ops.find(op => op.op === 'children' && op.nodes?.some(n => n.attrs?.id === 'signInFrame'));
