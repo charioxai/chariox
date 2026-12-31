@@ -31,6 +31,7 @@ export const uninstallAppConfirmStyles = `
     padding: 0 max(var(--density-pad-inline), env(safe-area-inset-right)) max(var(--density-pad-inline), env(safe-area-inset-bottom)) max(var(--density-pad-inline), env(safe-area-inset-left));
   }
   .terminal-os .uninstall-app-popup[data-phone-sheet] > .phone-sheet-controls { display: none; }
+  .terminal-os .uninstall-app-popup .uninstall-app-checkbox { box-sizing: border-box; min-height: var(--touch-target); }
   .terminal-os .uninstall-app-popup[data-phone-sheet] .dialog-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .terminal-os .uninstall-app-popup[data-phone-sheet] .dialog-actions > button { min-height: calc(var(--density-row) + var(--density-gap) + var(--density-pad-block)); }
 }
