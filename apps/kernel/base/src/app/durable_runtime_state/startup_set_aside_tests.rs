@@ -1,0 +1,632 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use rusqlite::Connection;
+use serde_json::json;
+
+use crate::app::{DaemonApp, KernelSessionService};
+use crate::config::DaemonConfig;
+use crate::durable_snapshot::{DurableSnapshotScheduler, DurableSnapshotSources};
+use crate::durable_state::{DurableCheckpointEntity, DurableKernelStateStore};
+use crate::history::SessionHistoryEntryKind;
+use crate::provider::AgentPermissionLevel;
+use crate::session::{CollaborationLevel, CreateSessionRequest, SessionInvite};
+
+fn room_notices(app: &DaemonApp, room_id: &str) -> Vec<String> {
+    app.operational_history_store()
+        .load_session_history_entries(room_id, None)
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.kind == SessionHistoryEntryKind::Notice)
+        .map(|entry| entry.text)
+        .collect()
+}
+
+fn raw_event_payload(db_path: &std::path::Path, sequence: u64) -> Option<String> {
+    let conn = Connection::open(db_path).unwrap();
+    conn.query_row(
+        "SELECT payload_json FROM durable_state_events WHERE sequence = ?1",
+        [sequence as i64],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+}
+
+fn corrupt_event_payload(db_path: &std::path::Path, sequence: u64, raw: &str) {
+    let conn = Connection::open(db_path).unwrap();
+    conn.execute(
+        "UPDATE durable_state_events SET payload_json = ?1 WHERE sequence = ?2",
+        rusqlite::params![raw, sequence as i64],
+    )
+    .unwrap();
+}
+
+#[test]
+fn damaged_record_at_front_middle_and_end_keeps_machine_starting_and_disk_untouched() {
+    for position in ["front", "middle", "end"] {
+        let config = DaemonConfig::for_tests();
+        let (room_a, room_b, damaged_seq, bad_raw) = {
+            let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+            let store = app.durable_state_store();
+            let mut svc = KernelSessionService::new(&mut app);
+            let front_seq = if position == "front" {
+                Some(
+                    store
+                        .append_event(
+                            "session.activity.updated",
+                            Some("early-room".into()),
+                            json!({}),
+                        )
+                        .unwrap()
+                        .sequence,
+                )
+            } else {
+                None
+            };
+            let (a, _) = svc
+                .create_session(CreateSessionRequest::new("alpha", "alpha"))
+                .unwrap();
+            let middle_seq = if position == "middle" {
+                Some(
+                    store
+                        .append_event(
+                            "session.activity.updated",
+                            Some(a.id().to_string()),
+                            json!({ "last_activity_at_ms": 12345 }),
+                        )
+                        .unwrap()
+                        .sequence,
+                )
+            } else {
+                None
+            };
+            let (b, _) = svc
+                .create_session(CreateSessionRequest::new("beta", "beta"))
+                .unwrap();
+            let end_seq = if position == "end" {
+                Some(
+                    store
+                        .append_event(
+                            "session.activity.updated",
+                            Some(a.id().to_string()),
+                            json!({ "last_activity_at_ms": 99999 }),
+                        )
+                        .unwrap()
+                        .sequence,
+                )
+            } else {
+                None
+            };
+            let seq = front_seq.or(middle_seq).or(end_seq).unwrap();
+            let bad = "{truncated-json";
+            (a.id().to_string(), b.id().to_string(), seq, bad)
+        };
+        corrupt_event_payload(&config.durable_state_path(), damaged_seq, bad_raw);
+
+        let app = DaemonApp::bootstrap(config.clone()).unwrap_or_else(|e| {
+            panic!("start must succeed with damaged record at {position}: {e}")
+        });
+        assert!(
+            app.sessions().has_session(&room_a),
+            "{position}: room A restored"
+        );
+        assert!(
+            app.sessions().has_session(&room_b),
+            "{position}: room B restored"
+        );
+        assert_eq!(
+            raw_event_payload(&config.durable_state_path(), damaged_seq).as_deref(),
+            Some(bad_raw),
+            "{position}: damaged record must stay untouched on disk"
+        );
+        let snap = app.durable_state_store().startup_set_aside().snapshot();
+        assert_eq!(snap.damaged_total, 1, "{position}: {snap:?}");
+        assert_eq!(snap.unknown_kind_total, 0, "{position}: {snap:?}");
+
+        if position != "front" {
+            let notices_a = room_notices(&app, &room_a);
+            assert_eq!(
+                notices_a.len(),
+                1,
+                "{position}: one plain sentence on room A: {notices_a:?}"
+            );
+            assert!(
+                notices_a[0].contains("could not be read"),
+                "{position}: plain sentence: {:?}",
+                notices_a[0]
+            );
+            assert!(
+                !notices_a[0].contains("durable_state_events")
+                    && !notices_a[0].contains("payload_json"),
+                "{position}: no internal names in user notice: {:?}",
+                notices_a[0]
+            );
+            assert!(
+                room_notices(&app, &room_b).is_empty(),
+                "{position}: healthy room B gets no warning notice"
+            );
+        }
+    }
+}
+
+#[test]
+fn middle_damage_then_work_in_other_room_and_checkpoint_then_repair_recovers_everything() {
+    let config = DaemonConfig::for_tests();
+    let (room_a, room_b, middle_seq, original_payload) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (a, _) = svc
+            .create_session(CreateSessionRequest::new("alpha", "alpha"))
+            .unwrap();
+        let mut pinned_a = a.clone();
+        pinned_a.set_pinned(true);
+        let mid = store
+            .append_event(
+                "session.updated",
+                Some(a.id().to_string()),
+                json!({ "session": pinned_a, "reason": "pin_alpha" }),
+            )
+            .unwrap();
+        let (b, _) = svc
+            .create_session(CreateSessionRequest::new("beta", "beta"))
+            .unwrap();
+        let orig = raw_event_payload(&config.durable_state_path(), mid.sequence).unwrap();
+        (a.id().to_string(), b.id().to_string(), mid.sequence, orig)
+    };
+
+    // Corrupt Room A's middle pin record before Start 1.
+    corrupt_event_payload(&config.durable_state_path(), middle_seq, "{broken-pin");
+
+    // Start 1: boot succeeds, Room A is not pinned (middle record set aside),
+    // do real work in Room B, and attempt checkpoints.
+    {
+        let app = DaemonApp::bootstrap(config.clone()).expect("Start 1 succeeds");
+        assert!(app.sessions().has_session(&room_a));
+        assert!(app.sessions().has_session(&room_b));
+        assert!(!app.sessions().get_session(&room_a).unwrap().pinned());
+        assert!(app.durable_state_store().has_startup_set_aside_records());
+
+        // Work in Room B persists normally as a new durable event.
+        let mut pinned_b = app.sessions().get_session(&room_b).unwrap();
+        pinned_b.set_pinned(true);
+        app.durable_state_store()
+            .append_event(
+                "session.updated",
+                Some(room_b.clone()),
+                json!({ "session": pinned_b, "reason": "work_in_beta" }),
+            )
+            .unwrap();
+
+        // Trigger both manual snapshot and periodic checkpoint scheduler.
+        app.save_durable_state_snapshot().unwrap();
+        let scheduler = DurableSnapshotScheduler::new(
+            config.daemon_id.clone(),
+            DurableSnapshotSources {
+                durable_state: app.durable_state_store(),
+                sessions: app.session_state_store(),
+                agents: app.agents.clone(),
+                slices: app.slices(),
+                metaagent_events: app.metaagent_events.clone(),
+                prompts: app.prompt_state_owner.clone(),
+            },
+            1,
+        );
+        let tick = scheduler.tick_once().unwrap();
+        assert!(
+            !tick.wrote_snapshot,
+            "checkpoint must not overwrite or advance past set-aside records"
+        );
+    }
+
+    // Verify Room A's damaged record is still untouched on disk after Stop 1,
+    // and survives a second degraded restart after Room B's work + checkpoint attempt.
+    assert_eq!(
+        raw_event_payload(&config.durable_state_path(), middle_seq).as_deref(),
+        Some("{broken-pin")
+    );
+    {
+        let app_degraded_2 =
+            DaemonApp::bootstrap(config.clone()).expect("second degraded restart succeeds");
+        assert!(app_degraded_2.sessions().has_session(&room_a));
+        assert!(app_degraded_2
+            .sessions()
+            .get_session(&room_b)
+            .unwrap()
+            .pinned());
+        assert!(app_degraded_2
+            .durable_state_store()
+            .has_startup_set_aside_records());
+        assert_eq!(
+            raw_event_payload(&config.durable_state_path(), middle_seq).as_deref(),
+            Some("{broken-pin")
+        );
+    }
+
+    // Repair Room A's record by hand in SQLite.
+    corrupt_event_payload(&config.durable_state_path(), middle_seq, &original_payload);
+
+    // Start 2: BOTH Room A's repaired pin AND Room B's post-Start-1 work are restored!
+    let app2 = DaemonApp::bootstrap(config).expect("Start 2 after manual repair succeeds");
+    assert!(!app2.durable_state_store().has_startup_set_aside_records());
+    assert!(
+        app2.sessions().get_session(&room_a).unwrap().pinned(),
+        "Room A's repaired middle record must replay again"
+    );
+    assert!(
+        app2.sessions().get_session(&room_b).unwrap().pinned(),
+        "Room B's work done during degraded Start 1 must survive"
+    );
+}
+
+#[test]
+fn damaged_permission_and_sharing_records_fail_closed_with_plain_sentence() {
+    let config = DaemonConfig::for_tests();
+    let (room_id, agent_id, revoke_seq, share_seq) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, mut agent) = svc
+            .create_session(CreateSessionRequest::new("shared-room", "shared-room"))
+            .unwrap();
+        let mut shared = app.sessions().get_session(room.id()).unwrap();
+        shared.add_member(
+            "guest-user",
+            Some(shared.owner_user_id().to_string()),
+            CollaborationLevel::Full,
+        );
+        shared.add_invite(SessionInvite::new(
+            "invite-1",
+            room.id(),
+            shared.owner_user_id(),
+            100,
+            None,
+            None,
+            CollaborationLevel::Full,
+        ));
+        store
+            .append_event(
+                "session.updated",
+                Some(room.id().to_string()),
+                json!({ "session": shared, "reason": "share_room" }),
+            )
+            .unwrap();
+
+        agent.grant_mcp("calendar-mcp");
+        agent.set_permission_level_override(Some(AgentPermissionLevel::Yolo));
+        store
+            .append_event(
+                "agent.updated",
+                Some(agent.id().to_string()),
+                json!({ "agent": agent, "source": "grant_mcp" }),
+            )
+            .unwrap();
+
+        // Later revocation & sharing removal events become unreadable on disk.
+        let revoke = store
+            .append_event("agent.mcp_revoked", Some(agent.id().to_string()), json!({}))
+            .unwrap();
+        let share = store
+            .append_event("session.updated", Some(room.id().to_string()), json!({}))
+            .unwrap();
+        (
+            room.id().to_string(),
+            agent.id().to_string(),
+            revoke.sequence,
+            share.sequence,
+        )
+    };
+    corrupt_event_payload(&config.durable_state_path(), revoke_seq, "{bad-revoke");
+    corrupt_event_payload(&config.durable_state_path(), share_seq, "{bad-share");
+
+    let app = DaemonApp::bootstrap(config.clone()).expect("must start failing permissions closed");
+    let room = app.sessions().get_session(&room_id).unwrap();
+    let agent = app.agents.get_agent(&agent_id).unwrap();
+    assert!(
+        agent.mcp_grants().is_empty(),
+        "damaged mcp_revoked must never leave MCP grant open: {:?}",
+        agent.mcp_grants()
+    );
+    assert!(
+        !room.has_member("guest-user"),
+        "damaged session.updated must close non-owner guest access"
+    );
+    assert!(
+        room.invites().is_empty(),
+        "damaged session.updated must close open invites"
+    );
+    let notices = room_notices(&app, &room_id);
+    assert_eq!(notices.len(), 1);
+    assert!(
+        notices[0].contains("access or sharing") && notices[0].contains("kept closed"),
+        "plain access fail-closed sentence expected, got: {:?}",
+        notices[0]
+    );
+    // Original damaged rows remain untouched on disk.
+    assert_eq!(
+        raw_event_payload(&config.durable_state_path(), revoke_seq).as_deref(),
+        Some("{bad-revoke")
+    );
+}
+
+#[test]
+fn damaged_closure_and_deletion_records_do_not_silently_revive() {
+    let config = DaemonConfig::for_tests();
+    let (room_id, agent_id, del_agent_seq, end_room_seq) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, agent) = svc
+            .create_session(CreateSessionRequest::new("closing-room", "closing-room"))
+            .unwrap();
+        let del = store
+            .append_event("agent.deleted", Some(agent.id().to_string()), json!({}))
+            .unwrap();
+        let ended = store
+            .append_event("session.ended", Some(room.id().to_string()), json!({}))
+            .unwrap();
+        (
+            room.id().to_string(),
+            agent.id().to_string(),
+            del.sequence,
+            ended.sequence,
+        )
+    };
+    corrupt_event_payload(&config.durable_state_path(), del_agent_seq, "{bad-del");
+    corrupt_event_payload(&config.durable_state_path(), end_room_seq, "{bad-end");
+
+    let app = DaemonApp::bootstrap(config.clone()).expect("must start on damaged closure records");
+    assert!(
+        app.agents.get_agent(&agent_id).is_err(),
+        "agent with damaged agent.deleted must not come back to life"
+    );
+    let notices = room_notices(&app, &room_id);
+    assert_eq!(notices.len(), 1, "Room must be clearly marked: {notices:?}");
+    assert!(notices[0].contains("could not be read"));
+    assert_eq!(
+        raw_event_payload(&config.durable_state_path(), end_room_seq).as_deref(),
+        Some("{bad-end")
+    );
+}
+
+#[test]
+fn unknown_newer_version_kinds_are_set_aside_and_counted_without_user_error() {
+    let config = DaemonConfig::for_tests();
+    let (room_id, unknown_seq) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, _) = svc
+            .create_session(CreateSessionRequest::new("future-room", "future-room"))
+            .unwrap();
+        let evt = store
+            .append_event(
+                "future.feature.recorded",
+                Some(room.id().to_string()),
+                json!({ "session_id": room.id(), "v": 99 }),
+            )
+            .unwrap();
+        store
+            .save_entity_checkpoint(
+                &config.daemon_id,
+                evt.sequence,
+                vec![
+                    DurableCheckpointEntity {
+                        kind: "sessions".into(),
+                        id: room.id().to_string(),
+                        payload_json: serde_json::to_string(&room).unwrap(),
+                    },
+                    DurableCheckpointEntity {
+                        kind: "future_widgets".into(),
+                        id: "widget-1".into(),
+                        payload_json: json!({ "session_id": room.id(), "x": 1 }).to_string(),
+                    },
+                ],
+            )
+            .unwrap();
+        // Also append another unknown event AFTER the checkpoint so both checkpoint and replay see one.
+        let after = store
+            .append_event(
+                "future.feature.after_checkpoint",
+                Some(room.id().to_string()),
+                json!({ "session_id": room.id(), "v": 100 }),
+            )
+            .unwrap();
+        (room.id().to_string(), after.sequence)
+    };
+
+    let app = DaemonApp::bootstrap(config.clone()).expect("unknown newer kinds must boot cleanly");
+    assert!(app.sessions().has_session(&room_id));
+    let snap = app.durable_state_store().startup_set_aside().snapshot();
+    assert_eq!(
+        snap.damaged_total, 0,
+        "unknown kinds are not damage: {snap:?}"
+    );
+    assert_eq!(
+        snap.unknown_kind_total, 2,
+        "checkpoint + replay unknown kinds counted: {snap:?}"
+    );
+    assert!(
+        room_notices(&app, &room_id).is_empty(),
+        "unknown kinds from a newer version must never show an error notice to the person"
+    );
+    assert!(raw_event_payload(&config.durable_state_path(), unknown_seq).is_some());
+}
+
+#[test]
+fn damaged_checkpoint_entity_and_legacy_old_database_still_boot_other_rooms() {
+    let config = DaemonConfig::for_tests();
+    let (healthy_id, broken_id) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (healthy, _) = svc
+            .create_session(CreateSessionRequest::new("healthy", "healthy"))
+            .unwrap();
+        let (broken, _) = svc
+            .create_session(CreateSessionRequest::new("broken", "broken"))
+            .unwrap();
+        // Simulate an older-format database with an unscoped legacy checkpoint table
+        // containing one healthy Room and one corrupted Room row, plus a damaged
+        // retired_sessions row and a damaged legacy snapshot row.
+        let conn = Connection::open(config.durable_state_path()).unwrap();
+        conn.execute(
+            "INSERT INTO durable_state_checkpoint_manifest(sequence, timestamp_ms)
+             VALUES (100, 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO durable_state_checkpoint_entities(entity_kind, entity_id, checkpoint_sequence, payload_json)
+             VALUES ('sessions', ?1, 100, ?2)",
+            rusqlite::params![healthy.id(), serde_json::to_string(&healthy).unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO durable_state_checkpoint_entities(entity_kind, entity_id, checkpoint_sequence, payload_json)
+             VALUES ('sessions', ?1, 100, '{corrupt-old-checkpoint-row')",
+            rusqlite::params![broken.id()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO durable_state_snapshots(sequence, timestamp_ms, payload_json)
+             VALUES (101, 1001, '{corrupt-legacy-snapshot')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO retired_sessions(owner_id, session_id, project_id, payload)
+             VALUES (?1, 'retired-corrupt-1', 'proj-1', '{corrupt-retired-session')",
+            rusqlite::params![&config.daemon_id],
+        )
+        .unwrap();
+        (healthy.id().to_string(), broken.id().to_string())
+    };
+
+    let app = DaemonApp::bootstrap(config.clone()).expect("old DB with one corrupt entity boots");
+    assert!(app.sessions().has_session(&healthy_id));
+    assert!(!app.sessions().has_session(&broken_id));
+    let snap = app.durable_state_store().startup_set_aside().snapshot();
+    assert!(snap.damaged_total >= 3, "{snap:?}");
+    // Corrupt rows remain untouched in SQLite (both checkpoint and retired_sessions).
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM durable_state_checkpoint_entities WHERE entity_id = ?1",
+            [&broken_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    let retired_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM retired_sessions WHERE session_id = 'retired-corrupt-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(retired_count, 1);
+}
+
+#[test]
+fn big_history_resilient_replay_prints_overhead_comparison() {
+    let config = DaemonConfig::for_tests();
+    {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let mut room_ids = Vec::new();
+        for i in 0..10 {
+            let (room, _) = svc
+                .create_session(CreateSessionRequest::new(
+                    format!("perf-room-{i}"),
+                    format!("perf-room-{i}"),
+                ))
+                .unwrap();
+            room_ids.push(room.id().to_string());
+        }
+        for i in 0..1_500_u64 {
+            let rid = &room_ids[(i as usize) % room_ids.len()];
+            store
+                .append_event(
+                    "session.activity.updated",
+                    Some(rid.clone()),
+                    json!({ "last_activity_at_ms": 1_000_000 + i }),
+                )
+                .unwrap();
+        }
+    }
+    let store = DurableKernelStateStore::open(config.durable_state_path()).unwrap();
+    let mut strict_us = Vec::new();
+    let mut resilient_us = Vec::new();
+    // Warm up once.
+    let _ = crate::app::durable_runtime_state::replay::check_durable_replay_with_mode(
+        &config.daemon_id,
+        &store,
+        false,
+    )
+    .unwrap();
+    for round in 0..9 {
+        if round % 2 == 0 {
+            let t0 = std::time::Instant::now();
+            crate::app::durable_runtime_state::replay::check_durable_replay_with_mode(
+                &config.daemon_id,
+                &store,
+                false,
+            )
+            .unwrap();
+            strict_us.push(t0.elapsed().as_micros());
+
+            let t1 = std::time::Instant::now();
+            crate::app::durable_runtime_state::replay::check_durable_replay_with_mode(
+                &config.daemon_id,
+                &store,
+                true,
+            )
+            .unwrap();
+            resilient_us.push(t1.elapsed().as_micros());
+        } else {
+            let t1 = std::time::Instant::now();
+            crate::app::durable_runtime_state::replay::check_durable_replay_with_mode(
+                &config.daemon_id,
+                &store,
+                true,
+            )
+            .unwrap();
+            resilient_us.push(t1.elapsed().as_micros());
+
+            let t0 = std::time::Instant::now();
+            crate::app::durable_runtime_state::replay::check_durable_replay_with_mode(
+                &config.daemon_id,
+                &store,
+                false,
+            )
+            .unwrap();
+            strict_us.push(t0.elapsed().as_micros());
+        }
+        assert!(!store.has_startup_set_aside_records());
+    }
+    strict_us.sort_unstable();
+    resilient_us.sort_unstable();
+    eprintln!(
+        "ROW3248_REPLAY_BENCH: strict_median_us={} resilient_median_us={} delta_pct={:.2}%",
+        strict_us[4],
+        resilient_us[4],
+        ((resilient_us[4] as f64 - strict_us[4] as f64) / (strict_us[4].max(1) as f64)) * 100.0
+    );
+}
+
+#[test]
+fn fatal_wrong_database_user_version_still_stops_startup() {
+    let config = DaemonConfig::for_tests();
+    {
+        let _app = DaemonApp::bootstrap(config.clone()).unwrap();
+    }
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    conn.pragma_update(None, "user_version", 99_i32).unwrap();
+    drop(conn);
+
+    let err = DaemonApp::bootstrap(config)
+        .err()
+        .expect("wrong database version must still stop startup");
+    assert!(!err.to_string().is_empty());
+}

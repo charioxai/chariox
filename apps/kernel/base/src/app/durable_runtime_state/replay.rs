@@ -123,6 +123,21 @@ pub fn check_durable_replay(
     daemon_id: &str,
     store: &DurableKernelStateStore,
 ) -> Result<(), ReplayFailure> {
+    check_durable_replay_with_mode(daemon_id, store, false)?;
+    crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptStore::restore_checked(
+        store.clone(),
+    )?;
+    Ok(())
+}
+
+pub(crate) fn check_durable_replay_with_mode(
+    daemon_id: &str,
+    store: &DurableKernelStateStore,
+    resilient: bool,
+) -> Result<(), ReplayFailure> {
+    if resilient {
+        store.startup_set_aside().reset();
+    }
     ReplayState {
         daemon_id,
         sessions: &SessionStateStore::new(
@@ -138,10 +153,7 @@ pub fn check_durable_replay(
         attached_provider_transcript_cursors: &AttachedProviderTranscriptCursorStore::default(),
         app: None,
     }
-    .replay(store)?;
-    crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptStore::restore_checked(
-        store.clone(),
-    )?;
+    .replay_with_mode(store, resilient)?;
     Ok(())
 }
 
@@ -174,37 +186,58 @@ impl<'a> ReplayState<'a> {
         }
     }
 
-    pub fn replay(
+    pub fn replay_resilient(
         &self,
         durable_state: &DurableKernelStateStore,
     ) -> Result<ReplayStats, ReplayFailure> {
+        self.replay_with_mode(durable_state, true)
+    }
+
+    fn replay_with_mode(
+        &self,
+        durable_state: &DurableKernelStateStore,
+        resilient: bool,
+    ) -> Result<ReplayStats, ReplayFailure> {
         let snapshot_started = Instant::now();
-        let snapshot = durable_state.latest_snapshot_for_owner(self.daemon_id)?;
+        let snapshot = if resilient {
+            durable_state.latest_snapshot_for_owner_resilient(self.daemon_id)?
+        } else {
+            durable_state.latest_snapshot_for_owner(self.daemon_id)?
+        };
         // Populate historical Room lookup before the live-only restore drops
         // ended checkpoint records. Replay ordering is part of the migration.
-        durable_state.backfill_retired_sessions(self.daemon_id, snapshot.as_ref())?;
+        durable_state.backfill_retired_sessions_with_mode(
+            self.daemon_id,
+            snapshot.as_ref(),
+            resilient,
+        )?;
         // Before anything takes up stored work: an older kernel may have ended a Room
         // and left its waiting run. A failure here must not keep the kernel from
         // starting; an ended Room's runs are not taken up either way.
-        match durable_state.settle_ended_rooms(self.daemon_id) {
-            Ok(0) => {}
-            Ok(rooms) => crate::logging::info_with_fields(
-                "durable_state.restore",
-                "stopped the workflow runs left over in ended Rooms",
-                serde_json::json!({ "rooms": rooms }),
-            ),
-            Err(error) => crate::logging::warn_with_fields(
-                "durable_state.restore",
-                "the workflow runs left over in ended Rooms could not be stopped",
-                serde_json::json!({ "error": error.to_string() }),
-            ),
+        if !resilient || !durable_state.has_startup_set_aside_records() {
+            match durable_state.settle_ended_rooms(self.daemon_id) {
+                Ok(0) => {}
+                Ok(rooms) => crate::logging::info_with_fields(
+                    "durable_state.restore",
+                    "stopped the workflow runs left over in ended Rooms",
+                    serde_json::json!({ "rooms": rooms }),
+                ),
+                Err(error) => crate::logging::warn_with_fields(
+                    "durable_state.restore",
+                    "the workflow runs left over in ended Rooms could not be stopped",
+                    serde_json::json!({ "error": error.to_string() }),
+                ),
+            }
         }
         let replay_after_sequence = match snapshot {
             Some(snapshot) => {
-                if self
-                    .restore_durable_state_snapshot(snapshot.payload)
-                    .map_err(|error| ReplayFailure::at_snapshot(snapshot.sequence, error))?
-                {
+                let restored = if resilient {
+                    self.restore_durable_state_snapshot_resilient(snapshot.payload, durable_state)?
+                } else {
+                    self.restore_durable_state_snapshot(snapshot.payload)
+                        .map_err(|error| ReplayFailure::at_snapshot(snapshot.sequence, error))?
+                };
+                if restored {
                     snapshot.sequence
                 } else {
                     crate::logging::info_with_fields(
@@ -226,21 +259,96 @@ impl<'a> ReplayState<'a> {
         let mut replay_cursor = replay_after_sequence;
         let mut replayed_event_count = 0usize;
         loop {
-            let events = durable_state
-                .load_restore_events_after_batch(replay_cursor, DURABLE_EVENT_REPLAY_BATCH_SIZE)?;
-            if events.is_empty() {
-                break;
-            }
-            for event in events {
-                replay_cursor = replay_cursor.max(event.sequence);
-                self.restore_durable_state_event(&event, &mut diagnostics)
-                    .map_err(|error| {
-                        ReplayFailure::at_event(event.kind, event.event_id, event.sequence, error)
-                    })?;
-                replayed_event_count += 1;
+            if resilient {
+                let events = durable_state.load_resilient_restore_events_after_batch(
+                    replay_cursor,
+                    DURABLE_EVENT_REPLAY_BATCH_SIZE,
+                )?;
+                if events.is_empty() {
+                    break;
+                }
+                for loaded in events {
+                    replay_cursor = replay_cursor.max(loaded.sequence());
+                    match loaded {
+                        crate::durable_state::ResilientReplayEvent::CorruptJson {
+                            kind,
+                            subject_id,
+                            ..
+                        } => {
+                            self.handle_set_aside_event(
+                                durable_state,
+                                &kind,
+                                subject_id.as_deref(),
+                                None,
+                            );
+                        }
+                        crate::durable_state::ResilientReplayEvent::Valid(event) => {
+                            let mut handled = true;
+                            match self.restore_durable_state_event_checked(
+                                &event,
+                                &mut diagnostics,
+                                &mut handled,
+                            ) {
+                                Ok(()) if handled => {
+                                    replayed_event_count += 1;
+                                }
+                                Ok(()) => {
+                                    if !is_known_non_replay_event_kind(&event.kind) {
+                                        let room_id =
+                                            crate::durable_state::startup_set_aside::extract_event_room_id(
+                                                &event.kind,
+                                                event.subject_id.as_deref(),
+                                                Some(&event.payload),
+                                            );
+                                        durable_state.startup_set_aside().record(
+                                            "durable_state_events",
+                                            &event.kind,
+                                            room_id.as_deref(),
+                                            true,
+                                            false,
+                                            false,
+                                        );
+                                    } else {
+                                        replayed_event_count += 1;
+                                    }
+                                }
+                                Err(_) => {
+                                    self.handle_set_aside_event(
+                                        durable_state,
+                                        &event.kind,
+                                        event.subject_id.as_deref(),
+                                        Some(&event.payload),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let events = durable_state.load_restore_events_after_batch(
+                    replay_cursor,
+                    DURABLE_EVENT_REPLAY_BATCH_SIZE,
+                )?;
+                if events.is_empty() {
+                    break;
+                }
+                for event in events {
+                    replay_cursor = replay_cursor.max(event.sequence);
+                    self.restore_durable_state_event(&event, &mut diagnostics)
+                        .map_err(|error| {
+                            ReplayFailure::at_event(
+                                event.kind,
+                                event.event_id,
+                                event.sequence,
+                                error,
+                            )
+                        })?;
+                    replayed_event_count += 1;
+                }
             }
         }
-        if replayed_event_count > 0 {
+        if replayed_event_count > 0 || (resilient && durable_state.has_startup_set_aside_records())
+        {
             self.refresh_restored_session_projections()?;
         }
         if let Some(app) = self.app {
@@ -251,6 +359,9 @@ impl<'a> ReplayState<'a> {
         }
         let replay_ms = replay_started.elapsed().as_millis();
         diagnostics.log_summary();
+        if resilient {
+            durable_state.startup_set_aside().log_summary();
+        }
 
         Ok(ReplayStats {
             replay_after_sequence,
@@ -258,6 +369,140 @@ impl<'a> ReplayState<'a> {
             replayed_event_count,
             replay_ms,
         })
+    }
+
+    fn handle_set_aside_event(
+        &self,
+        durable_state: &DurableKernelStateStore,
+        kind: &str,
+        subject_id: Option<&str>,
+        payload: Option<&serde_json::Value>,
+    ) {
+        let mut room_id = crate::durable_state::startup_set_aside::extract_event_room_id(
+            kind, subject_id, payload,
+        );
+        if room_id.is_none() && kind.starts_with("agent.") {
+            if let Some(agent_id) = subject_id {
+                if let Ok(agent) = self.agents.get_agent(agent_id) {
+                    room_id = Some(agent.session_id().to_string());
+                }
+            }
+        }
+        let (missed_closure, missed_access_change) =
+            crate::durable_state::startup_set_aside::classify_durable_event_failure(kind);
+        durable_state.startup_set_aside().record(
+            "durable_state_events",
+            kind,
+            room_id.as_deref(),
+            false,
+            missed_closure,
+            missed_access_change,
+        );
+        // Row 3248 fail-safe: a damaged deletion or permission/revocation record must never
+        // leave an agent or Room with MORE rights than before. Apply strictly in memory so the
+        // stored database stays untouched on disk.
+        if kind == "agent.deleted" {
+            if let Some(agent_id) = subject_id {
+                if let Ok(agent) = self.agents.get_agent(agent_id) {
+                    let sid = agent.session_id().to_string();
+                    self.external_provider_sessions.detach_agent(&sid, agent_id);
+                    self.attached_provider_transcript_cursors
+                        .detach_agent(&sid, agent_id);
+                    self.prompt_state_owner.remove_agent(&sid, agent_id);
+                    let mut sessions = self.sessions.write();
+                    let _ = self.agents.destroy_agent(agent_id, &mut sessions);
+                }
+            }
+        } else if kind.starts_with("agent.") && missed_access_change {
+            let ext_kind = match kind {
+                "agent.mcp_revoked" => Some(crate::extension::ExtensionKind::Mcp),
+                _ => None,
+            };
+            if matches!(
+                kind,
+                "agent.mcp_revoked"
+                    | "agent.skill_revoked"
+                    | "agent.extension_revoked"
+                    | "agent.updated"
+                    | "agent.runtime_profile_updated"
+            ) {
+                if let Some(agent_id) = subject_id {
+                    if let Ok(mut agent) = self.agents.get_agent(agent_id) {
+                        agent.restrict_permissions_for_set_aside_record(ext_kind);
+                        self.agents.restore_agent(agent);
+                    }
+                }
+            }
+        }
+        if missed_access_change || missed_closure {
+            if let Some(sid) = room_id.as_deref() {
+                if let Ok(mut session) = self.sessions.get_session(sid) {
+                    session.close_extra_access_for_set_aside_record();
+                    self.sessions.restore_session(session);
+                }
+            }
+        }
+    }
+
+    fn restore_durable_state_snapshot_resilient(
+        &self,
+        payload: serde_json::Value,
+        durable_state: &DurableKernelStateStore,
+    ) -> Result<bool, DaemonError> {
+        if durable_snapshot_belongs_to_other_kernel(&payload, self.daemon_id) {
+            return Ok(false);
+        }
+        let Some(object) = payload.as_object() else {
+            durable_state
+                .startup_set_aside()
+                .record("snapshot", "root", None, false, false, false);
+            return Ok(false);
+        };
+        let set_aside = durable_state.startup_set_aside();
+        for key in object.keys() {
+            if !crate::durable_state::startup_set_aside::is_known_checkpoint_entity_kind(key) {
+                set_aside.record("snapshot", key, None, true, false, false);
+            }
+        }
+        let snapshot = DurableKernelSnapshotPayload {
+            projects: decode_snapshot_vec_resilient(object, "projects", set_aside),
+            sessions: decode_snapshot_vec_resilient(object, "sessions", set_aside),
+            prompt_private_states: decode_snapshot_vec_resilient(
+                object,
+                "prompt_private_states",
+                set_aside,
+            ),
+            ended_turns: decode_snapshot_vec_resilient(object, "ended_turns", set_aside),
+            agents: decode_snapshot_vec_resilient(object, "agents", set_aside),
+            slices: decode_snapshot_vec_resilient(object, "slices", set_aside),
+            slice_saved_states: decode_snapshot_vec_resilient(
+                object,
+                "slice_saved_states",
+                set_aside,
+            ),
+            slice_backups: decode_snapshot_vec_resilient(object, "slice_backups", set_aside),
+            pending_slice_backup_restores: decode_snapshot_vec_resilient(
+                object,
+                "pending_slice_backup_restores",
+                set_aside,
+            ),
+            pending_slice_backup_restore_acknowledgements: decode_snapshot_vec_resilient(
+                object,
+                "pending_slice_backup_restore_acknowledgements",
+                set_aside,
+            ),
+            metaagent_event_records: decode_snapshot_vec_resilient(
+                object,
+                "metaagent_event_records",
+                set_aside,
+            ),
+            metaagent_event_subscriptions: decode_snapshot_vec_resilient(
+                object,
+                "metaagent_event_subscriptions",
+                set_aside,
+            ),
+        };
+        self.apply_restored_snapshot_payload(snapshot)
     }
 
     fn restore_durable_state_snapshot(
@@ -272,6 +517,13 @@ impl<'a> ReplayState<'a> {
                 operation: "durable_state.restore_snapshot",
                 message: error.to_string(),
             })?;
+        self.apply_restored_snapshot_payload(snapshot)
+    }
+
+    fn apply_restored_snapshot_payload(
+        &self,
+        snapshot: DurableKernelSnapshotPayload,
+    ) -> Result<bool, DaemonError> {
         if !self.snapshot_has_current_kernel_state(&snapshot) {
             return Ok(false);
         }
@@ -408,6 +660,16 @@ impl<'a> ReplayState<'a> {
         &self,
         event: &DurableStateEvent,
         diagnostics: &mut DurableRestoreDiagnostics,
+    ) -> Result<(), DaemonError> {
+        let mut handled = true;
+        self.restore_durable_state_event_checked(event, diagnostics, &mut handled)
+    }
+
+    fn restore_durable_state_event_checked(
+        &self,
+        event: &DurableStateEvent,
+        diagnostics: &mut DurableRestoreDiagnostics,
+        handled: &mut bool,
     ) -> Result<(), DaemonError> {
         let event = &*event.without_queued_message_projections();
         match event.kind.as_str() {
@@ -1027,10 +1289,78 @@ impl<'a> ReplayState<'a> {
                     &subscription.subscription_id,
                 );
             }
-            _ => {}
+            _ => {
+                *handled = false;
+            }
         }
         Ok(())
     }
+}
+
+fn decode_snapshot_vec_resilient<T: serde::de::DeserializeOwned>(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    set_aside: &crate::durable_state::StartupSetAsideStore,
+) -> Vec<T> {
+    let Some(value) = object.get(key) else {
+        return Vec::new();
+    };
+    let Some(items) = value.as_array() else {
+        set_aside.record("snapshot", key, None, false, false, false);
+        return Vec::new();
+    };
+    let mut decoded = Vec::with_capacity(items.len());
+    for item in items {
+        match T::deserialize(item) {
+            Ok(parsed) => decoded.push(parsed),
+            Err(_) => {
+                let room_id =
+                    crate::durable_state::startup_set_aside::extract_checkpoint_entity_room_id(
+                        key,
+                        None,
+                        Some(item),
+                    );
+                set_aside.record("snapshot", key, room_id.as_deref(), false, false, false);
+            }
+        }
+    }
+    decoded
+}
+
+fn is_known_non_replay_event_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        crate::durable_state::QUIESCENCE_STATE_SNAPSHOT_KIND
+            | "managed_kernel.quiescence.audit"
+            | crate::durable_state::worker_prompt_receipts::EVENT_KIND
+            | crate::durable_state::worker_steer_receipts::EVENT_KIND
+            | crate::durable_state::remote_prompt_settlements::FINISHED_EVENT_KIND
+            | crate::durable_state::steered_prompts::EVENT_KIND
+            | "workflow.run.started"
+            | "workflow.run.updated"
+            | "workflow.run.completed"
+            | "workflow.run.failed"
+            | "workflow.run.stopped"
+            | "workflow_code.applied"
+            | "owner.enrolled"
+            | "account.joined"
+            | "session.owner_changed"
+            | "app.user.updated"
+            | "provider.prompt.background_notifications"
+            | "provider.run.updated"
+            | "provider_account.materialized"
+            | "home_extension.grant.created"
+            | "agent.worker_cleanup.already_absent"
+            | "slice.audit"
+    ) || kind.starts_with("skills.v2.")
+        || kind.starts_with("agent_release_notes.")
+        || kind.starts_with("person_inbox.")
+        || kind.starts_with("goal.")
+        || kind.starts_with("room.obligation.")
+        || kind.starts_with("event_connection.")
+        || kind.starts_with("workspace_live_sync.")
+        || kind.starts_with("app.binding.")
+        || kind.starts_with("workflow.gate.")
 }
 
 #[cfg(test)]
