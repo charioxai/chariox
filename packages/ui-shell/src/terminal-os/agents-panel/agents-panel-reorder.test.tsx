@@ -813,6 +813,11 @@ test("Row 3287: crossing surface and thin border fade in and out softly within t
     /\.terminal-os \.agents-item\[data-crossing="true"\]::before,\s*\.terminal-os \.agents-row-match\[data-crossing="true"\]::before\s*\{[^}]*background:\s*var\(--tint,\s*var\(--panel\)\);\s*border:\s*var\(--px\)\s+solid\s+var\(--panel-edge,\s*var\(--edge,\s*var\(--line\)\)\);\s*opacity:\s*var\(--crossing-surface,\s*0\);\s*\}/,
     "crossing backing uses the panel's solid surface and thin edge line driven by --crossing-surface",
   )
+  assert.match(
+    agentsPanelMoreStyles,
+    /:root\[data-theme="light"\]\s+\.terminal-os \.agents-item\[data-crossing="true"\]::before,\s*:root\[data-theme="light"\]\s+\.terminal-os \.agents-row-match\[data-crossing="true"\]::before\s*\{\s*background:\s*var\(--surface-selected\);\s*\}/,
+    "light theme paints the travelling row solidly in the panel's selected-row tone instead of bright --tint",
+  )
 
   const initial = makeAgents([
     makeRow("a-1", "One", "working"),
