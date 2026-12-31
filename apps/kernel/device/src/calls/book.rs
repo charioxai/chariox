@@ -162,6 +162,21 @@ const MAX_REMEMBERED_MODEM_STATE_CHANGES: usize = 64;
 const MAX_REMEMBERED_QMI_END_REASONS: usize = 32;
 const QMI_END_REASON_MAX_AGE_MS: u64 = 30_000;
 
+/// Row 1803: two soft tones only when the other side ended or dropped an answered call played on
+/// this phone, never when we hung up (in Chariox or via QMI `CLIENT_END`), never on a
+/// missed/declined call, and never while another call rings.
+fn should_play_end_tones(
+    snapshot: &CallSnapshot,
+    another_ringing: bool,
+    qmi_end_reason: Option<QmiVoiceCallEndReason>,
+) -> bool {
+    !another_ringing
+        && snapshot.answered_at_ms.is_some()
+        && snapshot.audit.ended_by.is_none()
+        && qmi_end_reason != Some(QmiVoiceCallEndReason::CLIENT_END)
+        && !matches!(snapshot.audio_owner, Some(CallAudioOwner::Remote { .. }))
+}
+
 /// How a call the modem ended by itself ended, classifying ModemManager `StateReason` and QMI call
 /// end reason into the closed `CallEndCause` enum (Local 1114, row 2542).
 fn modem_end_outcome(
@@ -524,6 +539,7 @@ impl CallService {
         let mut changed = Vec::new();
         let mut new_incoming = Vec::new();
         let mut ended = Vec::new();
+        let mut end_causes = std::collections::BTreeMap::new();
         let mut agent_answered = Vec::new();
         let policy = self.policy();
         {
@@ -678,12 +694,7 @@ impl CallService {
                         );
                     }
                     if let Some(cause) = end_cause {
-                        ended.push((
-                            tracked.snapshot.call_id.clone(),
-                            tracked.modem_id.clone(),
-                            tracked.modem_call_id.clone(),
-                            Some(cause),
-                        ));
+                        end_causes.insert(tracked.snapshot.call_id.clone(), cause);
                     }
                     changed.push(tracked.snapshot.clone());
                 }
@@ -797,35 +808,45 @@ impl CallService {
                     }
                 }
             }
+            let another_ringing = !new_incoming.is_empty()
+                || !state.held_back.is_empty()
+                || state
+                    .calls
+                    .values()
+                    .any(|tracked| matches!(tracked.snapshot.state, CallState::RingingIn));
             state.calls.retain(|_, tracked| {
                 let open = !matches!(tracked.snapshot.state, CallState::Ended { .. });
-                if !open
-                    && !ended
-                        .iter()
-                        .any(|(id, _, _, _)| id == &tracked.snapshot.call_id)
-                {
+                if !open {
+                    let cause = end_causes.remove(&tracked.snapshot.call_id);
+                    let tones = should_play_end_tones(
+                        &tracked.snapshot,
+                        another_ringing,
+                        cause.as_ref().and_then(|c| c.qmi_end_reason),
+                    );
                     ended.push((
                         tracked.snapshot.call_id.clone(),
                         tracked.modem_id.clone(),
                         tracked.modem_call_id.clone(),
-                        None,
+                        cause,
+                        tones,
                     ));
                 }
                 open
             });
-            for (_, modem_id, modem_call_id, _) in &ended {
+            for (_, modem_id, modem_call_id, _, _) in &ended {
                 state
                     .kernel_ended
                     .insert((modem_id.clone(), modem_call_id.clone()));
             }
         }
-        for (call_id, modem_id, modem_call_id, cause) in ended {
+        for (call_id, modem_id, modem_call_id, cause, tones) in ended {
             self.stop_remote_audio(&call_id, "call_ended");
             match cause {
                 Some(cause) => self.stop_agent_voice_with_cause(&call_id, cause),
                 None => self.stop_agent_voice(&call_id),
             }
-            self.release_bridge(modem_id, modem_call_id).await;
+            self.release_bridge_with_tones(modem_id, modem_call_id, tones)
+                .await;
         }
         for call_id in agent_answered {
             self.start_answered_agent_voice(&call_id).await;
@@ -972,13 +993,28 @@ impl CallService {
 
     /// Stops the call audio of a call that ended by itself (a no-op when it had none).
     pub(super) async fn release_bridge(&self, modem_id: String, modem_call_id: String) {
+        self.release_bridge_with_tones(modem_id, modem_call_id, false)
+            .await;
+    }
+
+    async fn release_bridge_with_tones(
+        &self,
+        modem_id: String,
+        modem_call_id: String,
+        tones: bool,
+    ) {
         let had_audio = self
             .lock()
             .active_calls
             .remove(&(modem_id, modem_call_id.clone()))
             .is_some();
         if had_audio {
-            if let Err(error) = self.stop_bridge_after_end(&modem_call_id).await {
+            let stopped = if tones {
+                self.stop_bridge_with_end_tones(&modem_call_id).await
+            } else {
+                self.stop_bridge_after_end(&modem_call_id).await
+            };
+            if let Err(error) = stopped {
                 crate::logging::warn_with_fields(
                     "calls.audio",
                     "the call audio of an ended call did not stop cleanly",
@@ -1006,9 +1042,10 @@ impl CallService {
                 None => None,
             }
         };
+        let mut tones = false;
         if let Some(TrackedCall { mut snapshot, .. }) = closed {
             let now_ms = crate::session::unix_epoch_ms();
-            let (reason, wire_cause, cause) = {
+            let (reason, wire_cause, cause, another_ringing) = {
                 let mut state = self.lock();
                 state
                     .kernel_ended
@@ -1035,9 +1072,15 @@ impl CallService {
                     modem_state_reason,
                     qmi_end_reason,
                 };
-                (reason, wire_cause, cause)
+                let another_ringing = !state.held_back.is_empty()
+                    || state
+                        .calls
+                        .values()
+                        .any(|tracked| matches!(tracked.snapshot.state, CallState::RingingIn));
+                (reason, wire_cause, cause, another_ringing)
             };
             end_with_cause(&mut snapshot, reason, wire_cause, None, now_ms);
+            tones = should_play_end_tones(&snapshot, another_ringing, cause.qmi_end_reason);
             self.stop_agent_voice_with_cause(&snapshot.call_id, cause);
             self.unpublished
                 .lock()
@@ -1045,7 +1088,7 @@ impl CallService {
                 .push(snapshot);
             self.changes.record_change();
         }
-        self.release_bridge(modem_id.to_string(), modem_call_id.to_string())
+        self.release_bridge_with_tones(modem_id.to_string(), modem_call_id.to_string(), tones)
             .await;
         true
     }

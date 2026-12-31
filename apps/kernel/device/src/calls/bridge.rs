@@ -151,6 +151,15 @@ pub trait CallAudioBridge: Send + Sync {
         let _ = handle;
         None
     }
+    /// Whether [`Self::play_end_tones`] can be heard at call volume on this device.
+    fn plays_end_tones(&self) -> bool {
+        false
+    }
+    /// Two short soft tones on the active call output (earpiece or speaker), at call volume,
+    /// after the other side ended the call and before [`Self::stop_bridge`] (row 1803).
+    fn play_end_tones(&self, call_id: &str) {
+        let _ = call_id;
+    }
     /// Opens the kernel's own streams of a bridged call: what the caller says, and a sink into what the caller
     /// hears. The kernel's call voice (an agent on the call) and remote call audio use them. By default they are
     /// the ALSA PCMs the handle names, played and recorded with `aplay`/`arecord`.
@@ -175,6 +184,8 @@ struct LoopbackState {
     stopped_calls: Vec<String>,
     #[cfg(any(test, feature = "test-support"))]
     handoffs: Vec<CallAudioUse>,
+    /// The calls that got the end tones, once a test offers them.
+    end_tones: Option<Vec<String>>,
     rx_pcm: BTreeMap<String, Vec<u8>>,
     tx_pcm: BTreeMap<String, Vec<u8>>,
     routes: BTreeMap<String, (bool, bool)>,
@@ -221,6 +232,17 @@ impl LoopbackCallBridge {
 
     pub fn started_history(&self) -> Vec<String> {
         self.lock().started_calls.clone()
+    }
+
+    /// From now on this test bridge plays end tones.
+    #[cfg(test)]
+    pub(super) fn offer_end_tones(&self) {
+        self.lock().end_tones = Some(Vec::new());
+    }
+
+    #[cfg(test)]
+    pub(super) fn end_tones(&self) -> Vec<String> {
+        self.lock().end_tones.clone().unwrap_or_default()
     }
 
     /// The last `(muted, speaker)` set on a bridged call.
@@ -400,6 +422,21 @@ impl CallAudioBridge for LoopbackCallBridge {
     fn audio_route(&self, call_id: &str) -> Option<crate::local::CallAudioRoute> {
         let (muted, speaker) = Self::audio_route(self, call_id)?;
         Some(crate::local::CallAudioRoute { muted, speaker })
+    }
+
+    fn plays_end_tones(&self) -> bool {
+        self.lock().end_tones.is_some()
+    }
+
+    fn play_end_tones(&self, call_id: &str) {
+        let mut state = self.lock();
+        // Only a call that still has its audio can play at call volume.
+        if state.active.contains_key(call_id) {
+            state
+                .end_tones
+                .get_or_insert_default()
+                .push(call_id.to_string());
+        }
     }
 
     fn hand_to_person(&self, call_id: &str) -> Result<(), DaemonError> {

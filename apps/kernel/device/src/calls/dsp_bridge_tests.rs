@@ -4790,3 +4790,37 @@ fn row_2563_recovery_reopen_with_mixer_failure_preserves_retry_budget() {
         "after 2 failed-mixer recovery attempts, 'the other side cannot hear' must fire once"
     );
 }
+
+/// Row 1803: two soft tones play on the active call output (earpiece or speaker) at call volume
+/// for both person and agent calls, drain completely before call mode stops, and never play when unbridged.
+#[test]
+fn row_1803_end_tones_play_on_active_call_sink_for_person_and_agent_calls() {
+    let tones = super::end_tones::pcm();
+    for audio_use in [CallAudioUse::Person, CallAudioUse::KernelVoice] {
+        for speaker in [false, true] {
+            let phone = phone_with_two_outputs("q6-end-tones");
+            let before = phone.mixer();
+            let bridge = agent_bridge(&phone);
+            assert!(
+                !bridge.plays_end_tones(),
+                "no tones before a call is bridged"
+            );
+            bridge.play_end_tones("7");
+            assert!(phone.log("pacat.log").is_empty());
+
+            bridge.start_bridge("7", audio_use).unwrap();
+            bridge.set_audio_route("7", false, speaker).unwrap();
+            let sink = if speaker { LOUD_SINK } else { EAR_SINK };
+            wait_until("active call output is default", || {
+                phone.file("default.sink") == sink
+            });
+            assert!(bridge.plays_end_tones());
+
+            bridge.play_end_tones("7");
+            // Drained completely before returning so stop_bridge never cuts off the tones.
+            assert_eq!(heard(&phone, sink), tones);
+            bridge.stop_bridge("7").unwrap();
+            assert_eq!(phone.mixer(), before);
+        }
+    }
+}
