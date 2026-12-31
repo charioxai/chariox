@@ -474,14 +474,15 @@ impl CharioxCredentialRegistry {
         key: &str,
         excluding: &str,
     ) -> Result<Option<String>, DaemonError> {
-        let readable = self.list()?.into_iter().find(|credential| {
+        // Named first: a readable holder must not hide one whose value nobody may replace.
+        if let Some(holder) = self.unreadable_handle_using_vault_key(key, Some(excluding))? {
+            return Ok(Some(holder));
+        }
+        let holder = self.list()?.into_iter().find(|credential| {
             credential.id != excluding
                 && matches!(&credential.source, UserCredentialSourceConfig::Vault { key: used } if used.trim() == key.trim())
         });
-        match readable {
-            Some(credential) => Ok(Some(credential.id)),
-            None => self.unreadable_handle_using_vault_key(key, Some(excluding)),
-        }
+        Ok(holder.map(|credential| credential.id))
     }
 
     pub fn path_for(&self, id: &str) -> Result<PathBuf, DaemonError> {
@@ -971,6 +972,16 @@ mod unreadable_entry_tests {
                 "{key}"
             );
         }
+        // Two readable entries on the same slot do not hide the one that cannot be read.
+        for id in ["alias-one", "alias-two"] {
+            let text = serde_yaml::to_string(&entry(id, "shared-slot")).unwrap();
+            fs::write(registry.path_for(id).unwrap(), text).unwrap();
+        }
+        let holder = registry.other_handle_using_vault_key("shared-slot", "alias-one");
+        assert_eq!(holder.unwrap().as_deref(), Some("newer-word"));
+        assert!(registry
+            .validate_upsert(&entry("alias-one", "shared-slot"))
+            .is_err());
         assert!(unreadable_text_names_vault_key(
             "other",
             "{source: {type: vault, key: 'flow-key'}, injec",

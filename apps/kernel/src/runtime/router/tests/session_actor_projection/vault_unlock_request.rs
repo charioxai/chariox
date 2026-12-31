@@ -1328,6 +1328,63 @@ async fn an_unreadable_vault_entry_can_be_deleted_and_replaced_by_its_id() {
     reveals("the-new-one").await;
 }
 
+/// Row 3274: three entries share one value and one of them cannot be read. Replacing the value of a
+/// readable one would replace the value of that entry too, so it is refused and nothing changes.
+#[tokio::test]
+async fn a_value_shared_with_an_unreadable_entry_is_not_replaced() {
+    crate::test_support::isolated_env_test!();
+    use crate::local::{OwnerVaultRequest as Request, OwnerVaultResult as Result};
+    let fixture = Fixture::locked();
+    fixture.unlock(PASSPHRASE).await.unwrap();
+    let send = |request| fixture.send(LocalDaemonRequest::OwnerVault(request));
+    let LocalDaemonResponse::OwnerVault {
+        result: Result::Saved { id },
+    } = send(Request::Create {
+        name: "Mail password".into(),
+        kind: "Password".into(),
+        use_binding: crate::config::VaultUseBinding {
+            target: crate::config::VaultUseTarget::Site {
+                origin: "https://github.com".into(),
+            },
+            extra_targets: Vec::new(),
+            value_kind: Default::default(),
+        },
+        value: VaultPassphrase::new(SENTINEL),
+    })
+    .await
+    .unwrap()
+    else {
+        panic!("save not confirmed")
+    };
+    let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+    let mut alias = registry.get(&id).unwrap().unwrap();
+    alias.id = "alias-readable".into();
+    registry.upsert(alias.clone()).unwrap();
+    let replace = |value: &str| Request::Replace {
+        id: id.clone(),
+        value: VaultPassphrase::new(value),
+    };
+    send(replace("shared-by-two")).await.unwrap();
+
+    alias.id = "alias-unreadable".into();
+    let text = serde_yaml::to_string(&alias).unwrap();
+    let newer = text.replace("kind: site", "kind: from_a_newer_version");
+    assert_ne!(text, newer);
+    let path = registry.path_for(&alias.id).unwrap();
+    std::fs::write(&path, &newer).unwrap();
+    assert!(send(replace("other")).await.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+    for id in [id.as_str(), "alias-readable"] {
+        let LocalDaemonResponse::OwnerVault {
+            result: Result::Revealed { value, .. },
+        } = send(Request::Reveal { id: id.into() }).await.unwrap()
+        else {
+            panic!("reveal not confirmed")
+        };
+        assert!(value.expose_secret() == "shared-by-two");
+    }
+}
+
 /// Row 3274: one account whose Vault entry cannot be read takes neither the list of Rooms nor the
 /// list of the other accounts away.
 #[tokio::test]
