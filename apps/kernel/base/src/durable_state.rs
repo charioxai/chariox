@@ -1400,6 +1400,45 @@ impl DurableKernelStateStore {
         before_sequence: u64,
     ) -> Result<Vec<DurableStateEvent>, DaemonError> {
         let connection = self.lock_connection("durable_state.load_prior_subject_events_desc")?;
+        // Never walk back past a terminal event for this subject (e.g. `session.ended` /
+        // `session.deleted` / `agent.deleted`), so recovering a prior update can never reopen
+        // an ended Room or resurrect a deleted Room or agent.
+        let latest_terminal_sequence: Option<u64> = match kind {
+            "session.updated" => connection
+                .query_row(
+                    "SELECT MAX(sequence)
+                     FROM durable_state_events
+                     WHERE kind IN ('session.ended', 'session.deleted')
+                       AND subject_id = ?1
+                       AND sequence > ?2
+                       AND sequence < ?3",
+                    params![subject_id, after_sequence as i64, before_sequence as i64],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "durable_state.load_prior_subject_events_desc",
+                    message: error.to_string(),
+                })?
+                .map(|seq| seq.max(0) as u64),
+            "agent.runtime_profile_updated" => connection
+                .query_row(
+                    "SELECT MAX(sequence)
+                     FROM durable_state_events
+                     WHERE kind = 'agent.deleted'
+                       AND subject_id = ?1
+                       AND sequence > ?2
+                       AND sequence < ?3",
+                    params![subject_id, after_sequence as i64, before_sequence as i64],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "durable_state.load_prior_subject_events_desc",
+                    message: error.to_string(),
+                })?
+                .map(|seq| seq.max(0) as u64),
+            _ => None,
+        };
+        let effective_after = after_sequence.max(latest_terminal_sequence.unwrap_or(0));
         let mut statement = connection
             .prepare_cached(
                 "SELECT sequence, event_id, kind, subject_id, timestamp_ms, payload_json
@@ -1418,7 +1457,7 @@ impl DurableKernelStateStore {
             .query(params![
                 kind,
                 subject_id,
-                after_sequence as i64,
+                effective_after as i64,
                 before_sequence as i64
             ])
             .map_err(|error| DaemonError::LocalTransport {
@@ -3553,7 +3592,16 @@ fn push_checkpoint_entity_resilient(
     let Some(value) = parsed else {
         let room_id =
             startup_set_aside::extract_checkpoint_entity_room_id(&kind, entity_id.as_deref(), None);
-        set_aside.record(store_label, &kind, room_id.as_deref(), false, false, false);
+        let (missed_closure, missed_access_change) =
+            startup_set_aside::classify_checkpoint_entity_failure(&kind);
+        set_aside.record(
+            store_label,
+            &kind,
+            room_id.as_deref(),
+            false,
+            missed_closure,
+            missed_access_change,
+        );
         return;
     };
     payload

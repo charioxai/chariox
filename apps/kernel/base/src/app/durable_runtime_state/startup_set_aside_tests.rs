@@ -724,3 +724,154 @@ fn damaged_newest_session_and_profile_updates_keep_last_readable_updates() {
     );
     assert!(raw_event_payload(&config.durable_state_path(), bad_profile_seq).is_some());
 }
+
+#[test]
+fn damaged_session_update_after_end_or_delete_does_not_reopen_or_resurrect_room() {
+    let config = DaemonConfig::for_tests();
+    let (ended_id, deleted_id, bad_after_end_seq, bad_after_delete_seq) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (ended_room, _) = svc
+            .create_session(CreateSessionRequest::new("ended-room", "ended-room"))
+            .unwrap();
+        let (deleted_room, _) = svc
+            .create_session(CreateSessionRequest::new("deleted-room", "deleted-room"))
+            .unwrap();
+
+        // Healthy open `session.updated` before each terminal event.
+        let mut open_ended = ended_room.clone();
+        open_ended.set_alias(Some("was-open".into()));
+        store
+            .append_event(
+                "session.updated",
+                Some(ended_room.id().to_string()),
+                json!({ "session": open_ended, "reason": "rename_room" }),
+            )
+            .unwrap();
+        let mut open_deleted = deleted_room.clone();
+        open_deleted.set_alias(Some("was-alive".into()));
+        store
+            .append_event(
+                "session.updated",
+                Some(deleted_room.id().to_string()),
+                json!({ "session": open_deleted, "reason": "rename_room" }),
+            )
+            .unwrap();
+
+        // Intervening terminal events: end one Room, delete the other.
+        svc.end_session(ended_room.id()).unwrap();
+        store
+            .append_event(
+                "session.deleted",
+                Some(deleted_room.id().to_string()),
+                json!({ "session": deleted_room }),
+            )
+            .unwrap();
+
+        // Later damaged `session.updated` after each terminal event.
+        let bad_after_end = store
+            .append_event(
+                "session.updated",
+                Some(ended_room.id().to_string()),
+                json!({}),
+            )
+            .unwrap();
+        let bad_after_delete = store
+            .append_event(
+                "session.updated",
+                Some(deleted_room.id().to_string()),
+                json!({}),
+            )
+            .unwrap();
+        (
+            ended_room.id().to_string(),
+            deleted_room.id().to_string(),
+            bad_after_end.sequence,
+            bad_after_delete.sequence,
+        )
+    };
+    corrupt_event_payload(
+        &config.durable_state_path(),
+        bad_after_end_seq,
+        "{broken-end",
+    );
+    corrupt_event_payload(
+        &config.durable_state_path(),
+        bad_after_delete_seq,
+        "{broken-del",
+    );
+
+    let app = DaemonApp::bootstrap(config).expect("startup succeeds with damaged trailing updates");
+    assert!(
+        !app.sessions().has_session(&ended_id),
+        "replaying a prior session.updated before session.ended must never reopen the ended Room"
+    );
+    assert!(
+        !app.sessions().has_session(&deleted_id),
+        "replaying a prior session.updated before session.deleted must never resurrect the deleted Room"
+    );
+}
+
+#[test]
+fn damaged_snapshot_session_and_agent_records_set_missed_closure_and_access_guards() {
+    let config = DaemonConfig::for_tests();
+    let (healthy_id, broken_room_id, broken_agent_room_id) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (healthy, _) = svc
+            .create_session(CreateSessionRequest::new("healthy-snap", "healthy-snap"))
+            .unwrap();
+        let (broken_room, _) = svc
+            .create_session(CreateSessionRequest::new("broken-snap", "broken-snap"))
+            .unwrap();
+        let (agent_room, _) = svc
+            .create_session(CreateSessionRequest::new("agent-snap", "agent-snap"))
+            .unwrap();
+        let conn = Connection::open(config.durable_state_path()).unwrap();
+        let snapshot_json = json!({
+            "daemon_id": &config.daemon_id,
+            "sessions": [
+                healthy,
+                { "id": broken_room.id(), "broken_room": true },
+                agent_room
+            ],
+            "agents": [
+                { "id": "agent-bad-snap", "session_id": agent_room.id(), "broken_agent": true }
+            ]
+        });
+        conn.execute(
+            "INSERT INTO durable_state_snapshots(sequence, timestamp_ms, payload_json)
+             VALUES (500, 5000, ?1)",
+            rusqlite::params![snapshot_json.to_string()],
+        )
+        .unwrap();
+        (
+            healthy.id().to_string(),
+            broken_room.id().to_string(),
+            agent_room.id().to_string(),
+        )
+    };
+
+    let app = DaemonApp::bootstrap(config).expect("damaged snapshot entries set aside cleanly");
+    assert!(app.sessions().has_session(&healthy_id));
+    let snap = app.durable_state_store().startup_set_aside().snapshot();
+    let broken_room_info = snap
+        .affected_rooms
+        .get(&broken_room_id)
+        .expect("damaged snapshot Room must be tracked");
+    assert!(broken_room_info.missed_closure);
+    assert!(broken_room_info.missed_access_change);
+    let agent_room_info = snap
+        .affected_rooms
+        .get(&broken_agent_room_id)
+        .expect("damaged snapshot agent must track its Room");
+    assert!(agent_room_info.missed_closure);
+    assert!(agent_room_info.missed_access_change);
+    let notices = room_notices(&app, &broken_agent_room_id);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].contains("access or sharing"),
+        "expected access-closed notice for damaged snapshot agent: {notices:?}"
+    );
+}

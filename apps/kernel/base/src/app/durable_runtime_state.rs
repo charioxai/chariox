@@ -266,12 +266,12 @@ impl DaemonApp {
         }
         let snapshot = self.durable_state.startup_set_aside().snapshot();
         for (room_id, info) in snapshot.affected_rooms {
+            if !self.sessions.has_session(&room_id) {
+                continue;
+            }
             let Some(sentence) = info.plain_notice() else {
                 continue;
             };
-            if self.sessions.get_session(&room_id).is_err() {
-                continue;
-            }
             let already_shown = self
                 .operational_history
                 .load_session_history_entries(&room_id, None)

@@ -205,6 +205,17 @@ pub fn classify_durable_event_failure(kind: &str) -> (bool, bool) {
     (missed_closure, missed_access_change)
 }
 
+/// Classifies whether a damaged checkpoint or snapshot entity could carry closure/status
+/// or access/sharing/permission state.
+pub fn classify_checkpoint_entity_failure(entity_kind: &str) -> (bool, bool) {
+    let missed_closure = matches!(entity_kind, "sessions" | "agents" | "projects");
+    let missed_access_change = matches!(
+        entity_kind,
+        "sessions" | "agents" | "metaagent_event_subscriptions"
+    );
+    (missed_closure, missed_access_change)
+}
+
 /// Best-effort Room ID lookup for a durable event whose payload may be partially damaged.
 pub fn extract_event_room_id(
     kind: &str,

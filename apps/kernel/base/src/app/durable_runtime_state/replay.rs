@@ -467,9 +467,11 @@ impl<'a> ReplayState<'a> {
         }
         if missed_access_change || missed_closure {
             if let Some(sid) = room_id.as_deref() {
-                if let Ok(mut session) = self.sessions.get_session(sid) {
-                    session.close_extra_access_for_set_aside_record();
-                    self.sessions.restore_session(session);
+                if self.sessions.has_session(sid) {
+                    if let Ok(mut session) = self.sessions.get_session(sid) {
+                        session.close_extra_access_for_set_aside_record();
+                        self.sessions.restore_session(session);
+                    }
                 }
             }
         }
@@ -1336,8 +1338,17 @@ fn decode_snapshot_vec_resilient<T: serde::de::DeserializeOwned>(
     let Some(value) = object.get(key) else {
         return Vec::new();
     };
+    let (missed_closure, missed_access_change) =
+        crate::durable_state::startup_set_aside::classify_checkpoint_entity_failure(key);
     let Some(items) = value.as_array() else {
-        set_aside.record("snapshot", key, None, false, false, false);
+        set_aside.record(
+            "snapshot",
+            key,
+            None,
+            false,
+            missed_closure,
+            missed_access_change,
+        );
         return Vec::new();
     };
     let mut decoded = Vec::with_capacity(items.len());
@@ -1351,7 +1362,14 @@ fn decode_snapshot_vec_resilient<T: serde::de::DeserializeOwned>(
                         None,
                         Some(item),
                     );
-                set_aside.record("snapshot", key, room_id.as_deref(), false, false, false);
+                set_aside.record(
+                    "snapshot",
+                    key,
+                    room_id.as_deref(),
+                    false,
+                    missed_closure,
+                    missed_access_change,
+                );
             }
         }
     }
