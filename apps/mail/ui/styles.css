@@ -1013,8 +1013,8 @@ input[type="checkbox"]:checked {
 }
 .msg-row:hover { background: var(--surface-hover); }
 .msg-row.unread { background: var(--unread-tint); }
-.msg-row.selected { background: var(--surface-selected); }
-.msg-row.checked { box-shadow: inset 2px 0 0 var(--text); }
+.msg-row.checked { background: var(--surface-selected); }
+.msg-row.selected { background: color-mix(in srgb, var(--text) 12%, var(--surface-selected)); }
 
 .msg-select-col {
   display: flex;
@@ -2406,8 +2406,11 @@ button.att-chip:hover:not(:disabled) {
 :root[data-chariox-theme] .msg-row:hover {
   background: var(--chariox-surface-hover, var(--surface-hover));
 }
-:root[data-chariox-theme] .msg-row.selected {
+:root[data-chariox-theme] .msg-row.checked {
   background: color-mix(in srgb, var(--chariox-surface-selected, var(--surface-selected)) 58%, transparent);
+}
+:root[data-chariox-theme] .msg-row.selected {
+  background: color-mix(in srgb, var(--chariox-ink, var(--text)) 12%, var(--chariox-surface-selected, var(--surface-selected)));
 }
 :root[data-chariox-theme] .thread-msg-head {
   background: var(--chariox-mist, var(--surface-raised));

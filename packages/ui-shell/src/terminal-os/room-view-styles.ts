@@ -106,27 +106,25 @@ gap: var(--density-pad-block);
 padding: 0 var(--density-pad-inline);
 height: 100%;
 border: 0;
-border-bottom: calc(var(--px)*2) solid transparent;
 margin-bottom: 0;
-border-radius: 0;
+border-radius: var(--radius-6);
 background: transparent;
 color: var(--muted);
 font-weight: 500;
 cursor: var(--cursor-pointer);
-transition: color var(--motion-120) ease, border-color var(--motion-120) ease;
+transition: color var(--motion-120) ease, background var(--motion-120) ease;
 }
 .terminal-os .room-view-tabs .window-tab::before,
 .terminal-os .room-view-tabs .window-tab::after {
 display: none;
 }
 .terminal-os .room-view-tabs .window-tab:hover {
-background: transparent;
+background: var(--surface-hover);
 color: var(--ink);
 }
 .terminal-os .room-view-tabs .window-tab.active {
 border-color: transparent;
-border-bottom-color: var(--ink);
-background: transparent;
+background: var(--surface-selected);
 color: var(--ink);
 font-weight: 600;
 }
@@ -271,8 +269,9 @@ min-height: 0;
 cursor: var(--cursor-col-resize);
 }
 }
+/* Row 3291: sole allowed left line — open parts of a Room when >1 part is open; inset shadow avoids any horizontal jump. */
 .terminal-os .inner-panel-tabs .view-visible {
-border-left: calc(var(--px)*2) solid var(--accent);
+box-shadow: inset calc(var(--px) * 2) 0 0 var(--accent) !important;
 }
 .terminal-os .room-collaborators-actions {
 display: flex;

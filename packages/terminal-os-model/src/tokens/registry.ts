@@ -268,7 +268,7 @@ export const runtimeProperties = [
   "panel-edge", "shine", "lift", "cool", "warm", "sky", "sun", "wall", "landscape", "frost",
   "caption-wash", "tint", "sheet", "highlight", "finish", "tone", "tile-face", "tile-ink",
   "tile-depth", "desktop-tile-gap", "glass-edge-ring", "glass-edge-bottom", "glass-shine-top",
-  "glass-menu-shadow", "glass-card-shadow", "glass-accent-bar", "landscape-frosted", "wall-frosted", "wash",
+  "glass-menu-shadow", "glass-card-shadow", "landscape-frosted", "wall-frosted", "wash",
   // Runtime-measured and layout-computed properties (written by JS or scoped layout rules).
   "phone-sheet-height", "phone-sheet-top", "phone-title-need", "files-list-share", "inner-panel-width",
   "call-banners-top", "call-dock-h", "ui-text-user", "ui-text-small-user", "band-toolbar-bg",
