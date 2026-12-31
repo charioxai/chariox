@@ -260,3 +260,117 @@ test('row 3079 review P2: concurrent sibling attach + nested frame never exceeds
   assert.equal(stream.frames.has('n21'), true, 'sibling B kept its reserved slot');
   assert.ok(res.records.some(r => r.kind === 'tile' && r.size?.[0] === 200 && r.size?.[1] === 100), 'nested A1 turned opaque when B reserved the 16th slot');
 });
+
+test('row 3079: cross-origin iframe starting at height 0 is re-announced when it grows to 300 px so it attaches live', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+
+  class FakeMutationObserver {
+    constructor(cb) { this.cb = cb; }
+    observe() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const defaultStyle = {
+    display: 'block', visibility: 'visible', opacity: '1',
+    position: 'static', overflowX: 'visible', overflowY: 'visible',
+    transform: 'none', perspective: 'none', filter: 'none', backdropFilter: 'none',
+    rotate: 'none', scale: 'none', translate: 'none', contain: 'none', willChange: 'auto',
+    contentVisibility: 'visible', mixBlendMode: 'normal', fontFamily: 'sans-serif',
+    paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px',
+    borderLeftWidth: '0px', borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px',
+  };
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'zero-height-frame-lab',
+    baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    styleSheets: [], adoptedStyleSheets: [],
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    activeElement: null, addEventListener() {}, removeEventListener() {}, getSelection: () => null,
+    visibilityState: 'visible',
+  };
+  const allNodes = [];
+  const makeNode = (tag, parent, rect, extra = {}) => {
+    const node = {
+      nodeType: 1, tagName: tag.toUpperCase(), localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      attributes: extra.id ? [{ name: 'id', value: extra.id }] : [], childNodes: [], children: [],
+      validity: { customError: false }, validationMessage: '',
+      parentNode: parent, parentElement: parent?.nodeType === 1 ? parent : null,
+      ownerDocument: doc, isConnected: true, assignedSlot: null, shadowRoot: null,
+      scrollLeft: 0, scrollTop: 0, scrollWidth: rect.width, scrollHeight: rect.height,
+      clientLeft: 0, clientTop: 0, clientWidth: rect.width, clientHeight: rect.height,
+      offsetWidth: rect.width, offsetHeight: rect.height,
+      getAttribute: (name) => name === 'id' ? (extra.id ?? null) : null,
+      hasAttribute: (name) => name === 'id' && Boolean(extra.id),
+      getRootNode: () => doc,
+      getBoundingClientRect: () => ({ x: rect.x, y: rect.y, left: rect.x, top: rect.y, width: rect.width, height: rect.height, right: rect.x + rect.width, bottom: rect.y + rect.height }),
+      matches: () => false, querySelectorAll: () => [],
+      _style: { ...defaultStyle },
+      ...('contentDocument' in extra ? { contentDocument: extra.contentDocument } : {}),
+    };
+    if (parent) { parent.childNodes.push(node); parent.children?.push(node); }
+    allNodes.push(node);
+    return node;
+  };
+  const html = makeNode('html', null, { x: 0, y: 0, width: 1280, height: 800 });
+  const body = makeNode('body', html, { x: 0, y: 0, width: 1280, height: 800 });
+  doc.documentElement = html; doc.body = body; doc.childNodes = [html];
+  html.parentNode = doc;
+  doc.getElementsByTagName = () => allNodes;
+
+  const frameRect = { x: 20, y: 40, width: 400, height: 0 };
+  const signInFrame = makeNode('iframe', body, frameRect, { id: 'signInFrame', contentDocument: null });
+  signInFrame.getBoundingClientRect = () => ({
+    x: frameRect.x, y: frameRect.y, left: frameRect.x, top: frameRect.y,
+    width: frameRect.width, height: frameRect.height,
+    right: frameRect.x + frameRect.width, bottom: frameRect.y + frameRect.height,
+  });
+
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 }, ShadowRoot: function ShadowRoot() {},
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    getComputedStyle: (el) => el._style ?? defaultStyle,
+    addEventListener() {}, removeEventListener() {},
+    setTimeout, clearTimeout, requestAnimationFrame: (fn) => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
+    performance: { now: () => 0 },
+  };
+  win.window = win; win.top = win; win.parent = win;
+  doc.defaultView = win;
+
+  vm.runInNewContext(mirror2ObserverExpression(), { ...win, globalThis: win, window: win, document: doc });
+  const obs = win.__charioxMirror2.get('s-zero-frame');
+  try {
+    // 1. Initial snapshot sees the cross-origin iframe at height 0 (filtered to opaque by snapshot()).
+    const snap = obs.snapshot([]);
+    const initialFrame = snap.nodes.find(n => n.attrs?.id === 'signInFrame');
+    assert.ok(initialFrame && initialFrame.foreign === true, 'initial snapshot reports foreign iframe');
+    assert.deepEqual(Array.from(initialFrame.size), [400, 0]);
+
+    // 2. Frame grows to 300 px tall -> next drain must re-announce it in a children op with foreign:true & size [400, 300]
+    // so processDelta() attaches it as a live cross-origin frame instead of leaving it opaque.
+    frameRect.height = 300;
+    const delta = obs.drain();
+    const childrenOp = delta.ops.find(op => op.op === 'children' && op.nodes?.some(n => n.attrs?.id === 'signInFrame'));
+    assert.ok(childrenOp, `growing zero-height foreign iframe must re-announce via op:children, got ops=${JSON.stringify(delta.ops)}`);
+    const grownNode = childrenOp.nodes.find(n => n.attrs?.id === 'signInFrame');
+    assert.equal(grownNode.foreign, true, 're-announced grown iframe must carry foreign:true');
+    assert.deepEqual(Array.from(grownNode.size), [400, 300]);
+    assert.notEqual(grownNode.id, initialFrame.id, 'replaceNode issues a fresh node id for live attach');
+
+    // 3. Verify Mirror2.processDelta-style attach filter treats the re-announced [400, 300] frame as visible (live), not zeroArea!
+    const foreign = childrenOp.nodes.filter(r => r.foreign);
+    const zeroArea = foreign.filter(r => Array.isArray(r.size) && (r.size[0] <= 0 || r.size[1] <= 0)).map(r => r.id);
+    const visible = foreign.filter(r => !(Array.isArray(r.size) && (r.size[0] <= 0 || r.size[1] <= 0))).map(r => r.id);
+    assert.deepEqual(Array.from(zeroArea), []);
+    assert.deepEqual(Array.from(visible), [grownNode.id]);
+
+    // 4. Subsequent resizes once visible must NOT keep replacing the live attached frame.
+    frameRect.height = 360;
+    const delta2 = obs.drain();
+    const repeatedChildren = delta2.ops.find(op => op.op === 'children' && op.nodes?.some(n => n.attrs?.id === 'signInFrame'));
+    assert.equal(repeatedChildren, undefined, 'already-visible foreign iframe must not be replaced again on further resizes');
+  } finally {
+    obs.dispose();
+  }
+});

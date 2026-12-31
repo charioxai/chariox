@@ -2118,7 +2118,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         let nested = null; try { nested = node.contentDocument; } catch {}
         // Cross-origin: the kernel mirrors it through the frame's own CDP session
         // (or paints it as a protected opaque region when that is unavailable).
-        if (!nested?.documentElement) { const [, , width, height] = box(node); record.kind = 'frame'; record.foreign = true; record.size = [width, height]; if (isFullscreen(node)) stateRecord(node, record); spend(64); remember(record, node); foreign.add(id); return record; }
+        if (!nested?.documentElement) { const [, , width, height] = box(node); record.kind = 'frame'; record.foreign = true; record.size = [width, height]; if (isFullscreen(node)) stateRecord(node, record); spend(64); remember(record, node); foreign.add(id); if (width <= 0 || height <= 0) shapes.set(id, { size: record.size, display: null }); return record; }
         record.kind = 'frame'; record.tag = 'iframe';
         if (isFullscreen(node)) stateRecord(node, record);
         spend(64); remember(record, node);
@@ -3158,8 +3158,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           }
           tileDeferredSince.delete(id);
         }
-        const size = kind === 'tile' ? tileSize(node) : layoutSize(node), display = kind === 'mask' && node.nodeType === 1 ? getComputedStyle(node).display : null, last = shapes.get(id);
+        const size = kind === 'tile' ? tileSize(node) : kind === 'frame' ? box(node).slice(2, 4) : layoutSize(node), display = kind === 'mask' && node.nodeType === 1 ? getComputedStyle(node).display : null, last = shapes.get(id);
         if (last && display !== last.display) { const parent = nodes.get(parentOf.get(id)); replaceNode(node); if (parent) childList(parent, out, ops); continue; }
+        // A cross-origin frame that started at 0 area was kept opaque instead of attached; once it
+        // gains area for the first time (sign-in, consent, chat), re-announce it so MirrorFrames attaches it live.
+        if (kind === 'frame' && foreign.has(id) && last && (last.size[0] <= 0 || last.size[1] <= 0) && size[0] > 0 && size[1] > 0) { const parent = nodes.get(parentOf.get(id)); replaceNode(node); if (parent) childList(parent, out, ops); continue; }
         if (last && (last.size[0] !== size[0] || last.size[1] !== size[1])) ops.push({ op: 'size', id, size });
         shapes.set(id, { size, display });
       }
