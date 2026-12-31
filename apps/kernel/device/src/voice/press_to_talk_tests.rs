@@ -4521,6 +4521,220 @@ async fn r3150_part2_f6_partial_stranger_filter_clears_shown_and_never_reinjects
     );
 }
 
+/// P1 review regression (5ed876928cf7): on a PIN-locked double-press turn where the owner's first
+/// 5 s settled as `Fits` and committed owner words, a subsequent mixed owner+stranger piece that
+/// displayed an unfiltered preview and then failed BOTH clean-transcription attempts (or timed out
+/// while clean transcription hung) must NEVER deliver the rejected stranger preview while still
+/// keeping the already-filtered owner words.
+#[tokio::test(start_paused = true)]
+async fn r3150_p1_locked_failed_or_timed_out_clean_stt_never_restores_stranger_preview() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct OwnerFirstStrangerLaterFilter;
+    impl CallerVoiceCheck for OwnerFirstStrangerLaterFilter {
+        fn prepare(&self) {}
+        fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+            let peak = speech
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b).unsigned_abs())
+                .max()
+                .unwrap_or(0);
+            // w001 (2020) and w002 (2040) = owner; w005 (2100) = stranger.
+            let m = if peak >= level_for_word(2) as u16 + 30 {
+                VoiceMatch::AnotherVoice
+            } else {
+                VoiceMatch::Fits
+            };
+            Box::pin(async move { Ok(m) })
+        }
+    }
+
+    struct OwnerFitsCheck;
+    impl CallerVoiceCheck for OwnerFitsCheck {
+        fn prepare(&self) {}
+        fn compare(&self, _speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+            Box::pin(async { Ok(VoiceMatch::Fits) })
+        }
+    }
+
+    // Mode 1: Two clean-transcription errors on the filtered mixed piece after unfiltered preview.
+    struct FailCleanMixedStt {
+        clean_errors: AtomicUsize,
+    }
+    impl CallTranscriber for FailCleanMixedStt {
+        fn early_decode(&self) -> bool {
+            true
+        }
+        fn decodes_slowly(&self) -> bool {
+            false
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+            let words = decode_numbered_words(sound);
+            let has_owner1 = words.iter().any(|w| w == "w001");
+            let has_owner2 = words.iter().any(|w| w == "w002");
+            let has_stranger = words.iter().any(|w| w == "w005");
+            if has_owner1 && !has_owner2 && !has_stranger {
+                return Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Ok("owner first".to_owned())
+                });
+            }
+            if has_stranger && has_owner2 {
+                // Unfiltered live preview contains both stranger and owner words.
+                return Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Ok("stranger secret owner second".to_owned())
+                });
+            }
+            if has_stranger {
+                return Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Ok("stranger secret".to_owned())
+                });
+            }
+            if has_owner2 && !has_stranger {
+                // Filtered clean transcription fails on both initial commit and retry.
+                self.clean_errors.fetch_add(1, Ordering::SeqCst);
+                return Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Err(crate::voice::refuse("stt_fail", "clean stt failed", true))
+                });
+            }
+            Box::pin(async { Ok(String::new()) })
+        }
+    }
+
+    // Piece 1: 4.2 s owner (w001, >= KEPT and < NO_BREATH) + 600 ms breath (cuts Piece 1 as one
+    // clean owner piece). Combined with Piece 2 (> 5 s total voiced), the initial 5 s owner voice
+    // check settles as Fits while Piece 2 has mixed stranger (w005, 700 ms) + 700 ms gap + owner
+    // (w002, 700 ms) + 400 ms tail (< KEPT so Piece 2 stays as the tail piece while paused_preview
+    // delivers the unfiltered preview "stranger secret owner second" before capture stops).
+    let two_piece_parts = [
+        (ROOM, 200_u64),
+        (level_for_word(1), 4_200),
+        (ROOM, 600),
+        (level_for_word(5), 700),
+        (ROOM, 700),
+        (level_for_word(2), 700),
+        (ROOM, 400),
+    ];
+
+    let fail_stt = Arc::new(FailCleanMixedStt {
+        clean_errors: AtomicUsize::new(0),
+    });
+    let shown_fail = Arc::new(Mutex::new(Vec::<String>::new()));
+    let shown_fail_cb = Arc::clone(&shown_fail);
+    let cap_fail = capture_manual_stop(
+        finite_microphone(&two_piece_parts, Duration::from_millis(20)),
+        fail_stt.clone(),
+        Some(Arc::new(OwnerFitsCheck)),
+        Some(Arc::new(OwnerFirstStrangerLaterFilter)),
+        None,
+        move |t| {
+            if !t.words.is_empty() {
+                shown_fail_cb.lock().unwrap().push(t.words);
+            }
+        },
+    )
+    .await;
+    let res_fail = finish_manual_stop(cap_fail, Duration::from_secs(5), |_| {}).await;
+    assert!(
+        shown_fail
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|w| w.contains("stranger secret")),
+        "test must exercise an unfiltered live preview containing stranger words"
+    );
+    assert!(
+        fail_stt.clean_errors.load(Ordering::SeqCst) >= 2,
+        "expected both initial and retry clean transcription errors, got {}",
+        fail_stt.clean_errors.load(Ordering::SeqCst)
+    );
+    assert_eq!(res_fail.state, LockTalkState::Heard, "{res_fail:?}");
+    assert_eq!(
+        res_fail.words, "owner first",
+        "already-filtered owner words must stay and rejected stranger preview must never leak"
+    );
+
+    // Mode 2: Clean transcription hangs past finish_manual_stop timeout after owner Fits settled
+    // (drained_segments_dropped is still 0 when timeout fires).
+    struct HangCleanMixedStt;
+    impl CallTranscriber for HangCleanMixedStt {
+        fn early_decode(&self) -> bool {
+            true
+        }
+        fn decodes_slowly(&self) -> bool {
+            false
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+            let words = decode_numbered_words(sound);
+            let has_owner1 = words.iter().any(|w| w == "w001");
+            let has_owner2 = words.iter().any(|w| w == "w002");
+            let has_stranger = words.iter().any(|w| w == "w005");
+            if has_owner1 && !has_owner2 && !has_stranger {
+                return Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Ok("owner first".to_owned())
+                });
+            }
+            if has_stranger && has_owner2 {
+                // Unfiltered live preview succeeds quickly during listening.
+                return Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Ok("stranger secret owner second".to_owned())
+                });
+            }
+            if has_stranger {
+                return Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Ok("stranger secret".to_owned())
+                });
+            }
+            if has_owner2 && !has_stranger {
+                // Filtered clean transcription hangs past the finish timeout!
+                return Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Ok("owner second".to_owned())
+                });
+            }
+            Box::pin(async { Ok(String::new()) })
+        }
+    }
+
+    let shown_hang = Arc::new(Mutex::new(Vec::<String>::new()));
+    let shown_hang_cb = Arc::clone(&shown_hang);
+    let cap_hang = capture_manual_stop(
+        finite_microphone(&two_piece_parts, Duration::from_millis(20)),
+        Arc::new(HangCleanMixedStt),
+        Some(Arc::new(OwnerFitsCheck)),
+        Some(Arc::new(OwnerFirstStrangerLaterFilter)),
+        None,
+        move |t| {
+            if !t.words.is_empty() {
+                shown_hang_cb.lock().unwrap().push(t.words);
+            }
+        },
+    )
+    .await;
+    let res_hang = finish_manual_stop(cap_hang, Duration::from_millis(400), |_| {}).await;
+    assert!(
+        shown_hang
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|w| w.contains("stranger secret")),
+        "timeout test must exercise an unfiltered live preview containing stranger words"
+    );
+    assert_eq!(res_hang.state, LockTalkState::Heard, "{res_hang:?}");
+    assert_eq!(
+        res_hang.words, "owner first",
+        "timeout fallback must keep already-filtered owner words and never leak unfiltered stranger preview"
+    );
+}
+
 /// F6 part B: when `needs_no_breath_cut` splits at `cut_at < active_preview_end`, Piece 1 must
 /// NOT attach `active_preview` (which includes words after `cut_at`) as `piece.shown`, so boundary
 /// words are never duplicated across the cut.
