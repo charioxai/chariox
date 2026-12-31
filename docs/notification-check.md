@@ -4,3 +4,4 @@
 # Notification check
 
 This draft checks that a pull request update reaches its subscriber.
+The subscriber should hear about each update once.
