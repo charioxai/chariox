@@ -75,7 +75,8 @@ impl CommandRouter {
             unreachable!()
         };
         let preferred_agent_id = request.preferred_agent_id.clone();
-        let agent_ids = initial_view_agent_ids(selected, preferred_agent_id.as_deref());
+        let (agent_ids, outside_group_ids) =
+            initial_view_agent_ids(selected, preferred_agent_id.as_deref());
         let mut history = match self
             .session_view_component(
                 command,
@@ -102,22 +103,40 @@ impl CommandRouter {
             }
         };
         // Membership/agent visibility may change while the two reads run.
-        // Never return history outside the final caller-scoped state.
+        // Never return history outside the final caller-scoped state, and name
+        // any member agents not included in this attach reply via `remaining_agent_ids`.
         if let (
             LocalDaemonResponse::SessionState { session, .. },
-            LocalDaemonResponse::SessionHistoryOutline { agents, .. },
+            LocalDaemonResponse::SessionHistoryOutline {
+                agents,
+                remaining_agent_ids,
+                ..
+            },
         ) = (&state, &mut history)
         {
-            agents.retain(|outline| {
-                session
-                    .agents()
-                    .iter()
-                    .any(|agent| agent.id() == outline.agent_id)
-            });
+            let member_ids: std::collections::BTreeSet<&str> =
+                session.agents().iter().map(|agent| agent.id()).collect();
+            agents.retain(|outline| member_ids.contains(outline.agent_id.as_str()));
+            let brought: std::collections::BTreeSet<String> = agents
+                .iter()
+                .map(|outline| outline.agent_id.clone())
+                .collect();
+            remaining_agent_ids
+                .retain(|id| member_ids.contains(id.as_str()) && !brought.contains(id));
+            let mut seen: std::collections::BTreeSet<String> =
+                remaining_agent_ids.iter().cloned().collect();
+            for id in outside_group_ids {
+                if member_ids.contains(id.as_str())
+                    && !brought.contains(&id)
+                    && seen.insert(id.clone())
+                {
+                    remaining_agent_ids.push(id);
+                }
+            }
         }
         // Fit the combined `SessionViewAttached` payload (attachment + state + history)
-        // under the relay reply ceiling so Rooms with several agents or a long state
-        // still open cleanly without raising the relay ceiling.
+        // under the relay reply ceiling without raising the ceiling or dropping the
+        // looked-at agent; any agents that do not fit move into `remaining_agent_ids`.
         let view_budget =
             chariox_kernel_state::runtime::history_requests::session_outline::budget::ATTACH_VIEW_REPLY_BUDGET_BYTES;
         let state_and_attachment_bytes =
@@ -131,11 +150,10 @@ impl CommandRouter {
             )
             .saturating_add(128);
         let history_budget = view_budget.saturating_sub(state_and_attachment_bytes);
-        chariox_kernel_state::runtime::history_requests::session_outline::budget::fit_outline_response_to_budget(
+        chariox_kernel_state::runtime::history_requests::session_outline::budget::pack_outline_response_to_budget(
             &mut history,
             history_budget,
             preferred_agent_id.as_deref(),
-            true,
         )?;
         // If delivery fails, the client cannot watch or detach the attachment.
         // Start its lease before handing the reply to the transport.
@@ -198,18 +216,32 @@ impl CommandRouter {
 fn initial_view_agent_ids(
     session: &crate::session::RuntimeSession,
     preferred: Option<&str>,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
     let agents = session.agents();
     let target = preferred.or(session.focused_agent_id());
     let index = target
         .and_then(|id| agents.iter().position(|agent| agent.id() == id))
         .unwrap_or(0);
-    agents
+    let group_start = index / INITIAL_PANE_COUNT * INITIAL_PANE_COUNT;
+    let group_end = (group_start + INITIAL_PANE_COUNT).min(agents.len());
+    let mut group_ids: Vec<String> = agents[group_start..group_end]
         .iter()
-        .skip(index / INITIAL_PANE_COUNT * INITIAL_PANE_COUNT)
-        .take(INITIAL_PANE_COUNT)
         .map(|agent| agent.id().to_string())
-        .collect()
+        .collect();
+    if let Some(target_id) = target {
+        if let Some(pos) = group_ids.iter().position(|id| id == target_id) {
+            if pos > 0 {
+                let first = group_ids.remove(pos);
+                group_ids.insert(0, first);
+            }
+        }
+    }
+    let outside_group_ids = agents[..group_start]
+        .iter()
+        .chain(&agents[group_end..])
+        .map(|agent| agent.id().to_string())
+        .collect();
+    (group_ids, outside_group_ids)
 }
 
 fn unexpected_response() -> DaemonError {

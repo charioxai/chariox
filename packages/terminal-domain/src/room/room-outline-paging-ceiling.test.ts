@@ -268,6 +268,7 @@ test("row3127: AttachSessionView omitting an idle agent with last_completed_turn
                 }],
                 next_cursor: null,
               }],
+              remaining_agent_ids: ["a2"],
             },
           },
         },
@@ -575,4 +576,568 @@ test("row3127: multi-agent live refresh with medium-long joining tails keeps ear
     ])
   }
   await room.close()
+})
+
+test("row3127: multi-part outline follows remaining_agent_ids only, keeps looked-at pane first without jumping", async t => {
+  const link = new FakeLink(kernelId("k1"))
+  link.statusValue = { state: "ready", protocol: 1146 }
+  const agents = [
+    { id: "a1", alias: "One" },
+    { id: "a2", alias: "LookedAt" },
+    { id: "a3", alias: "Three" },
+    { id: "a4", alias: "Four" },
+  ]
+  const agentTurn = (id: string, seq: number) => ({
+    agent_id: id,
+    turns: [{
+      turn_id: `t-${id}`,
+      started_at_ms: seq * 10,
+      lifecycle: "completed",
+      user_prompt: makeEntry(seq, "user_prompt", `prompt ${id}`),
+      summary: makeEntry(seq + 1, "provider_output", `answer ${id}`),
+      entries: [],
+      blobs: [],
+    }],
+    next_cursor: null,
+  })
+  const askedParts: string[][] = []
+  let releasePart2 = () => {}
+  const holdPart2 = new Promise<void>(resolve => { releasePart2 = resolve })
+
+  link.answer = request => {
+    if ("AttachSessionView" in request) {
+      return {
+        SessionViewAttached: {
+          attachment: { id: "att-1", session_id: "r1" },
+          state: sessionState(agents),
+          history: {
+            SessionHistoryOutline: {
+              agents: [agentTurn("a2", 20)],
+              remaining_agent_ids: ["a1", "a3", "a4"],
+            },
+          },
+        },
+      }
+    }
+    if ("GetSessionHistoryOutline" in request) {
+      const ids = (request.GetSessionHistoryOutline as { agent_ids: string[] }).agent_ids
+      askedParts.push([...ids])
+      if (ids.length === 3) {
+        return holdPart2.then(() => ({
+          SessionHistoryOutline: {
+            agents: [agentTurn("a1", 10)],
+            remaining_agent_ids: ["a3", "a4"],
+          },
+        }))
+      }
+      if (ids.length === 2) {
+        return {
+          SessionHistoryOutline: {
+            agents: [agentTurn("a3", 30)],
+            remaining_agent_ids: ["a4"],
+          },
+        }
+      }
+      return {
+        SessionHistoryOutline: {
+          agents: [agentTurn("a4", 40)],
+        },
+      }
+    }
+    return {}
+  }
+
+  const room = startRoomSession({
+    kernelId: link.kernelId,
+    roomId: "r1",
+    preferredAgentId: "a2",
+    openKernelLink: () => link,
+    acknowledge: async () => ({ acknowledged: true }),
+    now: () => 0,
+  })
+  t.after(() => room.close())
+  await settle()
+  assert.equal(room.state.get().phase, "ready", "Room is ready as soon as looked-at pane arrives")
+  const initialLookedAtRef = room.state.get().transcripts.a2
+  assert.ok(initialLookedAtRef, "looked-at pane a2 is loaded in Part 1")
+  assert.deepEqual(initialLookedAtRef.turns.map(turn => turn.turn_id), ["t-a2"])
+
+  releasePart2()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  await settle()
+
+  assert.deepEqual(askedParts, [["a1", "a3", "a4"], ["a3", "a4"], ["a4"]], "each part asks only for previous remaining_agent_ids")
+  assert.equal(room.state.get().transcripts.a2, initialLookedAtRef, "already-shown looked-at pane must keep object identity without jumping")
+  for (const agent of agents) {
+    assert.deepEqual(room.state.get().transcripts[agent.id]?.turns.map(turn => turn.turn_id), [`t-${agent.id}`])
+  }
+})
+
+test("row3127: part 2 of 3 failing keeps part 1 shown, marks failed panes with error, and Try again recovers", async t => {
+  const link = new FakeLink(kernelId("k1"))
+  link.statusValue = { state: "ready", protocol: 1146 }
+  const agents = [
+    { id: "a1", alias: "One" },
+    { id: "a2", alias: "Two" },
+    { id: "a3", alias: "Three" },
+  ]
+  const agentTurn = (id: string, seq: number) => ({
+    agent_id: id,
+    turns: [{
+      turn_id: `t-${id}`,
+      started_at_ms: seq * 10,
+      lifecycle: "completed",
+      user_prompt: makeEntry(seq, "user_prompt", `prompt ${id}`),
+      summary: makeEntry(seq + 1, "provider_output", `answer ${id}`),
+      entries: [],
+      blobs: [],
+    }],
+    next_cursor: null,
+  })
+  const scheduled: (() => void)[] = []
+  let failPart2 = true
+
+  link.answer = request => {
+    if ("AttachSessionView" in request) {
+      return {
+        SessionViewAttached: {
+          attachment: { id: "att-1", session_id: "r1" },
+          state: sessionState(agents),
+          history: {
+            SessionHistoryOutline: {
+              agents: [agentTurn("a1", 10)],
+              remaining_agent_ids: ["a2", "a3"],
+            },
+          },
+        },
+      }
+    }
+    if ("GetSessionHistoryOutline" in request) {
+      const ids = (request.GetSessionHistoryOutline as { agent_ids: string[] }).agent_ids
+      if (failPart2) throw new Error("storage temporarily busy")
+      return { SessionHistoryOutline: { agents: ids.map((id, i) => agentTurn(id, 20 + i * 10)) } }
+    }
+    return {}
+  }
+
+  const room = startRoomSession({
+    kernelId: link.kernelId,
+    roomId: "r1",
+    preferredAgentId: "a1",
+    openKernelLink: () => link,
+    acknowledge: async () => ({ acknowledged: true }),
+    now: () => 0,
+    schedule: run => {
+      scheduled.push(run)
+      return () => {}
+    },
+  })
+  t.after(() => room.close())
+  await settle()
+
+  assert.equal(room.state.get().phase, "ready", "Room stays ready so Part 1 panes remain shown")
+  assert.deepEqual(room.state.get().transcripts.a1?.turns.map(turn => turn.turn_id), ["t-a1"])
+  assert.equal(room.state.get().transcripts.a1?.error, null)
+  assert.ok(room.state.get().transcripts.a2?.error, "failed pane a2 shows an explicit error instead of staying silently empty")
+  assert.ok(room.state.get().transcripts.a3?.error, "failed pane a3 shows an explicit error instead of staying silently empty")
+  assert.equal(scheduled.length, 0, "partial failure must not arm a background retry loop")
+
+  // Try again for a2 recovers a2 cleanly while keeping a1 untouched.
+  failPart2 = false
+  await (room.refreshHistory as (agentIds?: readonly string[]) => Promise<void>)(["a2"])
+  await settle()
+  assert.equal(room.state.get().transcripts.a2?.error, null)
+  assert.deepEqual(room.state.get().transcripts.a2?.turns.map(turn => turn.turn_id), ["t-a2"])
+})
+
+test("row3127: no-progress remaining_agent_ids terminates immediately and marks stuck panes with error", async t => {
+  const link = new FakeLink(kernelId("k1"))
+  link.statusValue = { state: "ready", protocol: 1146 }
+  const agents = [
+    { id: "a1", alias: "One" },
+    { id: "a2", alias: "Stuck" },
+  ]
+  const agentTurn = (id: string, seq: number) => ({
+    agent_id: id,
+    turns: [{
+      turn_id: `t-${id}`,
+      started_at_ms: seq * 10,
+      lifecycle: "completed",
+      user_prompt: makeEntry(seq, "user_prompt", `prompt ${id}`),
+      summary: makeEntry(seq + 1, "provider_output", `answer ${id}`),
+      entries: [],
+      blobs: [],
+    }],
+    next_cursor: null,
+  })
+  let outlineCalls = 0
+  link.answer = request => {
+    if ("AttachSessionView" in request) {
+      return {
+        SessionViewAttached: {
+          attachment: { id: "att-1", session_id: "r1" },
+          state: sessionState(agents),
+          history: {
+            SessionHistoryOutline: {
+              agents: [agentTurn("a1", 10)],
+              remaining_agent_ids: ["a2"],
+            },
+          },
+        },
+      }
+    }
+    if ("GetSessionHistoryOutline" in request) {
+      outlineCalls += 1
+      // Same agent comes back in remaining_agent_ids with no progress.
+      return {
+        SessionHistoryOutline: {
+          agents: [],
+          remaining_agent_ids: ["a2"],
+        },
+      }
+    }
+    return {}
+  }
+
+  const room = startRoomSession({
+    kernelId: link.kernelId,
+    roomId: "r1",
+    preferredAgentId: "a1",
+    openKernelLink: () => link,
+    acknowledge: async () => ({ acknowledged: true }),
+    now: () => 0,
+  })
+  t.after(() => room.close())
+  await settle()
+
+  assert.equal(outlineCalls, 1, "no-progress reply must stop the loop immediately")
+  assert.equal(room.state.get().phase, "ready")
+  assert.deepEqual(room.state.get().transcripts.a1?.turns.map(turn => turn.turn_id), ["t-a1"])
+  assert.ok(room.state.get().transcripts.a2?.error, "stuck pane must show an error so the user can Try again")
+})
+
+test("row3127: agent ending and new agent added between part 1 and part 2 settle cleanly", async t => {
+  const link = new FakeLink(kernelId("k1"))
+  link.statusValue = { state: "ready", protocol: 1146 }
+  const agentTurn = (id: string, seq: number) => ({
+    agent_id: id,
+    turns: [{
+      turn_id: `t-${id}`,
+      started_at_ms: seq * 10,
+      lifecycle: "completed",
+      user_prompt: makeEntry(seq, "user_prompt", `prompt ${id}`),
+      summary: makeEntry(seq + 1, "provider_output", `answer ${id}`),
+      entries: [],
+      blobs: [],
+    }],
+    next_cursor: null,
+  })
+  const asked: string[][] = []
+  let releasePart2 = () => {}
+  const holdPart2 = new Promise<void>(resolve => { releasePart2 = resolve })
+
+  link.answer = request => {
+    if ("AttachSessionView" in request) {
+      return {
+        SessionViewAttached: {
+          attachment: { id: "att-1", session_id: "r1" },
+          state: {
+            SessionState: {
+              session: {
+                id: "r1",
+                active_interactions: [],
+                agents: [
+                  { id: "a1", alias: "One", provider: "codex", model: "gpt-0-demo" },
+                  { id: "a2", alias: "Ending", provider: "codex", model: "gpt-0-demo" },
+                  { id: "a3", alias: "Three", provider: "codex", model: "gpt-0-demo" },
+                ],
+              },
+              agent_activity: {},
+              agent_activity_revision: 1,
+            },
+          },
+          history: {
+            SessionHistoryOutline: {
+              agents: [agentTurn("a1", 10)],
+              remaining_agent_ids: ["a2", "a3"],
+            },
+          },
+        },
+      }
+    }
+    if ("GetSessionHistoryOutline" in request) {
+      const ids = (request.GetSessionHistoryOutline as { agent_ids: string[] }).agent_ids
+      asked.push([...ids])
+      if (asked.length === 1) {
+        return holdPart2.then(() => ({
+          SessionHistoryOutline: {
+            agents: [agentTurn("a2", 20)],
+            remaining_agent_ids: ["a3"],
+          },
+        }))
+      }
+      return { SessionHistoryOutline: { agents: ids.map((id, i) => agentTurn(id, 30 + i * 10)) } }
+    }
+    return {}
+  }
+
+  const room = startRoomSession({
+    kernelId: link.kernelId,
+    roomId: "r1",
+    preferredAgentId: "a1",
+    openKernelLink: () => link,
+    acknowledge: async () => ({ acknowledged: true }),
+    now: () => 0,
+  })
+  t.after(() => room.close())
+  await settle()
+
+  // While Part 2 is in flight, a2 leaves the Room and a4 is added.
+  link.emit({
+    event: "session_snapshot",
+    session_id: "r1",
+    session: {
+      id: "r1",
+      active_interactions: [],
+      agents: [
+        { id: "a1", alias: "One", provider: "codex", model: "gpt-0-demo" },
+        { id: "a3", alias: "Three", provider: "codex", model: "gpt-0-demo" },
+        { id: "a4", alias: "Added", provider: "codex", model: "gpt-0-demo" },
+      ],
+    },
+    agent_activity: {},
+    agent_activity_revision: 2,
+  } as never, { attachmentId: "att-1" })
+  releasePart2()
+  await new Promise(resolve => setTimeout(resolve, 25))
+  await settle()
+
+  assert.equal(room.state.get().phase, "ready")
+  assert.equal(room.state.get().transcripts.a2, undefined, "ended agent a2 is dropped cleanly")
+  assert.deepEqual(room.state.get().transcripts.a1?.turns.map(turn => turn.turn_id), ["t-a1"])
+  assert.deepEqual(room.state.get().transcripts.a3?.turns.map(turn => turn.turn_id), ["t-a3"])
+  assert.deepEqual(room.state.get().transcripts.a4?.turns.map(turn => turn.turn_id), ["t-a4"], "newly added agent a4 loads cleanly")
+})
+
+test("row3127: live message arriving between part 1 and part 2 is neither lost nor doubled", async t => {
+  const link = new FakeLink(kernelId("k1"))
+  link.statusValue = { state: "ready", protocol: 1146 }
+  const agents = [
+    { id: "a1", alias: "One" },
+    { id: "a2", alias: "Two" },
+    { id: "a3", alias: "Three" },
+  ]
+  const turnsByAgent: Record<string, Record<string, unknown>[]> = {
+    a1: [{
+      turn_id: "t-a1-1",
+      started_at_ms: 10,
+      lifecycle: "completed",
+      user_prompt: makeEntry(10, "user_prompt", "p1"),
+      summary: makeEntry(11, "provider_output", "ans1"),
+      entries: [],
+      blobs: [],
+    }],
+    a2: [{
+      turn_id: "t-a2-1",
+      started_at_ms: 20,
+      lifecycle: "completed",
+      user_prompt: makeEntry(20, "user_prompt", "p2"),
+      summary: makeEntry(21, "provider_output", "ans2"),
+      entries: [],
+      blobs: [],
+    }],
+    a3: [{
+      turn_id: "t-a3-1",
+      started_at_ms: 30,
+      lifecycle: "completed",
+      user_prompt: makeEntry(30, "user_prompt", "p3"),
+      summary: makeEntry(31, "provider_output", "ans3"),
+      entries: [],
+      blobs: [],
+    }],
+  }
+  let releasePart2 = () => {}
+  const holdPart2 = new Promise<void>(resolve => { releasePart2 = resolve })
+  let outlineCount = 0
+
+  link.answer = request => {
+    if ("AttachSessionView" in request) {
+      return {
+        SessionViewAttached: {
+          attachment: { id: "att-1", session_id: "r1" },
+          state: sessionState(agents),
+          history: {
+            SessionHistoryOutline: {
+              agents: [{ agent_id: "a1", turns: [...turnsByAgent.a1!], next_cursor: null }],
+              remaining_agent_ids: ["a2", "a3"],
+            },
+          },
+        },
+      }
+    }
+    if ("GetSessionHistoryOutline" in request) {
+      outlineCount += 1
+      const ids = (request.GetSessionHistoryOutline as { agent_ids: string[] }).agent_ids
+      if (outlineCount === 1) {
+        return holdPart2.then(() => ({
+          SessionHistoryOutline: {
+            agents: [{ agent_id: "a2", turns: [...turnsByAgent.a2!], next_cursor: null }],
+            remaining_agent_ids: ["a3"],
+          },
+        }))
+      }
+      return {
+        SessionHistoryOutline: {
+          agents: ids.map(id => ({ agent_id: id, turns: [...(turnsByAgent[id] ?? [])], next_cursor: null })),
+        },
+      }
+    }
+    return {}
+  }
+
+  const room = startRoomSession({
+    kernelId: link.kernelId,
+    roomId: "r1",
+    preferredAgentId: "a1",
+    openKernelLink: () => link,
+    acknowledge: async () => ({ acknowledged: true }),
+    now: () => 0,
+  })
+  t.after(() => room.close())
+  await settle()
+
+  // Live messages arrive on both already-loaded a1 and not-yet-loaded a3 while Part 2 is in flight.
+  turnsByAgent.a1!.push({
+    turn_id: "t-a1-live",
+    started_at_ms: 100,
+    lifecycle: "completed",
+    user_prompt: makeEntry(100, "user_prompt", "live p1"),
+    summary: makeEntry(101, "provider_output", "live ans1"),
+    entries: [],
+    blobs: [],
+  })
+  turnsByAgent.a3!.push({
+    turn_id: "t-a3-live",
+    started_at_ms: 110,
+    lifecycle: "completed",
+    user_prompt: makeEntry(110, "user_prompt", "live p3"),
+    summary: makeEntry(111, "provider_output", "live ans3"),
+    entries: [],
+    blobs: [],
+  })
+  link.emit({ event: "assistant_message_completed", session_id: "r1", agent_id: "a1" } as never)
+  link.emit({ event: "assistant_message_completed", session_id: "r1", agent_id: "a3" } as never)
+  releasePart2()
+  await new Promise(resolve => setTimeout(resolve, 25))
+  await settle()
+
+  assert.deepEqual(room.state.get().transcripts.a1?.turns.map(turn => turn.turn_id), ["t-a1-1", "t-a1-live"])
+  assert.deepEqual(room.state.get().transcripts.a2?.turns.map(turn => turn.turn_id), ["t-a2-1"])
+  assert.deepEqual(room.state.get().transcripts.a3?.turns.map(turn => turn.turn_id), ["t-a3-1", "t-a3-live"])
+})
+
+test("row3127: fresh non-older reply delivering a whole turn clears stale intra-turn split cursor", async t => {
+  const link = new FakeLink(kernelId("k1"))
+  link.statusValue = { state: "ready", protocol: 1146 }
+  const splitTail = {
+    turn_id: "turn-giant",
+    started_at_ms: 100,
+    lifecycle: "completed",
+    user_prompt: makeEntry(10, "user_prompt", "prompt"),
+    summary: makeEntry(100, "provider_output", "final"),
+    entries: [makeEntry(80, "provider_output", "tail")],
+    blobs: [makeBlob(70, 70)],
+  }
+  const wholeTurn = {
+    turn_id: "turn-giant",
+    started_at_ms: 100,
+    lifecycle: "completed",
+    user_prompt: makeEntry(10, "user_prompt", "prompt"),
+    summary: makeEntry(100, "provider_output", "final"),
+    entries: [makeEntry(20, "provider_output", "early"), makeEntry(80, "provider_output", "tail")],
+    blobs: [makeBlob(30, 30), makeBlob(70, 70)],
+  }
+  let refreshPhase = 0
+  link.answer = request => {
+    if ("AttachSessionView" in request) {
+      return {
+        SessionViewAttached: {
+          attachment: { id: "att-1", session_id: "r1" },
+          state: sessionState(),
+          history: { SessionHistoryOutline: { agents: [{ agent_id: "a1", turns: [splitTail], next_cursor: { before_sequence: 70 } }] } },
+        },
+      }
+    }
+    if ("GetSessionHistoryOutline" in request) {
+      refreshPhase += 1
+      if (refreshPhase === 1) {
+        // Whole turn with an earlier turn before sequence 10 -> cursor advances from 70 to 10.
+        return { SessionHistoryOutline: { agents: [{ agent_id: "a1", turns: [wholeTurn], next_cursor: { before_sequence: 10 } }] } }
+      }
+      // Whole turn with no older turns -> cursor clears to null.
+      return { SessionHistoryOutline: { agents: [{ agent_id: "a1", turns: [wholeTurn], next_cursor: null }] } }
+    }
+    return {}
+  }
+
+  const room = startRoomSession({ kernelId: link.kernelId, roomId: "r1", openKernelLink: () => link, acknowledge: async () => ({ acknowledged: true }), now: () => 0 })
+  t.after(() => room.close())
+  await settle()
+  assert.deepEqual(room.state.get().transcripts.a1!.cursor, { before_sequence: 70 })
+
+  link.emit({ event: "terminal_output", session_id: "r1", agent_id: "a1", records: [] } as never)
+  await settle()
+  assert.deepEqual(room.state.get().transcripts.a1!.cursor, { before_sequence: 10 }, "cursor must advance past stale intra-turn split")
+
+  link.emit({ event: "terminal_output", session_id: "r1", agent_id: "a1", records: [] } as never)
+  await settle()
+  assert.equal(room.state.get().transcripts.a1!.cursor, null, "whole-turn non-older reply with next_cursor=null must clear stale split cursor")
+})
+
+test("row3127: small <=6-agent Room fetches idle omitted agent listed in remaining_agent_ids even with empty agent_activity", async t => {
+  const link = new FakeLink(kernelId("k1"))
+  link.statusValue = { state: "ready", protocol: 1146 }
+  const fetched: string[][] = []
+  link.answer = request => {
+    if ("AttachSessionView" in request) {
+      return {
+        SessionViewAttached: {
+          attachment: { id: "att-1", session_id: "r1" },
+          state: sessionState([{ id: "a1", alias: "One" }, { id: "a2", alias: "QuietIdle" }], {}),
+          history: {
+            SessionHistoryOutline: {
+              agents: [{
+                agent_id: "a1",
+                turns: [{ turn_id: "t1", started_at_ms: 10, lifecycle: "completed", user_prompt: makeEntry(10, "user_prompt", "p1"), summary: makeEntry(11, "provider_output", "a1"), entries: [], blobs: [] }],
+                next_cursor: null,
+              }],
+              remaining_agent_ids: ["a2"],
+            },
+          },
+        },
+      }
+    }
+    if ("GetSessionHistoryOutline" in request) {
+      const ids = (request.GetSessionHistoryOutline as { agent_ids: string[] }).agent_ids
+      fetched.push([...ids])
+      return {
+        SessionHistoryOutline: {
+          agents: [{
+            agent_id: "a2",
+            turns: [{ turn_id: "t2", started_at_ms: 20, lifecycle: "completed", user_prompt: makeEntry(20, "user_prompt", "p2"), summary: makeEntry(21, "provider_output", "a2"), entries: [], blobs: [] }],
+            next_cursor: null,
+          }],
+        },
+      }
+    }
+    return {}
+  }
+
+  const room = startRoomSession({ kernelId: link.kernelId, roomId: "r1", openKernelLink: () => link, acknowledge: async () => ({ acknowledged: true }), now: () => 0 })
+  t.after(() => room.close())
+  await settle()
+  await new Promise(resolve => setTimeout(resolve, 25))
+  await settle()
+  assert.deepEqual(fetched, [["a2"]])
+  assert.deepEqual(room.state.get().transcripts.a2?.turns.map(turn => turn.turn_id), ["t2"])
 })

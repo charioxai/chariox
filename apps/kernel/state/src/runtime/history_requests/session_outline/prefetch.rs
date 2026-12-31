@@ -2,7 +2,7 @@
 use super::*;
 use crate::local::SessionHistoryOutlineBlob;
 
-const PREFETCH_AGENT_FRAMING_BYTES: usize = 32;
+pub(super) const PREFETCH_AGENT_FRAMING_BYTES: usize = 32;
 
 pub fn prefetch_outline_blobs(
     store: &OperationalHistoryStore,

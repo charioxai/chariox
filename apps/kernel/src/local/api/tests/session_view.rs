@@ -406,7 +406,10 @@ fn row325_late_session_view_attach_receives_pre_existing_turnless_notices() {
     let LocalDaemonResponse::SessionViewAttached { history, .. } = response else {
         panic!("expected SessionViewAttached");
     };
-    let LocalDaemonResponse::SessionHistoryOutline { agents, notices } = *history else {
+    let LocalDaemonResponse::SessionHistoryOutline {
+        agents, notices, ..
+    } = *history
+    else {
         panic!("expected SessionHistoryOutline");
     };
     assert_eq!(agents.len(), 1);
@@ -563,7 +566,12 @@ fn row3127_attach_session_view_with_several_agents_and_long_state_stays_under_re
     let LocalDaemonResponse::SessionViewAttached { history, .. } = response else {
         panic!("expected SessionViewAttached");
     };
-    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = *history else {
+    let LocalDaemonResponse::SessionHistoryOutline {
+        agents,
+        remaining_agent_ids,
+        ..
+    } = *history
+    else {
         panic!("expected SessionHistoryOutline");
     };
     assert!(
@@ -572,4 +580,214 @@ fn row3127_attach_session_view_with_several_agents_and_long_state_stays_under_re
             .any(|agent| agent.agent_id == agent_ids[0] && !agent.turns.is_empty()),
         "preferred agent keeps its newest turn in the bounded attach reply"
     );
+    let accounted: std::collections::BTreeSet<&str> = agents
+        .iter()
+        .map(|agent| agent.agent_id.as_str())
+        .chain(remaining_agent_ids.iter().map(String::as_str))
+        .collect();
+    assert_eq!(
+        accounted.len(),
+        session.agents().len(),
+        "attach history must account for every Room agent via agents + remaining_agent_ids"
+    );
+}
+
+#[test]
+fn row3127_attach_session_view_never_drops_preferred_and_lists_spilled_idle_agent_in_remaining() {
+    use crate::history::{HistoryEvent, HistoryEventTurnContext, SessionHistoryEntry};
+    use crate::terminal::TerminalOutputKind;
+
+    let harness = LocalRouterTestHarness::new();
+    let request = harness.fixture_session_request("row3127-small-room-spilled-idle");
+    let session = match harness
+        .dispatch(LocalDaemonRequest::CreateSession(request))
+        .unwrap()
+    {
+        LocalDaemonResponse::SessionCreated { session, .. } => session,
+        _ => panic!("expected session"),
+    };
+    // <= 6 agents total (4 agents): preferred agent + 3 others including an idle agent.
+    for index in 1..4 {
+        harness
+            .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+                instructions: None,
+                initial_task: None,
+                peer_spawn: None,
+                max_context_tokens: None,
+                no_subscribe: false,
+                session_id: session.id().into(),
+                account_profile: None,
+                alias: Some(format!("small-room-agent-{index}")),
+                provider: Some("slow-structured".into()),
+                model: Some("default".into()),
+                effort: None,
+                service_tier: None,
+                execution_mode: None,
+                permission_level: None,
+                worktree_id: None,
+                kernel_ref: None,
+                slice_ref: None,
+                worktree_placement: None,
+                metaagent: false,
+            }))
+            .unwrap();
+    }
+    let LocalDaemonResponse::SessionState { session, .. } = harness
+        .dispatch(LocalDaemonRequest::GetSessionState(
+            GetSessionStateRequest {
+                session_id: session.id().into(),
+            },
+        ))
+        .unwrap()
+    else {
+        panic!("expected state")
+    };
+    let agent_ids: Vec<String> = session
+        .agents()
+        .iter()
+        .map(|agent| agent.id().to_string())
+        .collect();
+    assert_eq!(agent_ids.len(), 4);
+
+    let store = harness.with_app(|app| app.operational_history_store());
+    let detail = "d".repeat(420);
+    let mut seq = 10u64;
+    // Give each of the 4 agents ~350 KiB of history (1.4 MiB total > 900 KiB attach budget),
+    // with the 4th agent idle and preferred = agent_ids[2].
+    for agent_id in &agent_ids {
+        let turn_id = format!("{agent_id}-turn-0");
+        let context = HistoryEventTurnContext {
+            session_id: Some(session.id().to_string()),
+            agent_id: Some(agent_id.clone()),
+            turn_id: Some(turn_id.clone()),
+            prompt_id: Some(turn_id.clone()),
+            provider_run_id: Some("run-1".to_string()),
+            ..Default::default()
+        };
+        let mut batch = vec![HistoryEvent::transcript(
+            seq,
+            &SessionHistoryEntry::user_prompt(
+                session.id(),
+                "attachment-1",
+                agent_id,
+                format!("prompt for {agent_id}"),
+            ),
+            context.clone(),
+        )];
+        seq += 1;
+        for step in 0..420u64 {
+            batch.push(HistoryEvent::transcript(
+                seq,
+                &SessionHistoryEntry::provider_output(
+                    session.id(),
+                    "run-1",
+                    Some(agent_id),
+                    TerminalOutputKind::ProviderTool,
+                    Some(format!("c-{agent_id}-{step}")),
+                    format!(
+                        r#"{{"id":"c-{agent_id}-{step}","tool":"shell","status":"completed","detail":"{detail}"}}"#
+                    ),
+                ),
+                context.clone(),
+            ));
+            seq += 1;
+        }
+        batch.push(HistoryEvent::transcript(
+            seq,
+            &SessionHistoryEntry::provider_output(
+                session.id(),
+                "run-1",
+                Some(agent_id),
+                TerminalOutputKind::ProviderOutput,
+                Some("ans-0".to_string()),
+                "done",
+            ),
+            context,
+        ));
+        seq += 1;
+        store.append_many(&batch).unwrap();
+    }
+
+    let preferred = agent_ids[2].clone();
+    let response = harness
+        .dispatch(LocalDaemonRequest::AttachSessionView(
+            crate::local::AttachSessionViewRequest {
+                session_id: session.id().into(),
+                client_id: "row3127-small-client".into(),
+                capability_level: ClientCapabilityLevel::FullTerminal,
+                preferred_agent_id: Some(preferred.clone()),
+                latest_prompt_count: Some(4),
+            },
+        ))
+        .expect("attach succeeds");
+    let encoded = serde_json::to_vec(&response).expect("serialize attach");
+    assert!(
+        encoded.len() <= 1024 * 1024,
+        "SessionViewAttached was {} B (> 1 MiB)",
+        encoded.len()
+    );
+    let LocalDaemonResponse::SessionViewAttached { history, .. } = response else {
+        panic!("expected SessionViewAttached");
+    };
+    let LocalDaemonResponse::SessionHistoryOutline {
+        agents,
+        remaining_agent_ids,
+        ..
+    } = *history
+    else {
+        panic!("expected SessionHistoryOutline");
+    };
+    assert_eq!(
+        agents[0].agent_id, preferred,
+        "looked-at preferred agent must arrive first and never be dropped"
+    );
+    assert!(
+        !remaining_agent_ids.is_empty(),
+        "spilled agents in <= 6-agent Room must be named in remaining_agent_ids"
+    );
+    let accounted: std::collections::BTreeSet<&str> = agents
+        .iter()
+        .map(|a| a.agent_id.as_str())
+        .chain(remaining_agent_ids.iter().map(String::as_str))
+        .collect();
+    assert_eq!(
+        accounted.len(),
+        4,
+        "every agent accounted for, none silently empty"
+    );
+
+    // Follow-up GetSessionHistoryOutline for remaining_agent_ids recovers all remaining agents.
+    let mut next_ids = remaining_agent_ids;
+    let mut recovered: std::collections::BTreeSet<String> =
+        agents.iter().map(|a| a.agent_id.clone()).collect();
+    while !next_ids.is_empty() {
+        let follow = harness
+            .dispatch(LocalDaemonRequest::GetSessionHistoryOutline(
+                crate::local::GetSessionHistoryOutlineRequest {
+                    session_id: session.id().into(),
+                    agent_ids: Some(next_ids.clone()),
+                    latest_prompt_count: Some(2),
+                    cursor: None,
+                    after_sequence: None,
+                    include_prefetched_content: false,
+                },
+            ))
+            .expect("follow-up part succeeds");
+        assert!(serde_json::to_vec(&follow).unwrap().len() <= 1024 * 1024);
+        let LocalDaemonResponse::SessionHistoryOutline {
+            agents: part_agents,
+            remaining_agent_ids: part_remaining,
+            ..
+        } = follow
+        else {
+            panic!("expected outline");
+        };
+        assert!(!part_agents.is_empty());
+        for agent in part_agents {
+            assert!(!agent.turns.is_empty());
+            recovered.insert(agent.agent_id);
+        }
+        next_ids = part_remaining;
+    }
+    assert_eq!(recovered.len(), 4);
 }

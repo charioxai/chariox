@@ -3,6 +3,7 @@
 // Loaded lazily when a Room opens or hits the relay reply ceiling so the cold
 // desktop entry bundle pays near-zero bytes for split-turn merging and relay-ceiling error checks.
 import type {
+  SessionHistoryOutline,
   SessionHistoryOutlineAgent,
   SessionHistoryOutlineBlob,
   SessionHistoryOutlineTurn,
@@ -159,4 +160,137 @@ export function mergeOutlineTurns(
     turns.set(turn.turn_id, mergeSplitTurn(existing, turn, older, splitCutoff))
   }
   return [...turns.values()].sort((a, b) => a.started_at_ms - b.started_at_ms || a.turn_id.localeCompare(b.turn_id))
+}
+
+/**
+ * Resolves the next `cursor` after merging a non-older outline reply into `retained`.
+ * Preserves `retained.cursor` when `retained` reaches older turns than `incoming`,
+ * and clears or advances a stale intra-turn split cursor when `incoming` delivers
+ * the full start of `retained`'s oldest turn (or earlier turns).
+ */
+export function resolveMergedOutlineCursor(
+  retainedTurns: readonly SessionHistoryOutlineTurn[],
+  retainedCursor: SessionHistoryOutlineAgent["next_cursor"],
+  agent: SessionHistoryOutlineAgent,
+): SessionHistoryOutlineAgent["next_cursor"] {
+  const incomingTurns = agent.turns ?? []
+  const incomingCursor = agent.next_cursor ?? null
+  if (retainedTurns.length === 0 || incomingTurns.length === 0) return retainedCursor ?? null
+  const oldestRetained = retainedTurns[0]!
+  const oldestIncoming = incomingTurns[0]!
+  const coversRetainedStart =
+    oldestIncoming.turn_id === oldestRetained.turn_id
+    || (!retainedTurns.some(turn => turn.turn_id === oldestIncoming.turn_id)
+      && oldestIncoming.started_at_ms <= oldestRetained.started_at_ms)
+  if (!coversRetainedStart) return retainedCursor ?? null
+  if (incomingCursor === null || retainedCursor == null) return null
+  return incomingCursor.before_sequence < retainedCursor.before_sequence ? incomingCursor : retainedCursor
+}
+
+/** Places the preferred pane first while preserving relative order and deduplicating agent IDs. */
+export function prioritizeOutlineAgentIds(
+  agentIds: readonly string[],
+  preferredAgentId?: string | null,
+): string[] {
+  const ordered: string[] = []
+  const seen = new Set<string>()
+  if (preferredAgentId && agentIds.includes(preferredAgentId)) {
+    seen.add(preferredAgentId)
+    ordered.push(preferredAgentId)
+  }
+  for (const id of agentIds) {
+    if (!seen.has(id)) {
+      seen.add(id)
+      ordered.push(id)
+    }
+  }
+  return ordered
+}
+
+export interface OutlinePartsLoadOptions {
+  readonly initialAsked: readonly string[]
+  readonly preferredAgentId?: string | null
+  readonly includePrefetched: boolean
+  readonly partialFailureOnly: boolean
+  readonly firstResponse?: Record<string, unknown> | null
+  readonly isCurrent: () => boolean
+  readonly isActiveAgent: (agentId: string) => boolean
+  readonly isFatalError: (error: unknown) => boolean
+  readonly formatError: (error: unknown) => string
+  readonly sendPart: (agentIds: readonly string[], includePrefetched: boolean, useDelta: boolean) => Promise<Record<string, unknown>>
+  readonly parsePart: (response: Record<string, unknown>) => SessionHistoryOutline
+  readonly mergePart: (outline: SessionHistoryOutline, asked: readonly string[], pageBlobs: boolean) => void
+  readonly onPartError: (failedIds: readonly string[], message: string) => void
+}
+
+/**
+ * Fetches `SessionHistoryOutline` replies part-by-part, following only the
+ * `remaining_agent_ids` named by the previous reply. Always terminates: if a
+ * follow-up part fails or makes no forward progress, already-loaded panes stay
+ * shown and only the remaining panes receive a retryable error message.
+ */
+export async function runOutlinePartsLoad(
+  options: OutlinePartsLoadOptions,
+): Promise<{ readonly loaded: ReadonlySet<string>; readonly partialFailed: boolean }> {
+  let nextIds = prioritizeOutlineAgentIds(options.initialAsked, options.preferredAgentId)
+  const loaded = new Set<string>()
+  let partIndex = 0
+  while (nextIds.length > 0) {
+    if (!options.isCurrent()) return { loaded, partialFailed: false }
+    if (partIndex > 0) {
+      nextIds = nextIds.filter(options.isActiveAgent)
+      if (nextIds.length === 0) break
+    }
+    let response: Record<string, unknown>
+    let pageBlobs = !options.includePrefetched
+    try {
+      if (partIndex === 0 && options.firstResponse != null) {
+        response = options.firstResponse
+      } else {
+        try {
+          response = await options.sendPart(nextIds, options.includePrefetched, true)
+        } catch (error) {
+          if (!options.includePrefetched || !options.isCurrent() || options.isFatalError(error)) throw error
+          response = await options.sendPart(nextIds, false, false)
+          pageBlobs = true
+        }
+      }
+    } catch (error) {
+      if (!options.isCurrent()) return { loaded, partialFailed: false }
+      if (options.isFatalError(error)) throw error
+      if (partIndex > 0 || loaded.size > 0 || options.partialFailureOnly) {
+        options.onPartError(nextIds, `Could not load this agent's history: ${options.formatError(error)}`)
+        return { loaded, partialFailed: true }
+      }
+      throw error
+    }
+    if (!options.isCurrent()) return { loaded, partialFailed: false }
+    const outline = options.parsePart(response)
+    options.mergePart(outline, nextIds, pageBlobs)
+    const askedSet = new Set(nextIds)
+    const returnedIds = new Set((outline.agents ?? []).map(agent => agent.agent_id))
+    for (const id of returnedIds) {
+      if (askedSet.has(id)) loaded.add(id)
+    }
+    const rawRemaining = outline.remaining_agent_ids ?? []
+    const filteredRemaining: string[] = []
+    const seenRemaining = new Set<string>()
+    for (const id of rawRemaining) {
+      if (askedSet.has(id) && !seenRemaining.has(id) && options.isActiveAgent(id)) {
+        seenRemaining.add(id)
+        filteredRemaining.push(id)
+      }
+    }
+    if (filteredRemaining.length === 0) break
+    const madeProgress =
+      filteredRemaining.length < nextIds.length
+      && [...returnedIds].some(id => askedSet.has(id) && !seenRemaining.has(id))
+    if (!madeProgress) {
+      options.onPartError(filteredRemaining, "Could not load this agent's history. Try again.")
+      return { loaded, partialFailed: true }
+    }
+    nextIds = filteredRemaining
+    partIndex += 1
+  }
+  return { loaded, partialFailed: false }
 }
