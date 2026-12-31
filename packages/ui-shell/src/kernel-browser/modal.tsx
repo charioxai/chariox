@@ -43,6 +43,7 @@ import "./browser-styles.js"
 /** How long the first open of the home page may take before the pane stops saying it is opening and offers Try again. */
 export const browserOpeningGiveUpMs = 20_000
 const PHONE_KEYBOARD_SETTLE_MS = 350
+const PAGE_OPENED_HOLD_MS = 1500
 const viewKey = (view: BrowserView) => `${view.tab.tab_id}:${view.generation}:${view.attachmentRevision}`
 const tabLabel = (tab: { title: string; url: string }) => {
   if (tab.title) return tab.title
@@ -236,10 +237,6 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const shown = current ? held ?? current : null
   useEffect(() => { if (!current) setShown(null); else if (!held) setShown(current) }, [current, held, setShown])
   const incoming = current && shown && viewKey(current) !== viewKey(shown) ? current : null
-  // Row 486: a switch to another Tab takes effect at once. Until the new Tab paints, the page area shows
-  // that Tab's own last picture (or nothing) with a loading indicator, never the previous Tab's picture. The same
-  // Tab's own new attachment (a reconnect) keeps its picture until the new one paints.
-  const leaving = incoming && shown && incoming.tab.tab_id !== shown.tab.tab_id ? shown : null
   // Row 486: the pointer resting on a tab warms that Tab, so the click shows it at once.
   const hoverWarm = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const pendingClaim = useRef<{ tabId: string; key: string; timer: ReturnType<typeof setTimeout> } | null>(null)
@@ -265,6 +262,17 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     paintedController.current = controller
     paintedKeys.current.clear()
   }
+  const seenTabsRef = useRef(new Set<string>())
+  const seenTabsControllerRef = useRef(controller)
+  const seenTabsInitializedRef = useRef(false)
+  const pageOpenedHoldRef = useRef<{ readonly controller: KernelBrowserController; readonly fromKey: string; readonly toKey: string } | null>(null)
+  const [pageOpenedExpired, setPageOpenedExpired] = useState<{ readonly controller: KernelBrowserController; readonly key: string } | null>(null)
+  if (seenTabsControllerRef.current !== controller) {
+    seenTabsControllerRef.current = controller
+    seenTabsRef.current.clear()
+    seenTabsInitializedRef.current = false
+    pageOpenedHoldRef.current = null
+  }
   useLayoutEffect(() => { if (incoming && paintedKeys.current.has(viewKey(incoming))) setShown(incoming) }, [incoming, setShown])
   const [paintMode,setPaintMode]=useState<BrowserPaintMode|null>(null),[preview,setPreview]=useState<NavigationPreview|null>(null),[displayError,setDisplayError]=useState<string|null>(null),[bandError,setBandError]=useState<string|null>(null)
   // Only the Tab being shown reports its mode and errors; a hidden, retained one stays quiet.
@@ -287,14 +295,15 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const onNavigation=useCallback((phase:"link"|"committed",view:BrowserView,document?:string)=>{if(!isCurrent(view))return;onLinkNavigation(phase);if(document!==undefined)committed.current=bindPreview(committed.current,viewKey(view),document,bandStarts.current+linkStarts.current+headerStarts.current)},[isCurrent,onLinkNavigation,bandStarts,linkStarts,headerStarts])
   const onMode=useCallback((mode:BrowserPaintMode,view:BrowserView,preview:string|null)=>{
     if(!isCurrent(view))return
+    if(mode==="unavailable"||mode==="recovering"){pageOpenedHoldRef.current=null;setPageOpenedExpired({controller,key:viewKey(view)})}
     const update=applyModalModeReport(modeStateRef.current,mode,reportPreview(committed.current,viewKey(view),preview))
     modeStateRef.current=update.next
     if(update.modeChanged)setPaintMode(update.next.paintMode)
     if(update.reportBumped)setModeReports(n=>n+1)
     if(update.previewChanged)setPreview(update.next.preview)
     if(update.errorCleared)setDisplayError(null)
-  },[isCurrent])
-  const onError=useCallback((message:string,view:BrowserView)=>{if(isCurrent(view)){modeStateRef.current={...modeStateRef.current,displayError:message};setDisplayError(message);cancelHeaderNavigation()}},[isCurrent,cancelHeaderNavigation])
+  },[controller,isCurrent])
+  const onError=useCallback((message:string,view:BrowserView)=>{if(isCurrent(view)){pageOpenedHoldRef.current=null;setPageOpenedExpired({controller,key:viewKey(view)});modeStateRef.current={...modeStateRef.current,displayError:message};setDisplayError(message);cancelHeaderNavigation()}},[controller,isCurrent,cancelHeaderNavigation])
   const onPageInputLost=useCallback((message:string,view:BrowserView)=>{if(isCurrent(view))onInputLost?.(message)},[isCurrent,onInputLost])
   const onBandError=useCallback((message:string)=>setBandError(message),[])
   // PERF_AUDIT 4.2.2/4.2.6 (540): the reply's window is shown now; without one the state is read now.
@@ -311,6 +320,57 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   useEffect(() => { strip.current?.querySelector("[data-selected]")?.scrollIntoView({ block: "nearest", inline: "nearest" }) }, [current?.tab.tab_id, awaitingNewTab, open])
   const tabs = controller.closing.size === 0 ? controller.tabs : controller.tabs.filter(tab => !controller.closing.has(tab.tab_id))
   const comingTab = awaitingNewTab && tabs.length > 0 && tabs.every(tab => openingFrom.tabs.includes(tab.tab_id))
+  const incomingKey = incoming ? viewKey(incoming) : null
+  const shownKeyNow = shown ? viewKey(shown) : null
+  const continuingPageOpenedHold = Boolean(
+    incoming && shown && incomingKey && shownKeyNow
+    && pageOpenedHoldRef.current?.controller === controller
+    && pageOpenedHoldRef.current.fromKey === shownKeyNow
+    && pageOpenedHoldRef.current.toKey === incomingKey
+  )
+  const startingPageOpenedHold = Boolean(
+    incoming && shown && incoming.tab.tab_id !== shown.tab.tab_id
+    && incoming.tab.opener_tab_id === shown.tab.tab_id
+    && seenTabsInitializedRef.current
+    && !seenTabsRef.current.has(incoming.tab.tab_id)
+    && !openingFrom
+  )
+  const pageOpenedHoldExpired = pageOpenedExpired?.controller === controller && pageOpenedExpired.key === incomingKey
+  const holdingPageOpened = Boolean(
+    incoming && shown && incomingKey && shownKeyNow
+    && incoming.tab.tab_id !== shown.tab.tab_id
+    && !awaitingNewTab
+    && !paintedKeys.current.has(incomingKey)
+    && paintedKeys.current.has(shownKeyNow)
+    && tabs.some(tab => tab.tab_id === shown.tab.tab_id)
+    && !pageOpenedHoldExpired
+    && (continuingPageOpenedHold || startingPageOpenedHold)
+  )
+  // Row 486: a switch to another Tab takes effect at once. Until the new Tab paints, the page area shows
+  // that Tab's own last picture (or nothing) with a loading indicator, never the previous Tab's picture. The same
+  // Tab's own new attachment (a reconnect) keeps its picture until the new one paints, and a brand-new tab
+  // opened by the current page (e.g. target="_blank") briefly holds the opener painted until its first frame arrives.
+  const leaving = incoming && shown && incoming.tab.tab_id !== shown.tab.tab_id && !holdingPageOpened ? shown : null
+  useLayoutEffect(() => {
+    if (holdingPageOpened && shownKeyNow && incomingKey) {
+      pageOpenedHoldRef.current = { controller, fromKey: shownKeyNow, toKey: incomingKey }
+    } else if (!holdingPageOpened) {
+      pageOpenedHoldRef.current = null
+    }
+    const nextSeen = new Set<string>()
+    for (const tab of tabs) nextSeen.add(tab.tab_id)
+    if (current) nextSeen.add(current.tab.tab_id)
+    seenTabsRef.current = nextSeen
+    if (nextSeen.size > 0) seenTabsInitializedRef.current = true
+  }, [controller, holdingPageOpened, shownKeyNow, incomingKey, tabs, current])
+  useEffect(() => {
+    if (!holdingPageOpened || !incomingKey) return
+    const timer = setTimeout(() => {
+      pageOpenedHoldRef.current = null
+      setPageOpenedExpired({ controller, key: incomingKey })
+    }, PAGE_OPENED_HOLD_MS)
+    return () => clearTimeout(timer)
+  }, [controller, holdingPageOpened, incomingKey])
   // (BROWSER-UX-14): with a kernel band (519), Chrome's own tab strip and
   // omnibox replace the client-built ones. The band subscription is held by one Tab per
   // window epoch (it survives that Tab's close); the kernel routes its input to the active Tab.
@@ -344,7 +404,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   // Protocol 560: Chrome's own window pixels show through while a Tab opens or changes, before that Tab has a surface.
   const [windowPainted, setWindowPainted] = useState(false)
   const windowLayer = !!native && !!current && !!chromeWindow && current.client.localDaemonProtocolVersion! >= browserWindowDisplayMinimumProtocol
-  const windowChanging = controller.busy || !!incoming
+  const windowChanging = controller.busy || (!!incoming && !holdingPageOpened)
   // The new document's own native preview is on screen: it is in front, not Chrome's window display.
   const windowFront = windowLayer && windowPainted && windowChanging && !previewing
   const windowDemand = windowLayerDemand({ changing: windowChanging, paintMode, previewing })
@@ -483,6 +543,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   }
   const openNewTab = () => {
     if (controller.busy || controller.homeOpening) return
+    pageOpenedHoldRef.current = null
     cancelPendingClaim()
     const from = { tabId: controller.current?.tab.tab_id ?? null, tabs: tabs.map(tab => tab.tab_id) }
     openingFromRef.current = from; setOpeningFrom(from)
@@ -509,10 +570,12 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     )
   }
   const closeTab = (tabId?: string) => {
+    pageOpenedHoldRef.current = null
     if (!tabId || pendingClaim.current?.tabId === tabId) cancelPendingClaim()
     void controller.close(tabId)
   }
   const activateTab = (tabId: string) => {
+    pageOpenedHoldRef.current = null
     clearTimeout(hoverWarm.current)
     cancelPendingClaim()
     openingFromRef.current = null; setOpeningFrom(null); selectNewTabAddress.current = false; pendingNewTabFocus.current = false
@@ -573,7 +636,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   return <><section ref={windowElement} role={embedded ? "region" : "dialog"} aria-modal={embedded ? undefined : "false"} data-embedded={embedded || undefined} data-phone={phone || undefined} data-suspended={suspendSurfaces ? "true" : undefined} aria-hidden={!open || undefined} inert={!open} className="kernel-browser-window" aria-label="Browser" onWheelCapture={event => { if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.noteForegroundInput() }} onPointerDownCapture={event => { if (!(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown() }} onKeyDownCapture={event => { const tabShortcut = browserTabShortcut(event); if (tabShortcut) { event.preventDefault(); event.stopPropagation(); handleTabShortcut(tabShortcut); return } if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown(); const direction = historyShortcut(event.nativeEvent); if (direction) { event.preventDefault(); event.stopPropagation(); void controller.history(direction) } }} data-band={native ? "" : undefined}
     style={area ? { left: area.left, top: area.top, width: area.width, height: area.height } : undefined}
     onKeyDown={event => event.stopPropagation()} onKeyUp={event => event.stopPropagation()} onKeyPress={event => event.stopPropagation()}>
-    {phone && open && <PhoneBrowserPages addressRef={address} onAddressNode={node => { if (node && pendingNewTabFocus.current && openingFromRef.current && focusNewTabAddress()) pendingNewTabFocus.current = false }} url={url} editing={editing} loading={opening || !!leaving || bandNavigation.navigating || linkNavigation.navigating || headerNavigation.navigating} headerAvailable={headerAvailable} chooseRoom={chooseRoom} controller={controller} historyAvailable={historyAvailable} session={closeTabs => renderSession(closeTabs)} label={tabLabel} agentLine={agentLine} onUrlChange={value => { selectNewTabAddress.current = false; setEditing(true); setUrl(value) }} onUrlFocus={hasValue => { if (!focusingNewTab.current && hasValue) selectNewTabAddress.current = false; setEditing(true) }} onUrlBlur={() => { selectNewTabAddress.current = false; setEditing(false) }} onSubmit={(value, browser) => startHeaderNavigation(() => enterAddress(value, browser))} onHistory={direction => { if (!controller.current || controller.busy) return; startHeaderNavigation(() => controller.history(direction)) }} onReload={() => { if (!controller.current) return; startHeaderNavigation(() => controller.reload()) }} onNewTab={openNewTab} onSelectTab={activateTab} onCloseTab={closeTab} />}
+    {phone && open && <PhoneBrowserPages addressRef={address} onAddressNode={node => { if (node && pendingNewTabFocus.current && openingFromRef.current && focusNewTabAddress()) pendingNewTabFocus.current = false }} url={url} editing={editing} loading={opening || !!leaving || holdingPageOpened || bandNavigation.navigating || linkNavigation.navigating || headerNavigation.navigating} headerAvailable={headerAvailable} chooseRoom={chooseRoom} controller={controller} historyAvailable={historyAvailable} session={closeTabs => renderSession(closeTabs)} label={tabLabel} agentLine={agentLine} onUrlChange={value => { selectNewTabAddress.current = false; setEditing(true); setUrl(value) }} onUrlFocus={hasValue => { if (!focusingNewTab.current && hasValue) selectNewTabAddress.current = false; setEditing(true) }} onUrlBlur={() => { selectNewTabAddress.current = false; setEditing(false) }} onSubmit={(value, browser) => startHeaderNavigation(() => enterAddress(value, browser))} onHistory={direction => { if (!controller.current || controller.busy) return; startHeaderNavigation(() => controller.history(direction)) }} onReload={() => { if (!controller.current) return; startHeaderNavigation(() => controller.reload()) }} onNewTab={openNewTab} onSelectTab={activateTab} onCloseTab={closeTab} />}
     {phone ? null : native ? (embedded ? null : <div className="kernel-browser-sessionbar">{session}</div>) : <><div className="kernel-browser-tabstrip">
       <div className="kernel-browser-tabs" role="tablist" aria-label="Browser tabs" ref={strip} onKeyDown={event => tabStripKey(event, tab => { closeTab(tab) })}
         onWheel={event => { if (!event.deltaX) event.currentTarget.scrollLeft += event.deltaY }}>
@@ -662,6 +725,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
             windowGeneration={chromeWindow.window_generation} unscaled={liveResize} wanted={windowDemand.wanted} immediate={windowDemand.immediate} displayReady={controller.displayReadinessFor(current.generation, undefined, { windowGeneration: chromeWindow.window_generation, tabId: bandTab.current!.tabId })} onPainted={setWindowPainted} /> : null}
           {pages}
           {leaving ? <div className="kernel-browser-tab-loading" role="progressbar" aria-label={`Loading ${tabLabel(incoming!.tab)}`} aria-busy="true"><span className="kernel-browser-tab-loading-bar" /><span className="kernel-browser-tab-loading-spinner" /></div>
+            : holdingPageOpened && incoming ? <div className="kernel-browser-tab-loading" role="progressbar" aria-label={`Loading ${tabLabel(incoming.tab)}`} aria-busy="true"><span className="kernel-browser-tab-loading-bar" /></div>
             : !phone && !nativeBand && headerNavigation.navigating && current ? <div className="kernel-browser-tab-loading" role="progressbar" aria-label={`Loading ${tabLabel(current.tab)}`} aria-busy="true"><span className="kernel-browser-tab-loading-bar" /></div> : null}
         </div>
         {nativeBand && native.box && popups?.length && supportsBrowserChromePopups(current.client.localDaemonProtocolVersion) ?
