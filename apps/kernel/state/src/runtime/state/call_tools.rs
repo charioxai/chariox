@@ -898,7 +898,7 @@ impl KernelRuntimeState {
                         near[0].told_apart()
                     };
                     let ask = if ask_with_buttons {
-                        "ask with clickable choices (this choice plus Cancel, using your question tool; plain text only if no buttons exist)"
+                        "ask with clickable choices (only that contact or number, using your question tool; plain text only if no buttons exist)"
                     } else {
                         "ask the person one short question"
                     };
@@ -913,7 +913,7 @@ impl KernelRuntimeState {
                     )
                 } else if distinct_contacts.len() == 1 {
                     let ask = if ask_with_buttons {
-                        "Ask with clickable choices (one per number plus Cancel, using your question tool; plain text only if no buttons exist)"
+                        "Ask with clickable choices (only the numbers, using your question tool; plain text only if no buttons exist)"
                     } else {
                         "Ask the person one short question which one"
                     };
@@ -927,7 +927,7 @@ impl KernelRuntimeState {
                     )
                 } else {
                     let ask = if ask_with_buttons {
-                        "Ask with clickable choices (one per contact plus Cancel, using your question tool; plain text only if no buttons exist)"
+                        "Ask with clickable choices (only the people, using your question tool; plain text only if no buttons exist)"
                     } else {
                         "Ask the person one short question which one"
                     };
@@ -945,7 +945,7 @@ impl KernelRuntimeState {
             1 => Ok(found.remove(0).number),
             _ => {
                 let ask = if ask_with_buttons {
-                    "Ask with clickable choices (one per number plus Cancel, using your question tool; plain text only if no buttons exist)"
+                    "Ask with clickable choices (only the numbers, using your question tool; plain text only if no buttons exist)"
                 } else {
                     "Ask the person one short question which one"
                 };

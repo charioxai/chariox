@@ -2303,7 +2303,7 @@ function formatSingleContactEmail(said, person) {
         code: 'RECIPIENT_AMBIGUOUS',
         query: said,
         candidates: unique.map((email) => ({ name: person.name, email })),
-        message: `'${person.name}' has more than one email address (${unique.join(', ')}). Nothing was drafted. Ask with clickable choices (one per address plus Cancel, using your question tool; plain text only if no buttons exist), then call mail_draft again with that email address.`,
+        message: `'${person.name}' has more than one email address (${unique.join(', ')}). Nothing was drafted. Ask with clickable choices (only the addresses, using your question tool; plain text only if no buttons exist), then call mail_draft again with that email address.`,
       },
     };
   }
@@ -2319,7 +2319,7 @@ function recipientNearMatchOutcome(said, person) {
       code: 'RECIPIENT_AMBIGUOUS',
       query: said,
       candidates: unique.map((email) => ({ name: person.name, email })),
-      message: `No exact contact named '${said}'; the closest saved contact '${person.name}' has more than one email address (${unique.join(', ')}). Nothing was drafted. Ask with clickable choices (one per address plus Cancel, using your question tool; plain text only if no buttons exist), then call mail_draft again with that email address.`,
+      message: `No exact contact named '${said}'; the closest saved contact '${person.name}' has more than one email address (${unique.join(', ')}). Nothing was drafted. Ask with clickable choices (only the addresses, using your question tool; plain text only if no buttons exist), then call mail_draft again with that email address.`,
     };
   }
   return {
@@ -2328,7 +2328,7 @@ function recipientNearMatchOutcome(said, person) {
     code: 'RECIPIENT_NEAR_MATCH',
     query: said,
     candidates: [{ name: person.name, email: unique[0] }],
-    message: `No contact named '${said}' with an email address; the closest saved contact is '${person.name}' (${unique[0]}). Nothing was drafted. If that is the sole near match and differs only by sound or accent, call mail_draft again with that exact name or email address; otherwise ask with clickable choices (that address plus Cancel, using your question tool; plain text only if no buttons exist).`,
+    message: `No contact named '${said}' with an email address; the closest saved contact is '${person.name}' (${unique[0]}). Nothing was drafted. If that is the sole near match and differs only by sound or accent, call mail_draft again with that exact name or email address; otherwise ask with clickable choices (only that address, using your question tool; plain text only if no buttons exist).`,
   };
 }
 
@@ -2344,7 +2344,7 @@ function recipientAmbiguousOutcome(said, people) {
     code: 'RECIPIENT_AMBIGUOUS',
     query: said,
     candidates,
-    message: `More than one contact matches '${said}': ${list}. Nothing was drafted. Ask with clickable choices (one per address plus Cancel, using your question tool; plain text only if no buttons exist), then call mail_draft again with that exact name or email address.`,
+    message: `More than one contact matches '${said}': ${list}. Nothing was drafted. Ask with clickable choices (only the people or addresses, using your question tool; plain text only if no buttons exist), then call mail_draft again with that exact name or email address.`,
   };
 }
 

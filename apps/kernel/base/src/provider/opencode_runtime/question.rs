@@ -301,6 +301,14 @@ fn ask_single_question(
     Ok(QuestionOutcome::Answered(chosen))
 }
 
+fn distinct_option_description(label: &str, description: Option<&str>) -> Option<String> {
+    let trimmed = description?.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(label.trim()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 pub fn build_question_interaction(
     id: String,
     agent_id: &str,
@@ -316,11 +324,6 @@ pub fn build_question_interaction(
         (None, false) => None,
     };
     let mut message = question.question.clone();
-    for option in &question.options {
-        if let Some(description) = &option.description {
-            message.push_str(&format!("\n\n{}: {description}", option.label));
-        }
-    }
     if !chosen.is_empty() {
         message.push_str(&format!("\n\nChosen: {}", chosen.join(", ")));
     }
@@ -330,12 +333,16 @@ pub fn build_question_interaction(
         .enumerate()
         .filter(|(_, option)| !chosen.contains(&option.value))
         .map(|(option_index, option)| {
-            RuntimeInteractionChoice::new(
+            let choice = RuntimeInteractionChoice::new(
                 format!("option-{option_index}"),
                 option.label.clone(),
                 option.value.clone(),
                 None,
-            )
+            );
+            match distinct_option_description(&option.label, option.description.as_deref()) {
+                Some(description) => choice.with_description(description),
+                None => choice,
+            }
         })
         .collect::<Vec<_>>();
     if !chosen.is_empty() {
@@ -864,5 +871,52 @@ mod tests {
             mutations.lock().unwrap().is_empty(),
             "must not send a late POST or DELETE to an already-settled OpenCode form"
         );
+    }
+
+    #[test]
+    fn question_card_keeps_option_descriptions_off_message_and_on_distinct_choices() {
+        let question = OpenCodeQuestionInfo {
+            key: "q0".into(),
+            question: "Which address should I use?".into(),
+            header: Some("Which address?".into()),
+            options: vec![
+                OpenCodeQuestionOption {
+                    value: "sami.korhonen@example.invalid".into(),
+                    label: "Sami Korhonen Test".into(),
+                    description: Some("sami.korhonen@example.invalid".into()),
+                },
+                OpenCodeQuestionOption {
+                    value: "Sani Korhonen Test".into(),
+                    label: "Sani Korhonen Test".into(),
+                    description: Some("  Sani Korhonen Test  ".into()),
+                },
+                OpenCodeQuestionOption {
+                    value: "nora.work@example.invalid".into(),
+                    label: "Work".into(),
+                    description: None,
+                },
+            ],
+            field_type: OpenCodeQuestionFieldType::String,
+            multiple: false,
+            custom: true,
+        };
+
+        let card = build_question_interaction("q-1".into(), "agent-q", &question, 0, 1, &[]);
+        assert_eq!(
+            card.message(),
+            "Which address should I use?",
+            "card message must carry only the question, not a paragraph of choice descriptions"
+        );
+        assert_eq!(
+            card.choices()[0].description(),
+            Some("sami.korhonen@example.invalid"),
+            "distinct option description stays attached to the choice"
+        );
+        assert_eq!(
+            card.choices()[1].description(),
+            None,
+            "description identical to the choice label is omitted"
+        );
+        assert_eq!(card.choices()[2].description(), None);
     }
 }

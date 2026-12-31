@@ -2846,9 +2846,10 @@ fn agent_messages_send_resolves_spoken_and_spelled_contact_names_directly() {
     );
     assert!(
         sms_spec.description.contains("clickable choices")
-            && sms_spec.description.contains("Cancel")
+            && !sms_spec.description.contains("plus Cancel")
+            && sms_spec.description.contains("only the people or numbers")
             && sms_spec.description.contains("question tool"),
-        "MESSAGES_SEND must instruct asking with clickable choices + Cancel via the question tool: {}",
+        "MESSAGES_SEND must instruct asking with clickable choices (only the people or numbers, no extra Cancel) via the question tool: {}",
         sms_spec.description
     );
     assert!(
@@ -3410,10 +3411,11 @@ fn row_2759_ambiguous_and_near_contact_return_ordinary_button_choice_while_fault
         .expect("chariox.messages.send spec");
     assert!(
         sms_spec.description.contains("question tool")
-            && sms_spec.description.contains("Cancel")
+            && !sms_spec.description.contains("plus Cancel")
+            && sms_spec.description.contains("only the people or numbers")
             && (sms_spec.description.contains("buttons")
                 || sms_spec.description.contains("choices")),
-        "MESSAGES_SEND must instruct asking with button choices + Cancel via the question tool: {}",
+        "MESSAGES_SEND must instruct asking with button choices (only the people or numbers, no extra Cancel) via the question tool: {}",
         sms_spec.description
     );
 
@@ -3485,7 +3487,8 @@ fn row_2759_ambiguous_and_near_contact_return_ordinary_button_choice_while_fault
         status_two.contains("Sami Korhonen Test")
             && status_two.contains("Sani Korhonen Test")
             && status_two.contains("Nothing was sent")
-            && status_two.contains("Cancel")
+            && !status_two.contains("Cancel")
+            && status_two.contains("only the people")
             && status_two.contains("question tool"),
         "unexpected two-contact answer: {status_two}"
     );
@@ -3508,7 +3511,8 @@ fn row_2759_ambiguous_and_near_contact_return_ordinary_button_choice_while_fault
             && status_nums.contains("0105")
             && status_nums.contains("0106")
             && status_nums.contains("Nothing was sent")
-            && status_nums.contains("Cancel")
+            && !status_nums.contains("Cancel")
+            && status_nums.contains("only the numbers")
             && status_nums.contains("question tool"),
         "unexpected multi-number answer: {status_nums}"
     );
@@ -3529,7 +3533,8 @@ fn row_2759_ambiguous_and_near_contact_return_ordinary_button_choice_while_fault
     assert!(
         status_near.contains("Henrik Halonen Test")
             && status_near.contains("differs only by sound or accent")
-            && status_near.contains("Cancel")
+            && !status_near.contains("Cancel")
+            && status_near.contains("only that contact or number")
             && status_near.contains("Nothing was sent"),
         "unexpected single near-match answer: {status_near}"
     );

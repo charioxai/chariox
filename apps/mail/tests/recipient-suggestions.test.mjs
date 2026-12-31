@@ -295,7 +295,8 @@ test('mail_draft resolves spoken and spelled contact names directly, and disting
   assert.match(draftTool.description, /Never check contacts first/i);
   assert.match(draftTool.description, /differs only by sound or accent/i);
   assert.match(draftTool.description, /clickable choices/i);
-  assert.match(draftTool.description, /Cancel/i);
+  assert.doesNotMatch(draftTool.description, /\bCancel\b/i);
+  assert.match(draftTool.description, /only the people or addresses/i);
   assert.match(draftTool.description, /question tool/i);
   assert.doesNotMatch(draftTool.description, /Send\/Cancel/i);
   assert.doesNotMatch(sendTool.description, /Send\/Cancel/i);
@@ -888,7 +889,8 @@ test('mail_draft returns ordinary non-error button-choice answers for ambiguous/
   );
   assert.match(twoAddr.message, /Nothing was drafted/);
   assert.match(twoAddr.message, /button|choice/i);
-  assert.match(twoAddr.message, /Cancel/i);
+  assert.doesNotMatch(twoAddr.message, /\bCancel\b/i);
+  assert.match(twoAddr.message, /only the addresses/i);
   assert.match(twoAddr.message, /question tool/i);
   assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, 0);
 
@@ -907,7 +909,8 @@ test('mail_draft returns ordinary non-error button-choice answers for ambiguous/
     ['sami.korhonen@example.invalid', 'sani.korhonen@example.invalid'],
   );
   assert.match(twoContacts.message, /Nothing was drafted/);
-  assert.match(twoContacts.message, /Cancel/i);
+  assert.doesNotMatch(twoContacts.message, /\bCancel\b/i);
+  assert.match(twoContacts.message, /only the people or addresses/i);
   assert.match(twoContacts.message, /question tool/i);
   assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, 0);
 
@@ -926,7 +929,8 @@ test('mail_draft returns ordinary non-error button-choice answers for ambiguous/
   ]);
   assert.match(near.message, /Henrik Halonen Test/);
   assert.match(near.message, /differs only by sound or accent/i);
-  assert.match(near.message, /Cancel/i);
+  assert.doesNotMatch(near.message, /\bCancel\b/i);
+  assert.match(near.message, /only that address/i);
   assert.match(near.message, /Nothing was drafted/);
   assert.equal(db.listDrafts({ accountId: 'acc-1' }).length, 0);
 
@@ -957,12 +961,13 @@ test('mail_draft returns ordinary non-error button-choice answers for ambiguous/
     (err) => err.code === 'CONTACTS_UNAVAILABLE',
   );
 
-  // 5. Tool description instructs using buttons + Cancel via the question tool.
+  // 5. Tool description instructs using only the people/addresses via the question tool (no duplicate Cancel).
   const toolsJson = JSON.parse(
     fs.readFileSync(new URL('../schemas/tools.json', import.meta.url), 'utf8'),
   );
   const draftTool = toolsJson.tools.find((tool) => tool.name === 'mail_draft');
   assert.match(draftTool.description, /button|clickable choice/i);
-  assert.match(draftTool.description, /Cancel/i);
+  assert.doesNotMatch(draftTool.description, /\bCancel\b/i);
+  assert.match(draftTool.description, /only the people or addresses/i);
   assert.match(draftTool.description, /question tool/i);
 });

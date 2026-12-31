@@ -3157,10 +3157,11 @@ fn row_2755_assistant_instructions_pass_spoken_name_straight_to_mail_draft() {
     );
     assert!(
         instructions.contains("clickable choices")
-            && instructions.contains("Cancel")
+            && instructions.contains("only the addresses")
+            && !instructions.contains("plus Cancel")
             && instructions.contains("question tool")
             && instructions.contains("have the name spelled"),
-        "assistant instructions must ask with clickable button choices + Cancel via the question tool and offer spelling"
+        "assistant instructions must ask with clickable choices (only the addresses, no extra Cancel) via the question tool and offer spelling"
     );
     assert!(
         instructions.contains("differs by sound or accent"),
