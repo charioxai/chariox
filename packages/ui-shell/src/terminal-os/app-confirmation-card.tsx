@@ -14,6 +14,10 @@ const isTruncatedInput = (input: string) => /\n… \d+ more bytes$/.test(input)
 export const appConfirmationFacts = (confirmation: AppConfirmation): string =>
   confirmation.labels.map(label => runtimeCardCopy.app_view_confirmation[`fact_${label}`]).join(" ")
 
+/** True when AppConfirmationSummary renders at least one row or fact inside the card. */
+export const hasAppConfirmationSummary = (confirmation: AppConfirmation): boolean =>
+  appConfirmationFacts(confirmation).length > 0 || appConfirmationRows(confirmation).length > 0
+
 /** What the action does and what it is about, on the card itself. */
 export const AppConfirmationSummary = memo(function AppConfirmationSummary({ confirmation, className = "work-preview-rows" }: { readonly confirmation: AppConfirmation; readonly className?: string }) {
   const facts = appConfirmationFacts(confirmation), rows = appConfirmationRows(confirmation)

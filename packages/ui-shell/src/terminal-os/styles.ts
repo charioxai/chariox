@@ -160,7 +160,10 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .agent-work-item[data-has-inline-reply="true"] .work-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end; }
 .terminal-os .agent-work-item[data-has-inline-preview="true"] { grid-template-columns: auto minmax(0, 1fr); row-gap: var(--density-gap); align-items: start; }
 .terminal-os .agent-work-item[data-has-inline-preview="true"] .work-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end; }
-.terminal-os .work-preview-rows { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(calc(var(--density-row) * 2), auto) minmax(0, 1fr); gap: calc(var(--density-pad-block) / 2) var(--density-gap); margin: 0; padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: color-mix(in srgb, var(--desktop) 55%, var(--panel)); color: var(--ink); }
+.terminal-os .agent-work-stack[data-has-work-choice="true"] > .agent-work-item[data-work-choice="true"][data-app-confirmation-card="true"][data-has-inline-preview="true"]:only-child { flex: 0 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; grid-template-rows: auto minmax(0, 1fr) auto; }
+.terminal-os .agent-work-item[data-app-confirmation-card="true"][data-has-inline-preview="true"] .work-copy { max-height: calc(var(--size-20) * 4); overflow-y: auto; align-items: flex-start; }
+.terminal-os .agent-work-item[data-app-confirmation-card="true"][data-has-inline-preview="true"]:not(:only-child) .work-preview-rows { max-height: 24dvh; }
+.terminal-os .work-preview-rows { grid-column: 1 / -1; display: grid; align-self: stretch; align-content: start; min-height: 0; max-height: 100%; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--muted) 45%, transparent) transparent; grid-template-columns: minmax(calc(var(--density-row) * 2), auto) minmax(0, 1fr); gap: calc(var(--density-pad-block) / 2) var(--density-gap); margin: 0; padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: color-mix(in srgb, var(--desktop) 55%, var(--panel)); color: var(--ink); }
 .terminal-os .work-preview-rows > div { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: baseline; }
 .terminal-os .work-preview-rows dt { color: var(--muted); white-space: nowrap; }
 .terminal-os .work-preview-rows dd { margin: 0; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -170,6 +173,9 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .agent-work-item[data-work-choice="true"] .work-copy { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
 .terminal-os .agent-work-item[data-work-choice="true"] .work-kind { color: var(--ink); font-weight: 500; }
 .terminal-os .work-icon-action.work-choice { width: auto; height: calc(var(--density-row-compact) - var(--density-pad-block)); padding: 0 var(--density-pad-inline); border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); border-radius: calc(var(--density-radius) - var(--density-pad-block) / 2); background: var(--panel); color: var(--ink); font: inherit; font-weight: 500; white-space: nowrap; }
+@media (max-width: 700px) {
+.terminal-os .agent-work-item .work-icon-action.work-choice { min-height: var(--touch-target); height: auto; padding: var(--density-pad-block) var(--density-pad-inline); white-space: normal; overflow-wrap: anywhere; }
+}
 .terminal-os .work-icon-action.work-choice.primary { border-color: transparent; background: var(--action-fill); color: var(--action-label); }
 .terminal-os .work-icon-action.work-choice.primary:hover, .terminal-os .work-icon-action.work-choice.primary:focus-visible { background: var(--action-fill); color: var(--action-label); opacity: .9; }
 .terminal-os .work-icon-action.work-choice.work-delete { border-color: color-mix(in srgb, var(--danger) 42%, var(--line)); color: var(--danger); }
