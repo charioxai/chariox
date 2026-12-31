@@ -148,7 +148,7 @@ test("row 2815: the rest of an answer that is gone is asked for a few times, the
     assert.equal(button(), null)
 
     // Nobody can answer while the connection is away, so that time does not count.
-    await act(async () => { view.page.kernel.setStatus({ state: "reconnecting", protocol: 1051 }) })
+    await act(async () => { view.page.kernel.setStatus({ state: "reconnecting", reason: "connection lost" }) })
     await settle()
     const before = asks()
     await wait(10)
