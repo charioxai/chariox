@@ -58,17 +58,17 @@ export function useOwnerView(navigator: Navigator, kernelIds: string, principal:
     let frame = 0
     let stopped = false
     const schedule = () => {
-      if (stopped || frame || host.ownerDocument.visibilityState !== "visible" || pageScreenIsBlanked()) return
+      if (stopped || frame || host.ownerDocument.visibilityState !== "visible") return
       frame = window.requestAnimationFrame(() => { void publish() })
     }
     const publish = async () => {
       frame = 0
-      if (host.ownerDocument.visibilityState !== "visible" || pageScreenIsBlanked()) return
+      if (host.ownerDocument.visibilityState !== "visible") return
       const rows = ownerViewRows(host)
       const key = JSON.stringify(rows)
       for (const target of targets) {
         const wanted = target.status.snapshotWanted
-        const statsDue = stats !== null && wanted !== null && performance.now() - target.statsAt >= statsEveryMs
+        const statsDue = stats !== null && wanted !== null && !pageScreenIsBlanked() && performance.now() - target.statsAt >= statsEveryMs
         const pictureDue = pictures.current.due(target.kernelId, wanted)
         if (target.waiting || (target.last === key && !statsDue && !pictureDue) || (target.status.tabId === null && !host.ownerDocument.hasFocus())) continue
         const earlier = pending.current.get(target.kernelId)
@@ -83,9 +83,8 @@ export function useOwnerView(navigator: Navigator, kernelIds: string, principal:
           // (no pane ready yet, a failed conversion or a failed publication is tried again on the next pass).
           pictures.current.begin(target.kernelId)
           const picture = await ownerViewSnapshot(host.ownerDocument).catch(() => null)
-          const hiddenOrBlanked = host.ownerDocument.visibilityState !== "visible" || pageScreenIsBlanked()
-          if (stopped || !picture || hiddenOrBlanked) pictures.current.end(target.kernelId)
-          if (stopped || hiddenOrBlanked) return
+          if (stopped || !picture) pictures.current.end(target.kernelId)
+          if (stopped) return
           if (picture) snapshot = { request: wanted!, ...picture }
           else if (target.last === key && !statsDue) continue
         }
@@ -119,10 +118,8 @@ export function useOwnerView(navigator: Navigator, kernelIds: string, principal:
       statsTimer = 0
     }
     const onVisibility = () => {
-      if (host.ownerDocument.visibilityState !== "visible" || pageScreenIsBlanked()) {
-        stopStats()
-        if (frame) { window.cancelAnimationFrame(frame); frame = 0 }
-      } else {
+      if (host.ownerDocument.visibilityState !== "visible" || pageScreenIsBlanked()) stopStats()
+      else {
         startStats()
         schedule()
       }
