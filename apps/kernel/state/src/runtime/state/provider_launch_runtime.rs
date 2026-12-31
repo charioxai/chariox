@@ -207,6 +207,7 @@ impl KernelRuntimeState {
         let Some(remote_execution) = agent.remote_execution().cloned() else {
             return Ok(None);
         };
+        super::worker_lease_trust::ensure_worker_machine_trusted(&remote_execution)?;
         super::remote_native_provider_launch::ensure_compatible_binding(&remote_execution)?;
         let account_state = self.clone();
         let account_agent_id = agent_id.clone();
@@ -338,6 +339,7 @@ impl KernelRuntimeState {
             &expected_leased_agent_id,
             move |agent, remote_execution, manifest| async move {
                 state.authorize_provider_launch_grant(grant_id.as_deref(), &request)?;
+                super::worker_lease_trust::ensure_worker_machine_trusted(&remote_execution)?;
                 super::remote_native_provider_launch::ensure_compatible_binding(&remote_execution)?;
                 let required_mcps =
                     state.required_remote_mcps_for_native_provider_launch(&agent)?;

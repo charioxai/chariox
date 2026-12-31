@@ -808,11 +808,11 @@ pub async fn remote_prompt_account_if_needed(
     dispatch: &crate::app::KernelRemotePromptDispatch,
 ) -> Result<(), DaemonError> {
     let agent = state.owned.agent_store.get_agent(&dispatch.agent_id)?;
-    if agent
-        .remote_execution()
-        .and_then(|binding| binding.active_worker_provider_run_id.as_deref())
-        .is_some()
-    {
+    let Some(binding) = agent.remote_execution() else {
+        return Ok(());
+    };
+    super::worker_lease_trust::ensure_worker_machine_trusted(binding)?;
+    if binding.active_worker_provider_run_id.is_some() {
         return Ok(());
     }
     state

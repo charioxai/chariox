@@ -45,6 +45,10 @@ impl KernelRuntimeState {
         agent_id: &str,
         update: &owned::OwnedRemoteAgentProfileUpdate,
     ) -> Result<(), DaemonError> {
+        let agent = self.owned.agent_store.get_agent(agent_id)?;
+        if let Some(binding) = agent.remote_execution() {
+            super::worker_lease_trust::ensure_worker_machine_trusted(binding)?;
+        }
         let mut config = self.config_snapshot().await;
         if let (Some(url), Some(token)) = (update.relay_url.clone(), update.relay_token.clone()) {
             config.apply_remote_relay_override(url, token);
@@ -117,6 +121,7 @@ impl KernelRuntimeState {
         let Some(remote) = agent.remote_execution().cloned() else {
             return Ok(());
         };
+        super::worker_lease_trust::ensure_worker_machine_trusted(&remote)?;
         let mut config = self.config_snapshot().await;
         if let (Some(url), Some(token)) = (remote.relay_url.clone(), remote.relay_token.clone()) {
             config.apply_remote_relay_override(url, token);
