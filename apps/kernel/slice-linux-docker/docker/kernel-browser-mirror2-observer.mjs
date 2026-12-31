@@ -4044,7 +4044,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const origX = x, origY = y;
         let minX = 0, maxX = vw, minY = 0, maxY = vh;
         let paneMinX = 0, paneMaxX = vw, paneMinY = 0, paneMaxY = vh;
-        let clippedOutX = false, clippedOutY = false;
+        let hasPaneX = false, hasPaneY = false;
+        let clippedOutX = false, clippedOutY = false, disjoint = false;
         let pos = node.nodeType === 1 ? view.getComputedStyle(node).position : 'static';
         let escapedTopLayer = node.nodeType === 1 && topLayer(node);
         for (let el = flatAncestor(node), depth = 0; !escapedTopLayer && el && depth < DEPTH && el !== el.ownerDocument.documentElement && el !== el.ownerDocument.body; depth++, el = flatAncestor(el)) {
@@ -4068,13 +4069,29 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
             const r = el.getBoundingClientRect(), sx = el.offsetWidth > 0 ? r.width / el.offsetWidth : 1, sy = el.offsetHeight > 0 ? r.height / el.offsetHeight : 1;
             const left = r.x + el.clientLeft * sx, top = r.y + el.clientTop * sy;
             const right = left + el.clientWidth * sx, bottom = top + el.clientHeight * sy;
+            const vxMin = Math.max(0, left), vxMax = Math.min(vw, right);
+            const vyMin = Math.max(0, top), vyMax = Math.min(vh, bottom);
             if (clipX) {
-              const nMin = Math.max(minX, left), nMax = Math.min(maxX, right);
-              if (nMin < nMax) { minX = nMin; maxX = nMax; } else clippedOutX = true;
+              if (vxMin < vxMax) {
+                const nMin = Math.max(minX, vxMin), nMax = Math.min(maxX, vxMax);
+                if (nMin < nMax) { minX = nMin; maxX = nMax; }
+                else { disjoint = true; minX = vxMin; maxX = vxMax; }
+                clippedOutX = false;
+              } else {
+                disjoint = true;
+                clippedOutX = true;
+              }
             }
             if (clipY) {
-              const nMin = Math.max(minY, top), nMax = Math.min(maxY, bottom);
-              if (nMin < nMax) { minY = nMin; maxY = nMax; } else clippedOutY = true;
+              if (vyMin < vyMax) {
+                const nMin = Math.max(minY, vyMin), nMax = Math.min(maxY, vyMax);
+                if (nMin < nMax) { minY = nMin; maxY = nMax; }
+                else { disjoint = true; minY = vyMin; maxY = vyMax; }
+                clippedOutY = false;
+              } else {
+                disjoint = true;
+                clippedOutY = true;
+              }
             }
             // Only narrow the wheel-fallback pane when the ancestor actually has scrollable overflow;
             // CSS Overflow 3 computes overflow-y:auto on non-scrolling overflow-x:hidden wrappers.
@@ -4082,18 +4099,41 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
               (scrollableAxis(style.overflowX) && el.scrollWidth > el.clientWidth + 1) ||
               (scrollableAxis(style.overflowY) && el.scrollHeight > el.clientHeight + 1);
             if (isScrollPane) {
-              const pxMin = Math.max(paneMinX, left), pxMax = Math.min(paneMaxX, right);
-              const pyMin = Math.max(paneMinY, top), pyMax = Math.min(paneMaxY, bottom);
-              if (pxMin + 1 <= pxMax && pyMin + 1 <= pyMax) {
-                paneMinX = pxMin; paneMaxX = pxMax;
-                paneMinY = pyMin; paneMaxY = pyMax;
+              hasPaneX = true; hasPaneY = true;
+              if (vxMin + 1 <= vxMax && vyMin + 1 <= vyMax) {
+                const pxMin = Math.max(paneMinX, vxMin), pxMax = Math.min(paneMaxX, vxMax);
+                const pyMin = Math.max(paneMinY, vyMin), pyMax = Math.min(paneMaxY, vyMax);
+                if (pxMin + 1 <= pxMax && pyMin + 1 <= pyMax) {
+                  paneMinX = pxMin; paneMaxX = pxMax;
+                  paneMinY = pyMin; paneMaxY = pyMax;
+                } else {
+                  paneMinX = vxMin; paneMaxX = vxMax;
+                  paneMinY = vyMin; paneMaxY = vyMax;
+                }
+              }
+            } else {
+              // An outer clipping box still clips any inner scroll pane so a slid-away inner pane
+              // cannot drag the wheel outside a visible outer clipping box.
+              if (clipX && hasPaneX) {
+                if (vxMin < vxMax) {
+                  const pxMin = Math.max(paneMinX, vxMin), pxMax = Math.min(paneMaxX, vxMax);
+                  if (pxMin + 1 <= pxMax) { paneMinX = pxMin; paneMaxX = pxMax; }
+                  else { paneMinX = vxMin; paneMaxX = vxMax; }
+                } else { paneMinX = 0; paneMaxX = vw; hasPaneX = false; }
+              }
+              if (clipY && hasPaneY) {
+                if (vyMin < vyMax) {
+                  const pyMin = Math.max(paneMinY, vyMin), pyMax = Math.min(paneMaxY, vyMax);
+                  if (pyMin + 1 <= pyMax) { paneMinY = pyMin; paneMaxY = pyMax; }
+                  else { paneMinY = vyMin; paneMaxY = vyMax; }
+                } else { paneMinY = 0; paneMaxY = vh; hasPaneY = false; }
               }
             }
           }
           if (isTopLayer) { escapedTopLayer = true; break; }
           pos = style.position;
         }
-        const inView = !clippedOutX && !clippedOutY && origX >= minX && origX < maxX && origY >= minY && origY < maxY;
+        const inView = !disjoint && !clippedOutX && !clippedOutY && origX >= minX && origX < maxX && origY >= minY && origY < maxY;
         const hasFallback = view === window && fallback && Number.isFinite(fallback.x) && Number.isFinite(fallback.y);
         if (!inView) {
           if (!nearest) return null;

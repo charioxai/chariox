@@ -469,3 +469,126 @@ test('Row 3095 (i): wheel over a clipped child inside a visible overflow:hidden 
     }
   }
 });
+
+test('Row 3095 (j): nested clipping boxes let the visible outer box win when an inner box or inner scroll pane slid outside it', () => {
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const defaultStyle = {
+    display: 'block', visibility: 'visible', opacity: '1', position: 'static',
+    overflowX: 'visible', overflowY: 'visible', transform: 'none', perspective: 'none',
+    filter: 'none', backdropFilter: 'none', rotate: 'none', scale: 'none', translate: 'none',
+    contain: 'none', willChange: 'auto', contentVisibility: 'visible', mixBlendMode: 'normal',
+    fontFamily: 'sans-serif', paddingLeft: '0px', paddingTop: '0px',
+  };
+  const runNested = ({ outer, outerStyle, inner, innerStyle, innerScroll, target }) => {
+    const doc = {
+      nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'nested-clip',
+      baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+      styleSheets: [], adoptedStyleSheets: [],
+      fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+      activeElement: null, addEventListener() {}, removeEventListener() {}, getSelection: () => null,
+      visibilityState: 'visible',
+    };
+    const allNodes = [];
+    const makeNode = (tag, parent, rect, style = {}, extra = {}) => {
+      const node = {
+        nodeType: 1, tagName: tag.toUpperCase(), localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+        attributes: extra.id ? [{ name: 'id', value: extra.id }] : [], childNodes: [], children: [],
+        validity: { customError: false }, validationMessage: '',
+        parentNode: parent, parentElement: parent?.nodeType === 1 ? parent : null,
+        ownerDocument: doc, isConnected: true, assignedSlot: null,
+        scrollLeft: 0, scrollTop: 0,
+        scrollWidth: extra.scrollWidth ?? rect.width, scrollHeight: extra.scrollHeight ?? rect.height,
+        clientLeft: 0, clientTop: 0, clientWidth: rect.width, clientHeight: rect.height,
+        offsetWidth: rect.width, offsetHeight: rect.height,
+        getAttribute: (name) => name === 'id' ? (extra.id ?? null) : null,
+        hasAttribute: (name) => name === 'id' && Boolean(extra.id),
+        getRootNode: () => doc,
+        getBoundingClientRect: () => ({ x: rect.x, y: rect.y, left: rect.x, top: rect.y, width: rect.width, height: rect.height, right: rect.x + rect.width, bottom: rect.y + rect.height }),
+        matches: () => false, querySelectorAll: () => [], _style: { ...defaultStyle, ...style },
+      };
+      if (parent) { parent.childNodes.push(node); parent.children.push(node); }
+      allNodes.push(node);
+      return node;
+    };
+    const html = makeNode('html', null, { x: 0, y: 0, width: 1280, height: 800 });
+    const body = makeNode('body', html, { x: 0, y: 0, width: 1280, height: 800 });
+    doc.documentElement = html; doc.body = body; doc.childNodes = [html]; html.parentNode = doc;
+    doc.getElementsByTagName = () => allNodes;
+    const o = makeNode('div', body, outer, outerStyle, { id: 'outer' });
+    const i = makeNode('div', o, inner, innerStyle, { id: 'inner', ...innerScroll });
+    makeNode('button', i, target, {}, { id: 'target' });
+    const win = {
+      document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+      AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 }, ShadowRoot: function ShadowRoot() {},
+      devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+      getComputedStyle: (el) => el._style ?? defaultStyle,
+      addEventListener() {}, removeEventListener() {},
+      setTimeout, clearTimeout, requestAnimationFrame: (fn) => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
+      performance: { now: () => 0 },
+    };
+    win.window = win; win.top = win; win.parent = win; doc.defaultView = win;
+    vm.runInNewContext(mirror2ObserverExpression(), { ...win, globalThis: win, window: win, document: doc });
+    const obs = win.__charioxMirror2.get('s-nested');
+    const snap = obs.snapshot([]);
+    const id = snap.nodes.find(n => n.attrs?.id === 'target')?.id;
+    return { obs, id };
+  };
+
+  // Case A: outer overflow:hidden [20, 160), inner overflow:hidden moved to [300, 400), target at y=360, no fallback -> y in [20, 160)
+  const a = runNested({
+    outer: { x: 20, y: 20, width: 260, height: 140 },
+    outerStyle: { overflowX: 'hidden', overflowY: 'hidden' },
+    inner: { x: 20, y: 300, width: 260, height: 100 },
+    innerStyle: { overflowX: 'hidden', overflowY: 'hidden' },
+    innerScroll: {},
+    target: { x: 40, y: 360, width: 140, height: 32 },
+  });
+  try {
+    assert.throws(() => a.obs.point({ node_id: a.id, x: 10, y: 10 }), /mirror2 offscreen node/);
+    const ptA = a.obs.point({ node_id: a.id, x: 10, y: 10, wheel: true });
+    assert.ok(ptA.y >= 20 && ptA.y < 160, `Case A: expected y in [20, 160), got ${ptA.y}`);
+  } finally {
+    a.obs.dispose();
+  }
+
+  // Case B (fully out): outer overflow:hidden x [20, 280), inner scrollable panel slid to x [300, 560), mouse at x=100/400 with preferFallback -> x in [20, 280)
+  const b = runNested({
+    outer: { x: 20, y: 20, width: 260, height: 300 },
+    outerStyle: { overflowX: 'hidden', overflowY: 'hidden' },
+    inner: { x: 300, y: 20, width: 260, height: 300 },
+    innerStyle: { overflowX: 'auto', overflowY: 'auto' },
+    innerScroll: { scrollWidth: 600, scrollHeight: 900 },
+    target: { x: 320, y: 60, width: 140, height: 32 },
+  });
+  try {
+    assert.throws(() => b.obs.point({ node_id: b.id, x: 10, y: 10 }), /mirror2 offscreen node/);
+    const ptB = b.obs.point({ node_id: b.id, x: 10, y: 10, wheel: true, fallback: { x: 100, y: 100 }, preferFallback: true });
+    assert.ok(ptB.x >= 20 && ptB.x < 280, `Case B (mouse x=100): expected x in [20, 280), got ${ptB.x}`);
+    const ptB2 = b.obs.point({ node_id: b.id, x: 10, y: 10, wheel: true, fallback: { x: 400, y: 100 }, preferFallback: true });
+    assert.ok(ptB2.x >= 20 && ptB2.x < 280, `Case B (mouse x=400): expected x in [20, 280), got ${ptB2.x}`);
+  } finally {
+    b.obs.dispose();
+  }
+
+  // Case B-half (half out): outer overflow:hidden x [20, 280), inner scrollable panel half-slid to x [160, 420), target clipped at x=320 -> x in [160, 280)
+  const bh = runNested({
+    outer: { x: 20, y: 20, width: 260, height: 300 },
+    outerStyle: { overflowX: 'hidden', overflowY: 'hidden' },
+    inner: { x: 160, y: 20, width: 260, height: 300 },
+    innerStyle: { overflowX: 'auto', overflowY: 'auto' },
+    innerScroll: { scrollWidth: 600, scrollHeight: 900 },
+    target: { x: 320, y: 60, width: 140, height: 32 },
+  });
+  try {
+    assert.throws(() => bh.obs.point({ node_id: bh.id, x: 10, y: 10 }), /mirror2 offscreen node/);
+    const ptBh1 = bh.obs.point({ node_id: bh.id, x: 10, y: 10, wheel: true, fallback: { x: 100, y: 100 }, preferFallback: true });
+    assert.ok(ptBh1.x >= 160 && ptBh1.x < 280, `Case B-half (mouse x=100): expected x in [160, 280), got ${ptBh1.x}`);
+    const ptBh2 = bh.obs.point({ node_id: bh.id, x: 10, y: 10, wheel: true, fallback: { x: 400, y: 100 }, preferFallback: true });
+    assert.ok(ptBh2.x >= 160 && ptBh2.x < 280, `Case B-half (mouse x=400): expected x in [160, 280), got ${ptBh2.x}`);
+    const ptBhNoFb = bh.obs.point({ node_id: bh.id, x: 10, y: 10, wheel: true });
+    assert.ok(ptBhNoFb.x >= 160 && ptBhNoFb.x < 280, `Case B-half (no fallback): expected x in [160, 280), got ${ptBhNoFb.x}`);
+  } finally {
+    bh.obs.dispose();
+  }
+});
