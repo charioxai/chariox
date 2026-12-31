@@ -104,6 +104,8 @@ export class MailActions {
     this.stopped = false;
     // The address and the account name of every sign-in that has not ended yet.
     this.signInsUnderWay = new Set();
+    // Accounts whose IMAP server has already accepted login during this run (survives change-feed races).
+    this.serverReachedAccounts = new Set();
   }
 
   #clearMailNotifications(messageIds) {
@@ -113,6 +115,11 @@ export class MailActions {
   }
 
   recordChange(kind, detail = {}) {
+    if (kind === 'account_connected' && detail?.accountId) {
+      this.serverReachedAccounts.add(detail.accountId);
+    } else if ((kind === 'account_registered' || kind === 'account_removed') && detail?.accountId) {
+      this.serverReachedAccounts.delete(detail.accountId);
+    }
     this.changeSeq += 1;
     this.changeLog.push({ seq: this.changeSeq, delta: { kind, detail, ts: Date.now() } });
     if (this.changeLog.length > 128) {
@@ -156,6 +163,7 @@ export class MailActions {
         authKind: a.authKind,
         vaultAccountLabel: a.vaultAccountLabel,
         status: a.status,
+        serverReached: this.serverReachedAccounts.has(a.id),
         lastErrorCode: a.lastErrorCode,
         ...mailServers(a),
         unreadCount: a.unreadCount,
@@ -443,11 +451,13 @@ export class MailActions {
     });
     // Ensure default INBOX folder row exists immediately so UI can render.
     this.db.upsertFolder({ accountId: account.id, path: 'INBOX', specialUse: 'inbox' });
-    this.sync?.startIdle?.(account.id);
-    this.sync?.startPeriodicPoll?.();
     if (typeof this.sync?.syncAccount === 'function') {
       this.db.setAccountStatus(account.id, 'syncing', null);
       this.recordChange('account_registered', { accountId: account.id });
+    }
+    this.sync?.startIdle?.(account.id);
+    this.sync?.startPeriodicPoll?.();
+    if (typeof this.sync?.syncAccount === 'function') {
       queueMicrotask(() => {
         syncWhole(this.sync, account.id).catch((err) => {
           this.log?.write?.(

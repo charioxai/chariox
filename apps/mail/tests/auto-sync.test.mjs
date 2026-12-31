@@ -491,4 +491,163 @@ describe('Row 1381: Mail auto first sync, visible progress, and reliable backgro
       globalThis.document = origDocument;
     }
   });
+
+  it('startIdle connecting during an active initial sync does not overwrite syncing status with connected', async () => {
+    const dir = makeTempDir('chariox-mail-r1381-idle-syncing-');
+    try {
+      const db = new MailDatabase(dir);
+      let releaseFetch;
+      let idleConnected = false;
+      let releaseIdle;
+      let actions;
+      const sync = new MailSyncEngine({
+        db,
+        tcp: null,
+        log: { write: () => {} },
+        onChange: (kind, detail) => actions.recordChange(kind, detail),
+        createImapClient: (_account, opts) => {
+          // syncAccount passes disableAutoIdle: true; startIdle does not.
+          if (!opts?.disableAutoIdle) {
+            return {
+              usable: true,
+              on: () => {},
+              connect: async () => {
+                // Connect slightly after syncAccount enters fetch(), matching real network timing.
+                await new Promise((resolve) => setTimeout(resolve, 25));
+                idleConnected = true;
+              },
+              getMailboxLock: async () => ({ release: () => {} }),
+              idle: async () => {
+                await new Promise((resolve) => {
+                  releaseIdle = resolve;
+                });
+              },
+              logout: async () => {},
+              close: () => {},
+            };
+          }
+          return {
+            usable: true,
+            on: () => {},
+            connect: async () => {},
+            list: async () => [{ path: 'INBOX', specialUse: '\\Inbox', flags: new Set() }],
+            getMailboxLock: async () => ({ release: () => {} }),
+            mailbox: { uidValidity: 11, uidNext: 2, exists: 1, highestModseq: '1' },
+            status: async () => ({ uidValidity: 11, uidNext: 2, messages: 1, unseen: 1 }),
+            search: async () => [1],
+            fetch: async function* () {
+              await new Promise((resolve) => {
+                releaseFetch = resolve;
+              });
+              yield {
+                uid: 1,
+                flags: new Set(),
+                internalDate: new Date('2026-12-30T10:00:00Z'),
+                envelope: {
+                  subject: 'First synced mail',
+                  from: [{ name: 'Carol', address: 'carol@example.test' }],
+                  to: [{ name: 'Bob', address: 'bob@example.test' }],
+                  messageId: '<first-sync-1@example.test>',
+                },
+                source: Buffer.from(
+                  'From: Carol <carol@example.test>\r\nTo: Bob <bob@example.test>\r\nSubject: First synced mail\r\nMessage-ID: <first-sync-1@example.test>\r\n\r\nBody',
+                ),
+              };
+            },
+            logout: async () => {},
+            close: () => {},
+          };
+        },
+      });
+      sync.startPeriodicPoll = () => {};
+      actions = new MailActions({ db, sync, outbox: null, uiActions: [] });
+
+      await actions.mailAccountRegister({
+        id: 'acc-bob',
+        email: 'bob@example.test',
+        displayName: 'Bob',
+        authKind: 'app_password',
+        vaultAccountLabel: 'bob',
+        imap: { host: '127.0.0.1', port: 993, tls: true, starttls: false },
+        smtp: { host: '127.0.0.1', port: 465, tls: true, starttls: false },
+      });
+
+      for (let i = 0; i < 60 && (!idleConnected || !releaseFetch); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(idleConnected, true, 'IDLE client connected while initial sync is still fetching');
+      assert.ok(releaseFetch, 'initial sync is parked in fetch');
+
+      // Critical: IDLE connecting must NOT overwrite 'syncing' with 'connected' while initial sync is in flight.
+      const midView = actions.viewState();
+      assert.equal(midView.accounts[0].status, 'syncing', 'account remains syncing while initial fetch runs');
+      assert.equal(midView.accounts[0].serverReached, true, 'viewState exposes serverReached after IMAP login');
+
+      // Once initial sync finishes, status becomes 'connected' and message is stored.
+      releaseFetch();
+      for (let i = 0; i < 60 && actions.viewState().accounts[0].status !== 'connected'; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(actions.viewState().accounts[0].status, 'connected');
+      assert.equal(db.searchMessages({ accountId: 'acc-bob' }).length, 1);
+
+      sync.stopIdle('acc-bob');
+      releaseIdle?.();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('followNewAccount closes Settings as soon as serverReached is true even when status stays syncing and letIn missed account_connected', async () => {
+    const origDocument = globalThis.document;
+    globalThis.document = { createElement: (tag) => makeEl(tag) };
+    try {
+      const modalEl = makeEl('div');
+      const setupPanel = makeEl('div');
+      const accountsPanel = makeEl('div');
+      const displayPanel = makeEl('div');
+      const privacyPanel = makeEl('div');
+      const ctrl = createSettingsController({
+        modalEl,
+        panelsByTab: { setup: setupPanel, accounts: accountsPanel, display: displayPanel, privacy: privacyPanel },
+        tabButtons: [],
+        callBackend: async (method) => {
+          if (method === 'mail_account_register') return { account: { id: 'bob', email: 'bob@example.test' } };
+          return undefined;
+        },
+        callbacks: {},
+      });
+      ctrl.open({
+        accounts: [],
+        preferences: {},
+        uiPrefs: { fontScale: 'normal', density: 'comfortable', theme: 'auto', threadedView: true },
+        remoteImagePolicy: { listAllowedSenders: () => [], listAllowedEntries: () => [] },
+        identitiesByAccount: {},
+      }, 'setup');
+      const emailInp = walk(setupPanel, (n) => n.tagName === 'INPUT' && n.type === 'email')[0];
+      const imapHostInp = walk(setupPanel, (n) => n.tagName === 'INPUT' && n.placeholder === 'imap.example.com')[0];
+      const smtpHostInp = walk(setupPanel, (n) => n.tagName === 'INPUT' && n.placeholder === 'smtp.example.com')[0];
+      const saveBtn = walk(setupPanel, (n) => n.tagName === 'BUTTON' && n.textContent === 'Save account')[0];
+      emailInp.value = 'bob@example.test';
+      imapHostInp.value = '127.0.0.1';
+      smtpHostInp.value = '127.0.0.1';
+      await saveBtn.click();
+
+      assert.equal(ctrl.isOpen(), true, 'Settings stays open until IMAP login succeeds');
+      assert.equal(
+        ctrl.followNewAccount([{ id: 'bob', email: 'bob@example.test', status: 'syncing', serverReached: false }], new Set()),
+        null,
+      );
+      assert.equal(ctrl.isOpen(), true, 'Settings stays open while serverReached is false');
+
+      const connectedEmail = ctrl.followNewAccount(
+        [{ id: 'bob', email: 'bob@example.test', status: 'syncing', serverReached: true }],
+        new Set(), // simulates missed/raced account_connected change-feed event
+      );
+      assert.equal(connectedEmail, 'bob@example.test', 'followNewAccount resolves once serverReached is true');
+      assert.equal(ctrl.isOpen(), false, 'Settings closes while account continues syncing in the inbox');
+    } finally {
+      globalThis.document = origDocument;
+    }
+  });
 });

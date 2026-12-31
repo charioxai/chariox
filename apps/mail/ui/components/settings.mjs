@@ -1103,7 +1103,7 @@ export function createSettingsController({
       if (!connecting) return null;
       const { accountId, email, statusMsg, errBox } = connecting;
       const account = accounts.find(({ id }) => id === accountId);
-      if (letIn.has(accountId) || account?.status === 'connected') {
+      if (letIn.has(accountId) || account?.serverReached || account?.status === 'connected') {
         close();
         return email;
       }
