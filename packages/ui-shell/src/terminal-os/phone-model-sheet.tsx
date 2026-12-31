@@ -49,6 +49,7 @@ import { ProviderIcon } from "./provider-icon.js"
 import { reportUiError } from "./ui-error.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
+import { useStillLoading } from "./loading-patience.js"
 import { useWorkspaceDirectories } from "./use-workspace-directories.js"
 
 const createDirectory = "create-directory"
@@ -364,6 +365,13 @@ const SheetBody = memo(function SheetBody({
   readonly onClose: () => void
 }) {
   const providerRegistry = useProviderRegistry()
+  const [retrySeq, setRetrySeq] = useState(0)
+  const catalogFailed = Boolean(launch.catalog === null && launch.catalogProblem)
+  const catalogLoading = useStillLoading(launch.catalog === null && !catalogFailed, `${selectedProvider}:${workerKernelId ?? ""}:${retrySeq}`)
+  const handleRetry = () => {
+    setRetrySeq(n => n + 1)
+    onRetry?.()
+  }
   const [subKey, setSubKey] = useState<PhoneSheetSettingRow["key"] | null>(null)
   const scrimRef = useRef<HTMLDivElement>(null)
   const backdropRef = useRef<HTMLDivElement>(null)
@@ -662,10 +670,10 @@ const SheetBody = memo(function SheetBody({
                 {groups.length === 0 ? (
                   <div className="phone-model-sheet-card" role="menu" aria-label="Models">
                     {launch.catalog === null ? (
-                      launch.catalogProblem && !launch.refreshing ? (
-                        <span className="phone-model-sheet-empty phone-model-sheet-failed" role="status" data-launch-catalog-failed="true">
-                          <span>Could not load models.</span>
-                          {onRetry ? <button type="button" className="phone-model-sheet-retry" data-new-room-retry onClick={onRetry}>Try again</button> : null}
+                      catalogFailed || !catalogLoading ? (
+                        <span className="phone-model-sheet-empty phone-model-sheet-failed" role="status" data-launch-catalog-failed={catalogFailed ? "true" : undefined} data-launch-catalog-stalled={!catalogFailed ? "true" : undefined}>
+                          <span>{catalogFailed ? "Could not load models." : "Models not ready yet."}</span>
+                          {onRetry ? <button type="button" className="phone-model-sheet-retry" data-new-room-retry onClick={handleRetry}>Try again</button> : null}
                         </span>
                       ) : (
                         <span className="phone-model-sheet-empty" data-pending="true" aria-busy="true">Loading models…</span>
@@ -675,42 +683,56 @@ const SheetBody = memo(function SheetBody({
                     )}
                   </div>
                 ) : (
-                  groups.map(group => (
-                    <div key={group.key} className="phone-model-sheet-group" role="group" aria-label={group.label}>
-                      <div className="phone-model-sheet-section-label choice-section-label">{group.label}</div>
-                      <div className="phone-model-sheet-card" role="menu" aria-label={`${group.label} models`}>
-                        {group.items.map(choice => {
-                          const isSelected = choice.provider === selectedBackend && (choice.model === selectedModel || choice.catalogId === selectedModel)
-                          const caption = modelCaption(choice)
-                          return (
-                            <SheetRow
-                              key={choice.key}
-                              role="menuitemradio"
-                              aria-checked={isSelected}
-                              data-sheet-model={choice.model}
-                              data-provider={choice.provider}
-                              data-service={choice.serviceId}
-                              data-catalog-id={choice.catalogId}
-                              className={`${isSelected ? " selected" : ""}`}
-                              onMouseDown={event => event.preventDefault()}
-                              onClick={() => {
-                                onChooseModel({ provider: choice.provider, model: choice.model, catalogId: choice.catalogId })
-                                onClose()
-                              }}
-                            >
-                              <span className="phone-model-sheet-row-copy">
-                                <span className="phone-model-sheet-model-name">
-                                  <ProviderIcon provider={choice.provider} />
-                                  <strong>{choice.label}</strong>
+                  <>
+                    {groups.map(group => (
+                      <div key={group.key} className="phone-model-sheet-group" role="group" aria-label={group.label}>
+                        <div className="phone-model-sheet-section-label choice-section-label">{group.label}</div>
+                        <div className="phone-model-sheet-card" role="menu" aria-label={`${group.label} models`}>
+                          {group.items.map(choice => {
+                            const isSelected = choice.provider === selectedBackend && (choice.model === selectedModel || choice.catalogId === selectedModel)
+                            const caption = modelCaption(choice)
+                            return (
+                              <SheetRow
+                                key={choice.key}
+                                role="menuitemradio"
+                                aria-checked={isSelected}
+                                data-sheet-model={choice.model}
+                                data-provider={choice.provider}
+                                data-service={choice.serviceId}
+                                data-catalog-id={choice.catalogId}
+                                className={`${isSelected ? " selected" : ""}`}
+                                onMouseDown={event => event.preventDefault()}
+                                onClick={() => {
+                                  onChooseModel({ provider: choice.provider, model: choice.model, catalogId: choice.catalogId })
+                                  onClose()
+                                }}
+                              >
+                                <span className="phone-model-sheet-row-copy">
+                                  <span className="phone-model-sheet-model-name">
+                                    <ProviderIcon provider={choice.provider} />
+                                    <strong>{choice.label}</strong>
+                                  </span>
+                                  {caption ? <small className="phone-model-sheet-caption">{caption}</small> : null}
                                 </span>
-                                {caption ? <small className="phone-model-sheet-caption">{caption}</small> : null}
-                              </span>
-                            </SheetRow>
-                          )
-                        })}
+                              </SheetRow>
+                            )
+                          })}
+                        </div>
                       </div>
-                    </div>
-                  ))
+                    ))}
+                    {launch.catalog === null ? (
+                      <div className="phone-model-sheet-card">
+                        {catalogFailed || !catalogLoading ? (
+                          <span className="phone-model-sheet-empty phone-model-sheet-failed" role="status" data-launch-catalog-failed={catalogFailed ? "true" : undefined} data-launch-catalog-stalled={!catalogFailed ? "true" : undefined}>
+                            <span>{catalogFailed ? "Could not load models." : "Models not ready yet."}</span>
+                            {onRetry ? <button type="button" className="phone-model-sheet-retry" data-new-room-retry onClick={handleRetry}>Try again</button> : null}
+                          </span>
+                        ) : (
+                          <span className="phone-model-sheet-empty" data-pending="true" aria-busy="true">Loading models…</span>
+                        )}
+                      </div>
+                    ) : null}
+                  </>
                 )}
                 {primarySettings.length > 0 ? (
                   <div className="phone-model-sheet-card">
@@ -896,7 +918,7 @@ const RoomSheet = memo(function RoomSheet(props: Extract<PhoneModelSheetProps, {
       workerKernelId={config.workerKernelId}
       settings={props.assistantMode ? rows.filter(row => row.key === "account" || row.key === "runtime") : rows}
       onChooseModel={choice => { void settings.chooseModel(choice) }}
-      onRetry={() => { navigator.reconnectKernel(agent.kernelId); navigator.warmLaunch(agent.kernelId, undefined, undefined, { force: true }) }}
+      onRetry={settings.retryCatalog}
       onClose={onClose}
     />
   )

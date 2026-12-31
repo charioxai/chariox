@@ -134,7 +134,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   const noMachine = directory.state === "ready" && kernels.order.length === 0 && !pendingMachine
   const kernelConnected = newRoomKernelConnected(kernels, kernel)
   const [retrySeq, setRetrySeq] = useState(0)
-  useEffect(() => { if (kernel) navigator.warmLaunch(kernel as KernelId, undefined, undefined, { force: true }) }, [navigator, kernel, retrySeq])
+  useEffect(() => { if (kernel) navigator.warmLaunch(kernel as KernelId) }, [navigator, kernel])
   const listedLaunch = useSyncExternalStore(
     navigator.launch.subscribe,
     () => launchOf(navigator.launch.get(), displayKernel as KernelId),
@@ -180,7 +180,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
     void providerRegistry
     return resolveNewRoom({ kernelId: kernel as KernelId, kernelName, launch: { ...launch, worktrees: trees }, alias: currentAlias, agentName: currentAgentName, autoAlias, picks, slices: slices?.kernel === kernel ? slices.rows : [], supportsServiceTier: kernelEntrySupportsServiceTier(present), now: Date.now() })
   }, [launch, kernel, kernelName, present, remembered, currentAlias, currentAgentName, autoAlias, picks, workspace, trees, differentWorkspace, slices, providerRegistry])
-  const catalogFailed = Boolean(!pendingMachine && directory.state === "ready" && kernel !== "" && launch.catalog === null && launch.catalogProblem && !launch.refreshing)
+  const catalogFailed = Boolean(!pendingMachine && directory.state === "ready" && kernel !== "" && launch.catalog === null && launch.catalogProblem)
   const loading = useStillLoading(!catalogFailed && directory.state === "ready" && kernel !== "" && form.rows.some(row => row.display === null && row.key !== "alias" && row.key !== "agentName"), `${kernel}:${retrySeq}`)
   const retryCatalog = () => {
     if (!kernel) return

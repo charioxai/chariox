@@ -142,7 +142,11 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
     if (field === "effort") return navigator.prompts.appliesAfterTurn(agent, "effort") || navigator.prompts.appliesAfterTurn(agent, "serviceTier")
     return navigator.prompts.appliesAfterTurn(agent, pendingField(field))
   }
-  return { config, launch, supportsServiceTier, readFailed, label, afterTurn, open, choices, choose, chooseField, chooseModel, chooseExecutionMode, chooseServiceTier, warm, cancelClose,
+  const retryCatalog = () => {
+    navigator.reconnectKernel(agent.kernelId)
+    navigator.warmLaunch(agent.kernelId, undefined, config?.workspaceId, { force: true })
+  }
+  return { config, launch, supportsServiceTier, readFailed, label, afterTurn, open, choices, choose, chooseField, chooseModel, chooseExecutionMode, chooseServiceTier, warm, retryCatalog, cancelClose,
     close: () => { cancelClose(); setOpen(null) },
     // The prototype's hover and click both open a row's choices; a second one on the open row leaves them open.
     show: (field: AgentMenuField, anchor: HTMLElement, focus: boolean, unifiedModel = false) => {
@@ -175,7 +179,7 @@ export const AgentChoices = memo(function AgentChoices({ settings, hover = false
   const owner = open.anchor.closest(submenuParents)
   const pointer = hover ? { onPointerEnter: settings.cancelClose, onPointerLeave: (to: EventTarget | null) => settings.leave(to, owner) } : {}
   if (open.field === "model" && open.unifiedModel) {
-    return <ModelChooser {...pointer} takeFocus={open.focus} anchor={open.anchor} label="Choose model" launch={settings.launch} selectedProvider={settings.config.provider} selectedAccount={settings.config.accountProfile} selectedModel={settings.config.model} workerKernelId={settings.config.workerKernelId} onClose={settings.close} onChoose={choice => { void settings.chooseModel(choice) }} onChooseExecutionMode={provider => { void settings.chooseExecutionMode(provider) }} />
+    return <ModelChooser {...pointer} takeFocus={open.focus} anchor={open.anchor} label="Choose model" launch={settings.launch} selectedProvider={settings.config.provider} selectedAccount={settings.config.accountProfile} selectedModel={settings.config.model} workerKernelId={settings.config.workerKernelId} onClose={settings.close} onChoose={choice => { void settings.chooseModel(choice) }} onChooseExecutionMode={provider => { void settings.chooseExecutionMode(provider) }} onRetry={settings.retryCatalog} />
   }
   if (open.field === "effort") {
     return <VariantChooser {...pointer} takeFocus={open.focus} anchor={open.anchor} label="Choose variant" launch={settings.launch} provider={settings.config.provider} accountProfile={settings.config.accountProfile} model={settings.config.model} workerKernelId={settings.config.workerKernelId} variants={settings.choices} selectedVariant={settings.config.effort} selectedServiceTier={settings.config.serviceTier ?? ""} supportsServiceTier={settings.supportsServiceTier} onClose={settings.close} onChooseVariant={value => { void settings.choose(value) }} onChooseServiceTier={tierId => { void settings.chooseServiceTier(tierId) }} />

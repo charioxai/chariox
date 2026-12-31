@@ -55,7 +55,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
   onPhoneSheetChangeRef.current = onPhoneSheetChange
   const setSheetOpen = (next: boolean) => { setPhoneSheetOpen(next); onPhoneSheetChangeRef.current?.(next) }
   useEffect(() => () => onPhoneSheetChangeRef.current?.(false), [])
-  const catalogFailed = Boolean(kernel && launch.catalog === null && launch.catalogProblem && !launch.refreshing)
+  const catalogFailed = Boolean(kernel && launch.catalog === null && launch.catalogProblem)
   useEffect(() => {
     if ((!phone || catalogFailed) && phoneSheetOpen) setSheetOpen(false)
   }, [phone, catalogFailed, phoneSheetOpen])
@@ -178,8 +178,17 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
       data-launch-catalog-failed="true"
       aria-label={phone ? "New Room prompt configuration" : assistantMode ? "Assistant prompt configuration" : "New Room prompt configuration"}
     >
-      <span className="prompt-settings-failed-text">Could not load models.</span>
-      <button type="button" className="prompt-setting-retry" data-new-room-retry onClick={retryCatalog}>Try again</button>
+      {phone ? (
+        <button type="button" className="prompt-setting-retry prompt-setting-retry-phone" data-new-room-retry aria-label="Could not load models. Try again" onClick={retryCatalog}>
+          <span className="prompt-settings-failed-text">Could not load</span>
+          <span className="prompt-setting-retry-label">Try again</span>
+        </button>
+      ) : (
+        <>
+          <span className="prompt-settings-failed-text">Could not load models.</span>
+          <button type="button" className="prompt-setting-retry" data-new-room-retry onClick={retryCatalog}>Try again</button>
+        </>
+      )}
     </span>
   }
 
@@ -272,7 +281,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
       </button>
     })}
   </span>
-    {open?.key === "model" ? <ModelChooser anchor={open.anchor} label="Choose model" launch={launch} selectedProvider={provider} selectedAccount={account} selectedModel={modelRow.value} onClose={() => setOpen(null)} onChoose={chooseModel} onChooseExecutionMode={chooseExecutionMode} />
+    {open?.key === "model" ? <ModelChooser anchor={open.anchor} label="Choose model" launch={launch} selectedProvider={provider} selectedAccount={account} selectedModel={modelRow.value} onClose={() => setOpen(null)} onChoose={chooseModel} onChooseExecutionMode={chooseExecutionMode} onRetry={retryCatalog} />
       : open?.key === "variant" ? <VariantChooser anchor={open.anchor} label="Choose variant" launch={launch} provider={provider} accountProfile={account} model={modelRow.value} variants={variantOptions} selectedVariant={variantRow.value} selectedServiceTier={activeServiceTier} supportsServiceTier={supportsServiceTier} includeProviderDefault={supportsServiceTier} onClose={() => setOpen(null)} onChooseVariant={choose} onChooseServiceTier={chooseServiceTier} />
       : open?.key === "access" ? <OptionChooser anchor={open.anchor} label="Choose mode" selected={access} choices={accessModeChoices} renderLabel={renderAccessChoice} onClose={() => setOpen(null)} onChoose={choose} />
       : open && openRow ? <OptionChooser anchor={open.anchor} label={`Choose ${openRow.label.toLowerCase()}`} selected={openRow.value} choices={openRow.options} onClose={() => setOpen(null)} onChoose={choose} /> : null}

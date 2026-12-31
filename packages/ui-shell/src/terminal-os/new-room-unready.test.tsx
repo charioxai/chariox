@@ -11,12 +11,16 @@ import {
   clearProviderRegistry,
   registeredProviders,
   setProviderRegistry,
+  type AgentRef,
   type ClientStorage,
   type KernelId,
   type KernelLaunch,
   type NewRoomPicks,
   type ProviderRegistryEntry,
 } from "@chariox/terminal-domain"
+import { AgentChoices, useAgentSettings } from "./agent-settings.js"
+import { loadingPatience } from "./loading-patience.js"
+import { ModelChooser } from "./model-chooser.js"
 import { NewRoom } from "./new-room.js"
 import { NewRoomPromptSettings } from "./new-room-prompt-settings.js"
 import PhoneModelSheet from "./phone-model-sheet.js"
@@ -285,11 +289,11 @@ test("row 3194: failed catalog read shows calm sentence with Try again on wide, 
     })
     const status = host.querySelector<HTMLElement>('[data-launch-catalog-failed="true"]')
     assert.equal(status !== null, true, `failed status renders (phone=${phone})`)
-    assert.match(status?.textContent ?? "", /Could not load models\./)
+    assert.match(status?.textContent ?? "", phone ? /Could not load/ : /Could not load models\./)
     assert.doesNotMatch(host.textContent ?? "", /No model|No accounts|Loading…/)
     const retry = host.querySelector<HTMLButtonElement>("[data-new-room-retry]")
     assert.equal(retry !== null, true, `Try again renders (phone=${phone})`)
-    assert.equal(retry?.textContent, "Try again")
+    assert.match(retry?.textContent ?? "", /Try again/)
     const beforeRe = reconnected
     const beforeWarm = forcedWarms
     await act(async () => { retry!.click() })
@@ -299,13 +303,47 @@ test("row 3194: failed catalog read shows calm sentence with Try again on wide, 
     host.remove()
   }
 
-  // 2) NewRoom popup shows failed sentence + Try again immediately (without waiting 8s patience)
-  await mountNewRoom(t, failedLaunch)
+  // 2) NewRoom popup shows failed sentence + Try again immediately without clearing catalogProblem on mount
+  let mountForcedWarms = 0
+  const prevReg = registeredProviders()
+  setProviderRegistry(testRegistry)
+  t.after(() => {
+    if (prevReg.length > 0) setProviderRegistry(prevReg)
+    else clearProviderRegistry()
+  })
+  const nrHost = document.createElement("div")
+  nrHost.className = "terminal-os"
+  document.body.appendChild(nrHost)
+  const nrRoot = createRoot(nrHost)
+  t.after(async () => {
+    await act(async () => nrRoot.unmount())
+    nrHost.remove()
+  })
+  const nrNav = {
+    kernels: { get: () => ({ byId: { k1: k1Entry }, order: ["k1" as KernelId] }), subscribe: () => () => {} },
+    launch: { get: () => ({ byKernel: { k1: failedLaunch } }), subscribe: () => () => {} },
+    directoryPhase: { get: () => ({ state: "ready" as const }), subscribe: () => () => {} },
+    prompts: { canInviteByLink: false, roomName: async () => "w1-1", worktrees: async () => ({ list: [], empty: true }), roomSlices: async () => [], collaborators: async () => [], directories: async () => ({ entries: [], exists: true }) },
+    warmLaunch: (_k: KernelId, _s?: unknown, _w?: unknown, opts?: { readonly force?: boolean }) => { if (opts?.force) mountForcedWarms += 1 },
+    reconnectKernel: () => {},
+  } as unknown as Parameters<typeof NewRoom>[0]["navigator"]
+  await act(async () => {
+    nrRoot.render(
+      <SelectedMachineContext.Provider value={{ kernel: { id: "k1" as KernelId, name: "studio", connectivity: { state: "connected" }, availability: { listed: true }, projects: [] } as never, select: () => {} }}>
+        <NewRoom navigator={nrNav} storage={{ read: () => undefined, write: () => ({ saved: true }) }} principal="person-1" preferred={"k1" as KernelId} restored={null} begin={() => {}} close={() => {}} openAccounts={() => {}} />
+      </SelectedMachineContext.Provider>,
+    )
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.equal(mountForcedWarms, 0, "NewRoom mount warms without force so existing catalogProblem is not cleared")
   const retryRow = document.querySelector<HTMLElement>('.new-room-popup [data-new-room-status="cold-retry"]')
   assert.equal(retryRow !== null, true, "NewRoom popup shows failed status immediately on catalogProblem")
   assert.match(retryRow?.textContent ?? "", /Could not load providers and models\./)
-  assert.equal(retryRow?.querySelector("[data-new-room-retry]")?.textContent, "Try again")
+  const nrRetryBtn = retryRow?.querySelector<HTMLButtonElement>("[data-new-room-retry]") ?? null
+  assert.equal(nrRetryBtn?.textContent, "Try again")
   assert.doesNotMatch(document.querySelector(".new-room-popup")?.textContent ?? "", /No model|No accounts|Loading…/)
+  await act(async () => { nrRetryBtn!.click() })
+  assert.equal(mountForcedWarms, 1, "Clicking Try again in NewRoom forces catalog retry")
 
   // 3) PhoneModelSheet never says "No models available" while catalog is unknown or failed
   const sheetHost = document.createElement("div")
@@ -334,4 +372,265 @@ test("row 3194: failed catalog read shows calm sentence with Try again on wide, 
   assert.doesNotMatch(sheetHost.textContent ?? "", /No models available/)
   assert.match(sheetHost.textContent ?? "", /Could not load models\./)
   assert.equal(sheetHost.querySelector("[data-new-room-retry]")?.textContent, "Try again")
+})
+
+test("row 3194: background catalog retry (refreshing: true) keeps failed state and Try again steady without flapping", async t => {
+  const failedRetryingLaunch: KernelLaunch = {
+    target: null,
+    defaults: null,
+    catalog: null,
+    projects: null,
+    worktrees: null,
+    refreshing: true,
+    catalogProblem: "catalog timed out",
+  }
+  const k1Entry = { id: "k1" as KernelId, name: "studio", link: { state: "ready" as const, protocol: 1041 }, availability: { listed: true }, connectivity: { state: "connected" as const } }
+  const fakeNav = {
+    kernels: { get: () => ({ byId: { k1: k1Entry }, order: ["k1" as KernelId] }), subscribe: () => () => {} },
+    launch: { get: () => ({ byKernel: { k1: failedRetryingLaunch } }), subscribe: () => () => {} },
+    directoryPhase: { get: () => ({ state: "ready" as const }), subscribe: () => () => {} },
+    warmLaunch: () => {},
+    reconnectKernel: () => {},
+  } as unknown as Parameters<typeof NewRoomPromptSettings>[0]["navigator"]
+
+  // 1) Wide and phone prompt bars keep failed sentence + Try again during background retries
+  for (const phone of [false, true]) {
+    const host = document.createElement("div")
+    host.className = "terminal-os"
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    await act(async () => {
+      root.render(
+        <NewRoomPromptSettings
+          phone={phone}
+          navigator={fakeNav}
+          preferred={"k1" as KernelId}
+          selection={{ kernel: "k1" as KernelId, picks: {} }}
+          change={() => {}}
+          picked={() => {}}
+          openNewRoom={() => {}}
+        />,
+      )
+    })
+    assert.equal(host.querySelector('[data-launch-catalog-failed="true"]') !== null, true, `phone=${phone} stays failed while refreshing`)
+    assert.match(host.querySelector("[data-new-room-retry]")?.textContent ?? "", /Try again/)
+    assert.doesNotMatch(host.textContent ?? "", /Loading…/)
+    await act(async () => root.unmount())
+    host.remove()
+  }
+
+  // 2) New Room dialog stays in failed state while refreshing
+  await mountNewRoom(t, failedRetryingLaunch)
+  const retryRow = document.querySelector<HTMLElement>('.new-room-popup [data-new-room-status="cold-retry"]')
+  assert.equal(retryRow !== null, true, "NewRoom stays failed while refreshing")
+  assert.match(retryRow?.textContent ?? "", /Could not load providers and models\./)
+  assert.doesNotMatch(document.querySelector(".new-room-popup")?.textContent ?? "", /Loading…/)
+
+  // 3) ModelChooser and PhoneModelSheet stay failed while refreshing
+  const host = document.createElement("div")
+  host.className = "terminal-os shell"
+  const anchor = document.createElement("button")
+  host.appendChild(anchor)
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+  let retries = 0
+  await act(async () => {
+    root.render(
+      <>
+        <ModelChooser
+          anchor={anchor}
+          launch={failedRetryingLaunch}
+          selectedProvider=""
+          selectedModel=""
+          onClose={() => {}}
+          onChoose={() => {}}
+          onRetry={() => { retries += 1 }}
+        />
+        <PhoneModelSheet
+          mode="newRoom"
+          host={host}
+          navigator={fakeNav}
+          kernel={"k1" as KernelId}
+          selection={{ kernel: "k1" as KernelId, picks: {} }}
+          change={() => {}}
+          picked={() => {}}
+          openNewRoom={() => {}}
+          onClose={() => {}}
+        />
+      </>,
+    )
+  })
+  const chooserFailed = host.querySelector<HTMLElement>('.model-chooser-menu [data-launch-catalog-failed="true"]')
+  assert.equal(chooserFailed !== null, true, "ModelChooser stays failed while refreshing")
+  assert.match(chooserFailed?.textContent ?? "", /Could not load models\./)
+  const chooserRetry = chooserFailed?.querySelector<HTMLButtonElement>("[data-new-room-retry]") ?? null
+  assert.equal(chooserRetry?.textContent, "Try again")
+  await act(async () => { chooserRetry!.click() })
+  assert.equal(retries, 1)
+
+  const sheetFailed = host.querySelector<HTMLElement>('.phone-model-sheet [data-launch-catalog-failed="true"]')
+  assert.equal(sheetFailed !== null, true, "PhoneModelSheet stays failed while refreshing")
+  assert.match(sheetFailed?.textContent ?? "", /Could not load models\./)
+})
+
+test("row 3194: ModelChooser and PhoneModelSheet settle after patience with Try again and Room AgentChoices wires onRetry", async t => {
+  const previousPatience = loadingPatience.ms
+  loadingPatience.ms = 25
+  t.after(() => { loadingPatience.ms = previousPatience })
+
+  const hangingLaunch: KernelLaunch = {
+    target: null,
+    defaults: null,
+    catalog: null,
+    projects: null,
+    worktrees: null,
+    refreshing: true,
+    catalogProblem: null,
+  }
+  const k1Entry = { id: "k1" as KernelId, name: "studio", link: { state: "ready" as const, protocol: 1041 }, availability: { listed: true }, connectivity: { state: "connected" as const } }
+  let reconnected = 0
+  let forcedWarms = 0
+  const fakeNav = {
+    kernels: { get: () => ({ byId: { k1: k1Entry }, order: ["k1" as KernelId] }), subscribe: () => () => {} },
+    launch: { get: () => ({ byKernel: { k1: hangingLaunch } }), subscribe: () => () => {} },
+    directoryPhase: { get: () => ({ state: "ready" as const }), subscribe: () => () => {} },
+    warmLaunch: (_k: KernelId, _s?: unknown, _w?: unknown, opts?: { readonly force?: boolean }) => { if (opts?.force) forcedWarms += 1 },
+    reconnectKernel: () => { reconnected += 1 },
+  } as unknown as Parameters<typeof NewRoomPromptSettings>[0]["navigator"]
+
+  // 1) Hanging catalog on ModelChooser and PhoneModelSheet transitions to "Models not ready yet." + Try again after patience
+  const host = document.createElement("div")
+  host.className = "terminal-os shell"
+  const anchor = document.createElement("button")
+  host.appendChild(anchor)
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+  let chooserRetries = 0
+  await act(async () => {
+    root.render(
+      <>
+        <ModelChooser
+          anchor={anchor}
+          launch={hangingLaunch}
+          selectedProvider=""
+          selectedModel=""
+          onClose={() => {}}
+          onChoose={() => {}}
+          onRetry={() => { chooserRetries += 1 }}
+        />
+        <PhoneModelSheet
+          mode="newRoom"
+          host={host}
+          navigator={fakeNav}
+          kernel={"k1" as KernelId}
+          selection={{ kernel: "k1" as KernelId, picks: {} }}
+          change={() => {}}
+          picked={() => {}}
+          openNewRoom={() => {}}
+          onClose={() => {}}
+        />
+      </>,
+    )
+  })
+  assert.match(host.querySelector(".model-chooser-menu")?.textContent ?? "", /Loading models…/)
+  assert.match(host.querySelector(".phone-model-sheet")?.textContent ?? "", /Loading models…/)
+  assert.doesNotMatch(host.textContent ?? "", /No models available/)
+
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+
+  const chooserStalled = host.querySelector<HTMLElement>('.model-chooser-menu [data-launch-catalog-stalled="true"]')
+  assert.equal(chooserStalled !== null, true, "ModelChooser leaves Loading models… after patience")
+  assert.match(chooserStalled?.textContent ?? "", /Models not ready yet\./)
+  const chooserRetryBtn = chooserStalled?.querySelector<HTMLButtonElement>("[data-new-room-retry]") ?? null
+  assert.equal(chooserRetryBtn?.textContent, "Try again")
+
+  const sheetStalled = host.querySelector<HTMLElement>('.phone-model-sheet [data-launch-catalog-stalled="true"]')
+  assert.equal(sheetStalled !== null, true, "PhoneModelSheet leaves Loading models… after patience")
+  assert.match(sheetStalled?.textContent ?? "", /Models not ready yet\./)
+  const sheetRetryBtn = sheetStalled?.querySelector<HTMLButtonElement>("[data-new-room-retry]") ?? null
+  assert.equal(sheetRetryBtn?.textContent, "Try again")
+
+  await act(async () => {
+    chooserRetryBtn!.click()
+    sheetRetryBtn!.click()
+  })
+  assert.equal(chooserRetries, 1)
+  assert.equal(reconnected, 1)
+  assert.equal(forcedWarms, 1)
+  assert.match(host.querySelector(".model-chooser-menu")?.textContent ?? "", /Loading models…/)
+  assert.match(host.querySelector(".phone-model-sheet")?.textContent ?? "", /Loading models…/)
+
+  // 2) Existing Room AgentChoices wires onRetry into ModelChooser
+  const failedLaunch: KernelLaunch = { ...hangingLaunch, catalogProblem: "catalog timed out" }
+  let roomReconnected = 0
+  let roomForcedWarms = 0
+  const agentRef: AgentRef = { kernelId: "k1" as KernelId, sessionId: "r1", agentId: "a1" }
+  const agentConfig = {
+    provider: "opencode",
+    model: "big-pickle",
+    effort: "",
+    serviceTier: "",
+    mode: "build" as const,
+    permission: "yolo" as const,
+    accountProfile: "default",
+    worktree: "/w1",
+    workspaceId: "/w1",
+  }
+  const emptyMap = new Map()
+  const roomNav = {
+    kernels: { get: () => ({ byId: { k1: k1Entry }, order: ["k1" as KernelId] }), subscribe: () => () => {} },
+    launch: { get: () => ({ byKernel: { k1: failedLaunch } }), subscribe: () => () => {} },
+    directoryPhase: { get: () => ({ state: "ready" as const }), subscribe: () => () => {} },
+    prompts: {
+      configurationSnapshot: () => agentConfig,
+      configuration: async () => agentConfig,
+      pendingSettings: { get: () => emptyMap, subscribe: () => () => {} },
+      afterTurn: { get: () => emptyMap, subscribe: () => () => {} },
+      withPendingSettings: (_a: AgentRef, cfg: typeof agentConfig) => cfg,
+      configurationChanges: { get: () => null, subscribe: () => () => {} },
+      appliesAfterTurn: () => false,
+    },
+    warmLaunch: (_k: KernelId, _s?: unknown, _w?: unknown, opts?: { readonly force?: boolean }) => { if (opts?.force) roomForcedWarms += 1 },
+    reconnectKernel: () => { roomReconnected += 1 },
+    rememberAgentConfiguration: () => {},
+  } as unknown as Parameters<typeof useAgentSettings>[0]
+
+  const roomHost = document.createElement("div")
+  roomHost.className = "terminal-os shell"
+  document.body.appendChild(roomHost)
+  const roomRoot = createRoot(roomHost)
+  t.after(async () => {
+    await act(async () => roomRoot.unmount())
+    roomHost.remove()
+  })
+  function RoomHarness() {
+    const settings = useAgentSettings(roomNav, agentRef, true)
+    return <>
+      <button type="button" data-open-room-model onClick={event => settings.toggle("model", event.currentTarget, true)}>Model</button>
+      <AgentChoices settings={settings} />
+    </>
+  }
+  await act(async () => {
+    roomRoot.render(<RoomHarness />)
+    await new Promise(resolve => setTimeout(resolve, 10))
+  })
+  const openBtn = roomHost.querySelector<HTMLButtonElement>("[data-open-room-model]")!
+  await act(async () => {
+    openBtn.click()
+    await new Promise(resolve => setTimeout(resolve, 20))
+  })
+  const roomRetry = roomHost.querySelector<HTMLButtonElement>('.model-chooser-menu [data-new-room-retry]')
+  assert.equal(roomRetry !== null, true, "Room ModelChooser renders Try again via AgentChoices")
+  assert.equal(roomRetry?.textContent, "Try again")
+  await act(async () => { roomRetry!.click() })
+  assert.equal(roomReconnected, 1)
+  assert.equal(roomForcedWarms, 1)
 })
