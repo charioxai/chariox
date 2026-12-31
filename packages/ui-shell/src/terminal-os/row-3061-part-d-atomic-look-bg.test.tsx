@@ -1452,8 +1452,10 @@ test("Row 3061 (D26): stored look is scoped to its owner principal (never leaks 
   assert.deepEqual(lookA.current().background, personALook.background)
 })
 
-test("Row 3061 (D27): desktop top bar makes no provider count guess and places usage signs beside the flexible gap so 1, 3, 4 or added providers never shift Machine chip or Desks", async t => {
-  // 1. First visit (no cached provider usage): pending renders 0 placeholder slots (no guess) and sits before Machine chip.
+test("Row 3061 (D27): desktop top bar keeps usage signs right of Desks (steady when Machine chip or status changes) and avoids any first-visit or return-visit jump", async t => {
+  // 1. First visit (no cached provider usage): pending renders 0 placeholder slots (no guess),
+  //    marks the bar data-providers-pending="true" until usage settles so Machine chip/Desks paint once at their final x,
+  //    and keeps ProviderUsage right of Desks so daily Machine chip / status changes never shift usage signs.
   setupAppContainer(t)
   installLandscapeHarness(t, { compact: false })
   const freshStorage = memoryStorage()
@@ -1486,18 +1488,24 @@ test("Row 3061 (D27): desktop top bar makes no provider count guess and places u
     0,
     "first visit makes no placeholder count guess",
   )
+  const freshBar = document.querySelector<HTMLElement>(".system-bar")!
+  assert.equal(
+    freshBar.dataset.providersPending,
+    "true",
+    "first visit marks bar pending until initial provider usage settles so Machine chip and Desks do not paint early and jump",
+  )
   const freshProviders = document.querySelector<HTMLElement>(".system-bar .system-providers")!
-  const freshChip = document.querySelector<HTMLElement>(".system-bar [data-machine-chip]")!
+  const freshDesks = document.querySelector<HTMLElement>(".system-bar .desks-button")!
   assert.ok(
-    Boolean(freshProviders.compareDocumentPosition(freshChip) & document.defaultView!.Node.DOCUMENT_POSITION_FOLLOWING),
-    "provider usage sits before Machine chip (beside flexible window area) so any count grows without shifting Machine chip or Desks",
+    Boolean(freshDesks.compareDocumentPosition(freshProviders) & document.defaultView!.Node.DOCUMENT_POSITION_FOLLOWING),
+    "provider usage stays right of Desks so Machine chip and status width changes never move usage signs",
   )
 
   await act(async () => disposeFresh())
   await freshNav.navigator.close()
 
   // 2. Return visit (cached 3 providers in storage, session still loading): renders all 3 cached providers immediately
-  //    using shellPrincipal and stays before Machine chip so adding a 4th provider cannot shift Machine chip or Desks.
+  //    using shellPrincipal with data-providers-pending absent.
   const returnWho = "person-d27-return"
   const returnStorage = memoryStorage()
   const makeAccount = (provider: string, label: string) => ({
@@ -1539,6 +1547,11 @@ test("Row 3061 (D27): desktop top bar makes no provider count guess and places u
 
   await until(() => document.querySelector(".system-bar .system-providers") !== null, "return visit system providers rendered")
   assert.equal(
+    document.querySelector<HTMLElement>(".system-bar")?.dataset.providersPending,
+    undefined,
+    "return visit with cached providers must not defer Machine chip / Desks",
+  )
+  assert.equal(
     document.querySelector(".system-bar .system-providers.pending"),
     null,
     "return visit must not fall back to pending while session.principal is loading",
@@ -1549,10 +1562,10 @@ test("Row 3061 (D27): desktop top bar makes no provider count guess and places u
     "return visit renders all 3 cached provider slots immediately",
   )
   const returnProviders = document.querySelector<HTMLElement>(".system-bar .system-providers")!
-  const returnChip = document.querySelector<HTMLElement>(".system-bar [data-machine-chip]")!
+  const returnDesks = document.querySelector<HTMLElement>(".system-bar .desks-button")!
   assert.ok(
-    Boolean(returnProviders.compareDocumentPosition(returnChip) & document.defaultView!.Node.DOCUMENT_POSITION_FOLLOWING),
-    "return visit provider usage sits before Machine chip",
+    Boolean(returnDesks.compareDocumentPosition(returnProviders) & document.defaultView!.Node.DOCUMENT_POSITION_FOLLOWING),
+    "return visit provider usage stays right of Desks",
   )
 
   await act(async () => { returnGate.resolve(returnWho) })

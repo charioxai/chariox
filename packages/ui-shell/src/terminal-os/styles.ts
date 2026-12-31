@@ -87,7 +87,8 @@ const shellStyles = `
 .terminal-os .prompt-route-via { color: color-mix(in srgb, var(--muted) 78%, transparent); }
 .terminal-os .prompt-machine-note { color: var(--muted); }
 .terminal-os .prompt-setting-kernel .icon-history { width: var(--size-12); height: var(--size-12); margin-inline: var(--size-4) var(--size-2); color: var(--muted); }
-.terminal-os .system-providers { flex: 0 0 auto; display: flex; align-items: center; gap: var(--size-2); }
+.terminal-os .system-providers { display: flex; align-items: center; gap: var(--size-2); }
+.terminal-os .system-bar[data-providers-pending="true"] > :is(.machine-chip, .desks-button, .provider-divider, .battery-saving-sign, .ui-agent-pill, .camera-in-use-pill, .browser-audio-pill) { display: none; }
 .terminal-os .system-providers.stale .provider-button { opacity: 0.62; }
 .terminal-os .provider-usage-menu .provider-account-usage { grid-column: 2; }
 .terminal-os .provider-usage-track > span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }

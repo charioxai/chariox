@@ -11,8 +11,8 @@ import { ProviderIcon } from "./provider-icon.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { useProviderUsage } from "./use-usage-reference.js"
 
-// Keep the provider slot empty while loading instead of guessing a count; the group sits beside the flexible
-// window area in the System bar, so arriving icons never shift the Machine chip, Desks, or right-hand controls.
+// Keep the pending container empty instead of guessing a provider count; SystemBar holds the controls left of
+// ProviderUsage until the first visit's reading settles, while return visits paint the cached providers immediately.
 const PendingSlots = () => <div className="system-providers pending" aria-hidden="true" />
 
 /** The principal names whose last values are shown; until it is known the slots only keep their room. */
