@@ -1,5 +1,6 @@
 // MD-DISPLAY-02/04: private isolated-world encoder; source scripts cannot see it.
 import {PortableEncoder} from './kernel-browser-display.mjs';
+import {lowDelayBaselineKey} from './kernel-browser-h264.mjs';
 import {randomUUID} from 'node:crypto';
 function codecRuntime() {
  let encoder,pending,configuration,encoderShape,selected,busy=false,lastTimestamp=0,hardwareFailed=false,vp8NeedsBt709=false,i420Canvas=null,i420Ctx=null,i420Buffer=null,cropCanvas=null,cropCtx=null;
@@ -7,7 +8,9 @@ function codecRuntime() {
  const base64=bytes=>{let text='';for(let i=0;i<bytes.length;i+=8192)text+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(text)};
  const decodeBase64=image=>{if(typeof Uint8Array.fromBase64==='function')return Uint8Array.fromBase64(image);const text=atob(image),bytes=new Uint8Array(text.length);for(let i=0;i<text.length;i++)bytes[i]=text.charCodeAt(i);return bytes};
  const resetEncoder=()=>{try{encoder?.close()}catch{}encoder=null;configuration=null;encoderShape=null};
- const makeConfig=(codec,width,height,bitrate,useSoftware)=>({codec,width,height,framerate:60,bitrate:Math.floor(bitrate*.45),bitrateMode:'variable',latencyMode:'realtime',hardwareAcceleration:useSoftware?'prefer-software':'prefer-hardware',...(codec.startsWith('avc')?{avc:{format:'annexb'}}:{})});
+ // Row 3241 (C4): on macOS, VideoToolbox realtime mode synchronously initializes Apple's rate controller,
+ // blocking the GPU process for ~5 s on a cold launch (matching DirectVideoCapture).
+ const makeConfig=(codec,width,height,bitrate,useSoftware,mac)=>({codec,width,height,framerate:60,bitrate:Math.floor(bitrate*.45),bitrateMode:'variable',latencyMode:mac&&!useSoftware?'quality':'realtime',hardwareAcceleration:useSoftware?'prefer-software':'prefer-hardware',...(codec.startsWith('avc')?{avc:{format:'annexb'}}:{})});
  // Row 1610: browsers such as Debian Chromium 147 convert RGB ImageBitmaps to BT.601 (smpte170m) for VP8 while
  // WebCodecs VideoDecoder defaults to BT.709, shifting motion colours until exact PNG repair settles. Convert to
  // explicit BT.709 limited-range I420 only when the browser's VP8 encoder reports a non-BT.709 matrix.
@@ -81,15 +84,15 @@ function codecRuntime() {
  };
  const codec={
   close(){resetEncoder();i420Canvas=null;i420Ctx=null;i420Buffer=null;cropCanvas=null;cropCtx=null;finish(Error('closed'));selected=null;lastTimestamp=0},
-  async probe({codec,preferSoftware}){
+  async probe({codec,preferSoftware,mac}){
    if(typeof VideoEncoder==='undefined')return false;
    const useSoftware=Boolean(preferSoftware||hardwareFailed);
-   const base=makeConfig(codec,64,64,1_111_112,useSoftware);
+   const base=makeConfig(codec,64,64,1_111_112,useSoftware,mac);
    if((await VideoEncoder.isConfigSupported(base).catch(()=>null))?.supported)return true;
-   if(!useSoftware&&(await VideoEncoder.isConfigSupported({...base,hardwareAcceleration:'prefer-software'}).catch(()=>null))?.supported)return true;
+   if(!useSoftware&&(await VideoEncoder.isConfigSupported(makeConfig(codec,64,64,1_111_112,true,mac)).catch(()=>null))?.supported)return true;
    return false;
   },
-  async encode({image,bitrate,codec,reset,crop,preferSoftware}){
+  async encode({image,bitrate,codec,reset,crop,preferSoftware,mac}){
    if(busy)throw Error('encoder busy');busy=true;
    const bytes=decodeBase64(image);
    let full,bitmap,closeBitmap=true;
@@ -125,27 +128,28 @@ function codecRuntime() {
      full=null;
     }
     const useSoftware=Boolean(preferSoftware||hardwareFailed);
-    const requestSignature=JSON.stringify([codec,bitmap.width,bitmap.height,bitrate,useSoftware]);
+    const requestSignature=JSON.stringify([codec,bitmap.width,bitmap.height,bitrate,useSoftware,Boolean(mac)]);
     let config=selected?.signature===requestSignature?selected.config:null;
     if(!config){
-     config=makeConfig(codec,bitmap.width,bitmap.height,bitrate,useSoftware);
+     config=makeConfig(codec,bitmap.width,bitmap.height,bitrate,useSoftware,mac);
      if(!(await VideoEncoder.isConfigSupported(config)).supported){
       if(useSoftware)throw Error('codec unavailable');
-      config={...config,hardwareAcceleration:'prefer-software'};
+      config=makeConfig(codec,bitmap.width,bitmap.height,bitrate,true,mac);
       if(!(await VideoEncoder.isConfigSupported(config)).supported)throw Error('codec unavailable');
      }
      selected={signature:requestSignature,config};
     }
     try{
-     return await encodeWithBt709Check(bitmap,config,reset,config.hardwareAcceleration==='prefer-hardware'?2000:5000);
+     const hwTimeoutMs=mac?8000:2000;
+     return await encodeWithBt709Check(bitmap,config,reset,config.hardwareAcceleration==='prefer-hardware'?hwTimeoutMs:5000);
     }catch(error){
      // Row 1218: if hardware acceleration (e.g. VideoToolbox on macOS) fails or stalls mid-stream,
      // switch cleanly to prefer-software with an independent keyframe instead of killing the push pump.
      if(config.hardwareAcceleration!=='prefer-hardware')throw error;
      hardwareFailed=true;selected=null;resetEncoder();
-     const swConfig=makeConfig(codec,bitmap.width,bitmap.height,bitrate,true);
+     const swConfig=makeConfig(codec,bitmap.width,bitmap.height,bitrate,true,mac);
      if(!(await VideoEncoder.isConfigSupported(swConfig).catch(()=>null))?.supported)throw error;
-     selected={signature:JSON.stringify([codec,bitmap.width,bitmap.height,bitrate,true]),config:swConfig};
+     selected={signature:JSON.stringify([codec,bitmap.width,bitmap.height,bitrate,true,Boolean(mac)]),config:swConfig};
      return {...await encodeWithBt709Check(bitmap,swConfig,true,5000),softwareFallback:true};
     }
    }finally{if(closeBitmap)bitmap?.close();full?.close();busy=false}
@@ -173,12 +177,12 @@ const install=`(() => {
  worker.onmessage=({data})=>{workerAlive=true;const p=pending;if(!p||p.id!==data.id)return;pending=null;clearTimeout(p.timer);data.error?p.reject(Error('isolated worker failed')):p.resolve(data.result)};
  globalThis.charioxDisplayCodec={
   probe(value){if(closed)return Promise.reject(Error('closed'));if(direct)return direct.probe(value);if(pending)return Promise.reject(Error('encoder busy'));return new Promise((resolve,reject)=>{const job=++id,timer=setTimeout(fail,5000);pending={id:job,op:'probe',value,timer,resolve,reject};try{worker.postMessage({id:job,op:'probe',value})}catch{fail()}})},
-  encode(value){if(closed)return Promise.reject(Error('closed'));if(direct)return direct.encode(value);if(pending)return Promise.reject(Error('encoder busy'));return new Promise((resolve,reject)=>{const job=++id,timer=setTimeout(fail,10000);pending={id:job,op:'encode',value,timer,resolve,reject};try{worker.postMessage({id:job,op:'encode',value})}catch{fail()}})},
+  encode(value){if(closed)return Promise.reject(Error('closed'));if(direct)return direct.encode(value);if(pending)return Promise.reject(Error('encoder busy'));return new Promise((resolve,reject)=>{const job=++id,timer=setTimeout(fail,value?.mac?15000:10000);pending={id:job,op:'encode',value,timer,resolve,reject};try{worker.postMessage({id:job,op:'encode',value})}catch{fail()}})},
   close(){closed=true;fail();if(direct)direct.close();else worker.terminate()}
  };
 })()`;
 export class BrowserEncoder {
- constructor(browser,targetId,fallback=new PortableEncoder(),{preferSoftware=false}={}){this.worldName='chariox-kernel-display-codec-'+randomUUID();this.browser=browser;this.targetId=targetId;this.context=null;this.contextOff=null;this.fallback=fallback;this.preferSoftware=Boolean(preferSoftware);this._hardwareFallback=false;this._acceleration=null;this._timing=null;this.fallbackOnly=false;this.consecutiveFailures=0;this.forceKey=false;this.closed=false;this.busy=false;}
+ constructor(browser,targetId,fallback=new PortableEncoder(),{preferSoftware=false,platform=process.platform}={}){this.worldName='chariox-kernel-display-codec-'+randomUUID();this.browser=browser;this.targetId=targetId;this.context=null;this.contextOff=null;this.fallback=fallback;this.preferSoftware=Boolean(preferSoftware);this.mac=platform==='darwin';this._hardwareFallback=false;this._acceleration=null;this._timing=null;this.fallbackOnly=false;this.consecutiveFailures=0;this.forceKey=false;this.closed=false;this.busy=false;}
  get nativeRevision(){return this.fallback?.nativeRevision;}
  get nativeDeliveredRevision(){return this.fallback?.nativeDeliveredRevision;}
  get nativeSession(){return this.fallback?.nativeSession;}
@@ -202,7 +206,7 @@ export class BrowserEncoder {
    const c=await this.contextFor();
    if(!c)return false;
    if(this.closed){this.probeUnanswered=true;return false;}
-   const reply=await c.connection.send('Runtime.callFunctionOn',{executionContextId:c.id,functionDeclaration:'function(value){return globalThis.charioxDisplayCodec.probe(value)}',arguments:[{value:{codec,preferSoftware:this.preferSoftware||process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE==='1'}}],awaitPromise:true,returnByValue:true},c.sessionId);
+   const reply=await c.connection.send('Runtime.callFunctionOn',{executionContextId:c.id,functionDeclaration:'function(value){return globalThis.charioxDisplayCodec.probe(value)}',arguments:[{value:{codec,preferSoftware:this.preferSoftware||process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE==='1',mac:this.mac}}],awaitPromise:true,returnByValue:true},c.sessionId);
    this.probeUnanswered=Boolean(reply.exceptionDetails)||typeof reply.result?.value!=='boolean';
    return !this.probeUnanswered&&reply.result.value;
   }catch{this.probeUnanswered=true;return false;}
@@ -267,7 +271,8 @@ export class BrowserEncoder {
    const c=await this.contextFor();
    if(this.closed)throw Error('MD-DISPLAY: browser encoder closed');
    if(!c){if(!this.fallback)throw Error('MD-DISPLAY: browser encoder unavailable');return await this.fallback.encode(image,bitrate,true,codec,regions,{crop});}
-   const reply=await c.connection.send('Runtime.callFunctionOn',{executionContextId:c.id,functionDeclaration:'function(value){return globalThis.charioxDisplayCodec.encode(value)}',arguments:[{value:{image,bitrate,codec,reset:Boolean(reset||this.forceKey),crop,preferSoftware}}],awaitPromise:true,returnByValue:true},c.sessionId);
+   const encodeTimeoutMs=this.mac&&!preferSoftware?16_000:10_000;
+   const reply=await c.connection.send('Runtime.callFunctionOn',{executionContextId:c.id,functionDeclaration:'function(value){return globalThis.charioxDisplayCodec.encode(value)}',arguments:[{value:{image,bitrate,codec,reset:Boolean(reset||this.forceKey),crop,preferSoftware,mac:this.mac}}],awaitPromise:true,returnByValue:true},c.sessionId,{timeoutMs:encodeTimeoutMs});
    const result=reply.result?.value;
    if(this.closed||reply.exceptionDetails||typeof result?.data_base64!=='string'||result.data_base64.length>4*1024*1024||typeof result.key!=='boolean')throw Error('MD-DISPLAY: browser codec failed');
    if(result.softwareFallback===true){this.preferSoftware=true;this._hardwareFallback=true;}
@@ -276,7 +281,8 @@ export class BrowserEncoder {
     this._timing?.(`webcodecs_${result.acceleration==='prefer-hardware'?'hw':'sw'}`,performance.timeOrigin+performance.now());
    }
    this.consecutiveFailures=0;this.forceKey=false;
-   return {data_base64:result.data_base64,key:result.key};
+   const data_base64=this.mac&&result.key&&result.acceleration==='prefer-hardware'?lowDelayBaselineKey(result.data_base64):result.data_base64;
+   return {data_base64,key:result.key};
   }catch(error){
    // Switching backend must start an independent frame, never reuse its delta base.
    await this.closeContext();

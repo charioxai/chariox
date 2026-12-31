@@ -570,3 +570,100 @@ test('Row 3241 C2: BrowserEncoder supports partial viewport crop placed at dstX/
  scope.charioxDisplayCodec.close();
  await f.encoder.close();
 });
+
+test('Row 3241 C4: Mac BrowserEncoder uses quality latencyMode, survives 5 s VideoToolbox cold start, and emits low-delay Baseline SPS',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const f=fixture();await f.encoder.encode('AA==',4000000);
+ const install=f.calls.find(c=>c.method==='Runtime.evaluate').params.expression;
+ const configs=[];
+ const bitmap={width:640,height:360,close(){}};
+ const scope={
+  setTimeout,clearTimeout,atob,btoa,Blob,Uint8Array,performance,
+  createImageBitmap:async()=>bitmap,
+  VideoFrame:class{close(){}},
+  VideoEncoder:class{
+   static async isConfigSupported(){return {supported:true}}
+   constructor(o){this.opts=o}
+   configure(c){this.cfg=c;configs.push(c)}
+   encode(){
+    const delay=this.cfg.hardwareAcceleration==='prefer-hardware'?5000:50;
+    setTimeout(()=>this.opts.output({type:'key',byteLength:1,copyTo(dst){dst.set([42])}},{}),delay);
+   }
+   close(){}
+  }
+ };
+ vm.runInNewContext(install,scope);
+ // Mac prefer-hardware: quality latencyMode and 8 s cold-start watchdog (must NOT trip 2 s timeout onto software).
+ const pending=scope.charioxDisplayCodec.encode({image:'AA==',bitrate:4000000,codec:'avc1.420033',reset:true,preferSoftware:false,mac:true});
+ for(let i=0;i<10;i++)await Promise.resolve();
+ t.mock.timers.tick(5000);
+ const res=await pending;
+ assert.equal(configs.length,1,'must stay on prefer-hardware across 5 s cold start');
+ assert.equal(configs[0].hardwareAcceleration,'prefer-hardware');
+ assert.equal(configs[0].latencyMode,'quality');
+ assert.equal(res.acceleration,'prefer-hardware');
+ assert.equal(res.softwareFallback,undefined);
+ // Non-Mac keeps realtime latencyMode.
+ const nonMac=scope.charioxDisplayCodec.encode({image:'AA==',bitrate:4000000,codec:'avc1.420033',reset:true,preferSoftware:true,mac:false});
+ for(let i=0;i<10;i++)await Promise.resolve();
+ t.mock.timers.tick(50);
+ await nonMac;
+ assert.equal(configs[1].latencyMode,'realtime');
+ scope.charioxDisplayCodec.close();
+ await f.encoder.close();
+ t.mock.timers.reset();
+
+ // Outer BrowserEncoder applies lowDelayBaselineKey to Mac prefer-hardware H.264 keyframes only.
+ const baseline='2742001fab40681df1173501010102';
+ const lowDelay='2742001fab40681df1173501010107844235';
+ const packet=hex=>Buffer.from('00000109f000000001'+hex+'0000000128ce3c8000000125b8','hex');
+ for(const [platform,acc,expected] of [['darwin','prefer-hardware',lowDelay],['darwin','prefer-software',baseline],['linux','prefer-hardware',baseline]]){
+  let seenMac;
+  const connection={async send(method,params){
+   if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f',loaderId:'d1'}}};
+   if(method==='Page.createIsolatedWorld')return {executionContextId:1};
+   if(method==='Runtime.callFunctionOn'&&params.awaitPromise){
+    seenMac=params.arguments?.[0]?.value?.mac;
+    return {result:{value:{data_base64:packet(baseline).toString('base64'),key:true,acceleration:acc}}};
+   }
+   return {};
+  }};
+  const enc=new BrowserEncoder({async resolvePageTarget(){return {connection,sessionId:'s'}}},'t',null,{platform});
+  try{
+   const out=await enc.encode('AA==',4000000,true,'avc1.420033');
+   assert.equal(seenMac,platform==='darwin');
+   assert.deepEqual(Buffer.from(out.data_base64,'base64'),packet(expected));
+  }finally{await enc.close();}
+ }
+
+ // Enclosing CDP Runtime.callFunctionOn deadline must exceed the 5,000 ms default so a 6.5 s macOS cold HW encode completes.
+ t.mock.timers.enable({apis:['setTimeout']});
+ try{
+  let seenTimeoutMs;
+  const connection={send(method,params,_sessionId,options){
+   if(method==='Page.getFrameTree')return Promise.resolve({frameTree:{frame:{id:'f',loaderId:'d1'}}});
+   if(method==='Page.createIsolatedWorld')return Promise.resolve({executionContextId:1});
+   if(method==='Runtime.callFunctionOn'&&params.awaitPromise){
+    seenTimeoutMs=options?.timeoutMs;
+    const deadline=options?.timeoutMs??5000;
+    return new Promise((resolve,reject)=>{
+     const timer=setTimeout(()=>reject(Error(`CDP timed out after ${deadline}ms`)),deadline);
+     setTimeout(()=>{
+      clearTimeout(timer);
+      resolve({result:{value:{data_base64:packet(baseline).toString('base64'),key:true,acceleration:'prefer-hardware'}}});
+     },6500);
+    });
+   }
+   return Promise.resolve({});
+  }};
+  const enc=new BrowserEncoder({async resolvePageTarget(){return {connection,sessionId:'s'}}},'t',null,{platform:'darwin'});
+  try{
+   const pendingEnc=enc.encode('AA==',4000000,true,'avc1.420033');
+   for(let i=0;i<10;i++)await Promise.resolve();
+   t.mock.timers.tick(6500);
+   const out=await pendingEnc;
+   assert.ok(seenTimeoutMs>=15_000,`expected Mac HW encode CDP timeout >= 15000 ms, got ${seenTimeoutMs}`);
+   assert.deepEqual(Buffer.from(out.data_base64,'base64'),packet(lowDelay));
+  }finally{await enc.close();}
+ }finally{t.mock.timers.reset();}
+});
