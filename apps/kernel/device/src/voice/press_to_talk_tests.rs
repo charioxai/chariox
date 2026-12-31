@@ -5152,3 +5152,368 @@ async fn r3150_part2_room_noise_with_periodic_bumps_ends_after_two_minutes() {
     let done = finish_manual_stop(cap, MANUAL_FINISH_TIMEOUT, |_| {}).await;
     assert_eq!(done.state, LockTalkState::NothingHeard);
 }
+
+// -----------------------------------------------------------------------------
+// Row 3205 Step 6b wired into press_to_talk.rs: streaming owner voice filter
+// -----------------------------------------------------------------------------
+
+fn step6b_tone_frames(frames: usize, rms_dbfs: f32, freq_hz: f32) -> Vec<u8> {
+    let rms = 10.0_f32.powf(rms_dbfs / 20.0);
+    let amp = (rms * std::f32::consts::SQRT_2 * 32_767.0).min(32_767.0);
+    let samples = frames * (VAD_FRAME_BYTES / 2);
+    let mut out = Vec::with_capacity(samples * 2);
+    for i in 0..samples {
+        let t = i as f32 / 16_000.0;
+        let sample = (amp * (2.0 * std::f32::consts::PI * freq_hz * t).sin())
+            .round()
+            .clamp(-32_767.0, 32_767.0) as i16;
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
+fn step6b_paced_reader(pcm: Vec<u8>, close_at_end: bool) -> DuplexStream {
+    let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        for frame in pcm.chunks(VAD_FRAME_BYTES) {
+            if writer.write_all(frame).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !close_at_end {
+            std::future::pending::<()>().await;
+        }
+    });
+    reader
+}
+
+fn step6b_zero_crossing_hz(pcm: &[u8]) -> f32 {
+    let samples: Vec<i16> = pcm
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b))
+        .collect();
+    if samples.len() < 2 {
+        return 0.0;
+    }
+    let crossings = samples
+        .windows(2)
+        .filter(|w| (w[0] < 0 && w[1] >= 0) || (w[0] >= 0 && w[1] < 0))
+        .count();
+    (crossings as f32 / 2.0) / (samples.len() as f32 / 16_000.0)
+}
+
+struct Step6bDelayedFreqCheck {
+    delay: Duration,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CallerVoiceCheck for Step6bDelayedFreqCheck {
+    fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+        let delay = self.delay;
+        let calls = Arc::clone(&self.calls);
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(delay).await;
+            let hz = step6b_zero_crossing_hz(&speech);
+            if hz > 600.0 {
+                Ok(VoiceMatch::AnotherVoice)
+            } else {
+                Ok(VoiceMatch::Fits)
+            }
+        })
+    }
+}
+
+struct Step6bFreqLabelStt;
+
+impl CallTranscriber for Step6bFreqLabelStt {
+    fn early_decode(&self) -> bool {
+        true
+    }
+
+    fn decodes_slowly(&self) -> bool {
+        false
+    }
+
+    fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+        let mut saw_owner = false;
+        let mut saw_stranger = false;
+        for frame in sound.as_chunks::<VAD_FRAME_BYTES>().0 {
+            if crate::dictation::streaming::pcm16_rms_dbfs(frame) > -40.0 {
+                if step6b_zero_crossing_hz(frame) > 600.0 {
+                    saw_stranger = true;
+                } else {
+                    saw_owner = true;
+                }
+            }
+        }
+        let text = match (saw_stranger, saw_owner) {
+            (true, true) => "stranger owner".to_owned(),
+            (true, false) => "stranger".to_owned(),
+            (false, true) => "owner words".to_owned(),
+            (false, false) => String::new(),
+        };
+        Box::pin(async move { Ok(text) })
+    }
+}
+
+/// AutoEnd (`capture_auto_end` + `finish_auto_end`): streams owner-voice checks during live
+/// speech (including after a pre-speech `PRE_ROLL` drain), drops stranger speech identically to
+/// batch `filter_pcm_for_owner`, and finishes after end of speech with only the trailing piece.
+#[tokio::test(start_paused = true)]
+async fn step6b_auto_end_streams_owner_checks_during_speech_and_drops_stranger_identically() {
+    let mut pcm = Vec::new();
+    // 2.0 s pre-speech silence (exercises PRE_ROLL drain before speech onset).
+    pcm.extend_from_slice(&step6b_tone_frames(100, -68.0, 100.0));
+    // 3.0 s stranger (900 Hz) + 700 ms pause + 3.0 s owner (220 Hz) + 700 ms pause + 3.0 s owner
+    // + 1.6 s trailing silence (AutoEnd triggers after PAUSE).
+    pcm.extend_from_slice(&step6b_tone_frames(150, -28.0, 900.0));
+    pcm.extend_from_slice(&step6b_tone_frames(35, -68.0, 100.0));
+    pcm.extend_from_slice(&step6b_tone_frames(150, -24.0, 220.0));
+    pcm.extend_from_slice(&step6b_tone_frames(35, -68.0, 100.0));
+    pcm.extend_from_slice(&step6b_tone_frames(150, -24.0, 220.0));
+    pcm.extend_from_slice(&step6b_tone_frames(80, -68.0, 100.0));
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let filter_check = Arc::new(Step6bDelayedFreqCheck {
+        delay: Duration::from_millis(250),
+        calls: Arc::clone(&calls),
+    });
+    let cap = capture_auto_end(
+        step6b_paced_reader(pcm, false),
+        Arc::new(Step6bFreqLabelStt),
+        None,
+        Some(Arc::clone(&filter_check) as Arc<dyn CallerVoiceCheck>),
+        None,
+        None,
+        |_| {},
+    )
+    .await;
+    assert!(cap.spoke(), "auto-end must detect speech");
+    assert!(
+        calls.load(Ordering::SeqCst) >= 2,
+        "earlier closed segments must already have been checked during speech, got {}",
+        calls.load(Ordering::SeqCst)
+    );
+
+    let finish_started = tokio::time::Instant::now();
+    let res = finish_auto_end(cap, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+    let finish_elapsed = finish_started.elapsed();
+    assert_eq!(res.state, LockTalkState::Heard);
+    assert_eq!(
+        res.words, "owner words",
+        "stranger segment must be dropped and owner words kept"
+    );
+    assert!(
+        finish_elapsed < Duration::from_millis(400),
+        "post-speech finish should score at most 1 tail segment (250 ms), took {finish_elapsed:?}"
+    );
+}
+
+/// ManualStop (`#5013`): pause does NOT end the sentence, Power ends it, stranger speech is
+/// dropped without losing owner words, and the 9 s continuous owner tail before Power already
+/// caches its earlier 4 s segments during live speech.
+#[tokio::test(start_paused = true)]
+async fn step6b_manual_stop_keeps_5013_rules_and_streams_final_tail_before_power() {
+    let mut pcm = Vec::new();
+    // 400 ms quiet start + 3.0 s stranger + 1.5 s pause (must NOT end ManualStop!)
+    // + 9.0 s continuous owner (4s + 4s + 1s tail) before Power ends capture.
+    pcm.extend_from_slice(&step6b_tone_frames(20, -68.0, 100.0));
+    pcm.extend_from_slice(&step6b_tone_frames(150, -28.0, 900.0));
+    pcm.extend_from_slice(&step6b_tone_frames(75, -68.0, 100.0));
+    pcm.extend_from_slice(&step6b_tone_frames(450, -24.0, 220.0));
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let filter_check = Arc::new(Step6bDelayedFreqCheck {
+        delay: Duration::from_millis(250),
+        calls: Arc::clone(&calls),
+    });
+    let ext = Arc::new(Mutex::new(Some(ListenEndReason::Power)));
+    let cap = capture_manual_stop(
+        step6b_paced_reader(pcm, true),
+        Arc::new(Step6bFreqLabelStt),
+        None,
+        Some(Arc::clone(&filter_check) as Arc<dyn CallerVoiceCheck>),
+        Some(ext),
+        |_| {},
+    )
+    .await;
+    assert_eq!(
+        cap.end_reason,
+        ListenEndReason::Power,
+        "1.5 s pause must not end ManualStop; Power must end it"
+    );
+    assert!(
+        calls.load(Ordering::SeqCst) >= 2,
+        "earlier segments of the stranger piece and 9 s owner tail must run during capture"
+    );
+
+    let finish_started = tokio::time::Instant::now();
+    let res = finish_manual_stop(cap, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+    let finish_elapsed = finish_started.elapsed();
+    assert_eq!(res.state, LockTalkState::Heard);
+    assert!(
+        !res.words.contains("stranger") && res.words.contains("owner words"),
+        "expected owner words with zero stranger leakage, got {:?}",
+        res.words
+    );
+    assert!(
+        finish_elapsed < Duration::from_millis(450),
+        "post-Power finish should score at most the final unclosed tail (250 ms), took {finish_elapsed:?}"
+    );
+}
+
+/// Missing voice print, corrupted voice print JSON on disk, and failing voice-model checks must
+/// all preserve exact `main` behaviour without dropping owner words.
+#[tokio::test(start_paused = true)]
+async fn step6b_missing_or_broken_owner_voice_print_matches_main_exactly() {
+    use crate::calls::owner_voice_fixture::{put_model, test_service};
+    use sha2::{Digest, Sha256};
+
+    struct FailingVoiceCheck;
+    impl CallerVoiceCheck for FailingVoiceCheck {
+        fn compare(&self, _speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+            Box::pin(async { Err(crate::voice::refuse("test", "broken voice model", false)) })
+        }
+    }
+
+    let tmp = crate::test_support::TestTempDir::new("step6b-broken-voiceprint");
+    put_model(tmp.path());
+    let (voice_service, _model) = test_service(tmp.path());
+    // 1. Missing voice print -> check_for_dictation_filter returns None.
+    assert!(voice_service
+        .check_for_dictation_filter("owner-1")
+        .is_none());
+
+    // 2. Corrupted voice print JSON on disk (with model present) -> returns None.
+    let prints_dir = tmp.path().join("owner-voice").join("prints");
+    std::fs::create_dir_all(&prints_dir).unwrap();
+    let print_name = format!("{:x}.json", Sha256::digest(b"owner-1"));
+    std::fs::write(prints_dir.join(print_name), b"{corrupted-not-json").unwrap();
+    assert!(
+        voice_service
+            .check_for_dictation_filter("owner-1")
+            .is_none(),
+        "corrupted voice print JSON must fall back to None"
+    );
+
+    let mut pcm = Vec::new();
+    pcm.extend_from_slice(&step6b_tone_frames(20, -68.0, 100.0));
+    pcm.extend_from_slice(&step6b_tone_frames(120, -24.0, 220.0));
+    pcm.extend_from_slice(&step6b_tone_frames(80, -68.0, 100.0));
+
+    let filters: [Option<Arc<dyn CallerVoiceCheck>>; 2] = [
+        voice_service.check_for_dictation_filter("owner-1"),
+        Some(Arc::new(FailingVoiceCheck)),
+    ];
+    for filter in filters {
+        // AutoEnd
+        let cap_auto = capture_auto_end(
+            step6b_paced_reader(pcm.clone(), false),
+            Arc::new(Step6bFreqLabelStt),
+            None,
+            filter.clone(),
+            None,
+            None,
+            |_| {},
+        )
+        .await;
+        let out_auto = finish_auto_end(cap_auto, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+        assert_eq!(out_auto.state, LockTalkState::Heard);
+        assert_eq!(out_auto.words, "owner words");
+
+        // ManualStop
+        let ext = Arc::new(Mutex::new(Some(ListenEndReason::Power)));
+        let cap_man = capture_manual_stop(
+            step6b_paced_reader(pcm.clone(), true),
+            Arc::new(Step6bFreqLabelStt),
+            None,
+            filter,
+            Some(ext),
+            |_| {},
+        )
+        .await;
+        let out_man = finish_manual_stop(cap_man, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+        assert_eq!(out_man.state, LockTalkState::Heard);
+        assert_eq!(out_man.words, "owner words");
+    }
+}
+
+/// Recorder that never closes + abandoned capture or timed-out finish must immediately cancel
+/// queued owner-voice checks so abandoned recordings never keep running checks in the background.
+#[tokio::test]
+async fn step6b_recorder_that_does_not_close_aborts_streaming_worker_on_drop_or_timeout() {
+    struct GatedCheck {
+        started: Arc<std::sync::atomic::AtomicUsize>,
+        first_started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl CallerVoiceCheck for GatedCheck {
+        fn compare(&self, _speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+            let started = Arc::clone(&self.started);
+            let first_started = Arc::clone(&self.first_started);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                if started.fetch_add(1, Ordering::SeqCst) == 0 {
+                    first_started.notify_one();
+                }
+                release.notified().await;
+                Ok(VoiceMatch::Fits)
+            })
+        }
+    }
+
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let first_started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let check = Arc::new(GatedCheck {
+        started: Arc::clone(&started),
+        first_started: Arc::clone(&first_started),
+        release: Arc::clone(&release),
+    });
+
+    // Feed 14 s of continuous audio into a duplex recorder that NEVER closes, then drop
+    // capture_manual_stop mid-flight (simulating abandoned/cancelled talk).
+    let (mut writer, reader) = tokio::io::duplex(256 * 1024);
+    let pcm = step6b_tone_frames(700, -24.0, 220.0);
+    let feeder = tokio::spawn(async move {
+        let _ = writer.write_all(&pcm).await;
+        // Keep writer open forever: recorder never closes.
+        std::future::pending::<()>().await;
+    });
+
+    let check_dyn: Arc<dyn CallerVoiceCheck> = Arc::clone(&check) as Arc<dyn CallerVoiceCheck>;
+    let capture_task = tokio::spawn(async move {
+        capture_manual_stop(
+            reader,
+            Arc::new(Step6bFreqLabelStt),
+            None,
+            Some(check_dyn),
+            None,
+            |_| {},
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), first_started.notified())
+        .await
+        .expect(
+            "streaming owner worker should start first queued segment while recorder stays open",
+        );
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+
+    // Abort capture (simulates external stop/cancel when recorder never closes), then release gate.
+    capture_task.abort();
+    let _ = capture_task.await;
+    feeder.abort();
+    release.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        1,
+        "queued streaming owner checks must never start after capture is abandoned"
+    );
+}
