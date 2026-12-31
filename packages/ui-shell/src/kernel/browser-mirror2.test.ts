@@ -1104,3 +1104,234 @@ test('row 3159: wheel scroll over a region-video canvas stays on coalesced mirro
     dom.window.close()
   }
 })
+
+test('row 3159: only kernel-verified chariox-wheel="0" canvas scrolls locally; uninspected, framed, shadow, listened, and Ctrl+wheel/pinch canvases keep main forwarding', async () => {
+  const { JSDOM } = await import('jsdom')
+  const dom = new JSDOM('<!doctype html><div id="host"></div>', { url: 'http://localhost/' })
+  const host = dom.window.document.getElementById('host') as HTMLElement
+  const sent: Array<Record<string, unknown>> = []
+  const renderer = new BrowserMirror2Renderer(host, (action, _epoch, onWritten) => {
+    sent.push({ ...(action as unknown as Record<string, unknown>) })
+    onWritten?.()
+    return Promise.resolve({})
+  })
+  const iframe = renderer.frame
+  const innerDom = new JSDOM(
+    '<!doctype html><html><body style="margin:0">' +
+    '<canvas id="deco" chariox-wheel="0"></canvas>' +
+    '<canvas id="uninspected"></canvas>' +
+    '<canvas id="map" chariox-wheel="1"></canvas>' +
+    '<div id="wrap" chariox-wheel="1"><canvas id="childCv"></canvas></div>' +
+    '<div id="slotHost"><canvas id="slottedCv"></canvas></div>' +
+    '<div id="shadowHost"></div>' +
+    '<iframe id="foreign"></iframe>' +
+    '<video id="vid"></video>' +
+    '</body></html>',
+    { url: 'http://localhost/', pretendToBeVisual: true },
+  )
+  const innerDoc = innerDom.window.document
+  const innerWin = innerDom.window
+  let scrollY = 0
+  let docScrollHeight = 4000
+  Object.defineProperty(innerWin, 'innerWidth', { value: 1000, configurable: true })
+  Object.defineProperty(innerWin, 'innerHeight', { value: 800, configurable: true })
+  Object.defineProperty(innerWin, 'scrollX', { get: () => 0, configurable: true })
+  Object.defineProperty(innerWin, 'scrollY', { get: () => scrollY, configurable: true })
+  innerWin.scrollTo = ((opts?: ScrollToOptions | number, y?: number) => {
+    const next = typeof opts === 'number' ? (y ?? scrollY) : (opts?.top ?? scrollY)
+    scrollY = Math.max(0, Math.min(Math.max(0, docScrollHeight - 800), next))
+  }) as typeof innerWin.scrollTo
+  Object.defineProperty(innerDoc, 'scrollingElement', { value: innerDoc.documentElement, configurable: true })
+  Object.defineProperty(innerDoc.documentElement, 'scrollHeight', { get: () => docScrollHeight, configurable: true })
+  Object.defineProperty(innerDoc.documentElement, 'clientHeight', { value: 800, configurable: true })
+  Object.defineProperty(innerDoc.documentElement, 'scrollWidth', { value: 1000, configurable: true })
+  Object.defineProperty(innerDoc.documentElement, 'clientWidth', { value: 1000, configurable: true })
+  Object.defineProperty(innerDoc.documentElement, 'scrollTop', { get: () => scrollY, set: (v: number) => { scrollY = v }, configurable: true })
+  Object.defineProperty(iframe, 'contentDocument', { value: innerDoc, configurable: true })
+  Object.defineProperty(iframe, 'contentWindow', { value: innerWin, configurable: true })
+  Object.defineProperty(innerWin, 'frameElement', { value: iframe, configurable: true })
+
+  const slotHost = innerDoc.getElementById('slotHost')!
+  const slottedCv = innerDoc.getElementById('slottedCv')!
+  const slotShadow = slotHost.attachShadow({ mode: 'open' })
+  const slotWrapper = innerDoc.createElement('div')
+  slotWrapper.setAttribute('chariox-wheel', '1')
+  slotWrapper.appendChild(innerDoc.createElement('slot'))
+  slotShadow.appendChild(slotWrapper)
+
+  const shadowHost = innerDoc.getElementById('shadowHost')!
+  const openShadow = shadowHost.attachShadow({ mode: 'open' })
+  const shadowCv = innerDoc.createElement('canvas')
+  openShadow.appendChild(shadowCv)
+
+  const deco = innerDoc.getElementById('deco')!
+  const uninspected = innerDoc.getElementById('uninspected')!
+  const map = innerDoc.getElementById('map')!
+  const wrap = innerDoc.getElementById('wrap')!
+  const childCv = innerDoc.getElementById('childCv')!
+  const foreign = innerDoc.getElementById('foreign')!
+  const vid = innerDoc.getElementById('vid')!
+  for (const el of [deco, uninspected, map, childCv, slottedCv, shadowCv, foreign, vid]) {
+    el.getBoundingClientRect = () => ({ left: 0, top: 0, right: 400, bottom: 300, width: 400, height: 300, x: 0, y: 0, toJSON() {} })
+  }
+
+  const r = renderer as unknown as {
+    doc: Document | null
+    documentId: string
+    sequence: number
+    pageWheel: boolean
+    dom: Map<string, Node>
+    ids: WeakMap<Node, string>
+    records: Map<string, Mirror2Record>
+    navigation: { painted: boolean }
+    wheel: { settle(): void }
+    bind(doc: Document): void
+  }
+  r.doc = innerDoc
+  r.documentId = 'doc1'
+  r.sequence = 1
+  r.navigation.painted = true
+  r.dom.set('nDeco', deco); r.ids.set(deco, 'nDeco'); r.records.set('nDeco', { id: 'nDeco', parent: 'n2', kind: 'tile', tag: 'canvas', size: [400, 300], attrs: { 'chariox-wheel': '0' } })
+  r.dom.set('nUninspected', uninspected); r.ids.set(uninspected, 'nUninspected'); r.records.set('nUninspected', { id: 'nUninspected', parent: 'n2', kind: 'tile', tag: 'canvas', size: [400, 300] })
+  r.dom.set('nMap', map); r.ids.set(map, 'nMap'); r.records.set('nMap', { id: 'nMap', parent: 'n2', kind: 'tile', tag: 'canvas', size: [400, 300], attrs: { 'chariox-wheel': '1' } })
+  r.dom.set('nWrap', wrap); r.ids.set(wrap, 'nWrap'); r.records.set('nWrap', { id: 'nWrap', parent: 'n2', kind: 'element', tag: 'div', attrs: { 'chariox-wheel': '1' } })
+  r.dom.set('nChildCv', childCv); r.ids.set(childCv, 'nChildCv'); r.records.set('nChildCv', { id: 'nChildCv', parent: 'nWrap', kind: 'tile', tag: 'canvas', size: [400, 300] })
+  r.dom.set('nSlotHost', slotHost); r.ids.set(slotHost, 'nSlotHost'); r.records.set('nSlotHost', { id: 'nSlotHost', parent: 'n2', kind: 'element', tag: 'div' })
+  r.dom.set('nSlotted', slottedCv); r.ids.set(slottedCv, 'nSlotted'); r.records.set('nSlotted', { id: 'nSlotted', parent: 'nSlotHost', kind: 'tile', tag: 'canvas', size: [400, 300] })
+  r.dom.set('nShadowCv', shadowCv); r.ids.set(shadowCv, 'nShadowCv'); r.records.set('nShadowCv', { id: 'nShadowCv', parent: 'nShadow', kind: 'tile', tag: 'canvas', size: [400, 300] })
+  r.dom.set('nForeign', foreign); r.ids.set(foreign, 'nForeign'); r.records.set('nForeign', { id: 'nForeign', parent: 'n2', kind: 'tile', tag: 'iframe', size: [400, 300] })
+  r.dom.set('nVid', vid); r.ids.set(vid, 'nVid'); r.records.set('nVid', { id: 'nVid', parent: 'n2', kind: 'tile', tag: 'video', size: [400, 300] })
+  r.bind(innerDoc)
+
+  const dispatchWheel = (targetEl: Element, init: { deltaX?: number; deltaY?: number; deltaMode?: number; ctrlKey?: boolean; shiftKey?: boolean }, path?: EventTarget[]) => {
+    const ev = new innerWin.Event('wheel', { bubbles: true, cancelable: true, composed: true }) as WheelEvent
+    Object.defineProperties(ev, {
+      deltaX: { value: init.deltaX ?? 0 }, deltaY: { value: init.deltaY ?? 0 }, deltaMode: { value: init.deltaMode ?? 0 },
+      clientX: { value: 50 }, clientY: { value: 60 },
+      ctrlKey: { value: Boolean(init.ctrlKey) }, shiftKey: { value: Boolean(init.shiftKey) }, buttons: { value: 0 },
+    })
+    const chain = path ?? (() => {
+      const out: EventTarget[] = []
+      for (let n: Node | null = targetEl; n; n = n.parentNode) out.push(n)
+      out.push(innerWin)
+      return out
+    })()
+    ev.composedPath = () => chain
+    targetEl.dispatchEvent(ev)
+    return ev
+  }
+  const origRaf = globalThis.requestAnimationFrame, origCaf = globalThis.cancelAnimationFrame
+  let rafId = 0
+  globalThis.requestAnimationFrame = (() => ++rafId) as typeof requestAnimationFrame
+  globalThis.cancelAnimationFrame = (() => {}) as typeof cancelAnimationFrame
+  try {
+    // 1) Kernel-verified decorative <canvas chariox-wheel="0"> scrolls the page locally (no kernel 'scroll' RPC).
+    const evDeco = dispatchWheel(deco, { deltaY: 120 })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    assert.equal(evDeco.defaultPrevented, true)
+    assert.ok(scrollY > 0, `verified decorative canvas must scroll page locally, got scrollY=${scrollY}`)
+    assert.equal(sent.filter(a => a.kind === 'scroll').length, 0, 'verified decorative canvas must not forward kernel scroll')
+    r.wheel.settle()
+
+    // 2) Uninspected / newly-opened / open-shadow-root <canvas> (no chariox-wheel="0") forwards immediately like main.
+    const yBeforeUninspected = scrollY
+    sent.length = 0
+    const evUninspected = dispatchWheel(uninspected, { deltaY: 120 })
+    const evShadow = dispatchWheel(shadowCv, { deltaY: -120 }, [shadowCv, openShadow, shadowHost, innerDoc.body, innerDoc.documentElement, innerDoc, innerWin])
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(evUninspected.defaultPrevented, true)
+    assert.equal(evShadow.defaultPrevented, true)
+    assert.equal(scrollY, yBeforeUninspected, 'uninspected and shadow-root canvases must not scroll locally')
+    assert.deepEqual(sent.filter(a => a.kind === 'scroll').map(a => [a.node_id, a.delta_y]), [['nUninspected', 120], ['nShadowCv', -120]])
+
+    // 3) Interactive <canvas chariox-wheel="1"> forwards every wheel step, preserves c#1195 sub-pixel & deltaMode and c#1216 Shift+Wheel.
+    sent.length = 0
+    for (let i = 0; i < 20; i++) assert.equal(dispatchWheel(map, { deltaY: 0.5 }).defaultPrevented, true)
+    for (let i = 0; i < 10; i++) dispatchWheel(map, { deltaY: 1.5 })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(scrollY, yBeforeUninspected, 'listened canvas must not move page')
+    assert.equal(sent.filter(a => a.kind === 'scroll' && a.node_id === 'nMap').reduce((s, a) => s + Number(a.delta_y ?? 0), 0), 25, 'c#1195 sub-pixel accumulation')
+
+    sent.length = 0
+    dispatchWheel(map, { deltaY: 3, deltaMode: 1 })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    assert.equal(sent.filter(a => a.kind === 'scroll' && a.node_id === 'nMap')[0]?.delta_y, 48, 'c#1195 deltaMode=1 (lines)')
+
+    sent.length = 0
+    dispatchWheel(map, { deltaY: 1, deltaMode: 2 })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    assert.equal(sent.filter(a => a.kind === 'scroll' && a.node_id === 'nMap')[0]?.delta_y, 800, 'c#1195 deltaMode=2 (pages)')
+
+    sent.length = 0
+    dispatchWheel(map, { shiftKey: true, deltaY: 120 })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    assert.deepEqual(sent.filter(a => a.kind === 'scroll').map(a => [a.node_id, a.delta_x, a.delta_y]), [['nMap', 120, 0]], 'c#1216 Shift+Wheel vertical -> horizontal')
+
+    // 4) Listener on parent, shadow slot wrapper, or document (pageWheel=true) forwards even over a canvas.
+    sent.length = 0
+    dispatchWheel(childCv, { deltaY: 120 })
+    dispatchWheel(slottedCv, { deltaY: -120 }, [slottedCv, slotWrapper, slotShadow, slotHost, innerDoc.body, innerDoc.documentElement, innerDoc, innerWin])
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(scrollY, yBeforeUninspected)
+    assert.deepEqual(sent.filter(a => a.kind === 'scroll').map(a => [a.node_id, a.delta_y]), [['nChildCv', 120], ['nSlotted', -120]])
+
+    sent.length = 0
+    r.pageWheel = true
+    dispatchWheel(deco, { deltaY: 120 })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    assert.equal(scrollY, yBeforeUninspected, 'pageWheel=true forwards decorative canvas without local scroll')
+    assert.equal(sent.filter(a => a.kind === 'scroll' && a.node_id === 'nDeco').length, 1)
+
+    // 5) Late listener added (kernel removes chariox-wheel="0" or sets "1") switches canvas immediately back to forwarding.
+    r.pageWheel = false
+    sent.length = 0
+    deco.removeAttribute('chariox-wheel')
+    dispatchWheel(deco, { deltaY: 120 })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    assert.equal(scrollY, yBeforeUninspected)
+    assert.equal(sent.filter(a => a.kind === 'scroll' && a.node_id === 'nDeco').length, 1)
+    deco.setAttribute('chariox-wheel', '0')
+
+    // 6) Foreign iframe tile always forwards.
+    sent.length = 0
+    const evForeign = dispatchWheel(foreign, { deltaY: 120 })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    assert.equal(evForeign.defaultPrevented, true)
+    assert.equal(sent.filter(a => a.kind === 'scroll' && a.node_id === 'nForeign').length, 1)
+
+    // 7) Ctrl+wheel / trackpad pinch over ANY canvas (listened, uninspected, or decorative) matches main:
+    //    defaultPrevented=true (viewer browser never zooms the Chariox UI) and forwards to kernel.
+    sent.length = 0
+    assert.equal(dispatchWheel(map, { ctrlKey: true, deltaY: -120 }).defaultPrevented, true, 'Ctrl+wheel on listened canvas must prevent viewer-page zoom')
+    assert.equal(dispatchWheel(uninspected, { ctrlKey: true, deltaY: -120 }).defaultPrevented, true, 'Ctrl+wheel on uninspected canvas must prevent viewer-page zoom')
+    assert.equal(dispatchWheel(deco, { ctrlKey: true, deltaY: -120 }).defaultPrevented, true, 'Ctrl+wheel on decorative canvas must match main and prevent viewer-page zoom')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.deepEqual(
+      sent.filter(a => a.kind === 'scroll').map(a => [a.node_id, a.delta_y]),
+      [['nMap', -120], ['nUninspected', -120], ['nDeco', -120]],
+      'Ctrl+wheel / pinch over canvas forwards to kernel as on main',
+    )
+
+    // c#1207: inline <video> scrolls locally on scrollable page; both <video> and chariox-wheel="0" <canvas> forward when page cannot scroll.
+    sent.length = 0
+    dispatchWheel(vid, { deltaY: 120 })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    assert.ok(scrollY > yBeforeUninspected, 'c#1207 inline video still scrolls locally')
+    assert.equal(sent.filter(a => a.kind === 'scroll').length, 0)
+    r.wheel.settle()
+
+    docScrollHeight = 800
+    scrollY = 0
+    sent.length = 0
+    dispatchWheel(vid, { deltaY: 120 })
+    dispatchWheel(deco, { deltaY: 120 })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    assert.deepEqual(sent.filter(a => a.kind === 'scroll').map(a => a.node_id), ['nVid', 'nDeco'], 'unscrollable page still forwards both video and decorative canvas via taken===page')
+  } finally {
+    renderer.close()
+    globalThis.requestAnimationFrame = origRaf
+    globalThis.cancelAnimationFrame = origCaf
+    innerDom.window.close()
+    dom.window.close()
+  }
+})

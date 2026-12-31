@@ -2731,10 +2731,16 @@ export class BrowserMirror2Renderer {
         this.enqueue({ kind: 'scroll', node_id: targetHit.id, ...offset(targetHit.el, wheel), ...delta })
       }
       const hitRecord = hit ? this.records.get(hit.id) : undefined
-      // Native <video> and <audio> tiles never scroll internally: unless the page owns the wheel (`pageWheel`),
-      // wheeling over them scrolls the enclosing mirrored document locally instead of stalling on tile/region round trips.
-      // Interactive opaque tiles (canvas, foreign iframes) take the wheel themselves (c#1207, c#1195, c#1216).
-      let forward = hitRecord?.kind === 'tile' && !(!hitRecord.ns && (hitRecord.tag === 'video' || hitRecord.tag === 'audio'))
+      // Native <video> and <audio> tiles never scroll internally; an HTML <canvas> tile scrolls the
+      // enclosing mirrored document locally ONLY when the kernel inspected it and explicitly marked
+      // `chariox-wheel="0"` (no wheel/mousewheel listener on it, any ancestor, document, or window)
+      // and Ctrl is not held (keeping Ctrl+wheel / pinch forwarded as on main so the viewer's own
+      // browser never zooms the Chariox UI).
+      // Any uninspected, newly-added, framed, shadow-root, or listened <canvas>, foreign iframe,
+      // and closed host still forwards the wheel as on main (c#1207, c#1195, c#1216).
+      const localCanvas = hitRecord?.kind === 'tile' && !hitRecord.ns && hitRecord.tag === 'canvas'
+        && !wheel.ctrlKey && hit?.el.getAttribute('chariox-wheel') === '0'
+      let forward = hitRecord?.kind === 'tile' && !(!hitRecord.ns && (hitRecord.tag === 'video' || hitRecord.tag === 'audio')) && !localCanvas
       // Y3-C1a + Row 1106: the page's own script takes the wheel on the whole document (`pageWheel`) or on a
       // kernel-marked subtree (`chariox-wheel="1"`, including interactive `<canvas>` tiles): as in Chrome, the
       // wheel reaches the kernel's page instead of scrolling the mirror copy locally.

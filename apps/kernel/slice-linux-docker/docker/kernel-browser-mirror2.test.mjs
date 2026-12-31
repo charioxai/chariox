@@ -4810,6 +4810,162 @@ test('row 1106: mirror2 detects subtree non-passive wheel listeners, emits chari
   }
 });
 
+test('row 3159: pageWheelTargets marks only verified un-listened light-DOM canvases with chariox-wheel="0", blocks passive ancestor/document/window/cap/slotted cases, and refreshes mid-scroll', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const pageSize = () => ({ width: 1280, height: 800 });
+  const fakeDoc = { nodeType: 9, documentElement: { nodeType: 1, localName: 'html' }, body: { nodeType: 1, localName: 'body' } };
+  const fakeWrap = { nodeType: 1, localName: 'div', namespaceURI: 'http://www.w3.org/1999/xhtml', id: 'n5' };
+  const fakeCanvasDeco = { nodeType: 1, localName: 'canvas', namespaceURI: 'http://www.w3.org/1999/xhtml', id: 'n6' };
+  const fakeCanvasUnderWrap = { nodeType: 1, localName: 'canvas', namespaceURI: 'http://www.w3.org/1999/xhtml', id: 'n8' };
+  const byBackend = new Map([
+    [201, fakeWrap],
+    [202, fakeCanvasDeco],
+    [203, fakeDoc.body],
+    [204, fakeCanvasUnderWrap],
+  ]);
+  let globalListeners = [];
+  let docListeners = [];
+  let wakeCount = 0;
+  const unheardFromObserver = listenedIds => {
+    const heard = new Set(listenedIds);
+    const out = [];
+    if (!heard.has('n6')) out.push('n6');
+    if (!heard.has('n8') && !heard.has('n5')) out.push('n8');
+    return out;
+  };
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Runtime.evaluate') {
+        if (params.expression === 'globalThis') return { result: { objectId: 'obj-global' } };
+        if (params.expression === 'document') return { result: { objectId: 'obj-doc' } };
+        if (params.expression.includes('.wake()')) { wakeCount++; return { result: { value: true } }; }
+        const m = params.expression.match(/unheardCanvases\?\.\((\[.*\])\)/);
+        if (m) return { result: { value: unheardFromObserver(JSON.parse(m[1])) } };
+        return { result: { value: true } };
+      }
+      if (method === 'DOMDebugger.getEventListeners') {
+        if (params.objectId === 'obj-global') return { listeners: globalListeners };
+        return { listeners: params.depth === -1 ? docListeners : [] };
+      }
+      if (method === 'DOM.resolveNode') return { object: { objectId: `node-${params.backendNodeId}` } };
+      if (method === 'Runtime.callFunctionOn') {
+        const bid = Number(String(params.objectId).replace('node-', ''));
+        const target = byBackend.get(bid);
+        const obs = { idOfNode() { return this?.id ?? null; } };
+        const fn = new Function('document', 'obs', `return (${params.functionDeclaration}).call(this);`);
+        return { result: { value: fn.call(target, fakeDoc, obs) } };
+      }
+      return {};
+    },
+  };
+  const service = new MirrorService({
+    generation: 1,
+    protection: { unknown: false, targets: [], values: [] },
+    pageSize,
+    scales: new Map(),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D']]), sessionsByTarget: new Map([['T', 's1']]) },
+  });
+  const stream = service.v2.stream({ id: 'm3159', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60000, policy: { unknown: false, targets: [], values: [] }, releaseRender: async () => {}, initialDocument: 'D', density: 1 });
+  const world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } };
+  stream.world = world;
+  try {
+    // 1) Initial reset before any askWheel answer leaves canvases unmarked (forwards like main until inspected).
+    const nodes = [
+      { id: 'n1', parent: null, kind: 'document' },
+      { id: 'n5', parent: 'n1', kind: 'element', tag: 'div', attrs: {} },
+      { id: 'n6', parent: 'n1', kind: 'tile', tag: 'canvas', size: [300, 150], attrs: {} },
+      { id: 'n8', parent: 'n5', kind: 'tile', tag: 'canvas', size: [300, 150], attrs: {} },
+    ];
+    service.v2.applyWheelAttrs(stream, true, nodes, []);
+    assert.equal(nodes.find(n => n.id === 'n6').attrs['chariox-wheel'], undefined);
+    assert.equal(nodes.find(n => n.id === 'n8').attrs['chariox-wheel'], undefined);
+
+    // 2) Passive listener on parent <div> excludes descendant canvas n8 from chariox-wheel="0",
+    //    while leaving <div> unmarked (so ordinary non-canvas siblings keep local scroll) and marking unrelated n6="0".
+    docListeners = [{ type: 'wheel', passive: true, backendNodeId: 201 }];
+    await service.v2.askWheel(stream, world);
+    assert.equal(stream.pageWheel, false);
+    assert.deepEqual([...(stream.wheelNodes ?? [])], []);
+    assert.deepEqual([...(stream.noWheelCanvases ?? [])], ['n6']);
+    assert.deepEqual(service.v2.applyWheelAttrs(stream, false, null, []), [
+      { op: 'attr', id: 'n6', name: 'chariox-wheel', value: '0' },
+    ]);
+
+    // 3) Listener added WHILE SCROLLING (movedAt fresh): askWheelBackground is NOT deferred indefinitely
+    //    while a chariox-wheel="0" canvas is live; it detects the new listener, removes "0" (or sets "1"), and wakes the stream.
+    docListeners = [
+      { type: 'wheel', passive: true, backendNodeId: 201 },
+      { type: 'wheel', passive: false, backendNodeId: 202 },
+    ];
+    stream.movedAt = Date.now();
+    stream.wheelAt = Date.now() - 400;
+    wakeCount = 0;
+    service.v2.askWheelBackground(stream, world);
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(wakeCount, 1, 'mid-scroll listener change on a chariox-wheel="0" canvas must wake stream');
+    assert.deepEqual(service.v2.applyWheelAttrs(stream, false, null, []), [
+      { op: 'attr', id: 'n6', name: 'chariox-wheel', value: '1' },
+    ]);
+
+    // 4) Passive listener on window or document/body disables chariox-wheel="0" on all canvases without enabling pageWheel.
+    docListeners = [];
+    globalListeners = [{ type: 'wheel', passive: true }];
+    stream.movedAt = 0;
+    stream.wheelAt = 0;
+    await service.v2.askWheel(stream, world);
+    assert.equal(stream.pageWheel, false, 'passive window listener must not force pageWheel');
+    assert.deepEqual([...(stream.noWheelCanvases ?? [])], [], 'passive window listener must prevent chariox-wheel="0" on all canvases');
+    assert.deepEqual(service.v2.applyWheelAttrs(stream, false, null, []), [
+      { op: 'attr', id: 'n6', name: 'chariox-wheel', value: null },
+    ]);
+
+    globalListeners = [];
+    docListeners = [{ type: 'wheel', passive: true, backendNodeId: 203 }];
+    stream.wheelAt = 0;
+    await service.v2.askWheel(stream, world);
+    assert.equal(stream.pageWheel, false, 'passive body listener must not force pageWheel');
+    assert.deepEqual([...(stream.noWheelCanvases ?? [])], [], 'passive body listener must prevent chariox-wheel="0" on all canvases');
+
+    // 5) Exceeding MAX_WHEEL_TARGETS (65 passive listeners) conservatively refuses chariox-wheel="0" on all canvases.
+    docListeners = Array.from({ length: 65 }, (_, i) => ({ type: 'wheel', passive: true, backendNodeId: 500 + i }));
+    stream.wheelAt = 0;
+    await service.v2.askWheel(stream, world);
+    assert.deepEqual([...(stream.noWheelCanvases ?? [])], [], 'capped listener list must never grant chariox-wheel="0"');
+
+    // 6) Newly added canvas tile starts unmarked until the next askWheel explicitly inspects it,
+    //    AND marks itself in uninspectedCanvases so even a continued/mid-scroll canvas (e.g. viewport_first
+    //    offscreen continuation or IntersectionObserver lazy-mount) is inspected promptly without waiting for scroll to pause.
+    docListeners = [];
+    stream.wheelAt = 0;
+    await service.v2.askWheel(stream, world);
+    assert.deepEqual(service.v2.applyWheelAttrs(stream, false, null, []), [
+      { op: 'attr', id: 'n6', name: 'chariox-wheel', value: '0' },
+      { op: 'attr', id: 'n8', name: 'chariox-wheel', value: '0' },
+    ]);
+    const newCanvas = { id: 'n99', parent: 'n1', kind: 'tile', tag: 'canvas', size: [200, 100], attrs: {} };
+    service.v2.applyWheelAttrs(stream, false, null, [{ op: 'children', id: 'n1', continued: true, children: ['n5', 'n6', 'n99'], nodes: [newCanvas] }]);
+    assert.equal(newCanvas.attrs['chariox-wheel'], undefined, 'newly inserted canvas must start unmarked until inspected');
+    assert.equal(stream.uninspectedCanvases?.has('n99'), true, 'newly inserted canvas must be queued for immediate inspection');
+
+    // Even when no canvas currently holds chariox-wheel="0" (so hasNoWheelCanvases is false) and the page is
+    // actively scrolling (movedAt fresh), an uninspected newly-revealed canvas is inspected without waiting for QUIET_MS.
+    stream.sentWheelAttrs = new Map();
+    stream.noWheelCanvases = new Set();
+    stream.movedAt = Date.now();
+    stream.wheelAt = Date.now() - 400;
+    wakeCount = 0;
+    service.v2.askWheelBackground(stream, world);
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(stream.uninspectedCanvases?.has('n99'), false, 'completed background inspection must clear uninspectedCanvases');
+    assert.equal(wakeCount, 1, 'uninspected continuation/lazy canvas must be inspected mid-scroll and wake stream');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
+
 test('row 1449: pageWheelTargets short-circuits before document depth:-1 walk when globalThis has active wheel listener, and defers mid-scroll/input polls', async () => {
   const { MirrorService } = await import('./kernel-browser-mirror.mjs');
   let globalListeners = [{ type: 'wheel', passive: false }];
@@ -10271,6 +10427,84 @@ test('row 3159: point({ wheel: true }) stays within viewport when an overflow:hi
     // Non-wheel click on the same offscreen canvas still refuses with offscreen_node:
     wrapTop = 900; canvasYOff = 0;
     assert.throws(() => obs.point({ node_id: canvasId, x: 600, y: 200 }), /offscreen node/);
+  } finally {
+    obs?.dispose?.();
+  }
+});
+
+test('row 3159: observer unheardCanvases excludes listened canvases, canvases under listened ancestors, slotted canvases, and shadow-root canvases', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const mkStyle = () => ({
+    display: 'block', visibility: 'visible', opacity: '1', position: 'static',
+    overflowX: 'visible', overflowY: 'visible', transform: 'none', perspective: 'none',
+    filter: 'none', backdropFilter: 'none', rotate: 'none', scale: 'none', translate: 'none',
+    contain: 'none', willChange: 'auto', contentVisibility: 'visible', clipPath: 'none',
+    mixBlendMode: 'normal', isolation: 'auto', maskImage: 'none', webkitMaskImage: 'none',
+    zIndex: 'auto',
+  });
+  const rect = () => ({ x: 0, y: 0, left: 0, top: 0, right: 300, bottom: 150, width: 300, height: 150 });
+  const makeNode = (tag, extra = {}) => ({
+    nodeType: 1, localName: tag, tagName: tag.toUpperCase(), namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [], isConnected: true, assignedSlot: null,
+    clientLeft: 0, clientTop: 0, clientWidth: 300, clientHeight: 150, offsetWidth: 300, offsetHeight: 150,
+    getBoundingClientRect: rect, getClientRects: () => [rect()],
+    matches: () => false, hasAttribute: () => false, getAttribute: () => null,
+    _style: mkStyle(), ...extra,
+  });
+  const docEl = makeNode('html');
+  const body = makeNode('body');
+  const wrap = makeNode('div');
+  const deco = makeNode('canvas');
+  const underWrap = makeNode('canvas');
+  const slotted = makeNode('canvas', { assignedSlot: { nodeType: 1, localName: 'slot' } });
+  const slottedParent = makeNode('div', { assignedSlot: { nodeType: 1, localName: 'slot' } });
+  const underSlottedParent = makeNode('canvas');
+  const lightCanvases = [deco, underWrap, slotted, underSlottedParent];
+  const doc = {
+    nodeType: 9, documentElement: docEl, body, childNodes: [docEl], visibilityState: 'visible',
+    readyState: 'complete', styleSheets: [], adoptedStyleSheets: [], fonts: { status: 'loaded', size: 0, addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    querySelectorAll: () => [], getElementsByTagName: tag => tag === 'canvas' ? lightCanvases : [], getElementsByTagNameNS: () => [], getSelection: () => null, addEventListener() {}, removeEventListener() {},
+  };
+  const win = {
+    document: doc, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0, devicePixelRatio: 1,
+    getComputedStyle: el => el._style ?? mkStyle(),
+    addEventListener() {}, removeEventListener() {},
+    MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    CSSStyleSheet: class {},
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_NODE: 9, DOCUMENT_FRAGMENT_NODE: 11 },
+    Element: class {}, HTMLIFrameElement: class {}, HTMLCanvasElement: class {}, HTMLVideoElement: class {},
+    HTMLInputElement: class {}, HTMLTextAreaElement: class {}, HTMLSelectElement: class {}, HTMLOptionElement: class {},
+    ShadowRoot: class {},
+    performance: { now: () => 0, getEntriesByType: () => [] },
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    AbortController, URL, TextEncoder, Map, Set, WeakMap, WeakSet, Promise, RegExp, Math, JSON, Object, Array, Number, String, Boolean, Error,
+    requestAnimationFrame: () => 0, cancelAnimationFrame: () => {},
+  };
+  win.window = win; win.top = win; win.parent = win; win.globalThis = win;
+  doc.defaultView = win;
+  const link = (parent, kids) => {
+    parent.childNodes = kids;
+    for (const k of kids) { k.parentNode = parent; k.parentElement = parent.nodeType === 1 ? parent : null; k.ownerDocument = doc; }
+  };
+  link(doc, [docEl]);
+  link(docEl, [body]);
+  link(body, [deco, wrap, slotted, slottedParent]);
+  link(wrap, [underWrap]);
+  link(slottedParent, [underSlottedParent]);
+  runInNewContext('document.defaultView = window; ' + mirror2ObserverExpression('s-r3159-u'), win);
+  const obs = win.__charioxMirror2.get('s-r3159-u');
+  try {
+    obs.snapshot([]);
+    const decoId = obs.idOfNode.call(deco);
+    const wrapId = obs.idOfNode.call(wrap);
+    const underWrapId = obs.idOfNode.call(underWrap);
+    assert.ok(decoId && wrapId && underWrapId);
+    assert.deepEqual([...obs.unheardCanvases([])], [decoId, underWrapId], 'slotted canvas and canvas under slotted ancestor are excluded');
+    assert.deepEqual([...obs.unheardCanvases([wrapId])], [decoId], 'canvas under a listened ancestor is excluded');
+    assert.deepEqual([...obs.unheardCanvases([decoId, underWrapId])], [], 'directly listened canvases are excluded');
   } finally {
     obs?.dispose?.();
   }

@@ -145,37 +145,59 @@ const FONT_REFRESH_MS = 1000;
 const WHEEL_REFRESH_MS = 1000;
 // Adding or removing a listener changes no DOM: an unchanged page is asked again this often (also while the viewer waits).
 const WHEEL_RECHECK_MS = 2000;
+// While a verified `chariox-wheel="0"` decorative canvas is live and the page is scrolling or mutating,
+// recheck listeners off the critical path this often so a wheel listener added mid-scroll removes `"0"` promptly.
+const WHEEL_CANVAS_SCROLL_RECHECK_MS = 250;
 // Row 1106: cap subtree wheel listener targets resolved per document so a pathological page with hundreds of listeners stays bounded.
 const MAX_WHEEL_TARGETS = 64;
-const isActiveWheelListener = listener => (listener.type === 'wheel' || listener.type === 'mousewheel') && !listener.passive;
+const isWheelListener = listener => listener.type === 'wheel' || listener.type === 'mousewheel';
+const isActiveWheelListener = listener => isWheelListener(listener) && !listener.passive;
 const sameIdSet = (a, b) => a.size === b.size && [...a].every(id => b.has(id));
-// Y3-C1a + Row 1106: detect non-passive wheel/mousewheel listeners across the main world's global and document tree.
-// Listeners on window, document, html or body set `page: true` (full-page smooth-scroll / wheel hijack). Listeners on
-// deeper elements (e.g. embedded maps, editors, custom scrollbars) are resolved to observer node ids in `nodes` so the
-// viewer forwards wheel only over those subtrees while keeping local 60fps scroll on the rest of the page.
+// Y3-C1a + Row 1106 + Row 3159: detect wheel/mousewheel listeners across the main world's global and document tree.
+// Non-passive listeners on window, document, html or body set `page: true` (full-page smooth-scroll / wheel hijack).
+// Non-passive listeners on deeper elements (e.g. embedded maps, editors, custom scrollbars) are resolved to observer
+// node ids in `nodes` (`chariox-wheel="1"`). Main-document light-DOM HTML `<canvas>` tiles proven to have zero
+// wheel/mousewheel listeners (passive OR non-passive) on themselves, any ancestor, document, or window — and no
+// shadow-slot ancestor, unresolved listener, or listener cap overflow — are returned in `noWheelCanvases`
+// (`chariox-wheel="0"`). Any other `<canvas>` stays unmarked and keeps main's kernel-forwarding behavior.
 async function pageWheelTargets(world) {
   const send = (method, params) => world.connection.send(method, params, world.sessionId, { timeoutMs: world.patience?.() });
   const objectGroup = `chariox-mirror-wheel:${randomUUID()}`; // a second question may start before the first has its answer
   try {
-    // Check globalThis first so pages with window-level wheel listeners (e.g. Lenis/smooth-scroll
+    // Check globalThis first so pages with non-passive window-level wheel listeners (e.g. Lenis/smooth-scroll
     // on dropbox.com) short-circuit before running the expensive depth:-1 full-DOM walk.
     const global = await send('Runtime.evaluate', { expression: 'globalThis', objectGroup, silent: true });
     const globalList = await send('DOMDebugger.getEventListeners', { objectId: global.result.objectId });
-    if (globalList.listeners.some(isActiveWheelListener)) return { page: true, nodes: new Set() };
+    if (globalList.listeners.some(isActiveWheelListener)) return { page: true, nodes: new Set(), noWheelCanvases: new Set() };
+    const hasPassiveGlobalWheel = globalList.listeners.some(isWheelListener);
     const doc = await send('Runtime.evaluate', { expression: 'document', objectGroup, silent: true });
     const docList = await send('DOMDebugger.getEventListeners', { objectId: doc.result.objectId, depth: -1 });
     let page = false;
-    const backendIds = [];
-    const seen = new Set();
+    let canMarkNoWheel = !hasPassiveGlobalWheel;
+    const activeIds = [];
+    const passiveIds = [];
+    const seenActive = new Set();
+    const seenPassive = new Set();
     for (const listener of docList.listeners) {
-      if (!isActiveWheelListener(listener)) continue;
-      if (!Number.isSafeInteger(listener.backendNodeId) || listener.backendNodeId <= 0) { page = true; break; }
-      if (seen.has(listener.backendNodeId)) continue;
-      seen.add(listener.backendNodeId);
-      if (backendIds.length < MAX_WHEEL_TARGETS) backendIds.push(listener.backendNodeId);
+      if (!isWheelListener(listener)) continue;
+      if (!listener.passive) {
+        if (!Number.isSafeInteger(listener.backendNodeId) || listener.backendNodeId <= 0) { page = true; canMarkNoWheel = false; break; }
+        if (seenActive.has(listener.backendNodeId)) continue;
+        seenActive.add(listener.backendNodeId);
+        if (activeIds.length < MAX_WHEEL_TARGETS) activeIds.push(listener.backendNodeId);
+        else canMarkNoWheel = false;
+      } else {
+        if (!Number.isSafeInteger(listener.backendNodeId) || listener.backendNodeId <= 0) { canMarkNoWheel = false; continue; }
+        if (seenPassive.has(listener.backendNodeId)) continue;
+        seenPassive.add(listener.backendNodeId);
+        if (passiveIds.length < MAX_WHEEL_TARGETS) passiveIds.push(listener.backendNodeId);
+        else canMarkNoWheel = false;
+      }
     }
-    if (page || !backendIds.length) return { page, nodes: new Set() };
+    if (page) return { page: true, nodes: new Set(), noWheelCanvases: new Set() };
+    const passiveOnlyIds = passiveIds.filter(id => !seenActive.has(id));
     const nodes = new Set();
+    const anyWheelNodes = new Set();
     const resolveOne = async backendNodeId => {
       const { object } = await send('DOM.resolveNode', { backendNodeId, ...(world.contextId !== undefined ? { executionContextId: world.contextId } : {}), objectGroup });
       if (!object?.objectId) return null;
@@ -186,12 +208,32 @@ async function pageWheelTargets(world) {
       });
       return reply?.exceptionDetails ? null : reply?.result?.value ?? null;
     };
-    const resolved = await Promise.all(backendIds.map(id => resolveOne(id).catch(() => null)));
-    for (const id of resolved) {
-      if (id === 'page') return { page: true, nodes: new Set() };
-      if (typeof id === 'string' && id) nodes.add(id);
+    const [activeResolved, passiveResolved] = await Promise.all([
+      Promise.all(activeIds.map(id => resolveOne(id).catch(() => null))),
+      canMarkNoWheel ? Promise.all(passiveOnlyIds.map(id => resolveOne(id).catch(() => null))) : Promise.resolve([]),
+    ]);
+    for (const id of activeResolved) {
+      if (id === 'page') return { page: true, nodes: new Set(), noWheelCanvases: new Set() };
+      if (typeof id === 'string' && id) { nodes.add(id); anyWheelNodes.add(id); }
+      else canMarkNoWheel = false;
     }
-    return { page: false, nodes };
+    if (canMarkNoWheel) {
+      for (const id of passiveResolved) {
+        if (id === 'page' || typeof id !== 'string' || !id) { canMarkNoWheel = false; break; }
+        anyWheelNodes.add(id);
+      }
+    }
+    const noWheelCanvases = new Set();
+    if (canMarkNoWheel) {
+      const reply = await send('Runtime.evaluate', {
+        expression: `${world.ref}?.unheardCanvases?.(${JSON.stringify([...anyWheelNodes])}) ?? []`,
+        ...worldContext(world),
+        returnByValue: true,
+      }).catch(() => null);
+      const ids = !reply?.exceptionDetails && Array.isArray(reply?.result?.value) ? reply.result.value : [];
+      for (const id of ids) if (typeof id === 'string' && id) noWheelCanvases.add(id);
+    }
+    return { page: false, nodes, noWheelCanvases };
   } finally { send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {}); }
 }
 const MOVED = Symbol('document moved');
@@ -1191,7 +1233,7 @@ export class Mirror2 {
   }
   stream(stream) {
     this.host.timing?.(`mirror2_subscribe ${this.service.streams.size}`, timestamp());
-    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, fallback: null, frames: new Map(), frameSlots: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
+    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, fallback: null, frames: new Map(), frameSlots: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), noWheelCanvases: new Set(), sentWheelAttrs: new Map(), wheelEligible: new Set(), wheelCanvasTiles: new Set(), uninspectedCanvases: new Set() });
     return stream;
   }
   // Closed shadow roots (owner decision: opaque regions): inspect only hosts
@@ -1647,7 +1689,7 @@ export class Mirror2 {
       // Observer copy numbers start at a random value in each document.
       stream.snapshotCopy = undefined;
       stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
-      stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
+      stream.pageWheel = false; stream.wheelNodes = new Set(); stream.noWheelCanvases = new Set(); stream.sentWheelAttrs = new Map(); stream.wheelEligible = new Set(); stream.wheelCanvasTiles = new Set(); stream.uninspectedCanvases = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
       stream.pushedDeltas = this.pushedSince(world, stream, tab.document_id); stream.leavingNeedsResync = false; stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); stream.lastFocused = null; stream.hoverScrollEpoch = 0; stream.lastPointer = null;
@@ -2152,6 +2194,7 @@ export class Mirror2 {
     if (!fallback) {
       const wheelOps = this.applyWheelAttrs(stream, reset, reset ? packet.nodes : null, packet.ops);
       if (wheelOps.length) packet.ops = [...(packet.ops ?? []), ...wheelOps];
+      if (!leavingSource && stream.uninspectedCanvases?.size > 0) this.askWheelBackground(stream, world);
     }
     this.regions.record(stream, packet);
     if (!reset && attrChangedIds.length) this.regions?.noteAttrNodes?.(stream, attrChangedIds, sequence);
@@ -2224,80 +2267,140 @@ export class Mirror2 {
     const compressed = Buffer.concat(deflate.chunks); deflate.chunks = [];
     return { wire: 2, sequence: packet.sequence, ...(packet.reset ? { reset: true } : {}), encoding: 'deflate', packet_bytes: text.length, packet_base64: compressed.toString('base64'), ...(resources ? { resources } : {}), ...(tiles ? { tiles } : {}) };
   }
+  hasNoWheelCanvases(stream) {
+    for (const value of (stream.sentWheelAttrs ?? new Map()).values()) if (value === '0') return true;
+    return false;
+  }
+  hasUninspectedCanvases(stream) {
+    return (stream.uninspectedCanvases?.size ?? 0) > 0;
+  }
   // Defer DOMDebugger.getEventListeners refreshes while the viewer is actively interacting or
   // scrolling: Chromium walks listeners on the renderer main thread, which stalls scroll rAF loops.
+  // When a verified `chariox-wheel="0"` decorative canvas is live or a newly-revealed canvas has not
+  // yet been inspected (e.g. viewport_first continuation or lazy-mount), still allow bounded
+  // off-critical-path rechecks during scrolling.
   wheelRefreshDeferred(stream) {
     const now = Date.now();
-    return this.recentInput(stream)
-      || now - (stream.movedAt ?? 0) < QUIET_MS
+    if (this.recentInput(stream)) return true;
+    if (this.hasNoWheelCanvases(stream) || this.hasUninspectedCanvases(stream)) return false;
+    return now - (stream.movedAt ?? 0) < QUIET_MS
       || now - (stream.scrollInputAt ?? 0) < QUIET_MS;
+  }
+  wheelDue(stream) {
+    const now = Date.now();
+    if (this.wheelRefreshDeferred(stream)) return false;
+    const since = now - (stream.wheelAt ?? 0);
+    if (this.hasUninspectedCanvases(stream)) return since >= WHEEL_CANVAS_SCROLL_RECHECK_MS;
+    if (this.hasNoWheelCanvases(stream)) {
+      const scrolling = now - (stream.movedAt ?? 0) < QUIET_MS || now - (stream.scrollInputAt ?? 0) < QUIET_MS;
+      if (scrolling || stream.wheelDirty) return since >= WHEEL_CANVAS_SCROLL_RECHECK_MS;
+      return since >= WHEEL_RECHECK_MS;
+    }
+    return (stream.wheelDirty && since >= WHEEL_REFRESH_MS) || since >= WHEEL_RECHECK_MS;
   }
   // The viewer's own scroll position coming back is not news to that viewer.
   // Y3-C1a: whether the page takes the wheel is asked on a snapshot, after the page's script changed its DOM (a library sets
   // itself up) at most once a second, and otherwise every WHEEL_RECHECK_MS (a listener added or removed by a timer).
   async askWheel(stream, world) {
-    const since = Date.now() - (stream.wheelAt ?? 0);
-    if (this.wheelRefreshDeferred(stream) || !(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return;
+    if (!this.wheelDue(stream)) return;
     stream.wheelAt = Date.now(); stream.wheelDirty = false;
+    const inspected = new Set(stream.wheelCanvasTiles ?? []);
     // A busy renderer that does not answer keeps the last answer.
     const next = await pageWheelTargets(world).catch(() => null);
-    if (next) { stream.pageWheel = next.page; stream.wheelNodes = next.nodes; }
+    if (next) {
+      stream.pageWheel = next.page; stream.wheelNodes = next.nodes; stream.noWheelCanvases = next.noWheelCanvases;
+      if (stream.uninspectedCanvases) for (const id of inspected) stream.uninspectedCanvases.delete(id);
+    }
   }
   // Off the critical path, so DOMDebugger.getEventListeners stalls neither clicks and keys nor a first copy.
   // A new copy (`reset`) numbers its nodes again: the last answer's nodes no longer hold.
   askWheelBackground(stream, world, reset = false) {
-    const since = Date.now() - (stream.wheelAt ?? 0);
-    if (reset) stream.wheelNodes = new Set();
-    else if (stream.wheelPending || this.wheelRefreshDeferred(stream) || !(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return;
+    if (reset) { stream.wheelNodes = new Set(); stream.noWheelCanvases = new Set(); stream.uninspectedCanvases = new Set(); }
+    else if (stream.wheelPending || !this.wheelDue(stream)) return;
     stream.wheelAt = Date.now(); stream.wheelDirty = false;
     const prevPage = stream.pageWheel === true;
     const prevNodes = stream.wheelNodes ?? new Set();
+    const prevNoWheel = stream.noWheelCanvases ?? new Set();
+    const inspected = new Set(stream.wheelCanvasTiles ?? []);
     const asked = stream.wheelPending = pageWheelTargets(world).then(next => {
       if (stream.world !== world || stream.wheelPending !== asked) return;
       stream.pageWheel = next.page;
       stream.wheelNodes = next.nodes;
-      if (next.page !== prevPage || !sameIdSet(next.nodes, prevNodes)) this.evaluate(world, `${world.ref}.wake()`).catch(() => {});
+      stream.noWheelCanvases = next.noWheelCanvases;
+      if (stream.uninspectedCanvases) for (const id of inspected) stream.uninspectedCanvases.delete(id);
+      if (next.page !== prevPage || !sameIdSet(next.nodes, prevNodes) || !sameIdSet(next.noWheelCanvases, prevNoWheel)) {
+        this.evaluate(world, `${world.ref}.wake()`).catch(() => {});
+      }
     }, () => {}).finally(() => { if (stream.wheelPending === asked) stream.wheelPending = null; });
   }
-  wheelNodeOpsDue(stream) {
+  desiredWheelAttrs(stream) {
+    const desired = new Map();
+    if (stream.pageWheel === true) return desired;
+    const canvasTiles = stream.wheelCanvasTiles ?? new Set();
     const eligible = stream.wheelEligible ?? new Set();
-    const sent = stream.sentWheelNodes ?? new Set();
-    const desired = stream.pageWheel === true ? null : stream.wheelNodes;
-    if (desired) for (const id of desired) if (eligible.has(id) && !sent.has(id)) return true;
-    for (const id of sent) if (!desired?.has(id)) return true;
+    for (const id of stream.noWheelCanvases ?? []) if (canvasTiles.has(id)) desired.set(id, '0');
+    for (const id of stream.wheelNodes ?? []) if (eligible.has(id)) desired.set(id, '1');
+    return desired;
+  }
+  wheelNodeOpsDue(stream) {
+    const sent = stream.sentWheelAttrs ?? new Map();
+    const desired = this.desiredWheelAttrs(stream);
+    for (const [id, value] of desired) if (sent.get(id) !== value) return true;
+    for (const id of sent.keys()) if (!desired.has(id)) return true;
     return false;
   }
   // Only `element` and `tile` records allow `chariox-wheel` (masks only accept `class`/`id` in client validation).
   applyWheelAttrs(stream, reset, nodes, ops) {
     const eligible = reset ? (stream.wheelEligible = new Set()) : (stream.wheelEligible ??= new Set());
-    const sent = reset ? (stream.sentWheelNodes = new Set()) : (stream.sentWheelNodes ??= new Set());
-    const desired = stream.pageWheel === true ? new Set() : (stream.wheelNodes ?? new Set());
+    const canvasTiles = reset ? (stream.wheelCanvasTiles = new Set()) : (stream.wheelCanvasTiles ??= new Set());
+    const uninspected = reset ? (stream.uninspectedCanvases = new Set()) : (stream.uninspectedCanvases ??= new Set());
+    const sent = reset ? (stream.sentWheelAttrs = new Map()) : (stream.sentWheelAttrs ??= new Map());
     const trackRecords = records => {
       if (!records) return;
       for (const record of records) {
         if (record.kind === 'element' || record.kind === 'tile') {
           eligible.add(record.id);
-          if (desired.has(record.id)) {
-            record.attrs = { ...record.attrs, 'chariox-wheel': '1' };
-            sent.add(record.id);
+          if (record.kind === 'tile' && !record.ns && record.tag === 'canvas' && !slotOf(record.id)) {
+            const isNew = !canvasTiles.has(record.id);
+            canvasTiles.add(record.id);
+            if (isNew && !stream.noWheelCanvases?.has(record.id) && !stream.wheelNodes?.has(record.id)) uninspected.add(record.id);
+          } else {
+            canvasTiles.delete(record.id);
+            uninspected.delete(record.id);
           }
         } else {
           eligible.delete(record.id);
+          canvasTiles.delete(record.id);
+          uninspected.delete(record.id);
           sent.delete(record.id);
         }
       }
     };
     if (reset) trackRecords(nodes);
     if (ops) for (const op of ops) if (op.op === 'children') trackRecords(op.nodes);
-    if (reset) return [];
+    const desired = this.desiredWheelAttrs(stream);
+    const stampRecords = records => {
+      if (!records) return;
+      for (const record of records) {
+        const value = desired.get(record.id);
+        if (value !== undefined) {
+          record.attrs = { ...record.attrs, 'chariox-wheel': value };
+          sent.set(record.id, value);
+        } else {
+          sent.delete(record.id);
+        }
+      }
+    };
+    if (reset) { stampRecords(nodes); return []; }
+    if (ops) for (const op of ops) if (op.op === 'children') stampRecords(op.nodes);
     const delta = [];
-    for (const id of desired) {
-      if (eligible.has(id) && !sent.has(id)) {
-        delta.push({ op: 'attr', id, name: 'chariox-wheel', value: '1' });
-        sent.add(id);
+    for (const [id, value] of desired) {
+      if (sent.get(id) !== value) {
+        delta.push({ op: 'attr', id, name: 'chariox-wheel', value });
+        sent.set(id, value);
       }
     }
-    for (const id of [...sent]) {
+    for (const id of [...sent.keys()]) {
       if (!desired.has(id)) {
         sent.delete(id);
         if (eligible.has(id)) delta.push({ op: 'attr', id, name: 'chariox-wheel', value: null });
