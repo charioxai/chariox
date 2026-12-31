@@ -500,6 +500,11 @@ test("Voice error rule collapse, phone settings copy without redundant reopen hi
   )
   assert.match(
     settingsWindowStyles,
+    /\.settings-window :is\(\[data-addresses-load-error\], \[data-agent-texts-error\]\)\.status-row\s*\{\s*padding-inline:\s*0;\s*\}/,
+    "Addresses and Send texts cold-error status rows align flush left under their heading at desktop width",
+  )
+  assert.match(
+    settingsWindowStyles,
     /\.terminal-os \.setting-pending-slot\s*\{[^}]*display:\s*inline-grid;[^}]*justify-items:\s*end;/,
     "Pending switch slot places Loading… right-aligned in the switch slot instead of floating left of an invisible switch",
   )
