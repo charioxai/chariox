@@ -75,8 +75,9 @@ export const NewWorkflowCanvas = memo(function NewWorkflowCanvas({ kernels, crea
     return () => host.removeEventListener("workflow-command", onCommand)
   })
   return <section ref={canvasRef} className="workspace-surface workspace-workflow new-workflow-surface" aria-label="Empty workflow canvas" data-new-workflow-canvas>
+    <p className="new-workflow-empty" data-new-workflow-empty>Choose a Room to start a workflow.</p>
     <ActionControl action="workflow.choose_room"><SettingButton className="prompt-setting-machine" data-new-workflow-room aria-label="Room: choose where this workflow lives" aria-haspopup="menu" aria-expanded={menu !== null} aria-busy={creating || undefined} disabled={creating} onClick={event => setMenu(menu ? null : event.currentTarget)}>
-      <Icon name="room" /><span>Room</span>
+      <Icon name="room" /><span>Choose Room</span>
     </SettingButton></ActionControl>
     {menu ? <OptionChooser anchor={menu} label="Choose Room" choices={[...rooms, { value: newRoomChoice, label: "New Room…" }]} selected="" onClose={() => setMenu(null)} onChoose={choose} /> : null}
   </section>
