@@ -370,29 +370,31 @@ pub fn remove_unreadable_provider_account_credential(
 ) -> Result<Option<UnreadableSignInRemoval>, DaemonError> {
     let credential_id = provider_account_credential_id(owner_user_id, provider, profile_id);
     let registry = crate::credential::CharioxCredentialRegistry::user()?;
-    let Some(aside) = registry.set_aside_unreadable(&credential_id)? else {
+    if registry.unreadable(&credential_id)?.is_none() {
         return Ok(None);
-    };
+    }
     let mut removal = UnreadableSignInRemoval {
-        aside: Some(aside),
+        aside: None,
         token: None,
         credential_id,
     };
     let id = removal.credential_id.as_str();
-    if registry.other_handle_using_vault_key(id, id)?.is_some()
-        || !crate::managed_context::target_vault::target_vault_exists(config)?
+    // The token goes before the file: when the kernel ends in between, the next pass still finds
+    // the damaged entry and finishes, and no token stays behind that nobody can see.
+    if registry.other_handle_using_vault_key(id, id)?.is_none()
+        && crate::managed_context::target_vault::target_vault_exists(config)?
     {
-        return Ok(Some(removal));
+        let service = crate::secret::RuntimeSecretService::with_vault_config(
+            Vec::new(),
+            &config.user_config.credential_vault,
+        )?;
+        if let Some(token) = service.vault_secret_for_dictation(id)? {
+            let (service, _) = removal.token.insert((service, token));
+            service.delete_vault_secret(&removal.credential_id)?;
+        }
     }
-    let service = crate::secret::RuntimeSecretService::with_vault_config(
-        Vec::new(),
-        &config.user_config.credential_vault,
-    )?;
-    if let Some(token) = service.vault_secret_for_dictation(id)? {
-        let (service, _) = removal.token.insert((service, token));
-        service.delete_vault_secret(&removal.credential_id)?;
-    }
-    Ok(Some(removal))
+    removal.aside = registry.set_aside_unreadable(&removal.credential_id)?;
+    Ok(removal.aside.is_some().then_some(removal))
 }
 
 /// Removes the account's Vault credential and its record, as an undone transfer leaves none.

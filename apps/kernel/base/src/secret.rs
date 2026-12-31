@@ -1298,8 +1298,10 @@ impl RuntimeSecretService {
     /// Reads an optional Vault-held OAuth client registration payload
     /// (`oauth-client-<provider_id>`). Never touches the process cache or env.
     ///
-    /// Checks the direct Vault key first. When absent, falls back to a registered
-    /// Vault-backed credential whose id or trimmed description matches `key` (for
+    /// Checks the registered credential of that id first when it keeps its value in a place of its
+    /// own, as one that replaced an unreadable entry does: what lies under the plain name is then
+    /// the old value. Checks the direct Vault key next. When absent, falls back to a registered
+    /// Vault-backed credential whose trimmed description matches `key` (for
     /// example, an entry created via `Vault -> New secret`, which receives a
     /// generated `owner-...` id and stores the user-given name in `description`).
     /// Multiple matches within the winning tier are refused instead of guessing.
@@ -1309,8 +1311,22 @@ impl RuntimeSecretService {
     ) -> Result<Option<Zeroizing<String>>, DaemonError> {
         validate_vault_key(key)?;
         let service = self.vault_service_name()?;
-        if let Some(value) = self.vault_store.find_secret(service, key)? {
-            return Ok(Some(Zeroizing::new(value)));
+        let own_place = self
+            .credentials
+            .iter()
+            .find_map(|credential| match &credential.source {
+                UserCredentialSourceConfig::Vault { key: entry_key }
+                    if credential.id == key && entry_key != key =>
+                {
+                    Some(entry_key.as_str())
+                }
+                _ => None,
+            });
+        for place in own_place.into_iter().chain([key]) {
+            validate_vault_key(place)?;
+            if let Some(value) = self.vault_store.find_secret(service, place)? {
+                return Ok(Some(Zeroizing::new(value)));
+            }
         }
         let Some(matched_key) = self.resolve_oauth_client_vault_key(key)? else {
             return Ok(None);

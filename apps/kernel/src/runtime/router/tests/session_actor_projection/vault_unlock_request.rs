@@ -1334,6 +1334,68 @@ async fn an_unreadable_vault_entry_can_be_deleted_and_replaced_by_its_id() {
     reveals("the-new-one").await;
 }
 
+/// Row 3274: an App asks for its client by a fixed name. Once the owner has replaced the entry of
+/// that name, the App gets the new value and not the old one, which stays in the Vault beside it.
+#[tokio::test]
+async fn an_app_gets_the_value_that_replaced_an_unreadable_entry() {
+    crate::test_support::isolated_env_test!();
+    use crate::local::OwnerVaultRequest as Request;
+    const NAME: &str = "oauth-client-google";
+    let fixture = Fixture::locked();
+    fixture.unlock(PASSPHRASE).await.unwrap();
+    let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.user_config.credential_vault.backend = CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = fixture.vault.display().to_string();
+    let service = || {
+        crate::secret::RuntimeSecretService::with_vault_config(
+            crate::credential::load_user_credentials().unwrap(),
+            &config.user_config.credential_vault,
+        )
+        .unwrap()
+    };
+    let client = || {
+        service()
+            .vault_secret_for_oauth_client(NAME)
+            .unwrap()
+            .unwrap()
+            .to_string()
+    };
+    // As an agent saves it under a name: the entry, its value and its name are all the same word.
+    let credential = crate::config::UserCredentialConfig {
+        id: NAME.into(),
+        description: Some(NAME.into()),
+        source: crate::config::UserCredentialSourceConfig::Vault { key: NAME.into() },
+        allowed_hosts: Vec::new(),
+        allowed_uses: Vec::new(),
+        injection: crate::config::UserCredentialInjectionConfig::Provider,
+        metadata: None,
+    };
+    service()
+        .upsert_vault_backed_credential_with_secret(&registry, credential, "old-client", true)
+        .unwrap();
+    assert_eq!(client(), "old-client");
+
+    std::fs::write(registry.path_for(NAME).unwrap(), "id: cut").unwrap();
+    fixture
+        .send(LocalDaemonRequest::OwnerVault(Request::ReplaceUnreadable {
+            id: NAME.into(),
+            name: NAME.into(),
+            kind: "Password".into(),
+            use_binding: crate::config::VaultUseBinding {
+                target: crate::config::VaultUseTarget::Site {
+                    origin: "https://accounts.google.com".into(),
+                },
+                extra_targets: Vec::new(),
+                value_kind: Default::default(),
+            },
+            value: Some(VaultPassphrase::new("new-client")),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(client(), "new-client");
+}
+
 /// Row 3274: three entries share one value and one of them cannot be read. Replacing the value of a
 /// readable one would replace the value of that entry too, so it is refused and nothing changes.
 #[tokio::test]

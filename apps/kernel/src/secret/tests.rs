@@ -1710,7 +1710,7 @@ fn oauth_client_lookup_finds_vault_new_secret_by_description_and_parses_google_j
 }
 
 #[test]
-fn oauth_client_lookup_prefers_direct_key_then_id_then_exact_then_case_insensitive_description() {
+fn oauth_client_lookup_prefers_id_then_direct_key_then_exact_then_case_insensitive_description() {
     let vault_entry = |id: &str, desc: Option<&str>, key: &str| UserCredentialConfig {
         id: id.to_string(),
         description: desc.map(str::to_string),
@@ -1804,18 +1804,25 @@ fn oauth_client_lookup_prefers_direct_key_then_id_then_exact_then_case_insensiti
         Some("secret-by-id")
     );
 
-    // Direct raw Vault key beats everything else.
+    // Direct raw Vault key beats every description, but not the entry of that id with a key of its
+    // own: that entry replaced one that could not be read, and the direct key holds its old value.
     vault
         .set_secret("oauth-test", "oauth-client-google", "secret-direct")
         .unwrap();
-    assert_eq!(
-        id_service
-            .vault_secret_for_oauth_client("oauth-client-google")
-            .unwrap()
-            .as_deref()
-            .map(String::as_str),
-        Some("secret-direct")
-    );
+    for (service, expected) in [
+        (&ci_service, "secret-direct"),
+        (&exact_service, "secret-direct"),
+        (&id_service, "secret-by-id"),
+    ] {
+        assert_eq!(
+            service
+                .vault_secret_for_oauth_client("oauth-client-google")
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some(expected)
+        );
+    }
 }
 
 #[test]
