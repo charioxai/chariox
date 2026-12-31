@@ -14,6 +14,7 @@ import {
 } from "@chariox/terminal-domain/environment"
 
 import { ActionControl } from "./action-control.js"
+import { outlineKernelIsConnected } from "./data/machine-tree-connectivity.js"
 import { AddFileRow, AddSecretRow, EnvironmentEmpty, EnvironmentRow, EnvironmentSection, ProposalRow, useSavedText, type EditedText } from "./environment-parts.js"
 import { environmentStyles } from "./environment-styles.js"
 import { LoadingMark } from "./loading-mark.js"
@@ -51,6 +52,7 @@ export const EnvironmentWindow = memo(function EnvironmentWindow({ navigator, mo
   const connected = useMemo(() => environmentKernels(kernels, projectId), [kernels, projectId])
   const machines = kernels.filter(kernel => models.has(kernel.id))
   const machine = machines.find(kernel => kernel.id === selected?.id)
+  const projectOnSelected = Boolean(selected?.projects.some(project => project.id === projectId))
   // Text typed in a field stays until its machine's record holds it, whichever machine the window shows meanwhile.
   const localDrafts = useState<ReadonlyMap<string, EditedText>>(new Map())
   const [typed, setTyped] = drafts ?? localDrafts
@@ -78,7 +80,7 @@ export const EnvironmentWindow = memo(function EnvironmentWindow({ navigator, mo
     envelope.detail = { machine: target.name, kernelId: target.id }
   })
   return <div ref={root} className="vault-design env-design" data-environment-window {...cachedViewMarks("environment", loaded)} aria-label={title}>
-    {machine && model ? <EnvironmentPage key={machine.id} hostRef={root} navigator={navigator} typed={typed} setTyped={setTyped} machine={machine} machines={machines} model={model} vaults={vaults} peers={peers} preferred={kernelId} projectId={projectId} projectName={projectName} /> : selected ? <div className="placeholder-view" data-environment-absent><strong>{`${projectName} is not on this machine`}</strong></div> : <LoadingMark />}
+    {machine && model ? <EnvironmentPage key={machine.id} hostRef={root} navigator={navigator} typed={typed} setTyped={setTyped} machine={machine} machines={machines} model={model} vaults={vaults} peers={peers} preferred={kernelId} projectId={projectId} projectName={projectName} /> : selected && !projectOnSelected ? <div className="placeholder-view" data-environment-absent><strong>{`${projectName} is not on this machine`}</strong></div> : <LoadingMark />}
   </div>
 })
 
@@ -124,9 +126,10 @@ const EnvironmentPage = memo(function EnvironmentPage({ hostRef, navigator, type
   const updating = transfer?.state === "running" || startPending("transfer")
   const running = environment?.setupState.state === "running" || operation?.state === "running" || startPending("operation")
   const stoppable = transfer?.state === "running" || draft?.state === "running" || operation?.state === "running" || environment?.setupState.state === "running"
-  const sourceOf = (entry: EnvironmentEntryRef) => updating || machine.connectivity.state !== "connected" ? null : importSourceFor(peers, machine.id, entry, preferred)
+  const connected = outlineKernelIsConnected(machine)
+  const sourceOf = (entry: EnvironmentEntryRef) => updating || !connected ? null : importSourceFor(peers, machine.id, entry, preferred)
   const updateCandidate = updateSource(peers, machine.id, preferred)
-  const updateFrom = updating || machine.connectivity.state !== "connected" ? null : updateCandidate
+  const updateFrom = updating || !connected ? null : updateCandidate
   const [sourceName, setSourceName] = useState<string | null>(null)
   const importFrom = (source: KernelId, entries?: readonly EnvironmentEntryRef[]) => {
     setSourceName(machines.find(candidate => candidate.id === source)?.name ?? null)
@@ -144,11 +147,10 @@ const EnvironmentPage = memo(function EnvironmentPage({ hostRef, navigator, type
   const startCheck = () => void model.checkWithAgent().then(settle("check"))
   const checkAction = drafting
     ? <span className="env-state">Checking with agent</span>
-    : <>{draft?.kind === "check" && draft.state === "failed" ? <span className="env-state" role="status">Check not completed</span> : null}<ActionControl action="environment.operation"><button type="button" className="button-secondary button-compact" disabled={environment === null || machine.connectivity.state !== "connected"} onClick={startCheck}>Check if up to date with agent</button></ActionControl></>
+    : <>{draft?.kind === "check" && draft.state === "failed" ? <span className="env-state" role="status">Check not completed</span> : null}<ActionControl action="environment.operation"><button type="button" className="button-secondary button-compact" disabled={environment === null || !connected} onClick={startCheck}>Check if up to date with agent</button></ActionControl></>
   const draftNoteText = draftNote ?? (draft?.state === "failed" ? draft.reason : null)
   const output = useRef<HTMLPreElement>(null)
   useEffect(() => { if (output.current) output.current.scrollTop = output.current.scrollHeight }, [operation?.outputTail])
-  const connected = machine.connectivity.state === "connected"
   const ready = environment !== null && connected
   // The kernel keeps the project-wide choice and finds the project from one of its Rooms; a project without a Room has no jobs to place.
   const projectRoom = machine.projects.find(project => project.id === projectId)?.rooms[0]?.room.id
@@ -290,9 +292,11 @@ const EnvironmentPage = memo(function EnvironmentPage({ hostRef, navigator, type
     }
   })
 
+  if (environment === null) return <><LoadingMark />{vaultPopup}</>
+
   return <>
     {noEnvironmentAnywhere ? <EnvironmentEmpty disabled={!ready || drafting && !stoppable} project={projectName} drafting={drafting} note={draftNoteText} draft={startDraft} stop={() => void model.stop().then(settle("stop"))} /> : <section className="vault-credentials-page" aria-label="Environment">
-      <MachineToolbar connected={machine.connectivity.state === "connected"} stateText={updatingText(transfer, sourceName) ?? importFailureText(transfer) ?? (environment ? setupStateText(environment.setupState, Date.now()) : "")} running={running} updating={updating || (drafting && !noEnvironmentAnywhere)} stoppable={stoppable} updatable={machines.length > 1 ? updateFrom !== null : null} update={() => updateFrom && importFrom(updateFrom)} runnable={ready && !updating && (setup.value.trim() !== "")} run={() => void model.runSetup({ script: setup.value, variables: variables.value }).then(settle("run"))} stop={() => void model.stop().then(settle("stop"))} />
+      <MachineToolbar connected={connected} stateText={updatingText(transfer, sourceName) ?? importFailureText(transfer) ?? (environment ? setupStateText(environment.setupState, Date.now()) : "")} running={running} updating={updating || (drafting && !noEnvironmentAnywhere)} stoppable={stoppable} updatable={machines.length > 1 ? updateFrom !== null : null} update={() => updateFrom && importFrom(updateFrom)} runnable={ready && !updating && (setup.value.trim() !== "")} run={() => void model.runSetup({ script: setup.value, variables: variables.value }).then(settle("run"))} stop={() => void model.stop().then(settle("stop"))} />
       <EnvironmentSection label="Setup" action={checkAction}>
         <textarea className="env-script" aria-label="Setup script" rows={3} spellCheck={false} disabled={environment === null} {...setup} />
         {environment?.proposals.some(proposal => proposal.field === "setup") ? <div className="env-rows env-proposals" role="list" aria-label="Proposed setup">{proposalRows("setup")}</div> : null}

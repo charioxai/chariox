@@ -125,6 +125,10 @@ pub struct CredentialHandleMetadataView {
     pub created_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at_ms: Option<u64>,
+    /// Row 2989: true when this site browser entry also holds an encrypted username.
+    /// Never contains the username itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_username: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,6 +280,9 @@ pub struct VaultCredentialUpsertResult {
     pub vault_key: String,
     pub stored: bool,
     pub metadata_path: PathBuf,
+    /// True when the normalized, persisted entry is a `SiteLogin` (holds an encrypted username + password).
+    #[serde(default)]
+    pub has_username: bool,
 }
 
 impl RuntimeSecretService {
@@ -974,7 +981,76 @@ impl RuntimeSecretService {
     ) -> Result<String, DaemonError> {
         let credential =
             self.validate_browser_secret_input_for_target_url(credential_id, target_url)?;
+        if credential
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.use_binding.as_ref())
+            .is_some_and(|binding| binding.value_kind == crate::config::VaultValueKind::SiteLogin)
+        {
+            let login = self.resolve_site_login(credential)?;
+            return Ok(login.password().to_owned());
+        }
         self.resolve_input_secret(credential)
+    }
+
+    /// Row 2989: validates that `credential_id` is a browser `SiteLogin` entry bound to `target_url`.
+    /// Entries without a saved username refuse cleanly before Vault unlock and never fall back to the password.
+    pub fn validate_browser_username_input_for_target_url(
+        &self,
+        credential_id: &str,
+        target_url: &str,
+    ) -> Result<&UserCredentialConfig, DaemonError> {
+        let credential =
+            self.validate_browser_secret_input_for_target_url(credential_id, target_url)?;
+        if !matches!(credential.injection, UserCredentialInjectionConfig::Browser) {
+            return Err(secret_error(
+                "credential_policy",
+                "This Vault entry does not have a saved username.".into(),
+            ));
+        }
+        let is_site_login = credential
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.use_binding.as_ref())
+            .is_some_and(|binding| binding.value_kind == crate::config::VaultValueKind::SiteLogin);
+        if !is_site_login {
+            return Err(secret_error(
+                "credential_policy",
+                "This Vault entry does not have a saved username.".into(),
+            ));
+        }
+        Ok(credential)
+    }
+
+    /// Row 2989: resolves a `SiteLogin` pair bound to `target_url` so callers can detect when
+    /// username equals password and protect the filled value before browser insertion.
+    pub fn browser_site_login_for_target_url(
+        &self,
+        credential_id: &str,
+        target_url: &str,
+    ) -> Result<crate::config::SiteLogin, DaemonError> {
+        let credential =
+            self.validate_browser_username_input_for_target_url(credential_id, target_url)?;
+        self.resolve_site_login(credential)
+    }
+
+    /// Row 2989: resolves only the encrypted username for a `SiteLogin` entry bound to `target_url`.
+    /// Entries without a saved username refuse cleanly and never fall back to the password.
+    pub fn browser_username_input_for_target_url(
+        &self,
+        credential_id: &str,
+        target_url: &str,
+    ) -> Result<String, DaemonError> {
+        let login = self.browser_site_login_for_target_url(credential_id, target_url)?;
+        Ok(login.username().to_owned())
+    }
+
+    fn resolve_site_login(
+        &self,
+        credential: &UserCredentialConfig,
+    ) -> Result<crate::config::SiteLogin, DaemonError> {
+        let raw = Zeroizing::new(self.resolve_source(credential)?);
+        crate::config::SiteLogin::parse(&raw)
     }
 
     pub fn validate_terminal_secret_input(
@@ -1385,14 +1461,10 @@ impl RuntimeSecretService {
     pub fn upsert_vault_backed_credential_with_secret(
         &self,
         registry: &CharioxCredentialRegistry,
-        credential: UserCredentialConfig,
+        mut credential: UserCredentialConfig,
         secret: &str,
         overwrite: bool,
     ) -> Result<VaultCredentialUpsertResult, DaemonError> {
-        let (credential, secret) = normalize_vault_credential_input(credential, secret)?;
-        let secret = secret.as_str();
-        crate::credential::validate_credential_registration(&credential)?;
-        registry.validate_upsert(&credential)?;
         let vault_key = match &credential.source {
             UserCredentialSourceConfig::Vault { key } => key.trim().to_string(),
             UserCredentialSourceConfig::Env { .. } | UserCredentialSourceConfig::File { .. } => {
@@ -1403,7 +1475,8 @@ impl RuntimeSecretService {
             }
         };
         validate_vault_key(&vault_key)?;
-        if !overwrite && registry.get(&credential.id)?.is_some() {
+        let existing_entry = registry.get(&credential.id)?;
+        if !overwrite && existing_entry.is_some() {
             return Err(secret_error(
                 "credential_vault_upsert",
                 format!(
@@ -1419,6 +1492,61 @@ impl RuntimeSecretService {
             .find_secret(service, &vault_key)?
             .map(Zeroizing::new);
 
+        // Row 2989: when a password-only update arrives for an existing same-site SiteLogin
+        // entry, preserve the saved encrypted username and replace only the password.
+        let preserved_login = if let Some(prev) = existing_entry.as_ref() {
+            let prev_binding = prev.metadata.as_ref().and_then(|m| m.use_binding.as_ref());
+            let next_binding = credential
+                .metadata
+                .as_ref()
+                .and_then(|m| m.use_binding.as_ref());
+            let same_site_password_only = matches!(
+                (prev_binding, next_binding),
+                (Some(pb), Some(nb))
+                    if pb.value_kind == crate::config::VaultValueKind::SiteLogin
+                        && nb.value_kind == crate::config::VaultValueKind::Secret
+                        && pb.target == nb.target
+                        && pb.extra_targets.is_empty()
+                        && nb.extra_targets.is_empty()
+                        && prev.source == credential.source
+                        && prev.injection == UserCredentialInjectionConfig::Browser
+                        && credential.injection == UserCredentialInjectionConfig::Browser
+                        && prev.allowed_uses == [UserCredentialUse::Browser]
+                        && credential.allowed_uses == [UserCredentialUse::Browser]
+            );
+            if same_site_password_only {
+                let prev_value = previous_secret.as_deref().ok_or_else(|| {
+                    secret_error(
+                        "credential_vault_upsert",
+                        "This site login entry has no saved value; save username and password together.".into(),
+                    )
+                })?;
+                let existing_login = crate::config::SiteLogin::parse(prev_value)?;
+                let updated_login = existing_login.with_password(secret)?;
+                if let Some(binding) = credential
+                    .metadata
+                    .as_mut()
+                    .and_then(|m| m.use_binding.as_mut())
+                {
+                    binding.value_kind = crate::config::VaultValueKind::SiteLogin;
+                }
+                Some(updated_login.canonical())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let incoming_secret = preserved_login
+            .as_deref()
+            .map(String::as_str)
+            .unwrap_or(secret);
+        let (credential, secret) = normalize_vault_credential_input(credential, incoming_secret)?;
+        let secret = secret.as_str();
+        crate::credential::validate_credential_registration(&credential)?;
+        registry.validate_upsert(&credential)?;
+
         crate::config::validate_credentials(std::slice::from_ref(&credential))?;
         let _ = registry.path_for(&credential.id)?;
         serde_yaml::to_string(&credential).map_err(|error| DaemonError::LocalTransport {
@@ -1432,6 +1560,7 @@ impl RuntimeSecretService {
         self.set_vault_secret(&vault_key, secret)?;
         match registry.upsert(credential.clone()) {
             Ok((_credential, path)) => Ok(VaultCredentialUpsertResult {
+                has_username: crate::config::vault_kind::VaultKind::is_site_login(&credential),
                 credential_id: credential.id,
                 vault_key,
                 stored: true,
@@ -1523,6 +1652,18 @@ impl RuntimeSecretService {
     }
 
     fn resolve_secret(&self, credential: &UserCredentialConfig) -> Result<String, DaemonError> {
+        if credential
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.use_binding.as_ref())
+            .is_some_and(|binding| binding.value_kind == crate::config::VaultValueKind::SiteLogin)
+        {
+            return Err(secret_error(
+                "credential_policy",
+                "This Vault entry is a site sign-in and can only be filled in the Browser for its site."
+                    .into(),
+            ));
+        }
         let Some(approval) = self.card_approval(credential)? else {
             return self.resolve_source(credential);
         };
@@ -1880,6 +2021,9 @@ impl From<&crate::config::UserCredentialMetadataConfig> for CredentialHandleMeta
             provider: metadata.provider.clone(),
             created_at_ms: metadata.created_at_ms,
             updated_at_ms: metadata.updated_at_ms,
+            has_username: metadata.use_binding.as_ref().is_some_and(|binding| {
+                binding.value_kind == crate::config::VaultValueKind::SiteLogin
+            }),
         }
     }
 }
@@ -1962,6 +2106,15 @@ pub fn normalize_vault_credential_input(
     mut credential: UserCredentialConfig,
     value: &str,
 ) -> Result<(UserCredentialConfig, Zeroizing<String>), DaemonError> {
+    if credential
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.use_binding.as_ref())
+        .is_some_and(|binding| binding.value_kind == crate::config::VaultValueKind::SiteLogin)
+    {
+        let login = crate::config::SiteLogin::parse(value)?;
+        return Ok((credential, login.canonical()));
+    }
     let value = match &credential.injection {
         UserCredentialInjectionConfig::Totp(config) => {
             let (seed, config) = totp::normalize(value, config)?;

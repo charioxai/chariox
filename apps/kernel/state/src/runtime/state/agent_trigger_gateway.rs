@@ -349,19 +349,28 @@ async fn node_is_supported(node: &Path) -> bool {
     chariox_app_runtime::worker_process::node::NodeRuntime::is_supported_node_version(&version)
 }
 
-async fn resolve_agent_trigger_node() -> Result<PathBuf, DaemonError> {
+pub(super) async fn resolve_local_gateway_node(
+    operation: &'static str,
+    server_label: &str,
+) -> Result<PathBuf, DaemonError> {
     use chariox_app_runtime::worker_process::node::{NodeCandidateSource, NodeRuntime};
     let configured = std::env::var_os("CHARIOX_NODE_BIN")
         .as_deref()
         .is_some_and(|value| !value.is_empty());
+    let fail = |message: String| DaemonError::LocalTransport { operation, message };
     match NodeRuntime::trusted_node_candidates_for_kernel() {
         Ok(NodeCandidateSource::Explicit(path)) => {
             if node_is_supported(&path).await {
                 Ok(path)
             } else {
-                Err(http_error(
-                    "Configured CHARIOX_NODE_BIN must be Node.js 22 or newer for the local HTTP trigger server; update CHARIOX_NODE_BIN and try again.",
-                ))
+                tracing::warn!(
+                    operation,
+                    candidate = %path.display(),
+                    "configured Node.js binary does not meet Node.js 22+ requirement"
+                );
+                Err(fail(format!(
+                    "Node.js 22 or newer is needed to start the {server_label}. Update Node.js on this machine and try again."
+                )))
             }
         }
         Ok(NodeCandidateSource::Discovered(candidates)) => {
@@ -370,17 +379,28 @@ async fn resolve_agent_trigger_node() -> Result<PathBuf, DaemonError> {
                     return Ok(candidate);
                 }
             }
-            Err(http_error(
-                "Node.js 22 or newer is needed to start an HTTP trigger; install Node.js on this machine and try again.",
-            ))
+            Err(fail(format!(
+                "Node.js 22 or newer is needed to start the {server_label}. Install Node.js on this machine and try again."
+            )))
         }
-        Err(_) if configured => Err(http_error(
-            "Configured CHARIOX_NODE_BIN is missing or untrusted for the local HTTP trigger server; fix CHARIOX_NODE_BIN and try again.",
-        )),
-        Err(_) => Err(http_error(
-            "Node.js 22 or newer is needed to start an HTTP trigger; install Node.js on this machine and try again.",
-        )),
+        Err(error) if configured => {
+            tracing::warn!(
+                operation,
+                error = ?error,
+                "configured Node.js binary is missing or untrusted"
+            );
+            Err(fail(format!(
+                "Node.js 22 or newer is needed to start the {server_label}. Check the Node.js installation on this machine and try again."
+            )))
+        }
+        Err(_) => Err(fail(format!(
+            "Node.js 22 or newer is needed to start the {server_label}. Install Node.js on this machine and try again."
+        ))),
     }
+}
+
+async fn resolve_agent_trigger_node() -> Result<PathBuf, DaemonError> {
+    resolve_local_gateway_node("agent_trigger_http", "local HTTP trigger server").await
 }
 
 async fn launch_gateway(
@@ -408,7 +428,7 @@ async fn launch_gateway(
                 .owned
                 .config_projection
                 .snapshot()
-                .kernel_websocket_origin(),
+                .agent_cli_endpoint(),
         )
         .env("CHARIOX_PUBLICATION_EXIT_ON_STDIN_CLOSE", "1");
     // A kernel that requires its host's token has no laptop token file for the

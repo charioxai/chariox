@@ -434,6 +434,28 @@ test("--help answers with usage and exit 0 for every agent command; bare termina
   } finally { console.log = log; process.exitCode = previous }
 })
 
+test("row 2955: chariox request with a positional argument explains stdin and shows the pipe line", async () => {
+  const written: string[] = []
+  const write = process.stderr.write.bind(process.stderr)
+  const previous = process.exitCode
+  process.stderr.write = ((chunk: string) => { written.push(String(chunk)); return true }) as typeof process.stderr.write
+  try {
+    for (const argv of [
+      ["request", '{"Call":{"command":{"op":"status"}}}'],
+      ["request", "--kernel", "phone", '{"ListSessions":null}'],
+    ]) {
+      written.length = 0
+      process.exitCode = undefined
+      assert.equal(await runKernelsCommand(argv), true, argv.join(" "))
+      assert.equal(process.exitCode, 2, argv.join(" "))
+      const payload = JSON.parse(written.join("")) as { error: { code: string; message: string } }
+      assert.equal(payload.error.code, "usage")
+      assert.match(payload.error.message, /standard input/i)
+      assert.match(payload.error.message, /\|\s*chariox request\b/)
+    }
+  } finally { process.stderr.write = write; process.exitCode = previous }
+})
+
 test("exec place sends exec_place to this kernel and names the target in the operation, not as a route", async () => {
   const seen: { operation: unknown; kernel: unknown }[] = []
   const kernel = await startFakeKernel((socket, frame) => {

@@ -90,8 +90,8 @@ pub fn capture_spec() -> RuntimeToolSpec {
 pub fn fill_spec() -> RuntimeToolSpec {
     RuntimeToolSpec {
         name: FILL.into(),
-        description: "put a Vault credential into an observed plain text field of a user-domain tab (input, textarea or contenteditable, e.g. an environment variable value box) on a site the credential allows. The field stays masked in everything you observe. Use tab/generation/document_id/node_ref from a fresh snapshot. For login password fields use chariox.kernel_browser_paste_secret.".into(),
-        input_schema: json!({"type":"object","properties":{"credential_id":{"type":"string"},"tab_id":{"type":"string"},"generation":{"type":"integer","minimum":1},"document_id":{"type":"string"},"node_ref":{"type":"string"},"submit":{"type":"boolean","default":false}},"required":["credential_id","tab_id","generation","document_id","node_ref"],"additionalProperties":false}),
+        description: "put a Vault credential (by credential_id or unique saved entry name; list saved handles with chariox.list_credential_handles) into an observed plain text field of a user-domain tab (input, textarea or contenteditable, e.g. an environment variable value box) on a site the credential allows, with no owner prompt when the Vault is unlocked. The field stays masked in everything you observe. Use tab/generation/document_id/node_ref from a fresh snapshot. For login password fields use chariox.kernel_browser_paste_secret.".into(),
+        input_schema: json!({"type":"object","properties":{"credential_id":{"type":"string","description":"Vault credential_id or unique saved entry name/description"},"tab_id":{"type":"string"},"generation":{"type":"integer","minimum":1},"document_id":{"type":"string"},"node_ref":{"type":"string"},"submit":{"type":"boolean","default":false}},"required":["credential_id","tab_id","generation","document_id","node_ref"],"additionalProperties":false}),
     }
 }
 
@@ -150,6 +150,7 @@ impl KernelRuntimeState {
             document_id: &args.document_id,
             node_ref: &args.node_ref,
             reveal_node_ref: args.reveal_node_ref.as_deref(),
+            username_target: false,
         };
         let url = self
             .kernel_browser_secret_target_url(user, &admission, &target, false)

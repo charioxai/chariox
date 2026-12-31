@@ -118,9 +118,22 @@ export async function runAssistantVerb(
         ...(label ? { name: label } : {}), make_default: flags.has("--default"),
       }))
     }
-    case "default":
+    case "default": {
+      if (flags.has("--clear")) {
+        const targetId = id?.trim() || (await listed(send)).find(entry => entry.is_default)?.assistant_id
+        if (!targetId) throw new CommandFailure("usage", "this machine has no default assistant")
+        const result = await assistants(send, { action: "clear_default", assistant_id: targetId })
+        if (result.kind === "default_cleared") {
+          return {
+            ...(result.assistant ? { assistant: result.assistant } : {}),
+            default_cleared_at_ms: result.default_cleared_at_ms,
+          }
+        }
+        return changed(result)
+      }
       if (!id?.trim()) throw new CommandFailure("usage", verbUsage("default"))
       return changed(await assistants(send, { action: "set_default", assistant_id: id }))
+    }
     case "rename":
       if (!id?.trim() || !name?.trim()) throw new CommandFailure("usage", verbUsage("rename"))
       return changed(await assistants(send, { action: "rename", assistant_id: id, name }))

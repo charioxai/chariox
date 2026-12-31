@@ -22,6 +22,7 @@ export const phonePromptStyles = `
   }
   .terminal-os .shell[data-phone-window="true"] > .prompt-bar {
     transform: translateY(calc(-1 * (env(safe-area-inset-bottom) + var(--density-radius))));
+    transition: none;
   }
   .terminal-os .shell > .prompt-bar[data-phone-typing="true"] {
     transform: translate3d(0, calc(-1 * (max(env(safe-area-inset-bottom), var(--phone-keyboard-inset, 0px)) + var(--density-radius))), 0);
@@ -51,8 +52,18 @@ export const phonePromptStyles = `
   .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar-4 { animation-delay: var(--motion-140); }
   .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar-5 { animation-delay: calc(var(--ms) * 40); }
   .terminal-os .prompt-bar .prompt-file-tile { width: 6.375rem; grid-template-columns: 3.5rem var(--touch-target); }
+  .terminal-os .prompt-bar .prompt-file-tile[data-kind="note"] { width: auto; min-width: calc(var(--px) * 104); max-width: calc(var(--px) * 180); grid-template-columns: minmax(0, 1fr) var(--touch-target); }
+  .terminal-os .prompt-bar .prompt-file-tile[data-kind="note"] > :is(.prompt-file-edit, .prompt-file-note-body) { padding: var(--size-2) 0 var(--size-1) var(--density-pad-inline); gap: var(--size-1); }
+  .terminal-os .prompt-bar .prompt-file-tile[data-kind="note"] .prompt-file-glyph { height: var(--size-14); }
   .terminal-os .prompt-bar .prompt-file-name { right: var(--touch-target); pointer-events: none; }
-  .terminal-os .prompt-bar .prompt-file-remove { position: static; grid-column: 2; width: var(--touch-target); height: var(--touch-target); opacity: 1; }
+  .terminal-os .prompt-bar .prompt-file-tile[data-kind="note"] .prompt-file-name { right: auto; line-height: var(--size-18); max-height: calc(var(--size-18) * 2); }
+  .terminal-os .prompt-bar .prompt-file-remove { position: static; grid-column: 2; width: var(--touch-target); height: 100%; border: 0; border-left: var(--rule); border-radius: 0; background: transparent; opacity: 1; }
+  .terminal-os .prompt-bar .prompt-file-tile[data-kind="note"] .prompt-file-remove { border-left: 0; }
+  .terminal-os .prompt-bar .prompt-file-remove:hover, .terminal-os .prompt-bar .prompt-file-remove:focus-visible { background: transparent; }
+  .terminal-os .prompt-bar .prompt-file-remove:focus-visible .icon { outline: var(--line-2) solid var(--accent); outline-offset: var(--size-2); border-radius: var(--density-pad-block); }
+  .terminal-os .prompt-bar .prompt-file-remove .icon { width: var(--size-14); height: var(--size-14); }
   .terminal-os .dictation-dismiss { min-height: var(--touch-target); min-width: var(--touch-target); }
+  .terminal-os .prompt-bar .prompt-setting-workspace.editing { min-height: var(--touch-target); }
+  .terminal-os .prompt-bar .prompt-setting-workspace.editing input { min-height: var(--touch-target); }
 }
 `

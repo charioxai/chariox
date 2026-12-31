@@ -3,12 +3,13 @@
 // Phone Settings > Display (GNOME Mobile structure in Chariox patterns, row 1041).
 // Brightness is an inline slider; per-row "Apply to all machines" appears right after changing it.
 import { Slider } from "../../design-system/Slider.js"
-import { ActionButton } from "../../design-system/ActionButton.js"
 import { memo, useEffect, useRef, useState } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 
 import { useDisplayArea, type DeviceSettingsHost } from "../data/use-device-settings.js"
+import { DelayedDeviceWait } from "./delayed-device-wait.js"
 import { useApplyDeviceSettingToAll } from "./use-apply-device-setting.js"
+import "../press-styles.js"
 
 export const DisplayPanel = memo(function DisplayPanel({
   navigator,
@@ -47,10 +48,7 @@ export const DisplayPanel = memo(function DisplayPanel({
     <div className="settings-window" data-device-panel="display">
       <h2 className="settings-window-title" data-owner-view-row>Display</h2>
       {!state ? (
-        <div className="status-row settings-kernel">
-          <span className="settings-kernel-name">Loading display state…</span>
-          <ActionButton kind="secondary" data-action="display-refresh" disabled={display.busy} onClick={() => { void display.refresh() }}>Try again</ActionButton>
-        </div>
+        <DelayedDeviceWait label="Loading display state…" action="display-refresh" busy={display.busy} onRetry={() => { void display.refresh() }} />
       ) : (
         <div className="device-slider-row">
           <div className="device-slider-head">

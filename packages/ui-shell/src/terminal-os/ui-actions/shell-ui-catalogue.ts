@@ -380,6 +380,22 @@ export const shellUiDeclarations = [
     }
   },
   {
+    "name": "prompt.hide",
+    "description": "Hide or show the desktop prompt area.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "hidden": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "hidden"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
     "name": "panel.open",
     "description": "Open or close the agents panel.",
     "inputSchema": {
@@ -2031,7 +2047,7 @@ export const shellUiDeclarations = [
   },
   {
     "name": "agent.wait_cancel",
-    "description": "Cancel a waiting agent's wait (by task_id and started_at_ms) or one wake event (by wake_id) in a Room, as the wait row's Remove button does.",
+    "description": "Cancel a waiting agent's wait (by task_id and started_at_ms), one wake event (by wake_id), or all stoppable task waits (all: true) in a Room, as the wait row's Stop controls do.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2044,6 +2060,9 @@ export const shellUiDeclarations = [
           "type": "string",
           "minLength": 1,
           "maxLength": 200
+        },
+        "all": {
+          "type": "boolean"
         },
         "task_id": {
           "type": "string",
@@ -3111,16 +3130,14 @@ export const shellUiDeclarations = [
   },
   {
     "name": "machine.view",
-    "description": "Control the Machines window view: switch between the Machines and Images tabs, expand/collapse/toggle a machine, tree node or Offline group, or set disk-usage sorting.",
+    "description": "Control the Machines window view: switch between the tabs in the Machines window (such as machines, images, or a host-contributed tab id), expand/collapse/toggle a machine, tree node or Offline group, or set disk-usage sorting.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "tab": {
           "type": "string",
-          "enum": [
-            "machines",
-            "images"
-          ]
+          "minLength": 1,
+          "maxLength": 200
         },
         "expand": {
           "type": "string",

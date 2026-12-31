@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { requestVisitorAccess, type AgentRef, type Navigator, type RoomBanner, type VisitorPermission } from "@chariox/terminal-domain"
+import { type AgentRef, type Navigator, type RoomBanner, type VisitorPermission } from "@chariox/terminal-domain"
+import { requestVisitorAccess } from "@chariox/terminal-domain/workflows"
 import { useOptimisticAction } from "./use-action.js"
 
 type TriggerPrediction = { readonly kind: "toggle"; readonly enabled: boolean } | { readonly kind: "delete" }

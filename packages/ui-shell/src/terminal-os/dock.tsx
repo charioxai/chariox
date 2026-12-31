@@ -3,6 +3,7 @@
 import { OpenArea } from "../design-system/OpenArea.js"
 import { MenuRow } from "../design-system/MenuRow.js"
 import { useAppVisibility } from "./data/use-messages-unread.js"
+import { useStableVisibleOrder } from "./data/use-machine-services.js"
 // The dock down the left side: the apps the person keeps, as small Desktop tiles in the person's order, then the open apps
 // that are not kept after a divider, and Settings and Start at its foot. A tile opens its app; its menu (right click) keeps or
 // removes it; tiles are dragged onto the dock, along it and off it. Hidden from the top bar, the dock slides in over the content
@@ -98,7 +99,8 @@ export const Dock = memo(function Dock({ list, element, kept, open, badges, audi
   // A tile dragged along the dock leaves its place, and a gap opens where it would land.
   const visible = useAppVisibility()
   const isVisible = (entry: DockEntry) => entry.kind === "installed" || visible(entry.app)
-  const shown = kept.filter(id => id !== settingsApp.id && !(drag?.from === "dock" && drag.app.id === id)).flatMap(id => resolve(id) ?? []).filter(isVisible)
+  const filteredShown = kept.filter(id => id !== settingsApp.id && !(drag?.from === "dock" && drag.app.id === id)).flatMap(id => resolve(id) ?? []).filter(isVisible)
+  const shown = useStableVisibleOrder(filteredShown, entry => entry.id, kept.join("\0"))
   const transient = [...open].filter(id => !kept.includes(id) && id !== settingsApp.id && id !== drag?.app.id).flatMap(id => resolve(id) ?? []).filter(isVisible)
   const gapAt = drag?.overDock ? drag.index : -1
   const compact = useCompact()

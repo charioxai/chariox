@@ -8,7 +8,7 @@ import { createRoot } from "react-dom/client"
 
 import { loadPhoneSheetControls } from "../../phone-sheet.js"
 import { FilesPanel } from "./files-popups.js"
-import { FilesSyncPanel } from "./files-sync.js"
+import { FilesSyncPanel, syncPillLabel, syncPillToneClass, syncPillTooltip } from "./files-sync.js"
 
 const noop = async () => {}
 
@@ -156,4 +156,72 @@ test("a stopped folder shows which machine stopped syncing and why", async t => 
   })
   const peer = host.querySelector('[data-files-sync-peer="studio"]')
   assert.ok(peer?.textContent?.includes(reason))
+})
+
+test("row2965: peer-stopped folder says the other machine stopped without green mark and offers Sync again or End sync", async t => {
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+
+  const stoppedSync = {
+    syncId: "notes", name: "Notes", path: "/notes", state: "paused" as const, paused: true,
+    machineCount: 2, conflicts: [], pendingFiles: 0, lastSyncedMs: 1_000,
+    peers: [{ machine: "studio", path: "/archive", state: "paused" as const, lastSyncedMs: 1_000, error: "studio stopped syncing this folder." }],
+  }
+
+  assert.equal(syncPillLabel(stoppedSync), "studio stopped")
+  assert.equal(syncPillToneClass(stoppedSync), "files-sync-tone-warn")
+  assert.equal(syncPillTooltip(stoppedSync), "studio stopped syncing this folder.")
+
+  const partialStopped = {
+    ...stoppedSync,
+    state: "paused" as const,
+    paused: false,
+    machineCount: 3,
+    peers: [
+      stoppedSync.peers[0]!,
+      { machine: "laptop", path: "/notes", state: "synced" as const, lastSyncedMs: 1_000, error: null },
+    ],
+  }
+  assert.equal(syncPillLabel(partialStopped), "studio stopped")
+  assert.equal(syncPillToneClass(partialStopped), "files-sync-tone-warn")
+
+  const resumed: Array<[string, boolean]> = []
+  const removed: string[] = []
+  await act(async () => {
+    root.render(
+      <FilesSyncPanel
+        folder="/notes"
+        activeSync={stoppedSync}
+        syncs={[stoppedSync]}
+        peerMachines={["studio"]}
+        createSync={noop}
+        setPaused={async (id, paused) => { resumed.push([id, paused]) }}
+        removeSync={async id => { removed.push(id) }}
+        openFolder={() => {}}
+        revealFile={() => {}}
+        keepConflict={noop}
+        trashConflict={noop}
+        close={() => {}}
+      />,
+    )
+  })
+
+  const peerState = host.querySelector('[data-files-sync-peer="studio"] .files-sync-peer-state')
+  assert.equal(peerState?.textContent?.trim(), "Stopped")
+  assert.ok(peerState?.classList.contains("files-sync-tone-warn"), "stopped peer must use warn tone, not green")
+
+  const syncAgain = host.querySelector<HTMLButtonElement>("[data-files-sync-pause]")
+  const endSync = host.querySelector<HTMLButtonElement>("[data-files-sync-remove]")
+  assert.equal(syncAgain?.textContent?.trim(), "Sync again")
+  assert.equal(endSync?.textContent?.trim(), "End sync")
+
+  await act(async () => { syncAgain?.click() })
+  assert.deepEqual(resumed, [["notes", false]])
+
+  await act(async () => { endSync?.click() })
+  assert.deepEqual(removed, ["notes"])
 })

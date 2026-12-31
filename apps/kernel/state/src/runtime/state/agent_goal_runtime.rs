@@ -1042,6 +1042,24 @@ impl KernelRuntimeState {
         self.owned
             .terminal_stream
             .notify_terminal_projection_change(session_id);
+        // Refresh distinct parent rooms after this room's projection is updated so cross-room
+        // parents pick up the child's new task state without stale projection reads.
+        let mut parent_rooms = BTreeSet::new();
+        for agent in self.owned.agent_store.get_session_agents(session_id) {
+            if let Some(parent_id) = agent.parent_agent_id() {
+                if let Ok(parent) = self.owned.agent_store.get_agent(parent_id) {
+                    if parent.session_id() != session_id {
+                        parent_rooms.insert(parent.session_id().to_owned());
+                    }
+                }
+            }
+        }
+        for parent_room in parent_rooms {
+            let _ = self.owned.session_snapshot(&parent_room);
+            self.owned
+                .terminal_stream
+                .notify_terminal_projection_change(&parent_room);
+        }
     }
 
     pub fn arm_goal_check_deadline(&self, task: &AgentTaskExecution) {

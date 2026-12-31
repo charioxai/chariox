@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useState } from "react"
 import type { RuntimeSessionSummary, RuntimeWorkflowPromptQueueDefinition } from "@chariox/kernel-transport/runtime-types"
-import { clearWorkflowPromptQueueRequest, createWorkflowPromptQueueRequest, removeWorkflowPromptQueueRequest, updateWorkflowPromptQueueRequest } from "@chariox/terminal-domain"
-import type { WorkflowSession } from "../workflows/workflow-session.js"
+import { clearWorkflowPromptQueueRequest, createWorkflowPromptQueueRequest, removeWorkflowPromptQueueRequest, updateWorkflowPromptQueueRequest } from "@chariox/terminal-domain/workflows"
+import type { WorkflowSession } from "./workflow-session.js"
 import { useOptimisticAction } from "./use-action.js"
 import { workflowRefusal } from "./workflow-refusals.js"
 

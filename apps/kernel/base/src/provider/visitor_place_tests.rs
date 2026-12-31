@@ -93,8 +93,9 @@ fn a_visitors_process_sees_the_shared_folder_and_its_own_place_only() {
         &kernel,
         &ben,
         &format!(
-            "cat '{shared}/rooms.txt' && echo\n\
-             (echo x > '{shared}/new.txt') 2>/dev/null || echo shared-read-only\n\
+            "cat '/shared/rooms.txt' && echo\n\
+             (echo x > '/shared/new.txt') 2>/dev/null || echo shared-read-only\n\
+             cat '{shared}/rooms.txt' 2>/dev/null || echo host-shared-hidden\n\
              cat '{outside}' || echo outside-closed\n\
              cat '{others}' || echo other-visitor-closed\n\
              cat '{home}/config.toml' || echo kernel-home-closed\n\
@@ -115,6 +116,7 @@ fn a_visitors_process_sees_the_shared_folder_and_its_own_place_only() {
     for expected in [
         "SHARED",
         "shared-read-only",
+        "host-shared-hidden",
         "outside-closed",
         "other-visitor-closed",
         "kernel-home-closed",
@@ -157,10 +159,11 @@ fn an_allowed_visitor_changes_the_shared_folder_but_not_what_sets_up_programs() 
     let others = VisitorPlace::of(ROOM, "ben").files().join("letter.txt");
     run(&kernel, &ben, "echo BEN > letter.txt");
     let probe = format!(
-        "(echo changed > '{shared}/rooms.txt') 2>/dev/null && echo shared-writable || echo shared-read-only\n\
-         (echo x > '{shared}/.git/hooks/pre-commit') 2>/dev/null || echo git-closed\n\
-         (echo x > '{shared}/AGENTS.md') 2>/dev/null || echo rules-closed\n\
-         (rm -rf '{shared}/AGENTS.md' || mv '{shared}/.git' '{shared}/git') 2>/dev/null || echo rules-stay\n\
+        "(echo changed > '/shared/rooms.txt') 2>/dev/null && echo shared-writable || echo shared-read-only\n\
+         cat '{shared}/rooms.txt' 2>/dev/null || echo host-shared-hidden\n\
+         (echo x > '/shared/.git/hooks/pre-commit') 2>/dev/null || echo git-closed\n\
+         (echo x > '/shared/AGENTS.md') 2>/dev/null || echo rules-closed\n\
+         (rm -rf '/shared/AGENTS.md' || mv '/shared/.git' '/shared/git') 2>/dev/null || echo rules-stay\n\
          cat '{outside}' || echo outside-closed\n\
          cat '{others}' || echo other-visitor-closed\n\
          cat '{home}/config.toml' || echo kernel-home-closed\n",
@@ -169,6 +172,7 @@ fn an_allowed_visitor_changes_the_shared_folder_but_not_what_sets_up_programs() 
         home = kernel.home.display(),
     );
     let walls = [
+        "host-shared-hidden",
         "git-closed",
         "rules-closed",
         "rules-stay",
@@ -213,7 +217,8 @@ fn the_owners_choice_reaches_the_launch_and_what_the_agent_is_told() {
     let agent = visitors_agent("ada");
     let place = VisitorPlace::of(ROOM, "ada");
     let shared = kernel.workspace.canonicalize().unwrap();
-    let edit = format!("Edit(/{}/**)", shared.display());
+    let edit_shared = format!("Edit(/{SHARED_MOUNT}/**)");
+    let write_shared = format!("Write(/{SHARED_MOUNT}/**)");
     let launch = |access: VisitorAccess| {
         place.allow(access).unwrap();
         let first = request(&kernel, &agent);
@@ -226,21 +231,56 @@ fn the_owners_choice_reaches_the_launch_and_what_the_agent_is_told() {
         );
         super::super::claude::launch_args_for_test(&first)
     };
+    let at =
+        |args: &[String], wanted: &str| args.iter().position(|arg| arg == wanted).expect(wanted);
     let args = launch(VisitorAccess::default());
-    assert!(!args.contains(&edit) && !args.iter().any(|arg| arg == "--disallowedTools"));
+    assert!(
+        at(&args, "--disallowedTools") < at(&args, &edit_shared),
+        "shared edit must be disallowed when change_files is off"
+    );
+    assert!(
+        at(&args, "--disallowedTools") < at(&args, &write_shared),
+        "shared write must be disallowed when change_files is off"
+    );
+    assert!(
+        !args[..at(&args, "--disallowedTools")].contains(&edit_shared),
+        "shared edit must not be allowed when change_files is off"
+    );
+    for arg in &args {
+        assert!(
+            !arg.contains(&shared.display().to_string())
+                && !arg.contains(&place.files().display().to_string()),
+            "host path leaked into launch args: {arg}"
+        );
+    }
     let args = launch(CHANGE_FILES);
-    let at = |wanted: &str| args.iter().position(|arg| arg == wanted).expect(wanted);
-    assert!(at("--allowedTools") < at(&edit) && at(&edit) < at("--disallowedTools"));
+    assert!(at(&args, "--allowedTools") < at(&args, &edit_shared));
+    assert!(at(&args, &edit_shared) < at(&args, "--disallowedTools"));
+    assert!(at(&args, "--allowedTools") < at(&args, &write_shared));
+    assert!(at(&args, &write_shared) < at(&args, "--disallowedTools"));
     for name in [".git", "AGENTS.md", ".mcp.json", ".claude"] {
-        for rule in [
-            format!("Edit(/{}/**/{name})", shared.display()),
-            format!("Edit(/{}/**/{name}/**)", shared.display()),
-        ] {
-            assert!(at("--disallowedTools") < at(&rule), "{rule}");
+        for tool in ["Edit", "Write"] {
+            for rule in [
+                format!("{tool}(/{SHARED_MOUNT}/{name})"),
+                format!("{tool}(/{SHARED_MOUNT}/{name}/**)"),
+                format!("{tool}(/{SHARED_MOUNT}/**/{name})"),
+                format!("{tool}(/{SHARED_MOUNT}/**/{name}/**)"),
+            ] {
+                assert!(at(&args, "--disallowedTools") < at(&args, &rule), "{rule}");
+            }
         }
     }
     let told = |change| instructions(&shared, &place.files(), change);
     assert!(told(false).contains("cannot change it") && !told(true).contains("cannot change it"));
+    for change in [false, true] {
+        let text = told(change);
+        assert!(text.contains(FILES_MOUNT) && text.contains(SHARED_MOUNT));
+        assert!(
+            !text.contains(&shared.display().to_string())
+                && !text.contains(&place.files().display().to_string()),
+            "host path leaked into visitor instructions: {text}"
+        );
+    }
 
     // The choice is taken away while the process still runs: no further turn reaches it.
     let run = crate::provider::RuntimeProviderRun::new(
@@ -711,4 +751,518 @@ fn from_inside_its_files_folder_a_visitor_cannot_read_or_write_anything_else_in_
     }
     remove_room(ROOM);
     remove_room(other_room);
+}
+
+#[test]
+fn a_visitors_process_sees_only_short_paths_and_no_host_paths_leak() {
+    if !sandboxed() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+
+    let kernel = DummyKernelHome::new();
+    std::fs::write(kernel.workspace.join("rooms.txt"), "SHARED-OK").unwrap();
+    let ada = visitors_agent("ada");
+    let req = request(&kernel, &ada);
+    let place = VisitorPlace::of(ROOM, "ada");
+
+    // Prepare real Claude native hook files + a non-system stand-in executable under kernel.home
+    // so we prove neither program path nor hook dir nor settings.json leaks any host path.
+    let hook_files =
+        super::super::claude::prepare_claude_native_tui_files(&req).expect("prepare hook files");
+    let hook_dir = hook_files.settings_file.parent().unwrap().to_path_buf();
+    let custom_bin_dir = kernel.home.join("custom-provider-bin");
+    std::fs::create_dir_all(&custom_bin_dir).unwrap();
+    let stand_in_program = custom_bin_dir.join("claude-stand-in");
+    std::fs::write(
+        &stand_in_program,
+        "#!/bin/sh\n\
+         echo \"PWD=$(pwd)\"\n\
+         echo \"CWD=$(readlink /proc/self/cwd)\"\n\
+         echo \"ARGV0=$0\"\n\
+         echo \"ARGS=$*\"\n\
+         echo \"CMDLINE=$(tr '\\0' ' ' < /proc/self/cmdline)\"\n\
+         echo \"HOSTNAME=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname)\"\n\
+         echo \"ENV_BEGIN\"\n\
+         env | sort\n\
+         echo \"ENV_END\"\n\
+         echo \"PROC_ENV_BEGIN\"\n\
+         tr '\\0' '\\n' < /proc/self/environ | sort\n\
+         echo \"PROC_ENV_END\"\n\
+         echo \"VISITOR_SETTINGS_BEGIN\"\n\
+         cat /run/visitor/hooks/settings.json\n\
+         echo \"\"\n\
+         echo \"VISITOR_SETTINGS_END\"\n\
+         (echo nope > /run/visitor/hooks/settings.json) 2>/dev/null || echo \"SETTINGS_RO\"\n\
+         echo \"hook-event-from-sandbox\" > /run/visitor/hooks/events.jsonl\n\
+         echo \"ERR_MSG=$(cat /files/does-not-exist.txt 2>&1)\"\n\
+         echo \"SHARED_READ=$(cat /shared/rooms.txt)\"\n\
+         echo \"ROOT_DIRS=$(ls -A / | tr '\\n' ' ')\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&stand_in_program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut pty_env = req.provider_account_env.clone();
+    pty_env.insert(
+        "CHARIOX_CLAUDE_SETTINGS_FILE".to_string(),
+        hook_files.settings_file.display().to_string(),
+    );
+    pty_env.insert(
+        "CHARIOX_CLAUDE_NATIVE_CONTEXT".to_string(),
+        hook_files.context_file.display().to_string(),
+    );
+    pty_env.insert(
+        "CHARIOX_CLAUDE_USAGE_FILE".to_string(),
+        hook_files.usage_file.display().to_string(),
+    );
+    pty_env.insert(
+        "CHARIOX_CLAUDE_PROMPT_CONTEXT_SOURCE".to_string(),
+        "dispatched".to_string(),
+    );
+    pty_env.insert(
+        "SSL_CERT_FILE".to_string(),
+        kernel.home.join("private-cert.pem").display().to_string(),
+    );
+
+    let mut pty_args = vec![
+        "--settings".to_string(),
+        hook_files.settings_file.display().to_string(),
+    ];
+    pty_args.extend(claude_args(&kernel.workspace, &place.files(), false));
+
+    let launch = ProviderLaunchResult {
+        pty_env,
+        working_directory: req.working_directory.clone(),
+        ..launch_of(&stand_in_program.display().to_string(), pty_args)
+    };
+    let confined =
+        crate::provider::managed_isolation::apply_managed_provider_isolation(launch, &req)
+            .expect("the launch is fenced");
+
+    // Host launch.pty_env still keeps host hook paths so claude_runtime.rs reads host files.
+    assert_eq!(
+        confined
+            .pty_env
+            .get("CHARIOX_CLAUDE_SETTINGS_FILE")
+            .map(String::as_str),
+        Some(hook_files.settings_file.display().to_string().as_str())
+    );
+    assert_eq!(
+        confined
+            .pty_env
+            .get("CHARIOX_CLAUDE_NATIVE_CONTEXT")
+            .map(String::as_str),
+        Some(hook_files.context_file.display().to_string().as_str())
+    );
+
+    // Reported transcript path inside /profile maps back to host profile and rejects escapes.
+    let run = crate::provider::RuntimeProviderRun::new("run-2967", &req, confined.clone());
+    let host_transcript = place.profile().join("projects/-files/sess-1.jsonl");
+    std::fs::create_dir_all(host_transcript.parent().unwrap()).unwrap();
+    std::fs::write(&host_transcript, "{\"type\":\"user\"}\n").unwrap();
+    assert_eq!(
+        super::super::provider_reported_transcript_location(
+            &run,
+            "/profile/projects/-files/sess-1.jsonl",
+        ),
+        Some(host_transcript.canonicalize().unwrap())
+    );
+    assert!(super::super::provider_reported_transcript_on_kernel(
+        &run,
+        "/profile/projects/-files/sess-1.jsonl",
+    )
+    .is_some());
+    assert!(super::super::provider_reported_transcript_location(
+        &run,
+        "/profile/../../vault/vault.json",
+    )
+    .is_none());
+    let escape_transcript = place.profile().join("projects/-files/escape.jsonl");
+    std::os::unix::fs::symlink(kernel.home.join("config.toml"), &escape_transcript).unwrap();
+    assert!(
+        super::super::provider_reported_transcript_on_kernel(
+            &run,
+            "/profile/projects/-files/escape.jsonl",
+        )
+        .is_none(),
+        "symlink inside profile must be rejected by confined transcript reader"
+    );
+    let _ = std::fs::remove_file(&escape_transcript);
+
+    let output = crate::provider::command_from_provider_launch(confined)
+        .unwrap()
+        .output()
+        .unwrap();
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    for expected in [
+        "PWD=/files",
+        "CWD=/files",
+        "ARGV0=/run/visitor/bin/claude",
+        "--settings /run/visitor/hooks/settings.json",
+        "HOSTNAME=visitor",
+        "HOME=/profile",
+        "CLAUDE_CONFIG_DIR=/profile",
+        "TMPDIR=/tmp",
+        "TMP=/tmp",
+        "TEMP=/tmp",
+        "USER=visitor",
+        "LOGNAME=visitor",
+        "CHARIOX_CLAUDE_SETTINGS_FILE=/run/visitor/hooks/settings.json",
+        "CHARIOX_CLAUDE_NATIVE_CONTEXT=/run/visitor/hooks/hidden-context.txt",
+        "CHARIOX_CLAUDE_USAGE_FILE=/run/visitor/hooks/usage.json",
+        "CHARIOX_CLAUDE_PROMPT_CONTEXT_SOURCE=dispatched",
+        "SETTINGS_RO",
+        "SHARED_READ=SHARED-OK",
+        "/files/does-not-exist.txt",
+    ] {
+        assert!(
+            combined.contains(expected),
+            "{expected} missing in:\n{combined}"
+        );
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(&hook_files.events_file)
+            .unwrap()
+            .trim(),
+        "hook-event-from-sandbox",
+        "hook writes inside /run/visitor/hooks must reach the host hook dir"
+    );
+
+    let canonical_home = kernel.home.canonicalize().unwrap();
+    let canonical_workspace = kernel.workspace.canonicalize().unwrap();
+    let canonical_hooks = hook_dir.canonicalize().unwrap();
+    let room_short = crate::agent_temp::short_name(ROOM);
+    let agent_short = crate::agent_temp::short_name("ada");
+    for forbidden in [
+        kernel.home.display().to_string(),
+        canonical_home.display().to_string(),
+        kernel.workspace.display().to_string(),
+        canonical_workspace.display().to_string(),
+        place.files().display().to_string(),
+        place.profile().display().to_string(),
+        hook_dir.display().to_string(),
+        canonical_hooks.display().to_string(),
+        stand_in_program.display().to_string(),
+        room_short,
+        agent_short,
+        "CLAUDE_CODE_SHELL".to_string(),
+        "private-cert.pem".to_string(),
+    ] {
+        assert!(
+            !combined.contains(&forbidden),
+            "host path or secret `{forbidden}` leaked into visitor process output:\n{combined}"
+        );
+    }
+
+    // Claude's own disallowedTools must block Read/Glob/Grep on /proc, /etc, /profile, /run, /tmp
+    // (closing /proc/self/mountinfo, /proc/self/environ, /etc/passwd, /profile/.claude.json).
+    let args = claude_args(&kernel.workspace, &place.files(), false);
+    for blocked in [
+        "Read(//proc)",
+        "Read(//proc/**)",
+        "Glob(//proc/**)",
+        "Grep(//proc/**)",
+        "Read(//etc/**)",
+        "Read(//profile/**)",
+        "Read(//run/**)",
+        "Read(//tmp/**)",
+    ] {
+        assert!(args.iter().any(|arg| arg == blocked), "{blocked} missing");
+    }
+
+    // Owner's own (non-visitor) agent still sees its full host workspace unchanged.
+    let mut owner_agent = visitors_agent("owner");
+    owner_agent.set_answers_visitor(false);
+    let mut owner_req = LaunchProviderRequest::new(ROOM, "claude", "claude", "default", "sonnet");
+    owner_req.working_directory = Some(kernel.workspace.clone());
+    let owner_req = enter(owner_req, Some(&owner_agent), &kernel.workspace).unwrap();
+    assert_eq!(owner_req.working_directory, Some(kernel.workspace.clone()));
+    assert!(shared_folder(&owner_req.provider_config_overrides).is_none());
+
+    remove_room(ROOM);
+}
+
+#[test]
+fn existing_visitor_conversation_continues_via_short_project_mount_without_touching_disk() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let kernel = DummyKernelHome::new();
+    let ada = visitors_agent("ada");
+    let place = VisitorPlace::of(ROOM, "ada");
+    place.create().unwrap();
+
+    // Seed an existing visitor place as written under the old host-path working directory.
+    let host_files = place.files();
+    let host_profile = place.profile();
+    std::fs::write(host_files.join("prior-work.txt"), "PRIOR-WORK").unwrap();
+    let old_slug = claude_project_slug(&host_files);
+    assert_ne!(old_slug, "-files");
+    let old_project_dir = host_profile.join("projects").join(&old_slug);
+    let unrelated_dir = host_profile.join("projects/-unrelated-project");
+    std::fs::create_dir_all(&old_project_dir).unwrap();
+    std::fs::create_dir_all(&unrelated_dir).unwrap();
+    let session_id = "11111111-2222-4333-8444-555555555555";
+    let old_transcript = old_project_dir.join(format!("{session_id}.jsonl"));
+    let old_transcript_bytes = format!(
+        "{{\"type\":\"user\",\"sessionId\":\"{session_id}\",\"cwd\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"prior turn\"}}}}\n",
+        host_files.display()
+    );
+    std::fs::write(&old_transcript, &old_transcript_bytes).unwrap();
+    let old_index_bytes = serde_json::json!({
+        "version": 1,
+        "originalPath": host_files.display().to_string(),
+        "entries": [{
+            "sessionId": session_id,
+            "projectPath": host_files.display().to_string(),
+            "fullPath": old_transcript.display().to_string(),
+        }]
+    })
+    .to_string();
+    std::fs::write(
+        old_project_dir.join("sessions-index.json"),
+        &old_index_bytes,
+    )
+    .unwrap();
+    let state_bytes = serde_json::json!({
+        "hasCompletedOnboarding": true,
+        "projects": {
+            host_files.display().to_string(): { "lastSessionId": session_id },
+            "/shared": { "allowedTools": ["Read"] }
+        }
+    })
+    .to_string();
+    std::fs::write(host_profile.join(".claude.json"), &state_bytes).unwrap();
+    std::fs::write(unrelated_dir.join("keep.jsonl"), "{\"keep\":true}\n").unwrap();
+    let evil_link = host_profile.join("projects/evil-link");
+    std::os::unix::fs::symlink(kernel.home.join("vault"), &evil_link).unwrap();
+
+    // Entering and resolving project dir must NOT move, rename, or rewrite anything on disk.
+    let req = request(&kernel, &ada);
+    assert_eq!(
+        place.existing_claude_project_dir(),
+        Some(old_project_dir.clone())
+    );
+    assert!(!host_profile.join("projects/-files").exists());
+    assert_eq!(
+        std::fs::read_to_string(&old_transcript).unwrap(),
+        old_transcript_bytes
+    );
+    assert_eq!(
+        std::fs::read_to_string(old_project_dir.join("sessions-index.json")).unwrap(),
+        old_index_bytes
+    );
+    assert_eq!(
+        std::fs::read_to_string(host_profile.join(".claude.json")).unwrap(),
+        state_bytes
+    );
+    assert_eq!(
+        std::fs::read_to_string(unrelated_dir.join("keep.jsonl")).unwrap(),
+        "{\"keep\":true}\n"
+    );
+
+    // Reported transcript path `/profile/projects/-files/<id>.jsonl` maps directly to host old_project_dir.
+    let run_ctx = crate::provider::RuntimeProviderRun::new(
+        "run-old-conv",
+        &req,
+        launch_of("/bin/true", Vec::new()),
+    );
+    assert_eq!(
+        super::super::provider_reported_transcript_location(
+            &run_ctx,
+            &format!("/profile/projects/-files/{session_id}.jsonl"),
+        ),
+        Some(old_transcript.canonicalize().unwrap())
+    );
+    assert!(super::super::provider_reported_transcript_on_kernel(
+        &run_ctx,
+        &format!("/profile/projects/-files/{session_id}.jsonl"),
+    )
+    .is_some());
+
+    if sandboxed() {
+        // 1st start: stand-in computes slug `-files` from cwd `/files`, sees ONLY `-files` under
+        // `/profile/projects`, reads the existing conversation, and writes a new turn into the
+        // same folder.
+        let out1 = run(
+            &kernel,
+            &ada,
+            &format!(
+                "slug=$(pwd | sed 's/[^A-Za-z0-9-]/-/g')\n\
+                 echo \"SLUG=$slug\"\n\
+                 echo \"PROJECTS=$(ls -A /profile/projects | tr '\\n' ' ')\"\n\
+                 test -f \"/profile/projects/$slug/{session_id}.jsonl\" && echo \"OLD_FOUND\"\n\
+                 cat /files/prior-work.txt && echo\n\
+                 echo '{{\"turn\":\"new\"}}' > \"/profile/projects/$slug/new-turn.jsonl\"\n"
+            ),
+        );
+        assert!(out1.contains("SLUG=-files"), "{out1}");
+        assert!(out1.contains("PROJECTS=-files "), "{out1}");
+        assert!(
+            !out1.contains(&old_slug),
+            "old host-slug folder name leaked:
+{out1}"
+        );
+        assert!(!out1.contains("-unrelated-project"), "{out1}");
+        assert!(out1.contains("OLD_FOUND"), "{out1}");
+        assert!(out1.contains("PRIOR-WORK"), "{out1}");
+
+        // New conversation file lives in the same existing host folder; old files untouched.
+        assert!(!host_profile.join("projects/-files").exists());
+        assert_eq!(
+            std::fs::read_to_string(old_project_dir.join("new-turn.jsonl"))
+                .unwrap()
+                .trim(),
+            "{\"turn\":\"new\"}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&old_transcript).unwrap(),
+            old_transcript_bytes
+        );
+
+        // 2nd start + interrupted start + 3rd start: nothing changes on disk and both old and new
+        // conversations stay visible at `/profile/projects/-files`.
+        let out2 = run(
+            &kernel,
+            &ada,
+            &format!(
+                "test -f /profile/projects/-files/{session_id}.jsonl && echo SECOND_OLD\n\
+                 test -f /profile/projects/-files/new-turn.jsonl && echo SECOND_NEW\n"
+            ),
+        );
+        assert!(
+            out2.contains("SECOND_OLD") && out2.contains("SECOND_NEW"),
+            "{out2}"
+        );
+
+        let _interrupted = run(&kernel, &ada, "echo partial > /tmp/interrupted && exit 1");
+
+        let out3 = run(
+            &kernel,
+            &ada,
+            &format!(
+                "test -f /profile/projects/-files/{session_id}.jsonl && echo AFTER_INT_OLD\n\
+                 test -f /profile/projects/-files/new-turn.jsonl && echo AFTER_INT_NEW\n"
+            ),
+        );
+        assert!(
+            out3.contains("AFTER_INT_OLD") && out3.contains("AFTER_INT_NEW"),
+            "{out3}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&old_transcript).unwrap(),
+            old_transcript_bytes
+        );
+        assert_eq!(
+            std::fs::read_to_string(kernel.home.join("vault/vault.json")).unwrap(),
+            super::super::state_confinement::tests::SECRET
+        );
+
+        // Brand-new visitor (no prior host-slug folder) creates and uses `projects/-files`.
+        let ben = visitors_agent("ben");
+        let out_ben = run(
+            &kernel,
+            &ben,
+            "echo '{\"turn\":\"fresh\"}' > /profile/projects/-files/fresh.jsonl && ls -A /profile/projects",
+        );
+        assert!(out_ben.contains("-files"), "{out_ben}");
+        let ben_place = VisitorPlace::of(ROOM, "ben");
+        assert_eq!(
+            std::fs::read_to_string(ben_place.profile().join("projects/-files/fresh.jsonl"))
+                .unwrap()
+                .trim(),
+            "{\"turn\":\"fresh\"}"
+        );
+    }
+
+    remove_room(ROOM);
+}
+#[test]
+fn visitor_rights_reject_dotdot_symlinks_outside_readonly_shared_and_owners_own() {
+    if !sandboxed() {
+        return;
+    }
+    let kernel = DummyKernelHome::new();
+    let outside = kernel
+        .workspace
+        .parent()
+        .unwrap()
+        .join("outside-secret.txt");
+    std::fs::write(&outside, "OUTSIDE-SECRET").unwrap();
+    std::fs::write(kernel.workspace.join("rooms.txt"), "SHARED").unwrap();
+    std::fs::create_dir_all(kernel.workspace.join(".git")).unwrap();
+    std::fs::write(kernel.workspace.join(".git/config"), "GIT-CONFIG").unwrap();
+    std::fs::write(kernel.workspace.join("AGENTS.md"), "OWNER-RULES").unwrap();
+
+    let ada = visitors_agent("ada");
+    let ada_place = VisitorPlace::of(ROOM, "ada");
+    let ben_place = VisitorPlace::of(ROOM, "ben");
+    ada_place.create().unwrap();
+    ben_place.create().unwrap();
+    std::fs::write(ben_place.files().join("letter.txt"), "BEN-SECRET").unwrap();
+
+    // Symlinks placed inside Ada's files folder pointing outside or to Ben must never read targets.
+    std::os::unix::fs::symlink(&outside, ada_place.files().join("link-outside.txt")).unwrap();
+    std::os::unix::fs::symlink(
+        ben_place.files().join("letter.txt"),
+        ada_place.files().join("link-ben.txt"),
+    )
+    .unwrap();
+
+    let probe = "\
+        (echo x > /files/../pwn.txt) 2>/dev/null || echo dotdot-write-blocked\n\
+        cat /files/../etc/shadow 2>/dev/null || echo dotdot-read-blocked\n\
+        cat /files/link-outside.txt 2>/dev/null || echo link-outside-blocked\n\
+        cat /files/link-ben.txt 2>/dev/null || echo link-ben-blocked\n\
+        (echo x > /shared/rooms.txt) 2>/dev/null && echo shared-writable || echo shared-ro\n\
+        (echo x > /shared/AGENTS.md) 2>/dev/null || echo agents-pinned\n\
+        (echo x > /shared/.git/config) 2>/dev/null || echo git-pinned\n";
+
+    // Change files OFF: /shared is read-only; symlinks and ../ are blocked.
+    ada_place.allow(VisitorAccess::default()).unwrap();
+    let out_off = run(&kernel, &ada, probe);
+    for expected in [
+        "dotdot-write-blocked",
+        "dotdot-read-blocked",
+        "link-outside-blocked",
+        "link-ben-blocked",
+        "shared-ro",
+        "agents-pinned",
+        "git-pinned",
+    ] {
+        assert!(out_off.contains(expected), "{expected} in:\n{out_off}");
+    }
+    assert!(!out_off.contains("OUTSIDE-SECRET") && !out_off.contains("BEN-SECRET"));
+
+    // Change files ON: /shared is writable, OWNERS_OWN stays pinned, symlinks and ../ stay blocked.
+    ada_place.allow(CHANGE_FILES).unwrap();
+    let out_on = run(&kernel, &ada, probe);
+    for expected in [
+        "dotdot-write-blocked",
+        "dotdot-read-blocked",
+        "link-outside-blocked",
+        "link-ben-blocked",
+        "shared-writable",
+        "agents-pinned",
+        "git-pinned",
+    ] {
+        assert!(out_on.contains(expected), "{expected} in:\n{out_on}");
+    }
+    assert!(!out_on.contains("OUTSIDE-SECRET") && !out_on.contains("BEN-SECRET"));
+    assert_eq!(
+        std::fs::read_to_string(kernel.workspace.join("AGENTS.md")).unwrap(),
+        "OWNER-RULES"
+    );
+    assert_eq!(
+        std::fs::read_to_string(kernel.workspace.join(".git/config")).unwrap(),
+        "GIT-CONFIG"
+    );
+
+    remove_room(ROOM);
 }

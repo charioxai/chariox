@@ -12,7 +12,7 @@
 //!   deletes are cleaned by calling delete again with the session/assistant ID, which
 //!   requires positive proof via a durable `session.deleted` mark (compaction in
 //!   `durable_state.rs::write_entity_checkpoint` never deletes `session.deleted`).
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
@@ -65,6 +65,215 @@ pub(crate) fn delete_session_inbox_snoozes_in(
     )
 }
 
+const SQL_IN_CHUNK_SIZE: usize = 400;
+
+fn placeholders(offset: usize, count: usize) -> String {
+    (0..count)
+        .map(|index| format!("?{}", offset + index))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Discovers every distinct `agent.*` event kind currently present in `durable_state_events`
+/// using the covering range scan `kind >= 'agent.' AND kind < 'agent/'` on the kind index,
+/// avoiding both full-table `LIKE` scans and any hard-coded allow-list of `agent.*` kinds.
+fn distinct_agent_event_kinds(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = connection.prepare(
+        "SELECT DISTINCT kind FROM durable_state_events
+         WHERE kind >= 'agent.' AND kind < 'agent/'",
+    )?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    rows.collect()
+}
+
+/// Discovers distinct `owner_id` keys in `durable_state_owner_checkpoint_entities` via its
+/// covering primary key index so subsequent lookups seek `(owner_id, entity_kind, entity_id)`.
+fn distinct_owner_checkpoint_owners(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = connection
+        .prepare("SELECT DISTINCT owner_id FROM durable_state_owner_checkpoint_entities")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    rows.collect()
+}
+
+/// Resolves the set of agent IDs owned by `session_id` in one batched pass per table:
+/// - Excludes any candidate in `foreign_live_agents` (currently living in another Room).
+/// - Combines `initial` agents from the session record with `agent_tasks` / `agent_inbox`
+///   candidates for `session_id`.
+/// - Checks owner and legacy checkpoint tables in one indexed pass across all candidates
+///   (any checkpoint pointing to another Room vetoes ownership).
+/// - Checks `durable_state_events` in one indexed pass across all non-vetoed candidates using
+///   dynamically discovered `agent.*` kinds (`kind >= 'agent.' AND kind < 'agent/'`, then
+///   `kind IN (...) AND subject_id IN (...)` via `idx_durable_state_events_kind_subject`).
+/// - Applies `unknown = keep`: a candidate seen only in `agent_tasks` or `agent_inbox` with
+///   no durable ownership record proving `session_id` counts as NOT owned.
+fn collect_owned_session_agents(
+    connection: &Connection,
+    session_id: &str,
+    initial: impl IntoIterator<Item = String>,
+    foreign_live_agents: &BTreeSet<String>,
+) -> rusqlite::Result<BTreeSet<String>> {
+    let initial_set: BTreeSet<String> = initial
+        .into_iter()
+        .filter(|id| !foreign_live_agents.contains(id))
+        .collect();
+    let mut candidates = initial_set.clone();
+    for table in ["agent_tasks", "agent_inbox"] {
+        if connection_table_exists(connection, table)? {
+            let mut stmt = connection.prepare(&format!(
+                "SELECT DISTINCT agent_id FROM {table} WHERE room_id = ?1"
+            ))?;
+            for id in stmt.query_map([session_id], |row| row.get::<_, String>(0))? {
+                let id = id?;
+                if !foreign_live_agents.contains(&id) {
+                    candidates.insert(id);
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+
+    let candidate_list: Vec<String> = candidates.into_iter().collect();
+    let mut vetoed = BTreeSet::<String>::new();
+    let mut proven_in_deleted = initial_set;
+
+    if connection_table_exists(connection, "durable_state_owner_checkpoint_entities")? {
+        let owners = distinct_owner_checkpoint_owners(connection)?;
+        if !owners.is_empty() {
+            let owner_ph = placeholders(1, owners.len());
+            for chunk in candidate_list.chunks(SQL_IN_CHUNK_SIZE) {
+                let id_ph = placeholders(1 + owners.len(), chunk.len());
+                let sql = format!(
+                    "SELECT entity_id, json_extract(payload_json, '$.session_id')
+                     FROM durable_state_owner_checkpoint_entities
+                     WHERE owner_id IN ({owner_ph})
+                       AND entity_kind = 'agents'
+                       AND entity_id IN ({id_ph})
+                       AND json_valid(payload_json)
+                       AND json_extract(payload_json, '$.session_id') IS NOT NULL"
+                );
+                let mut params_vec: Vec<&dyn rusqlite::ToSql> =
+                    Vec::with_capacity(owners.len() + chunk.len());
+                for owner in &owners {
+                    params_vec.push(owner);
+                }
+                for id in chunk {
+                    params_vec.push(id);
+                }
+                let mut stmt = connection.prepare(&sql)?;
+                let rows = stmt.query_map(params_vec.as_slice(), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (id, ckpt_session) = row?;
+                    if ckpt_session != session_id {
+                        vetoed.insert(id);
+                    } else {
+                        proven_in_deleted.insert(id);
+                    }
+                }
+            }
+        }
+    }
+
+    if connection_table_exists(connection, "durable_state_checkpoint_entities")? {
+        let remaining: Vec<&String> = candidate_list
+            .iter()
+            .filter(|id| !vetoed.contains(id.as_str()))
+            .collect();
+        for chunk in remaining.chunks(SQL_IN_CHUNK_SIZE) {
+            let id_ph = placeholders(1, chunk.len());
+            let sql = format!(
+                "SELECT entity_id, json_extract(payload_json, '$.session_id')
+                 FROM durable_state_checkpoint_entities
+                 WHERE entity_kind = 'agents'
+                   AND entity_id IN ({id_ph})
+                   AND json_valid(payload_json)
+                   AND json_extract(payload_json, '$.session_id') IS NOT NULL"
+            );
+            let params_vec: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|id| *id as &dyn rusqlite::ToSql).collect();
+            let mut stmt = connection.prepare(&sql)?;
+            let rows = stmt.query_map(params_vec.as_slice(), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, ckpt_session) = row?;
+                if ckpt_session != session_id {
+                    vetoed.insert(id);
+                } else {
+                    proven_in_deleted.insert(id);
+                }
+            }
+        }
+    }
+
+    let mut latest_event_session = HashMap::<String, (i64, String)>::new();
+    let remaining: Vec<&String> = candidate_list
+        .iter()
+        .filter(|id| !vetoed.contains(id.as_str()))
+        .collect();
+    if !remaining.is_empty() {
+        let agent_kinds = distinct_agent_event_kinds(connection)?;
+        if !agent_kinds.is_empty() {
+            let kind_ph = placeholders(1, agent_kinds.len());
+            for chunk in remaining.chunks(SQL_IN_CHUNK_SIZE) {
+                let id_ph = placeholders(1 + agent_kinds.len(), chunk.len());
+                let sql = format!(
+                    "SELECT subject_id, sequence,
+                            COALESCE(json_extract(payload_json, '$.agent.session_id'), json_extract(payload_json, '$.session_id'))
+                     FROM durable_state_events
+                     WHERE kind IN ({kind_ph})
+                       AND subject_id IN ({id_ph})
+                       AND json_valid(payload_json)
+                       AND COALESCE(json_extract(payload_json, '$.agent.session_id'), json_extract(payload_json, '$.session_id')) IS NOT NULL"
+                );
+                let mut params_vec: Vec<&dyn rusqlite::ToSql> =
+                    Vec::with_capacity(agent_kinds.len() + chunk.len());
+                for kind in &agent_kinds {
+                    params_vec.push(kind);
+                }
+                for id in chunk {
+                    params_vec.push(*id);
+                }
+                let mut stmt = connection.prepare(&sql)?;
+                let rows = stmt.query_map(params_vec.as_slice(), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (id, seq, ev_session) = row?;
+                    let replace = latest_event_session
+                        .get(&id)
+                        .is_none_or(|(prev_seq, _)| seq > *prev_seq);
+                    if replace {
+                        latest_event_session.insert(id, (seq, ev_session));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut owned = BTreeSet::new();
+    for id in candidate_list {
+        if vetoed.contains(&id) {
+            continue;
+        }
+        let is_owned = match latest_event_session.get(&id) {
+            Some((_, ev_session)) => ev_session == session_id,
+            None => proven_in_deleted.contains(&id),
+        };
+        if is_owned {
+            owned.insert(id);
+        }
+    }
+    Ok(owned)
+}
+
 /// Removes all word-bearing rows for `session_id` (and `agent_ids`) from `state.db`, and
 /// scrubs conversation words (`public_answer`) from unsent `peer_agent_outbox` rows while
 /// preserving the notices themselves for followers on other kernels.
@@ -76,23 +285,12 @@ pub(crate) fn purge_session_rows_in(
     keep_delete_sequence: Option<i64>,
 ) -> rusqlite::Result<usize> {
     let mut removed = 0usize;
-
-    // Collect any agent IDs still referenced in word-bearing tables for this session.
-    let mut all_agents: BTreeSet<String> = agent_ids.iter().cloned().collect();
-    if table_exists(tx, "agent_tasks")? {
-        let mut stmt =
-            tx.prepare("SELECT DISTINCT agent_id FROM agent_tasks WHERE room_id = ?1")?;
-        for id in stmt.query_map([session_id], |row| row.get::<_, String>(0))? {
-            all_agents.insert(id?);
-        }
-    }
-    if table_exists(tx, "agent_inbox")? {
-        let mut stmt =
-            tx.prepare("SELECT DISTINCT agent_id FROM agent_inbox WHERE room_id = ?1")?;
-        for id in stmt.query_map([session_id], |row| row.get::<_, String>(0))? {
-            all_agents.insert(id?);
-        }
-    }
+    let all_agents: Vec<String> = agent_ids
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
 
     // 1. Person inbox snoozes (by THIS session's card_ids only), notices, and mutes.
     removed += delete_session_inbox_snoozes_in(tx, session_id)?;
@@ -118,12 +316,35 @@ pub(crate) fn purge_session_rows_in(
            AND (?2 IS NULL OR sequence != ?2)",
         params![session_id, keep_delete_sequence],
     )?;
-    for agent_id in &all_agents {
-        removed += tx.execute(
-            "DELETE FROM durable_state_events
-             WHERE subject_id = ?1 AND kind LIKE 'agent.%'",
-            [agent_id.as_str()],
-        )?;
+    if !all_agents.is_empty() {
+        let agent_kinds = distinct_agent_event_kinds(tx)?;
+        if !agent_kinds.is_empty() {
+            let kind_ph = placeholders(1, agent_kinds.len());
+            for chunk in all_agents.chunks(SQL_IN_CHUNK_SIZE) {
+                let id_ph = placeholders(1 + agent_kinds.len(), chunk.len());
+                let sess_param = 1 + agent_kinds.len() + chunk.len();
+                let sql = format!(
+                    "DELETE FROM durable_state_events
+                     WHERE kind IN ({kind_ph})
+                       AND subject_id IN ({id_ph})
+                       AND (
+                           NOT json_valid(payload_json)
+                           OR COALESCE(json_extract(payload_json, '$.agent.session_id'), json_extract(payload_json, '$.session_id')) IS NULL
+                           OR COALESCE(json_extract(payload_json, '$.agent.session_id'), json_extract(payload_json, '$.session_id')) = ?{sess_param}
+                       )"
+                );
+                let mut params_vec: Vec<&dyn rusqlite::ToSql> =
+                    Vec::with_capacity(agent_kinds.len() + chunk.len() + 1);
+                for kind in &agent_kinds {
+                    params_vec.push(kind);
+                }
+                for id in chunk {
+                    params_vec.push(id);
+                }
+                params_vec.push(&session_id);
+                removed += tx.execute(&sql, params_vec.as_slice())?;
+            }
+        }
     }
     removed += tx.execute(
         "DELETE FROM durable_state_events
@@ -167,21 +388,60 @@ pub(crate) fn purge_session_rows_in(
                 AND json_extract(payload_json, '$.session_id') = ?1)",
         [session_id],
     )?;
-    for agent_id in &all_agents {
-        removed += exec_if_table(
-            tx,
-            "durable_state_owner_checkpoint_entities",
-            "DELETE FROM durable_state_owner_checkpoint_entities
-             WHERE entity_kind = 'agents' AND entity_id = ?1",
-            [agent_id.as_str()],
-        )?;
-        removed += exec_if_table(
-            tx,
-            "durable_state_checkpoint_entities",
-            "DELETE FROM durable_state_checkpoint_entities
-             WHERE entity_kind = 'agents' AND entity_id = ?1",
-            [agent_id.as_str()],
-        )?;
+    if !all_agents.is_empty() {
+        if table_exists(tx, "durable_state_owner_checkpoint_entities")? {
+            let owners = distinct_owner_checkpoint_owners(tx)?;
+            if !owners.is_empty() {
+                let owner_ph = placeholders(1, owners.len());
+                for chunk in all_agents.chunks(SQL_IN_CHUNK_SIZE) {
+                    let id_ph = placeholders(1 + owners.len(), chunk.len());
+                    let sess_param = 1 + owners.len() + chunk.len();
+                    let sql = format!(
+                        "DELETE FROM durable_state_owner_checkpoint_entities
+                         WHERE owner_id IN ({owner_ph})
+                           AND entity_kind = 'agents'
+                           AND entity_id IN ({id_ph})
+                           AND (
+                               NOT json_valid(payload_json)
+                               OR json_extract(payload_json, '$.session_id') IS NULL
+                               OR json_extract(payload_json, '$.session_id') = ?{sess_param}
+                           )"
+                    );
+                    let mut params_vec: Vec<&dyn rusqlite::ToSql> =
+                        Vec::with_capacity(owners.len() + chunk.len() + 1);
+                    for owner in &owners {
+                        params_vec.push(owner);
+                    }
+                    for id in chunk {
+                        params_vec.push(id);
+                    }
+                    params_vec.push(&session_id);
+                    removed += tx.execute(&sql, params_vec.as_slice())?;
+                }
+            }
+        }
+        if table_exists(tx, "durable_state_checkpoint_entities")? {
+            for chunk in all_agents.chunks(SQL_IN_CHUNK_SIZE) {
+                let id_ph = placeholders(1, chunk.len());
+                let sess_param = 1 + chunk.len();
+                let sql = format!(
+                    "DELETE FROM durable_state_checkpoint_entities
+                     WHERE entity_kind = 'agents'
+                       AND entity_id IN ({id_ph})
+                       AND (
+                           NOT json_valid(payload_json)
+                           OR json_extract(payload_json, '$.session_id') IS NULL
+                           OR json_extract(payload_json, '$.session_id') = ?{sess_param}
+                       )"
+                );
+                let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+                for id in chunk {
+                    params_vec.push(id);
+                }
+                params_vec.push(&session_id);
+                removed += tx.execute(&sql, params_vec.as_slice())?;
+            }
+        }
     }
 
     // 4. Legacy monolithic snapshots, if any still reference this session.
@@ -241,6 +501,18 @@ pub(crate) fn purge_session_rows_in(
                     [session_id],
                 )?;
             }
+        }
+        if table_exists(tx, "agent_registration_labels")?
+            && table_exists(tx, "agent_registrations")?
+        {
+            removed += tx.execute(
+                "DELETE FROM agent_registration_labels
+                 WHERE registration_id IN (
+                     SELECT id FROM agent_registrations
+                     WHERE task_id IN (SELECT task_id FROM agent_tasks WHERE room_id = ?1)
+                 )",
+                [session_id],
+            )?;
         }
         if table_exists(tx, "agent_reply_turn_outcomes")? && table_exists(tx, "agent_reply_turns")?
         {
@@ -529,6 +801,45 @@ pub(crate) fn write_purge_deleted_session(
 }
 
 impl DurableKernelStateStore {
+    /// Whether `session_id` has a durable `session.deleted` mark as its latest lifecycle event
+    /// and is not in `retired_sessions`. Returns `false` for live Rooms, closed/archived (retired)
+    /// Rooms, and Rooms belonging to other kernels.
+    pub fn session_deletion_recorded(&self, session_id: &str) -> Result<bool, DaemonError> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Ok(false);
+        }
+        let connection = self.lock_connection("durable_state.session_deletion_recorded")?;
+        let read_err = |error: rusqlite::Error| DaemonError::LocalTransport {
+            operation: "durable_state.session_deletion_recorded",
+            message: error.to_string(),
+        };
+        if connection_table_exists(&connection, "retired_sessions").map_err(read_err)? {
+            let retired: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM retired_sessions WHERE session_id = ?1 LIMIT 1)",
+                    [session_id],
+                    |row| row.get(0),
+                )
+                .map_err(read_err)?;
+            if retired {
+                return Ok(false);
+            }
+        }
+        let latest_kind: Option<String> = connection
+            .query_row(
+                "SELECT kind FROM durable_state_events
+                 WHERE subject_id = ?1
+                   AND kind IN ('session.created', 'session.ended', 'session.deleted')
+                 ORDER BY sequence DESC LIMIT 1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(read_err)?;
+        Ok(latest_kind.as_deref() == Some("session.deleted"))
+    }
+
     /// Positive proof lookup for deleting an already-deleted conversation again by ID.
     /// Returns `Some((tombstone, agent_ids))` ONLY when `durable_state_events` holds a
     /// `session.deleted` mark as the latest lifecycle event for `session_id` and it is not
@@ -588,26 +899,13 @@ impl DurableKernelStateStore {
                 operation: "durable_state.deleted_session_tombstone",
                 message: error.to_string(),
             })?;
-        let mut agent_ids: BTreeSet<String> = session
-            .agents()
-            .iter()
-            .map(|agent| agent.id().to_string())
-            .collect();
-        for table in ["agent_tasks", "agent_inbox"] {
-            if connection_table_exists(&connection, table).map_err(read_err)? {
-                let mut stmt = connection
-                    .prepare(&format!(
-                        "SELECT DISTINCT agent_id FROM {table} WHERE room_id = ?1"
-                    ))
-                    .map_err(read_err)?;
-                let rows = stmt
-                    .query_map([session_id], |row| row.get::<_, String>(0))
-                    .map_err(read_err)?;
-                for row in rows {
-                    agent_ids.insert(row.map_err(read_err)?);
-                }
-            }
-        }
+        let agent_ids = collect_owned_session_agents(
+            &connection,
+            session_id,
+            session.agents().iter().map(|agent| agent.id().to_string()),
+            &BTreeSet::new(),
+        )
+        .map_err(read_err)?;
         Ok(Some((
             session.durable_deletion_tombstone(),
             agent_ids.into_iter().collect(),
@@ -646,6 +944,29 @@ impl DurableKernelStateStore {
             .optional()
             .map_err(read_err)?;
         Ok(session_id)
+    }
+
+    /// Resolves the single authoritative list of agent IDs owned by `session_id` before any
+    /// store deletes rows, excluding any agent currently living in another Room
+    /// (`foreign_live_agents`) and applying positive-proof ownership (`unknown = keep`).
+    pub fn resolve_owned_session_agents(
+        &self,
+        session_id: &str,
+        initial_agent_ids: &[String],
+        foreign_live_agents: &BTreeSet<String>,
+    ) -> Result<Vec<String>, DaemonError> {
+        let connection = self.lock_connection("durable_state.resolve_owned_session_agents")?;
+        let owned = collect_owned_session_agents(
+            &connection,
+            session_id,
+            initial_agent_ids.iter().cloned(),
+            foreign_live_agents,
+        )
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.resolve_owned_session_agents",
+            message: error.to_string(),
+        })?;
+        Ok(owned.into_iter().collect())
     }
 
     /// Purges all word-bearing rows for one deleted conversation in `state.db` and truncates

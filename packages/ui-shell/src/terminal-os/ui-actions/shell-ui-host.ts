@@ -3,7 +3,7 @@
 // Carries out an agent's call on this screen so the person sees it happen: the agent's named pointer moves to the control, a ring shows
 // on it, then the same function the control calls runs. The pill names every agent using the screen until 3 s after its last call.
 // Nothing here can be turned off by the agent, and the person's own clicks never cancel a call; the agent's Stop does.
-import type { Store, UiAgent, UiCall, UiSurfaceHost } from "@chariox/terminal-domain"
+import type { KernelId, Store, UiAgent, UiCall, UiSurfaceHost } from "@chariox/terminal-domain"
 // Imported from its own module, not the package index: only the UI surface's chunks load the hub.
 import { UiActionFailure } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-hub.js"
 import { activeDesk } from "@chariox/terminal-os-model"
@@ -23,8 +23,19 @@ export interface ShellUiHostDeps {
   readonly presence: Store<UiPresence>
   /** Called after an agent action opens or focuses a surface (app, Browser, Room, Project, window) so overlays can step aside (Row 1372). */
   readonly onSurfaceOpened?: () => void
+  /** Returns true when the agent is already known to be stopped/idle so its presence clears at once instead of lingering. */
+  readonly isAgentStopped?: (agentId: string) => boolean
   readonly wait?: (delayMs: number, signal: AbortSignal) => Promise<void>
   readonly schedule?: (run: () => void, delayMs: number) => () => void
+}
+
+export interface ShellUiHost extends UiSurfaceHost {
+  /** Clears an agent's presence immediately (zero linger), e.g. when its turn stops. */
+  clearAgent(agentId: string): void
+  /** Clears every agent tied only to a kernel that just disconnected or went away. */
+  clearKernel(kernelId: KernelId): void
+  /** True while the agent has an active UI call running on this surface. */
+  isActive(agentId: string): boolean
 }
 
 const surfaceOpeningActions = new Set(["app.open", "app.open_installed", "room.open", "project.open", "window.focus"])
@@ -55,32 +66,59 @@ const tipOf = (control: string, rect: UiRect, element?: Element) => {
   return { x: rect.left + rect.width / 2, y: control.startsWith("window:") ? rect.top + Math.min(16, rect.height / 2) : rect.top + rect.height / 2 }
 }
 
-export function createShellUiHost(deps: ShellUiHostDeps): UiSurfaceHost {
+export function createShellUiHost(deps: ShellUiHostDeps): ShellUiHost {
   const presence = deps.presence
   const pause = deps.wait ?? wait
   const schedule = deps.schedule ?? ((run, delayMs) => { const timer = setTimeout(run, delayMs); return () => clearTimeout(timer) })
   const active = new Map<string, number>()
   const lingering = new Map<string, () => void>()
+  const agentKernels = new Map<string, Set<KernelId>>()
 
-  const begin = (agent: UiAgent) => {
+  const removeAgent = (agentId: string) => {
+    lingering.get(agentId)?.()
+    lingering.delete(agentId)
+    active.delete(agentId)
+    agentKernels.delete(agentId)
+    presence.update(current => {
+      const nextPointer = current.pointer?.agent.id === agentId ? null : current.pointer
+      const nextRing = current.ring?.agent.id === agentId ? null : current.ring
+      const nextUsing = current.using.filter(each => each.id !== agentId)
+      if (nextPointer === current.pointer && nextRing === current.ring && nextUsing.length === current.using.length) return current
+      return { pointer: nextPointer, ring: nextRing, using: nextUsing }
+    })
+  }
+
+  const begin = (call: UiCall) => {
+    const agent = call.agent
     lingering.get(agent.id)?.()
     lingering.delete(agent.id)
     active.set(agent.id, (active.get(agent.id) ?? 0) + 1)
+    let kernels = agentKernels.get(agent.id)
+    if (!kernels) {
+      kernels = new Set<KernelId>()
+      agentKernels.set(agent.id, kernels)
+    }
+    kernels.add(call.kernelId)
     presence.update(current => current.using.some(each => each.id === agent.id) ? current : { ...current, using: [...current.using, agent] })
   }
-  const end = (agent: UiAgent) => {
-    const left = (active.get(agent.id) ?? 1) - 1
+  const end = (agent: UiAgent, immediate: boolean) => {
+    const currentActive = active.get(agent.id)
+    if (currentActive === undefined) {
+      if (immediate || deps.isAgentStopped?.(agent.id)) removeAgent(agent.id)
+      return
+    }
+    const left = currentActive - 1
     if (left > 0) { active.set(agent.id, left); return }
     active.delete(agent.id)
+    if (immediate || deps.isAgentStopped?.(agent.id)) {
+      removeAgent(agent.id)
+      return
+    }
     presence.update(current => current.ring?.agent.id === agent.id ? { ...current, ring: null } : current)
     lingering.set(agent.id, schedule(() => {
       lingering.delete(agent.id)
       if (active.has(agent.id)) return
-      presence.update(current => ({
-        pointer: current.pointer?.agent.id === agent.id ? null : current.pointer,
-        ring: current.ring?.agent.id === agent.id ? null : current.ring,
-        using: current.using.filter(each => each.id !== agent.id),
-      }))
+      removeAgent(agent.id)
     }, presenceTiming.lingerMs))
   }
 
@@ -153,12 +191,25 @@ export function createShellUiHost(deps: ShellUiHostDeps): UiSurfaceHost {
 
   return {
     declarations: async () => (await import("./shell-ui-catalogue.js")).shellUiDeclarations,
+    clearAgent: removeAgent,
+    clearKernel(kernelId) {
+      for (const [agentId, kernels] of [...agentKernels.entries()]) {
+        if (!kernels.delete(kernelId)) continue
+        if (kernels.size === 0) removeAgent(agentId)
+      }
+    },
+    isActive: agentId => (active.get(agentId) ?? 0) > 0,
     async run(call, signal) {
-      begin(call.agent)
+      begin(call)
+      const onAbort = () => {
+        if ((active.get(call.agent.id) ?? 0) <= 1) removeAgent(call.agent.id)
+      }
+      signal.addEventListener("abort", onAbort, { once: true })
       try {
         return await carryOut(call, signal)
       } finally {
-        end(call.agent)
+        signal.removeEventListener("abort", onAbort)
+        end(call.agent, signal.aborted)
       }
     },
   }

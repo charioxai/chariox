@@ -38,6 +38,8 @@ pub use launch_args::{claude_args_with_execution_config, normalized_claude_model
 pub(crate) use mcp_config::CLAUDE_MCP_CONFIG_PLACEHOLDER;
 pub use mcp_config::CLAUDE_RUNTIME_MCP_SERVER;
 pub use mcp_config::{materialize_runtime_claude_mcp_config, ClaudeMcpConfigFile};
+use native_tui::claude_native_tui_args;
+pub(super) use native_tui::prepare_claude_native_tui_files;
 pub use native_tui::{
     claude_native_hidden_context_room, claude_native_permission_interaction_id,
     ensure_claude_native_hidden_context_fits, fit_claude_native_hidden_context,
@@ -46,7 +48,6 @@ pub use native_tui::{
     CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES, CLAUDE_PANE_STATUS_FILE_ENV,
     CLAUDE_TERMINAL_MODEL_FILE_ENV, CLAUDE_TERMINAL_MODE_FILE_ENV,
 };
-use native_tui::{claude_native_tui_args, prepare_claude_native_tui_files};
 pub use project_trust::trusted_workspace_notice;
 use project_trust::{ClaudeStateUpdate, StateChange};
 pub use usage_capture::hook_node;

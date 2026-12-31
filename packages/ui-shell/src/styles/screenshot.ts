@@ -76,51 +76,51 @@ export const browserStyles = `
 .kernel-browser-native { position: absolute; display: flex; flex-direction: column; }
 .kernel-browser-band-slot { --band-toolbar-bg: var(--paper); position: relative; flex: none; background: var(--paper); container: kernel-browser-bar / inline-size; }
 /* Chrome's toolbar row is the lower 46 of the band's 87 px; the actions cover its right end (menu and profile icons). The actions share the page layers' stacking level and sit above them, popups and the drawer: the Vault menu opens down over the page. */
-.kernel-browser-band-actions { position: absolute; right: 0; bottom: 0; z-index: var(--z-overlay); display: flex; align-items: center; gap: var(--density-gap); height: 53%; padding: 0 var(--density-gap); background: var(--band-toolbar-bg); }
+.kernel-browser-band-actions { position: absolute; right: 0; bottom: 0; z-index: var(--z-sidebar); display: flex; align-items: center; gap: var(--density-gap); height: 53%; padding: 0 var(--density-gap); background: var(--band-toolbar-bg); }
 .kernel-browser-band { display: block; width: 100%; height: 100%; outline: none; }
 .kernel-browser-native-page { position: relative; flex: 1; min-height: 0; }
 .kernel-browser-plain, .kernel-browser-plain-page { display: contents; }
-.kernel-browser-popup { position: absolute; z-index: calc(var(--z-raised) + 2); overflow: hidden; }
+.kernel-browser-popup { position: absolute; z-index: var(--z-lifted); overflow: hidden; }
 .kernel-browser-popup:not([data-painted]) { visibility: hidden; }
 .kernel-browser-popup[data-warm] { visibility: hidden; }
 .kernel-browser-layer { position: absolute; inset: 0; }
-.kernel-browser-window-layer { position: absolute; inset: 0; z-index: calc(var(--z-raised) - 1); display: block; width: 100%; height: 100%; pointer-events: none; }
+.kernel-browser-window-layer { position: absolute; inset: 0; z-index: var(--z-base); display: block; width: 100%; height: 100%; pointer-events: none; }
 .kernel-browser-native-page[data-window-front] .kernel-browser-layer { opacity: 0; pointer-events: none; }
 /* Chrome's own window pixels sit under the mirror only while a Tab opens or changes. Left painted under the shown page they showed through its translucent parts (a fading banner, an animation), as doubled text. */
 .kernel-browser-native-page:not([data-window-front]) .kernel-browser-window-layer { visibility: hidden; }
-.kernel-browser-layer[data-incoming] { z-index: calc(var(--z-raised) - 1); }
+.kernel-browser-layer[data-incoming] { z-index: var(--z-base); }
 .kernel-browser-layer:not([data-incoming]) { z-index: var(--z-raised); }
-.kernel-browser-layer[data-background] { visibility: hidden; z-index: calc(var(--z-raised) - 1); }
+.kernel-browser-layer[data-background] { visibility: hidden; z-index: var(--z-base); }
 /* The page runtime shows its frame with an inline visibility: visible, which would show a retained Tab through its hidden layer (and make a region capture refuse the overlap). */
 .kernel-browser-layer[data-background] iframe { visibility: hidden !important; }
 .kernel-browser-layer[data-left], .kernel-browser-layer[data-left] * { visibility: hidden !important; }
-.kernel-browser-tab-loading { position: absolute; inset: 0; z-index: calc(var(--z-raised) + 2); pointer-events: none; }
+.kernel-browser-tab-loading { position: absolute; inset: 0; z-index: var(--z-lifted); pointer-events: none; }
 .kernel-browser-tab-loading-bar { position: absolute; left: 0; top: 0; height: var(--density-pad-block); width: 40%; background: var(--accent); animation: kernel-browser-tab-loading-bar calc(var(--ms) * 1100) ease-in-out infinite; }
 .kernel-browser-tab-loading-spinner { position: absolute; left: 50%; top: 40%; width: calc(var(--ui-text-small) * 2); height: calc(var(--ui-text-small) * 2); margin: calc(var(--ui-text-small) * -1) 0 0 calc(var(--ui-text-small) * -1); border-radius: 50%; border: calc(var(--px) * 2) solid color-mix(in srgb, var(--text) 12%, transparent); border-top-color: var(--accent); animation: kernel-browser-tab-loading-spin calc(var(--ms) * 800) linear infinite; }
 @keyframes kernel-browser-tab-loading-bar { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
 @keyframes kernel-browser-tab-loading-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .kernel-browser-tab-loading-bar, .kernel-browser-tab-loading-spinner { animation-duration: var(--ap-shimmer-duration); } }
 /* The page below a notice stays clickable; only its button takes the pointer. */
-.kernel-browser-notice { pointer-events: none; position: absolute; left: var(--ap-gap); bottom: var(--ap-gap); z-index: calc(var(--z-raised) + 2); max-width: min(40rem, calc(100% - var(--ap-gap) * 2)); margin: 0; padding: var(--density-gap) var(--ap-gap); border-radius: var(--agent-pane-radius); background: var(--surface-selected); color: var(--text); }
+.kernel-browser-notice { pointer-events: none; position: absolute; left: var(--ap-gap); bottom: var(--ap-gap); z-index: var(--z-lifted); max-width: min(40rem, calc(100% - var(--ap-gap) * 2)); margin: 0; padding: var(--density-gap) var(--ap-gap); border-radius: var(--agent-pane-radius); background: var(--surface-selected); color: var(--text); }
 .kernel-browser-notice-action { pointer-events: auto; }
-/* Stands above the "Video fallback" notice, which has the same corner. */
-.kernel-browser-typing-lost { bottom: calc(var(--ap-gap) * 2 + 2.5rem); }
+/* Stands above a page notice (failure, restarting, or stopped view) when one occupies the same corner. */
+.kernel-browser-page[data-has-notice] .kernel-browser-typing-lost { bottom: calc(var(--ap-gap) * 2 + 2.5rem); }
 .screenshot-kernel-browser-surface { background: var(--paper); display: block; width: 100%; height: 100%; object-fit: contain; touch-action: none; touch-action: pinch-zoom; }
 .screenshot-kernel-browser-surface[data-anchor="top"] { object-position: 50% 0; }
 .screenshot-kernel-browser-surface[hidden] { display: none; }
 .kernel-browser-page-surface { position: absolute; inset: 0; overflow: hidden; background: var(--paper); }
 .kernel-browser-page-placeholder { position: absolute; inset: 0; z-index: var(--z-raised); display: grid; place-items: center; background: var(--paper); color: var(--muted); pointer-events: none; }
-.kernel-browser-page-picture { position: absolute; inset: 0; z-index: var(--z-raised); display: block; width: 100%; height: 100%; pointer-events: none; user-select: none; }
+.kernel-browser-page-picture { position: absolute; inset: 0; z-index: var(--z-raised); display: block; width: 100%; height: 100%; object-fit: contain; object-position: center; pointer-events: none; user-select: none; }
 .kernel-browser-empty { pointer-events: auto; }
 .kernel-browser-empty .kernel-browser-new-tab { width: calc(var(--px) * 56); height: calc(var(--px) * 56); margin: 0; font-size: var(--ui-text); }
 .kernel-browser-empty-failed { display: flex; flex-direction: column; align-items: center; gap: var(--ap-gap); max-width: min(24rem, calc(100% - var(--ap-gap) * 2)); text-align: center; }
 .kernel-browser-empty-message { margin: 0; color: var(--muted); font-size: var(--ui-text-small); line-height: 1.45; }
 .kernel-browser-page-inputs, .kernel-browser-page-pointer { position: absolute; inset: 0; transform-origin: 0 0; }
-.kernel-browser-page-pointer { z-index: calc(var(--z-raised) + 3); pointer-events: none; }
+.kernel-browser-page-pointer { z-index: var(--z-overlay); pointer-events: none; }
 /* Under two fingers the page is one picture that the compositor scales. Let go, it is drawn once more at its new size, sharp. */
 .kernel-browser-page-surface:is([data-page-zoom-held], [data-page-zoom-moves]) > :is(.kernel-browser-page-inputs, .kernel-browser-page-pointer) { will-change: transform; }
 .kernel-browser-page-surface[data-page-zoom-moves] > :is(.kernel-browser-page-inputs, .kernel-browser-page-pointer) { transition: transform var(--move-duration, var(--desk-slide-duration)) ease-out; }
-.kernel-browser-agent-pointer { position: absolute; z-index: calc(var(--z-raised) + 3); display: flex; align-items: flex-start; gap: var(--density-pad-block); color: var(--terminal-prompt); pointer-events: none; transition: left calc(var(--ms) * 156) ease-out, top calc(var(--ms) * 156) ease-out, opacity var(--desk-slide-duration); }
+.kernel-browser-agent-pointer { position: absolute; z-index: var(--z-overlay); display: flex; align-items: flex-start; gap: var(--density-pad-block); color: var(--terminal-prompt); pointer-events: none; transition: left calc(var(--ms) * 156) ease-out, top calc(var(--ms) * 156) ease-out, opacity var(--desk-slide-duration); }
 .kernel-browser-agent-pointer[data-color="green"] { color: var(--pane-ansi-green); }
 .kernel-browser-agent-pointer[data-color="blue"] { color: var(--pane-ansi-blue); }
 .kernel-browser-agent-pointer[data-color="cyan"] { color: var(--pane-ansi-cyan); }
@@ -140,7 +140,7 @@ export const browserStyles = `
 .kernel-browser-agent-pointer[data-dimmed] { opacity: .34; }
 .kernel-browser-mirror { position: absolute; }
 /* The page's overlay scroll thumbs (no scrollbar takes room in the page): one per axis, over the page area, fading after a scroll. */
-.kernel-browser-scroll-thumbs { position: absolute; z-index: calc(var(--z-raised) + 1); overflow: hidden; pointer-events: none; }
+.kernel-browser-scroll-thumbs { position: absolute; z-index: var(--z-lifted); overflow: hidden; pointer-events: none; }
 .kernel-browser-scroll-thumb { position: absolute; box-sizing: border-box; border: var(--px) solid color-mix(in srgb, white 26%, transparent); border-radius: calc(var(--px) * 999); background: color-mix(in srgb, black 44%, transparent); opacity: 0; pointer-events: none; will-change: transform, opacity; }
 .kernel-browser-scroll-thumb[data-axis="y"] { top: 0; right: var(--density-pad-block); width: calc(var(--px) * 6); transition: opacity calc(var(--ms) * 200) ease-out, width calc(var(--ms) * 120) ease-out; }
 .kernel-browser-scroll-thumb[data-axis="x"] { left: 0; bottom: var(--density-pad-block); height: calc(var(--px) * 6); transition: opacity calc(var(--ms) * 200) ease-out, height calc(var(--ms) * 120) ease-out; }
@@ -151,12 +151,12 @@ export const browserStyles = `
 .kernel-browser-scroll-thumb[data-shown][data-axis="x"]:hover { height: calc(var(--px) * 8); }
 .kernel-browser-scroll-thumb[hidden] { display: none; }
 /* The previous page stays visible but inert while the next document fills (handover): a click there is not delivered, so the cursor says the page is busy. */
-.kernel-browser-mirror[data-mirror-busy] { cursor: progress; }
-.kernel-browser-recovery { position: absolute; bottom: var(--ap-gap); left: var(--ap-gap); right: var(--ap-gap); z-index: calc(var(--z-raised) + 1); margin: 0; padding: var(--ap-kind) calc(var(--px) * 14); background: var(--panel); color: var(--text); box-shadow: var(--window-shadow); }
+.kernel-browser-mirror[data-mirror-busy] { cursor: var(--cursor-progress); }
+.kernel-browser-recovery { position: absolute; bottom: var(--ap-gap); left: var(--ap-gap); right: var(--ap-gap); z-index: var(--z-lifted); margin: 0; padding: var(--ap-kind) var(--size-14); background: var(--panel); color: var(--text); box-shadow: var(--window-shadow); }
 /* A page dialog belongs to its Browser viewport only, leaving the rest of the desktop usable. */
 .kernel-browser-page > .kernel-browser-dialog-layer,
-.kernel-browser-page > [data-browser-dialog-theme] > .kernel-browser-dialog-layer { position: absolute; inset: 0; z-index: calc(var(--z-raised) + 4); padding: var(--density-pad-inline); }
-.kernel-browser-page > [data-browser-dialog-theme] { position: absolute; inset: 0; z-index: calc(var(--z-raised) + 4); }
+.kernel-browser-page > [data-browser-dialog-theme] > .kernel-browser-dialog-layer { position: absolute; inset: 0; z-index: var(--z-sidebar); padding: var(--density-pad-inline); }
+.kernel-browser-page > [data-browser-dialog-theme] { position: absolute; inset: 0; z-index: var(--z-sidebar); }
 /* An offer waits in the bottom-right corner: the page above and beside it stays clear and takes the clicks. */
 .terminal-os .shell-overlay.kernel-browser-offer-layer { place-items: end end; background: none; backdrop-filter: none; pointer-events: none; }
 [data-browser-dialog-theme="beside"] { pointer-events: none; }
@@ -173,9 +173,9 @@ export const browserStyles = `
 /** The frame a person draws around the part of the screen to capture. */
 export const captureStyles = `
 .screenshot-capture-overlay {
-  position: fixed; inset: 0; z-index: calc(var(--z-toast) * 21474836 + 47); margin: 0; padding: 0; border: 0;
+  position: fixed; inset: 0; z-index: var(--z-approval); margin: 0; padding: 0; border: 0;
   width: 100vw; height: 100vh; max-width: none; max-height: none;
-  cursor: crosshair; background: transparent; touch-action: none;
+  cursor: var(--cursor-crosshair); background: transparent; touch-action: none;
 }
 .screenshot-capture-overlay::backdrop { background: transparent; }
 .screenshot-capture-selection {

@@ -16,7 +16,7 @@ use control::WatchCommand;
 #[cfg(any(test, feature = "test-support"))]
 pub use control::{
     age_samples_for_test, hold_registry_for_test, pause_sampling_for_key,
-    register_paused_process_for_test, stop_released,
+    register_paused_process_for_test, register_running_command_for_test, stop_released,
 };
 pub use control::{
     end_owner, lists_process, outside_ended_for_key, start_now_for_key, stop_for_key,

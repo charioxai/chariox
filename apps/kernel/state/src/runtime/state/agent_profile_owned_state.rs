@@ -84,7 +84,7 @@ impl KernelRuntimeOwnedState {
     ) -> Result<crate::provider::RuntimeProviderRun, DaemonError> {
         use crate::durable_state::agent_lifecycle::{occurrence, Operation};
 
-        let jobs: Vec<_> = self
+        let jobs_before: Vec<_> = self
             .kernel_access
             .lock()
             .expect("access state poisoned")
@@ -98,8 +98,18 @@ impl KernelRuntimeOwnedState {
             .provider_store
             .terminate_run_provider_only(session_id, run_id)?
             .into_run();
-        // Provider process cleanup runs off the request path. Revoke covers
-        // synchronously once termination succeeds, even if PTY removal stalls.
+        // Provider process cleanup runs off the request path. Revoke both job and
+        // process covers synchronously once termination succeeds, even if PTY
+        // removal stalls.
+        let removed_jobs = self.retire_reach_covered_jobs(
+            run_id,
+            crate::runtime::kernel_access::Refusal::EndedHolderExited,
+        );
+        let jobs = if removed_jobs.is_empty() {
+            jobs_before
+        } else {
+            removed_jobs.into_iter().map(|job| job.name).collect()
+        };
         let processes = self
             .provider_process_tracking
             .write()

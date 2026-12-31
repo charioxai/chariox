@@ -463,6 +463,10 @@ impl KernelRuntimeOwnedState {
         } else {
             resolution.reply.clone()
         };
+        let stored = secret_entry.is_some()
+            && resolution.status == "answered"
+            && resolution.choice_id.as_deref() == Some("secret");
+        let has_username = stored && resolution.site_login;
         self.durable_state_store
             .agent_lifecycle(Operation::WakeOccurred {
                 id: wake.id.clone(),
@@ -475,14 +479,16 @@ impl KernelRuntimeOwnedState {
                         "status": super::tool_dispatch::popup_status(resolution.status, resolution.choice_id.as_deref()),
                         "choice_id": resolution.choice_id, "reply": reply,
                         "credential_id": secret_entry,
-                        "stored": secret_entry.is_some() && resolution.status == "answered"
-                            && resolution.choice_id.as_deref() == Some("secret"),
+                        "stored": stored,
                         "answered_by": answerer.map(|a| a.caller_id.as_str()).or(caller),
                         "user_id": answerer.and_then(|a| a.user_id.as_deref()).or(caller),
                         "agent_id": answerer.and_then(|a| a.metaagent_id.as_deref()),
                         "client_id": answerer.map(|a| a.client_id.as_deref().unwrap_or(&a.caller_id)),
                         "connection_class": answerer.and_then(|a| a.connection_class),
                     });
+                    if has_username {
+                        payload["has_username"] = true.into();
+                    }
                     if !resolution.files.is_empty() {
                         payload["files"] =
                             serde_json::to_value(&resolution.files).unwrap_or_default();

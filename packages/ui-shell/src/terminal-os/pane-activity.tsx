@@ -9,7 +9,7 @@ import { ActionControl } from "./action-control.js"
 import { useAgentPaneCommands } from "./agent-pane-commands.js"
 import { Icon } from "./icon.js"
 import { Overlay } from "./overlay.js"
-import { formatWaitAge, formatWaitClock, isSubAgentWait, livenessWithoutSubAgents, runningStepWaitNote, waitReasonText, waitTaskDisplayName, type AgentRef, type Navigator, type RoomAgent, type RoomLiveness, type RoomSession, type RoomWaitEvent } from "@chariox/terminal-domain"
+import { WAIT_ALREADY_ENDED, WAIT_HAS_OTHER_OPEN_WORK, formatWaitAge, formatWaitClock, isSubAgentWait, livenessWithoutSubAgents, runningStepWaitNote, waitReasonText, waitTaskDisplayName, type AgentRef, type Navigator, type RoomAgent, type RoomLiveness, type RoomSession, type RoomWaitEvent } from "@chariox/terminal-domain"
 import type { ActivityStatus } from "./activity-run.js"
 import { disclose } from "./use-pane-scroll.js"
 import { formatElapsed, usePaneNow, type RunTime } from "./pane-tick.js"
@@ -176,6 +176,146 @@ function waitSummarySentence(events: readonly RoomWaitEvent[], now: number): str
   return `Waiting for ${label}${suffix} and ${events.length - 1} more`
 }
 
+export type StopWaitOperation =
+  | { readonly kind: "wait"; readonly taskId: string; readonly startedAtMs: number; readonly events: readonly RoomWaitEvent[] }
+  | { readonly kind: "wake"; readonly wakeId: string; readonly event: RoomWaitEvent }
+
+export interface StopWaitsPlan {
+  readonly stoppable: readonly RoomWaitEvent[]
+  readonly skipped: number
+  readonly stopsAll: boolean
+  readonly operations: readonly StopWaitOperation[]
+}
+
+/** Row 3046: computes which waits can be stopped safely in one click without touching sub-agents, cards, or goals.
+ *  Shared between TranscriptWaitRow and the `agent.wait_cancel` (`all: true`) pane command. */
+export function planStoppableWaits({
+  events,
+  stops,
+  goalTaskIds,
+  readOnly = false,
+  unreachable = false,
+}: {
+  readonly events: readonly RoomWaitEvent[]
+  readonly stops: { readonly waits: readonly string[]; readonly wakes: readonly string[] }
+  readonly goalTaskIds?: readonly string[] | undefined
+  readonly readOnly?: boolean
+  readonly unreachable?: boolean
+}): StopWaitsPlan {
+  const waitKeyCounts = new Map<string, number>()
+  for (const event of events) {
+    if (!event.taskId) continue
+    const key = `${event.taskId}@${event.waitStartedAtMs}`
+    waitKeyCounts.set(key, (waitKeyCounts.get(key) ?? 0) + 1)
+  }
+  const canStop = (event: RoomWaitEvent): boolean => {
+    if (readOnly || unreachable) return false
+    if (isSubAgentWait(event) || event.kind === "card") return false
+    if (event.taskId && goalTaskIds?.includes(event.taskId)) return false
+    if (event.cancelWakeId) return true
+    if (!event.taskId || event.sharesWaitWithCard) return false
+    return (waitKeyCounts.get(`${event.taskId}@${event.waitStartedAtMs}`) ?? 0) === 1
+  }
+  const subAgentCount = events.filter(isSubAgentWait).length
+  const taskEvents = events.filter(event => !isSubAgentWait(event))
+  const shown = taskEvents.filter(event =>
+    !stops.waits.includes(`${event.taskId}@${event.waitStartedAtMs}`)
+    && !(event.cancelWakeId !== undefined && stops.wakes.includes(event.cancelWakeId)),
+  )
+  const stoppable: RoomWaitEvent[] = []
+  const stoppableIds = new Set<string>()
+  for (const event of shown) {
+    if (canStop(event)) {
+      stoppable.push(event)
+      stoppableIds.add(event.id)
+    }
+  }
+  const skipped = subAgentCount + (shown.length - stoppable.length)
+  const stopsAll = stoppable.length > 0 && skipped === 0
+
+  // Any taskId@waitStartedAtMs that carries a sub-agent, card, goal, or non-stoppable wait must NEVER use cancelWait.
+  const nonStoppableTaskKeys = new Set<string>()
+  for (const event of events) {
+    if (!event.taskId) continue
+    if (isSubAgentWait(event) || !stoppableIds.has(event.id) || event.sharesWaitWithCard) {
+      nonStoppableTaskKeys.add(`${event.taskId}@${event.waitStartedAtMs}`)
+    }
+  }
+  const byTaskKey = new Map<string, RoomWaitEvent[]>()
+  for (const event of stoppable) {
+    const key = event.taskId && event.waitStartedAtMs > 0 ? `${event.taskId}@${event.waitStartedAtMs}` : ""
+    const group = byTaskKey.get(key) ?? []
+    group.push(event)
+    byTaskKey.set(key, group)
+  }
+  const operations: StopWaitOperation[] = []
+  const seenWakeIds = new Set<string>()
+  for (const [key, group] of byTaskKey) {
+    if (key !== "" && group.length >= 2 && !nonStoppableTaskKeys.has(key)) {
+      operations.push({
+        kind: "wait",
+        taskId: group[0]!.taskId,
+        startedAtMs: group[0]!.waitStartedAtMs,
+        events: group,
+      })
+      continue
+    }
+    for (const event of group) {
+      if (event.cancelWakeId) {
+        if (seenWakeIds.has(event.cancelWakeId)) continue
+        seenWakeIds.add(event.cancelWakeId)
+        operations.push({ kind: "wake", wakeId: event.cancelWakeId, event })
+      } else {
+        operations.push({ kind: "wait", taskId: event.taskId, startedAtMs: event.waitStartedAtMs, events: [event] })
+      }
+    }
+  }
+  return { stoppable, skipped, stopsAll, operations }
+}
+
+/** Executes a StopWaitsPlan through the existing cancelWait / cancelWake endpoints. */
+export async function executeStopWaitsPlan(
+  session: Pick<RoomSession, "cancelWait" | "cancelWake">,
+  plan: StopWaitsPlan,
+): Promise<{ readonly stopped: number; readonly failed: readonly { readonly reason: string }[] }> {
+  let stopped = 0
+  const failed: { readonly reason: string }[] = []
+  await Promise.all(plan.operations.map(async op => {
+    if (op.kind === "wake") {
+      const result = await session.cancelWake(op.wakeId)
+      if (result.done || result.code === WAIT_ALREADY_ENDED) stopped += 1
+      else failed.push({ reason: result.reason })
+      return
+    }
+    const result = await session.cancelWait(op.taskId, op.startedAtMs)
+    if (result.done) {
+      stopped += op.events.length
+      return
+    }
+    // If a timer fired right as the person pressed Stop (`wait_already_ended`) or another obligation
+    // arrived on the task (`wait_has_other_open_work`), stop each remaining wake individually; any wake
+    // that already ended counts as done with no error shown.
+    if (result.code === WAIT_ALREADY_ENDED || result.code === WAIT_HAS_OTHER_OPEN_WORK) {
+      await Promise.all(op.events.map(async event => {
+        if (event.cancelWakeId) {
+          const wakeResult = await session.cancelWake(event.cancelWakeId)
+          if (wakeResult.done || wakeResult.code === WAIT_ALREADY_ENDED) stopped += 1
+          else failed.push({ reason: wakeResult.reason })
+        } else if (result.code === WAIT_ALREADY_ENDED) {
+          stopped += 1
+        } else {
+          failed.push({ reason: result.reason })
+        }
+      }))
+      return
+    }
+    for (let i = 0; i < op.events.length; i += 1) {
+      failed.push({ reason: result.reason })
+    }
+  }))
+  return { stopped, failed }
+}
+
 /** Row 1256 / Row 2725: the one Waiting row as the last line of the scrolling conversation inside `.agent-terminal`,
  *  styled like a running tool-call line. Holds only tasks (never `sub_agent` waits), always starts collapsed, grows
  *  naturally in the conversation when opened, and closes when leaving the pane. */
@@ -211,9 +351,17 @@ export const TranscriptWaitRow = memo(function TranscriptWaitRow({
     const result = event.cancelWakeId
       ? await session.cancelWake(event.cancelWakeId)
       : await session.cancelWait(event.taskId, event.waitStartedAtMs)
-    if (!result.done) {
+    if (!result.done && result.code !== WAIT_ALREADY_ENDED) {
       reportUiError("waits.cancel-one", new Error(result.reason))
       notifyFailure?.(formatRollbackReason("Couldn’t stop wait", result.reason))
+    }
+  })
+  const stopAll = useAction("waits.cancel-all", async (plan: StopWaitsPlan) => {
+    const outcome = await executeStopWaitsPlan(session, plan)
+    if (outcome.failed.length > 0) {
+      const reason = outcome.failed[0]!.reason
+      reportUiError("waits.cancel-all", new Error(reason))
+      notifyFailure?.(formatRollbackReason("Couldn’t stop wait", reason))
     }
   })
   // Count how many total waits (including sub-agents and cards) share each taskId@waitStartedAtMs,
@@ -297,6 +445,9 @@ export const TranscriptWaitRow = memo(function TranscriptWaitRow({
   const moreCount = firstWait && listed.length > 1 ? listed.length - 1 : 0
   const singleStoppable = !canExpand && firstWait !== null && canStopAlone(firstWait) ? firstWait : null
   const singleStopName = singleStoppable ? waitTaskDisplayName({ kind: singleStoppable.kind ?? "source", label: singleStoppable.label }) : ""
+  const stopPlan = planStoppableWaits({ events, stops, goalTaskIds, readOnly, unreachable })
+  const showBulkStop = stopPlan.stoppable.length >= 2
+  const bulkStopLabel = stopPlan.stopsAll ? "Stop all waits" : `Stop ${stopPlan.stoppable.length} waits`
   return (
     <section ref={sectionRef} className={`ap-step ap-wait ap-wait-row${stalledOnly ? " ap-wait-stalled" : " live"}`} data-wait-row data-wait-reason={stalledOnly ? "stalled" : "waiting"}>
       <div className="ap-step-row" role={canExpand ? undefined : "status"}>
@@ -348,7 +499,7 @@ export const TranscriptWaitRow = memo(function TranscriptWaitRow({
                 </span>
                 {stoppable ? (
                   <ActionControl action="agent.wait_cancel">
-                    <ToolbarButton className="work-icon-action work-delete ap-wait-stop" data-action="cancel-wait-event" label={`Stop ${displayName}`} data-tooltip="Stop this wait" disabled={stopOne.busy} onClick={() => { void stopOne.run(event) }}>
+                    <ToolbarButton className="work-icon-action work-delete ap-wait-stop" data-action="cancel-wait-event" label={`Stop ${displayName}`} data-tooltip="Stop this wait" disabled={stopOne.busy || stopAll.busy} onClick={() => { void stopOne.run(event) }}>
                       <Icon name="close" />
                     </ToolbarButton>
                   </ActionControl>
@@ -358,6 +509,21 @@ export const TranscriptWaitRow = memo(function TranscriptWaitRow({
               </div>
             )
           })}
+          {showBulkStop ? (
+            <div className="ap-wait-footer">
+              <ActionControl action="agent.wait_cancel">
+                <button
+                  type="button"
+                  className="ap-wait-stop-all"
+                  data-action="cancel-all-waits"
+                  disabled={stopAll.busy || stopOne.busy}
+                  onClick={() => { void stopAll.run(stopPlan) }}
+                >
+                  {bulkStopLabel}
+                </button>
+              </ActionControl>
+            </div>
+          ) : null}
         </div>
       ) : null}
     </section>

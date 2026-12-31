@@ -41,13 +41,13 @@ export type KernelBrowserPlainCommand =
   | { op: "computer"; command: KernelComputerCommand }
   // Protocol 556: `state` that waits (<= 2000 ms) until it differs from the `revision` the caller holds ("" reads at once).
   | { op: "state_wait"; after: string; wait_ms: number; known_favicons?: string[]; owner_scope?: "person" }
-  | { op: "mirror_subscribe"; tab_id: string; generation: number; device_scale_factor: 1 | 2; wire?: 2; navigation_preview?: true; viewport_first?: true; visited_links?: true; layout_delta?: true; child_splice?: true; font_requirements?: true; font_absent?: true; layout_width?: number; layout_height?: number }
+  | { op: "mirror_subscribe"; tab_id: string; generation: number; device_scale_factor: 1 | 2; wire?: 2; navigation_preview?: true; viewport_first?: true; visited_links?: true; layout_delta?: true; child_splice?: true; font_requirements?: true; font_absent?: true; layout_width?: number; layout_height?: number; prefetch?: true }
   | { op: "mirror_next"; subscription_id: string; generation: number; after_sequence: number; drift_nodes: string[]; known_sheets?: string[]; known_fonts?: string[]; wait_ms?: number; resend?: true; flush?: true; materialize?: true; left?: true }
   | { op: "mirror_close"; subscription_id: string; generation: number }
   | { op: "mirror_input"; tab_id: string; generation: number; document_id: string; subscription_id: string; sequence: number; action: KernelBrowserMirrorAction }
   | { op: "display_capture" | "display_takeover" | "display_release"; tab_id: string; generation: number }
   | { op: "display_actors" }
-  | { op: "display_subscribe"; target?: KernelBrowserDisplayTarget; tab_id: string; generation: number; codecs: string[]; bitrate: number; device_scale_factor: 1 | 2; initial_push?: boolean; resize_rebind?: boolean; tab_display?: boolean; viewer_density_stills?: boolean; focused?: boolean }
+  | { op: "display_subscribe"; target?: KernelBrowserDisplayTarget; tab_id: string; generation: number; codecs: string[]; bitrate: number; device_scale_factor: 1 | 2; initial_push?: boolean; resize_rebind?: boolean; tab_display?: boolean; viewer_density_stills?: boolean; focused?: boolean; prefetch?: boolean }
   | { op: "display_next"; subscription_id: string; generation: number; after_sequence: number }
   // MP-08/MP-10/MP-11: fresh admission and delivery identity, same producer.
   | { op: "display_suspend" | "display_resume"; subscription_id: string; generation: number }

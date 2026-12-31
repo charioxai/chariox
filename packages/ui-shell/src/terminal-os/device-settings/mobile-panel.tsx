@@ -10,8 +10,10 @@ import type { KernelId, Navigator } from "@chariox/terminal-domain"
 
 import { carrierDisplayName, useMobileArea, type DeviceSettingsHost } from "../data/use-device-settings.js"
 import { SettingsRow } from "../settings-row.js"
+import { DelayedDeviceWait } from "./delayed-device-wait.js"
 import { useApplyDeviceSettingToAll } from "./use-apply-device-setting.js"
 import { SimUnlockSheet, simTriesLabel } from "../sim-unlock-sheet.js"
+import "../press-styles.js"
 
 function registrationLabel(state: MobileState): string {
   const parts: string[] = []
@@ -70,18 +72,18 @@ export const MobilePanel = memo(function MobilePanel({
     <div className="settings-window" data-device-panel="mobile">
       <h2 className="settings-window-title" data-owner-view-row>Mobile</h2>
       {!state ? (
-        <div
-          className="status-row settings-kernel settings-kernel-management-row"
-          role="status"
-          data-mobile-absent={mobile.absent ? "true" : undefined}
-        >
-          {mobile.absent ? (
+        mobile.absent ? (
+          <div className="status-row settings-kernel settings-kernel-management-row" role="status" data-mobile-absent="true">
             <span>{mobile.absentReason || "This machine has no mobile modem."}</span>
-          ) : mobile.unavailable ? <>
+          </div>
+        ) : mobile.unavailable ? (
+          <div className="status-row settings-kernel settings-kernel-management-row" role="status">
             <span>Mobile service isn't available on this machine.</span>
             <ActionButton kind="secondary" data-action="mobile-refresh" disabled={mobile.busy} onClick={() => { void mobile.refresh() }}>Try again</ActionButton>
-          </> : <span>Checking mobile service…</span>}
-        </div>
+          </div>
+        ) : (
+          <DelayedDeviceWait label="Checking mobile service…" />
+        )
       ) : (
         <>
           <div className="settings-kernels" aria-label="Mobile network status">

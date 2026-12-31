@@ -20,6 +20,7 @@ import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useTileLongPress } from "./use-tile-long-press.js"
 import { overviewStyles } from "./overview-styles.js"
 import { installOverviewStyles } from "./shell-sheets.js"
+import "./press-styles.js"
 
 function toLauncherEntry(kernel: OutlineKernel, app: DesktopApp): MachineAppEntry {
   return {

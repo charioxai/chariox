@@ -164,7 +164,7 @@ background: var(--pane-active-header-surface);
 .terminal-os [data-view-drop-hint]::after {
 content: attr(data-view-drop-hint);
 position: absolute;
-z-index: 20;
+z-index: var(--z-dropdown);
 inset: 0;
 display: grid;
 place-items: center;
@@ -188,7 +188,6 @@ overflow: hidden;
 }
 .terminal-os .room-views-layout.has-secondary {
 display: flex;
---view-split-gap: var(--density-gap);
 }
 .terminal-os .room-views-layout > .main-view,
 .terminal-os .room-secondary-views {
@@ -196,7 +195,7 @@ flex: var(--view-size, 1) 1 0;
 }
 .terminal-os .room-view-separator {
 position: relative;
-flex: 0 0 var(--view-split-gap);
+flex: 0 0 var(--density-gap);
 align-self: stretch;
 border: 0;
 outline: none;
@@ -235,7 +234,7 @@ user-select: none;
 }
 .terminal-os .room-secondary-views {
 container: secondary-views / inline-size;
-z-index: 2;
+z-index: var(--z-lifted);
 }
 .terminal-os .room-views-layout.secondary-fullscreen {
 grid-template-columns: minmax(0, 1fr);
@@ -339,12 +338,13 @@ display: contents;
 position: relative;
 display: grid;
 min-height: 0;
+background: var(--pane-terminal-surface);
 }
 .terminal-os .room-terminal-screens > .terminal-screen {
 position: relative;
 padding: 0;
 overflow: hidden;
-font-family: "SFMono-Regular", Consolas, monospace;
+font-family: var(--mono-font);
 }
 .terminal-os .room-terminal-screens > .terminal-screen > .room-terminal-surface {
 position: absolute;

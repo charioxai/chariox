@@ -16,11 +16,28 @@ impl ClaudeUsageCapture {
     }
 
     pub fn command(&self) -> String {
+        self.command_in(
+            self.usage_file.parent().unwrap_or_else(|| Path::new("")),
+            &claude_hook_node_command(),
+        )
+    }
+
+    pub fn command_in(&self, root: &Path, node_command: &str) -> String {
+        let usage_file = self
+            .usage_file
+            .file_name()
+            .map(|name| root.join(name))
+            .unwrap_or_else(|| self.usage_file.clone());
+        let handler_file = self
+            .handler_file
+            .file_name()
+            .map(|name| root.join(name))
+            .unwrap_or_else(|| self.handler_file.clone());
         format!(
             "CHARIOX_CLAUDE_USAGE_FILE={} {} {}",
-            shell_quote_path(&self.usage_file),
-            claude_hook_node_command(),
-            shell_quote_path(&self.handler_file),
+            shell_quote_path(&usage_file),
+            node_command,
+            shell_quote_path(&handler_file),
         )
     }
 }

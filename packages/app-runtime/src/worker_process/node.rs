@@ -14,15 +14,70 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::{CString, OsStr},
     fs::File,
     io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
 const MIN_SUPPORTED_NODE_MAJOR: u32 = 22;
+const PROBE_CACHE_LIMIT: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ProbeCacheKey {
+    worker_stamp: FileStamp,
+    node_path: PathBuf,
+    node_stamp: FileStamp,
+}
+
+#[derive(Debug, Clone)]
+enum ProbeCacheEntry {
+    Verified(NodeRuntimeIdentity),
+    Incompatible,
+}
+
+fn probe_cache() -> &'static Mutex<HashMap<ProbeCacheKey, ProbeCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<ProbeCacheKey, ProbeCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_probe_cache(key: ProbeCacheKey, entry: ProbeCacheEntry) {
+    let mut cache = probe_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= PROBE_CACHE_LIMIT && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, entry);
+}
 
 fn parse_supported_node_major(version: &str) -> Option<u32> {
     let stripped = version.trim().strip_prefix('v')?;
@@ -312,12 +367,50 @@ pub struct NodeRuntime {
     identity: NodeRuntimeIdentity,
 }
 
+fn is_unusable_node_probe(stderr: &str) -> bool {
+    stderr.contains("APP_NODE_PROBE_UNUSABLE:")
+}
+
 impl NodeRuntime {
     /// Open and verify an installed `chariox-app-node-worker` binary together
     /// with a pinned Node.js LTS executable.
     pub fn open(program: &Path, node_binary: &Path) -> Result<Self, AotError> {
         let mut installed = open_worker(program)?;
         let canonical_node = verify_trusted_node_binary(node_binary).ok_or(AotError::Runtime)?;
+        let worker_stamp = FileStamp::from_metadata(&installed.metadata()?);
+        let node_stamp = FileStamp::from_metadata(&std::fs::metadata(&canonical_node)?);
+        let cache_key = ProbeCacheKey {
+            worker_stamp,
+            node_path: canonical_node.clone(),
+            node_stamp,
+        };
+        if let Some(cached) = probe_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cache_key)
+            .cloned()
+        {
+            return match cached {
+                ProbeCacheEntry::Verified(identity) => {
+                    #[cfg(target_os = "macos")]
+                    let (executable, copy, _) = super::wasm::pinned::PrivateCopy::create(
+                        &mut installed,
+                        &std::env::temp_dir(),
+                    )?;
+                    #[cfg(target_os = "linux")]
+                    let executable = installed;
+                    Ok(Self {
+                        executable,
+                        #[cfg(target_os = "macos")]
+                        copy,
+                        node_binary: canonical_node,
+                        identity,
+                    })
+                }
+                ProbeCacheEntry::Incompatible => Err(AotError::Incompatible),
+            };
+        }
+
         let expected_node_sha = sha256_file(&canonical_node)?;
 
         #[cfg(target_os = "linux")]
@@ -342,15 +435,25 @@ impl NodeRuntime {
         let verified = copy.path(&executable)?;
 
         let node_arg = canonical_node.to_str().ok_or(AotError::Runtime)?;
-        let output = compile::run(&verified, &["identity", "--node", node_arg], &[], 16 * 1024)?;
+        let output =
+            match compile::run(&verified, &["identity", "--node", node_arg], &[], 16 * 1024) {
+                Ok(output) => output,
+                Err(AotError::Compile(stderr)) if is_unusable_node_probe(&stderr) => {
+                    record_probe_cache(cache_key, ProbeCacheEntry::Incompatible);
+                    return Err(AotError::Incompatible);
+                }
+                Err(err) => return Err(err),
+            };
         let identity: NodeRuntimeIdentity =
             serde_json::from_slice(&output).map_err(|_| AotError::Incompatible)?;
         if identity.worker_build != build || identity.node_sha256 != expected_node_sha {
             return Err(AotError::Integrity);
         }
         if parse_supported_node_major(&identity.node_version).is_none() {
+            record_probe_cache(cache_key, ProbeCacheEntry::Incompatible);
             return Err(AotError::Incompatible);
         }
+        record_probe_cache(cache_key, ProbeCacheEntry::Verified(identity.clone()));
         Ok(Self {
             executable,
             #[cfg(target_os = "macos")]
@@ -378,13 +481,23 @@ impl NodeRuntime {
         let candidates = collect_trusted_node_candidates(parent, path_env);
 
         let mut last_error = AotError::Runtime;
+        let mut sandbox_error = None;
+        let mut transient_error = None;
         for candidate in candidates {
             match Self::open(&worker, &candidate) {
                 Ok(runtime) => return Ok(runtime),
-                Err(error) => last_error = error,
+                Err(error) => {
+                    if Self::is_sandbox_error(&error) && sandbox_error.is_none() {
+                        sandbox_error = Some(error);
+                    } else if matches!(error, AotError::Compile(_)) && transient_error.is_none() {
+                        transient_error = Some(error);
+                    } else {
+                        last_error = error;
+                    }
+                }
             }
         }
-        Err(last_error)
+        Err(sandbox_error.or(transient_error).unwrap_or(last_error))
     }
 
     /// Returns whether a `node --version` output string satisfies the minimum supported major version (`>= 22`).
@@ -428,9 +541,33 @@ impl NodeRuntime {
         Self::open_beside_dir(parent, None, joined.as_deref())
     }
 
-    /// What to repair on this machine, or `None` when `beside_kernel` opens.
+    /// Returns whether an `AotError` reflects an OS containment failure rather than a missing
+    /// or unusable Node.js executable.
+    pub fn is_sandbox_error(error: &AotError) -> bool {
+        matches!(error, AotError::Compile(stderr) if stderr.contains("APP_SANDBOX_"))
+    }
+
+    /// What to repair on this machine for an already-computed `AotError`, returning `None`
+    /// when OS containment itself or a transient probe failure occurred rather than missing
+    /// or unusable Node.js.
+    pub fn unavailable_for_error(
+        error: &AotError,
+        worker: &Path,
+        configured: bool,
+    ) -> Option<NodeUnavailable> {
+        if !matches!(error, AotError::Incompatible | AotError::Runtime) {
+            return None;
+        }
+        Some(Self::unavailable(worker, configured))
+    }
+
+    /// What to repair on this machine, or `None` when `beside_kernel` opens or when the failure
+    /// came from OS containment or a transient probe error rather than Node.js availability.
     pub fn unavailable_beside_kernel() -> Option<NodeUnavailable> {
-        Self::beside_kernel().err()?;
+        let error = Self::beside_kernel().err()?;
+        if !matches!(error, AotError::Incompatible | AotError::Runtime) {
+            return None;
+        }
         let worker = std::env::current_exe()
             .ok()
             .and_then(|kernel| Some(kernel.parent()?.join("chariox-app-node-worker")));
@@ -438,6 +575,37 @@ impl NodeRuntime {
         Some(worker.map_or(NodeUnavailable::Worker, |worker| {
             Self::unavailable(&worker, configured)
         }))
+    }
+
+    /// Map a `NodeRuntime::open` / `NodeRuntime::beside_kernel` failure to the user-facing App
+    /// lifecycle error code so wrapper-only `PATH`, configured wrapper, missing worker, and
+    /// unavailable OS containment each surface their exact plain message.
+    pub fn open_error_code(
+        error: &AotError,
+        worker: Option<&Path>,
+        configured: bool,
+    ) -> &'static str {
+        if Self::is_sandbox_error(error) {
+            return "app_wasm_containment";
+        }
+        if matches!(error, AotError::Incompatible | AotError::Runtime) {
+            return match worker.map_or(NodeUnavailable::Worker, |worker| {
+                Self::unavailable(worker, configured)
+            }) {
+                NodeUnavailable::Worker => "app_wasm_runtime",
+                NodeUnavailable::Configured => "app_install_node_configured_unusable",
+                NodeUnavailable::NotFound => "app_install_node_runtime_unavailable",
+            };
+        }
+        super::wasm::aot_error_code(error)
+    }
+
+    pub fn open_error_code_beside_kernel(error: &AotError) -> &'static str {
+        let worker = std::env::current_exe()
+            .ok()
+            .and_then(|kernel| Some(kernel.parent()?.join("chariox-app-node-worker")));
+        let configured = std::env::var_os("CHARIOX_NODE_BIN").is_some_and(|node| !node.is_empty());
+        Self::open_error_code(error, worker.as_deref(), configured)
     }
 
     /// Why a refused runtime is refused; `configured`: one Node.js was named and nothing else tried.
@@ -831,5 +999,63 @@ alice:x:1000:
         assert!(trusted_owner_and_dir_mode(
             0, 0, 0o1777, euid, egid, true, true
         ));
+    }
+
+    #[test]
+    fn non_node_failures_are_not_cached_as_unusable_and_preserve_containment_error() {
+        use super::{is_unusable_node_probe, AotError, NodeRuntime};
+        use std::path::Path;
+        assert!(is_unusable_node_probe(
+            "APP_NODE_PROBE_UNUSABLE: Permission denied (os error 13)"
+        ));
+        assert!(!is_unusable_node_probe(
+            "offline compilation timed out; retry with the current runtime"
+        ));
+        assert!(!is_unusable_node_probe("compiler output reader stopped"));
+        assert!(!is_unusable_node_probe(
+            "APP_SANDBOX_LANDLOCK: host kernel lacks Landlock ABI"
+        ));
+        assert!(!is_unusable_node_probe(
+            "APP_SANDBOX_APPLY: Operation not permitted"
+        ));
+
+        let sandbox_err = AotError::Compile("APP_SANDBOX_LANDLOCK: unavailable".into());
+        let apply_err = AotError::Compile("APP_SANDBOX_APPLY: EPERM".into());
+        let timeout_err = AotError::Compile(
+            "offline compilation timed out; retry with the current runtime".into(),
+        );
+        let fake_worker = Path::new("/nonexistent/chariox-app-node-worker");
+
+        assert!(NodeRuntime::is_sandbox_error(&sandbox_err));
+        assert!(NodeRuntime::is_sandbox_error(&apply_err));
+        assert!(!NodeRuntime::is_sandbox_error(&timeout_err));
+        assert_eq!(
+            NodeRuntime::unavailable_for_error(&sandbox_err, fake_worker, false),
+            None
+        );
+        assert_eq!(
+            NodeRuntime::unavailable_for_error(&apply_err, fake_worker, true),
+            None
+        );
+        assert_eq!(
+            NodeRuntime::unavailable_for_error(&timeout_err, fake_worker, false),
+            None
+        );
+        assert_eq!(
+            NodeRuntime::open_error_code(&sandbox_err, Some(fake_worker), false),
+            "app_wasm_containment"
+        );
+        assert_eq!(
+            NodeRuntime::open_error_code(&apply_err, Some(fake_worker), true),
+            "app_wasm_containment"
+        );
+        assert_eq!(
+            NodeRuntime::open_error_code(&timeout_err, Some(fake_worker), false),
+            "app_aot_compile"
+        );
+        assert_eq!(
+            NodeRuntime::open_error_code(&AotError::Incompatible, Some(fake_worker), false),
+            "app_wasm_runtime"
+        );
     }
 }

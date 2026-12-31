@@ -792,7 +792,14 @@ export class MailSyncEngine {
           });
           await client.connect();
           if (idleBindingId) this.db.markBindingVerified(accountId, idleBindingId);
-          if (account.status !== 'connected' || account.lastErrorCode) {
+          // Re-read status after connect: never overwrite an active initial or catch-up sync
+          // back to 'connected' while syncAccount is still downloading mail.
+          const current = this.db.getAccount(accountId) ?? account;
+          if (
+            !this.syncStates.has(accountId) &&
+            current.status !== 'syncing' &&
+            (current.status !== 'connected' || current.lastErrorCode)
+          ) {
             this.db.setAccountStatus(accountId, 'connected', null);
             if (typeof this.notifications?.clear === 'function') {
               Promise.resolve(this.notifications.clear([signInNoticeId(accountId)])).catch(() => {});

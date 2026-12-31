@@ -39,7 +39,7 @@ export const SettingsAgentAccess = memo(function SettingsAgentAccess({ kernels, 
   readonly pollMs?: number
 }) {
   useProviderRegistry()
-  const { visible, loaded, showKernelName, grants, busyKeys, revokeFailure, revoke } = useAgentAccess(kernels, access, pollMs)
+  const { visible, loaded, stale, showKernelName, grants, busyKeys, readFailure, revokeFailure, holdReorder, revoke } = useAgentAccess(kernels, access, pollMs)
 
   if (!visible) return null
 
@@ -50,10 +50,19 @@ export const SettingsAgentAccess = memo(function SettingsAgentAccess({ kernels, 
   }
 
   return (
-    <section className="settings-terminal-inventory" aria-label="External agent access" data-agent-access>
+    <section
+      className="settings-terminal-inventory"
+      aria-label="External agent access"
+      data-agent-access
+      onPointerDown={() => holdReorder(true)}
+      onPointerUp={() => holdReorder(false)}
+      onPointerCancel={() => holdReorder(false)}
+    >
       <h3 className="settings-window-section">External agent access</h3>
-      {!loaded ? <p role="status" data-agent-access-loading>Loading external agent access…</p> : null}
-      {loaded && grants.length === 0
+      {stale ? <p className="settings-accounts-note" data-agent-access-stale="true">Offline — showing last known external agent access.</p> : null}
+      {readFailure && !stale ? <p className="settings-accounts-note" role="status" data-agent-access-error="true">{readFailure}</p> : null}
+      {!loaded && !readFailure ? <p role="status" data-agent-access-loading data-deferred-loading="true">Loading external agent access…</p> : null}
+      {loaded && !readFailure && grants.length === 0
         ? <p data-agent-access-empty>No external agent holds access.</p>
         : null}
       {grants.map(grant => {

@@ -914,6 +914,7 @@ async fn kernel_websocket_credentials_attribute_critical_approval_audits_to_thei
             interaction_id: seed_id,
             choice_id: "approve".into(),
             custom_reply: None,
+            username: None,
             passkey: Some(crate::local::ApprovalPasskey::new(PASSKEY)),
             passkey_remember_minutes: Some(5),
             files: None,
@@ -1065,6 +1066,7 @@ impl ClassAuditKernel {
                     interaction_id: self.interaction_id.clone(),
                     choice_id: choice.into(),
                     custom_reply: None,
+                    username: None,
                     passkey: passkey.map(crate::local::ApprovalPasskey::new),
                     passkey_remember_minutes: None,
                     files: None,
@@ -2695,11 +2697,12 @@ fn request_decode_refusal_preserves_websocket_correlation_for_malformed_field() 
     assert!(!error.retryable);
     assert!(
         error.message.contains(
-            "AcceptAppHostAction.operation_id: invalid type: integer `17`, expected a string"
+            "AcceptAppHostAction.operation_id: invalid type: an integer, expected a string"
         ),
         "{}",
         error.message
     );
+    assert!(!error.message.contains("17"), "{}", error.message);
     assert!(!error
         .message
         .contains("update the Chariox client or kernel"));

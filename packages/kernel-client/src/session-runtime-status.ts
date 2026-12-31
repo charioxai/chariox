@@ -197,6 +197,10 @@ export function sessionAgentPaneStatusBadgeForSession(options: {
     return sessionAgentPaneStatusBadge({ agent: null, activeLabel: options.activeLabel })
   }
   const runtimeState = sessionAgentRuntimeState(options.session, agent)
+  const usageLimitDecision = agent.usage_limit_stop?.state?.state
+  if (runtimeState === "Error" && (usageLimitDecision === "asking" || usageLimitDecision === "declined")) {
+    return { label: "USAGE OVER", tone: "error" }
+  }
   const badge = sessionAgentPaneStatusBadge({
     agent: { state: runtimeState, is_processing: false },
     activeLabel: options.activeLabel,

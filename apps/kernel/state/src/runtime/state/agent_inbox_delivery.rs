@@ -3,12 +3,18 @@
 
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: durable intent before official provider I/O.
 use super::*;
-use crate::durable_state::agent_lifecycle::{self as ledger, ExecutionState, Operation, Outcome};
+use crate::durable_state::agent_lifecycle::{
+    self as ledger, AttemptOutcome, ExecutionState, Operation, Outcome,
+};
 use crate::session::PromptWriter;
 /// Rows one wake may carry beyond its lead; later rows get the next wake.
 const MAX_WAKE_BATCH: usize = 63;
 /// How long a steer waits for the running turn's provider lane.
 const STEER_LANE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Maximum time a concurrent caller waits on an in-flight delivery of the same sequence before
+/// returning `HandedOff` (bounded well inside `attempt_urgent_agent_message`'s 750 ms budget so
+/// callers never hang behind a slow or lost remote steer).
+const IN_FLIGHT_DELIVERY_JOIN_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 /// Maximum inline redelivery retries when a steer races with the target turn ending (or starting).
 const MAX_INLINE_STEER_RETRIES: usize = 3;
 
@@ -175,6 +181,21 @@ impl KernelRuntimeState {
                 sequences: sequences.to_vec(),
                 reader: None,
             })?;
+        let accepted: Vec<ledger::InboxEvent> = sequences
+            .iter()
+            .filter_map(|sequence| {
+                self.owned
+                    .durable_state_store
+                    .agent_inbox_event(*sequence)
+                    .ok()
+                    .flatten()
+                    .map(|(event, _)| event)
+            })
+            .filter(|event| {
+                event.room_id == room && event.agent_id == agent && event.state == "accepted"
+            })
+            .collect();
+        self.wake_delayed_message_senders(room, accepted.iter());
         Ok(())
     }
 
@@ -430,7 +451,15 @@ impl KernelRuntimeState {
                 break event;
             };
             if event.state == "submitting" {
-                return Ok(InboxDeliveryOutcome::HandedOff);
+                let outcome = self
+                    .finish_contended_delivery(event.sequence, &event.state)
+                    .await?;
+                if outcome == InboxDeliveryOutcome::Settled
+                    && inline_attempt < max_inline_steer_retries
+                {
+                    continue;
+                }
+                return Ok(outcome);
             }
             if event.state != "pending" {
                 return Ok(InboxDeliveryOutcome::Settled);
@@ -534,7 +563,7 @@ impl KernelRuntimeState {
             let through = batch.last().map_or(event.sequence, |last| last.sequence);
             let attachment = self.ensure_agent_message_attachment(room, &target)?;
             let WakeBatch {
-                text,
+                mut text,
                 shown,
                 workflow,
                 for_a_guest,
@@ -569,6 +598,21 @@ impl KernelRuntimeState {
                 .flatten()
                 .flatten()
                 .collect::<Vec<_>>();
+            let (attachments, unreadable_attachment_notes) =
+                crate::runtime::agent_actor::prompt_attachment_materialization::materialize_inline_prompt_attachments_lossy(
+                    room,
+                    agent,
+                    attachments,
+                )?;
+            if !unreadable_attachment_notes.is_empty() {
+                let notes = unreadable_attachment_notes.join("\n");
+                if text.trim().is_empty() {
+                    text = notes;
+                } else {
+                    text.push_str("\n\n");
+                    text.push_str(&notes);
+                }
+            }
             let prompt = crate::session::PromptQueueItem::new(
                 &prompt_id,
                 workflow_attachment.as_deref().unwrap_or(&attachment),
@@ -590,19 +634,32 @@ impl KernelRuntimeState {
                 prompt.mark_written_by(PromptWriter::Guest, crate::session::unix_epoch_ms());
             }
             if let Some(active) = active.as_ref().filter(|_| leased) {
-                self.steer_leased_inbox_event(
-                    room,
-                    agent,
-                    event.sequence,
-                    through,
-                    active,
-                    prompt,
-                    work,
-                    &shown,
-                )
-                .await?;
-                self.publish_messages_read(room, agent);
-                return Ok(InboxDeliveryOutcome::Settled);
+                match self
+                    .steer_leased_inbox_event(
+                        room,
+                        agent,
+                        event.sequence,
+                        through,
+                        active,
+                        prompt,
+                        work,
+                        &shown,
+                    )
+                    .await?
+                {
+                    super::agent_inbox_leased_steer::LeasedSteerOutcome::Finished(outcome) => {
+                        if outcome == InboxDeliveryOutcome::Settled {
+                            self.publish_messages_read(room, agent);
+                        }
+                        return Ok(outcome);
+                    }
+                    super::agent_inbox_leased_steer::LeasedSteerOutcome::RetryFront => {
+                        if inline_attempt < max_inline_steer_retries {
+                            continue;
+                        }
+                        return Ok(InboxDeliveryOutcome::HandedOff);
+                    }
+                }
             }
             let steer = if let Some((run, _lane)) = &steer_lane {
                 match self.prepare_local_active_prompt_steer_dispatch(room, &prompt) {
@@ -620,10 +677,17 @@ impl KernelRuntimeState {
                 .as_ref()
                 .and_then(|d| d.target_active_prompt_id.clone());
             let waiting = self.owned.waiting_tasks(room, agent);
+            #[cfg(any(test, feature = "test-support"))]
+            self.in_flight_inbox_deliveries
+                .pause_before_attempt(event.sequence)
+                .await;
+            let flight = self
+                .inbox_delivery_flights
+                .enter(std::iter::once(event.sequence).chain(batch.iter().map(|row| row.sequence)));
             let attempted = self
                 .owned
                 .durable_state_store
-                .agent_lifecycle(Operation::Attempt {
+                .agent_lifecycle(Operation::TryAttempt {
                     room: room.into(),
                     agent: agent.into(),
                     sequence: event.sequence,
@@ -637,6 +701,7 @@ impl KernelRuntimeState {
             let attempted = match attempted {
                 Ok(outcome) => outcome,
                 Err(error) => {
+                    drop(flight);
                     // A message queued before the limit ended is refused here, before any start.
                     if crate::error::is_agent_deadline_refusal(&error) {
                         self.tell_parent_limit_ended(room, agent).await;
@@ -645,8 +710,45 @@ impl KernelRuntimeState {
                     return Err(error);
                 }
             };
-            let Outcome::Event(attempt) = attempted else {
+            let Outcome::Attempt(attempt_outcome) = attempted else {
                 unreachable!()
+            };
+            let attempt = match attempt_outcome {
+                AttemptOutcome::Admitted(attempt) => attempt,
+                AttemptOutcome::AlreadyAdmitted(current) => {
+                    drop(flight);
+                    drop(steer_lane);
+                    let was_submitting = current.state == "submitting";
+                    let outcome = self
+                        .finish_contended_delivery(current.sequence, &current.state)
+                        .await?;
+                    if was_submitting
+                        && outcome == InboxDeliveryOutcome::Settled
+                        && inline_attempt < max_inline_steer_retries
+                    {
+                        continue;
+                    }
+                    return Ok(outcome);
+                }
+                AttemptOutcome::EarlierMustSettle { in_flight: true } => {
+                    drop(flight);
+                    drop(steer_lane);
+                    self.schedule_agent_lifecycle_sweep();
+                    return Ok(InboxDeliveryOutcome::HandedOff);
+                }
+                AttemptOutcome::EarlierMustSettle { in_flight: false } => {
+                    drop(flight);
+                    drop(steer_lane);
+                    if inline_attempt < max_inline_steer_retries {
+                        continue;
+                    }
+                    return Ok(InboxDeliveryOutcome::HandedOff);
+                }
+                AttemptOutcome::ContinuationPending => {
+                    drop(flight);
+                    drop(steer_lane);
+                    return Ok(InboxDeliveryOutcome::Settled);
+                }
             };
             self.owned.record_woken_waits(&waiting, &attempt);
             self.mark_prompt_events_shown(room, agent, &shown)?;
@@ -835,9 +937,35 @@ impl KernelRuntimeState {
                     }
                 }
             }
+            drop(flight);
             return Ok(InboxDeliveryOutcome::Settled);
         }
         Ok(InboxDeliveryOutcome::Settled)
+    }
+
+    pub(super) async fn finish_contended_delivery(
+        &self,
+        sequence: u64,
+        state: &str,
+    ) -> Result<InboxDeliveryOutcome, DaemonError> {
+        if state == "submitting" {
+            self.inbox_delivery_flights
+                .wait_for(sequence, IN_FLIGHT_DELIVERY_JOIN_WAIT)
+                .await;
+            let current = self
+                .owned
+                .durable_state_store
+                .agent_inbox_event(sequence)?
+                .map(|(event, _)| event);
+            return Ok(match current.as_ref().map(|event| event.state.as_str()) {
+                Some("submitting" | "uncertain") => InboxDeliveryOutcome::HandedOff,
+                _ => InboxDeliveryOutcome::Settled,
+            });
+        }
+        Ok(match state {
+            "uncertain" => InboxDeliveryOutcome::HandedOff,
+            _ => InboxDeliveryOutcome::Settled,
+        })
     }
     fn bind_outlived_payment_approvals_for_delivery(
         &self,
@@ -1007,12 +1135,12 @@ impl KernelRuntimeState {
         prompt_id: &str,
         receipt: &str,
         work: Option<String>,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<bool, DaemonError> {
         let now = crate::session::unix_epoch_ms();
         let attempted = self
             .owned
             .durable_state_store
-            .agent_lifecycle(Operation::Attempt {
+            .agent_lifecycle(Operation::TryAttempt {
                 room: room.into(),
                 agent: agent.into(),
                 sequence: event.sequence,
@@ -1023,12 +1151,24 @@ impl KernelRuntimeState {
                 work,
                 through: event.sequence,
             });
-        if let Err(error) = attempted {
-            if crate::error::is_agent_deadline_refusal(&error) {
-                self.tell_parent_limit_ended(room, agent).await;
-                self.show_deadline_status(room, agent).await;
+        let Outcome::Attempt(attempt_outcome) = (match attempted {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if crate::error::is_agent_deadline_refusal(&error) {
+                    self.tell_parent_limit_ended(room, agent).await;
+                    self.show_deadline_status(room, agent).await;
+                }
+                return Err(error);
             }
-            return Err(error);
+        }) else {
+            unreachable!()
+        };
+        match attempt_outcome {
+            AttemptOutcome::Admitted(_) => {}
+            AttemptOutcome::AlreadyAdmitted(_) => return Ok(true),
+            AttemptOutcome::EarlierMustSettle { .. } | AttemptOutcome::ContinuationPending => {
+                return Ok(false);
+            }
         }
         self.owned
             .durable_state_store
@@ -1061,7 +1201,7 @@ impl KernelRuntimeState {
             }
         }
         self.schedule_agent_lifecycle_sweep();
-        Ok(())
+        Ok(true)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1214,6 +1354,20 @@ impl KernelRuntimeState {
                 super::tool_dispatch::agent_inbox_read::DecisionOpen::Open => {}
             }
         }
+        if event.state == "pending"
+            && event.kind == super::failed_turn_told::MESSAGE_TURN_FAILED
+            && event.payload["wait_alive"].as_bool() == Some(true)
+            && self.stopped_reply_recipient_moved_on(event)
+        {
+            self.owned
+                .durable_state_store
+                .agent_lifecycle(Operation::Expire {
+                    room: room.into(),
+                    agent: agent.into(),
+                    sequence: event.sequence,
+                })?;
+            return Ok(true);
+        }
         // If this inbox event's deterministic transport prompt already settled into a
         // non-working task (e.g. interrupted_by_restart -> Blocked, Cancelled, or Done),
         // reconcile it and continue so a later urgent message still wakes this idle agent.
@@ -1227,25 +1381,27 @@ impl KernelRuntimeState {
                     )
             }) {
                 if settled.state == ExecutionState::Done {
-                    self.reconcile_settled_inbox_event(
-                        room,
-                        agent,
-                        event,
-                        &prompt_id,
-                        "accepted",
-                        work.clone(),
-                    )
-                    .await?;
+                    return self
+                        .reconcile_settled_inbox_event(
+                            room,
+                            agent,
+                            event,
+                            &prompt_id,
+                            "accepted",
+                            work.clone(),
+                        )
+                        .await;
                 } else if event.kind == "message" {
-                    self.reconcile_settled_inbox_event(
-                        room,
-                        agent,
-                        event,
-                        &prompt_id,
-                        "failed",
-                        work.clone(),
-                    )
-                    .await?;
+                    return self
+                        .reconcile_settled_inbox_event(
+                            room,
+                            agent,
+                            event,
+                            &prompt_id,
+                            "failed",
+                            work.clone(),
+                        )
+                        .await;
                 } else if matches!(wake_disposition(event, tasks), WakeDisposition::Hold) {
                     // A wake held for its blocked task's Resume (for example after a declined
                     // Vault unlock) must stay pending so Resume retries its answer once.
@@ -1631,7 +1787,7 @@ impl KernelRuntimeState {
                 room: room.into(),
                 agent: agent.into(),
                 sequence,
-                error: error.to_string(),
+                error: crate::error::person_error_message(error),
                 waits_on_owner,
                 now: crate::session::unix_epoch_ms(),
             })?
@@ -1708,6 +1864,9 @@ impl KernelRuntimeState {
             }
             return Ok(());
         }
+        if state == "accepted" && event.state != "pending" {
+            self.wake_delayed_message_senders(room, std::iter::once(&event).chain(&batch));
+        }
         let (notice_kind, notice_text) = if state == "failed" {
             (
                 crate::history::RuntimeNoticeKind::Internal,
@@ -1729,7 +1888,51 @@ impl KernelRuntimeState {
             notice_kind,
             notice_text,
         );
+        if matches!(event.state.as_str(), "accepted" | "failed")
+            && self
+                .owned
+                .durable_state_store
+                .agent_delivery_front(room, agent)?
+                .is_some_and(|next| next.state == "pending")
+        {
+            self.schedule_agent_lifecycle_sweep();
+        }
         Ok(())
+    }
+
+    /// Wakes local senders whose delayed urgent message just reached its recipient.
+    pub fn wake_delayed_message_senders<'a>(
+        &self,
+        room: &str,
+        events: impl IntoIterator<Item = &'a ledger::InboxEvent>,
+    ) {
+        let mut woken = std::collections::BTreeSet::<(String, String)>::new();
+        for event in events {
+            if event.kind != "message"
+                || !event.urgent
+                || event.payload[ledger::NOTIFY_SENDER_ON_DELIVERY] != true
+                || !event.payload["sender_kernel_id"].is_null()
+                || event.source_id == event.agent_id
+            {
+                continue;
+            }
+            let sender_room = event.payload["sender_room_id"]
+                .as_str()
+                .unwrap_or(room)
+                .to_owned();
+            let sender_id = event.source_id.clone();
+            if !woken.insert((sender_room.clone(), sender_id.clone())) {
+                continue;
+            }
+            let live = self
+                .owned
+                .agent_store
+                .get_agent(&sender_id)
+                .is_ok_and(|sender| !sender.archived() && sender.session_id() == sender_room);
+            if live {
+                drop(self.spawn_agent_inbox_delivery(sender_room, sender_id, event.sequence));
+            }
+        }
     }
     // Called by the shared dispatch path, including authorized substitute reruns.
     pub fn record_agent_event_dispatch_result(
@@ -1902,7 +2105,7 @@ impl KernelRuntimeOwnedState {
         started: &crate::session::PromptQueueItem,
         waiting: &[ledger::AgentTaskExecution],
     ) -> Result<(), DaemonError> {
-        if waiting.is_empty() {
+        if waiting.is_empty() && started.inbox_wakes().is_empty() {
             return Ok(());
         }
         if let Some(lead) =

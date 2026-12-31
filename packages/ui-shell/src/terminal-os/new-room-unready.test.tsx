@@ -53,7 +53,15 @@ function makeLaunch(overrides: Partial<KernelLaunch> = {}): KernelLaunch {
   }
 }
 
-async function mountNewRoom(t: test.TestContext, launch: KernelLaunch, initialPicks?: NewRoomPicks) {
+async function mountNewRoom(
+  t: test.TestContext,
+  launch: KernelLaunch,
+  initialPicks?: NewRoomPicks,
+  options?: {
+    readonly roomSlices?: () => Promise<readonly import("@chariox/terminal-domain").NewRoomSlice[]>
+    readonly restored?: Parameters<typeof NewRoom>[0]["restored"]
+  },
+) {
   const previousRegistry = registeredProviders()
   setProviderRegistry(testRegistry)
   t.after(() => {
@@ -73,7 +81,7 @@ async function mountNewRoom(t: test.TestContext, launch: KernelLaunch, initialPi
       canInviteByLink: false,
       roomName: async () => "w1-1",
       worktrees: async () => ({ list: [], empty: true }),
-      roomSlices: async () => [],
+      roomSlices: options?.roomSlices ?? (async () => []),
       collaborators: async () => [],
       directories: async () => ({ entries: [], exists: true }),
     },
@@ -102,7 +110,7 @@ async function mountNewRoom(t: test.TestContext, launch: KernelLaunch, initialPi
           principal="person-1"
           preferred={"k1" as KernelId}
           initialPicks={initialPicks}
-          restored={null}
+          restored={options?.restored ?? null}
           begin={() => {}}
           close={() => { closed += 1 }}
           openAccounts={kernelId => { openedAccounts.push(kernelId) }}
@@ -197,4 +205,52 @@ test("row 2221: ready New Room hides the unready status and enables Create Room"
   const createBtn = document.querySelector<HTMLButtonElement>(".new-room-popup .create-room-button")!
   assert.equal(createBtn.disabled, false)
   assert.equal(document.querySelector('.new-room-popup [data-new-room-status="unready"]'), null)
+})
+
+test("row 2977: New Room does not offer slices on a machine without a slice service and says why in one sentence", async t => {
+  const readyLaunch = makeLaunch({
+    catalog: {
+      ...makeLaunch().catalog!,
+      accounts: [account("claude", "claude-1", "claude-1", true, "authenticated")],
+    },
+  })
+  const sliceMissing = Object.assign(
+    new Error("This machine cannot run slices: its Chariox release has no slice service. Create the slice on a machine that runs slices."),
+    { code: "slice_service_missing" },
+  )
+  await mountNewRoom(t, readyLaunch, undefined, { roomSlices: async () => { throw sliceMissing } })
+  const sliceRow = document.querySelector<HTMLElement>('.new-room-popup [data-row="slice"]')
+  assert.ok(sliceRow, "Slice row renders")
+  assert.match(sliceRow.textContent ?? "", /Unavailable/, "Slice row marks slices unavailable instead of Off")
+  await act(async () => { sliceRow.click(); await new Promise(resolve => setTimeout(resolve, 0)) })
+  assert.equal(document.querySelector('[data-new-room-choices] [data-value="new-headless"]'), null, "must not offer New headless when machine has no slice service")
+  assert.equal(document.querySelector('[data-new-room-choices] [data-value="new-headed"]'), null, "must not offer New headed when machine has no slice service")
+  const note = document.querySelector<HTMLElement>(".new-room-popup [data-new-room-slice-unavailable]")
+  assert.ok(note, "one-sentence reason explains why slices are unavailable")
+  assert.match(note.textContent ?? "", /cannot run slices/i)
+  const createBtn = document.querySelector<HTMLButtonElement>(".new-room-popup .create-room-button")!
+  assert.equal(createBtn.disabled, false, "creating a Room without a slice still works on that machine")
+})
+
+test("row 2977: reopened New Room shows the Create Room failure reason instead of saying nothing", async t => {
+  const readyLaunch = makeLaunch({
+    catalog: {
+      ...makeLaunch().catalog!,
+      accounts: [account("claude", "claude-1", "claude-1", true, "authenticated")],
+    },
+  })
+  const reason = "This machine cannot run slices: its Chariox release has no slice service. Create the slice on a machine that runs slices."
+  await mountNewRoom(t, readyLaunch, undefined, {
+    restored: {
+      kernel: "k1" as KernelId,
+      picks: { slice: "new-headless" },
+      alias: "",
+      agentName: "",
+      problem: reason,
+    },
+  })
+  const errorEl = document.querySelector<HTMLElement>(".new-room-popup [data-new-room-error]")
+  assert.ok(errorEl, "Create Room failure reason renders when New Room reopens after a refusal")
+  assert.equal(errorEl.getAttribute("role"), "alert")
+  assert.equal(errorEl.textContent, reason)
 })

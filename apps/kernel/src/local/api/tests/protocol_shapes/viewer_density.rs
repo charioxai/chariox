@@ -31,6 +31,7 @@ fn mp08_mp11_viewer_density_stills_1015_snapshot_hash() {
         viewer_density_stills: false,
         resize_rebind: false,
         focused: None,
+        prefetch: false,
     };
     // A viewer that does not ask sends no field.
     assert!(

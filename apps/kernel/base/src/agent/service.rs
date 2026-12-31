@@ -1403,14 +1403,11 @@ impl AgentService {
         agent_id: &str,
         parent: Option<crate::agent::AgentRef>,
     ) -> Result<AgentInstance, DaemonError> {
-        let agent = self
-            .store
-            .get_mut(agent_id)
+        self.store
+            .set_parent_agent(agent_id, parent)
             .ok_or_else(|| DaemonError::AgentNotFound {
                 agent_id: agent_id.to_string(),
-            })?;
-        agent.set_parent_agent(parent);
-        Ok(agent.clone())
+            })
     }
 
     pub fn activate_agent_meta_mode(

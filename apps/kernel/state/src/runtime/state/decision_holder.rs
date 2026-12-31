@@ -1,7 +1,10 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! One decision is one card: the interaction a sub-agent raises stays one object, and the
 //! kernel only moves its holder (the parent agent that may answer it, or the user). The
 //! holder is kernel state for routing and audit; clients never read it. The user sees the card
-//! in the top parent's panel from the start and may answer it whoever holds it.
+//! in the top parent's panel from the start and may answer it whoever holds it. Their Inbox
+//! (banner, bell, locked screen) lists it once no agent holds it, or while that panel is hidden.
 use super::runtime_interaction_state::AgentDecisionAnswer;
 use super::*;
 use crate::agent::authority_limit::{ancestors, descendants};
@@ -285,16 +288,55 @@ impl KernelRuntimeOwnedState {
             .collect()
     }
 
-    /// The decisions of `session_id` some agent, not the user, holds now.
-    pub fn decisions_held_by_agents(&self, session_id: &str) -> std::collections::HashSet<String> {
+    /// The cards of these Rooms that some agent, not the user, holds. It takes the interaction
+    /// store's lock once, and not at all when no Room has a card.
+    pub fn cards_agents_hold<'a>(
+        &self,
+        sessions: impl IntoIterator<Item = &'a crate::session::RuntimeSession>,
+    ) -> std::collections::HashSet<String> {
+        if sessions
+            .into_iter()
+            .all(|session| session.active_interactions().is_empty())
+        {
+            return Default::default();
+        }
         self.pending_interactions
             .write()
             .iter()
-            .filter(|(_, pending)| {
-                pending.session_id == session_id && pending.holder != DecisionHolder::User
-            })
+            .filter(|(_, pending)| pending.holder != DecisionHolder::User)
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// The held cards of these Rooms the person's Inbox and Room list leave to the agent. A card
+    /// whose panel is hidden is not among them: nobody would see it there.
+    pub fn cards_left_to_agents<'a>(
+        &self,
+        sessions: impl IntoIterator<Item = &'a crate::session::RuntimeSession> + Clone,
+    ) -> std::collections::HashSet<String> {
+        let mut held = self.cards_agents_hold(sessions.clone());
+        if held.is_empty() {
+            return held;
+        }
+        for card in sessions
+            .into_iter()
+            .flat_map(|session| session.active_interactions())
+        {
+            let panel = card
+                .shown_in_agent_id()
+                .or(card.agent_id())
+                .or(card.related_agent_id());
+            if held.contains(card.id())
+                && panel.is_some_and(|agent| {
+                    self.agent_store
+                        .get_agent(agent)
+                        .is_ok_and(|agent| agent.hidden())
+                })
+            {
+                held.remove(card.id());
+            }
+        }
+        held
     }
 
     /// Withdraws the `child_decision` event `holder` was sent for `interaction_id`: an event not
@@ -555,6 +597,53 @@ impl KernelRuntimeOwnedState {
             self.withdraw_stale_child_decision_events(&id, Some(&keep));
         }
         Ok(wake)
+    }
+
+    /// The held decisions no agent will answer, as `(holder's Room, holder, id)`: the holder may
+    /// no longer answer (gone, archived, its Room or time limit over, or waiting itself), or every
+    /// event of the current tenure ended without reaching it (given up on, or retired by a time
+    /// limit or a restart).
+    fn decisions_no_agent_will_answer(&self) -> Vec<(String, String, String)> {
+        let held = self
+            .pending_interactions
+            .write()
+            .iter()
+            .filter_map(|(id, pending)| match &pending.holder {
+                DecisionHolder::Agent(holder) => {
+                    Some((id.clone(), holder.clone(), pending.clone()))
+                }
+                DecisionHolder::User => None,
+            })
+            .collect::<Vec<_>>();
+        held.into_iter()
+            .filter_map(|(id, holder, pending)| {
+                let room = self.agent_store.get_agent(&holder).map_or_else(
+                    |_| pending.session_id.clone(),
+                    |agent| agent.session_id().to_owned(),
+                );
+                let may_answer = {
+                    let sessions = self.session_store.write();
+                    let interaction = sessions
+                        .get_session(&pending.session_id)
+                        .ok()?
+                        .active_interactions()
+                        .iter()
+                        .find(|interaction| interaction.id() == id)?
+                        .clone();
+                    self.holder_may_answer(&sessions, &pending, &interaction, &holder)
+                };
+                let wake_ended = || {
+                    self.child_decision_events(&room, &holder, pending.holder_tenure, &id)
+                        .is_ok_and(|events| {
+                            !events.is_empty()
+                                && events.iter().all(|event| {
+                                    matches!(event.state.as_str(), "failed" | "blocked" | "expired")
+                                })
+                        })
+                };
+                (!may_answer || wake_ended()).then_some((room, holder, id))
+            })
+            .collect()
     }
 
     /// Withdraws all open `child_decision` events for `interaction_id` once the decision is no
@@ -980,6 +1069,8 @@ impl KernelRuntimeOwnedState {
         if let Some(entry) = self.pending_interactions.write().get_mut(interaction_id) {
             entry.hand_to(holder.clone());
         }
+        // Who holds a decision decides whether the person's Inbox lists it.
+        self.person_inbox_changes.record_change();
         Ok(())
     }
 
@@ -1107,6 +1198,14 @@ impl KernelRuntimeOwnedState {
 }
 
 impl KernelRuntimeState {
+    /// The held cards of these Rooms that the person's Inbox and Room list leave to the agent.
+    pub fn cards_left_to_agents<'a>(
+        &self,
+        sessions: impl IntoIterator<Item = &'a crate::session::RuntimeSession> + Clone,
+    ) -> std::collections::HashSet<String> {
+        self.owned.cards_left_to_agents(sessions)
+    }
+
     /// Sends the holder agent its urgent `child_decision` event. A decision the user holds
     /// tells no agent.
     pub async fn announce_child_decision(
@@ -1156,6 +1255,19 @@ impl KernelRuntimeState {
         self.move_decisions_up_matching(session_id, agent, None, settled)
             .await
             .map(|_| ())
+    }
+
+    /// No decision stays with an agent that will not answer it: each moves up, to the next agent
+    /// that may answer it or to the person.
+    pub async fn move_unanswerable_decisions_up(&self) {
+        for (room, holder, id) in self.owned.decisions_no_agent_will_answer() {
+            if let Err(error) = self
+                .move_decisions_up_matching(&room, &holder, Some(&id), None)
+                .await
+            {
+                tracing::warn!(%error, interaction_id = %id, "a decision stays with its holder until the next pass");
+            }
+        }
     }
 
     /// `agent` finished a normal turn (`Done`): decisions that arrived while the turn was ending

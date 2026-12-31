@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { registerWorkflowNotificationSourceRequest, listWorkflowNotificationsRequest } from "@chariox/kernel-client/notifications"
+import { listWorkflowNotificationsRequest } from "@chariox/kernel-client/notifications"
 import { memo, useEffect, useState } from "react"
 import { readRecordField, readRecordArrayField, type NotificationRequest } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary } from "@chariox/kernel-transport/runtime-types"
@@ -8,7 +8,7 @@ import { reportBackgroundReadError } from "../ui-error.js"
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 
-export const ExitNotifications = memo(function ExitNotifications({ session, kernelId, workflowId, nodeId, request, query, run, listenerLocation }: { readonly session: RuntimeSessionSummary; readonly kernelId: string; readonly workflowId: string; readonly nodeId: string; readonly listenerLocation?: (row: Record<string, unknown>) => string; readonly request: NotificationRequest; readonly query: NotificationRequest; readonly run: (action: () => Promise<unknown>) => void }) {
+export const ExitNotifications = memo(function ExitNotifications({ session, kernelId, workflowId, nodeId, registerSource, query, run, listenerLocation }: { readonly session: RuntimeSessionSummary; readonly kernelId: string; readonly workflowId: string; readonly nodeId: string; readonly listenerLocation?: (row: Record<string, unknown>) => string; readonly registerSource: (enabled: boolean) => Promise<Record<string, unknown>>; readonly query: NotificationRequest; readonly run: (action: () => Promise<unknown>) => void }) {
   const [source, setSource] = useState<Record<string, unknown> | null | undefined>(undefined), [listeners, setListeners] = useState<readonly Record<string, unknown>[]>([])
   const [pending, setPending] = useState<boolean | null>(null)
   const load = async () => {
@@ -25,7 +25,7 @@ export const ExitNotifications = memo(function ExitNotifications({ session, kern
     setPending(enabled)
     run(async () => {
       try {
-        const response = await request(registerWorkflowNotificationSourceRequest(session.id, workflowId, nodeId, enabled))
+        const response = await registerSource(enabled)
         if (!readRecordField(response, "WorkflowNotificationSourceRegistered")) throw Error("The machine did not change this exit's notification switch. Refresh and try again.")
         const value = await load(); setSource(value.source); setListeners(value.listeners)
       } finally { setPending(null) }

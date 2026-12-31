@@ -337,7 +337,13 @@ impl KernelRuntimeState {
                 session.id(),
                 &self.owned.agent_store.get_session_sub_agents(session.id()),
             ),
-            &crate::runtime::projection::SourceLabels::of_session(&session),
+            &crate::runtime::projection::SourceLabels::of_session(&session)
+                .with_agents(&self.owned.agent_store.list_agents())
+                .with_kernel_names(
+                    self.owned
+                        .notification_inventory_projection
+                        .kernel_display_names(),
+                ),
             |child| {
                 crate::runtime::agent_tree_projection::sees_tree_agent(
                     &session,

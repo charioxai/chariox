@@ -91,6 +91,7 @@ fn local_daemon_protocol_room_list_git_credentials_shape_is_versioned() {
                 label: "GitHub".to_string(),
             }],
             assistants: Vec::new(),
+            assistant_default_cleared_at_ms: None,
         },
     };
     let snapshot = serde_json::to_value(response).expect("Room list snapshot should encode");

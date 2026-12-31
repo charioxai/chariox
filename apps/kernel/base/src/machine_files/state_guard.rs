@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone, Default)]
 pub struct StateGuard {
     protected: Vec<PathBuf>,
+    prompt_attachments: PathBuf,
     vault_file: Option<PathBuf>,
 }
 
@@ -20,8 +21,12 @@ impl StateGuard {
         }
         protected.sort();
         protected.dedup();
+        let prompt_attachments = settle(
+            &crate::boundary_helpers::prompt_attachment_materialization::inline_prompt_attachment_base(),
+        );
         Self {
             protected: protected.iter().map(|path| settle(path)).collect(),
+            prompt_attachments,
             vault_file,
         }
     }
@@ -45,6 +50,15 @@ impl StateGuard {
     /// Why `path` may not be used, or `Ok` when it lies outside the kernel's state.
     pub fn check(&self, path: &Path) -> Result<(), String> {
         let settled = settle(path);
+        if settled.starts_with(&self.prompt_attachments)
+            && !self
+                .vault_file
+                .as_ref()
+                .is_some_and(|vault| settled.starts_with(vault))
+            && !self.is_vault_companion_path(&settled)
+        {
+            return Ok(());
+        }
         if self.protected.iter().any(|root| settled.starts_with(root))
             || self.is_vault_companion_path(&settled)
         {

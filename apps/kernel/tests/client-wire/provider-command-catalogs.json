@@ -12,7 +12,14 @@
         "discovery": "none",
         "display_name": "Antigravity",
         "hosts_third_party_models": false,
+        "login_methods": [
+          {
+            "label": "Google Antigravity sign-in",
+            "value": "terminal"
+          }
+        ],
         "provider": "antigravity",
+        "reports_usage_meters": false,
         "source": "shipped"
       },
       "claude": {
@@ -30,7 +37,19 @@
         "discovery": "none",
         "display_name": "Claude",
         "hosts_third_party_models": false,
+        "login_methods": [
+          {
+            "label": "Claude subscription",
+            "value": "terminal"
+          },
+          {
+            "label": "Claude setup token (1 year)",
+            "only_when_preferred": true,
+            "value": "setup_token"
+          }
+        ],
         "provider": "claude",
+        "reports_usage_meters": true,
         "source": "shipped"
       },
       "codex": {
@@ -44,7 +63,14 @@
         "discovery": "none",
         "display_name": "Codex",
         "hosts_third_party_models": false,
+        "login_methods": [
+          {
+            "label": "ChatGPT subscription",
+            "value": "device_code"
+          }
+        ],
         "provider": "codex",
+        "reports_usage_meters": true,
         "source": "shipped"
       },
       "opencode": {
@@ -58,7 +84,24 @@
         "discovery": "none",
         "display_name": "OpenCode",
         "hosts_third_party_models": true,
+        "login_methods": [
+          {
+            "label": "OpenCode Go",
+            "value": "opencode_go_api_key",
+            "vault_origin": "https://opencode.ai"
+          },
+          {
+            "label": "OpenCode Zen",
+            "value": "opencode_zen_api_key",
+            "vault_origin": "https://opencode.ai"
+          },
+          {
+            "label": "Other OpenCode provider",
+            "value": "terminal"
+          }
+        ],
         "provider": "opencode",
+        "reports_usage_meters": false,
         "source": "shipped"
       }
     }

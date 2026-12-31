@@ -5,7 +5,7 @@ import type { RuntimeSessionSummary, RuntimeWorkflowPromptQueueDefinition } from
 import { ActionControl } from "../action-control.js"
 import { isAdding, queuesAfter, useWorkflowQueueActions, type WorkflowQueueActions } from "../data/use-workflow-queue-actions.js"
 import { Icon } from "../icon.js"
-import type { WorkflowSession } from "./workflow-session.js"
+import type { WorkflowSession } from "../data/workflow-session.js"
 
 const priorityValue = (value: string) => value.trim() !== "" && Number.isInteger(Number(value)) && Number(value) >= -2147483648 && Number(value) <= 2147483647
 

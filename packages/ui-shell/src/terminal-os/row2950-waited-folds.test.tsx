@@ -1,0 +1,445 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import "./test-dom.js"
+import assert from "node:assert/strict"
+import test from "node:test"
+import { act } from "react"
+import { createRoot } from "react-dom/client"
+import { JSDOM } from "jsdom"
+import { createStore, type AgentRef, type KernelId, type Navigator, type RoomSession, type RoomTranscript as Transcript, type RoomWaitEvent, type SessionHistoryOutlineTurn } from "@chariox/terminal-domain"
+import { RoomTranscript } from "./room-transcript.js"
+import { PaneWaitContext, TranscriptWaitRow } from "./pane-activity.js"
+
+function setupDom(t: { after: (fn: () => Promise<void> | void) => void }) {
+  const dom = new JSDOM('<!doctype html><div id="app"></div>', { pretendToBeVisual: true })
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const prevNode = globalThis.Node
+  const prevHTMLElement = globalThis.HTMLElement
+  Object.assign(globalThis, {
+    window: dom.window,
+    document: dom.window.document,
+    Node: dom.window.Node,
+    HTMLElement: dom.window.HTMLElement,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  const container = dom.window.document.getElementById("app")!
+  const root = createRoot(container)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    dom.window.close()
+    Object.assign(globalThis, { window: prevWindow, document: prevDocument, Node: prevNode, HTMLElement: prevHTMLElement })
+  })
+  return { dom, doc: dom.window.document, root }
+}
+
+function makeSession(): RoomSession {
+  return {
+    kernelId: "k1" as KernelId,
+    roomId: "r1",
+    stops: createStore({ waits: [] as string[], wakes: [] as string[] }),
+    loadBlob: async () => {},
+    readImage: async () => null,
+    readVisual: async () => null,
+    cancelWait: async () => ({ done: true as const }),
+    cancelWake: async () => ({ done: true as const }),
+  } as unknown as RoomSession
+}
+
+function makeTranscript(turns: SessionHistoryOutlineTurn[], blobs: Transcript["blobs"] = {}): Transcript {
+  return {
+    revision: `rev-${turns.length}-${Object.keys(blobs).length}`,
+    cursor: null,
+    paging: false,
+    partial: false,
+    error: null,
+    blobs,
+    blobErrors: {},
+    loadingBlobs: [],
+    turns,
+  } as unknown as Transcript
+}
+
+function waitRecord(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    id: "wait:work-1:1000000",
+    tool: "chariox.wait",
+    work_id: "work-1",
+    status: "completed",
+    background: true,
+    input: { reason: "the build" },
+    started_at_ms: 1_000_000,
+    finished_at_ms: 1_000_000 + (14 * 60 + 58) * 1000,
+    woken_by: { kind: "its_source_event", source_id: "wake-1" },
+    ...overrides,
+  })
+}
+
+function toolEntry(entryIndex: number, text: string) {
+  return { entry_index: entryIndex, entry: { agent_id: "a1", kind: "provider_tool", text } }
+}
+
+test("row 2950: finished wait ('Waited 14 min 58 s · woken by its source event') folds into 'Called 1 tool' and reveals its title only when opened", async t => {
+  const { doc, root } = setupDom(t)
+  const session = makeSession()
+  const transcript = makeTranscript([{
+    turn_id: "turn-mac",
+    lifecycle: "completed",
+    started_at_ms: 1_000_000,
+    completed_at_ms: 1_900_000,
+    user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Watch the build" } },
+    entries: [toolEntry(2, waitRecord())],
+  } as unknown as SessionHistoryOutlineTurn])
+
+  await act(async () => root.render(<RoomTranscript agentId="a1" transcript={transcript} session={session} suppressLiveWait />))
+
+  const collapsedText = doc.body.textContent ?? ""
+  assert.doesNotMatch(collapsedText, /Waited 14 min 58 s/, "finished wait must not stand as its own visible line when collapsed")
+  assert.doesNotMatch(collapsedText, /woken by its source event/, "finished wait wake reason must not be shown unexpanded")
+  assert.match(collapsedText, /Called 1 tool/, "standalone finished wait folds into 'Called 1 tool'")
+
+  const toggle = doc.querySelector<HTMLElement>(".ap-run [aria-expanded]")
+  assert.ok(toggle, "finished wait renders behind a collapsed CallRun disclosure")
+  assert.equal(toggle.getAttribute("aria-expanded"), "false")
+  assert.equal(doc.querySelector(".ap-run.failed"), null, "finished wait must not turn the folded run red")
+
+  await act(async () => { toggle.click() })
+  assert.equal(toggle.getAttribute("aria-expanded"), "true")
+  assert.match(doc.body.textContent ?? "", /Waited 14 min 58 s · woken by its source event/, "opening 'Called 1 tool' reveals the wait title")
+  assert.equal(doc.querySelector('[data-action="cancel-wait"]'), null, "finished wait inside opened group has no remove button")
+})
+
+test("row 2950: every finished wait ending (timer, message, sub-agent, timed out, cancelled, machine removed, connection lost, source ended) folds cleanly without error styling", async t => {
+  const { doc, root } = setupDom(t)
+  const session = makeSession()
+  const endings: readonly { readonly kind: string; readonly status: string; readonly expectedTitle: RegExp }[] = [
+    { kind: "source_completed", status: "completed", expectedTitle: /Waited 14 min 58 s · woken by its source ending/ },
+    { kind: "message", status: "completed", expectedTitle: /Waited 14 min 58 s · woken by a message/ },
+    { kind: "child_finished", status: "completed", expectedTitle: /Waited 14 min 58 s · woken by a sub-agent finishing/ },
+    { kind: "deadline_reached", status: "failed", expectedTitle: /Timed out after 14 min 58 s/ },
+    { kind: "cancelled", status: "cancelled", expectedTitle: /Waited 14 min 58 s · cancelled/ },
+    { kind: "machine_removed", status: "error", expectedTitle: /Waited 14 min 58 s · machine removed/ },
+    { kind: "connection_lost", status: "failed", expectedTitle: /Waited 14 min 58 s · connection lost/ },
+    { kind: "source_lost", status: "error", expectedTitle: /Waited 14 min 58 s · wait ended/ },
+  ]
+
+  for (const [idx, ending] of endings.entries()) {
+    const transcript = makeTranscript([{
+      turn_id: `turn-end-${idx}`,
+      lifecycle: "completed",
+      started_at_ms: 1_000_000,
+      completed_at_ms: 1_900_000,
+      user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: `Run ${ending.kind}` } },
+      entries: [toolEntry(2, waitRecord({ id: `wait:w-${idx}:1000000`, status: ending.status, woken_by: { kind: ending.kind, source_id: `s-${idx}` } }))],
+    } as unknown as SessionHistoryOutlineTurn])
+
+    await act(async () => root.render(<RoomTranscript agentId="a1" transcript={transcript} session={session} suppressLiveWait />))
+    const collapsed = doc.body.textContent ?? ""
+    assert.doesNotMatch(collapsed, /Waited |Timed out after/, `${ending.kind} must not show its own line when collapsed`)
+    assert.match(collapsed, /Called 1 tool/, `${ending.kind} folds into 'Called 1 tool'`)
+    assert.equal(doc.querySelector(".ap-run.failed"), null, `${ending.kind} must not mark the folded run failed`)
+
+    const toggle = doc.querySelector<HTMLElement>(".ap-run [aria-expanded]")!
+    await act(async () => { toggle.click() })
+    assert.match(doc.body.textContent ?? "", ending.expectedTitle, `opening ${ending.kind} shows its wait title`)
+    await act(async () => { toggle.click() })
+  }
+})
+
+test("row 2950: live waiting row at bottom of pane stays intact, wait-only turn leaves no empty turn, and waking transitions cleanly into folded 'Called 1 tool'", async t => {
+  const { doc, root } = setupDom(t)
+  const session = makeSession()
+  const navigator = { kernels: createStore({ byId: {}, order: [] }), kernel: () => null } as unknown as Navigator
+  const agent: AgentRef = { kernelId: "k1" as KernelId, sessionId: "r1", agentId: "a1" }
+  const liveEvent: RoomWaitEvent = {
+    id: "ev-timer-1",
+    kind: "timer",
+    label: "release check",
+    sinceMs: Date.now() - 5_000,
+    dueAtMs: Date.now() + 60_000,
+    taskId: "work-live",
+    waitStartedAtMs: 1_000_000,
+    cancelWakeId: "wake-1",
+  }
+
+  // 1) Hidden-wake wait-only turn while still waiting: NO empty <article class="ap-turn">, NO empty .ap-work,
+  // and TranscriptWaitRow keeps the one Waiting line at the bottom of the pane.
+  const waitingTranscript = makeTranscript([{
+    turn_id: "turn-wait-only",
+    lifecycle: "open",
+    system_prompt: true,
+    prompt_id: "agent-event-a1-1",
+    started_at_ms: 1_000_000,
+    user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Inbox: 1 new event; lines starting with > are quoted from it.\n\nEvent 1 (finished). From wake-0.\n> {\"kind\":\"timer\"}" } },
+    entries: [toolEntry(2, waitRecord({ id: "wait:work-live:1000000", work_id: "work-live", status: "running", finished_at_ms: null, woken_by: undefined }))],
+  } as unknown as SessionHistoryOutlineTurn])
+
+  await act(async () => root.render(
+    <PaneWaitContext.Provider value={{ waitEvents: [liveEvent] }}>
+      <RoomTranscript agentId="a1" transcript={waitingTranscript} session={session} suppressLiveWait hideClock />
+      <TranscriptWaitRow navigator={navigator} agent={agent} events={[liveEvent]} liveness={undefined} session={session} />
+    </PaneWaitContext.Provider>,
+  ))
+  assert.equal(doc.querySelectorAll("article.ap-turn").length, 0, "hidden-wake wait-only turn must not leave an empty turn article while waiting")
+  assert.equal(doc.querySelectorAll(".ap-entry.ap-work").length, 0, "suppressed live wait must not leave an empty .ap-work wrapper")
+  assert.match(doc.querySelector("[data-wait-row]")?.textContent ?? "", /Waiting for release check/, "bottom Waiting row stays intact while agent waits")
+
+  // 2) Wait wakes up while turn is still open (before next tool call): folds cleanly and is NOT misclassified back to running.
+  const wokenOpenTranscript = makeTranscript([{
+    turn_id: "turn-wait-only",
+    lifecycle: "open",
+    system_prompt: true,
+    prompt_id: "agent-event-a1-1",
+    started_at_ms: 1_000_000,
+    user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Inbox: 1 new event; lines starting with > are quoted from it.\n\nEvent 1 (finished). From wake-0.\n> {\"kind\":\"timer\"}" } },
+    entries: [toolEntry(2, waitRecord({ id: "wait:work-live:1000000", work_id: "work-live", status: "completed", finished_at_ms: 1_005_000, woken_by: { kind: "source_completed", source_id: "wake-1" } }))],
+  } as unknown as SessionHistoryOutlineTurn])
+
+  await act(async () => root.render(
+    <PaneWaitContext.Provider value={{ waitEvents: [] }}>
+      <RoomTranscript agentId="a1" transcript={wokenOpenTranscript} session={session} suppressLiveWait />
+      <TranscriptWaitRow navigator={navigator} agent={agent} events={[]} liveness={undefined} session={session} />
+    </PaneWaitContext.Provider>,
+  ))
+  assert.equal(doc.querySelector("[data-wait-row]"), null, "bottom Waiting row clears once wait ends")
+  assert.doesNotMatch(doc.body.textContent ?? "", /Waited 5 s/, "finished wait never flashes as its own line when waking in an open turn")
+
+  // 3) Turn settles with only that wait (plus person-prompt wait-only turn): folds into 'Called 1 tool', no empty turn.
+  const settledWaitOnly = makeTranscript([{
+    turn_id: "turn-wait-only",
+    lifecycle: "completed",
+    started_at_ms: 1_000_000,
+    completed_at_ms: 1_005_000,
+    user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Wait 5s" } },
+    entries: [toolEntry(2, waitRecord({ id: "wait:work-live:1000000", work_id: "work-live", status: "completed", finished_at_ms: 1_005_000, woken_by: { kind: "source_completed", source_id: "wake-1" } }))],
+  } as unknown as SessionHistoryOutlineTurn])
+
+  await act(async () => root.render(<RoomTranscript agentId="a1" transcript={settledWaitOnly} session={session} suppressLiveWait />))
+  assert.equal(doc.querySelectorAll("article.ap-turn").length, 1)
+  assert.match(doc.body.textContent ?? "", /Called 1 tool/)
+  assert.doesNotMatch(doc.body.textContent ?? "", /Waited 5 s/)
+})
+
+test("row 2950: two waits in a row, sub-agent readOnly pane, reload mid-wait & post-wait blobs, old conversations without background/finished_at_ms, and real errors", async t => {
+  const { doc, root } = setupDom(t)
+  const session = makeSession()
+
+  // 1) Two waits in a row in the same turn -> fold together into 'Called 2 tools'
+  const twoWaitsSameTurn = makeTranscript([{
+    turn_id: "turn-twice",
+    lifecycle: "completed",
+    started_at_ms: 1_000_000,
+    completed_at_ms: 1_060_000,
+    user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Wait twice" } },
+    entries: [
+      toolEntry(2, waitRecord({ id: "wait:w1:1000000", finished_at_ms: 1_020_000, woken_by: { kind: "source_completed", source_id: "t1" } })),
+      toolEntry(3, waitRecord({ id: "wait:w2:1025000", started_at_ms: 1_025_000, finished_at_ms: 1_055_000, woken_by: { kind: "message", source_id: "m2" } })),
+    ],
+  } as unknown as SessionHistoryOutlineTurn])
+
+  await act(async () => root.render(<RoomTranscript agentId="a1" transcript={twoWaitsSameTurn} session={session} suppressLiveWait />))
+  assert.match(doc.body.textContent ?? "", /Called 2 tools/)
+  assert.doesNotMatch(doc.body.textContent ?? "", /Waited /)
+  await act(async () => { doc.querySelector<HTMLElement>(".ap-run [aria-expanded]")!.click() })
+  assert.match(doc.body.textContent ?? "", /Waited 20 s · woken by its source ending/)
+  assert.match(doc.body.textContent ?? "", /Waited 30 s · woken by a message/)
+
+  // 2) Sub-agent readOnly conversation + reloaded unloaded provider_tool blob preview + old conversation missing background/finished_at_ms
+  const oldPreview = waitRecord({ id: "wait:old-1:1000", background: undefined, finished_at_ms: 1_012_000, started_at_ms: 1_000_000, woken_by: { kind: "child_finished", source_id: "sub-1" } })
+  const legacyNoFinished = JSON.stringify({ id: "wait:legacy:1", tool: "chariox.wait", status: "cancelled", background: true, started_at_ms: 1_000_000 })
+  const realErrorTool = JSON.stringify({ id: "call-err", tool: "bash", status: "error", title: "Ran npm test", input: { command: "npm test" }, error: "exit code 1", blocks: [{ kind: "text", text: "exit code 1" }] })
+
+  const mixedTranscript = makeTranscript([
+    {
+      turn_id: "turn-sub-blob",
+      lifecycle: "completed",
+      started_at_ms: 1_000_000,
+      completed_at_ms: 1_020_000,
+      user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Sub-agent task" } },
+      entries: [],
+      blobs: [{
+        blob_id: "blob-wait-1",
+        kind: "provider_tool",
+        sequence_start: 2,
+        sequence_end: 2,
+        entry_count: 1,
+        total_chars: oldPreview.length,
+        timestamp_ms: 1_012_000,
+        preview: oldPreview,
+      }],
+    } as unknown as SessionHistoryOutlineTurn,
+    {
+      turn_id: "turn-legacy-and-err",
+      lifecycle: "completed",
+      started_at_ms: 2_000_000,
+      completed_at_ms: 2_005_000,
+      user_prompt: { entry_index: 3, entry: { kind: "user_prompt", text: "Old wait and real error" } },
+      entries: [
+        toolEntry(4, legacyNoFinished),
+        { entry_index: 5, entry: { agent_id: "a1", kind: "provider_output", text: "Done waiting." } },
+        toolEntry(6, realErrorTool),
+      ],
+    } as unknown as SessionHistoryOutlineTurn,
+  ])
+
+  await act(async () => root.render(<RoomTranscript agentId="a1" transcript={mixedTranscript} session={session} readOnly suppressLiveWait />))
+  const text = doc.body.textContent ?? ""
+  assert.doesNotMatch(text, /Waited /, "reloaded blob preview and legacy finished wait stay folded in sub-agent/old conversations")
+  assert.match(text, /Called 1 tool/, "reloaded blob preview folds immediately before blob loads")
+  assert.match(text, /Ran npm test/, "real failed tool call stays visible")
+  assert.ok(doc.querySelector(".ap-step.failed"), "real failed tool call keeps .failed class")
+
+  // 3) Reload in the middle of a wait (unloaded running chariox.wait blob preview) -> suppressed in RoomTranscript with no empty turn,
+  // then once wait ends after reload -> folds into 'Called 1 tool' with no standalone 'Waited ...' line.
+  const midWaitPreview = waitRecord({ id: "wait:reload-mid:1000", status: "running", finished_at_ms: null, woken_by: undefined })
+  const midWaitReload = makeTranscript([{
+    turn_id: "turn-reload-mid",
+    lifecycle: "open",
+    system_prompt: true,
+    prompt_id: "agent-event-a1-reload",
+    started_at_ms: 1_000_000,
+    user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Inbox: 1 new event; lines starting with > are quoted from it.\n\nEvent 9 (finished). From wake-9.\n> {\"kind\":\"timer\"}" } },
+    entries: [],
+    blobs: [{ blob_id: "blob-mid", kind: "provider_tool", sequence_start: 2, sequence_end: 2, entry_count: 1, total_chars: midWaitPreview.length, timestamp_ms: 1_000_000, preview: midWaitPreview }],
+  } as unknown as SessionHistoryOutlineTurn])
+
+  await act(async () => root.render(<RoomTranscript agentId="a1" transcript={midWaitReload} session={session} suppressLiveWait hideClock />))
+  assert.equal(doc.querySelectorAll("article.ap-turn").length, 0, "reload mid-wait on a wait-only turn leaves zero empty turns")
+  assert.doesNotMatch(doc.body.textContent ?? "", /\bWaiting\b|\bWaited\b/)
+})
+
+test("row 2950: progressive draw with limit=0 after a trailing entry disappears never drops a real turn", async (t) => {
+  const { doc, root } = setupDom(t)
+  const frames: Array<() => void> = []
+  const origRaf = doc.defaultView!.requestAnimationFrame
+  const origCaf = doc.defaultView!.cancelAnimationFrame
+  let nextId = 1
+  const pending = new Map<number, () => void>()
+  doc.defaultView!.requestAnimationFrame = (cb) => {
+    const id = nextId++
+    pending.set(id, () => cb(performance.now()))
+    frames.push(() => {
+      const fn = pending.get(id)
+      if (fn) { pending.delete(id); fn() }
+    })
+    return id
+  }
+  doc.defaultView!.cancelAnimationFrame = (id) => { pending.delete(id) }
+  t.after(() => {
+    doc.defaultView!.requestAnimationFrame = origRaf
+    doc.defaultView!.cancelAnimationFrame = origCaf
+  })
+
+  const session = makeSession()
+  // Frame 1: progressive draw with initialParts=2 draws the tail of t-prog-1 (parts.length=3, shownFrom=2).
+  const initialTranscript = makeTranscript([{
+    turn_id: "t-prog-1",
+    lifecycle: "open",
+    started_at_ms: 1_000_000,
+    user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "User question 1" } },
+    entries: [
+      { entry_index: 2, entry: { agent_id: "a1", kind: "provider_output", text: "Real answer 1" } },
+      { entry_index: 3, entry: { agent_id: "a1", kind: "provider_error", text: "transient provider error 1" } },
+      { entry_index: 4, entry: { agent_id: "a1", kind: "provider_error", text: "transient provider error 2" } },
+    ],
+  } as unknown as SessionHistoryOutlineTurn])
+
+  await act(async () => root.render(<RoomTranscript agentId="a1" transcript={initialTranscript} session={session} progressive initialParts={2} suppressLiveWait />))
+
+  // Before rAF advances budget: t-prog-1 completes (suppressProviderErrors removes its trailing provider_errors,
+  // shrinking parts.length from 3 to 1) and t-prog-2 arrives (2 parts = budget), so t-prog-1 receives limit=0 while shownFrom=2.
+  const settledWithSecondTurn = makeTranscript([
+    {
+      turn_id: "t-prog-1",
+      lifecycle: "completed",
+      started_at_ms: 1_000_000,
+      completed_at_ms: 1_005_000,
+      user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "User question 1" } },
+      entries: [
+        { entry_index: 2, entry: { agent_id: "a1", kind: "provider_output", text: "Real answer 1" } },
+        { entry_index: 3, entry: { agent_id: "a1", kind: "provider_error", text: "transient provider error 1" } },
+        { entry_index: 4, entry: { agent_id: "a1", kind: "provider_error", text: "transient provider error 2" } },
+      ],
+    } as unknown as SessionHistoryOutlineTurn,
+    {
+      turn_id: "t-prog-2",
+      lifecycle: "completed",
+      started_at_ms: 2_000_000,
+      completed_at_ms: 2_002_000,
+      user_prompt: { entry_index: 5, entry: { kind: "user_prompt", text: "User question 2" } },
+      entries: [
+        { entry_index: 6, entry: { agent_id: "a1", kind: "provider_output", text: "Real answer 2" } },
+      ],
+    } as unknown as SessionHistoryOutlineTurn,
+  ])
+
+  await act(async () => root.render(<RoomTranscript agentId="a1" transcript={settledWithSecondTurn} session={session} progressive initialParts={2} suppressLiveWait />))
+
+  // Flush progressive rAF ticks (up to 6 frames).
+  for (let tick = 0; tick < 6 && frames.length > 0; tick++) {
+    const batch = frames.splice(0)
+    await act(async () => { for (const fn of batch) fn() })
+  }
+
+  const turnIds = [...doc.querySelectorAll("article.ap-turn")].map(el => el.getAttribute("data-turn-id"))
+  assert.deepEqual(turnIds, ["t-prog-1", "t-prog-2"], "both turns must stay rendered after progressive draw settles")
+  const text = doc.body.textContent ?? ""
+  assert.match(text, /User question 1/)
+  assert.match(text, /Real answer 1/)
+  assert.match(text, /User question 2/)
+  assert.match(text, /Real answer 2/)
+})
+
+test("row 2950: large readOnly sub-agent turn (>32 rows) ending in >=4 suppressed running waits never vanishes", async (t) => {
+  const { doc, root } = setupDom(t)
+  const frames: Array<() => void> = []
+  const origRaf = doc.defaultView!.requestAnimationFrame
+  const origCaf = doc.defaultView!.cancelAnimationFrame
+  let nextId = 1
+  const pending = new Map<number, () => void>()
+  doc.defaultView!.requestAnimationFrame = (cb) => {
+    const id = nextId++
+    pending.set(id, () => cb(performance.now()))
+    frames.push(() => {
+      const fn = pending.get(id)
+      if (fn) { pending.delete(id); fn() }
+    })
+    return id
+  }
+  doc.defaultView!.cancelAnimationFrame = (id) => { pending.delete(id) }
+  t.after(() => {
+    doc.defaultView!.requestAnimationFrame = origRaf
+    doc.defaultView!.cancelAnimationFrame = origCaf
+  })
+
+  const entries: Array<Record<string, unknown>> = []
+  for (let i = 1; i <= 34; i++) {
+    entries.push(toolEntry(i * 2, JSON.stringify({ id: `cmd-${i}`, tool: "bash", status: "completed", title: `Ran step ${i}`, input: { command: `echo step-${i}` } })))
+    entries.push({ entry_index: i * 2 + 1, entry: { agent_id: "a1", kind: "provider_output", text: `Sub-agent step ${i}` } })
+  }
+  for (let w = 0; w < 4; w++) {
+    entries.push(toolEntry(100 + w, waitRecord({ id: `wait:sub-${w}:1000`, status: "running", finished_at_ms: null, woken_by: undefined })))
+  }
+
+  const transcript = makeTranscript([{
+    turn_id: "t-large-readonly",
+    lifecycle: "open",
+    system_prompt: true,
+    prompt_id: "agent-event-a1-99",
+    started_at_ms: 1_000_000,
+    user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Inbox: 1 new event; lines starting with > are quoted from it.\n\nEvent 99 (finished). From wake-99.\n> {\"kind\":\"timer\"}" } },
+    entries,
+  } as unknown as SessionHistoryOutlineTurn])
+
+  await act(async () => root.render(<RoomTranscript agentId="a1" transcript={transcript} session={makeSession()} readOnly suppressLiveWait hideClock />))
+  for (let tick = 0; tick < 6 && frames.length > 0; tick++) {
+    const batch = frames.splice(0)
+    await act(async () => { for (const fn of batch) fn() })
+  }
+
+  assert.equal(doc.querySelectorAll("article.ap-turn").length, 1, "large readOnly turn must stay mounted and expand")
+  const text = doc.body.textContent ?? ""
+  assert.match(text, /Sub-agent step 1/, "earliest row must be revealed after rAF grows visibleRows")
+  assert.match(text, /Sub-agent step 34/, "newest non-wait row must render immediately")
+  assert.doesNotMatch(text, /\bWaiting\b|\bWaited\b/)
+})

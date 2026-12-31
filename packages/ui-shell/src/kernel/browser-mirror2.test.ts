@@ -1017,3 +1017,60 @@ test('Row 2423: uaState preserves top-layer stacking on re-entry, reverts synthe
   assert.equal(failing.hasAttribute('popover'), false, 'synthetic popover="manual" reverted when showPopover() throws')
   assert.deepEqual(failing._calls, ['showPopover'])
 })
+
+test('Row 2961 (d): unbacked ordinary tiles never force a plain-black background while protected masks keep black', () => {
+  const makeFakeEl = (localName: string) => {
+    const attrs = new Map<string, string>()
+    const styles = new Map<string, { value: string; priority: string }>()
+    return {
+      nodeType: 1,
+      localName,
+      namespaceURI: 'http://www.w3.org/1999/xhtml',
+      isConnected: true,
+      ownerDocument: { documentElement: {} },
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+      hasAttribute: (name: string) => attrs.has(name),
+      setAttribute: (name: string, value: string) => attrs.set(name, value),
+      removeAttribute: (name: string) => attrs.delete(name),
+      style: {
+        setProperty(name: string, value: string, priority = '') { styles.set(name, { value, priority }) },
+        removeProperty(name: string) { styles.delete(name) },
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      _attrs: attrs,
+      _styles: styles,
+    }
+  }
+
+  const iframe = makeFakeEl('iframe')
+  const container = { ownerDocument: { createElement: () => iframe }, append: () => {}, children: [], toggleAttribute: () => {} }
+  const renderer = paintedRenderer(container as unknown as HTMLElement, async () => {}) as unknown as {
+    opaqueLayout(record: Mirror2Record, element: Element): void
+    resources: Map<string, string>
+  }
+
+  // 1. Unbacked <video> tile without poster or still: must NOT force background-color: black.
+  const video = makeFakeEl('video')
+  renderer.opaqueLayout({ id: 'n10', parent: 'n2', kind: 'tile', tag: 'video', size: [640, 360] }, video as unknown as Element)
+  assert.equal(video._styles.get('background-color'), undefined, 'unbacked video tile keeps page background instead of black')
+
+  // 2. Unbacked cross-origin <iframe> tile: must NOT force background-color: black.
+  const foreignFrame = makeFakeEl('iframe')
+  renderer.opaqueLayout({ id: 'n11', parent: 'n2', kind: 'tile', tag: 'iframe', size: [640, 360], reason: 'cross_origin_frame' }, foreignFrame as unknown as Element)
+  assert.equal(foreignFrame._styles.get('background-color'), undefined, 'unbacked iframe tile keeps page background instead of black')
+  assert.equal(foreignFrame._attrs.get('sandbox'), '')
+
+  // 3. Unbacked <video> tile WITH poster: shows its poster and does not force black.
+  renderer.resources.set('r1', 'blob:poster-1')
+  const posterVideo = makeFakeEl('video')
+  renderer.opaqueLayout({ id: 'n12', parent: 'n2', kind: 'tile', tag: 'video', size: [640, 360], res: 'r1' }, posterVideo as unknown as Element)
+  assert.equal(posterVideo._attrs.get('poster'), 'blob:poster-1')
+  assert.equal(posterVideo._styles.get('background-color'), undefined)
+
+  // 4. Protected Vault mask: MUST keep background-color: black !important and aria-label.
+  const mask = makeFakeEl('input')
+  renderer.opaqueLayout({ id: 'n13', parent: 'n2', kind: 'mask', tag: 'input', size: [200, 32] }, mask as unknown as Element)
+  assert.deepEqual(mask._styles.get('background-color'), { value: 'black', priority: 'important' })
+  assert.equal(mask._attrs.get('aria-label'), 'Protected content')
+})

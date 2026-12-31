@@ -14,6 +14,34 @@ struct OwnerTransfers {
     entries: BTreeMap<String, PersistedTransfer>,
 }
 
+pub fn state_file_is_readable(root: &Path) -> bool {
+    let Ok(bytes) = read_private_state_file(&root.join("state.json")) else {
+        return false;
+    };
+    let Some(bytes) = bytes else {
+        return true;
+    };
+    serde_json::from_slice::<PersistedTransferState>(&bytes)
+        .is_ok_and(|state| matches!(state.schema_version, 3..=6))
+}
+
+pub fn owner_transfers_file_is_readable(root: &Path) -> bool {
+    let Ok(bytes) = read_private_state_file(&root.join("owner-transfers.json")) else {
+        return false;
+    };
+    let Some(bytes) = bytes else {
+        return true;
+    };
+    serde_json::from_slice::<OwnerTransfers>(&bytes).is_ok_and(|owners| {
+        owners.schema_version == 1
+            && owners.entries.len() <= MAX_TRANSFER_RECORDS
+            && !owners
+                .entries
+                .values()
+                .any(|entry| entry.plan.destination.is_none())
+    })
+}
+
 pub fn read_state(root: &Path) -> Result<PersistedTransferState, DaemonError> {
     let mut state = match read_private_state_file(&root.join("state.json"))? {
         Some(bytes) => serde_json::from_slice::<PersistedTransferState>(&bytes)

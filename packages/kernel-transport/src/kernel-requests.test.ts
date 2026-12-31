@@ -540,6 +540,20 @@ test("respond to interaction request matches kernel runtime interaction shape", 
     },
   )
   assert.equal("passkey_remember_minutes" in respondToInteractionRequest("s", "i", "approve", null, { passkey: "pk" }).RespondToInteraction, false)
+  // Protocol 1128 (row 2989): sign-in cards carry username alongside custom_reply.
+  assert.deepEqual(
+    respondToInteractionRequest("session-1", "interaction-1", "secret", "demo-pass", null, null, "demo-user"),
+    {
+      RespondToInteraction: {
+        session_id: "session-1",
+        interaction_id: "interaction-1",
+        choice_id: "secret",
+        custom_reply: "demo-pass",
+        username: "demo-user",
+      },
+    },
+  )
+  assert.equal("username" in respondToInteractionRequest("s", "i", "secret", "demo-pass").RespondToInteraction, false)
 })
 
 test("spawn agent request supports no alias", () => {

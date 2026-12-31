@@ -71,3 +71,40 @@ pub fn message(code: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
+
+/// Plain person-facing sentence for a refusal code when it reaches a conversation notice.
+/// Agent and CLI paths keep [`message`] with exact commands and request names.
+pub fn person_message(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "provider_profile_unavailable" => "This provider account is not available on this machine. Choose or sign in to an account in Provider Accounts.",
+        PROVIDER_DEV_STUB_DISABLED_CODE => "The test provider is disabled on this machine. Choose another provider.",
+        "agent_not_in_session" => "That agent does not belong to this Room.",
+        "agent_not_found" => "That agent could not be found in this Room.",
+        "attachment_not_found" => "This connection to the Room is no longer active. Reopen the Room and try again.",
+        "attachment_not_in_session" => "This connection belongs to another Room. Reopen the Room and try again.",
+        "no_active_prompt" => "This turn has already ended.",
+        "prompt_steer_rejected" => "The running turn did not accept that message.",
+        "heartbeat_interval_not_routable" => "Could not subscribe to the other machine.",
+        "secret_link_unavailable" => "Secret links are not configured on this machine. Answer in Chariox instead.",
+        "vault_locked" => "Your Vault is locked. Unlock it in Chariox and try again.",
+        "target_vault_locked" => "This machine's Vault is locked. Unlock it in Chariox and try again.",
+        "secret_request_exists" => "A Vault entry with this name already exists.",
+        "secret_request_invalid" => "The Vault entry request is not valid.",
+        "secret_request_denied" => "Your settings do not allow agents to create Vault entries on this machine.",
+        "secret_request_unknown" => "That Vault request is no longer active.",
+        super::AGENT_DEADLINE_REACHED => "This agent’s time limit ended.",
+        "agent_deadline_invalid" => "That time limit is not valid.",
+        "agent_deadline_cleanup_pending" => "This agent’s time limit ended and it is still stopping.",
+        "slice_needs_new_worker" => "This slice was made before slices were tied to their machine and cannot start here. Start a new slice and move over anything you still need.",
+        "slice_placement_unavailable" => "A new slice runs on this machine and cannot be placed on another machine.",
+        "kernel_unknown" => "That machine could not be found.",
+        "kernel_ambiguous" => "That name matches more than one machine.",
+        "kernel_offline" => "That machine is offline or no longer available.",
+        "kernel_unpaired" => "That machine is no longer paired or its access was revoked.",
+        "kernel_access_ended" => "Access to that machine ended before the request was sent.",
+        "kernel_request_timeout" => "That machine did not answer in time.",
+        "steer_unconfirmed" => "The message is not confirmed yet and may still arrive.",
+        "kernel_connection_lost" => "The connection to that machine ended while the request was in flight.",
+        _ => return message(code),
+    })
+}

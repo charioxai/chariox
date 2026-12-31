@@ -22,6 +22,7 @@ import { tabArrangementStyles } from "./tab-arrangement-styles.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { trackPointerDrag } from "./tab-drag.js"
 import { WindowIcon } from "./window-icon.js"
+import "./press-styles.js"
 
 installTabArrangementStyles(tabArrangementStyles)
 

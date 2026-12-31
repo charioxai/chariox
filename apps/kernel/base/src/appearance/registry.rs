@@ -13,7 +13,7 @@ pub const REGISTRY_JSON: &str = include_str!("../../../../../fixtures/appearance
 pub struct Registry {
     pub tokens: Vec<RegistryToken>,
     /// The stacking layers: fixed, not themeable.
-    pub layers: BTreeMap<String, u32>,
+    pub layers: BTreeMap<String, i32>,
     /// Each service with its own tokens, and the prefix of their names.
     pub services: BTreeMap<String, String>,
     /// The built-in themes (their token values are for the clients, which compile them in).
@@ -94,5 +94,33 @@ impl Registry {
             Base::Light => &self.reset.light,
             Base::Dark => &self.reset.dark,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_appearance_registry_fixture() {
+        let reg = registry();
+        assert!(!reg.tokens.is_empty());
+        assert_eq!(reg.layers.get("z-behind"), Some(&-1));
+        assert!(reg.layers.get("z-topmost").is_some_and(|&z| z > 0));
+    }
+
+    #[test]
+    fn smallest_layer_may_be_negative() {
+        let json = r#"{
+            "tokens": [],
+            "layers": { "z-behind": -10, "z-base": 0, "z-topmost": 900 },
+            "services": {},
+            "themes": [],
+            "default_theme": "original",
+            "reset": { "light": "original", "dark": "night" }
+        }"#;
+        let parsed: Registry = serde_json::from_str(json).expect("negative layer must parse");
+        assert_eq!(parsed.layers.values().min(), Some(&-10));
+        assert_eq!(parsed.layers.get("z-behind"), Some(&-10));
     }
 }

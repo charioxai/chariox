@@ -22,6 +22,19 @@ function layersOver(video: Element): Layer[] {
   const left = Math.max(0, own.left, clip?.left ?? 0), top = Math.max(0, own.top, clip?.top ?? 0)
   const right = Math.min(view.innerWidth, own.right, clip?.right ?? Infinity), bottom = Math.min(view.innerHeight, own.bottom, clip?.bottom ?? Infinity)
   if (!(right - left > 2 && bottom - top > 2)) return []
+  const opaqueCover = (at: Element): boolean => {
+    const style = styleOf(at)
+    if (style.visibility !== 'visible') return false
+    let opacity = 1
+    for (let up: Element | null = at; up && !up.contains(video); up = up.parentElement) {
+      const raw = styleOf(up).opacity
+      opacity *= raw === '' || raw === undefined ? 1 : Number(raw)
+    }
+    if (opacity < 0.9) return false
+    if (at.localName === 'img' || at.localName === 'video' || at.localName === 'canvas' || at.localName === 'iframe') return true
+    const plain = COLOUR.exec(style.backgroundColor), wide = plain ? null : WIDE.exec(style.backgroundColor)
+    return Boolean(plain || wide) && Number((plain ?? wide)![4] ?? 1) * opacity >= 0.9
+  }
   const layer = (at: Element): Layer | null => {
     const style = styleOf(at), box = at.getBoundingClientRect()
     if (style.visibility !== 'visible' || style.backgroundImage !== 'none' || box.left > left + 0.5 || box.top > top + 0.5 || box.right < right - 0.5 || box.bottom < bottom - 0.5 ||
@@ -55,6 +68,12 @@ function layersOver(video: Element): Layer[] {
     const hits = root.elementsFromPoint(left + (right - left) * x!, top + (bottom - top) * y!), index = hits.indexOf(video)
     return index < 0 ? [] : hits.slice(0, index)
   })
+  // Full 5-point occlusion by a solid cover (cookie dialog, consent iframe): no video pixels show outside the cover,
+  // so skip scrim inversion completely. When a solid cover hides only part of the video, keep the translucent backdrop
+  // layer so exposed video strips still count the backdrop once (the mirrored solid cover hides the pixels behind it,
+  // and syncRegionLayers drops the filter synchronously the moment the backdrop leaves the DOM).
+  const opaqueCount = over.filter(hits => hits.some(opaqueCover)).length
+  if (opaqueCount === over.length) return []
   for (const hit of [...over[0]!].reverse()) if (!found.includes(hit) && over.every(hits => hits.includes(hit))) found.push(hit)
   return found.map(layer).filter(one => one !== null)
 }

@@ -511,7 +511,7 @@ impl KernelRuntimeState {
                             receipt.invocation.as_deref(),
                             &config.event_name,
                         ),
-                        error.to_string(),
+                        crate::error::person_error_message(&error),
                     );
                 }
                 result => {

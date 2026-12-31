@@ -4,11 +4,15 @@ import { NavRowButton } from "../design-system/NavRowButton.js"
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import { clockTime } from "@chariox/terminal-domain"
+import { clockTime, type Navigator } from "@chariox/terminal-domain"
+import { useCalendarEvents } from "./data/use-calendar-events.js"
+import type { MachineAppEntry } from "./machine-apps.js"
 import { Icon } from "./icon.js"
+import { loaderDelayMs } from "./programs/files/delayed-loading-mark.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
+import "./press-styles.js"
 
 type CalendarEvent = {
   readonly id: string
@@ -103,6 +107,13 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
   }, [year, month])
   const [retry, setRetry] = useState(0)
   const [result, setResult] = useState<{ start: number; events: readonly CalendarEvent[] | null }>()
+  const [lateLoad, setLateLoad] = useState(false)
+  const loadingEvents = result?.start !== startMs
+  useEffect(() => {
+    if (!loadingEvents) { setLateLoad(false); return }
+    const timer = setTimeout(() => setLateLoad(true), loaderDelayMs)
+    return () => clearTimeout(timer)
+  }, [loadingEvents, startMs])
   useEffect(() => {
     let active = true
     setResult(undefined)
@@ -151,7 +162,7 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
               <NavRowButton className="nav-row-compact" onClick={() => setPicked(null)}>Today</NavRowButton>
             </div>}
           </div>
-          {result?.start !== startMs ? <div className="agent-option-row">Loading events…</div>
+          {loadingEvents ? (lateLoad ? <div className="agent-option-row">Loading events…</div> : null)
             : result.events ? <Agenda events={result.events} date={date} />
             : <div className="nav-row-primary">Events unavailable
               <NavRowButton className="nav-row-compact" onClick={() => setRetry(value => value + 1)}>Try again</NavRowButton>
@@ -162,4 +173,15 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
         </NavRowButton>
       </section>, host)}
   </>
+})
+
+export const ConnectedCalendarPopover = memo(function ConnectedCalendarPopover({ navigator, app, now, openCalendar, onDismiss }: {
+  readonly navigator: Navigator
+  readonly app: MachineAppEntry
+  readonly now: Date
+  readonly openCalendar: () => void
+  readonly onDismiss: () => void
+}) {
+  const loadEvents = useCalendarEvents(navigator, app)
+  return <CalendarPopover now={now} loadEvents={loadEvents} openCalendar={openCalendar} onDismiss={onDismiss} />
 })

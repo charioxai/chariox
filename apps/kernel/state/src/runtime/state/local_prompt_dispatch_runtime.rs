@@ -297,7 +297,43 @@ impl KernelRuntimeState {
     ) -> Result<bool, DaemonError> {
         {
             let owned = &self.owned;
+            let leased_backing_created_at_ms = (!dispatch.steering
+                && owned
+                    .session_store
+                    .is_ephemeral_session(&dispatch.session_id))
+            .then(|| {
+                owned
+                    .session_store
+                    .get_session(&dispatch.session_id)
+                    .ok()
+                    .and_then(|session| {
+                        owned
+                            .prompt_state_owner
+                            .active_prompt_for_agent(&session, &dispatch.agent_id)
+                            .filter(|prompt| prompt.id() == dispatch.prompt_id)
+                            .map(|prompt| prompt.created_at_ms())
+                    })
+            })
+            .flatten();
             if !owned.ensure_prompt_dispatch_matches_active_prompt(dispatch)? {
+                if !dispatch.steering
+                    && owned
+                        .session_store
+                        .is_ephemeral_session(&dispatch.session_id)
+                {
+                    let _ = self
+                        .with_app_side_effect(|app| {
+                            crate::app::RemoteLeaseRuntime::new(app)
+                                .settle_queued_leased_prompt_steers_for_backing_agent(
+                                    &dispatch.session_id,
+                                    &dispatch.agent_id,
+                                    &dispatch.prompt_id,
+                                    leased_backing_created_at_ms,
+                                    false,
+                                )
+                        })
+                        .await;
+                }
                 return Ok(false);
             }
             let has_managed_process = owned
@@ -323,6 +359,24 @@ impl KernelRuntimeState {
                     )
                     .await?;
                 if !owned.ensure_prompt_dispatch_matches_active_prompt(dispatch)? {
+                    if !dispatch.steering
+                        && owned
+                            .session_store
+                            .is_ephemeral_session(&dispatch.session_id)
+                    {
+                        let _ = self
+                            .with_app_side_effect(|app| {
+                                crate::app::RemoteLeaseRuntime::new(app)
+                                    .settle_queued_leased_prompt_steers_for_backing_agent(
+                                        &dispatch.session_id,
+                                        &dispatch.agent_id,
+                                        &dispatch.prompt_id,
+                                        leased_backing_created_at_ms,
+                                        false,
+                                    )
+                            })
+                            .await;
+                    }
                     return Ok(false);
                 }
             }
@@ -333,6 +387,27 @@ impl KernelRuntimeState {
                     receipt_policy,
                 )
                 .await;
+            if !dispatch.steering
+                && owned
+                    .session_store
+                    .is_ephemeral_session(&dispatch.session_id)
+            {
+                let accepted = result
+                    .as_ref()
+                    .is_ok_and(|acceptance| *acceptance == PromptDispatchAcceptance::Submitted);
+                let _ = self
+                    .with_app_side_effect(|app| {
+                        crate::app::RemoteLeaseRuntime::new(app)
+                            .settle_queued_leased_prompt_steers_for_backing_agent(
+                                &dispatch.session_id,
+                                &dispatch.agent_id,
+                                &dispatch.prompt_id,
+                                leased_backing_created_at_ms,
+                                accepted,
+                            )
+                    })
+                    .await;
+            }
             if result
                 .as_ref()
                 .is_ok_and(|accepted| *accepted == PromptDispatchAcceptance::Submitted)
@@ -1879,7 +1954,10 @@ impl KernelRuntimeState {
                             .owned
                             .attachment_store
                             .list_session_attachment_ids(&session_id),
-                        format!("Could not start a waiting task: {error}"),
+                        format!(
+                            "Could not start a waiting task: {}",
+                            crate::error::person_error_message(&error)
+                        ),
                     );
                 }
             });

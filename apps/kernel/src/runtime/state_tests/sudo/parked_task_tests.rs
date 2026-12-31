@@ -576,12 +576,37 @@ async fn owner_timer_cancellation_preserves_waiting_task_and_delivers_source_rec
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0].payload["public_answer"]["cancelled"], true);
     assert_eq!(receipts[0].payload["task_id"], original.task_id);
-    assert_eq!(receipts[0].state, "pending");
+    assert_eq!(
+        receipts[0].state, "handled",
+        "row 3029: stopping one of several waits must not leave a pending source_lost"
+    );
+    assert!(
+        !store
+            .agent_has_unread_work(&original.room_id, &original.agent_id)
+            .unwrap(),
+        "row 3029: stopping one of several waits must not start a turn"
+    );
+    let notices_before: Vec<_> = store
+        .agent_inbox(&original.room_id, &original.agent_id, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "work_cancelled" && e.source_id == "timer-timer-wait")
+        .collect();
+    assert_eq!(
+        notices_before.len(),
+        1,
+        "next turn must learn of the cancelled timer once"
+    );
+    let inbox_before_repeat = store
+        .agent_inbox(&original.room_id, &original.agent_id, 0)
+        .unwrap();
     cancel_request(&f, request).await.unwrap();
     assert_eq!(
-        receipt(),
-        receipts,
-        "repeated cancellation must not repeat the wake receipt"
+        store
+            .agent_inbox(&original.room_id, &original.agent_id, 0)
+            .unwrap(),
+        inbox_before_repeat,
+        "repeated cancellation must not repeat the notice or wake receipt"
     );
     waiting_task(&f, "already-fired");
     store
@@ -943,6 +968,7 @@ async fn the_owner_ends_one_follow_of_a_wait_and_the_agent_hears_it_is_gone() {
         panic!("expected a task update")
     };
     assert_eq!(task.task_id, original.task_id);
+    assert_eq!(task.state, ExecutionState::Waiting);
     assert!(
         !store
             .agent_registration("follow-follow-wait")
@@ -952,11 +978,169 @@ async fn the_owner_ends_one_follow_of_a_wait_and_the_agent_hears_it_is_gone() {
     );
     assert!(
         store
-            .agent_inbox(&original.room_id, &original.agent_id, 0)
+            .agent_registration("follow-sibling-follow-wait")
             .unwrap()
+            .unwrap()
+            .live,
+        "sibling follow must remain live"
+    );
+    let inbox = store
+        .agent_inbox(&original.room_id, &original.agent_id, 0)
+        .unwrap();
+    assert!(
+        inbox
             .iter()
-            .any(|event| event.kind == "source_lost"),
-        "the wait wakes on the follow that ended"
+            .all(|event| !(event.kind == "source_lost" && event.state == "pending")),
+        "row 3029: stopping one follow of a multi-source wait must not emit pending source_lost: {inbox:?}"
+    );
+    assert!(
+        !store
+            .agent_has_unread_work(&original.room_id, &original.agent_id)
+            .unwrap(),
+        "row 3029: stopping one follow of a multi-source wait must not start a turn"
+    );
+    assert_eq!(
+        inbox
+            .iter()
+            .filter(
+                |event| event.kind == "work_cancelled" && event.source_id == "follow-follow-wait"
+            )
+            .count(),
+        1,
+        "next turn must learn of the cancelled follow once: {inbox:?}"
+    );
+    cancel_request(
+        &f,
+        serde_json::json!({"CancelAgentWake":{
+            "session_id": f.request.session_id, "attachment_id": f.request.attachment_id,
+            "wake_id": "follow-follow-wait",
+        }}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store
+            .agent_inbox(&original.room_id, &original.agent_id, 0)
+            .unwrap(),
+        inbox,
+        "repeated partial follow stop must be a no-op"
+    );
+}
+
+#[tokio::test]
+async fn row_3029_partial_stop_keeps_wait_row_open_and_unread_dot_until_last_source_ends() {
+    let f = fixture_with_options(None, true);
+    begin_task(&f, "two-follows");
+    let store = &f.state.owned.durable_state_store;
+    for (id, source_id) in [("follow-a", "peer-a"), ("follow-b", "peer-b")] {
+        store
+            .agent_lifecycle(Operation::Subscribe {
+                task: "two-follows".into(),
+                prompt: "two-follows".into(),
+                registration: crate::durable_state::agent_lifecycle::Registration {
+                    id: id.into(),
+                    task_id: "two-follows".into(),
+                    source_id: source_id.into(),
+                    obligation_id: None,
+                    source_cursor: 0,
+                    live: true,
+                    peer: true,
+                },
+            })
+            .unwrap();
+    }
+    let original = settle_on(
+        &f,
+        "two-follows",
+        vec!["follow-a".into(), "follow-b".into()],
+    );
+    f.state.owned.record_wait_started(&original);
+    f.state
+        .owned
+        .session_store
+        .note_agent_output_sequence(&original.room_id, &original.agent_id, 42)
+        .unwrap();
+
+    // 1) Stop first follow: wait stays open, wait row stays running, unread dot stays set, no turn.
+    let LocalDaemonResponse::AgentTaskUpdated { task, .. } = cancel_request(
+        &f,
+        serde_json::json!({"CancelAgentWake":{
+            "session_id": f.request.session_id, "attachment_id": f.request.attachment_id,
+            "wake_id": "follow-a",
+        }}),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected AgentTaskUpdated")
+    };
+    assert_eq!(task.state, ExecutionState::Waiting);
+    assert!(!store
+        .agent_has_unread_work(&original.room_id, &original.agent_id)
+        .unwrap());
+    let (_, _, row_after_first) = f
+        .state
+        .owned
+        .latest_kernel_tool_row(
+            &original.room_id,
+            &original.agent_id,
+            &format!("wait:{}:", original.task_id),
+        )
+        .expect("conversation wait row must stay present");
+    assert_eq!(
+        row_after_first["status"], "running",
+        "partial stop must not close the wait row: {row_after_first:?}"
+    );
+    assert!(
+        f.state
+            .owned
+            .session_store
+            .get_session(&original.room_id)
+            .unwrap()
+            .agent_has_unread_output("local", &original.agent_id),
+        "partial stop must not clear stored unread output"
+    );
+
+    // 2) Stop second follow: wait closes quietly, wait row says cancelled, unread dot clears.
+    let LocalDaemonResponse::AgentTaskUpdated {
+        task: final_task, ..
+    } = cancel_request(
+        &f,
+        serde_json::json!({"CancelAgentWake":{
+            "session_id": f.request.session_id, "attachment_id": f.request.attachment_id,
+            "wake_id": "follow-b",
+        }}),
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected AgentTaskUpdated")
+    };
+    assert_eq!(final_task.state, ExecutionState::Done);
+    assert_eq!(
+        final_task.reason,
+        crate::durable_state::agent_lifecycle::CANCELLED_WAIT_REASON
+    );
+    assert!(!store
+        .agent_has_unread_work(&original.room_id, &original.agent_id)
+        .unwrap());
+    let (_, _, row_after_second) = f
+        .state
+        .owned
+        .latest_kernel_tool_row(
+            &original.room_id,
+            &original.agent_id,
+            &format!("wait:{}:", original.task_id),
+        )
+        .expect("conversation wait row must be updated");
+    assert_eq!(row_after_second["status"], "completed");
+    assert_eq!(row_after_second["woken_by"]["kind"], "cancelled");
+    assert!(
+        !f.state
+            .owned
+            .session_snapshot(&original.room_id)
+            .unwrap()
+            .agent_has_unread_output("local", &original.agent_id),
+        "closing the last source must clear the wait's unread dot"
     );
 }
 
@@ -3201,6 +3385,13 @@ async fn a_turn_stop_with_the_approved_list_ends_the_earlier_parked_waits_too() 
         .cancel_active_prompt_only(&session, &agent);
 
     start_turn("turn-3");
+    // Row 3040: hold the provider run's lane permit so the background prompt abort cannot settle
+    // `turn-3` before we verify that ending the approved parked list left `turn-3` Working.
+    let abort_hold = f
+        .state
+        .provider_runtime_lanes_for_test()
+        .acquire(f.run.id())
+        .await;
     let response = stop("turn-3", Some(vec![build])).await.unwrap();
     assert!(
         matches!(response, LocalDaemonResponse::PromptCancelled { .. }),
@@ -3221,6 +3412,54 @@ async fn a_turn_stop_with_the_approved_list_ends_the_earlier_parked_waits_too() 
         ExecutionState::Working
     );
     assert!(stop_ends().is_empty(), "{:?}", stop_ends());
+
+    // Release the abort lane and wait for turn-3's own background stop to settle cleanly.
+    drop(abort_hold);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let prompt_cleared = f
+            .state
+            .owned
+            .session_store
+            .get_session(room)
+            .unwrap()
+            .active_prompt_for_agent(&agent)
+            .is_none();
+        let turn_settled = store
+            .agent_turn_task(room, &agent, "turn-3")
+            .unwrap()
+            .unwrap()
+            .state
+            == ExecutionState::Cancelled;
+        if prompt_cleared && turn_settled {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "turn-3 stop did not finish in time (prompt_cleared={prompt_cleared}, state={:?})",
+            store.agent_turn_task(room, &agent, "turn-3").unwrap()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        f.state
+            .owned
+            .session_store
+            .get_session(room)
+            .unwrap()
+            .active_prompt_for_agent(&agent)
+            .is_none(),
+        "turn-3 active prompt must be cleared once its stop finishes"
+    );
+    assert_eq!(
+        store
+            .agent_turn_task(room, &agent, "turn-3")
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Cancelled,
+        "turn-3 task must settle Cancelled when its abort completes"
+    );
 }
 
 /// Row 868 (LC6): the person stops a turn with the list "These will stop too", and one listed
@@ -3333,5 +3572,505 @@ async fn a_turn_stop_whose_listed_work_fails_to_end_still_aborts_the_turn() {
     assert_eq!(
         store.agent_task(&parked.task_id).unwrap().unwrap().state,
         ExecutionState::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn row3046_cancel_owner_agent_wait_stops_three_waits_quietly_with_one_notice() {
+    let f = fixture_with_options(None, true);
+    let prompt = "row3046-three-waits";
+    begin_task(&f, prompt);
+    let store = &f.state.owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+    let room = &f.request.session_id;
+    let agent = f.request.target_agent_id.as_deref().unwrap();
+    let specs = [
+        ("timer-row3046-1", "check deploy"),
+        ("timer-row3046-2", "check logs"),
+        ("timer-row3046-3", "check metrics"),
+    ];
+    let mut reg_ids = Vec::new();
+    for (i, (id, label)) in specs.iter().enumerate() {
+        let reg_id = format!("completion-{id}");
+        reg_ids.push(reg_id.clone());
+        let wake: AgentWake = serde_json::from_value(serde_json::json!({
+            "id": id, "task_id": prompt, "room_id": room, "agent_id": agent,
+            "registration_id": reg_id, "kind": "timer", "label": label,
+            "state": "scheduled", "created_at_ms": now, "verified_at_ms": now,
+            "next_due_ms": now + (i as u64 + 1) * 60_000, "interval_ms": null, "command": [],
+            "match_text": null, "matched_at_ms": null, "pid": null, "exit_code": null,
+            "summary": "", "detail": null,
+            "fire_count": 0, "missed_fires": 0, "last_fired_at_ms": null,
+            "last_sequence": null, "last_delivery": null, "last_delivered_at_ms": null,
+            "last_acknowledged_at_ms": null, "alerted_sequence": null
+        }))
+        .unwrap();
+        store
+            .agent_lifecycle(Operation::ArmWake {
+                task: prompt.into(),
+                prompt: prompt.into(),
+                wake: Box::new(wake),
+            })
+            .unwrap();
+    }
+    let parked = settle_on(&f, prompt, reg_ids);
+    let started_at_ms = parked.wait.as_ref().unwrap().started_at_ms;
+
+    cancel_request(
+        &f,
+        serde_json::json!({"CancelAgentWait":{
+            "session_id": f.request.session_id,
+            "attachment_id": f.request.attachment_id,
+            "work_id": parked.task_id,
+            "started_at_ms": started_at_ms,
+        }}),
+    )
+    .await
+    .unwrap();
+
+    let after = store.agent_task(&parked.task_id).unwrap().unwrap();
+    assert_eq!(after.state, ExecutionState::Done);
+    assert!(after.wait.is_none());
+    for (id, _) in specs {
+        assert_eq!(
+            store.agent_wake(id).unwrap().unwrap().state,
+            "cancelled",
+            "each of the 3 wakes must be cancelled"
+        );
+    }
+    let inbox = store.agent_inbox(room, agent, 0).unwrap();
+    assert!(
+        inbox
+            .iter()
+            .all(|e| !(e.kind == "source_lost" && e.state == "pending")),
+        "must not leave pending source_lost receipts that would start a paid wake turn: {inbox:?}"
+    );
+    let cancelled_notices: Vec<_> = inbox
+        .iter()
+        .filter(|e| e.kind == "work_cancelled")
+        .collect();
+    assert_eq!(
+        cancelled_notices.len(),
+        1,
+        "stopping 3 waits in one click must deliver ONE combined notice, not 3: {cancelled_notices:?}"
+    );
+    let msg = cancelled_notices[0]
+        .payload
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    for (_, label) in specs {
+        assert!(
+            msg.contains(label),
+            "combined cancel notice must mention `{label}`: {msg}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn row3046_mcp_cancel_wait_keeps_goal_wait_stops_normal_timers_with_one_combined_notice() {
+    let f = fixture_with_options(None, true);
+    let store = &f.state.owned.durable_state_store;
+    let room = f.request.session_id.clone();
+    let agent = f.request.target_agent_id.clone().unwrap();
+    let now = crate::session::unix_epoch_ms();
+
+    let arm_timer = |task: &str, id: &str, label: &str, delay_ms: u64| {
+        let reg_id = format!("completion-{id}");
+        let wake: AgentWake = serde_json::from_value(serde_json::json!({
+            "id": id, "task_id": task, "room_id": room, "agent_id": agent,
+            "registration_id": reg_id, "kind": "timer", "label": label,
+            "state": "scheduled", "created_at_ms": now, "verified_at_ms": now,
+            "next_due_ms": now + delay_ms, "interval_ms": null, "command": [],
+            "match_text": null, "matched_at_ms": null, "pid": null, "exit_code": null,
+            "summary": "", "detail": null,
+            "fire_count": 0, "missed_fires": 0, "last_fired_at_ms": null,
+            "last_sequence": null, "last_delivery": null, "last_delivered_at_ms": null,
+            "last_acknowledged_at_ms": null, "alerted_sequence": null
+        }))
+        .unwrap();
+        store
+            .agent_lifecycle(Operation::ArmWake {
+                task: task.into(),
+                prompt: task.into(),
+                wake: Box::new(wake),
+            })
+            .unwrap();
+        reg_id
+    };
+
+    // 1) Waiting goal task with 1 goal timer.
+    let goal_prompt = "row3046-goal-turn";
+    begin_task(&f, goal_prompt);
+    store
+        .agent_lifecycle(Operation::StartGoal {
+            task: goal_prompt.into(),
+            owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+            objective: "Keep goal wait running".into(),
+            minutes: 10,
+            now,
+        })
+        .unwrap();
+    let goal_reg = arm_timer(
+        goal_prompt,
+        "goal-timer-row3046",
+        "Goal checkpoint timer",
+        120_000,
+    );
+    store
+        .agent_lifecycle(Operation::Yield {
+            task: goal_prompt.into(),
+            prompt: goal_prompt.into(),
+            registrations: vec![goal_reg.clone()],
+            cursor: 0,
+            deadline: Some(now + 120_000),
+            reason: "Waiting on goal timer".into(),
+            now,
+        })
+        .unwrap();
+    let Outcome::Settled {
+        task: goal_settled, ..
+    } = store
+        .agent_lifecycle(Operation::Settle {
+            room: room.clone(),
+            agent: agent.clone(),
+            prompt: goal_prompt.into(),
+            run: f.run.id().into(),
+            has_answer: true,
+            cancelled: false,
+            now,
+        })
+        .unwrap()
+    else {
+        panic!("settled goal task");
+    };
+    let check = goal_settled
+        .pending_prompt_id
+        .expect("goal completion check");
+    begin_task(&f, &check);
+    store
+        .agent_lifecycle(Operation::EvaluateGoal {
+            task: goal_prompt.into(),
+            prompt: check,
+            result: serde_json::json!({
+                "status": "waiting",
+                "reason": "Waiting on goal timer",
+                "registration_ids": [goal_reg],
+                "deadline_ms": now + 120_000,
+            })
+            .to_string(),
+            now: now + 1,
+        })
+        .unwrap();
+    assert_eq!(
+        store.agent_task(goal_prompt).unwrap().unwrap().state,
+        ExecutionState::Waiting
+    );
+
+    // 2) Waiting normal task with 2 normal timers.
+    let normal_prompt = "row3046-normal-turn";
+    begin_task(&f, normal_prompt);
+    let r1 = arm_timer(normal_prompt, "mcp-mix-a", "Mcp mix A", 600_000);
+    let r2 = arm_timer(normal_prompt, "mcp-mix-b", "Mcp mix B", 600_000);
+    let _ = settle_on(&f, normal_prompt, vec![r1, r2]);
+
+    // 3) Mid-turn agent calls `chariox.events.cancel_wait`.
+    let cancel_turn = "row3046-cancel-turn";
+    begin_task(&f, cancel_turn);
+    let session = f.state.owned.session_store.get_session(&room).unwrap();
+    f.state
+        .owned
+        .prompt_state_owner
+        .sync_external_active_prompt(
+            &session,
+            &agent,
+            Some(PromptQueueItem::new(
+                cancel_turn,
+                &f.request.attachment_id,
+                &agent,
+                "Cancel normal waits",
+                PromptStatus::Running,
+            )),
+        );
+    let result = f
+        .state
+        .dispatch_agent_event_tool(
+            &f.run,
+            "chariox.events.cancel_wait",
+            serde_json::json!({
+                "work_id": cancel_turn,
+                "origin_prompt_id": cancel_turn,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        result.ok,
+        "chariox.events.cancel_wait must keep goal waits and stop normal timers instead of refusing everything: {:?}",
+        result.payload
+    );
+    assert_eq!(
+        store.agent_wake("mcp-mix-a").unwrap().unwrap().state,
+        "cancelled"
+    );
+    assert_eq!(
+        store.agent_wake("mcp-mix-b").unwrap().unwrap().state,
+        "cancelled"
+    );
+    assert_eq!(
+        store
+            .agent_wake("goal-timer-row3046")
+            .unwrap()
+            .unwrap()
+            .state,
+        "scheduled"
+    );
+    assert_eq!(
+        store.agent_task(goal_prompt).unwrap().unwrap().state,
+        ExecutionState::Waiting
+    );
+    let skipped_goals = result.payload["skipped_goal_waits"]
+        .as_array()
+        .expect("skipped_goal_waits array in tool answer");
+    assert!(
+        skipped_goals
+            .iter()
+            .any(|v| v.as_str() == Some(goal_prompt)),
+        "tool answer must name the kept goal wait: {:?}",
+        result.payload
+    );
+    let inbox = store.agent_inbox(&room, &agent, 0).unwrap();
+    let cancel_notices: Vec<_> = inbox
+        .iter()
+        .filter(|e| e.kind == "work_cancelled")
+        .collect();
+    assert_eq!(
+        cancel_notices.len(),
+        1,
+        "must emit ONE combined inbox notice, not one per timer: {cancel_notices:?}"
+    );
+    let msg = cancel_notices[0]
+        .payload
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    assert!(
+        msg.contains("Mcp mix A") && msg.contains("Mcp mix B"),
+        "{msg}"
+    );
+    let history = f
+        .state
+        .owned
+        .operational_history_store
+        .load_session_history_entries(&room, Some(&agent))
+        .unwrap();
+    let hist_notices: Vec<_> = history
+        .iter()
+        .filter(|entry| {
+            entry.kind == crate::history::SessionHistoryEntryKind::Notice
+                && entry.text.contains("cancelled your wait")
+        })
+        .collect();
+    assert_eq!(
+        hist_notices.len(),
+        1,
+        "must emit ONE combined history notice, not one per timer: {hist_notices:?}"
+    );
+}
+
+#[tokio::test]
+async fn row_3029_stop_all_waits_on_two_waits_leaves_no_unread_dot_and_starts_no_turn() {
+    let f = fixture_with_options(None, true);
+    let store = &f.state.owned.durable_state_store;
+    let room = f.request.session_id.clone();
+    let agent = f.request.target_agent_id.clone().unwrap();
+    let now = crate::session::unix_epoch_ms();
+
+    let arm_timer = |task: &str, id: &str, label: &str, delay_ms: u64| {
+        let reg_id = format!("completion-{id}");
+        let wake: AgentWake = serde_json::from_value(serde_json::json!({
+            "id": id, "task_id": task, "room_id": room, "agent_id": agent,
+            "registration_id": reg_id, "kind": "timer", "label": label,
+            "state": "scheduled", "created_at_ms": now, "verified_at_ms": now,
+            "next_due_ms": now + delay_ms, "interval_ms": null, "command": [],
+            "match_text": null, "matched_at_ms": null, "pid": null, "exit_code": null,
+            "summary": "", "detail": null,
+            "fire_count": 0, "missed_fires": 0, "last_fired_at_ms": null,
+            "last_sequence": null, "last_delivery": null, "last_delivered_at_ms": null,
+            "last_acknowledged_at_ms": null, "alerted_sequence": null
+        }))
+        .unwrap();
+        store
+            .agent_lifecycle(Operation::ArmWake {
+                task: task.into(),
+                prompt: task.into(),
+                wake: Box::new(wake),
+            })
+            .unwrap();
+        reg_id
+    };
+
+    // 1) "Stop all waits" via `chariox.events.cancel_wait` on an agent with two waits
+    //    (two waiting tasks with timers, plus unread output recorded before the stop).
+    let wait_a = "row3029-stop-all-a";
+    begin_task(&f, wait_a);
+    let reg_a = arm_timer(wait_a, "stop-all-timer-a", "Stop all timer A", 600_000);
+    let parked_a = settle_on(&f, wait_a, vec![reg_a]);
+    f.state.owned.record_wait_started(&parked_a);
+
+    let wait_b = "row3029-stop-all-b";
+    begin_task(&f, wait_b);
+    let reg_b = arm_timer(wait_b, "stop-all-timer-b", "Stop all timer B", 600_000);
+    let parked_b = settle_on(&f, wait_b, vec![reg_b]);
+    f.state.owned.record_wait_started(&parked_b);
+
+    f.state
+        .owned
+        .session_store
+        .note_agent_output_sequence(&room, &agent, 42)
+        .unwrap();
+
+    let cancel_turn = "row3029-stop-all-turn";
+    begin_task(&f, cancel_turn);
+    let session = f.state.owned.session_store.get_session(&room).unwrap();
+    f.state
+        .owned
+        .prompt_state_owner
+        .sync_external_active_prompt(
+            &session,
+            &agent,
+            Some(PromptQueueItem::new(
+                cancel_turn,
+                &f.request.attachment_id,
+                &agent,
+                "Stop all waits",
+                PromptStatus::Running,
+            )),
+        );
+    let result = f
+        .state
+        .dispatch_agent_event_tool(
+            &f.run,
+            "chariox.events.cancel_wait",
+            serde_json::json!({
+                "work_id": cancel_turn,
+                "origin_prompt_id": cancel_turn,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        result.ok,
+        "Stop all waits must succeed: {:?}",
+        result.payload
+    );
+    f.state
+        .owned
+        .prompt_state_owner
+        .sync_external_active_prompt(&session, &agent, None);
+    assert_eq!(
+        store.agent_task(wait_a).unwrap().unwrap().state,
+        ExecutionState::Done
+    );
+    assert_eq!(
+        store.agent_task(wait_b).unwrap().unwrap().state,
+        ExecutionState::Done
+    );
+    assert_eq!(
+        store.agent_wake("stop-all-timer-a").unwrap().unwrap().state,
+        "cancelled"
+    );
+    assert_eq!(
+        store.agent_wake("stop-all-timer-b").unwrap().unwrap().state,
+        "cancelled"
+    );
+    assert!(
+        !store.agent_has_unread_work(&room, &agent).unwrap(),
+        "Stop all waits must not start a turn"
+    );
+    let inbox = store.agent_inbox(&room, &agent, 0).unwrap();
+    assert!(
+        inbox
+            .iter()
+            .all(|e| !(e.kind == "source_lost" && e.state == "pending")),
+        "Stop all waits must not leave pending source_lost receipts: {inbox:?}"
+    );
+    let notices: Vec<_> = inbox
+        .iter()
+        .filter(|e| e.kind == "work_cancelled")
+        .collect();
+    assert_eq!(
+        notices.len(),
+        1,
+        "Stop all waits must emit one combined work_cancelled notice: {notices:?}"
+    );
+    assert!(
+        !f.state
+            .owned
+            .session_store
+            .get_session(&room)
+            .unwrap()
+            .agent_has_unread_output("local", &agent),
+        "Stop all waits must clear stored unread output after telling the agent"
+    );
+    assert!(
+        !f.state
+            .owned
+            .session_snapshot(&room)
+            .unwrap()
+            .agent_has_unread_output("local", &agent),
+        "Stop all waits must leave no unread dot in session snapshot"
+    );
+
+    // 2) "Stop all waits" via `CancelAgentWait` on one waiting task with two timers also
+    //    tells the agent before clearing the unread dot and starts no turn.
+    let wait_c = "row3029-stop-all-c";
+    begin_task(&f, wait_c);
+    let reg_c1 = arm_timer(wait_c, "stop-all-timer-c1", "Stop all timer C1", 600_000);
+    let reg_c2 = arm_timer(wait_c, "stop-all-timer-c2", "Stop all timer C2", 600_000);
+    let parked_c = settle_on(&f, wait_c, vec![reg_c1, reg_c2]);
+    let started_at_ms = parked_c.wait.as_ref().unwrap().started_at_ms;
+    f.state.owned.record_wait_started(&parked_c);
+    f.state
+        .owned
+        .session_store
+        .note_agent_output_sequence(&room, &agent, 84)
+        .unwrap();
+
+    cancel_request(
+        &f,
+        serde_json::json!({"CancelAgentWait":{
+            "session_id": f.request.session_id,
+            "attachment_id": f.request.attachment_id,
+            "work_id": parked_c.task_id,
+            "started_at_ms": started_at_ms,
+        }}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store.agent_task(wait_c).unwrap().unwrap().state,
+        ExecutionState::Done
+    );
+    assert!(
+        !store.agent_has_unread_work(&room, &agent).unwrap(),
+        "CancelAgentWait on two waits must not start a turn"
+    );
+    assert!(
+        !f.state
+            .owned
+            .session_store
+            .get_session(&room)
+            .unwrap()
+            .agent_has_unread_output("local", &agent),
+        "CancelAgentWait on two waits must clear stored unread output after telling the agent"
+    );
+    assert!(
+        !f.state
+            .owned
+            .session_snapshot(&room)
+            .unwrap()
+            .agent_has_unread_output("local", &agent),
+        "CancelAgentWait on two waits must leave no unread dot in session snapshot"
     );
 }

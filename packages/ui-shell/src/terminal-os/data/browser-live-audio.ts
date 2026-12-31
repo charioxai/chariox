@@ -5,7 +5,8 @@
 // a single speech-gated uplink leveler (lifts quiet speech toward -26 dBFS without lifting silence or downlink echo),
 // and gap-free playback of PCM frames directly to a persistent hardware audio context with a small jitter lead.
 import { reportUiError } from "../ui-error.js"
-import { dictationMessage, DictationRecorderError } from "@chariox/terminal-domain"
+import { DictationRecorderError } from "@chariox/terminal-domain"
+import { dictationMessage } from "@chariox/terminal-domain/dictation"
 import { createChromeFakeBeepDetector, openRealMicrophoneSession, type ChromeFakeBeepDetector } from "@chariox/ui-web-platform/browser-microphone"
 import { UplinkVoiceLeveler } from "./uplink-voice-leveler.js"
 

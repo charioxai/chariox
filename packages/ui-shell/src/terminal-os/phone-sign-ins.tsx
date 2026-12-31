@@ -140,12 +140,12 @@ const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, p
   }, [waits, unsure, expected, look, settle])
 
   /** One request at a time. What it could not do is said where the person is. */
-  const ask = async (request: () => Promise<Step | null>, unsure?: () => Step) => {
+  const ask = async (runStep: () => Promise<Step | null>, unsure?: () => Step) => {
     if (busy) return
     setBusy(true)
     setProblem(null)
     try {
-      const next = await request()
+      const next = await runStep()
       if (!shown.current) return
       setStep(next)
       void look()
@@ -320,17 +320,17 @@ const PinStep = memo(function PinStep({ navigator, kernelId, purpose, busy, prob
 }) {
   const [pin, setPin] = useState("")
   const known = useDeviceLock(navigator, kernelId, false).state?.pin_length
-  const send = (whole: string) => { setPin(""); onPin(whole) }
+  const submitPin = (whole: string) => { setPin(""); onPin(whole) }
   const press = (digit: string) => {
     if (busy || pin.length >= PIN_LENGTHS.max) return
     const next = pin + digit
-    if (next.length === known) send(next)
+    if (next.length === known) submitPin(next)
     else setPin(next)
   }
   const key = (event: KeyboardEvent) => {
     if (/^\d$/.test(event.key)) press(event.key)
     else if (event.key === "Backspace") setPin(pin.slice(0, -1))
-    else if (event.key === "Enter" && pin.length >= PIN_LENGTHS.min && !busy) send(pin)
+    else if (event.key === "Enter" && pin.length >= PIN_LENGTHS.min && !busy) submitPin(pin)
     else return
     event.preventDefault()
   }
@@ -344,7 +344,7 @@ const PinStep = memo(function PinStep({ navigator, kernelId, purpose, busy, prob
     <PinKeypad disabled={busy} press={press}
       left={known || pin.length < PIN_LENGTHS.min
         ? <button type="button" className="device-lock-key device-lock-key-action" data-action="phone-sign-in-pin-cancel" disabled={busy} onClick={onCancel}>Cancel</button>
-        : <button type="button" className="device-lock-key device-lock-key-action" data-action="phone-sign-in-pin-ok" disabled={busy} onClick={() => send(pin)}>OK</button>}
+        : <button type="button" className="device-lock-key device-lock-key-action" data-action="phone-sign-in-pin-ok" disabled={busy} onClick={() => submitPin(pin)}>OK</button>}
       right={<button type="button" className="device-lock-key device-lock-key-action" disabled={busy || pin.length === 0} onClick={() => setPin(pin.slice(0, -1))}>Delete</button>} />
   </div>
 })

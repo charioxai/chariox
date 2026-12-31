@@ -11,18 +11,23 @@ import { cancelPhoneField, PhoneSheet } from "../phone-sheet.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
 import { useCompact } from "../use-compact.js"
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
+import "../press-styles.js"
 
 export const AssistantRowMenu = memo(function AssistantRowMenu({
   row,
   anchor,
+  isDefault = row.is_default,
   onSetDefault,
+  onClearDefault,
   onRename,
   onDelete,
   onClose,
 }: {
   readonly row: PersonAssistantRow
   readonly anchor: HTMLElement
+  readonly isDefault?: boolean
   readonly onSetDefault?: (key: string) => void
+  readonly onClearDefault?: (key: string) => void
   readonly onRename?: (key: string, name: string) => void
   readonly onDelete?: (key: string) => void
   readonly onClose: () => void
@@ -86,7 +91,20 @@ export const AssistantRowMenu = memo(function AssistantRowMenu({
         </form>
       ) : (
         <>
-          {!row.is_default && onSetDefault ? (
+          {isDefault && onClearDefault ? (
+            <NavRowButton
+              className="nav-row-primary"
+              role="menuitem"
+              data-assistant-action="clear-default"
+              onClick={() => {
+                onClearDefault(key)
+                onClose()
+              }}
+            >
+              <Icon name="star" />
+              <span>Clear default</span>
+            </NavRowButton>
+          ) : !isDefault && onSetDefault ? (
             <NavRowButton
               className="nav-row-primary"
               role="menuitem"

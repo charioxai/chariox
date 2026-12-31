@@ -245,11 +245,13 @@ export function publicationConfigFromPackage(
   const transport = publicationTransportKind(hook.transport)
   assertWorkflowPublicationTransport(transport)
   const parser = hook.parser ?? defaultParserForTransport(transport)
+  const workflowName = snapshot.workflow?.alias?.trim() || publicationPackage.alias?.trim() || undefined
   const config: WorkflowPublicationConfig = {
     publication_id: hook.publication_id ?? publicationPackage.publication_id,
     session_id: sessionId,
     source_session_id: sessionId,
     workflow_ref: workflowId,
+    ...(workflowName ? { workflow_name: workflowName } : {}),
     endpoint_ref: endpointId,
     hook_id: hook.id,
     queue_ref: hook.queue_ref ?? "default",
@@ -303,6 +305,8 @@ export async function loadPublicationConfigFromKernel(
       const sessionResponse = await ownedClient.send(getSessionStateRequest(publication.session_id))
       const session = (sessionResponse.SessionState as { session?: RuntimeSession } | undefined)?.session
       if (session) {
+        const workflowAlias = (session.workflows ?? []).find((candidate) => candidate.id === publication.workflow_id)?.alias?.trim()
+        if (workflowAlias) config.workflow_name = workflowAlias
         config.trace_context = publicationTraceContextFromSession(session, publication.workflow_id)
         validatePublicationTraceExposureForNodeIds(config.trace_exposure, Object.keys(config.trace_context.nodes))
       }
@@ -332,10 +336,12 @@ export function publicationConfigFromKernelRecord(
   const transport = publicationTransportKind(publication.transport)
   assertWorkflowPublicationTransport(transport)
   const parser = asParserConfig(publication.parser) ?? defaultParserForTransport(transport)
+  const workflowName = publication.alias?.trim() || undefined
   const config: WorkflowPublicationConfig = {
     publication_id: publication.id,
     session_id: publication.session_id,
     workflow_ref: publication.workflow_id,
+    ...(workflowName ? { workflow_name: workflowName } : {}),
     endpoint_ref: publication.endpoint_id,
     queue_ref: publication.queue_ref ?? "default",
     kernel_endpoint: kernelEndpoint,

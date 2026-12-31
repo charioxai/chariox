@@ -7,6 +7,7 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { readLiveness, type SessionHistoryOutlineTurn } from "@chariox/terminal-domain"
+import { structure } from "@chariox/terminal-os-model"
 import { mount } from "./shell-test-support.js"
 import { OpenPhoneContext, PaneTurnInfo, TurnClock } from "./pane-turn-info.js"
 import { paneStyles } from "./pane-styles.js"
@@ -253,9 +254,21 @@ test("row 1783: an unconfirmed steered message omits the Steered heading and sty
   assert.match(deferredHtml, /class="ap-info"><div class="ap-queue-notice" role="status" data-queue-deferred="true"><svg class="icon icon-warning"[^>]*>.*<\/svg><p>Queued; it will be delivered after the current step\.<\/p><\/div><\/div>/)
 
   // Styling contract: right-aligned under the bubble with prompt width cap, --ap-meta size, --muted colour, wrapping in full.
+  const tokens = structure as Record<string, string>
+  const resolveStructure = (value: string) => value
+    .replace(/var\(--([a-z0-9-]+)\)/g, (_, name: string) => {
+      assert.ok(name in tokens, `expected structural token --${name}`)
+      return tokens[name]!
+    })
+    .replace(/calc\(\s*([0-9.]+)px\s*\*\s*([0-9.]+)\s*\)/g, (_, px: string, mult: string) => `${Number(px) * Number(mult)}px`)
   const noticeRule = paneStyles.match(/\.ap-queue-notice\s*\{[^}]+\}/)?.[0] ?? ""
-  assert.match(noticeRule, /max-width:\s*min\(85%,\s*640px\)/, "same width limit as user prompt bubble")
-  assert.match(noticeRule, /margin:\s*0 0 6px auto/, "right-aligned under bubble")
+  const promptRule = paneStyles.match(/\.terminal-os \.ap-turn \.pane-transcript-prompt\s*\{[^}]+\}/)?.[0] ?? ""
+  const noticeWidth = noticeRule.match(/max-width:\s*([^;]+);/)?.[1]?.trim() ?? ""
+  const promptWidth = promptRule.match(/max-width:\s*([^;]+);/)?.[1]?.trim() ?? ""
+  const noticeMargin = noticeRule.match(/margin:\s*([^;]+);/)?.[1]?.trim() ?? ""
+  assert.equal(resolveStructure(noticeWidth), "min(85%, 640px)", "same width limit as user prompt bubble")
+  assert.equal(resolveStructure(noticeWidth), resolveStructure(promptWidth), "matches user prompt bubble width cap")
+  assert.equal(resolveStructure(noticeMargin), "0 0 6px auto", "right-aligned under bubble")
   assert.match(noticeRule, /font-size:\s*var\(--ap-meta\)/, "uses --ap-meta size")
   assert.match(noticeRule, /color:\s*var\(--muted\)/, "uses --muted colour")
   assert.doesNotMatch(noticeRule, /white-space:\s*nowrap/, "wraps in full without nowrap truncation")

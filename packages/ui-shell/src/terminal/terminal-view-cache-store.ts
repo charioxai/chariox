@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { clearBrowserCatalogCache } from "@chariox/ui-web-platform/browser-catalog-cache"
+import { clearAllBrowserPictures } from "../kernel-browser/last-picture.js"
+import { clearAllKeptTerminalScreens } from "../terminal-os/kept-terminal-screens.js"
 // private view data, separate from runtime authority.
 import { pageRuntimeState } from "@chariox/kernel-transport/page-runtime-state"
 import type { SessionHistoryOutlineAgent } from "@chariox/kernel-transport/kernel-requests"
@@ -44,6 +46,8 @@ type Metadata = { key: string; owner: string; bytes: number; savedAt: number }
 export async function clearTerminalViewCache(): Promise<void> {
   state.epoch++
   clearBrowserCatalogCache()
+  clearAllBrowserPictures()
+  clearAllKeptTerminalScreens()
   // OS previews and launch catalogs share the same sign-out fence, including other tabs.
   for (const name of ["localStorage", "sessionStorage"] as const) {
     try {

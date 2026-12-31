@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState } from "react"
 import { plainFailureText, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { joinSessionInvite } from "./data/join-session-invite.js"
+import { outlineKernelIsConnected } from "./data/machine-tree-connectivity.js"
 import { reportUiError } from "./ui-error.js"
 import { startupTarget, type InviteHost, type StartupTarget } from "./startup-target.js"
 import type { RoomLaunch } from "./prepared-rooms.js"
@@ -66,7 +67,7 @@ export function useStartupTarget({ href, ready, navigator, outline, directoryLoa
       if (!listing) { setPending(null); announce(roomUnavailable) }
       return
     }
-    if (kernel.connectivity.state !== "connected") return
+    if (!outlineKernelIsConnected(kernel)) return
     opening.current = true
     const launch = async () => {
       try {

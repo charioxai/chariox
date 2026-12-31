@@ -719,3 +719,124 @@ test("row 2346 review 3: paired self-hosted kernel with existing custom alias fo
   assert.equal(afterUnrelated.byId["kernel-7822330e7475bb43"]?.name, "custom-label (BB43)")
   assert.equal(afterUnrelated.byId["kernel-cbab2a6809dc3beb"]?.machineName, null)
 })
+
+test("row 2346: two running machines on one computer given the same name are told apart across directory load, live rename, and stopped sibling while -2 and Cloud endings stay", async () => {
+  // Real Cloud directory shape (machineDisplayNames + cloudKernelEntry):
+  // when two kernels on one computer both have chosenName "round-m3", Cloud suppresses "-2",
+  // sees only one machineId for "round-m3", and sends identical displayName/machineName "round-m3".
+  const directory = new FakeDirectory()
+  directory.entries = [
+    entry("kernel-55667788", { displayName: "round-m3", issuer: "cloud", presence: "online", machineId: "m-workbox", machineName: "round-m3" }),
+    entry("kernel-11223344", { displayName: "round-m3", issuer: "cloud", presence: "online", machineId: "m-workbox", machineName: "round-m3" }),
+    entry("kernel-aaaa1111", { displayName: "workbox", issuer: "cloud", presence: "online", machineId: "m-workbox", machineName: "workbox" }),
+    entry("kernel-bbbb2222", { displayName: "workbox-2", issuer: "cloud", presence: "online", machineId: "m-workbox", machineName: "workbox-2" }),
+    entry("kernel-dead9999", { displayName: "workbox", issuer: "cloud", presence: "offline", machineId: "m-workbox", machineName: "workbox", lastSeenAt: 1000 }),
+    entry("kernel-c10011a1", { displayName: "box (11A1)", issuer: "cloud", presence: "online", machineId: "machine-000011a1", machineName: "box (11A1)" }),
+    entry("kernel-c2009afb", { displayName: "box (9AFB)", issuer: "cloud", presence: "online", machineId: "machine-00009afb", machineName: "box (9AFB)" }),
+  ]
+  const links = new Map<string, FakeLink>()
+  const timers = manualTimers()
+  const data = createDataStore({ principal: "owner", persistence: null })
+  const navigator = startNavigator({
+    directory,
+    data,
+    schedule: timers.schedule,
+    openKernelLink(id) {
+      const link = new FakeLink(id)
+      link.answer = request => "GetRoomListSnapshot" in request ? reply(snapshot([])) : {}
+      links.set(id, link)
+      return link
+    },
+  })
+  try {
+    await settle()
+    const m3a = links.get("kernel-55667788")!
+    const m3b = links.get("kernel-11223344")!
+    m3a.setStatus({ state: "ready", protocol: 1100, machineName: "round-m3" } as never)
+    m3b.setStatus({ state: "ready", protocol: 1100, machineName: "round-m3" } as never)
+    links.get("kernel-aaaa1111")!.setStatus({ state: "ready", protocol: 1100, machineName: "workbox" } as never)
+    links.get("kernel-bbbb2222")!.setStatus({ state: "ready", protocol: 1100, machineName: "workbox" } as never)
+    links.get("kernel-c10011a1")!.setStatus({ state: "ready", protocol: 1100, machineName: "box" } as never)
+    links.get("kernel-c2009afb")!.setStatus({ state: "ready", protocol: 1100, machineName: "box" } as never)
+    await settle()
+
+    // Two running kernels on one computer sharing "round-m3" get distinct short endings,
+    // while their computer machineName stays unchanged.
+    assert.equal(navigator.kernels.get().byId["kernel-55667788"]?.name, "round-m3 (7788)")
+    assert.equal(navigator.kernels.get().byId["kernel-11223344"]?.name, "round-m3 (3344)")
+    assert.equal(navigator.kernels.get().byId["kernel-55667788"]?.machineName, "round-m3")
+    assert.equal(navigator.kernels.get().byId["kernel-11223344"]?.machineName, "round-m3")
+    // A name that exists once among running machines stands alone (offline sibling does not trigger a suffix).
+    assert.equal(navigator.kernels.get().byId["kernel-aaaa1111"]?.name, "workbox")
+    // "-2" and Cloud directory endings stay untouched.
+    assert.equal(navigator.kernels.get().byId["kernel-bbbb2222"]?.name, "workbox-2")
+    assert.equal(navigator.kernels.get().byId["kernel-c10011a1"]?.name, "box (11A1)")
+    assert.equal(navigator.kernels.get().byId["kernel-c2009afb"]?.name, "box (9AFB)")
+
+    // Re-emitting the same chosen alias on reconnect must not freeze a spurious rename override.
+    m3b.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "kernel-11223344", machine_id: "m-workbox", machine_alias: "round-m3", os_machine_name: "workbox", machine_name_chosen: true },
+    } as never)
+    assert.equal(navigator.kernels.get().byId["kernel-11223344"]?.name, "round-m3 (3344)")
+    assert.equal(navigator.kernels.get().byId["kernel-11223344"]?.renamed, undefined)
+
+    // Renaming one sibling live to a unique name makes both stand alone immediately; stale directory must not revert it.
+    m3b.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "kernel-11223344", machine_id: "m-workbox", machine_alias: "round-m3-aux", os_machine_name: "workbox", machine_name_chosen: true },
+    } as never)
+    assert.equal(navigator.kernels.get().byId["kernel-55667788"]?.name, "round-m3")
+    assert.equal(navigator.kernels.get().byId["kernel-11223344"]?.name, "round-m3-aux")
+    directory.changed()
+    await settle()
+    assert.equal(navigator.kernels.get().byId["kernel-55667788"]?.name, "round-m3")
+    assert.equal(navigator.kernels.get().byId["kernel-11223344"]?.name, "round-m3-aux")
+
+    // Renaming it back to "round-m3" live disambiguates both immediately before Cloud catches up.
+    directory.entries = directory.entries.map(item => item.kernelId === "kernel-11223344"
+      ? { ...item, displayName: "round-m3-aux", machineName: "round-m3-aux" }
+      : item)
+    directory.changed()
+    await settle()
+    m3b.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "kernel-11223344", machine_id: "m-workbox", machine_alias: "round-m3", os_machine_name: "workbox", machine_name_chosen: true },
+    } as never)
+    assert.equal(navigator.kernels.get().byId["kernel-55667788"]?.name, "round-m3 (7788)")
+    assert.equal(navigator.kernels.get().byId["kernel-11223344"]?.name, "round-m3 (3344)")
+    // Stale directory still reporting round-m3-aux must keep both disambiguated.
+    directory.changed()
+    await settle()
+    assert.equal(navigator.kernels.get().byId["kernel-55667788"]?.name, "round-m3 (7788)")
+    assert.equal(navigator.kernels.get().byId["kernel-11223344"]?.name, "round-m3 (3344)")
+  } finally {
+    await navigator.close()
+  }
+
+  // Mixed clash: two running kernels on computer A + one on computer B, all named "box".
+  // Cloud gives A "(AAAA)" on both kernels and B "(BBBB)": A's two kernels must not get double parentheses,
+  // and B keeps Cloud's "(BBBB)".
+  const mixed = applyDirectory(noKernels, [
+    entry("kernel-00001111", { displayName: "box (AAAA)", issuer: "cloud", presence: "online", machineId: "machine-0000aaaa", machineName: "box (AAAA)" }),
+    entry("kernel-00002222", { displayName: "box (AAAA)", issuer: "cloud", presence: "online", machineId: "machine-0000aaaa", machineName: "box (AAAA)" }),
+    entry("kernel-00003333", { displayName: "box (BBBB)", issuer: "cloud", presence: "online", machineId: "machine-0000bbbb", machineName: "box (BBBB)" }),
+  ])
+  assert.equal(mixed.byId["kernel-00001111"]?.name, "box (1111)")
+  assert.equal(mixed.byId["kernel-00002222"]?.name, "box (2222)")
+  assert.equal(mixed.byId["kernel-00003333"]?.name, "box (BBBB)")
+  assert.equal(mixed.byId["kernel-00001111"]?.machineName, "box (AAAA)")
+  assert.equal(mixed.byId["kernel-00002222"]?.machineName, "box (AAAA)")
+
+  // Two different computers sharing a name when a sibling on computer B is renamed to match
+  // single-kernel computer A ("Cloud 10"): both running kernels get distinct suffixes.
+  const twoComputers = applyDirectory(noKernels, [
+    entry("kernel-aaaa1111", { displayName: "Cloud 10", issuer: "cloud", presence: "online", machineId: "machine-boat", machineName: "Cloud 10" }),
+    entry("kernel-bbbb2222", { displayName: "workbox", issuer: "cloud", presence: "online", machineId: "machine-workbox", machineName: "workbox" }),
+    entry("kernel-cccc3333", { displayName: "workbox-aux", issuer: "cloud", presence: "online", machineId: "machine-workbox", machineName: "workbox" }),
+  ])
+  const afterCrossComputerRename = applyKernelRenamed(twoComputers, "kernel-cccc3333" as never, "Cloud 10")
+  assert.equal(afterCrossComputerRename.byId["kernel-aaaa1111"]?.name, "Cloud 10 (1111)")
+  assert.equal(afterCrossComputerRename.byId["kernel-cccc3333"]?.name, "Cloud 10 (3333)")
+  assert.equal(afterCrossComputerRename.byId["kernel-bbbb2222"]?.name, "workbox")
+})

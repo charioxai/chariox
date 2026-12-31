@@ -7,8 +7,8 @@ import { hiddenAreas } from "./hidden-animation-styles.js"
 export const carryStyles = `
 .terminal-os .carry-layer {
   position: fixed;
-  /* 500: above the dock (150), its edge (160) and the agents panel (140) the agent is carried across; its options menus sit at 510/520. */
-  z-index: calc(var(--z-toast) * 5);
+  /* Above the dock, its edge, and the agents panel (z-chrome); its options menus sit on z-menu and confirm dialogs on z-sheet. */
+  z-index: var(--z-modal);
   inset: 0;
   pointer-events: none;
 }
@@ -128,8 +128,8 @@ export const carryStyles = `
 }
 
 .terminal-os .carry-resize-handle {
-  /* 30, over the carried panel's own content. */
-  z-index: calc(var(--z-dropdown) + var(--z-sidebar));
+  /* Over the carried panel's own content. */
+  z-index: var(--z-dropdown);
 }
 
 @keyframes carry-panel-arrive {
@@ -140,6 +140,8 @@ ${hiddenAreas} .carry-token.working::before { animation-play-state: paused !impo
 @media (max-width: 700px) {
   .terminal-os[data-look] .carry-token { backdrop-filter: none; -webkit-backdrop-filter: none; }
   .terminal-os .carry-token.working::before { will-change: transform; }
+  .terminal-os .carry-panel .carry-panel-head { height: auto; min-height: calc(var(--touch-target) + var(--density-pad-block)); }
+  .terminal-os .carry-panel .carry-panel-head button { width: auto; height: auto; min-width: var(--touch-target); min-height: var(--touch-target); }
 }
 ${carryBatteryModeStyles.trim()}
 `

@@ -66,7 +66,7 @@ export const phoneMaterial = `
     .phone-agents-backdrop,
     .phone-controls > :not(.phone-switch-edge),
     .phone-switcher-layer,
-    .phone-agent-presence .ui-agent-pill,
+    .phone-top-notice,
     .appearance-phone-scrim,
     .customize-pick-bar,
     .app-popup-layer,
@@ -81,12 +81,12 @@ export const phoneMaterial = `
   ${shell} .phone-switcher-layer { background: var(--body-glass); backdrop-filter: none; }
   ${shell} .phone-switcher { background: transparent; box-shadow: none !important; backdrop-filter: none; }
   .terminal-os[data-look] .shell .phone-controls > :not(.phone-switch-edge) { background: var(--glass); }
-  .terminal-os .shell .agents-panel[data-phone-start-panel] .room-agent-state[data-has-time="true"] {
+  .terminal-os .shell .agents-panel[data-phone-start-panel] .room-agent-state {
     grid-template-columns: auto var(--density-gap);
     gap: var(--density-gap);
   }
   .terminal-os .shell .agents-panel[data-phone-start-panel] .room-agent-state time { grid-column: 1; }
-  .terminal-os .shell .agents-panel[data-phone-start-panel] .room-agent-state[data-has-time="true"] .agent-dot { grid-column: 2; }
+  .terminal-os .shell .agents-panel[data-phone-start-panel] .room-agent-state .agent-dot { grid-column: 2; }
   ${shell} .settings-shell > :is(.inner-panel,.room-workspace),
   ${shell} [data-files-viewer] { background: var(--body-glass); }
   ${shell} :is(.phone-card-screen,.phone-card-icon,.settings-phone-action,.phone-browser-page-row:not([data-selected])) {

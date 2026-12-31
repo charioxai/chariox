@@ -25,6 +25,10 @@ export const grantAppAccountRequest = (installationId: string, account: string, 
 
 export const listAppAccountsRequest = (installationId: string) => ({ ListAppAccounts: { installation_id: installationId } })
 
+export const controlAppWorkerRequest = (installationId: string, action: "start" | "stop" | "restart") => ({
+  ControlAppWorker: { installation_id: installationId, action },
+})
+
 /** What `ListAppAccounts` said about an update's raise: the accounts to raise (possibly none), or that the answer was not the installation's list. */
 export type RaiseRead =
   | { readonly state: "listed"; readonly raised: readonly AppAccountBinding[] }

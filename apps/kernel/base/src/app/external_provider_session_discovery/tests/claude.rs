@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 #[test]
@@ -492,4 +494,197 @@ fn a_person_quoting_the_summary_wording_is_still_a_user_turn() {
     let turns = read_claude_observed_turns(root, "session-quote");
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].role, ObservedExternalProviderTurnRole::User);
+}
+
+#[test]
+fn row2985_claude_queue_operation_is_ignored_as_internal_plumbing() {
+    let temp = temp_dir("claude-queue-operation-ignored");
+    let root = temp.path();
+    let session_dir = root.join("projects").join("-repo");
+    fs::create_dir_all(&session_dir).unwrap();
+    fs::write(
+        session_dir.join("session-queue.jsonl"),
+        concat!(
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Check the profile.\"}]},\"sessionId\":\"session-queue\",\"timestamp\":\"2026-12-28T15:00:01.000Z\"}\n",
+            "{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"sessionId\":\"session-queue\",\"timestamp\":\"2026-12-28T15:00:02.000Z\",\"content\":\"internal\"}\n",
+            "{\"type\":\"queue-operation\",\"operation\":\"dequeue\",\"sessionId\":\"session-queue\",\"timestamp\":\"2026-12-28T15:00:02.500Z\"}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"copy-12e2ddd90443\"}]},\"sessionId\":\"session-queue\",\"timestamp\":\"2026-12-28T15:00:03.000Z\"}\n",
+        ),
+    )
+    .unwrap();
+
+    let turns = read_claude_observed_turns(root, "session-queue");
+    assert!(
+        turns
+            .iter()
+            .all(|turn| !turn.text.contains("queue-operation")),
+        "queue-operation records must not project into observed turns: {turns:?}"
+    );
+    assert_eq!(
+        turns
+            .iter()
+            .map(|turn| (turn.role, turn.text.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (ObservedExternalProviderTurnRole::User, "Check the profile."),
+            (
+                ObservedExternalProviderTurnRole::Assistant,
+                "copy-12e2ddd90443",
+            ),
+        ]
+    );
+}
+
+#[test]
+fn row2985_agent_own_words_quoting_queue_operation_stay_verbatim() {
+    let temp = temp_dir("claude-quote-queue-operation");
+    let root = temp.path();
+    let session_dir = root.join("projects").join("-repo");
+    fs::create_dir_all(&session_dir).unwrap();
+    let quoted = "The log showed {\"type\":\"queue-operation\",\"operation\":\"enqueue\"} and queue-operation in the trace.";
+    fs::write(
+        session_dir.join("session-quote-queue.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"type": "queue-operation", "operation": "enqueue", "sessionId": "session-quote-queue", "timestamp": "2026-12-28T15:00:01.000Z"}),
+            serde_json::json!({"type": "assistant", "uuid": "a1", "sessionId": "session-quote-queue", "timestamp": "2026-12-28T15:00:02.000Z", "message": {"role": "assistant", "content": [{"type": "text", "text": quoted}]}}),
+        ),
+    )
+    .unwrap();
+
+    let turns = read_claude_observed_turns(root, "session-quote-queue");
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].role, ObservedExternalProviderTurnRole::Assistant);
+    assert_eq!(turns[0].text, quoted);
+}
+
+#[test]
+fn row2971_claude_provider_task_notifications_are_excluded_by_origin_while_person_text_stays() {
+    let bare_notification = "<task-notification>\n<task-id>bg-task-1</task-id>\n<tool-use-id>toolu_bg1</tool-use-id>\n<status>completed</status>\n<summary>Agent \"helper-1\" finished</summary>\n</task-notification>";
+    let prefixed_notification = "[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification>\n<task-id>bg-task-2</task-id>\n<tool-use-id>toolu_bg2</tool-use-id>\n<status>stopped</status>\n<summary>Background command stopped</summary>\n</task-notification>";
+
+    // 1. Provider-originated task notifications (matching recorded Claude 2.1.296 schema)
+    //    never become observed User turns or first_prompt, while finished_background_task
+    //    still extracts their ids for background task tracking.
+    for (uuid, content, expected_task_id) in [
+        ("prov-notif-1", bare_notification, "bg-task-1"),
+        ("prov-notif-2", prefixed_notification, "bg-task-2"),
+    ] {
+        let record = serde_json::json!({
+            "type": "user",
+            "uuid": uuid,
+            "sessionId": "session-2971",
+            "timestamp": "2026-11-15T03:14:35.068Z",
+            "message": {"role": "user", "content": content},
+            "origin": {"kind": "task-notification", "producer": "session-task", "runId": "r1"},
+            "promptSource": "system",
+            "turnOrigin": "task_notification",
+            "queueSkipAttachments": true,
+        });
+        assert_eq!(
+            crate::provider::claude_user_turn_origin(&record),
+            crate::provider::ClaudeUserTurnOrigin::TaskNotification
+        );
+        assert!(
+            claude_observed_turns_from_value(&record).is_empty(),
+            "provider task notification {uuid} must not become a person bubble"
+        );
+        assert!(
+            claude_user_prompt(&record).is_none(),
+            "provider task notification {uuid} must not become session first_prompt"
+        );
+        let ended = crate::provider::finished_background_task(&record)
+            .expect("agent/runtime background tracker still reads task notification");
+        assert_eq!(ended.task_id, Some(expected_task_id));
+    }
+
+    // 2. A person typing the exact same markup (human TUI or Chariox SDK origin) keeps
+    //    their own words as a Person-originated User turn.
+    for (uuid, record) in [
+        (
+            "human-bare",
+            serde_json::json!({
+                "type": "user",
+                "uuid": "human-bare",
+                "sessionId": "session-2971",
+                "timestamp": "2026-11-15T03:15:00.000Z",
+                "message": {"role": "user", "content": bare_notification},
+                "origin": {"kind": "human"},
+                "promptSource": "typed",
+                "turnOrigin": "human",
+            }),
+        ),
+        (
+            "human-prefixed",
+            serde_json::json!({
+                "type": "user",
+                "uuid": "human-prefixed",
+                "sessionId": "session-2971",
+                "timestamp": "2026-11-15T03:15:01.000Z",
+                "message": {"role": "user", "content": prefixed_notification},
+                "origin": {"kind": "human"},
+                "promptSource": "typed",
+                "turnOrigin": "human",
+            }),
+        ),
+        (
+            "sdk-bare",
+            serde_json::json!({
+                "type": "user",
+                "uuid": "sdk-bare",
+                "sessionId": "session-2971",
+                "timestamp": "2026-11-15T03:15:02.000Z",
+                "message": {"role": "user", "content": bare_notification},
+                "promptSource": "sdk",
+                "turnOrigin": "sdk",
+            }),
+        ),
+    ] {
+        assert_eq!(
+            crate::provider::claude_user_turn_origin(&record),
+            crate::provider::ClaudeUserTurnOrigin::Person,
+            "{uuid}"
+        );
+        let turns = claude_observed_turns_from_value(&record);
+        assert_eq!(turns.len(), 1, "{uuid}");
+        assert_eq!(turns[0].role, ObservedExternalProviderTurnRole::User);
+        assert_eq!(
+            turns[0].user_origin,
+            crate::provider::ClaudeUserTurnOrigin::Person
+        );
+        assert!(turns[0].text.contains("<task-notification>"), "{uuid}");
+        assert!(claude_user_prompt(&record).is_some(), "{uuid}");
+    }
+
+    // 3. Bare `promptSource: "system"` without task-notification origin is NOT silently hidden,
+    //    and an older Claude record with no origin fields stays Unknown.
+    let other_system = serde_json::json!({
+        "type": "user",
+        "uuid": "other-system",
+        "sessionId": "session-2971",
+        "message": {"role": "user", "content": "System note that is not a task notification"},
+        "promptSource": "system",
+    });
+    assert_eq!(
+        crate::provider::claude_user_turn_origin(&other_system),
+        crate::provider::ClaudeUserTurnOrigin::Unknown
+    );
+    assert_eq!(claude_observed_turns_from_value(&other_system).len(), 1);
+
+    let legacy_unmarked = serde_json::json!({
+        "type": "user",
+        "uuid": "legacy-unmarked",
+        "sessionId": "session-2971",
+        "message": {"role": "user", "content": bare_notification},
+    });
+    assert_eq!(
+        crate::provider::claude_user_turn_origin(&legacy_unmarked),
+        crate::provider::ClaudeUserTurnOrigin::Unknown
+    );
+    let legacy_turns = claude_observed_turns_from_value(&legacy_unmarked);
+    assert_eq!(legacy_turns.len(), 1);
+    assert_eq!(
+        legacy_turns[0].user_origin,
+        crate::provider::ClaudeUserTurnOrigin::Unknown
+    );
 }

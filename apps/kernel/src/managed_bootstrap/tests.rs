@@ -3106,6 +3106,7 @@ fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
         ("COPYING.LGPLv2.1", "LGPL 2.1\n"),
         ("COPYING.VAAPI-MIT", "MIT\n"),
         ("FFMPEG-NOTICE.txt", "FFmpeg notice\n"),
+        ("agent-trigger-main.mjs", "export {};\n"),
         ("enrollment-observer.mjs", "export {}\n"),
         (
             "chariox-managed-bootstrap.service",
@@ -3168,6 +3169,7 @@ fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
     )
     .unwrap();
     }
+    fs::write(inputs.join("workflow-publication-main.mjs"), "export {};\n").unwrap();
 
     let packager = repo_root.join("scripts/package-runtime-release.mjs");
     let missing_builtin = Command::new("node")
@@ -3252,6 +3254,13 @@ fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
             inputs.join("COPYING.VAAPI-MIT").to_str().unwrap(),
             "--ffmpeg-notice",
             inputs.join("FFMPEG-NOTICE.txt").to_str().unwrap(),
+            "--workflow-publication-gateway",
+            inputs
+                .join("workflow-publication-main.mjs")
+                .to_str()
+                .unwrap(),
+            "--agent-trigger-gateway",
+            inputs.join("agent-trigger-main.mjs").to_str().unwrap(),
             "--builtin-apps-dir",
             builtin_apps_input.to_str().unwrap(),
             "--signing-key",
@@ -3372,6 +3381,26 @@ fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
     assert!(verified.manifest_signature_verified);
     assert!(verified.manifest_digest_verified);
     assert!(verified.kernel_artifact_verified);
+
+    // Tampering with agent-trigger-main.mjs inside the release must fail closed.
+    let gateway_path =
+        release_root.join("usr/local/share/chariox/agent-trigger-gateway/agent-trigger-main.mjs");
+    let original_gateway = fs::read(&gateway_path).unwrap();
+    fs::write(&gateway_path, "tampered gateway\n").unwrap();
+    let tampered_gateway = super::release::verify_release_evidence_with_kernel_manifest_path(
+        &chariox_root.join("release-manifest.json"),
+        &chariox_root.join("release-manifest.sig"),
+        &chariox_root.join("release-public-key"),
+        digest,
+        &kernel_facade,
+        Path::new("/usr/local/bin/chariox-kernel"),
+        Some(&trusted_builder_key),
+    );
+    assert!(
+        tampered_gateway.is_err(),
+        "tampered agent-trigger-main.mjs must be rejected by managed_bootstrap verification"
+    );
+    fs::write(&gateway_path, &original_gateway).unwrap();
 
     // Tampering with chariox-app-node-worker inside the release must fail closed.
     fs::write(

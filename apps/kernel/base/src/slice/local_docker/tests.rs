@@ -1715,8 +1715,10 @@ fn linux_docker_slice_auto_build_refreshes_protocol_or_runtime_incompatible_work
             "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/COPYING.LGPLv2.1 /COPYING.LGPLv2.1",
             "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/COPYING.VAAPI-MIT /COPYING.VAAPI-MIT",
             "COPY --from=ffmpeg-builder /opt/chariox-display-codecs/lib/FFMPEG-NOTICE.txt /FFMPEG-NOTICE.txt",
+            "COPY --from=cli-builder /out/workflow-publication-main.mjs /workflow-publication-main.mjs",
+            "COPY --from=cli-builder /out/agent-trigger-main.mjs /agent-trigger-main.mjs",
         ],
-        "the release artifact stage must export only the six signed runtime binaries, the CLI, and the pinned LGPL FFmpeg and MIT VAAPI/DRM libraries with their licenses and notice"
+        "the release artifact stage must export only the six signed runtime binaries, the CLI, the workflow publication and local HTTP trigger gateways, and the pinned LGPL FFmpeg and MIT VAAPI/DRM libraries with their licenses and notice"
     );
     assert!(script.contains("runtime image $SLICE_IMAGE is stale and build policy is never"));
     // Row 2218: a newer image never replaces the container a person installed programs in.

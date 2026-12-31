@@ -99,20 +99,29 @@ async fn mp08_mp11_refused_delegated_grant_preserves_kernel_enrollment() {
 #[tokio::test]
 async fn mp08_mp11_refused_legacy_terminal_pairing_grant_preserves_machine_enrollment() {
     crate::test_support::isolated_env_test!();
-    use std::io::{Read, Write};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let root = crate::test_support::TestWorktree::new("legacy-pairing-refusal");
     std::env::set_var("CHARIOX_HOME", root.path().join("home"));
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api_url = format!("http://{}", listener.local_addr().unwrap());
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                .await
+                .expect("mock cloud server timed out waiting for pairing request")
+                .unwrap();
         let mut bytes = [0; 8192];
-        let _ = stream.read(&mut bytes).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut bytes))
+            .await
+            .expect("mock cloud server timed out reading pairing request")
+            .unwrap();
         let body = r#"{"error":{"code":"session_invalid","message":"receiving terminal revoked"}}"#;
-        write!(stream, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        let response = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
     });
     let mut config = crate::config::DaemonConfig::for_tests();
     config.relay_url = Some("wss://relay.example.test".into());
@@ -138,14 +147,19 @@ async fn mp08_mp11_refused_legacy_terminal_pairing_grant_preserves_machine_enrol
             &runtime.owned.config_projection,
             None,
             crate::local::CreateTerminalPairingLinkRequest {
-                terminal_type: None,
+                terminal_type: Some(crate::local::TerminalType::Cli),
                 alias: None,
                 expires_in_ms: None,
             },
         )
         .await;
-    server.join().unwrap();
-    assert!(result.is_err());
+    server.await.unwrap();
+    let error = result.expect_err("mock 401 pairing refusal must fail the request");
+    assert!(
+        error.to_string().contains("receiving terminal revoked")
+            || error.to_string().contains("401"),
+        "expected refusal from mock cloud server, got: {error}"
+    );
     let retained = runtime
         .owned
         .config_projection

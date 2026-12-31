@@ -5,7 +5,7 @@ import type { NotificationSource } from "@chariox/terminal-domain"
 import { ActionControl } from "../action-control.js"
 import { DetailsMenu } from "../details-menu.js"
 import { memo, useEffect, useRef, useState } from "react"
-import { exactDateTime, invokeWorkflowEndpointRequest } from "@chariox/terminal-domain"
+import { exactDateTime } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowEdgeSummary, RuntimeWorkflowEndpointSummary, RuntimeWorkflowNodeSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { EndpointTrigger } from "./endpoint-trigger.js"
 import { workflowAlias } from "./workflow-alias.js"
@@ -13,7 +13,8 @@ import { useWorkflowCommands } from "./workflow-commands.js"
 import { Icon } from "../icon.js"
 import { SchemaControl } from "./schema-control.js"
 import { workflowNodeDisplayName } from "./workflow-node-name.js"
-import type { WorkflowSession } from "./workflow-session.js"
+import type { WorkflowSession } from "../data/workflow-session.js"
+import { workflowOperations } from "../data/workflow-operations.js"
 
 type Action = (action: () => Promise<unknown>) => void
 
@@ -57,7 +58,7 @@ export const EndpointSettings = memo(function EndpointSettings({ workflow, endpo
     <div className="workflow-endpoint-field"><span>Queue</span><DetailsMenu className="workflow-node-schema-picker"><summary className="button-secondary"><span>{queues.find(item => item.id === selectedQueue)?.alias || "No queue"}</span><Icon name="chevron" /></summary><div className="agent-option-choices">{queues.map(queue => <ActionControl key={queue.id} action="workflow.endpoint"><button type="button" className="agent-option-choice" onClick={() => setQueue(queue.id)}>{queue.alias}</button></ActionControl>)}</div></DetailsMenu></div>
     <ServiceSection label="Queued messages"><section className="workflow-settings-section workflow-endpoint-queued"><header><span>Queued messages</span><span className="workflow-settings-muted">{queued.length}</span></header>{queued.length ? queued.map(item => <article key={item.id} className="workflow-endpoint-record"><header><span>{item.source}</span><span className="workflow-settings-muted">{item.status}</span></header><p>{item.prompt}</p>{item.created_at_ms != null ? <time className="workflow-settings-muted">{exactDateTime(item.created_at_ms)}</time> : null}</article>) : <p className="workflow-settings-muted">No queued messages</p>}</section></ServiceSection>
     <label className="workflow-inspector-text"><span>Run prompt</span><textarea className="ui-textarea" rows={4} value={prompt} placeholder="Prompt passed to this endpoint" onChange={event => setPrompt(event.target.value)} /></label>
-    <div className="workflow-node-field-actions"><ActionControl action="workflow.run"><button type="button" className="button-inverted" aria-label="Run from entry point" disabled={!prompt.trim() || !node || !selectedQueue} onClick={() => run(() => controller.request(invokeWorkflowEndpointRequest(roomId, workflow.id, endpoint.id, prompt, selectedQueue)))}><Icon name="play" /></button></ActionControl></div>
+    <div className="workflow-node-field-actions"><ActionControl action="workflow.run"><button type="button" className="button-inverted" aria-label="Run from entry point" disabled={!prompt.trim() || !node || !selectedQueue} onClick={() => run(() => workflowOperations(controller, roomId).invokeEndpoint(workflow.id, endpoint.id, prompt, selectedQueue))}><Icon name="play" /></button></ActionControl></div>
     <ServiceSection label="Trigger"><EndpointTrigger session={session} workflow={workflow} endpoint={endpoint} queueRef={selectedQueue} controller={controller} run={run} sourceLocation={sourceLocation} /></ServiceSection>
     <div className="workflow-node-delete">{confirming ? <><p>Delete this entry point? The connected agent stays in the workflow.</p><div className="workflow-node-field-actions"><ActionControl action="workflow.endpoint"><button type="button" className="button-secondary" onClick={() => setConfirming(false)}>Cancel</button></ActionControl><ActionControl action="workflow.endpoint"><button type="button" className="button-danger" data-solid="true" data-danger="true" onClick={() => run(async () => { await controller.design({ kind: "endpoint_remove", workflow_id: workflow.id, endpoint_id: endpoint.id }) })}>Delete endpoint</button></ActionControl></div></> : <ActionControl action="workflow.endpoint"><button type="button" className="button-danger" data-danger="true" onClick={() => setConfirming(true)}><Icon name="trash" /><span>Delete endpoint</span></button></ActionControl>}</div>
   </div>

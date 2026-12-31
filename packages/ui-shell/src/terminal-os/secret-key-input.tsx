@@ -6,6 +6,7 @@
 import { memo, useCallback, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type Ref, type RefObject } from "react"
 import { Icon } from "./icon.js"
 import { setFieldValueSync } from "./phone-keyboard/field-bridge.js"
+import "./press-styles.js"
 
 export interface SecretKeyInputProps {
   readonly inputRef?: RefObject<HTMLInputElement | null>

@@ -12,6 +12,7 @@ import { heyPhoneWhileLockedUse, talkWhileLockedReadyUse, talkWhileLockedUse } f
 import { ChoiceRow } from "./choice-row.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Overlay } from "./overlay.js"
+import { useDelayedReveal } from "./programs/files/delayed-loading-mark.js"
 import { useDeviceLock, useDeviceLockHost, useOwnerVoiceRecorded } from "./data/use-device-lock.js"
 
 const lockSettingsStyles = `
@@ -20,8 +21,10 @@ const lockSettingsStyles = `
 .terminal-os .device-lock-settings-meta { color: var(--muted); white-space: normal; overflow-wrap: anywhere; }
 .terminal-os .device-lock-settings-meta.device-lock-settings-status { color: var(--ink); }
 .terminal-os .device-lock-settings-meta.device-lock-settings-status[data-error="true"] { color: var(--danger); }
-.terminal-os .device-lock-settings-actions { display: flex; flex-wrap: wrap; gap: var(--density-gap); }
+.terminal-os .device-lock-settings-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); }
 .terminal-os .vault-unlock-form > .device-lock-sheet-notice { min-height: calc(var(--ui-text) * 3); margin: 0; color: var(--danger); }
+.terminal-os[data-look] .shell .settings-shell [data-lock-settings] button[data-value="__loading__"]:disabled,
+.terminal-os .settings-shell [data-lock-settings] button[data-value="__loading__"]:disabled { opacity: 1; background: transparent; color: var(--ink); border-color: transparent; cursor: var(--cursor-default); }
 `
 warmHeadStyle("lock-settings", lockSettingsStyles)
 
@@ -66,6 +69,10 @@ export const LockSettingsPage = memo(function LockSettingsPage({
   useHeadStyle("lock-settings", lockSettingsStyles)
   const host = useDeviceLockHost(kernels, storage, principal)
   const lock = useDeviceLock(navigator, host.kernel?.id ?? null, host.kernel !== null)
+  const unknown = lock.state === null
+  const failedInitial = unknown && lock.error !== null
+  const pendingInitial = unknown && !failedInitial
+  const showLockLoading = useDelayedReveal(pendingInitial)
   const [sheet, setSheet] = useState<PinSheetMode | null>(null)
   const [sheetError, setSheetError] = useState<string | null>(null)
   const [statusNote, setStatusNote] = useState<string | null>(null)
@@ -200,7 +207,7 @@ export const LockSettingsPage = memo(function LockSettingsPage({
         />
       ) : null}
 
-      {lock.error ? (
+      {failedInitial ? (
         <div className="device-lock-settings-row" role="alert">
           <div className="device-lock-settings-copy">
             <span className="settings-kernel-name">Lock status unavailable</span>
@@ -216,19 +223,29 @@ export const LockSettingsPage = memo(function LockSettingsPage({
         <div className="device-lock-settings-copy">
           <span className="settings-kernel-name">Screen lock PIN</span>
           <span className="device-lock-settings-meta">
-            {lock.loading
-              ? "Checking lock status…"
-              : pinConfigured
-                ? state?.locked
-                  ? "PIN set · Device is locked"
-                  : `PIN set · Auto-lock ${autoLockLabel(state?.auto_lock_secs)}`
-                : state?.locked
-                  ? "No PIN set · Device is locked"
-                  : `No PIN set · Swipe to unlock · Auto-lock ${autoLockLabel(state?.auto_lock_secs)}`}
+            {failedInitial
+              ? "Could not read lock status."
+              : pendingInitial
+                ? showLockLoading ? "Checking lock status…" : "\u00a0"
+                : pinConfigured
+                  ? state?.locked
+                    ? "PIN set · Device is locked"
+                    : `PIN set · Auto-lock ${autoLockLabel(state?.auto_lock_secs)}`
+                  : state?.locked
+                    ? "No PIN set · Device is locked"
+                    : `No PIN set · Swipe to unlock · Auto-lock ${autoLockLabel(state?.auto_lock_secs)}`}
           </span>
         </div>
         <div className="device-lock-settings-actions">
-          {pinConfigured ? (
+          {failedInitial ? null : pendingInitial ? (
+            showLockLoading ? (
+              <ActionButton kind="secondary" data-action="lock-retry-status" disabled={lock.busy} onClick={() => { void lock.refresh() }}>
+                Try again
+              </ActionButton>
+            ) : (
+              <span className="button-inverted" data-setting-pending="lock-pin-action" aria-hidden="true" style={{ visibility: "hidden", pointerEvents: "none" }}>{"\u00a0"}</span>
+            )
+          ) : pinConfigured ? (
             <>
               <ActionButton
                 kind="secondary"
@@ -262,9 +279,10 @@ export const LockSettingsPage = memo(function LockSettingsPage({
 
       <ChoiceRow
         label="Auto-lock"
-        value={autoLockValue(state?.auto_lock_secs)}
+        value={state ? autoLockValue(state.auto_lock_secs) : "__loading__"}
+        placeholder={failedInitial ? "Could not read" : showLockLoading ? "Loading…" : ""}
         options={autoLockOptions}
-        disabled={lock.busy || lock.loading}
+        disabled={lock.busy || pendingInitial}
         change={value => { void handleAutoLockChange(value) }}
       />
 
@@ -277,15 +295,24 @@ export const LockSettingsPage = memo(function LockSettingsPage({
             </span>
           </div>
           <div className="device-lock-settings-actions">
-            <ActionButton
-              kind={state?.talk_while_locked ? "inverted" : "secondary"}
-              data-lock-talk-while-locked=""
-              data-value={state?.talk_while_locked ? "on" : "off"}
-              disabled={lock.busy || lock.loading}
-              onClick={() => { void handleTalkChange(state?.talk_while_locked ? "off" : "on") }}
-            >
-              {state?.talk_while_locked ? "On" : "Off"}
-            </ActionButton>
+            {failedInitial ? (
+              <small className="nav-row-count" data-setting-error="lock-talk">Could not read</small>
+            ) : state === null ? (
+              <>
+                {showLockLoading ? <small className="nav-row-count" data-setting-loading-text="lock-talk">Loading…</small> : null}
+                <span className="button-secondary" data-setting-pending="lock-talk" aria-hidden="true" style={{ visibility: "hidden", pointerEvents: "none" }}>{"\u00a0"}</span>
+              </>
+            ) : (
+              <ActionButton
+                kind={state.talk_while_locked ? "inverted" : "secondary"}
+                data-lock-talk-while-locked=""
+                data-value={state.talk_while_locked ? "on" : "off"}
+                disabled={lock.busy}
+                onClick={() => { void handleTalkChange(state.talk_while_locked ? "off" : "on") }}
+              >
+                {state.talk_while_locked ? "On" : "Off"}
+              </ActionButton>
+            )}
           </div>
         </div>
       ) : null}
@@ -314,43 +341,58 @@ export const LockSettingsPage = memo(function LockSettingsPage({
               ) : null}
             </div>
             <div className="device-lock-settings-actions">
-              {heyPhoneFailed ? (
-                <ActionButton
-                  kind="secondary"
-                  data-action="lock-hey-phone-retry"
-                  disabled={lock.busy || lock.loading}
-                  onClick={() => { void handleHeyPhoneChange("on") }}
-                >
-                  Try again
-                </ActionButton>
-              ) : null}
-              <ActionButton
-                kind={state?.hey_phone_while_locked ? "inverted" : "secondary"}
-                data-lock-hey-phone-while-locked=""
-                data-value={state?.hey_phone_while_locked ? "on" : "off"}
-                disabled={lock.busy || lock.loading}
-                onClick={() => { void handleHeyPhoneChange(state?.hey_phone_while_locked ? "off" : "on") }}
-              >
-                {state?.hey_phone_while_locked ? "On" : "Off"}
-              </ActionButton>
+              {failedInitial ? (
+                <small className="nav-row-count" data-setting-error="lock-hey-phone">Could not read</small>
+              ) : state === null ? (
+                <>
+                  {showLockLoading ? <small className="nav-row-count" data-setting-loading-text="lock-hey-phone">Loading…</small> : null}
+                  <span className="button-secondary" data-setting-pending="lock-hey-phone" aria-hidden="true" style={{ visibility: "hidden", pointerEvents: "none" }}>{"\u00a0"}</span>
+                </>
+              ) : (
+                <>
+                  {heyPhoneFailed ? (
+                    <ActionButton
+                      kind="secondary"
+                      data-action="lock-hey-phone-retry"
+                      disabled={lock.busy}
+                      onClick={() => { void handleHeyPhoneChange("on") }}
+                    >
+                      Try again
+                    </ActionButton>
+                  ) : null}
+                  <ActionButton
+                    kind={state.hey_phone_while_locked ? "inverted" : "secondary"}
+                    data-lock-hey-phone-while-locked=""
+                    data-value={state.hey_phone_while_locked ? "on" : "off"}
+                    disabled={lock.busy}
+                    onClick={() => { void handleHeyPhoneChange(state.hey_phone_while_locked ? "off" : "on") }}
+                  >
+                    {state.hey_phone_while_locked ? "On" : "Off"}
+                  </ActionButton>
+                </>
+              )}
             </div>
           </div>
         )
       })() : null}
 
-      <div className="device-lock-settings-row">
+      <div className="device-lock-settings-row" data-lock-now-row>
         <div className="device-lock-settings-copy">
           <span className="settings-kernel-name">Lock this device</span>
           <span className="device-lock-settings-meta">
-            {pinConfigured
-              ? "Refuses agent and data requests from this device's screen until unlocked."
-              : "Locks this device's screen now. Swipe up to unlock, or set a PIN above."}
+            {failedInitial
+              ? "Could not read lock status."
+              : pendingInitial
+                ? showLockLoading ? "Checking lock status…" : "\u00a0"
+                : pinConfigured
+                  ? "Refuses agent and data requests from this device's screen until unlocked."
+                  : "Locks this device's screen now. Swipe up to unlock, or set a PIN above."}
           </span>
         </div>
         <ActionButton
           kind="secondary"
           data-action="lock-now"
-          disabled={lock.busy || lock.loading}
+          disabled={lock.busy || pendingInitial}
           onClick={() => { void handleLockNow() }}
         >
           Lock now

@@ -769,6 +769,18 @@ impl ScheduledEventStore {
         store::has_schedule_state(&conn, owner_id, installation_id)
     }
 
+    /// Reports whether `(owner_id, installation_id)` has an enabled schedule already due at
+    /// `now_ms` or an unacknowledged schedule occurrence waiting in the outbox.
+    pub fn has_due_or_pending_work(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        now_ms: i64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("scheduled_events mutex poisoned");
+        store::has_due_or_pending_work(&conn, owner_id, installation_id, now_ms)
+    }
+
     /// Reconciles `(owner_id, installation_id)`'s enabled schedules and unacked outbox rows
     /// against its active signed release's `capabilities.schedules` grant (`allowed_events` and
     /// `max_schedules`). Disables any schedule whose grant/event was removed or exceeds the
@@ -1437,5 +1449,53 @@ mod grant_reconciliation_tests {
             store.list_tracked_installations().unwrap(),
             vec![("cloud-owner".to_string(), "inst-1".to_string())]
         );
+    }
+
+    #[test]
+    fn has_due_or_pending_work_tracks_due_schedules_and_unacked_outbox() {
+        let store = ScheduledEventStore::open_in_memory(ScheduleLimits::default()).unwrap();
+        store
+            .set_subscription_active("alice", "inst-1", true, 1_000)
+            .unwrap();
+        assert!(!store
+            .has_due_or_pending_work("alice", "inst-1", 1_000)
+            .unwrap());
+        store
+            .upsert_schedule(
+                UpsertScheduleRequest {
+                    owner_id: "alice".into(),
+                    installation_id: "inst-1".into(),
+                    schedule_id: "s1".into(),
+                    event_name: "tick".into(),
+                    spec: ScheduleSpec::Interval {
+                        interval_ms: 60_000,
+                    },
+                    enabled: true,
+                    attestation_ref: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        // Future schedule is not due yet.
+        assert!(!store
+            .has_due_or_pending_work("alice", "inst-1", 60_999)
+            .unwrap());
+        // At due time, schedule counts as waiting work.
+        assert!(store
+            .has_due_or_pending_work("alice", "inst-1", 61_000)
+            .unwrap());
+        // Poll moves occurrence into unacked outbox and advances next_fire_at_ms -> still pending!
+        let due = store.poll_due_occurrences(61_000).unwrap();
+        assert_eq!(due.len(), 1);
+        assert!(store
+            .has_due_or_pending_work("alice", "inst-1", 61_001)
+            .unwrap());
+        // Acking the outbox row clears waiting work until the next due slot.
+        assert!(store
+            .ack_occurrence("alice", "inst-1", &due[0].occurrence_id, 61_002)
+            .unwrap());
+        assert!(!store
+            .has_due_or_pending_work("alice", "inst-1", 61_002)
+            .unwrap());
     }
 }

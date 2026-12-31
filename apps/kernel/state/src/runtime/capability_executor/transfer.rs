@@ -62,29 +62,31 @@ pub fn store_transferred_file(
         serde_json::Value::Number(serde_json::Number::from(artifact_record.size_bytes)),
     );
 
-    let sequence = context.operational_history_store.reserve_sequence();
-    let mut event = HistoryEvent::operational(
-        sequence,
-        HistoryEventKind::ArtifactStored,
-        Some(HistoryEventRole::System),
-        Some(format!(
-            "stored artifact `{}` ({})",
-            artifact_record.display_name, artifact_record.artifact_id
-        )),
-        metadata,
-        HistoryEventTurnContext {
-            workspace_id: Some(context.workspace_id.clone()),
-            session_id: Some(request.session_id.clone()),
-            worktree_path: Some(context.worktree_root.display().to_string()),
-            ..HistoryEventTurnContext::default()
-        },
-    );
-    event.content_ref = Some(format!("artifact://sha256/{}", artifact_record.sha256));
-    context.operational_history_store.append(&event)?;
-    if context.history_archive_enabled {
-        context
-            .operational_history_store
-            .enqueue_archive_events(&[event])?;
+    if context.operational_history_store.capture_enabled() {
+        let sequence = context.operational_history_store.reserve_sequence();
+        let mut event = HistoryEvent::operational(
+            sequence,
+            HistoryEventKind::ArtifactStored,
+            Some(HistoryEventRole::System),
+            Some(format!(
+                "stored artifact `{}` ({})",
+                artifact_record.display_name, artifact_record.artifact_id
+            )),
+            metadata,
+            HistoryEventTurnContext {
+                workspace_id: Some(context.workspace_id.clone()),
+                session_id: Some(request.session_id.clone()),
+                worktree_path: Some(context.worktree_root.display().to_string()),
+                ..HistoryEventTurnContext::default()
+            },
+        );
+        event.content_ref = Some(format!("artifact://sha256/{}", artifact_record.sha256));
+        context.operational_history_store.append(&event)?;
+        if context.history_archive_enabled {
+            context
+                .operational_history_store
+                .enqueue_archive_events(&[event])?;
+        }
     }
 
     Ok(LocalDaemonResponse::FileTransferred { result })

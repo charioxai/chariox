@@ -5,8 +5,9 @@ import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
 import { LoadingMark } from "./loading-mark.js"
 import type { RoomCollaborators } from "./room-collaborators.js"
+import { withPressStyles } from "./press-ready.js"
 
-const collaborators = deferredChunk("room.collaborators.load", () => import("./room-collaborators.js"))
+const collaborators = deferredChunk("room.collaborators.load", withPressStyles(() => import("./room-collaborators.js")))
 
 export const RoomCollaboratorsChunk = memo(function RoomCollaboratorsChunk(props: ComponentProps<typeof RoomCollaborators>) {
   const state = useDeferredChunk(collaborators)

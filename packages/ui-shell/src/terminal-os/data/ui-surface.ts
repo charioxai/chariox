@@ -5,7 +5,7 @@
 // The shell loads it as its own chunk at mount (ui-surface-chunk.tsx), not in its first paint.
 import { createElement, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement } from "react"
 import { LOCAL_DAEMON_PROTOCOL_VERSION } from "@chariox/kernel-client/kernel-types"
-import { pendingKernelRemovalsResource, type KernelId, type Navigator, type OutlineKernel, type Store } from "@chariox/terminal-domain"
+import { pendingKernelRemovalsResource, type AgentsState, type AssistantsState, type KernelId, type Navigator, type OutlineKernel, type Store } from "@chariox/terminal-domain"
 import { activeDesk, activeTabForFrame, type ShellState } from "@chariox/terminal-os-model"
 // Imported from its own module, not the package index: only the UI surface's chunks load the hub.
 import { createUiSurfaceHub, type UiSurfaceMismatch } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-hub.js"
@@ -36,6 +36,31 @@ import { ReloadNotice as DefaultReloadNotice } from "../reload-notice.js"
 export function uiSurfaceKernels(outline: readonly OutlineKernel[]): readonly KernelId[] {
   return outline.filter(kernel => !kernel.shared && kernel.connectivity.state === "connected"
     && (kernel.connectivity.protocol ?? 0) >= uiSurfaceMinimumProtocolVersion).map(kernel => kernel.id)
+}
+
+function isAgentKnownStopped(agentsState: AgentsState | null, assistantsState: AssistantsState | null, agentId: string): boolean {
+  let found = false
+  if (agentsState) {
+    for (const rooms of Object.values(agentsState)) {
+      for (const agents of Object.values(rooms)) {
+        for (const agent of agents) {
+          if (agent.id !== agentId) continue
+          if (agent.working) return false
+          found = true
+        }
+      }
+    }
+  }
+  if (assistantsState) {
+    for (const assistants of Object.values(assistantsState)) {
+      for (const assistant of assistants) {
+        if (assistant.thread.agent_id !== agentId) continue
+        if (assistant.activity === "working") return false
+        found = true
+      }
+    }
+  }
+  return found
 }
 
 const emptyLinkCarriers: readonly LinkCarrier[] = []
@@ -170,7 +195,7 @@ export interface ReloadNoticeProps {
 
 export interface UiSurfaceProps {
   readonly host: HTMLElement
-  readonly navigator: Pick<Navigator, "openViewLink" | "roomNotice">
+  readonly navigator: Pick<Navigator, "openViewLink" | "roomNotice"> & Partial<Pick<Navigator, "agents" | "assistants">>
   readonly outline: readonly OutlineKernel[]
   /** False in a pop-out and before the shell knows its person. */
   readonly enabled: boolean
@@ -260,7 +285,8 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
   const uiHost = useMemo(() => createShellUiHost({
     context: () => latest.current, root: () => host.ownerDocument, presence,
     onSurfaceOpened: () => latestSurfaceOpened.current?.(),
-  }), [host, presence])
+    isAgentStopped: agentId => isAgentKnownStopped(navigator.agents?.get() ?? null, navigator.assistants?.get() ?? null, agentId),
+  }), [host, navigator.agents, navigator.assistants, presence])
   // A page restored from the back/forward cache gets a new hub: the one it left with is closed for good.
   const [restores, setRestores] = useState(0)
   const hub = useMemo(() => createUiSurfaceHub({
@@ -345,6 +371,7 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
       if (desired.get(id) !== entry.protocol) {
         entry.release()
         retained.delete(id)
+        uiHost.clearKernel(id)
       }
     }
     for (const [id, protocol] of desired) {
@@ -366,15 +393,38 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
     })
     // The agent presence layer loads now: no agent can call the tab before it registers, so its pointer is in before the first call.
     if (retained.size > 0) void agentPresence.load().catch(() => {})
-  }, [hub, readyKey])
+  }, [hub, readyKey, uiHost])
+
+  useEffect(() => {
+    const agents = navigator.agents
+    const assistants = navigator.assistants
+    if (!agents && !assistants) return
+    const pruneStopped = () => {
+      const using = presence.get().using
+      if (using.length === 0) return
+      const agentsState = agents?.get() ?? null
+      const assistantsState = assistants?.get() ?? null
+      for (const acting of using) {
+        if (!uiHost.isActive(acting.id) && isAgentKnownStopped(agentsState, assistantsState, acting.id)) {
+          uiHost.clearAgent(acting.id)
+        }
+      }
+    }
+    const stopAgents = agents?.subscribe(pruneStopped)
+    const stopAssistants = assistants?.subscribe(pruneStopped)
+    return () => { stopAgents?.(); stopAssistants?.() }
+  }, [navigator.agents, navigator.assistants, presence, uiHost])
 
   useEffect(() => {
     const retained = retainedRef.current
     return () => {
-      for (const entry of retained.values()) entry.release()
+      for (const [id, entry] of retained.entries()) {
+        entry.release()
+        uiHost.clearKernel(id)
+      }
       retained.clear()
     }
-  }, [hub])
+  }, [hub, uiHost])
 
   const [focusedAtMs, setFocusedAtMs] = useState(() => view.document.hasFocus() ? Date.now() : 0)
   const [viewport, setViewport] = useState(() => ({ width: view.innerWidth, height: view.innerHeight, dpr: view.devicePixelRatio }))

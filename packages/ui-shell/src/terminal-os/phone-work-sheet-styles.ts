@@ -16,22 +16,42 @@ export const phoneWorkSheetStyles = `
   .hosted-phone-links a { display: flex; align-items: center; min-height: var(--touch-target); }
   .terminal-os .shell-overlay[data-has-phone-sheet="true"] {
     inset: 0; padding: 0; display: block; backdrop-filter: none; animation: none;
-    z-index: calc(var(--z-toast) * 7 + var(--z-sidebar) + var(--phone-sheet-level, 1));
+    z-index: var(--z-sheet);
+  }
+  .terminal-os .shell-overlay[data-has-phone-sheet="true"][data-phone-sheet-nested="true"]:not([inert], [data-under-sheet]) {
+    z-index: var(--z-menu);
   }
   /* The line has the same width on all four sides, or Chromium draws every picture of the rounded sheet in up to three extra passes. Only the top
    * is seen: the sides stand just outside the screen and the bottom has no color. */
   .terminal-os .shell .shell-overlay > [data-phone-sheet], .terminal-os .shell :is(.provider-menu,.session-flyout-panel)[data-phone-sheet] {
-    position: fixed; inset: var(--phone-sheet-top, 0px) calc(var(--px) * -1) auto !important; z-index: calc(var(--z-toast) * 7 + var(--z-sidebar) + var(--phone-sheet-level, 1));
+    position: fixed; inset: var(--phone-sheet-top, 0px) calc(var(--px) * -1) auto !important; z-index: var(--z-sheet);
     box-sizing: border-box; display: block; width: calc(100% + var(--px) * 2) !important; height: var(--phone-sheet-height, calc(100dvh - var(--phone-status-height, 0px)));
     max-width: none; max-height: var(--phone-sheet-height, calc(100dvh - var(--phone-status-height, 0px))) !important; margin: 0; border: var(--rule); border-bottom-color: transparent !important; border-radius: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) 0 0;
     background: var(--panel); color: var(--ink); overflow: auto; overscroll-behavior: contain; box-shadow: none !important;
     padding: env(safe-area-inset-top) max(0.625rem,env(safe-area-inset-right)) env(safe-area-inset-bottom) max(0.625rem,env(safe-area-inset-left));
     transform: translateZ(0); contain: layout style paint;
   }
+  /* Every bottom-sheet menu sits on --z-menu above its --z-sheet shade; any covered lower sheet or menu drops to --z-sheet. */
+  .terminal-os .shell .shell-overlay[data-phone-sheet-nested="true"]:not([inert], [data-under-sheet]) > [data-phone-sheet],
+  .terminal-os .shell :is(.provider-menu,.session-flyout-panel)[data-phone-sheet][data-phone-sheet-nested="true"]:not([inert], [data-under-sheet]),
+  .terminal-os .shell :is(.provider-menu,.session-flyout-panel)[role=menu][data-phone-sheet]:not([inert], [data-under-sheet]) {
+    z-index: var(--z-menu);
+  }
+  /* Phone sheets must stay 100% opaque even when a look defines translucent --lens/--mist or PhoneBar is not mounted. */
+  .terminal-os[data-look] .shell .shell-overlay[data-has-phone-sheet="true"] > [data-phone-sheet],
+  .terminal-os[data-look] .shell .shell-overlay > [data-phone-sheet],
+  .terminal-os[data-look] .shell :is(.provider-menu,.session-flyout-panel)[data-phone-sheet],
+  .terminal-os[data-look] dialog.ds-modal[data-has-phone-sheet="true"],
+  .terminal-os[data-look] .shell [data-phone-sheet] > .phone-sheet-controls {
+    background: var(--tint, var(--panel));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
   /* An approval stands above notices. A sheet that opens over it puts it out of reach and keeps its own place on top. */
+  .terminal-os .shell > .shell-overlay.passkey-popup-layer:not([inert]):not([inert] *):not([data-under-sheet]):not([data-under-sheet] *),
   .terminal-os .shell-overlay.passkey-popup-layer[data-has-phone-sheet="true"]:not([inert], [inert] *, [data-under-sheet], [data-under-sheet] *),
   .terminal-os .shell .shell-overlay.passkey-popup-layer:not([inert], [inert] *, [data-under-sheet], [data-under-sheet] *) > [data-phone-sheet] {
-    z-index: calc(var(--z-toast) * 8 + var(--z-dropdown) + var(--phone-sheet-level, 1));
+    z-index: var(--z-approval);
   }
   .terminal-os .passkey-popup[data-phone-sheet] [data-action="reload-after-failed-chunk"] {
     min-height: var(--touch-target); width: 100%; justify-self: stretch;
@@ -48,7 +68,7 @@ export const phoneWorkSheetStyles = `
   }
   .terminal-os .shell .provider-menu[role=menu][data-phone-sheet] { box-shadow: none !important; }
   .terminal-os .shell .provider-menu[role=menu][data-phone-sheet][data-sheet-dragging], .terminal-os[data-look] .shell .shell-overlay > [data-phone-sheet][data-sheet-dragging], .terminal-os[data-look] .shell :is(.provider-menu,.session-flyout-panel)[data-phone-sheet][data-sheet-dragging], .terminal-os .shell [data-phone-sheet][data-sheet-dragging] { box-shadow: none !important; }
-  .terminal-os .shell .phone-menu-scrim { position: fixed; inset: 0; pointer-events: auto; background: var(--sheet-shade); transform: translateZ(0); contain: strict; }
+  .terminal-os .shell .phone-menu-scrim { position: fixed; inset: 0; z-index: var(--z-sheet); pointer-events: auto; background: var(--sheet-shade); transform: translateZ(0); contain: strict; }
   .terminal-os .shell .shell-overlay[data-has-phone-sheet="true"] { background: transparent; }
   /* Draw the shade on its own pseudo-element so open/close/drag fades animate compositor-only opacity without making the sheet see-through or repainting background-color across the whole screen (row 2476). */
   .terminal-os .shell .shell-overlay[data-has-phone-sheet="true"]::before {
@@ -57,14 +77,16 @@ export const phoneWorkSheetStyles = `
   }
   .terminal-os .short-sheet[data-phone-sheet] .ui-input.ui-input.ui-input { height: auto; min-height: var(--touch-target); }
   .terminal-os .short-sheet[data-phone-sheet] .dialog-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .terminal-os .phone-sheet-controls { position: sticky; top: 0; display: flex; align-items: center; min-height: var(--touch-target); padding-top: var(--density-pad-inline); z-index: calc(var(--z-raised) + 1); background: var(--panel); touch-action: none; }
+  .terminal-os .phone-sheet-controls { position: sticky; top: 0; display: flex; align-items: center; min-height: var(--touch-target); padding-top: var(--density-pad-inline); z-index: var(--z-lifted); background: var(--panel); touch-action: none; }
   .terminal-os .phone-sheet-controls[data-has-back="true"]::before { content: ""; position: absolute; top: var(--density-radius); left: calc(50% - 1.125rem); width: 2.25rem; height: var(--density-pad-block); background: color-mix(in srgb, var(--muted) 42%, transparent); border-radius: var(--density-pad-block); }
   .terminal-os .phone-sheet-controls:not([data-has-back="true"]) { display: none; }
   .terminal-os [data-wait-detail] .ap-step-row { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); }
   .terminal-os [data-wait-detail] .ap-wait-stop { min-width: var(--touch-target); min-height: var(--touch-target); }
   .terminal-os [data-sub-agents-card] .project-tree-row { height: auto; min-height: var(--touch-target); }
+  .terminal-os [data-sub-agents-card] .project-tree-open { height: auto; min-height: var(--touch-target); }
   .terminal-os [data-sub-agents-card] .project-tree-open .tree-name { white-space: normal; overflow-wrap: anywhere; }
   .terminal-os [data-sub-agents-card] .project-disclosure, .terminal-os [data-sub-agents-card] .nav-row { min-height: var(--touch-target); }
+  .terminal-os [data-sub-agents-card] .project-disclosure { min-width: var(--touch-target); }
   .terminal-os [data-sub-agents-card] .project-session-list .project-session-list { padding-inline-start: 0; }
   .terminal-os .phone-sheet-controls .icon { transform: rotate(180deg); }
   .terminal-os [data-work-detail] { overflow-wrap: anywhere; }
@@ -73,14 +95,26 @@ export const phoneWorkSheetStyles = `
   .terminal-os .pane-work-status > .work-copy, .terminal-os .pane-work-status > [data-ui-action] > .work-copy { min-height: var(--touch-target); justify-content: space-between; gap: var(--density-gap); padding: 0; }
   .terminal-os .pane-work-status .work-copy > .icon { flex: 0 0 auto; width: var(--ap-icon); height: var(--ap-icon); color: var(--muted); }
   .terminal-os [data-phone-sheet] .dialog-actions > button { min-height: var(--touch-target); }
+  .terminal-os [data-phone-sheet] .machines-launch-check { min-height: var(--touch-target); }
   .terminal-os .phone-sheet-controls button { display: flex; align-items: center; gap: var(--density-pad-inline); min-height: var(--touch-target); padding: 0 var(--density-pad-inline) 0 var(--density-pad-block); border: 0; color: var(--muted); background: transparent; font-weight: 500; }
   .terminal-os .phone-sheet-controls .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
   .terminal-os [data-phone-sheet] :is(.agent-option-choices,.app-popup-body) { max-height: none; overflow: visible; }
+  /* New Room keeps its Create Room footer pinned in view while setup rows scroll above it (row 2997). */
+  .terminal-os .shell .shell-overlay > .new-room-popup[data-phone-sheet] { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0; }
+  .terminal-os .new-room-popup[data-phone-sheet] > .phone-sheet-controls { flex: 0 0 auto; }
+  .terminal-os .new-room-popup[data-phone-sheet] > [data-new-room] { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; padding: 0; gap: 0; }
+  .terminal-os .new-room-popup[data-phone-sheet] .new-room-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: calc(var(--density-gap) * 1.25) calc(var(--density-gap) * 2); }
+  .terminal-os .new-room-popup[data-phone-sheet] .new-room-actions { flex: 0 0 auto; padding: var(--density-gap) calc(var(--density-gap) * 2) max(calc(var(--density-gap) * 2), env(safe-area-inset-bottom)); border-top: var(--rule); }
+  .terminal-os .new-room-popup[data-phone-sheet] .room-setup-row { min-height: var(--touch-target); }
+  .terminal-os .new-room-popup[data-phone-sheet] .create-room-button { height: auto; min-height: var(--touch-target); }
+  .terminal-os .new-room-popup[data-phone-sheet] .new-room-retry { min-height: var(--touch-target); min-width: var(--touch-target); display: inline-flex; align-items: center; justify-content: center; }
   .terminal-os [data-phone-sheet] :is(.nav-row,.agent-option-choice,.work-icon-action,.work-editor-actions button,.work-editor-delete,.work-editor-save,[data-work-detail] .work-actions button) { min-height: var(--touch-target); height: auto; white-space: normal; overflow-wrap: anywhere; }
+  .terminal-os .nav-row-trailing-action { min-width: var(--touch-target); min-height: var(--touch-target); width: var(--touch-target); height: var(--touch-target); }
+  .terminal-os :is(.voice-calls-active-row, [data-calls-number] > .nav-row, .room-hidden-row > .nav-row-primary, .room-view-closable > .nav-row-primary, .status-row.settings-account-body, .nav-row-action.settings-kernel > :is(.status-row, .agent-option-choice)) { padding-inline-end: calc(var(--touch-target) + var(--density-pad-inline) * 2); }
   .terminal-os [data-phone-sheet] [data-work-detail] .work-icon-action { min-width: var(--touch-target); }
   .terminal-os [data-phone-sheet] [data-work-detail] [data-action="edit-queued-prompt"] { width: auto; justify-items: start; }
   .terminal-os [data-phone-sheet] [data-work-detail] .work-actions .button-ghost.button-compact { min-width: var(--touch-target); justify-content: flex-start; padding-inline: 0 var(--density-pad-inline); border-inline-start-width: 0; }
-  .terminal-os [data-phone-sheet] .agent-option-choice span { white-space: normal; }
+  .terminal-os [data-phone-sheet] .agent-option-choice span:not(.machine-name-suffix) { white-space: normal; }
   /* The invite's access rights take the whole width, so their lines stay short and Create link stays in view. */
   .terminal-os [data-phone-sheet] [data-room-invite] .agent-option-choices { grid-column: 1 / -1; }
   /* Skip off-screen card layout/paint and drop multi-card shadows in phone overview sheets (Rooms/Workflows/Desks). */

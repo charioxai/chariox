@@ -235,12 +235,20 @@ impl KernelRuntimeState {
             .map_err(sync_refusal)
     }
 
-    pub fn set_folder_sync_paused(
+    pub async fn set_folder_sync_paused(
         &self,
         request: &SetFolderSyncPausedRequest,
     ) -> Result<FolderSyncSummary, DaemonError> {
+        if request.paused {
+            return self
+                .folder_syncs
+                .set_paused(&request.sync_id, true)
+                .map_err(sync_refusal);
+        }
+        let local_kernel_id = self.owned.config_projection.snapshot().daemon_id.clone();
         self.folder_syncs
-            .set_paused(&request.sync_id, request.paused)
+            .resume_sync(&request.sync_id, &local_kernel_id)
+            .await
             .map_err(sync_refusal)
     }
 

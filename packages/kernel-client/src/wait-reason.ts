@@ -60,6 +60,22 @@ function waitOf(liveness: AgentLiveness): { readonly first: Wait; readonly more:
   return { first: { kind: on.kind, since_ms: on.since_ms, text: `${noun}${on.detail ?? ""}`.trim(), due_at_ms: on.due_at_ms, resource: on.resource }, more: 0 }
 }
 
+const INTERNAL_PEER_ID = /^(?:(?:task|source|reg|wake|agent)\s+)?(?:[^/\s]+\/[^/\s]+\/(?:agent|subscription)[-_][A-Za-z0-9_-]{4,}|[^/\s]+\/[0-9a-f]{8,}\/[^/\s]+|[0-9a-f]{8,}\/(?:agent|subscription)[-_][A-Za-z0-9_-]{4,}|agent-[0-9a-f]{8,})$/i
+const INTERNAL_WAIT_ID = /^(?:(?:task|source|reg|wake|agent)\s+)?(?:(?:spawn-prompt|prompt|work|task|reg|wake|agent-event|sub-reg|registration|subscription|kernel|machine)[-_][A-Za-z0-9_-]{4,}|agent-[0-9a-f]{8,}|[^/\s]+\/[^/\s]+\/(?:agent|subscription)[-_][A-Za-z0-9_-]{4,}|[^/\s]+\/[0-9a-f]{8,}\/[^/\s]+|[0-9a-f]{8,}\/(?:agent|subscription)[-_][A-Za-z0-9_-]{4,})$/i
+
+function sourceWaitText(label: string): string {
+  const raw = label.replace(/\s+/g, " ").trim()
+  if (!raw) return "an event"
+  if (raw.startsWith("agent ")) {
+    const who = raw.slice("agent ".length).trim()
+    return who && !INTERNAL_WAIT_ID.test(who) ? `reply from ${who}` : "a reply"
+  }
+  if (INTERNAL_WAIT_ID.test(raw)) return INTERNAL_PEER_ID.test(raw) ? "another agent" : "an event"
+  const stripped = withoutNoun(raw, ["watcher", "watch", "job", "task"])
+  if (!stripped || INTERNAL_WAIT_ID.test(stripped)) return INTERNAL_PEER_ID.test(stripped) ? "another agent" : "an event"
+  return stripped
+}
+
 function sentence(wait: Wait, now: number, options: WaitReasonOptions): string {
   const age = formatWaitAge(now - wait.since_ms)
   switch (wait.kind) {
@@ -84,7 +100,7 @@ function sentence(wait: Wait, now: number, options: WaitReasonOptions): string {
       const since = clock(wait.since_ms, options)
       return since === null ? `${wait.text} (${age})` : `${wait.text} since ${since} (${age})`
     }
-    case "source": return wait.text.startsWith("agent ") ? `reply from ${wait.text.slice("agent ".length)} (${age})` : `${wait.text} (${age})`
+    case "source": return `${sourceWaitText(wait.text)} (${age})`
     case "sub_agent": return `${wait.text} (${age})`
     case "provider": return age
   }

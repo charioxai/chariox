@@ -1467,6 +1467,62 @@ async fn client_app_view_vault_register_fill_and_invalidation_through_router_and
     };
     assert_eq!(pass_secret.expose_secret(), "desktop-vault-live-secret");
 
+    // Row 2989: a valid App view handle must refuse a `SiteLogin` entry before reading the Vault slot.
+    let site_login_registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+    let site_login_pair =
+        crate::config::SiteLogin::new("app-view-gh-user", "app-view-gh-pass").unwrap();
+    let site_login_entry = crate::config::UserCredentialConfig {
+        id: "desktop-site-login".into(),
+        description: None,
+        source: crate::config::UserCredentialSourceConfig::Vault {
+            key: "desktop-site-login".into(),
+        },
+        allowed_hosts: vec!["github.com".into()],
+        allowed_uses: vec![crate::config::UserCredentialUse::Browser],
+        injection: crate::config::UserCredentialInjectionConfig::Browser,
+        metadata: Some(crate::config::UserCredentialMetadataConfig {
+            use_binding: Some(crate::config::VaultUseBinding {
+                target: crate::config::VaultUseTarget::Site {
+                    origin: "https://github.com".into(),
+                },
+                extra_targets: Vec::new(),
+                value_kind: crate::config::VaultValueKind::SiteLogin,
+            }),
+            ..Default::default()
+        }),
+    };
+    site_login_registry.upsert(site_login_entry).unwrap();
+    let site_login_service =
+        crate::secret::RuntimeSecretService::with_vault_config(vec![], &vault_cfg).unwrap();
+    site_login_service
+        .set_vault_secret("desktop-site-login", site_login_pair.canonical().as_str())
+        .unwrap();
+    let site_login_refused = dispatch(
+        DEFAULT_LOCAL_USER_ID,
+        KernelConnectionClass::Terminal,
+        Request::FillVaultField {
+            view_id: user_view.view_id.clone(),
+            field_handle: pin_handle.clone(),
+            vault_credential_id: "desktop-site-login".into(),
+            filling_agent_id: None,
+        },
+    )
+    .await;
+    assert!(
+        !matches!(
+            site_login_refused,
+            Ok(LocalDaemonResponse::ClientAppView(
+                Response::VaultFieldFilled { .. }
+            ))
+        ),
+        "App view FillVaultField must refuse SiteLogin entry: {site_login_refused:?}"
+    );
+    assert!(
+        !format!("{site_login_refused:?}").contains("app-view-gh-user")
+            && !format!("{site_login_refused:?}").contains("app-view-gh-pass"),
+        "refusal must never leak SiteLogin contents: {site_login_refused:?}"
+    );
+
     // 5. View-scoped attribution and model-observation masking are keyed by `user_view.view_id`.
     let vault_registry = app_control.client_view_vault();
     let attr = vault_registry

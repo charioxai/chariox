@@ -267,10 +267,75 @@ test("row 2992: the New Room line marks the word Fast apart from the variant and
   assert.equal(chip.querySelector(".prompt-speed-bolt ~ .prompt-speed-word") !== null, true)
 })
 
+// Parse top-level and `@media (max-width: 680px)` rules from a stylesheet string and return the last-matching
+// declaration map for `element` using real DOM selector matching (`element.matches`), not literal selector text.
+function matchedStyles(css: string, element: Element, { phone = false } = {}): Record<string, string> {
+  const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, "")
+  const applyBlock = (block: string, out: Record<string, string>) => {
+    for (const match of block.matchAll(/([^{}@]+)\{([^{}]+)\}/g)) {
+      const selector = match[1]!.trim()
+      const body = match[2]!
+      if (!selector) continue
+      let matched = false
+      try { matched = element.matches(selector) } catch { matched = false }
+      if (!matched) continue
+      for (const decl of body.split(";")) {
+        const colon = decl.indexOf(":")
+        if (colon < 0) continue
+        const prop = decl.slice(0, colon).trim().toLowerCase()
+        const value = decl.slice(colon + 1).trim()
+        if (prop && value) out[prop] = value
+      }
+    }
+  }
+  const out: Record<string, string> = {}
+  const topLevel = withoutComments.replace(/@media[^{]+\{(?:[^{}]|\{[^{}]*\})*\}/g, "")
+  applyBlock(topLevel, out)
+  if (phone) {
+    for (const media of withoutComments.matchAll(/@media\s*\(\s*max-width:\s*680px\s*\)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/g)) {
+      applyBlock(media[1]!, out)
+    }
+  }
+  return out
+}
+
 test("row 2992: the New Room form writes the whole machine and model names, on a line of their own if needed", () => {
-  const rows = ':is\\(\\[data-row="machine"\\], \\[data-row="model"\\]\\)'
-  assert.ok(styleRules().some(rule => new RegExp(`\\.new-room-popup ${rows} strong \\{[^}]*white-space: normal;[^}]*overflow-wrap: anywhere;`).test(rule)), "the machine's and the model's names are written whole")
-  assert.ok(styleRules().some(rule => new RegExp(`\\.room-setup-row${rows} \\{[^}]*display: flex; flex-wrap: wrap;`).test(rule)), "a phone gives a name its own line when it does not fit beside the label")
+  const dom = new JSDOM(`<!doctype html><div class="terminal-os"><div class="new-room-popup"><div class="room-setup-list">
+    <button class="room-setup-row" data-row="machine"><span class="icon"></span><span class="room-setup-label">Machine</span><strong>Very Long Machine Name That Wraps</strong></button>
+    <button class="room-setup-row" data-row="model"><span class="icon"></span><span class="room-setup-label">Model</span><strong>Gemini 3.1 Pro Preview (Extended)</strong><span class="icon"></span></button>
+    <button class="room-setup-row" data-row="workspace"><span class="icon"></span><span class="room-setup-label">Folder</span><strong>/workspace/very/long/project/path</strong><span class="icon"></span></button>
+    <label class="room-setup-row" data-row="publish"><span class="icon"></span><span class="room-setup-label">Publish</span><span class="new-room-check"><input type="checkbox" /></span></label>
+    <label class="room-setup-row" data-row="name"><span class="icon"></span><span class="room-setup-label">Room</span><input type="text" /></label>
+  </div></div></div>`)
+  try {
+    const doc = dom.window.document
+    for (const rowName of ["machine", "model"] as const) {
+      const row = doc.querySelector(`[data-row="${rowName}"]`)!
+      const value = row.querySelector("strong")!
+      const desktopValue = matchedStyles(prototypeStyles, value)
+      assert.equal(desktopValue["white-space"], "normal", `${rowName} value wraps instead of nowrap clipping`)
+      assert.equal(desktopValue["overflow-wrap"], "anywhere", `${rowName} value breaks long names instead of overflowing`)
+      const phoneRow = matchedStyles(prototypeStyles, row, { phone: true })
+      assert.equal(phoneRow["display"], "flex", `${rowName} row uses flex layout on phone`)
+      assert.equal(phoneRow["flex-wrap"], "wrap", `${rowName} row wraps its value onto its own line on phone when needed`)
+    }
+    // Every picker row covered by the phone flex-wrap rule (e.g. Row 2997's widened selector) must also wrap its strong value,
+    // while publish and text-input rows stay out of the flex-wrap picker rule.
+    for (const row of doc.querySelectorAll(".new-room-popup .room-setup-row")) {
+      const name = row.getAttribute("data-row") ?? ""
+      const phoneRow = matchedStyles(prototypeStyles, row, { phone: true })
+      if (name === "publish" || row.querySelector(":scope > input")) {
+        assert.notEqual(phoneRow["flex-wrap"], "wrap", `${name} row keeps its own grid layout on phone`)
+      } else if (phoneRow["flex-wrap"] === "wrap") {
+        const value = row.querySelector("strong")!
+        const desktopValue = matchedStyles(prototypeStyles, value)
+        assert.equal(desktopValue["white-space"], "normal", `${name} value wraps when covered by the phone wrap rule`)
+        assert.equal(desktopValue["overflow-wrap"], "anywhere", `${name} value breaks long tokens when covered by the phone wrap rule`)
+      }
+    }
+  } finally {
+    dom.window.close()
+  }
 })
 
 test("row 2992: the Assistant's unfolded line writes the variant and fast mode its folded line writes, to read only", async t => {
@@ -313,4 +378,18 @@ test("row 2992: the unfolded and folded lines work out the variant and fast mode
 test("row 2992: the narrowest phone trigger clips the wrapped icon vertically without clip-path", () => {
   assert.doesNotMatch(promptBarStyles, /clip-path:/)
   assert.match(containerBlocks("110px"), /\.phone-model-trigger:has\(> \.phone-model-details\) \{[^}]*overflow-x: visible; overflow-y: clip;/)
+})
+
+test("row 2997: prompt bar recipient has no fixed max-width cap and exposes full name via overflow tooltip when shortened", async () => {
+  const rules = promptBarStyles.split("\n")
+  const recipientBase = rules.find(rule => /^\.terminal-os \.prompt-bar \.prompt-recipient \{/.test(rule))
+  assert.ok(recipientBase, "base .prompt-recipient rule exists")
+  assert.doesNotMatch(recipientBase, /max-width:(?!\s*(?:100%|none))/, ".prompt-recipient must not cap Assistant names at a fixed max-width such as 7em")
+  const settingsSlot = rules.find(rule => /^\.terminal-os \.prompt-bar \.prompt-controls-settings > \.prompt-settings \{/.test(rule))
+  assert.ok(settingsSlot, "base .prompt-controls-settings > .prompt-settings rule exists")
+  assert.match(settingsSlot, /flex: 1 1000 auto/, "settings shares space cleanly and yields ahead of an uncapped recipient")
+
+  const { readFileSync } = await import("node:fs")
+  const promptBarSrc = readFileSync(new URL("../../src/terminal-os/prompt-bar.tsx", import.meta.url), "utf8")
+  assert.match(promptBarSrc, /className="prompt-recipient"[^>]*data-tooltip=\{`Talking to \$\{matchedAssistantName\}`\}[^>]*data-tooltip-overflow/, "shortened recipient exposes full Assistant name on hover/focus")
 })

@@ -182,20 +182,7 @@ pub fn submit_codex_prompt(
     // Turn-specific origins, grants and selected instructions still go every time.
     state.delivered_hidden_base = hidden_base.map(str::to_string);
     remember_running_turn_context(state, envelope);
-    // The private directory the attachments were materialized in (o#2053 keeps it 0700).
-    let attachment_root = run
-        .agent_instance_id()
-        .map(|agent_id| {
-            crate::boundary_helpers::prompt_attachment_materialization::ensure_inline_prompt_attachment_root(
-                run.session_id(),
-                agent_id,
-            )
-        })
-        .transpose()
-        .map_err(|error| DaemonError::LocalTransport {
-            operation: "codex prompt attachments",
-            message: error.to_string(),
-        })?;
+    let attachment_root = crate::provider::prompt_attachments::agent_attachment_root_for_run(run);
     let mut input = codex_input(
         &envelope.visible_user_prompt,
         &envelope.attachments,
@@ -710,38 +697,41 @@ mod prompt_tests {
         );
     }
 
-    // Row 990: a text file attached to a prompt reaches Codex as text, not
-    // only as the name of a file it then has to open itself.
+    // Row 990: a text file up to 64 KB attached to a prompt reaches Codex as text,
+    // while a file over 64 KB stays a place reference only.
     #[test]
-    fn codex_turn_carries_the_text_of_an_attached_text_file() {
+    fn codex_turn_inlines_small_attached_text_file_and_keeps_over_64kb_as_place_only() {
         use base64::Engine as _;
+        let _env = crate::env_lock::lock();
+        let home = crate::test_support::TestTempDir::new("codex-turn-home");
+        std::env::set_var("CHARIOX_HOME", home.path());
         let session_id = format!(
             "session-text-attachment-{}-{}",
             std::process::id(),
             crate::session::unix_epoch_ms()
         );
+        let large_body = format!("OVER_64KB_SENTINEL\n{}", "X".repeat(64 * 1024));
         let attachments = crate::boundary_helpers::prompt_attachment_materialization::materialize_inline_prompt_attachments(
             &session_id,
             "agent-text-attachment",
-            vec![PromptAttachment::new(
-                "data:text/plain;base64,",
-                "text/plain",
-                Some("token.txt".to_string()),
-            )
-            .with_contents_base64(
-                base64::engine::general_purpose::STANDARD.encode("token: ATTACH_TXT_990\n"),
-            )],
+            vec![
+                PromptAttachment::new(
+                    "data:text/plain;base64,",
+                    "text/plain",
+                    Some("token.txt".to_string()),
+                )
+                .with_contents_base64(
+                    base64::engine::general_purpose::STANDARD.encode("token: ATTACH_TXT_990\n"),
+                ),
+                PromptAttachment::new(
+                    "data:text/plain;base64,",
+                    "text/plain",
+                    Some("large.txt".to_string()),
+                )
+                .with_contents_base64(base64::engine::general_purpose::STANDARD.encode(&large_body)),
+            ],
         )
-        .expect("prompt admission materializes the inline attachment");
-        let _cleanup = crate::test_support::TestTempPath::in_shared_directory(
-            crate::boundary_helpers::prompt_attachment_materialization::inline_prompt_attachment_root(
-                &session_id,
-                "agent-text-attachment",
-            )
-            .parent()
-            .expect("attachment root should have a session parent")
-            .to_path_buf(),
-        );
+        .expect("prompt admission materializes the inline attachments");
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture");
         let address = listener.local_addr().expect("fixture address");
         let server = thread::spawn(move || {
@@ -807,9 +797,11 @@ mod prompt_tests {
         assert_eq!(texts[0], "What is the token in token.txt?");
         assert!(
             texts.iter().any(|text| text
-                .starts_with("Attachment: token.txt (text/plain) at file://")
-                && text.ends_with("\n\ntoken: ATTACH_TXT_990\n")),
-            "Codex must receive the attached file's text: {texts:?}"
+                .starts_with("Attachment: token.txt (text/plain, 22 bytes) at /")
+                && text.contains("token: ATTACH_TXT_990")
+                && text.contains("Attachment: large.txt (text/plain,")
+                && !text.contains("OVER_64KB_SENTINEL")),
+            "Codex must inline <= 64 KB text and keep > 64 KB as place reference only: {texts:?}"
         );
     }
 

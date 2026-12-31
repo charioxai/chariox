@@ -3,10 +3,12 @@
 // Keeps the Room's sub-agent trees in step with the kernel while a window shows the Room (see sub-agent-feed.ts).
 import { useEffect, useRef, useState } from "react"
 
-import type { KernelId, Navigator, RoomState } from "@chariox/terminal-domain"
+import type { KernelId, Navigator, RoomState, RoomTranscript } from "@chariox/terminal-domain"
 
-import { openSubAgentFeed, type SubAgentFeed } from "./sub-agent-feed.js"
-import { toolsOf } from "./use-room-audit.js"
+import { openSubAgentFeed, type SubAgentFeed } from "./data/sub-agent-feed.js"
+
+/** What in a turn can have called a tool: every blob that is not the agent's own text. */
+const toolsOf = (transcript: RoomTranscript | undefined): number => (transcript?.turns.at(-1)?.blobs ?? []).filter(blob => blob.kind !== "provider_output").length
 
 export function useSubAgentFeed(navigator: Navigator, kernelId: KernelId, roomId: string, state: Pick<RoomState, "phase" | "agents" | "transcripts">, live: boolean): void {
   const feed = useRef<SubAgentFeed | null>(null)

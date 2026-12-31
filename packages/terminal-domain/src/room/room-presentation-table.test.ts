@@ -14,6 +14,7 @@
 // checks Safe; then everything settles and it checks Live. A held reply carries the history as the kernel held it when asked.
 import assert from "node:assert/strict"
 import test from "node:test"
+import { recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import type { KernelEventRecord } from "../platform/kernel-link.js"
 import { FakeLink, kernelId } from "../navigator/test-support.js"
 import { startRoomSession } from "./room-session.js"
@@ -36,7 +37,7 @@ function kernelModel(unread: boolean) {
   let gate = false
   const waiting: (() => void)[] = []
   const outline = () => ({ SessionHistoryOutline: { agents: Object.entries(turns).map(([agent, ids]) => ({ agent_id: agent, turns: ids.map((id, index) => turn(id, (index + 1) * 10)), next_cursor: null })) } })
-  const roomState = () => ({ SessionState: { session: { id: "r1", agents: [{ id: "a1", alias: "Reader" }, { id: "a2", alias: "Other" }] }, agent_activity: { a1: { unread_idle_output: unread }, a2: { status: "working" } } } })
+  const roomState = () => recordedSessionStateReply({ session: { id: "r1", agents: [{ id: "a1", alias: "Reader" }, { id: "a2", alias: "Other" }] }, agent_activity: { a1: { unread_idle_output: unread }, a2: { status: "working" } } })
   link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: roomState(), history: outline() } }
     : "GetSessionState" in request ? roomState()
     : "GetSessionHistoryOutline" in request ? (gate ? (answer => new Promise(resolve => { waiting.push(() => resolve(answer)) }))(outline()) : outline())

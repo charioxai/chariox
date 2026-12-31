@@ -226,6 +226,29 @@ async fn create_api_refuses_a_machine_without_a_slice_service_before_writing_sta
     );
     assert!(runtime.list_slices().is_empty());
     assert!(app.lock().await.slices().list().is_empty());
+
+    // Row 2977: ListSlices on a machine with no slice service also surfaces slice_service_missing
+    // so New Room and Settings -> Slices do not offer slices that cannot run there.
+    let list_error = execute_slice_request(
+        &runtime,
+        &config_projection,
+        None,
+        &crate::runtime::command::KernelCaller::default(),
+        None,
+        crate::local::LocalDaemonRequest::ListSlices(crate::local::ListSlicesRequest),
+    )
+    .await
+    .expect_err(
+        "a machine without a slice service must report slice_service_missing on ListSlices",
+    );
+    let refusal = crate::transport::kernel_protocol::map_kernel_error(&list_error);
+    assert_eq!(refusal.code, "slice_service_missing", "{refusal:?}");
+    assert!(
+        refusal
+            .message
+            .contains("This machine cannot run slices: its Chariox release has no slice service."),
+        "{refusal:?}"
+    );
 }
 
 #[cfg(unix)]

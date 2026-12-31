@@ -704,7 +704,9 @@ fn creates_lists_resolves_and_disables_workflow_publications() {
             "gateway exited immediately",
         )
         .expect("publication runtime error should update");
-    assert_eq!(failed.status(), Some("error"));
+    assert_eq!(failed.status(), Some("stopped"));
+    assert_eq!(failed.open_url(), None);
+    assert_eq!(failed.viewer_url(), None);
     assert_eq!(
         failed.runtime_last_error(),
         Some("gateway exited immediately")

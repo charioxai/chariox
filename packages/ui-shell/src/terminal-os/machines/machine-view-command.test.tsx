@@ -9,7 +9,7 @@ import { createDataStore, type KernelsState, type Navigator } from "@chariox/ter
 import { DataProvider } from "../data/data-context.js"
 import { MachineTree } from "./machine-tree.js"
 import type { MachineRow } from "./machine-rows.js"
-import type { MachineNode } from "./process-tree.js"
+import { machineTree, TreeOrder, type MachineNode } from "./process-tree.js"
 import { runMachinesTabCommand, sendMachineCommand, useMachineCommands, type MachineCommand, type MachinesTab } from "./machine-commands.js"
 
 const node = (id: string, kind: MachineNode["kind"], label: string, children: readonly MachineNode[] = []): MachineNode =>
@@ -30,11 +30,23 @@ function LateTable() {
   useEffect(() => { const timer = setTimeout(() => setThere(true), 120); return () => clearTimeout(timer) }, [])
   return there ? <Table/> : null
 }
-/** A window with two tabs, whose table is there only on the Machines tab; `asks` keeps the tab as Rent's question does. */
-function Window({ asks = false, phone = false, late = false }: { readonly asks?: boolean; readonly phone?: boolean; readonly late?: boolean }) {
+/** A window with configurable tabs, whose table is there only on the Machines tab; `asks` keeps the tab as a confirmation dialog does. */
+function Window({ asks = false, phone = false, late = false, tabs = ["machines", "images"], tabLabels, initialTab = "images" }: {
+  readonly asks?: boolean
+  readonly phone?: boolean
+  readonly late?: boolean
+  readonly tabs?: readonly MachinesTab[]
+  readonly tabLabels?: Readonly<Record<string, string>>
+  readonly initialTab?: MachinesTab
+}) {
   const root = useRef<HTMLDivElement>(null)
-  const [tab, setTab] = useState<MachinesTab>("images")
-  useMachineCommands(root, envelope => runMachinesTabCommand(envelope, root.current!.ownerDocument, { tabs: ["machines", "images"], shown: () => root.current!.dataset.tab as MachinesTab, select: next => { if (!asks) setTab(next) } }))
+  const [tab, setTab] = useState<MachinesTab>(initialTab)
+  useMachineCommands(root, envelope => runMachinesTabCommand(envelope, root.current!.ownerDocument, {
+    tabs,
+    ...(tabLabels ? { tabLabels } : {}),
+    shown: () => root.current!.dataset.tab as MachinesTab,
+    select: next => { if (!asks) setTab(next) },
+  }))
   return <div ref={root} data-tab={tab}>{late ? tab === "machines" && <LateTable/> : (phone || tab === "machines") && <Table hidden={tab !== "machines"}/>}</div>
 }
 
@@ -179,17 +191,20 @@ test("a table that comes later than its tab still gets the command, and only onc
   assert.ok(machines.shown().includes("k-studio"), "a second toggle would have closed the row again")
 })
 
-test("on a phone a row opens as its own page, and the Images tab closes it", async t => {
+test("on a phone a row opens as its own page, and switching to Images or a host tab closes it", async t => {
   const media = window.matchMedia
   Object.assign(window, { matchMedia: () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} }) })
   t.after(() => { Object.assign(window, { matchMedia: media }) })
-  const phone = await show(t, <Window phone/>)
+  const phone = await show(t, <Window phone tabs={["machines", "images", "rent"]}/>)
   const pages = () => [...document.querySelectorAll(".phone-machine-detail")].map(page => page.querySelector("strong")?.textContent)
   assert.deepEqual(await phone.view({ tab: "machines", expand: "Deploy" }, () => pages().length === 3, "Deploy detail pages opened"), { ok: true, detail: { tab: "machines", expand: "Deploy" } })
   assert.deepEqual(pages(), ["Studio", "Studio", "Deploy"])
   await phone.view({ collapse: "Deploy" }, () => pages().length === 2, "Deploy detail page collapsed")
   assert.deepEqual(pages(), ["Studio", "Studio"])
   await phone.view({ tab: "images" }, () => pages().length === 0, "Images tab closed detail pages")
+  assert.deepEqual(pages(), [])
+  await phone.view({ tab: "machines", expand: "Deploy" }, () => pages().length === 3, "Deploy detail pages reopened")
+  await phone.view({ tab: "rent" }, () => pages().length === 0, "host tab closed detail pages")
   assert.deepEqual(pages(), [])
 })
 
@@ -198,4 +213,156 @@ test("a tab that waits for a question says so, and no window at all is not appli
   assert.equal(code(await machines.view({ tab: "machines" })), "tab_not_shown")
   await machines.close()
   assert.equal(code(await machines.view({ tab: "machines" })), "not_applicable")
+})
+
+test("a host-contributed tab (such as rent) opens, refuses table-only actions, and switches back", async t => {
+  const machines = await show(t, <Window tabs={["machines", "images", "rent"]} tabLabels={{ rent: "Rent a machine" }} initialTab="machines"/>)
+  assert.deepEqual(
+    await machines.view({ tab: "rent" }, () => machines.host.querySelector("[data-tab='rent']") !== null, "Rent tab shown"),
+    { ok: true, detail: { tab: "rent" } },
+  )
+  const bad = await machines.view({ tab: "rent", expand: "Studio" })
+  assert.ok(!bad.ok && bad.code === "invalid_input" && /Rent a machine/.test(bad.message), "table-only actions refuse non-Machines tabs with their label")
+  assert.deepEqual(
+    await machines.view({ tab: "images" }, () => machines.host.querySelector("[data-tab='images']") !== null, "Images tab shown"),
+    { ok: true, detail: { tab: "images" } },
+  )
+})
+
+test("a plain Machines window without host-contributed tabs refuses rent in clear words", async t => {
+  const machines = await show(t, <Window tabs={["machines"]} initialTab="machines"/>)
+  const refused = await machines.view({ tab: "rent" })
+  assert.ok(!refused.ok && refused.code === "tab_unavailable", "plain OSS window refuses rent as tab_unavailable")
+  assert.match(refused.message, /no rent tab/i)
+  assert.match(refused.message, /available: machines/i)
+  assert.equal(machines.host.querySelector("[data-tab]")?.getAttribute("data-tab"), "machines")
+})
+
+test("row 2970: phone computer detail sheet shows each instance's short kernel id", async t => {
+  const media = window.matchMedia
+  Object.assign(window, { matchMedia: () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} }) })
+  t.after(() => { Object.assign(window, { matchMedia: media }) })
+
+  const outline = [
+    {
+      id: "kernel-55667788",
+      name: "round-m3 (7788)",
+      machineId: "m-one",
+      machineName: "round-m3",
+      lastSeenAt: Date.now(),
+      heartbeatAt: Date.now(),
+      connectivity: { state: "connected", protocol: 1100 },
+      connectivityLabel: "Connected",
+      machinePresence: "online",
+      availability: { machineUp: true, shown: true, listed: true },
+      roomList: { state: "ready" },
+      unreadAgentCount: 0,
+      projects: [],
+    },
+    {
+      id: "kernel-11223344",
+      name: "round-m3 (3344)",
+      machineId: "m-one",
+      machineName: "round-m3",
+      lastSeenAt: Date.now(),
+      heartbeatAt: Date.now(),
+      connectivity: { state: "connected", protocol: 1100 },
+      connectivityLabel: "Connected",
+      machinePresence: "online",
+      availability: { machineUp: true, shown: true, listed: true },
+      roomList: { state: "ready" },
+      unreadAgentCount: 0,
+      projects: [],
+    },
+  ] as unknown as Parameters<typeof machineTree>[0]
+  const kernels = {
+    order: ["kernel-55667788", "kernel-11223344"],
+    byId: {
+      "kernel-55667788": { id: "kernel-55667788", machineId: "m-one" },
+      "kernel-11223344": { id: "kernel-11223344", machineId: "m-one" },
+    },
+  } as unknown as KernelsState
+  const nodes = machineTree(outline, kernels, {}, new Map(), {}, new TreeOrder())
+  const rows: MachineRow[] = nodes.map(item => ({ id: item.id, name: item.label, node: item, actions: [] }))
+
+  const view = await show(t, <MachineTree rows={rows} machines={nodes} offline={[]} kernels={kernels}
+    navigator={{} as Navigator} busy={new Set()} onAction={() => {}} onRemove={() => {}} onRemoveKernel={() => {}} notify={() => {}} />)
+
+  const open = view.host.querySelector<HTMLButtonElement>("[data-phone-machine-open]")
+  assert.ok(open, "computer row button must render on phone")
+  await act(async () => { open.click() })
+  const sheet = document.querySelector(".phone-machine-detail")
+  assert.ok(sheet, "phone computer detail sheet must open")
+  const childRows = [...sheet.querySelectorAll("button.nav-row")].map(button => ({
+    label: button.querySelector("span")?.textContent ?? button.textContent ?? "",
+    detail: button.querySelector("small")?.textContent ?? "",
+  }))
+  assert.deepEqual(childRows, [
+    { label: "round-m3 (7788)", detail: "55667788" },
+    { label: "round-m3 (3344)", detail: "11223344" },
+  ])
+})
+
+test("row 2346: single-kernel machine row in Machines uses its disambiguated display name when colliding with another computer's renamed kernel", () => {
+  const outline = [
+    {
+      id: "kernel-aaaa1111",
+      name: "Cloud 10 (1111)",
+      machineId: "m-boat",
+      machineName: "Cloud 10",
+      lastSeenAt: Date.now(),
+      heartbeatAt: Date.now(),
+      connectivity: { state: "connected", protocol: 1100 },
+      connectivityLabel: "Connected",
+      machinePresence: "online",
+      availability: { machineUp: true, shown: true, listed: true },
+      roomList: { state: "ready" },
+      unreadAgentCount: 0,
+      projects: [],
+    },
+    {
+      id: "kernel-bbbb2222",
+      name: "workbox",
+      machineId: "m-workbox",
+      machineName: "workbox",
+      lastSeenAt: Date.now(),
+      heartbeatAt: Date.now(),
+      connectivity: { state: "connected", protocol: 1100 },
+      connectivityLabel: "Connected",
+      machinePresence: "online",
+      availability: { machineUp: true, shown: true, listed: true },
+      roomList: { state: "ready" },
+      unreadAgentCount: 0,
+      projects: [],
+    },
+    {
+      id: "kernel-cccc3333",
+      name: "Cloud 10 (3333)",
+      machineId: "m-workbox",
+      machineName: "workbox",
+      lastSeenAt: Date.now(),
+      heartbeatAt: Date.now(),
+      connectivity: { state: "connected", protocol: 1100 },
+      connectivityLabel: "Connected",
+      machinePresence: "online",
+      availability: { machineUp: true, shown: true, listed: true },
+      roomList: { state: "ready" },
+      unreadAgentCount: 0,
+      projects: [],
+    },
+  ] as unknown as Parameters<typeof machineTree>[0]
+  const kernels = {
+    order: ["kernel-aaaa1111", "kernel-bbbb2222", "kernel-cccc3333"],
+    byId: {
+      "kernel-aaaa1111": { id: "kernel-aaaa1111", machineId: "m-boat" },
+      "kernel-bbbb2222": { id: "kernel-bbbb2222", machineId: "m-workbox" },
+      "kernel-cccc3333": { id: "kernel-cccc3333", machineId: "m-workbox" },
+    },
+  } as unknown as KernelsState
+  const nodes = machineTree(outline, kernels, {}, new Map(), {}, new TreeOrder())
+  const boat = nodes.find(item => item.children.some(child => child.kernelId === "kernel-aaaa1111"))
+  const workbox = nodes.find(item => item.children.some(child => child.kernelId === "kernel-cccc3333"))
+  assert.equal(boat?.label, "Cloud 10 (1111)")
+  assert.equal(workbox?.label, "workbox")
+  assert.deepEqual(workbox?.children.map(child => child.label), ["workbox", "Cloud 10 (3333)"])
 })

@@ -3,11 +3,9 @@
 // Kernel RPC helpers for Room UI actions (remote job policy, agent extensions).
 // Kept in its own module so the lazy UI-surface chunk deep-imports it without adding bytes to the initial bundle
 // and without letting views call navigator.requestKernel directly.
+import { grantAgentExtensionRequest, revokeAgentExtensionRequest, type ExtensionKind } from "@chariox/kernel-transport/extension-requests"
 import {
-  grantAgentExtensionRequest,
   readRemoteJobPolicy,
-  revokeAgentExtensionRequest,
-  type ExtensionKind,
   type KernelId,
   type Navigator,
   type OffloadPolicy,

@@ -15,6 +15,7 @@ import { reportUiError } from "./ui-error.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
+import "./press-styles.js"
 
 /** Beside its trigger when there is room, else on the other side; on the shell itself because a pane clips what overflows it. */
 const OptionsMenuFrame = memo(function OptionsMenuFrame({ name, trigger, onClose, onPointerEnter, children }: { readonly name: string; readonly trigger: HTMLElement; readonly onClose: () => void; readonly onPointerEnter?: () => void; readonly children: ReactNode }) {
