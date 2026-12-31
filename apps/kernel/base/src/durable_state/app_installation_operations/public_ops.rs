@@ -936,6 +936,8 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
                 params![if accepted {"approval"} else {"cancelled"},!accepted,now()?,challenge.owner,challenge.request_id]))?;
             if accepted {
                 mark_owners_yes(&tx, &challenge.owner, &challenge.request_id, None)?;
+            } else {
+                take_back_owners_yes(&tx, &challenge.owner, &current)?;
             }
             let result = load(&tx, &challenge.owner, &challenge.request_id)?
                 .ok_or(InstallOperationError::Storage)?;
@@ -997,6 +999,17 @@ fn mark_owners_yes(
         sql(tx.execute("UPDATE app_installation_operations SET review_json=json_set(review_json,'$.newRights',json(?1)) WHERE owner_id=?2 AND request_id=?3 AND review_json IS NOT NULL",params![lines,owner,request_id]))?;
     }
     sql(tx.execute("UPDATE app_installation_operations SET review_json=json_set(review_json,'$.ownerSaidYes',1) WHERE owner_id=?1 AND request_id=?2 AND review_json IS NOT NULL",params![owner,request_id]))?;
+    Ok(())
+}
+
+/// The owner stopped this update or answered "Not now": what they said to an earlier try of the same package is taken
+/// back with it.
+pub fn take_back_owners_yes(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &str,
+    current: &InstallOperation,
+) -> Result<()> {
+    sql(tx.execute("UPDATE app_installation_operations SET review_json=json_remove(review_json,'$.ownerSaidYes') WHERE owner_id=?1 AND installation_id=?2 AND package_digest=?3 AND phase<>'committed' AND review_json IS NOT NULL",params![owner,current.token.installation_id,current.package_digest]))?;
     Ok(())
 }
 

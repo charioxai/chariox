@@ -37,10 +37,16 @@ pub fn apply(connection: &mut Connection, command: Command) -> Result<Reply> {
             if current.phase == InstallPhase::Committed {
                 return Err(InstallOperationError::Conflict);
             }
+            // The owner stopped this update: no try of it goes on with a yes they gave before.
+            if as_asked {
+                super::public_ops::take_back_owners_yes(&tx, &owner, &current)?;
+            }
             if matches!(
                 current.phase,
                 InstallPhase::Cancelled | InstallPhase::Failed
             ) {
+                limit(&budget)?;
+                tx.commit().map_err(commit_failed)?;
                 return Ok(Reply::Operation(current));
             }
             let time = now()?;
@@ -51,9 +57,7 @@ pub fn apply(connection: &mut Connection, command: Command) -> Result<Reply> {
                     .abort_in(&tx, &owner, "app_install_cancelled", time as u64)
                     .map_err(|_| InstallOperationError::Conflict)?;
             }
-            sql(tx.execute("UPDATE app_installation_operations SET phase='cancelled',failure='app_install_cancelled',interaction_id=NULL,cleanup_pending=1,updated_ms=?1,
-                review_json=CASE WHEN ?4 THEN json_remove(review_json,'$.ownerSaidYes') ELSE review_json END
-                WHERE owner_id=?2 AND request_id=?3",params![time,owner,request_id,as_asked]))?;
+            sql(tx.execute("UPDATE app_installation_operations SET phase='cancelled',failure='app_install_cancelled',interaction_id=NULL,cleanup_pending=1,updated_ms=?1 WHERE owner_id=?2 AND request_id=?3",params![time,owner,request_id]))?;
             let result = load(&tx, &owner, &request_id)?.ok_or(InstallOperationError::Storage)?;
             limit(&budget)?;
             tx.commit().map_err(commit_failed)?;

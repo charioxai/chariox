@@ -1399,7 +1399,8 @@ fn unanswered_update_questions_do_not_block_an_install_and_are_limited_themselve
 }
 
 /// The owner's yes stays with exactly the package and the new rights it was given to while its
-/// installation fails, and goes when somebody stops that update or the owner said "Not now".
+/// installation fails, and goes when somebody stops that update or the owner said "Not now". Stopping a later try,
+/// also one that has just failed, takes back the yes it went on with.
 #[test]
 fn a_yes_is_kept_after_a_failed_installation_and_only_then() {
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1408,12 +1409,16 @@ fn a_yes_is_kept_after_a_failed_installation_and_only_then() {
         TheKernelGivesUp,
         IsStopped,
         IsDeclined,
+        FailsAndTheNextTryIsStopped,
+        FailsAndTheNextTryIsStoppedTooLate,
     }
     for (end, asked_again) in [
         (End::Fails, false),
         (End::TheKernelGivesUp, false),
         (End::IsStopped, true),
         (End::IsDeclined, true),
+        (End::FailsAndTheNextTryIsStopped, true),
+        (End::FailsAndTheNextTryIsStoppedTooLate, true),
     ] {
         let f = Fixture::new();
         let begin = |request: &str| {
@@ -1456,6 +1461,21 @@ fn a_yes_is_kept_after_a_failed_installation_and_only_then() {
                     .unwrap();
             }
             End::IsDeclined => {}
+            End::FailsAndTheNextTryIsStopped | End::FailsAndTheNextTryIsStoppedTooLate => {
+                let fail = |request: &str| {
+                    f.store
+                        .fail_app_install("alice", request, "app_start_failed", budget())
+                        .unwrap();
+                };
+                fail("first");
+                assert!(matches!(begin("retry"), InstallReviewDisposition::Approved));
+                if end == End::FailsAndTheNextTryIsStoppedTooLate {
+                    fail("retry");
+                }
+                f.store
+                    .cancel_app_install_as_asked("alice", "retry", budget())
+                    .unwrap();
+            }
         }
         let again = begin("second");
         assert_eq!(
