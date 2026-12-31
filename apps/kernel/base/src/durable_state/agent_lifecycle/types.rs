@@ -672,6 +672,15 @@ pub enum Operation {
     },
     LeasedProcess(super::LeasedProcessMutation),
     WorkerStop(super::WorkerStopMutation),
+    RecordHandedOverScheduleTrigger {
+        room: String,
+        agent: String,
+        trigger_id: String,
+    },
+    TakeHandedOverScheduleTriggers {
+        room: String,
+        agent: String,
+    },
     CreateLeasedWake {
         task: String,
         prompt: String,
@@ -1468,6 +1477,8 @@ pub enum Outcome {
         unsettled: Vec<u64>,
         other_work: Vec<u64>,
     },
+    /// The trigger ids removed when owner Stop clears handed-over repeating schedules.
+    HandedOverScheduleTriggers(Vec<String>),
     Saved,
 }
 pub const REQUEST_GATE_WAITING: u8 = 0;

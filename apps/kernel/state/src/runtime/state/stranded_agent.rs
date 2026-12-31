@@ -183,6 +183,165 @@ impl KernelRuntimeOwnedState {
         }
     }
 
+    /// Arms any provider-native Antigravity schedule timers or repeating cron schedules recorded
+    /// for `run` when a schedule-only pause settled or restarted the child for an unclaimed urgent
+    /// steer. When `yield_if_not_yielded` is true (turn settlement), one-shot timers also put the
+    /// task into `Waiting`; mid-turn handovers arm them without ending the resumed turn.
+    pub fn arm_handed_over_antigravity_timers(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &str,
+        run: &str,
+        yield_if_not_yielded: bool,
+    ) -> Result<bool, DaemonError> {
+        let handed_over = crate::provider::antigravity_runtime::take_handed_over_timers(run);
+        if handed_over.is_empty() {
+            return Ok(false);
+        }
+        let store = &self.durable_state_store;
+        let Some(task) = store.agent_turn_task(room, agent, prompt)? else {
+            return Ok(false);
+        };
+        if task.state != ExecutionState::Working {
+            return Ok(false);
+        }
+        let now = crate::session::unix_epoch_ms();
+        let mut armed_regs = Vec::new();
+        let mut armed_triggers = Vec::new();
+        let mut max_due_ms = now.saturating_add(1_000);
+        let mut first_label = None;
+        let owner_user_id = self
+            .session_store
+            .get_session(room)
+            .map(|session| session.owner_user_id().to_string())
+            .unwrap_or_else(|_| task.owner_user_id.clone());
+        for timer in handed_over {
+            match timer.spec {
+                crate::provider::antigravity_runtime::AntigravityScheduleSpec::OneShot {
+                    due_at_ms,
+                } => {
+                    let due_ms = due_at_ms.max(now.saturating_add(1_000));
+                    max_due_ms = max_due_ms.max(due_ms);
+                    if first_label.is_none() {
+                        first_label = Some(timer.label.clone());
+                    }
+                    let mut wake = kernel_wake(&task, "timer", timer.label.clone(), now);
+                    wake.state = "scheduled".into();
+                    wake.next_due_ms = Some(due_ms);
+                    wake.detail = serde_json::json!({
+                        "kernel_origin": "provider_schedule",
+                        "prompt": timer.prompt,
+                    });
+                    let registration_id = wake.registration_id.clone();
+                    match self.arm_wake_source(&task, &wake) {
+                        Ok(()) => armed_regs.push(registration_id),
+                        Err(error) => tracing::warn!(
+                            %error,
+                            room_id=%room,
+                            agent_id=%agent,
+                            prompt_id=%prompt,
+                            label=%timer.label,
+                            "row 3051: handed-over Antigravity one-shot schedule timer could not be armed"
+                        ),
+                    }
+                }
+                crate::provider::antigravity_runtime::AntigravityScheduleSpec::Cron {
+                    expression,
+                    timezone,
+                    max_iterations,
+                    is_daemon,
+                } => {
+                    let (repeat, max_runs) = match max_iterations {
+                        Some(1) => (crate::session::AgentTriggerRepeat::Once, None),
+                        other => (crate::session::AgentTriggerRepeat::Every, other),
+                    };
+                    let schedule = crate::session::AgentSchedule {
+                        trigger: crate::session::WorkflowScheduleTrigger::cron(
+                            expression, timezone,
+                        ),
+                        repeat,
+                        overlap_policy: crate::session::WorkflowScheduleOverlapPolicy::Skip,
+                        max_runs,
+                    };
+                    let created = self.session_store.write().create_agent_schedule_trigger(
+                        room,
+                        agent,
+                        &owner_user_id,
+                        schedule,
+                        crate::session::AgentTriggerBusyPolicy::Queue,
+                        (!timer.prompt.is_empty()).then_some(timer.prompt),
+                    );
+                    match created {
+                        Ok(trigger) => {
+                            if !is_daemon {
+                                if let Err(error) = store.record_handed_over_schedule_trigger(
+                                    room,
+                                    agent,
+                                    trigger.id(),
+                                ) {
+                                    tracing::warn!(
+                                        %error,
+                                        room_id=%room,
+                                        agent_id=%agent,
+                                        trigger_id=%trigger.id(),
+                                        "row 3051: could not record Stop link for handed-over schedule trigger"
+                                    );
+                                }
+                            }
+                            armed_triggers.push(trigger.id().to_string());
+                        }
+                        Err(error) => tracing::warn!(
+                            %error,
+                            room_id=%room,
+                            agent_id=%agent,
+                            prompt_id=%prompt,
+                            label=%timer.label,
+                            "row 3051: handed-over Antigravity repeating schedule could not be created"
+                        ),
+                    }
+                }
+            }
+        }
+        if !armed_triggers.is_empty() {
+            if let Err(error) = self.persist_agent_trigger_session(room, "agent_trigger_created") {
+                tracing::warn!(
+                    %error,
+                    room_id=%room,
+                    agent_id=%agent,
+                    "row 3051: handed-over repeating schedule triggers could not be persisted"
+                );
+            }
+        }
+        crate::logging::info_with_fields(
+            "daemon.provider.antigravity",
+            "armed durable kernel timers and schedule triggers handed over from Antigravity schedule pause",
+            serde_json::json!({
+                "room_id": room,
+                "agent_id": agent,
+                "prompt_id": prompt,
+                "provider_run_id": run,
+                "armed_timers": armed_regs.len(),
+                "armed_schedule_triggers": armed_triggers.len(),
+                "already_yielded": task.wait.is_some(),
+                "yield_if_not_yielded": yield_if_not_yielded,
+            }),
+        );
+        if yield_if_not_yielded && task.wait.is_none() && !armed_regs.is_empty() {
+            let reason = first_label.unwrap_or_else(|| "scheduled timer".to_string());
+            let _ = store.agent_lifecycle(Operation::Yield {
+                task: task.task_id.clone(),
+                prompt: task.prompt_id.clone(),
+                registrations: armed_regs,
+                cursor: 0,
+                deadline: Some(max_due_ms.saturating_add(60_000)),
+                reason,
+                now,
+            })?;
+        }
+        Ok(true)
+    }
+
     fn try_arm_wakes_at_turn_end(
         &self,
         room: &str,
@@ -197,6 +356,14 @@ impl KernelRuntimeOwnedState {
         };
         let phrase = stated_wait(answer);
         if task.state != ExecutionState::Working {
+            crate::provider::antigravity_runtime::clear_handed_over_timers(run);
+            return Ok(());
+        }
+        // Row 3051: when an Antigravity turn parked only on provider-native `schedule` timer(s),
+        // hand one-shot timers to Chariox's durable wake scheduler and repeating cron schedules to
+        // the agent's own schedule triggers (`AgentSchedule`), silently (log only; no notice or
+        // card for the person).
+        if self.arm_handed_over_antigravity_timers(room, agent, prompt, run, true)? {
             return Ok(());
         }
         // A yield is the agent's own choice of what to wait for: the kernel adds nothing to it.

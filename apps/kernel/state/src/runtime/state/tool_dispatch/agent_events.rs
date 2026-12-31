@@ -386,6 +386,11 @@ impl KernelRuntimeState {
                 else {
                     unreachable!()
                 };
+                if let Some(run) = run {
+                    crate::provider::antigravity_runtime::note_antigravity_yield_requested(
+                        run.id(),
+                    );
+                }
                 let mut result = serde_json::json!({"yield_requested":true,"waiting_commits_at_native_settlement":true,"next_action":"End this turn so the kernel can deliver the wake. You may read and acknowledge an inbox event if you already have one to handle."});
                 let registrations = self
                     .owned

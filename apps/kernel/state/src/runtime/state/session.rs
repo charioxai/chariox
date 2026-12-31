@@ -161,6 +161,12 @@ impl KernelRuntimeOwnedState {
             .filter(|wake| !crate::runtime::pane_feed_stripes::wake_has_active_card(&session, wake))
             .collect();
         session.set_agent_wakes(visible_wakes);
+        let handed_over_schedule_triggers: BTreeSet<String> = self
+            .durable_state_store
+            .handed_over_schedule_triggers_for_room(session_id)?
+            .into_iter()
+            .collect();
+        session.set_handed_over_schedule_trigger_ids(handed_over_schedule_triggers);
         session.set_agent_work_read_orders(tasks_read, messages_read, wakes_read);
         self.project_session_runtime_view(&mut session);
         Ok(session)

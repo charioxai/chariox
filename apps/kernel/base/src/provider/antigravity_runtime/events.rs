@@ -12,13 +12,20 @@ use crate::provider::{
     ProviderNativeInteractionBridge, ProviderPromptChunk, ProviderPromptSignalBatch,
     ProviderResumeState, ProviderRunTokenUsage, RuntimeProviderRun,
 };
-use crate::session::{unix_epoch_ms, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle};
+use crate::session::{
+    unix_epoch_ms, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle, WorkflowScheduleTrigger,
+};
 use crate::terminal::TerminalOutputKind;
 use crate::usage_accounting::{antigravity_usage, Usage as AccountingUsage};
 
 use super::protocol::{current_config_value, send_request, send_response};
-use super::state::{AntigravityRuntimeState, AntigravityToolCallMeta};
+use super::state::{
+    AntigravityRuntimeState, AntigravityScheduleSpec, AntigravityScheduledTimer,
+    AntigravityToolCallMeta,
+};
 use super::steer_hooks::{AntigravitySteerChannel, UnclaimedAntigravitySteer};
+
+const DEFAULT_SCHEDULE_FALLBACK_MS: u64 = 60_000;
 
 pub fn apply_antigravity_message(
     run: &RuntimeProviderRun,
@@ -32,7 +39,9 @@ pub fn apply_antigravity_message(
         if state.active_prompt_request_id.is_some() {
             if let Some(channel) = state.steer_channel.as_ref() {
                 channel.clear_stop_allowed();
-                channel.clear_continuation_paused();
+                if state.continuation_paused_tool_id.is_some() {
+                    channel.clear_continuation_paused();
+                }
             }
             close_continuation_paused_background_tool(state, batch);
         }
@@ -50,9 +59,13 @@ pub fn apply_antigravity_message(
             state.last_turn_usage_used = None;
             if let Some(channel) = state.steer_channel.as_ref() {
                 channel.clear_continuation_paused();
+                channel.clear_turn_pause_markers();
             }
             close_continuation_paused_background_tool(state, batch);
             state.last_background_tool_id = None;
+            state.active_real_background_tools.clear();
+            state.active_schedule_calls.clear();
+            state.yield_requested = false;
             apply_prompt_response(run, state, &message, was_cancelling, batch);
         }
         return Ok(());
@@ -118,7 +131,9 @@ fn apply_session_update(
     {
         if let Some(channel) = state.steer_channel.as_ref() {
             channel.clear_stop_allowed();
-            channel.clear_continuation_paused();
+            if state.continuation_paused_tool_id.is_some() {
+                channel.clear_continuation_paused();
+            }
         }
         close_continuation_paused_background_tool(state, batch);
     }
@@ -274,6 +289,7 @@ fn apply_prompt_response(
                         if let Some(channel) = state.steer_channel.as_ref() {
                             channel.clear_stop_allowed();
                             channel.clear_continuation_paused();
+                            channel.clear_turn_pause_markers();
                         }
                         match send_request(
                             state,
@@ -288,6 +304,9 @@ fn apply_prompt_response(
                                 state.active_tool_ids.clear();
                                 state.last_background_tool_id = None;
                                 state.continuation_paused_tool_id = None;
+                                state.active_real_background_tools.clear();
+                                state.active_schedule_calls.clear();
+                                state.yield_requested = false;
                                 state.turn_emitted_assistant_output = false;
                                 state.turn_segments.reset();
                                 state.last_turn_usage_used = None;
@@ -445,7 +464,9 @@ pub fn report_undelivered_steers(
     }
 }
 
-fn build_unclaimed_steer_prompt_blocks(steers: &[UnclaimedAntigravitySteer]) -> Vec<Value> {
+pub(super) fn build_unclaimed_steer_prompt_blocks(
+    steers: &[UnclaimedAntigravitySteer],
+) -> Vec<Value> {
     let mut parts = Vec::new();
     for steer in steers {
         let mut segment = String::new();
@@ -978,6 +999,7 @@ pub fn reconcile_superseded_active_tools(
     let superseded_ids: Vec<String> = std::mem::take(&mut state.active_tool_ids)
         .into_iter()
         .collect();
+    let mut superseded_schedule_calls = Vec::new();
     for tool_call_id in superseded_ids {
         let Some(meta) = state.tool_calls.get_mut(&tool_call_id) else {
             continue;
@@ -995,7 +1017,18 @@ pub fn reconcile_superseded_active_tools(
         });
         if is_background_capable_tool(&meta.name) {
             payload["background"] = Value::Bool(true);
-            if tool_is_background_candidate(&meta.name, &meta.input, meta.background) {
+            if is_schedule_tool(&meta.name) {
+                superseded_schedule_calls.push((
+                    tool_call_id.clone(),
+                    meta.input.clone(),
+                    meta.started_at_ms,
+                ));
+            } else if tool_is_background_candidate(&meta.name, &meta.input, meta.background) {
+                meta.background = true;
+                state
+                    .active_real_background_tools
+                    .entry(tool_call_id.clone())
+                    .or_insert(None);
                 state.last_background_tool_id = Some(tool_call_id.clone());
             }
         }
@@ -1006,6 +1039,325 @@ pub fn reconcile_superseded_active_tools(
                 bytes,
             });
         }
+    }
+    for (tool_call_id, input, started_at_ms) in superseded_schedule_calls {
+        upsert_schedule_call(state, &tool_call_id, &input, &Value::Null, started_at_ms);
+    }
+    sync_pause_policy(state);
+}
+
+pub(super) fn is_schedule_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "schedule" || lower.ends_with(":schedule")
+}
+
+fn is_manage_task_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "manage_task" || lower.ends_with(":manage_task")
+}
+
+fn is_manage_subagents_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "manage_subagents" || lower.ends_with(":manage_subagents")
+}
+
+fn is_subagent_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "invoke_subagent" || lower.ends_with(":invoke_subagent")
+}
+
+/// Real background tools whose launch RPC returns `completed` immediately while background work
+/// continues without a guaranteed `background` marker on `tool_call_update`. When in doubt, count
+/// them as active real background work so Row 3051 never kills live subagents, workflows, or swarm
+/// workers.
+fn is_always_background_work_tool(name: &str, input: &Value) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == "invoke_subagent"
+        || lower.ends_with(":invoke_subagent")
+        || lower == "run_workflow"
+        || lower.ends_with(":run_workflow")
+    {
+        return true;
+    }
+    if lower == "swarm" || lower.ends_with(":swarm") {
+        return input
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|action| action.eq_ignore_ascii_case("add"));
+    }
+    false
+}
+
+fn is_chariox_yield_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "chariox.events.yield"
+        || lower == "mcp_chariox_chariox_events_yield"
+        || lower.ends_with(":chariox_events_yield")
+        || lower.ends_with(":chariox.events.yield")
+}
+
+fn succeeded_terminal_tool_update(update: &Value) -> bool {
+    update
+        .get("status")
+        .and_then(Value::as_str)
+        .map(|status| status.trim().to_ascii_lowercase())
+        .is_some_and(|status| {
+            matches!(
+                status.as_str(),
+                "completed" | "complete" | "done" | "succeeded" | "success" | "finished"
+            )
+        })
+}
+
+pub fn has_active_real_background_work(state: &AntigravityRuntimeState) -> bool {
+    if !state.active_real_background_tools.is_empty() {
+        return true;
+    }
+    state.active_tool_ids.iter().any(|id| {
+        state.tool_calls.get(id).is_some_and(|meta| {
+            !is_schedule_tool(&meta.name)
+                && tool_is_background_candidate(&meta.name, &meta.input, meta.background)
+        })
+    })
+}
+
+pub fn sync_pause_policy(state: &AntigravityRuntimeState) {
+    let Some(channel) = state.steer_channel.as_ref() else {
+        return;
+    };
+    let has_real_background = has_active_real_background_work(state);
+    let bounce_mode = if has_real_background {
+        None
+    } else if !state.active_schedule_calls.is_empty() {
+        Some("schedule")
+    } else if state.yield_requested || channel.yield_requested() {
+        Some("yield")
+    } else {
+        None
+    };
+    channel.set_pause_policy(has_real_background, bounce_mode);
+}
+
+fn extract_task_id_from_output(output: &Value) -> Option<String> {
+    const KEYS: &[&str] = &[
+        "taskId",
+        "task_id",
+        "TaskId",
+        "conversationId",
+        "conversation_id",
+        "workflowId",
+        "workflow_id",
+        "id",
+    ];
+    if let Some(obj) = output.as_object() {
+        for key in KEYS {
+            if let Some(id) = obj
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                return Some(id.to_string());
+            }
+        }
+    }
+    let text = output
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| extract_content_text(Some(output)))?;
+    if let Ok(parsed) = serde_json::from_str::<Value>(text.trim()) {
+        if let Some(obj) = parsed.as_object() {
+            for key in KEYS {
+                if let Some(id) = obj
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+    for prefix in [
+        "TaskId:",
+        "task_id:",
+        "taskId:",
+        "Task ID:",
+        "task id:",
+        "conversationId:",
+        "conversation_id:",
+    ] {
+        if let Some(rest) = text.split(prefix).nth(1) {
+            if let Some(token) = rest
+                .split(|c: char| c.is_whitespace() || matches!(c, ',' | ')' | ']' | '"' | '\''))
+                .find(|s| !s.is_empty())
+            {
+                return Some(token.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn detect_local_iana_timezone() -> String {
+    let valid_tz = |candidate: &str| {
+        let trimmed = candidate.trim().trim_start_matches(':');
+        (!trimmed.is_empty()
+            && WorkflowScheduleTrigger::cron("0 * * * * *", trimmed)
+                .validate()
+                .is_ok())
+        .then(|| trimmed.to_string())
+    };
+    if let Ok(env_tz) = std::env::var("TZ") {
+        if let Some(tz) = valid_tz(&env_tz) {
+            return tz;
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string("/etc/timezone") {
+        if let Some(tz) = valid_tz(&raw) {
+            return tz;
+        }
+    }
+    if let Ok(link) = std::fs::read_link("/etc/localtime") {
+        let text = link.to_string_lossy();
+        if let Some(after) = text.split("zoneinfo/").nth(1) {
+            if let Some(tz) = valid_tz(after) {
+                return tz;
+            }
+        }
+    }
+    "UTC".to_string()
+}
+
+fn normalize_provider_cron_expression(expr: &str) -> String {
+    let trimmed = expr.trim();
+    if trimmed.split_whitespace().count() == 5 {
+        format!("0 {trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_schedule_timer(
+    tool_call_id: &str,
+    input: &Value,
+    output: &Value,
+    started_at_ms: u64,
+) -> AntigravityScheduledTimer {
+    let raw_prompt = input
+        .get("Prompt")
+        .or_else(|| input.get("prompt"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let prompt = raw_prompt.to_string();
+    let duration_secs = input
+        .get("DurationSeconds")
+        .or_else(|| input.get("duration_seconds"))
+        .and_then(Value::as_u64);
+    let cron_expr = input
+        .get("CronExpression")
+        .or_else(|| input.get("cron_expression"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|expr| !expr.is_empty());
+    let max_iterations = input
+        .get("MaxIterations")
+        .or_else(|| input.get("max_iterations"))
+        .and_then(Value::as_u64);
+    let is_daemon = input
+        .get("IsDaemon")
+        .or_else(|| input.get("is_daemon"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let spec = if let Some(secs) = duration_secs {
+        AntigravityScheduleSpec::OneShot {
+            due_at_ms: started_at_ms.saturating_add(secs.max(1).saturating_mul(1_000)),
+        }
+    } else if let Some(expr) = cron_expr {
+        let normalized = normalize_provider_cron_expression(expr);
+        let timezone = detect_local_iana_timezone();
+        if max_iterations == Some(0) {
+            crate::logging::warn_with_fields(
+                "daemon.provider.antigravity",
+                "Antigravity schedule has MaxIterations=0; falling back to 60s one-shot timer",
+                serde_json::json!({
+                    "tool_call_id": tool_call_id,
+                    "cron_expression": expr,
+                }),
+            );
+            AntigravityScheduleSpec::OneShot {
+                due_at_ms: started_at_ms.saturating_add(DEFAULT_SCHEDULE_FALLBACK_MS),
+            }
+        } else if let Err(error) = WorkflowScheduleTrigger::cron(&normalized, &timezone).validate()
+        {
+            crate::logging::warn_with_fields(
+                "daemon.provider.antigravity",
+                "Antigravity schedule CronExpression failed validation; falling back to 60s one-shot timer",
+                serde_json::json!({
+                    "tool_call_id": tool_call_id,
+                    "cron_expression": expr,
+                    "normalized": normalized,
+                    "timezone": timezone,
+                    "error": error,
+                }),
+            );
+            AntigravityScheduleSpec::OneShot {
+                due_at_ms: started_at_ms.saturating_add(DEFAULT_SCHEDULE_FALLBACK_MS),
+            }
+        } else {
+            AntigravityScheduleSpec::Cron {
+                expression: normalized,
+                timezone,
+                max_iterations,
+                is_daemon,
+            }
+        }
+    } else {
+        AntigravityScheduleSpec::OneShot {
+            due_at_ms: started_at_ms.saturating_add(DEFAULT_SCHEDULE_FALLBACK_MS),
+        }
+    };
+    AntigravityScheduledTimer {
+        tool_call_id: tool_call_id.to_string(),
+        task_id: extract_task_id_from_output(output),
+        prompt,
+        spec,
+        started_at_ms,
+    }
+}
+
+fn upsert_schedule_call(
+    state: &mut AntigravityRuntimeState,
+    tool_call_id: &str,
+    input: &Value,
+    output: &Value,
+    started_at_ms: u64,
+) {
+    let parsed = parse_schedule_timer(tool_call_id, input, output, started_at_ms);
+    if let Some(existing) = state
+        .active_schedule_calls
+        .iter_mut()
+        .find(|entry| entry.tool_call_id == tool_call_id)
+    {
+        if existing.task_id.is_none() && parsed.task_id.is_some() {
+            existing.task_id = parsed.task_id;
+        }
+        if existing.prompt.is_empty() && !parsed.prompt.is_empty() {
+            existing.prompt = parsed.prompt;
+        }
+        if input
+            .get("DurationSeconds")
+            .or_else(|| input.get("duration_seconds"))
+            .or_else(|| input.get("CronExpression"))
+            .or_else(|| input.get("cron_expression"))
+            .is_some()
+        {
+            existing.spec = parsed.spec;
+        }
+    } else {
+        state.active_schedule_calls.push(parsed);
     }
 }
 
@@ -1026,6 +1378,88 @@ fn tool_is_background_candidate(name: &str, input: &Value, marked_background: bo
     true
 }
 
+fn task_status_output_is_terminal(output: &Value) -> bool {
+    if let Some(obj) = output.as_object() {
+        if let Some(status) = obj.get("status").and_then(Value::as_str) {
+            if is_terminal_tool_status(status)
+                || matches!(
+                    status.trim().to_ascii_lowercase().as_str(),
+                    "exited" | "stopped" | "killed" | "not_found"
+                )
+            {
+                return true;
+            }
+        }
+        if obj.get("running").and_then(Value::as_bool) == Some(false)
+            || obj.get("exitCode").is_some()
+            || obj.get("exit_code").is_some()
+        {
+            return true;
+        }
+    }
+    let text = output
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| extract_content_text(Some(output)))
+        .or_else(|| serde_json::to_string(output).ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    text.contains("exited with")
+        || text.contains("status: completed")
+        || text.contains("status: exited")
+        || text.contains("status: failed")
+        || text.contains("status: cancelled")
+        || text.contains("status: canceled")
+        || text.contains("not running")
+        || text.contains("no such task")
+}
+
+fn task_list_output_is_empty(output: &Value) -> bool {
+    if let Some(arr) = output.as_array() {
+        return arr.is_empty();
+    }
+    if let Some(obj) = output.as_object() {
+        if let Some(tasks) = obj.get("tasks").and_then(Value::as_array) {
+            return tasks.is_empty();
+        }
+    }
+    let text = output
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| extract_content_text(Some(output)))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    text == "[]"
+        || text.contains("no running tasks")
+        || text.contains("no active tasks")
+        || text.contains("no background tasks")
+}
+
+fn refresh_last_background_tool_id(state: &mut AntigravityRuntimeState) {
+    if let Some(current) = state.last_background_tool_id.as_deref() {
+        if state.active_real_background_tools.contains_key(current)
+            || state
+                .active_schedule_calls
+                .iter()
+                .any(|entry| entry.tool_call_id == current)
+        {
+            return;
+        }
+    }
+    state.last_background_tool_id = state
+        .active_real_background_tools
+        .keys()
+        .next_back()
+        .cloned()
+        .or_else(|| {
+            state
+                .active_schedule_calls
+                .last()
+                .map(|entry| entry.tool_call_id.clone())
+        });
+}
+
 fn track_last_background_tool(state: &mut AntigravityRuntimeState, update: &Value) {
     let Some(tool_call_id) = update
         .get("toolCallId")
@@ -1035,19 +1469,172 @@ fn track_last_background_tool(state: &mut AntigravityRuntimeState, update: &Valu
     else {
         return;
     };
-    let Some(meta) = state.tool_calls.get(tool_call_id) else {
+    let Some((name, input, background, started_at_ms)) =
+        state.tool_calls.get(tool_call_id).map(|m| {
+            (
+                m.name.clone(),
+                m.input.clone(),
+                m.background,
+                m.started_at_ms,
+            )
+        })
+    else {
         return;
     };
-    if !tool_is_background_candidate(&meta.name, &meta.input, meta.background) {
-        return;
-    }
-    if is_terminal_tool_update(update) && !meta.background {
-        if state.last_background_tool_id.as_deref() == Some(tool_call_id) {
-            state.last_background_tool_id = None;
+    let output = update
+        .get("rawOutput")
+        .or_else(|| update.get("content"))
+        .unwrap_or(&Value::Null);
+
+    if is_manage_task_tool(&name) && succeeded_terminal_tool_update(update) {
+        let action = input
+            .get("Action")
+            .or_else(|| input.get("action"))
+            .and_then(Value::as_str);
+        let task_id = input
+            .get("TaskId")
+            .or_else(|| input.get("task_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if action.is_some_and(|a| a.eq_ignore_ascii_case("kill")) {
+            if let Some(task_id) = task_id {
+                state
+                    .active_schedule_calls
+                    .retain(|entry| entry.task_id.as_deref() != Some(task_id));
+                state
+                    .active_real_background_tools
+                    .retain(|_, tracked_id| tracked_id.as_deref() != Some(task_id));
+                refresh_last_background_tool_id(state);
+            }
+        } else if action.is_some_and(|a| a.eq_ignore_ascii_case("status"))
+            && task_status_output_is_terminal(output)
+        {
+            if let Some(task_id) = task_id {
+                state
+                    .active_schedule_calls
+                    .retain(|entry| entry.task_id.as_deref() != Some(task_id));
+                state
+                    .active_real_background_tools
+                    .retain(|_, tracked_id| tracked_id.as_deref() != Some(task_id));
+                refresh_last_background_tool_id(state);
+            }
+        } else if action.is_some_and(|a| a.eq_ignore_ascii_case("list"))
+            && task_list_output_is_empty(output)
+        {
+            state.active_real_background_tools.retain(|id, _| {
+                state
+                    .tool_calls
+                    .get(id)
+                    .is_some_and(|meta| is_always_background_work_tool(&meta.name, &meta.input))
+            });
+            refresh_last_background_tool_id(state);
         }
+        sync_pause_policy(state);
         return;
     }
-    state.last_background_tool_id = Some(tool_call_id.to_string());
+
+    if is_manage_subagents_tool(&name) && succeeded_terminal_tool_update(update) {
+        let action = input
+            .get("Action")
+            .or_else(|| input.get("action"))
+            .and_then(Value::as_str);
+        if action.is_some_and(|a| a.eq_ignore_ascii_case("kill_all")) {
+            state.active_real_background_tools.retain(|id, _| {
+                !state
+                    .tool_calls
+                    .get(id)
+                    .is_some_and(|meta| is_subagent_tool(&meta.name))
+            });
+            refresh_last_background_tool_id(state);
+        } else if action.is_some_and(|a| a.eq_ignore_ascii_case("kill")) {
+            let ids: Vec<&str> = input
+                .get("ConversationIds")
+                .or_else(|| input.get("conversation_ids"))
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            if !ids.is_empty() {
+                state.active_real_background_tools.retain(|_, tracked_id| {
+                    tracked_id.as_deref().is_none_or(|id| !ids.contains(&id))
+                });
+                refresh_last_background_tool_id(state);
+            }
+        }
+        sync_pause_policy(state);
+        return;
+    }
+
+    if is_chariox_yield_tool(&name) && succeeded_terminal_tool_update(update) {
+        let text = output
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| extract_content_text(Some(output)))
+            .or_else(|| serde_json::to_string(output).ok())
+            .unwrap_or_default();
+        if text.contains("yield_requested")
+            && (text.contains("true")
+                || output.get("yield_requested").and_then(Value::as_bool) == Some(true))
+        {
+            state.yield_requested = true;
+        }
+        sync_pause_policy(state);
+        return;
+    }
+
+    if is_schedule_tool(&name) {
+        if is_terminal_tool_update(update) && !succeeded_terminal_tool_update(update) {
+            state
+                .active_schedule_calls
+                .retain(|entry| entry.tool_call_id != tool_call_id);
+            refresh_last_background_tool_id(state);
+        } else {
+            upsert_schedule_call(state, tool_call_id, &input, output, started_at_ms);
+            if state.active_real_background_tools.is_empty() {
+                state.last_background_tool_id = Some(tool_call_id.to_string());
+            }
+        }
+        sync_pause_policy(state);
+        return;
+    }
+
+    if !tool_is_background_candidate(&name, &input, background) {
+        sync_pause_policy(state);
+        return;
+    }
+
+    let always_bg = is_always_background_work_tool(&name, &input);
+    let task_id = extract_task_id_from_output(output);
+
+    if is_terminal_tool_update(update) && !succeeded_terminal_tool_update(update) {
+        state.active_real_background_tools.remove(tool_call_id);
+        refresh_last_background_tool_id(state);
+        sync_pause_policy(state);
+        return;
+    }
+
+    if is_terminal_tool_update(update) && !always_bg && !output_indicates_background(output) {
+        // Either a synchronous command completed without backgrounding, or a previously
+        // backgrounded command emitted a terminal completion update with its exit output.
+        state.active_real_background_tools.remove(tool_call_id);
+        refresh_last_background_tool_id(state);
+        sync_pause_policy(state);
+        return;
+    }
+
+    if background || always_bg {
+        let entry = state
+            .active_real_background_tools
+            .entry(tool_call_id.to_string())
+            .or_insert(None);
+        if entry.is_none() && task_id.is_some() {
+            *entry = task_id;
+        }
+        state.last_background_tool_id = Some(tool_call_id.to_string());
+    } else if state.active_real_background_tools.is_empty() {
+        state.last_background_tool_id = Some(tool_call_id.to_string());
+    }
+    sync_pause_policy(state);
 }
 
 /// Synchronize the open ephemeral background tool row with Antigravity's `continuation-paused`
@@ -1364,12 +1951,7 @@ fn antigravity_launches_background_work(name: &str, input: &Value, output: &Valu
             .is_some_and(|action| action.eq_ignore_ascii_case("add"));
     }
     if lower_name == "run_workflow" || lower_name.ends_with(":run_workflow") {
-        return output_indicates_background(output)
-            || input
-                .get("WaitMsBeforeAsync")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                == 0;
+        return true;
     }
     if lower_name == "run_command" || lower_name.ends_with(":run_command") {
         return output_indicates_background(output);

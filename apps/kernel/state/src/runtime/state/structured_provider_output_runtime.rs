@@ -836,6 +836,30 @@ impl KernelRuntimeState {
                 )?;
             }
         }
+        if !poll_result.prompt_completed && projected_provider_run.provider() == "antigravity" {
+            if let Some(agent_id) = projected_provider_run.agent_instance_id() {
+                if let Some(active_prompt) = owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent_snapshot(&session, agent_id)
+                {
+                    if let Err(error) = owned.arm_handed_over_antigravity_timers(
+                        session_id,
+                        agent_id,
+                        active_prompt.id(),
+                        provider_run_id,
+                        false,
+                    ) {
+                        tracing::warn!(
+                            %error,
+                            session_id,
+                            agent_id,
+                            provider_run_id,
+                            "row 3051: could not arm Antigravity timers handed over during mid-turn steer resume"
+                        );
+                    }
+                }
+            }
+        }
         Ok(poll_result)
     }
 
