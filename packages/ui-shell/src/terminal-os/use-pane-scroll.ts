@@ -360,7 +360,16 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
           if (!turn || !observedTurns.has(turn)) needsFallback = true
         }
       }
-      if (needsFallback) schedule()
+      // Paging can leave the latest output revision unchanged. Keep the line
+      // before the next layout read, even when a preview above it expands later.
+      const line = anchor.current?.element
+      if (!state.current.following && line?.isConnected && pane.hasAttribute("data-long-answers") && records.some(record => {
+        const node = record.target.contains(line) ? record.nextSibling : record.target
+        return node?.isConnected && (node.contains(line) || (node.compareDocumentPosition(line) & 4) !== 0)
+      })) {
+        cancelFrame()
+        currentResize.current()
+      } else if (needsFallback) schedule()
     })
     mutation.observe(pane, { childList: true, subtree: true, characterData: true })
     const keep = (event: Event) => {
