@@ -13,7 +13,7 @@ import {
   type OutlineKernel,
 } from "@chariox/terminal-domain"
 import { reportBackgroundReadError } from "../ui-error.js"
-import { pollWhileVisible } from "../visible-poll.js"
+import { documentVisibility, pollWhileVisible } from "../visible-poll.js"
 import { useOptimisticMultiResourceAction } from "./use-action.js"
 import { useDataStore } from "./data-context.js"
 import { useHolders } from "./use-resource.js"
@@ -119,43 +119,81 @@ export function useAgentAccess(
   revokeFenceRef.current = revokeAction.fence
 
   useEffect(() => {
+    if (!eligibleIds) return
     let live = true
-    let retryTimer: ReturnType<typeof setTimeout> | null = null
-    let feedRetries = 0
-    const clearRetry = () => {
-      if (retryTimer !== null) {
-        clearTimeout(retryTimer)
-        retryTimer = null
-      }
-    }
-    const refreshAll = async () => {
-      clearRetry()
-      const targets = latestKernels.current.filter(kernelListsAccessGrants)
-      let waitingForFeed = false
-      await Promise.all(targets.map(async kernel => {
-        const epoch = bumpEpoch(kernel.id)
-        const current = revokeFenceRef.current(kernel.id, undefined)
-        try {
-          const listed = await service.list(kernel.id)
-          if (live && current() && readEpoch.current.get(kernel.id) === epoch) {
-            store.put(kernelAccessGrantsResource, kernel.id, undefined, listed)
-          }
-        } catch (error) {
-          if (isKernelAccessPendingError(error)) waitingForFeed = true
-          reportBackgroundReadError("agent-access.read", error)
+    const targetIds = latestKernels.current.filter(kernelListsAccessGrants).map(kernel => kernel.id)
+    if (targetIds.length === 0) return
+    const visibility = typeof document !== "undefined" ? documentVisibility(document) : null
+    // Poll each eligible kernel independently so one failing machine backs off alone without slowing healthy machines.
+    const cleanups = targetIds.map(kernelId => {
+      let retryTimer: ReturnType<typeof setTimeout> | null = null
+      let feedRetries = 0
+      let deferredFeedRetry = false
+      const clearRetry = () => {
+        if (retryTimer !== null) {
+          clearTimeout(retryTimer)
+          retryTimer = null
         }
-      }))
-      if (live && waitingForFeed && feedRetries < MAX_PASSKEY_FEED_RETRIES) {
-        feedRetries += 1
-        retryTimer = setTimeout(() => { retryTimer = null; if (live) void refreshAll() }, PASSKEY_FEED_RETRY_MS)
       }
+      const scheduleFeedRetry = () => {
+        if (!live || retryTimer !== null) return
+        if (visibility && !visibility.visible()) {
+          deferredFeedRetry = true
+          return
+        }
+        deferredFeedRetry = false
+        retryTimer = setTimeout(() => {
+          retryTimer = null
+          if (!live) return
+          if (visibility && !visibility.visible()) {
+            deferredFeedRetry = true
+            return
+          }
+          void readKernel().catch(() => {})
+        }, PASSKEY_FEED_RETRY_MS)
+      }
+      const readKernel = async () => {
+        clearRetry()
+        deferredFeedRetry = false
+        const epoch = bumpEpoch(kernelId)
+        const current = revokeFenceRef.current(kernelId, undefined)
+        try {
+          const listed = await service.list(kernelId)
+          if (live && current() && readEpoch.current.get(kernelId) === epoch) {
+            store.put(kernelAccessGrantsResource, kernelId, undefined, listed)
+          }
+          feedRetries = 0
+        } catch (error) {
+          reportBackgroundReadError("agent-access.read", error)
+          if (isKernelAccessPendingError(error) && live && feedRetries < MAX_PASSKEY_FEED_RETRIES) {
+            feedRetries += 1
+            scheduleFeedRetry()
+            return
+          }
+          throw error
+        }
+      }
+      const stopVisibility = visibility?.onChange(() => {
+        if (!visibility.visible()) {
+          if (retryTimer !== null) {
+            clearRetry()
+            deferredFeedRetry = true
+          }
+        } else if (deferredFeedRetry) {
+          scheduleFeedRetry()
+        }
+      })
+      if (pollMs > 0) {
+        const stop = pollWhileVisible(() => readKernel(), { intervalMs: pollMs })
+        return () => { clearRetry(); stopVisibility?.(); stop() }
+      }
+      void readKernel().catch(() => {})
+      return () => { clearRetry(); stopVisibility?.() }
+    })
+    return () => {
+      live = false
+      for (const cleanup of cleanups) cleanup()
     }
-    if (pollMs > 0) {
-      const stop = pollWhileVisible(() => refreshAll(), { intervalMs: pollMs })
-      return () => { live = false; clearRetry(); stop() }
-    }
-    void refreshAll()
-    return () => { live = false; clearRetry() }
   }, [service, store, eligibleIds, pollMs])
 
   const revoke = (kernelId: KernelId, grantId: string | null, label: string): Promise<boolean> =>

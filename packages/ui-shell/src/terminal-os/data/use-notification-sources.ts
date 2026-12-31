@@ -58,20 +58,41 @@ export function useNotificationSources(navigator: Navigator, outline: readonly O
     failureMessage: "Couldn’t remove source",
   })
   useEffect(() => {
-    let live = true
-    refresh.current = async () => {
-      const updates: { readonly kernelId: KernelId; readonly sources: KernelSources; readonly fresh: () => boolean }[] = []
-      await Promise.all(sourceKernels(latest.current).map(async kernel => {
-        const fresh = pause.fence(kernel.id, undefined)
-        try { const sources = await service.read(kernel.id); updates.push({ kernelId: kernel.id, sources, fresh }) }
-        catch (error) { reportBackgroundReadError("notification-sources.read", error) }
-      }))
-      if (!live) return
-      for (const { kernelId, sources, fresh } of updates) if (fresh()) store.put(kernelSourcesResource, kernelId, undefined, sources)
+    if (!ids) {
+      refresh.current = async () => {}
       setRead(true)
+      return
     }
-    const stop = pollWhileVisible(() => refresh.current(), { intervalMs: 5000 })
-    return () => { live = false; stop() }
+    let live = true
+    const targetIds = sourceKernels(latest.current).map(kernel => kernel.id)
+    const pendingInitial = new Set<KernelId>(targetIds)
+    const readKernel = async (kernelId: KernelId): Promise<boolean> => {
+      const fresh = pause.fence(kernelId, undefined)
+      try {
+        const sources = await service.read(kernelId)
+        if (!live) return false
+        if (fresh()) store.put(kernelSourcesResource, kernelId, undefined, sources)
+        return false
+      } catch (error) {
+        reportBackgroundReadError("notification-sources.read", error)
+        return true
+      } finally {
+        if (live && pendingInitial.delete(kernelId) && pendingInitial.size === 0) setRead(true)
+      }
+    }
+    refresh.current = async () => {
+      await Promise.all(sourceKernels(latest.current).map(kernel => readKernel(kernel.id)))
+    }
+    // Poll each kernel independently so one failing machine backs off alone without slowing healthy machines.
+    const stops = targetIds.map(kernelId =>
+      pollWhileVisible(async () => {
+        if (await readKernel(kernelId)) throw new Error("notification-sources read failed")
+      }, { intervalMs: 5000 }),
+    )
+    return () => {
+      live = false
+      for (const stop of stops) stop()
+    }
   }, [service, store, ids])
   // Sources stay listed while their kernel reconnects: only a kernel gone from the outline drops its rows.
   const shown = new Set(outline.map(kernel => kernel.id as string))
