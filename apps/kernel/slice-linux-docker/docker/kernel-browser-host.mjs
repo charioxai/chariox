@@ -4487,8 +4487,10 @@ export class KernelBrowserHost {
         // still emits its existing frame shape until the coordinator adapter lands.
         if (!command.focused_agent && !command.bound_frames) delete frame.document_id;
       }
+      const fileBase64 = frame._file_base64 ?? frame.data_base64;
+      delete frame._file_base64;
       if (plan) {
-        const bytes = Buffer.from(frame.data_base64, "base64");
+        const bytes = Buffer.from(fileBase64, "base64");
         const saved = await plan.commit(bytes, async () => {
           assertNotCancelled(signal);
           if (this.generation !== generation) throw new UserDomainRefusal("stale_epoch");
