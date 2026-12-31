@@ -393,3 +393,79 @@ test('Row 3095 (h): click clears lastWheelPoint so a prior wheel anchor does not
     h.dispose();
   }
 });
+
+test('Row 3095 (i): wheel over a clipped child inside a visible overflow:hidden or non-scrolling box stays inside that box, never landing on an unrelated scroller outside', () => {
+  for (const cfg of [
+    { label: 'overflow:hidden clipped below', box: { x: 20, y: 20, width: 260, height: 140 }, style: { overflowX: 'hidden', overflowY: 'hidden' }, scrollHeight: 372, child: { x: 40, y: 360, width: 140, height: 32 }, stale: { x: 50, y: 370 }, expectY: [20, 160] },
+    { label: 'overflow:auto nothing to scroll clipped above', box: { x: 20, y: 200, width: 260, height: 140 }, style: { overflowX: 'auto', overflowY: 'auto' }, scrollHeight: 140, child: { x: 40, y: 60, width: 140, height: 32 }, stale: { x: 50, y: 90 }, expectY: [200, 340] },
+    { label: 'overflow:clip clipped below', box: { x: 20, y: 20, width: 260, height: 140 }, style: { overflowX: 'clip', overflowY: 'clip' }, scrollHeight: 372, child: { x: 40, y: 360, width: 140, height: 32 }, stale: { x: 50, y: 370 }, expectY: [20, 160] },
+  ]) {
+    class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+    class FakePerformanceObserver { observe() {} disconnect() {} }
+    const defaultStyle = {
+      display: 'block', visibility: 'visible', opacity: '1', position: 'static',
+      overflowX: 'visible', overflowY: 'visible', transform: 'none', perspective: 'none',
+      filter: 'none', backdropFilter: 'none', rotate: 'none', scale: 'none', translate: 'none',
+      contain: 'none', willChange: 'auto', contentVisibility: 'visible', mixBlendMode: 'normal',
+      fontFamily: 'sans-serif', paddingLeft: '0px', paddingTop: '0px',
+    };
+    const doc = {
+      nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: cfg.label,
+      baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+      styleSheets: [], adoptedStyleSheets: [],
+      fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+      activeElement: null, addEventListener() {}, removeEventListener() {}, getSelection: () => null,
+      visibilityState: 'visible',
+    };
+    const allNodes = [];
+    const makeNode = (tag, parent, rect, style = {}, extra = {}) => {
+      const node = {
+        nodeType: 1, tagName: tag.toUpperCase(), localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+        attributes: extra.id ? [{ name: 'id', value: extra.id }] : [], childNodes: [], children: [],
+        validity: { customError: false }, validationMessage: '',
+        parentNode: parent, parentElement: parent?.nodeType === 1 ? parent : null,
+        ownerDocument: doc, isConnected: true, assignedSlot: null,
+        scrollLeft: 0, scrollTop: 0, scrollWidth: rect.width, scrollHeight: extra.scrollHeight ?? rect.height,
+        clientLeft: 0, clientTop: 0, clientWidth: rect.width, clientHeight: rect.height,
+        offsetWidth: rect.width, offsetHeight: rect.height,
+        getAttribute: (name) => name === 'id' ? (extra.id ?? null) : null,
+        hasAttribute: (name) => name === 'id' && Boolean(extra.id),
+        getRootNode: () => doc,
+        getBoundingClientRect: () => ({ x: rect.x, y: rect.y, left: rect.x, top: rect.y, width: rect.width, height: rect.height, right: rect.x + rect.width, bottom: rect.y + rect.height }),
+        matches: () => false, querySelectorAll: () => [], _style: { ...defaultStyle, ...style },
+      };
+      if (parent) { parent.childNodes.push(node); parent.children.push(node); }
+      allNodes.push(node);
+      return node;
+    };
+    const html = makeNode('html', null, { x: 0, y: 0, width: 1280, height: 800 });
+    const body = makeNode('body', html, { x: 0, y: 0, width: 1280, height: 800 });
+    doc.documentElement = html; doc.body = body; doc.childNodes = [html]; html.parentNode = doc;
+    doc.getElementsByTagName = () => allNodes;
+    const box = makeNode('div', body, cfg.box, cfg.style, { id: 'clipBox', scrollHeight: cfg.scrollHeight });
+    makeNode('button', box, cfg.child, {}, { id: 'clippedBtn' });
+    const win = {
+      document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+      AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 }, ShadowRoot: function ShadowRoot() {},
+      devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+      getComputedStyle: (el) => el._style ?? defaultStyle,
+      addEventListener() {}, removeEventListener() {},
+      setTimeout, clearTimeout, requestAnimationFrame: (fn) => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
+      performance: { now: () => 0 },
+    };
+    win.window = win; win.top = win; win.parent = win; doc.defaultView = win;
+    vm.runInNewContext(mirror2ObserverExpression(), { ...win, globalThis: win, window: win, document: doc });
+    const obs = win.__charioxMirror2.get('s-clip');
+    try {
+      const snap = obs.snapshot([]);
+      const btnId = snap.nodes.find(n => n.attrs?.id === 'clippedBtn')?.id;
+      assert.ok(btnId, `${cfg.label}: button present`);
+      const noFb = obs.point({ node_id: btnId, x: 10, y: 10, wheel: true });
+      assert.ok(noFb.y >= cfg.expectY[0] && noFb.y < cfg.expectY[1], `${cfg.label} (no fallback): expected y in [${cfg.expectY[0]}, ${cfg.expectY[1]}), got ${noFb.y}`);
+      const staleFb = obs.point({ node_id: btnId, x: 10, y: 10, wheel: true, fallback: cfg.stale, preferFallback: false });
+      assert.ok(staleFb.y >= cfg.expectY[0] && staleFb.y < cfg.expectY[1], `${cfg.label} (stale fallback): expected y in [${cfg.expectY[0]}, ${cfg.expectY[1]}), got ${staleFb.y}`);
+    } finally {
+      obs.dispose();
+    }
+  }
+});

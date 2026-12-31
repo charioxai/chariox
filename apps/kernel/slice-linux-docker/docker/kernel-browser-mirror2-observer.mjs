@@ -4044,7 +4044,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const origX = x, origY = y;
         let minX = 0, maxX = vw, minY = 0, maxY = vh;
         let paneMinX = 0, paneMaxX = vw, paneMinY = 0, paneMaxY = vh;
-        let clippedOut = false;
+        let clippedOutX = false, clippedOutY = false;
         let pos = node.nodeType === 1 ? view.getComputedStyle(node).position : 'static';
         let escapedTopLayer = node.nodeType === 1 && topLayer(node);
         for (let el = flatAncestor(node), depth = 0; !escapedTopLayer && el && depth < DEPTH && el !== el.ownerDocument.documentElement && el !== el.ownerDocument.body; depth++, el = flatAncestor(el)) {
@@ -4070,11 +4070,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
             const right = left + el.clientWidth * sx, bottom = top + el.clientHeight * sy;
             if (clipX) {
               const nMin = Math.max(minX, left), nMax = Math.min(maxX, right);
-              if (nMin < nMax) { minX = nMin; maxX = nMax; } else clippedOut = true;
+              if (nMin < nMax) { minX = nMin; maxX = nMax; } else clippedOutX = true;
             }
             if (clipY) {
               const nMin = Math.max(minY, top), nMax = Math.min(maxY, bottom);
-              if (nMin < nMax) { minY = nMin; maxY = nMax; } else clippedOut = true;
+              if (nMin < nMax) { minY = nMin; maxY = nMax; } else clippedOutY = true;
             }
             // Only narrow the wheel-fallback pane when the ancestor actually has scrollable overflow;
             // CSS Overflow 3 computes overflow-y:auto on non-scrolling overflow-x:hidden wrappers.
@@ -4093,15 +4093,24 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if (isTopLayer) { escapedTopLayer = true; break; }
           pos = style.position;
         }
-        const inView = !clippedOut && origX >= minX && origX < maxX && origY >= minY && origY < maxY;
+        const inView = !clippedOutX && !clippedOutY && origX >= minX && origX < maxX && origY >= minY && origY < maxY;
         const hasFallback = view === window && fallback && Number.isFinite(fallback.x) && Number.isFinite(fallback.y);
         if (!inView) {
           if (!nearest) return null;
-          // Row 3095: when a wheel target or its overflow:hidden wrapper scrolled out of view, keep the
-          // wheel at the mouse's viewport position (clamped to any still-visible scrollable pane and the
-          // viewport) rather than dragging it to y=0 (fixed top bar) or outside the viewport (MD-2).
-          x = clamp(hasFallback ? fallback.x : origX, paneMinX, paneMaxX);
-          y = clamp(hasFallback ? fallback.y : origY, paneMinY, paneMaxY);
+          if (hasFallback && preferFallback) {
+            // Row 3095: stationary cursor on the same target after the page or an overflow:hidden
+            // wrapper scrolled past it — stay at the mouse's viewport position (clamped to any
+            // still-visible scrollable pane and the viewport) instead of dragging to y=0 or MD-2.
+            x = clamp(fallback.x, paneMinX, paneMaxX);
+            y = clamp(fallback.y, paneMinY, paneMaxY);
+          } else {
+            // Without a same-target pointer fallback, keep a wheel over a clipped item inside any
+            // still-visible clipping box so it never escapes onto an unrelated scroller outside
+            // that box; if the clipping box itself scrolled completely out of view, fall back to
+            // the enclosing scrollable pane / viewport (never producing negative MD-2 coordinates).
+            x = clippedOutX ? clamp(hasFallback ? fallback.x : origX, paneMinX, paneMaxX) : clamp(origX, minX, maxX);
+            y = clippedOutY ? clamp(hasFallback ? fallback.y : origY, paneMinY, paneMaxY) : clamp(origY, minY, maxY);
+          }
         } else if (nearest && preferFallback && hasFallback) {
           x = clamp(fallback.x, paneMinX, paneMaxX);
           y = clamp(fallback.y, paneMinY, paneMaxY);
