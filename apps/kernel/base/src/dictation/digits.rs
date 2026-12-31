@@ -48,12 +48,18 @@ pub fn format_spoken_digits(text: &str) -> String {
     let mut i = 0usize;
     let mut prev_word_lower = String::new();
     let mut prev_sep = String::new();
+    let mut prev_word_was_clock = false;
+    let mut prev_prev_word_was_clock = false;
 
     while i < parts.len() {
         match &parts[i] {
             Part::Sep(sep) => {
                 out.push_str(sep);
                 prev_sep.clone_from(sep);
+                if !sep.chars().all(char::is_whitespace) {
+                    prev_word_was_clock = false;
+                    prev_prev_word_was_clock = false;
+                }
                 i += 1;
             }
             Part::Word { raw, lower } => {
@@ -68,6 +74,8 @@ pub fn format_spoken_digits(text: &str) -> String {
                         out.push_str(" euros");
                         prev_word_lower = "euros".to_owned();
                         prev_sep.clear();
+                        prev_prev_word_was_clock = prev_word_was_clock;
+                        prev_word_was_clock = false;
                         i += 1;
                         continue;
                     }
@@ -78,6 +86,8 @@ pub fn format_spoken_digits(text: &str) -> String {
                     out.push_str(&formatted);
                     prev_word_lower = formatted;
                     prev_sep.clear();
+                    prev_prev_word_was_clock = prev_word_was_clock;
+                    prev_word_was_clock = false;
                     i = next_i;
                     continue;
                 }
@@ -87,6 +97,8 @@ pub fn format_spoken_digits(text: &str) -> String {
                     out.push_str(&formatted);
                     prev_word_lower = formatted;
                     prev_sep.clear();
+                    prev_prev_word_was_clock = prev_word_was_clock;
+                    prev_word_was_clock = false;
                     i = next_i;
                     continue;
                 }
@@ -95,12 +107,17 @@ pub fn format_spoken_digits(text: &str) -> String {
                 let after_time_cue = TIME_CUES.contains(&prev_word_lower.as_str());
                 let after_comma = prev_sep.contains(',');
                 if after_time_cue {
-                    if let Some((formatted, next_i)) =
-                        try_clock_time(&parts, i, prev_word_lower.as_str())
-                    {
+                    if let Some((formatted, next_i)) = try_clock_time(
+                        &parts,
+                        i,
+                        prev_word_lower.as_str(),
+                        prev_prev_word_was_clock,
+                    ) {
                         out.push_str(&formatted);
                         prev_word_lower = formatted;
                         prev_sep.clear();
+                        prev_prev_word_was_clock = prev_word_was_clock;
+                        prev_word_was_clock = true;
                         i = next_i;
                         continue;
                     }
@@ -109,6 +126,8 @@ pub fn format_spoken_digits(text: &str) -> String {
                         out.push_str(&formatted);
                         prev_word_lower = formatted;
                         prev_sep.clear();
+                        prev_prev_word_was_clock = prev_word_was_clock;
+                        prev_word_was_clock = true;
                         i += 1;
                         continue;
                     }
@@ -119,6 +138,8 @@ pub fn format_spoken_digits(text: &str) -> String {
                     out.push_str(&formatted);
                     prev_word_lower = formatted;
                     prev_sep.clear();
+                    prev_prev_word_was_clock = prev_word_was_clock;
+                    prev_word_was_clock = false;
                     i = next_i;
                     continue;
                 }
@@ -128,6 +149,8 @@ pub fn format_spoken_digits(text: &str) -> String {
                     out.push_str(&formatted);
                     prev_word_lower = formatted;
                     prev_sep.clear();
+                    prev_prev_word_was_clock = prev_word_was_clock;
+                    prev_word_was_clock = false;
                     i = next_i;
                     continue;
                 }
@@ -135,6 +158,8 @@ pub fn format_spoken_digits(text: &str) -> String {
                 out.push_str(raw);
                 prev_word_lower.clone_from(lower);
                 prev_sep.clear();
+                prev_prev_word_was_clock = prev_word_was_clock;
+                prev_word_was_clock = is_formatted_clock_token(raw);
                 i += 1;
             }
         }
@@ -985,9 +1010,93 @@ fn followed_by_en_number_continuation(parts: &[Part], end_idx: usize) -> bool {
     false
 }
 
-fn try_clock_time(parts: &[Part], start: usize, prev_cue: &str) -> Option<(String, usize)> {
+fn is_formatted_clock_token(raw: &str) -> bool {
+    let Some((h, m)) = raw.split_once(':') else {
+        return false;
+    };
+    (1..=2).contains(&h.len())
+        && m.len() == 2
+        && h.chars().all(|c| c.is_ascii_digit())
+        && m.chars().all(|c| c.is_ascii_digit())
+        && h.parse::<u32>().is_ok_and(|hh| hh <= 23)
+        && m.parse::<u32>().is_ok_and(|mm| mm <= 59)
+}
+
+fn is_year_like_four_digit(raw: &str) -> bool {
+    raw.len() == 4 && raw.parse::<u32>().is_ok_and(|v| (1900..=2099).contains(&v))
+}
+
+fn followed_by_clock_marker(parts: &[Part], end_idx: usize) -> bool {
+    next_word_lower_after(parts, end_idx).is_some_and(|(_, w)| {
+        matches!(
+            w,
+            "tonight"
+                | "today"
+                | "tomorrow"
+                | "morning"
+                | "afternoon"
+                | "evening"
+                | "hours"
+                | "hrs"
+                | "hour"
+                | "am"
+                | "pm"
+                | "utc"
+                | "gmt"
+                | "cet"
+                | "cest"
+                | "est"
+                | "pst"
+                | "sharp"
+                | "aikaan"
+                | "ajasta"
+                | "tänään"
+                | "tanaan"
+                | "huomenna"
+                | "hoy"
+                | "mañana"
+                | "manana"
+        )
+    })
+}
+
+fn paired_clock_range_ahead(parts: &[Part], end_idx: usize, hh: u32, mm: u32) -> bool {
+    let Some((to_idx, w1)) = next_word_lower_after(parts, end_idx) else {
+        return false;
+    };
+    if !matches!(w1, "to" | "a" | "hasta" | "until") {
+        return false;
+    }
+    let Some((rhs_idx, w2)) = next_word_lower_after(parts, to_idx + 1) else {
+        return false;
+    };
+    if w2.len() != 4 || !w2.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if is_year_like_four_digit(w2) || followed_by_amount_context(parts, rhs_idx + 1) {
+        return false;
+    }
+    let (Ok(hh2), Ok(mm2)) = (w2[..2].parse::<u32>(), w2[2..].parse::<u32>()) else {
+        return false;
+    };
+    if hh2 > 23 || mm2 > 59 || (hh, mm) >= (hh2, mm2) {
+        return false;
+    }
+    // Require either a leading-zero endpoint or non-zero 5-minute clock increments so plain round
+    // numeric ranges like "from 1200 to 1500" stay numbers.
+    w2.starts_with('0') || ((mm != 0 || mm2 != 0) && mm % 5 == 0 && mm2 % 5 == 0)
+}
+
+fn try_clock_time(
+    parts: &[Part],
+    start: usize,
+    prev_cue: &str,
+    prev_prev_word_was_clock: bool,
+) -> Option<(String, usize)> {
     let (raw0, lower0) = word_at(parts, start)?;
-    // (a) Fused 4-digit time: "1430" -> "14:30", unless followed by currency/amount units
+    // (a) Fused 4-digit time: "1430" -> "14:30" only with clock evidence (explicit clock cue,
+    // leading zero, clock-time follower, or a non-year paired clock range) so year ranges like
+    // "from 2020 to 2025" and plain counts stay untouched.
     if raw0.len() == 4
         && raw0.chars().all(|c| c.is_ascii_digit())
         && !followed_by_amount_context(parts, start + 1)
@@ -995,7 +1104,17 @@ fn try_clock_time(parts: &[Part], start: usize, prev_cue: &str) -> Option<(Strin
         let hh: u32 = raw0[..2].parse().ok()?;
         let mm: u32 = raw0[2..].parse().ok()?;
         if hh <= 23 && mm <= 59 {
-            return Some((format!("{hh:02}:{mm:02}"), start + 1));
+            let explicit_clock_cue = matches!(prev_cue, "at" | "las" | "kello" | "klo");
+            let leading_zero = raw0.starts_with('0');
+            let clock_follower = followed_by_clock_marker(parts, start + 1);
+            let range_end =
+                matches!(prev_cue, "to" | "a" | "hasta" | "until") && prev_prev_word_was_clock;
+            let range_start = prev_cue == "from"
+                && !is_year_like_four_digit(raw0)
+                && paired_clock_range_ahead(parts, start + 1, hh, mm);
+            if explicit_clock_cue || leading_zero || clock_follower || range_end || range_start {
+                return Some((format!("{hh:02}:{mm:02}"), start + 1));
+            }
         }
     }
     // (b) Dotted time: "9.30" -> "09:30", "14.30" -> "14:30"

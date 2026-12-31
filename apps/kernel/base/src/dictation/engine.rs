@@ -167,12 +167,16 @@ pub struct Transcription {
     pub language: String,
 }
 
-/// One whitespace-delimited word with its emission start time in seconds relative to the
-/// start of the decoded audio buffer (populated by timestamp-capable local engines).
+/// One whitespace-delimited word with its emission span (`start_secs..=end_secs`) in seconds
+/// relative to the start of the decoded audio buffer (populated by timestamp-capable local
+/// engines). `end_secs` records the last content (alphanumeric) subword token so trailing
+/// punctuation emitted inside a silence gap does not shift a completed word across a pause cut,
+/// while a word whose content subwords span the cut stays provisional.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimedWord {
     pub text: String,
     pub start_secs: f32,
+    pub end_secs: f32,
 }
 
 /// Local dictation recognition result paired with optional word start timestamps so pause-bounded

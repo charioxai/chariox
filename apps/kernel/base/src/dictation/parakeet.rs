@@ -224,29 +224,37 @@ fn parse_worker_reply(line: &str) -> std::io::Result<(String, Vec<TimedWord>)> {
 }
 
 /// Groups Parakeet subword tokens and per-token emission timestamps into whitespace-delimited
-/// words, keeping each word's start timestamp so trailing punctuation emitted during a silence
-/// gap never shifts a word across the pause boundary.
+/// words, keeping each word's start timestamp and last content (alphanumeric) token timestamp so
+/// trailing punctuation emitted during a silence gap never strands a completed word while a
+/// multi-token word spanning the pause cut stays provisional.
 pub(crate) fn group_token_timestamps(tokens: &[String], timestamps: &[f32]) -> Vec<TimedWord> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut start_secs = 0.0_f32;
+    let mut end_secs = 0.0_f32;
     for (tok, &ts) in tokens.iter().zip(timestamps.iter()) {
         let starts_new = tok.starts_with(' ') || tok.starts_with('\u{2581}');
         let piece = tok.trim_start_matches([' ', '\u{2581}']);
+        let has_content = piece.chars().any(char::is_alphanumeric);
         if starts_new {
             if !current.is_empty() {
                 words.push(TimedWord {
                     text: std::mem::take(&mut current),
                     start_secs,
+                    end_secs,
                 });
             }
             if !piece.is_empty() {
                 current.push_str(piece);
                 start_secs = ts;
+                end_secs = ts;
             }
         } else if !piece.is_empty() {
             if current.is_empty() {
                 start_secs = ts;
+                end_secs = ts;
+            } else if has_content {
+                end_secs = end_secs.max(ts);
             }
             current.push_str(piece);
         }
@@ -255,6 +263,7 @@ pub(crate) fn group_token_timestamps(tokens: &[String], timestamps: &[f32]) -> V
         words.push(TimedWord {
             text: current,
             start_secs,
+            end_secs,
         });
     }
     words

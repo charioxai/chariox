@@ -18,6 +18,7 @@ const COMMON_STOP: &[&str] = &[
     "change",
     "check",
     "coffee",
+    "contact",
     "deliver",
     "dinner",
     "early",
@@ -30,6 +31,7 @@ const COMMON_STOP: &[&str] = &[
     "lifetime",
     "market",
     "meeting",
+    "message",
     "minutes",
     "morning",
     "nobody",
@@ -41,6 +43,7 @@ const COMMON_STOP: &[&str] = &[
     "remind",
     "replies",
     "second",
+    "setting",
     "short",
     "slowly",
     "starts",
@@ -542,7 +545,16 @@ fn rescue_single_words(tokens: &mut [Tok], single_hints: &[(&str, String, String
             }
             for (stem, suf, is_app_compound) in &candidates {
                 let cand_in_cue = in_cue || *is_app_compound;
-                let cand_thresh = if cand_in_cue { 0.72 } else { 0.83 };
+                // Only fuzzy-replace single words in an explicit app/name context so ordinary
+                // prose words near a local App name ("message" vs "Messages") stay untouched.
+                if !cand_in_cue {
+                    continue;
+                }
+                // Never rewrite a singular/plural inflection of an app name via fuzzy rescue.
+                if is_singular_plural_pair(stem, hl) {
+                    continue;
+                }
+                let cand_thresh = 0.72;
                 let stem_len = stem.chars().count();
                 let min_l = stem_len.min(hl_len) as f64;
                 let max_l = stem_len.max(hl_len) as f64;
@@ -551,8 +563,8 @@ fn rescue_single_words(tokens: &mut [Tok], single_hints: &[(&str, String, String
                 }
                 let sr = seq_ratio(stem, hl);
                 let pr = seq_ratio(&phonetic_key(stem), hk);
-                let exact_phonetic_cue = cand_in_cue && pr >= 0.99 && hk.chars().count() >= 5;
-                let min_pr = if cand_in_cue { 0.70 } else { 0.72 };
+                let exact_phonetic_cue = pr >= 0.99 && hk.chars().count() >= 5;
+                let min_pr = 0.70;
                 if !exact_phonetic_cue && (sr < 0.50 || pr < min_pr) {
                     continue;
                 }
@@ -586,6 +598,13 @@ fn rescue_single_words(tokens: &mut [Tok], single_hints: &[(&str, String, String
         }
         prev_word = low;
     }
+}
+
+fn is_singular_plural_pair(a: &str, b: &str) -> bool {
+    a.strip_suffix('s') == Some(b)
+        || b.strip_suffix('s') == Some(a)
+        || a.strip_suffix("es") == Some(b)
+        || b.strip_suffix("es") == Some(a)
 }
 
 /// Cross-lingual (EN/ES/FI) consonant-collapsed phonetic skeleton for short names.

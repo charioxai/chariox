@@ -392,10 +392,19 @@ class OfflineRecognizer:
         heard
             .words
             .iter()
-            .map(|w| (w.text.as_str(), (w.start_secs * 100.0).round() as i32))
+            .map(|w| (
+                w.text.as_str(),
+                (w.start_secs * 100.0).round() as i32,
+                (w.end_secs * 100.0).round() as i32,
+            ))
             .collect::<Vec<_>>(),
-        vec![("Set", 24), ("it", 48), ("to", 72), ("1.5.", 112)],
-        "subword tokens must group into whitespace words carrying each word's start timestamp"
+        vec![
+            ("Set", 24, 24),
+            ("it", 48, 48),
+            ("to", 72, 72),
+            ("1.5.", 112, 256)
+        ],
+        "subword tokens must group into whitespace words carrying each word's start and last-content-token timestamp"
     );
     let calls = std::fs::read_to_string(runtime.path().join("calls")).unwrap();
     assert_eq!(

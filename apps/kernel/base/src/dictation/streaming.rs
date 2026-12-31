@@ -279,33 +279,74 @@ pub(crate) fn stitch_context_tail(prev_raw: &str, overlap_text: &str) -> String 
     }
 }
 
-/// Splits a combined `[context + new_piece]` decode into `(confirmed_left, new_provisional_right)`.
-/// Uses exact word **start** timestamps when provided (`start_secs < cut_s`, so trailing periods
-/// emitted inside the silence gap never strand a word), falling back to prefix alignment for
+struct ContextSplit {
+    left: String,
+    right: String,
+    /// When the first word kept provisional in `right` started inside `ctx_pcm` (a word whose
+    /// content tokens span the acoustic cut, e.g. `"1.5."` with `"1"` before `cut_s` and `"5"`
+    /// after), the even byte offset inside `ctx_pcm` from which provisional audio must be
+    /// retained so the next pause or Stop hears the full cross-cut word without duplicating or
+    /// dropping either half. `None` when all `right` words started at or after `cut_s`.
+    right_ctx_start_byte: Option<usize>,
+}
+
+/// Splits a combined `[context + new_piece]` decode into confirmed left text and provisional
+/// right text. Uses word content spans (`end_secs < cut_s`) when timestamps are available so
+/// trailing punctuation emitted inside the silence gap never strands a completed word while a
+/// word whose content tokens span `cut_s` stays provisional, falling back to prefix alignment for
 /// engines without word timestamps.
 fn split_context_decode(
     ctx_bytes: usize,
     prev_raw: &str,
     heard_raw: &str,
     heard_words: &[TimedWord],
-) -> (String, String) {
+) -> ContextSplit {
     if !heard_words.is_empty() {
         let cut_s = ctx_bytes as f32 / (DICTATION_SAMPLE_RATE_HZ as f32 * 2.0);
         let mut left = Vec::new();
         let mut right = Vec::new();
+        let mut last_left_end_secs: Option<f32> = None;
+        let mut first_right_start_secs: Option<f32> = None;
         for w in heard_words {
-            if w.start_secs < cut_s {
+            let word_end = w.end_secs.max(w.start_secs);
+            if right.is_empty() && word_end < cut_s {
                 left.push(w.text.as_str());
+                last_left_end_secs = Some(word_end);
             } else {
+                if first_right_start_secs.is_none() {
+                    first_right_start_secs = Some(w.start_secs);
+                }
                 right.push(w.text.as_str());
             }
         }
-        return (left.join(" "), right.join(" "));
+        let right_ctx_start_byte = first_right_start_secs
+            .filter(|&start_s| start_s < cut_s)
+            .map(|start_s| {
+                let lead_s = match last_left_end_secs {
+                    Some(prev_end) if prev_end < start_s => {
+                        ((prev_end + start_s) * 0.5).max(start_s - 0.16)
+                    }
+                    _ => (start_s - 0.16).max(0.0),
+                };
+                let byte = ((lead_s.max(0.0) * DICTATION_SAMPLE_RATE_HZ as f32 * 2.0).floor()
+                    as usize)
+                    & !1;
+                byte.min(ctx_bytes & !1)
+            });
+        return ContextSplit {
+            left: left.join(" "),
+            right: right.join(" "),
+            right_ctx_start_byte,
+        };
     }
     let prev_words: Vec<&str> = prev_raw.split_whitespace().collect();
     let win_words: Vec<&str> = heard_raw.split_whitespace().collect();
     if prev_words.is_empty() || win_words.len() <= prev_words.len() {
-        return (String::new(), win_words.join(" "));
+        return ContextSplit {
+            left: String::new(),
+            right: win_words.join(" "),
+            right_ctx_start_byte: None,
+        };
     }
     let pn: Vec<String> = prev_words
         .iter()
@@ -313,10 +354,11 @@ fn split_context_decode(
         .collect();
     let wn: Vec<String> = win_words.iter().map(|w| normalize_match_token(w)).collect();
     if wn.starts_with(&pn) {
-        return (
-            win_words[..pn.len()].join(" "),
-            win_words[pn.len()..].join(" "),
-        );
+        return ContextSplit {
+            left: win_words[..pn.len()].join(" "),
+            right: win_words[pn.len()..].join(" "),
+            right_ctx_start_byte: None,
+        };
     }
     // Tolerate a 1-word inflection/punctuation revision near the end of `prev_raw`.
     if pn.len() >= 2 {
@@ -325,13 +367,21 @@ fn split_context_decode(
                 if pn[..ov] == wn[ws..ws + ov] {
                     let split = (ws + pn.len()).min(win_words.len());
                     if split < win_words.len() {
-                        return (win_words[..split].join(" "), win_words[split..].join(" "));
+                        return ContextSplit {
+                            left: win_words[..split].join(" "),
+                            right: win_words[split..].join(" "),
+                            right_ctx_start_byte: None,
+                        };
                     }
                 }
             }
         }
     }
-    (String::new(), win_words.join(" "))
+    ContextSplit {
+        left: String::new(),
+        right: win_words.join(" "),
+        right_ctx_start_byte: None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -858,27 +908,41 @@ impl StreamingPartialTracker {
                 if new_committed_bytes > entry.committed_bytes {
                     if !piece_dropped && !raw.is_empty() {
                         if ctx_bytes > 0 {
-                            let (left, right) = split_context_decode(
+                            let split = split_context_decode(
                                 ctx_bytes,
                                 &entry.provisional_raw_text,
                                 &raw,
                                 heard_words,
                             );
-                            if !left.is_empty() {
-                                let confirmed_chunk =
-                                    if ctx_was_sliced && !entry.provisional_raw_text.is_empty() {
-                                        stitch_context_tail(&entry.provisional_raw_text, &left)
-                                    } else {
-                                        left
-                                    };
+                            if !split.left.is_empty() {
+                                let confirmed_chunk = if ctx_was_sliced
+                                    && !entry.provisional_raw_text.is_empty()
+                                {
+                                    stitch_context_tail(&entry.provisional_raw_text, &split.left)
+                                } else {
+                                    split.left
+                                };
                                 entry.confirmed_raw_text = join_transcript_parts(
                                     &entry.confirmed_raw_text,
                                     &confirmed_chunk,
                                 );
-                                let (kept_pcm, kept_sliced) = retain_provisional_pcm(new_piece_pcm);
+                                let (kept_pcm, kept_sliced) = match split.right_ctx_start_byte {
+                                    Some(start_byte)
+                                        if start_byte < entry.provisional_pcm.len() =>
+                                    {
+                                        let ctx_tail = &entry.provisional_pcm[start_byte..];
+                                        let mut combined = Vec::with_capacity(
+                                            ctx_tail.len() + new_piece_pcm.len(),
+                                        );
+                                        combined.extend_from_slice(ctx_tail);
+                                        combined.extend_from_slice(new_piece_pcm);
+                                        retain_provisional_pcm(&combined)
+                                    }
+                                    _ => retain_provisional_pcm(new_piece_pcm),
+                                };
                                 entry.provisional_pcm = kept_pcm;
                                 entry.provisional_pcm_sliced = kept_sliced;
-                                entry.provisional_raw_text = right;
+                                entry.provisional_raw_text = split.right;
                             } else {
                                 // Phrase fused across the pause (e.g. "425" spanning pause):
                                 // keep the combined phrase provisional until the next pause or Stop.

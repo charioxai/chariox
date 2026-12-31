@@ -2816,22 +2816,27 @@ fn part3a_confirmed_words_never_change_and_word_start_timestamp_keeps_trailing_p
             TimedWord {
                 text: "First".into(),
                 start_secs: 0.24,
+                end_secs: 0.24,
             },
             TimedWord {
                 text: "note".into(),
                 start_secs: 0.80,
+                end_secs: 0.80,
             },
             TimedWord {
                 text: "about".into(),
                 start_secs: 1.28,
+                end_secs: 1.28,
             },
             TimedWord {
                 text: "the".into(),
                 start_secs: 1.44,
+                end_secs: 1.44,
             },
             TimedWord {
                 text: "schedule.".into(),
                 start_secs: 1.68,
+                end_secs: 1.68,
             },
         ],
         false,
@@ -2856,42 +2861,52 @@ fn part3a_confirmed_words_never_change_and_word_start_timestamp_keeps_trailing_p
             TimedWord {
                 text: "First".into(),
                 start_secs: 0.24,
+                end_secs: 0.24,
             },
             TimedWord {
                 text: "note".into(),
                 start_secs: 0.80,
+                end_secs: 0.80,
             },
             TimedWord {
                 text: "about".into(),
                 start_secs: 1.28,
+                end_secs: 1.28,
             },
             TimedWord {
                 text: "the".into(),
                 start_secs: 1.44,
+                end_secs: 1.44,
             },
             TimedWord {
                 text: "schedule.".into(),
                 start_secs: 1.68,
+                end_secs: 1.68,
             },
             TimedWord {
                 text: "Second".into(),
                 start_secs: 2.64,
+                end_secs: 2.64,
             },
             TimedWord {
                 text: "note".into(),
                 start_secs: 3.28,
+                end_secs: 3.28,
             },
             TimedWord {
                 text: "about".into(),
                 start_secs: 3.60,
+                end_secs: 3.60,
             },
             TimedWord {
                 text: "the".into(),
                 start_secs: 3.92,
+                end_secs: 3.92,
             },
             TimedWord {
                 text: "build.".into(),
                 start_secs: 4.30,
+                end_secs: 4.30,
             },
         ],
         false,
@@ -2920,46 +2935,57 @@ fn part3a_confirmed_words_never_change_and_word_start_timestamp_keeps_trailing_p
             TimedWord {
                 text: "Second".into(),
                 start_secs: 0.16,
+                end_secs: 0.16,
             },
             TimedWord {
                 text: "note".into(),
                 start_secs: 0.80,
+                end_secs: 0.80,
             },
             TimedWord {
                 text: "about".into(),
                 start_secs: 1.28,
+                end_secs: 1.28,
             },
             TimedWord {
                 text: "the".into(),
                 start_secs: 1.52,
+                end_secs: 1.52,
             },
             TimedWord {
                 text: "build.".into(),
                 start_secs: 1.84,
+                end_secs: 1.84,
             },
             TimedWord {
                 text: "Third".into(),
                 start_secs: 2.88,
+                end_secs: 2.88,
             },
             TimedWord {
                 text: "note".into(),
                 start_secs: 3.52,
+                end_secs: 3.52,
             },
             TimedWord {
                 text: "before".into(),
                 start_secs: 3.92,
+                end_secs: 3.92,
             },
             TimedWord {
                 text: "we".into(),
                 start_secs: 4.32,
+                end_secs: 4.32,
             },
             TimedWord {
                 text: "wrap".into(),
                 start_secs: 4.56,
+                end_secs: 4.56,
             },
             TimedWord {
                 text: "up.".into(),
                 start_secs: 5.04,
+                end_secs: 5.04,
             },
         ],
         false,
@@ -3034,22 +3060,27 @@ fn part3a_long_clause_overlap_stitch_bounds_memory_and_never_doubles_words_at_se
             TimedWord {
                 text: "we".into(),
                 start_secs: 0.40,
+                end_secs: 0.40,
             },
             TimedWord {
                 text: "need".into(),
                 start_secs: 0.80,
+                end_secs: 0.80,
             },
             TimedWord {
                 text: "425".into(),
                 start_secs: 1.20,
+                end_secs: 1.20,
             },
             TimedWord {
                 text: "items".into(),
                 start_secs: 2.30,
+                end_secs: 2.30,
             },
             TimedWord {
                 text: "delivered.".into(),
                 start_secs: 2.70,
+                end_secs: 2.70,
             },
         ],
         false,
