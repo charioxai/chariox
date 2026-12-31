@@ -18,27 +18,43 @@ fn source_project_copy_opens_no_owner_review() {
 }
 
 async fn kernel_only_human_review() {
-    human_review(false, false).await;
+    human_review(false, false, false).await;
 }
 
 async fn source_project_human_review() {
-    human_review(true, false).await;
+    human_review(true, false, false).await;
 }
 
 // MP-08/MP-11: create the Project/session before linking a distinct Cloud owner.
 #[test]
 fn mp08_mp11_legacy_local_kernel_review_uses_enrolled_terminal_owner() {
     crate::test_support::isolated_env_test!();
-    run_large_stack_async_test("legacy-kernel-human-review", || human_review(false, true));
+    run_large_stack_async_test("legacy-kernel-human-review", || {
+        human_review(false, true, false)
+    });
 }
 
 #[test]
 fn mp08_mp11_legacy_local_project_review_uses_enrolled_terminal_owner() {
     crate::test_support::isolated_env_test!();
-    run_large_stack_async_test("legacy-project-human-review", || human_review(true, true));
+    run_large_stack_async_test("legacy-project-human-review", || {
+        human_review(true, true, false)
+    });
 }
 
-async fn human_review(source_project: bool, legacy_local: bool) {
+#[test]
+fn github_connection_copy_names_only_that_connection_and_its_destination() {
+    crate::test_support::isolated_env_test!();
+    run_large_stack_async_test("github-connection-review", || {
+        human_review(false, false, true)
+    });
+}
+
+async fn human_review(source_project: bool, legacy_local: bool, connection: bool) {
+    use crate::managed_bootstrap::ManagedKernelContextPlan;
+    use crate::managed_context::package::{
+        ManagedContextEventConnectionSelection, ManagedContextKernelSelection,
+    };
     let env = TestMetaRuntimeEnv::new("kernel-only-human-review");
     let worktree = crate::test_support::TestWorktree::new("kernel-only-human-review");
     let mut config = DaemonConfig::for_tests();
@@ -106,12 +122,10 @@ async fn human_review(source_project: bool, legacy_local: bool) {
                     },
                 ],
             };
+        let mut plan = ManagedKernelContextPlan::empty_for_tests("project-copy").package_binding();
+        plan.development = development;
         runtime
-            .review_credential_free_owner_context(
-                &development,
-                "project-copy",
-                "Owner target machine",
-            )
+            .review_credential_free_owner_context(&plan, "Owner target machine")
             .await
             .unwrap();
         let snapshot = runtime.session_snapshot(session.id()).await.unwrap();
@@ -121,16 +135,35 @@ async fn human_review(source_project: bool, legacy_local: bool) {
 
     for choice in ["cancel", "continue"] {
         let context = format!("human-only-{choice}");
-        let development =
-            crate::managed_context::package::ManagedContextDevelopmentSelection::Empty;
+        let mut plan = ManagedKernelContextPlan::empty_for_tests(&context).package_binding();
+        if connection {
+            let authority =
+                crate::event_connection::event_connection_user_id(&projection.snapshot(), owner);
+            runtime
+                .event_connection_registry()
+                .upsert(
+                    &authority,
+                    "example",
+                    chariox_event_protocol::AegsConnectionSummary {
+                        generator_id: "dev.chariox.github".into(),
+                        connection_id: "sample".into(),
+                        status: crate::local::EventConnectionStatus::Ready,
+                        metadata: serde_json::json!({}),
+                        expires_at_ms: None,
+                        updated_at_ms: 1,
+                    },
+                )
+                .unwrap();
+            plan.event_connections = ManagedContextEventConnectionSelection::Selected {
+                connection_ids: vec!["sample".into()],
+            };
+        } else {
+            plan.kernel_context = ManagedContextKernelSelection::SourceKernelWithoutCredentials;
+        }
         let reviewer = runtime.clone();
         let task = tokio::spawn(async move {
             reviewer
-                .review_credential_free_owner_context(
-                    &development,
-                    &context,
-                    "Owner target machine",
-                )
+                .review_credential_free_owner_context(&plan, "Orchard 26")
                 .await
         });
         let interaction = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -148,6 +181,15 @@ async fn human_review(source_project: bool, legacy_local: bool) {
         })
         .await
         .unwrap();
+        if connection {
+            assert_eq!(interaction.title(), Some("Copy connection"));
+            assert_eq!(
+                interaction.message(),
+                "Only this GitHub connection will be copied to Orchard 26."
+            );
+        } else {
+            assert!(interaction.message().contains("kernel extensions"));
+        }
         let id = interaction.id().to_string();
         let attempted = router
             .dispatch_authenticated_runtime_tool_call(

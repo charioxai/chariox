@@ -618,11 +618,7 @@ async fn run_outbound_operation(
                 caller
                     .runtime
                     .review_credential_free_owner_context(
-                        &authoritative_ticket
-                            .context_plan
-                            .package_binding()
-                            .development,
-                        &context_id,
+                        &authoritative_ticket.context_plan.package_binding(),
                         &authoritative_ticket.target.machine_id,
                     )
                     .await

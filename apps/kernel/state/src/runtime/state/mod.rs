@@ -2521,15 +2521,13 @@ impl crate::managed_context::ManagedContextRuntimePort for KernelRuntimeState {
 
     fn review_credential_free_owner_context<'a>(
         &'a self,
-        development: &'a crate::managed_context::package::ManagedContextDevelopmentSelection,
-        context_id: &'a str,
+        plan: &'a crate::managed_context::package::ManagedContextPlanBinding,
         target_machine_id: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), DaemonError>> + Send + 'a>>
     {
         Box::pin(KernelRuntimeState::review_credential_free_owner_context(
             self,
-            development,
-            context_id,
+            plan,
             target_machine_id,
         ))
     }

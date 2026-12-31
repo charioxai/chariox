@@ -1,21 +1,24 @@
 //! MP-08/MP-11: native source confirmation gates credential-free owner copies.
 use super::*;
 use crate::managed_context::owner_managed::admission_error;
-use crate::managed_context::package::ManagedContextDevelopmentSelection;
+use crate::managed_context::package::{
+    ManagedContextDevelopmentSelection, ManagedContextEventConnectionSelection,
+    ManagedContextKernelSelection, ManagedContextPlanBinding,
+};
 use crate::session::{RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle};
 
 impl KernelRuntimeState {
     pub async fn review_credential_free_owner_context(
         &self,
-        development: &ManagedContextDevelopmentSelection,
-        context_id: &str,
+        plan: &ManagedContextPlanBinding,
         target: &str,
     ) -> Result<(), DaemonError> {
         // A Project's Environment holds names and text only, so there is nothing to confirm for it.
-        if matches!(
-            development,
+        let projects = matches!(
+            plan.development,
             ManagedContextDevelopmentSelection::SourceProjects { .. }
-        ) {
+        );
+        if projects && plan.event_connections.is_none() {
             return Ok(());
         }
         // A kernel-only copy has no selected Project. Use an existing owner
@@ -59,15 +62,52 @@ impl KernelRuntimeState {
                     "Open an idle source-kernel session to review kernel context, then retry",
                 )
             })?;
-        let id = format!("owner-context:{context_id}");
+        let id = format!("owner-context:{}", plan.context_id);
+        let (title, message, approve) = match &plan.event_connections {
+            ManagedContextEventConnectionSelection::None => (
+                format!("Ready to copy kernel context to {target}"),
+                "Copy kernel extensions, personal instructions and their packages. No Project or credentials are selected. Review the source content before continuing: automatic credential checks cannot identify every secret in free-form files.".to_string(),
+                "Looks good, continue",
+            ),
+            ManagedContextEventConnectionSelection::Selected { connection_ids } => {
+                let destination = self.copy_destination_name(target);
+                let (title, what) = if let [id] = connection_ids.as_slice() {
+                    let authority = crate::event_connection::event_connection_user_id(&config, owner);
+                    let connection = self.event_connection_registry().get(&authority, id)?
+                        .ok_or_else(|| admission_error("The selected connection is no longer available"))?;
+                    let name = crate::event_connection::known_generator_name(&connection.generator_id);
+                    ("Copy connection", format!("this {name} connection"))
+                } else {
+                    ("Copy connections", format!("these {} event connections", connection_ids.len()))
+                };
+                if plan.kernel_context == ManagedContextKernelSelection::Empty && !projects {
+                    (title.to_string(), format!("Only {what} will be copied to {destination}."), "Copy")
+                } else {
+                    (format!("Copy to {destination}"), format!("Copy {what} along with the other selected items. Review the source content before continuing: automatic credential checks cannot identify every secret in free-form files."), "Looks good, continue")
+                }
+            }
+        };
         let interaction = RuntimeInteraction::for_kernel_operation(
-            &id, &id, format!("Ready to copy kernel context to {target}"),
-            "Copy kernel extensions, personal instructions and their packages. No Project or credentials are selected. Review the source content before continuing: automatic credential checks cannot identify every secret in free-form files.",
+            &id,
+            &id,
+            title,
+            message,
             vec![
-                RuntimeInteractionChoice::new("continue", "Looks good, continue", "continue", Some(RuntimeInteractionChoiceStyle::Primary)),
-                RuntimeInteractionChoice::new("cancel", "Cancel", "cancel", Some(RuntimeInteractionChoiceStyle::Danger)),
+                RuntimeInteractionChoice::new(
+                    "continue",
+                    approve,
+                    "continue",
+                    Some(RuntimeInteractionChoiceStyle::Primary),
+                ),
+                RuntimeInteractionChoice::new(
+                    "cancel",
+                    "Cancel",
+                    "cancel",
+                    Some(RuntimeInteractionChoiceStyle::Danger),
+                ),
             ],
-        ).with_timeout_sec(900);
+        )
+        .with_timeout_sec(900);
         let receiver = self
             .create_kernel_operation_interaction(
                 crate::runtime::state::InteractionSurface::named("owner_context"),
@@ -98,6 +138,31 @@ impl KernelRuntimeState {
                 })
             }
         }
+    }
+
+    fn copy_destination_name(&self, target: &str) -> String {
+        let (machines, kernels) = self.owned.notification_inventory_projection.snapshot();
+        let name = kernels
+            .iter()
+            .filter(|k| k.machine_id == target)
+            .filter_map(|k| k.machine_alias.as_deref())
+            .chain(
+                machines
+                    .iter()
+                    .filter(|m| m.machine_id == target)
+                    .flat_map(|m| {
+                        [
+                            m.machine_alias.as_deref(),
+                            m.os_machine_name.as_deref(),
+                            Some(m.display_name.as_str()),
+                        ]
+                        .into_iter()
+                        .flatten()
+                    }),
+            )
+            .map(str::trim)
+            .find(|name| !name.is_empty() && !name.chars().any(char::is_control));
+        name.unwrap_or(target).to_string()
     }
 }
 

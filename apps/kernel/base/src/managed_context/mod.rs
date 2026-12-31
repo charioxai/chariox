@@ -22,7 +22,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use crate::error::DaemonError;
-use crate::managed_context::package::ManagedContextDevelopmentSelection;
+use crate::managed_context::package::ManagedContextPlanBinding;
 
 pub type VaultExportFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Box<dyn Any + Send>, DaemonError>> + Send + 'a>>;
@@ -38,8 +38,7 @@ pub trait ManagedContextRuntimePort: Send + Sync {
 
     fn review_credential_free_owner_context<'a>(
         &'a self,
-        development: &'a ManagedContextDevelopmentSelection,
-        context_id: &'a str,
+        plan: &'a ManagedContextPlanBinding,
         target_machine_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), DaemonError>> + Send + 'a>>;
 

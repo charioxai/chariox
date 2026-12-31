@@ -138,15 +138,13 @@ async fn owner_context_review_rejects_sudo() {
         ..Default::default()
     });
     f.state.owned.config_projection.update(config);
-    let development = crate::managed_context::package::ManagedContextDevelopmentSelection::Empty;
+    let plan =
+        crate::managed_bootstrap::ManagedKernelContextPlan::empty_for_tests("sudo-owner-review")
+            .package_binding();
     let reviewer = f.state.clone();
     let task = tokio::spawn(async move {
         reviewer
-            .review_credential_free_owner_context(
-                &development,
-                "sudo-owner-review",
-                "Owner target machine",
-            )
+            .review_credential_free_owner_context(&plan, "Owner target machine")
             .await
     });
     let id = "owner-context:sudo-owner-review";
