@@ -101,9 +101,6 @@ async function displayCreditOnce(host, stream, command, signal) {
     if(!(error instanceof DisplayDocumentPending))throw error;
     return {generation:host.generation,frame_sent:false,display_frame:null};
   }
-  if(host.isUncommittedDeferredBlank?.(tab)){
-    return {generation:host.generation,frame_sent:false,display_frame:null};
-  }
   // Recreate the closure when navigation changes the loader binding. Pixels
   // and pending repairs are then invalidated by the new document as usual.
   if (!stream.capture || stream.capture.document !== tab.document_id)

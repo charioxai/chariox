@@ -336,11 +336,6 @@ impl WorkerPeer {
     pub fn is_closed(&self) -> bool {
         *self.control.stopped.borrow()
     }
-    /// True while at least one call permit is reserved (running or queued).
-    pub fn has_active_calls(&self) -> bool {
-        let capacity = self.control.limits.pending_calls + self.control.limits.queued_calls;
-        self.control.slots.available_permits() < capacity
-    }
     pub fn close(&self) {
         self.control.stopped.send_replace(true);
     }

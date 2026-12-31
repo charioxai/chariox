@@ -16,7 +16,6 @@ impl PromptStateOwner {
         prompt_id: &str,
         update: impl FnOnce(&PromptQueueItem) -> Result<SkillTurnAuthority, DaemonError>,
     ) -> Result<PromptQueueItem, DaemonError> {
-        let _writes = self.lock_prompt_state_writes();
         let mut sessions = sessions.write();
         let session = sessions.get_session(session_id)?;
         let mut owner =

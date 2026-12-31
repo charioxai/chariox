@@ -123,9 +123,6 @@ impl OperationalHistoryStore {
             })
             .map(|entry| (entry, HistoryEventTurnContext::default()))
             .collect::<Vec<_>>();
-        if !self.capture_enabled() {
-            return Ok(Vec::new());
-        }
         // MP-08 / MP-11 A09: unknown legacy provenance cannot enter public FTS.
         let events = missing
             .into_iter()

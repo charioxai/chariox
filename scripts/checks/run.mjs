@@ -89,7 +89,7 @@ async function main() {
   const only = option('only')?.split(',')
   const checks = await loadChecks(only)
   const env = process.env
-  const ratcheted = checks.filter(check => check.ratchet !== 'diff' && check.ratchet !== 'none')
+  const ratcheted = checks.filter(check => check.ratchet !== 'diff')
   let accepted
   let baseline
   try {
@@ -107,11 +107,7 @@ async function main() {
     if (check.ratchet === 'diff' && !ctx.base) console.error(`lint:rules: WARNING ${check.name} compared nothing: ${ctx.baseReason}`)
     let findings
     try { findings = check.scan(ctx) } catch (error) { console.error(`lint:rules: ${check.name}: ${error.message}`); process.exit(1) }
-    if (check.ratchet === 'none') {
-      const listFile = listOf(check).file
-      if (existsSync(resolve(root, listFile))) lines.push(`${listFile}:0: allowlist retired (ratchet: 'none'): delete the file`)
-      lines.push(...findings.map(f => `${f.file}:${f.line ?? 0}: ${f.what}. Root fix: ${check.rootFix}. Rule: ${check.rule}`))
-    } else if (check.ratchet === 'diff') lines.push(...findings.map(f => `${f.file}:${f.line ?? 0}: ${f.what}. Root fix: ${check.rootFix}. Rule: ${check.rule}`))
+    if (check.ratchet === 'diff') lines.push(...findings.map(f => `${f.file}:${f.line ?? 0}: ${f.what}. Root fix: ${check.rootFix}. Rule: ${check.rule}`))
     else {
       const list = listOf(check)
       const entries = readList(root, list.file)

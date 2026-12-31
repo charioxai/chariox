@@ -44,19 +44,12 @@ export function CarryProvider({ state, change, navigator, controlsRef, children 
     }
     return pointer.current
   }
-  const focusPrompt = () => window.requestAnimationFrame(() => {
-    const hiddenBar = document.querySelector<HTMLElement>('.prompt-bar[data-desktop-hidden="true"], .prompt-bar[data-phone-folded="true"]')
-    if (hiddenBar) hiddenBar.dispatchEvent(new Event("chariox:unfold-prompt"))
-    const input = document.querySelector<HTMLTextAreaElement>("[data-prompt-input]")
-    input?.focus()
-    input?.setSelectionRange(input.value.length, input.value.length)
-  })
+  const focusPrompt = () => window.requestAnimationFrame(() => { const input = document.querySelector<HTMLTextAreaElement>("[data-prompt-input]"); input?.focus(); input?.setSelectionRange(input.value.length, input.value.length) })
   const workspace = (): CarryRect => {
     const bounds = document.querySelector(".window-layer")?.getBoundingClientRect()
     if (bounds?.width && bounds.height) return { x: bounds.left, y: bounds.top, width: bounds.width, height: bounds.height }
     const top = document.querySelector(".system-bar")?.getBoundingClientRect().bottom || 0
-    const promptBar = document.querySelector<HTMLElement>(".prompt-bar")
-    const bottom = promptBar && promptBar.dataset.desktopHidden !== "true" ? (promptBar.getBoundingClientRect().top || window.innerHeight) : window.innerHeight
+    const bottom = document.querySelector(".prompt-bar")?.getBoundingClientRect().top || window.innerHeight
     return { x: 0, y: top, width: window.innerWidth, height: Math.max(0, bottom - top) }
   }
   const bounds = () => ({ pointer: currentPointer(), viewport: viewport(), workspace: workspace() })

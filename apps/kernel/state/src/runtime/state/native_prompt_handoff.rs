@@ -12,32 +12,6 @@ impl crate::app::NativePromptHandoffPolicy for KernelRuntimeOwnedState {
         base: String,
         handoff_room: Option<usize>,
     ) -> Result<String, DaemonError> {
-        self.prepare_context_with_reserve(crate::app::NativeContextRequest {
-            session_id,
-            agent_id,
-            run_id,
-            prompt_id,
-            steering,
-            base,
-            handoff_room,
-            reserved_bytes: 0,
-        })
-    }
-
-    fn prepare_context_with_reserve(
-        &self,
-        request: crate::app::NativeContextRequest<'_>,
-    ) -> Result<String, DaemonError> {
-        let crate::app::NativeContextRequest {
-            session_id,
-            agent_id,
-            run_id,
-            prompt_id,
-            steering,
-            base,
-            handoff_room,
-            reserved_bytes,
-        } = request;
         self.room_secret_observations.require(session_id, false)?;
         // SessionStart updates the store before UserPromptSubmit; the pump's
         // earlier run snapshot may still describe the previous native session.
@@ -55,8 +29,7 @@ impl crate::app::NativePromptHandoffPolicy for KernelRuntimeOwnedState {
             Some(handoff) => {
                 let handoff =
                     self.revalidate_context_handoff(handoff, session_id, agent_id, prompt_id)?;
-                let room = crate::provider::claude_native_hidden_context_room(&base)
-                    .saturating_sub(reserved_bytes);
+                let room = crate::provider::claude_native_hidden_context_room(&base);
                 let rendered = match handoff_room {
                     Some(prepared) => handoff.render_switch_hidden(room.min(prepared)),
                     None => handoff.render_hidden(room),
@@ -79,10 +52,6 @@ impl crate::app::NativePromptHandoffPolicy for KernelRuntimeOwnedState {
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
-        self.room_secret_observations.scrub(session_id, context)
-    }
-
-    fn scrub_context(&self, session_id: &str, context: String) -> Result<String, DaemonError> {
         self.room_secret_observations.scrub(session_id, context)
     }
 

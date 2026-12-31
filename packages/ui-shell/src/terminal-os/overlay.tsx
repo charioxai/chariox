@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // A modal panel over the shell. It takes keyboard focus when it opens, keeps
 // Tab inside, closes on Escape, and gives focus back to what had it.
-import { useBackdropDismiss } from "./dismiss-gesture.js"
 import { PhoneSheet } from "./phone-sheet.js"
 import { usePhoneOverlay } from "./phone-overlay.js"
 import { useCompact } from "./use-compact.js"
@@ -71,7 +70,6 @@ export const Overlay = memo(function Overlay({ label, className, layer = "", hos
     active && compact && !scoped && !beside,
     dismissible ? () => (home.current ?? close.current)() : undefined,
   )
-  const backdropDismiss = useBackdropDismiss(() => close.current(), { enabled: active && !beside })
   // A provider can replace a focused startup control. Dismissal still belongs to its modal.
   const key = (event: KeyboardEvent | ReactKeyboardEvent) => {
     if (event.defaultPrevented || !active || !panel.current || takesNoInput(panel.current)) return
@@ -164,7 +162,7 @@ export const Overlay = memo(function Overlay({ label, className, layer = "", hos
     }
   }, [active, scoped, beside, deferFocus])
   return createPortal(
-    <div hidden={!open} inert={prewarm || undefined} data-phone-prewarm={prewarm ? "true" : undefined} className={`shell-overlay ${layer}`.trim()} onPointerDown={event => { if (active && !beside && event.target === event.currentTarget && hasOtherOpenModal(panel.current)) event.preventDefault() }} {...backdropDismiss}>
+    <div hidden={!open} inert={prewarm || undefined} data-phone-prewarm={prewarm ? "true" : undefined} className={`shell-overlay ${layer}`.trim()} onPointerDown={event => { if (active && !beside && event.target === event.currentTarget) { if (hasOtherOpenModal(panel.current)) event.preventDefault(); onClose() } }}>
       <div ref={panel} tabIndex={-1} className={className} role={prewarm ? undefined : "dialog"} aria-modal={scoped || prewarm ? undefined : (open || undefined)} aria-hidden={prewarm || undefined} aria-label={label} onKeyDown={key}>
         {active && !scoped && className !== "phone-switcher" && <Sheet back={dismissible ? onClose : undefined} deferFocus={Boolean(deferFocus)} />}
         {children}

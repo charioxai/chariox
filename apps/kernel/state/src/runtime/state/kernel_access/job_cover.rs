@@ -6,7 +6,6 @@
 use super::*;
 use crate::local::{CoverKernelAccessJobRequest, CoveredJob};
 use crate::runtime::kernel_access::{sha256_token, CoveredJobRecord};
-use crate::runtime::state::KernelRuntimeOwnedState;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
@@ -15,12 +14,6 @@ use zeroize::Zeroizing;
 pub const MAX_COVERED_JOBS: usize = 16;
 
 const MAX_JOB_NAME_CHARS: usize = 128;
-
-#[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    pub static BEFORE_REACH_JOB_RECHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        Default::default();
-}
 
 pub fn remove_job_files(jobs: &[CoveredJobRecord]) {
     for job in jobs {
@@ -334,14 +327,16 @@ impl KernelRuntimeState {
             replaced
         };
         remove_job_files(&replaced);
-        #[cfg(any(test, feature = "test-support"))]
-        BEFORE_REACH_JOB_RECHECK.with(|gate| {
-            if let Some(gate) = gate.borrow_mut().take() {
-                gate();
-            }
-        });
         if self.reach_caller_for_run(run_id).is_err() {
-            self.retire_reach_covered_jobs(run_id, Refusal::EndedHolderExited);
+            let dropped = self
+                .owned
+                .kernel_access
+                .lock()
+                .expect("access state poisoned")
+                .reach_covered_jobs
+                .remove(run_id)
+                .unwrap_or_default();
+            remove_job_files(&dropped);
             return Err(Refusal::Ended.error());
         }
         Ok(record.to_wire())
@@ -490,7 +485,17 @@ impl KernelRuntimeState {
     }
 
     pub fn retire_reach_covered_jobs(&self, run_id: &str, refusal: Refusal) {
-        let _ = self.owned.retire_reach_covered_jobs(run_id, refusal);
+        let removed = {
+            let mut state = self
+                .owned
+                .kernel_access
+                .lock()
+                .expect("access state poisoned");
+            let removed = state.reach_covered_jobs.remove(run_id).unwrap_or_default();
+            state.remember_ended_jobs(&removed, refusal);
+            removed
+        };
+        remove_job_files(&removed);
     }
 
     pub fn sweep_reach_covered_jobs(&self) {
@@ -508,27 +513,5 @@ impl KernelRuntimeState {
                 self.retire_reach_covered_jobs(&run_id, Refusal::EndedHolderExited);
             }
         }
-    }
-}
-
-impl KernelRuntimeOwnedState {
-    /// Retires every scheduled job covered by `run_id`, records its refusal digest,
-    /// wakes in-flight gateway waits, and removes the on-disk job token files.
-    pub(crate) fn retire_reach_covered_jobs(
-        &self,
-        run_id: &str,
-        refusal: Refusal,
-    ) -> Vec<CoveredJobRecord> {
-        let removed = {
-            let mut state = self.kernel_access.lock().expect("access state poisoned");
-            let removed = state.reach_covered_jobs.remove(run_id).unwrap_or_default();
-            state.remember_ended_jobs(&removed, refusal);
-            if !removed.is_empty() {
-                state.grant_ended.notify_waiters();
-            }
-            removed
-        };
-        remove_job_files(&removed);
-        removed
     }
 }

@@ -874,8 +874,6 @@ struct Account {
     lists: usize,
     /// Cloud no longer answers for the list.
     silent: bool,
-    /// So many of the next questions for the list fail at once.
-    fail_next: usize,
     /// The kernels each grant names; the grant's token is the same text.
     grants: Vec<String>,
 }
@@ -922,18 +920,11 @@ async fn cloud_and_relay(
             };
             let is_list = request.starts_with(b"GET /relay/targets?");
             if is_list {
-                let (silent, fails) = {
+                let silent = {
                     let mut known = known.lock().unwrap();
                     known.lists += 1;
-                    let fails = known.fail_next > 0;
-                    known.fail_next = known.fail_next.saturating_sub(1);
-                    (known.silent, fails)
+                    known.silent
                 };
-                if fails {
-                    let refusal = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-                    stream.write_all(refusal.as_bytes()).await.unwrap();
-                    continue;
-                }
                 if silent {
                     // The caller's time limit, and longer than the gap between two questions.
                     tokio::time::sleep(Duration::from_millis(1_200)).await;
@@ -1082,17 +1073,10 @@ async fn an_agent_reaches_a_kernel_that_connected_after_the_kept_list() {
 /// How often Cloud's list is asked in one minute while 20 agents keep asking for kernels that
 /// are off, `named` in turn. This is what `find_kernel_or_machine` asks Cloud, and when; the
 /// socket to the relay keeps real time and cannot follow the test's clock.
-async fn list_questions_for_kernels_that_are_off(
-    named: &[&'static str],
-    cloud_fails: bool,
-) -> usize {
+async fn list_questions_for_kernels_that_are_off(named: &[&'static str]) -> usize {
     let mut linked = vec![("one", true)];
     linked.extend(named.iter().map(|name| (*name, false)));
     let (config, account) = cloud_and_relay(&linked).await;
-    if cloud_fails {
-        metadata_discovery_config(&config).await.unwrap();
-        account.lock().unwrap().fail_next = usize::MAX;
-    }
     let agents = (0..20).map(|agent| {
         let config = &config;
         let name = named[agent % named.len()];
@@ -1122,8 +1106,7 @@ async fn list_questions_for_kernels_that_are_off(
 
 /// What the attempts of one `get_live_kernel` ask Cloud for a kernel that is off.
 async fn three_attempts(config: &DaemonConfig, name: &str) {
-    let began = tokio::time::Instant::now();
-    for attempt in 0..RELAY_METADATA_ATTEMPTS {
+    for attempt in 1..=RELAY_METADATA_ATTEMPTS as u64 {
         let granted = crate::runtime::cloud_api_client::relay_metadata_discovery_config_to_find(
             config,
             name,
@@ -1132,7 +1115,11 @@ async fn three_attempts(config: &DaemonConfig, name: &str) {
         .await
         .unwrap();
         assert_eq!(granted.relay_token.as_deref(), Some("one"));
-        pause_after_attempt(config, name, attempt, began).await;
+        // It pauses between its attempts, not after the last one.
+        if attempt < RELAY_METADATA_ATTEMPTS as u64 {
+            let delay = RELAY_METADATA_RETRY_BASE_DELAY_MS * attempt;
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
     }
 }
 
@@ -1527,169 +1514,17 @@ async fn a_kernel_that_is_off_is_refused_and_no_grant_names_it() {
 
 #[tokio::test]
 async fn agents_asking_for_a_kernel_that_is_off_ask_cloud_a_bounded_number_of_times() {
-    let twenty = [
+    let one = list_questions_for_kernels_that_are_off(&["off"]).await;
+    let all = list_questions_for_kernels_that_are_off(&[
         "off01", "off02", "off03", "off04", "off05", "off06", "off07", "off08", "off09", "off10",
         "off11", "off12", "off13", "off14", "off15", "off16", "off17", "off18", "off19", "off20",
-    ];
-    // A Cloud that fails at once is asked no more often than one that answers.
-    for cloud_fails in [false, true] {
-        let one = list_questions_for_kernels_that_are_off(&["off"], cloud_fails).await;
-        let all = list_questions_for_kernels_that_are_off(&twenty, cloud_fails).await;
-        println!(
-            "COUNT off, Cloud fails {cloud_fails}: list questions in a minute, 20 agents: one kernel {one}, 20 kernels {all}"
-        );
-        assert!(one <= 18, "{one} questions for one kernel");
-        assert!(all <= 64, "{all} questions: more than one a second");
-    }
-}
-
-// Cloud fails for a moment just as the machine returns. v0.1.2 asked again with every attempt.
-#[tokio::test]
-async fn one_failed_question_hides_no_kernel_that_returned() {
-    for named in ["two", "machine-two", "name-of-two"] {
-        for fails_in_the_search in [false, true] {
-            let (config, account) = cloud_and_relay(&[("one", true), ("two", false)]).await;
-            let profile = config.cloud_relay.as_ref().unwrap();
-            metadata_discovery_config(&config).await.unwrap();
-            account.lock().unwrap().fail_next = 1;
-            tokio::time::sleep(Duration::from_millis(1_100)).await;
-            if !fails_in_the_search {
-                assert!(!authorization::lists_online(profile, named).await.unwrap());
-            }
-            {
-                let mut account = account.lock().unwrap();
-                account.linked.insert("two", true);
-                account.connected.insert("two");
-            }
-            let started = tokio::time::Instant::now();
-            let peer = find_kernel_or_machine(&config, named, true).await.unwrap();
-            let took = started.elapsed();
-            let found: Vec<_> = found(peer).into_iter().map(|k| k.kernel_id).collect();
-            let case = format!("{named}, failure in the search {fails_in_the_search}");
-            println!("FAILED ONCE {case}: {found:?} after {took:?}");
-            assert_eq!(found, ["two"], "{case}");
-            assert!(took < Duration::from_millis(2_500), "{case}: {took:?}");
-            assert_eq!(account.lock().unwrap().lists, 3, "{case}");
-        }
-    }
-}
-
-// A request to a peer whose key is not known yet. The list was read right before the peer
-// connected, so all three attempts together are too short for a new one.
-#[tokio::test]
-async fn a_request_right_after_the_list_reaches_a_kernel_that_just_connected() {
-    let (config, account) = cloud_and_relay(&[("one", true), ("two", false)]).await;
-    metadata_discovery_config(&config).await.unwrap();
-    {
-        let mut account = account.lock().unwrap();
-        account.linked.insert("two", true);
-        account.connected.insert("two");
-    }
-    let started = tokio::time::Instant::now();
-    assert_eq!(
-        get_live_peer(&config, "two").await.unwrap().kernel_id,
-        "two"
+    ])
+    .await;
+    println!(
+        "COUNT off: list questions in a minute, 20 agents: one kernel {one}, 20 kernels {all}"
     );
-    let took = started.elapsed();
-    assert!(took < Duration::from_millis(1_800), "{took:?}");
-    assert_eq!(account.lock().unwrap().lists, 2);
-    // One that is off costs no more than the three attempts and the rest of that second.
-    let started = tokio::time::Instant::now();
-    get_live_peer(&config, "three").await.unwrap_err();
-    let took = started.elapsed();
-    assert!(took < Duration::from_millis(1_800), "{took:?}");
-}
-
-/// Uses up the extra questions of the minute for `named`.
-async fn exhaust_extra_questions(
-    config: &DaemonConfig,
-    account: &Arc<std::sync::Mutex<Account>>,
-    named: &str,
-) {
-    let profile = config.cloud_relay.as_ref().unwrap();
-    while account.lock().unwrap().lists < 6 {
-        let _ = authorization::lists_online(profile, named).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// Cloud and a relay with the kernels `linked`, just before "two" connects. The extra questions of
-/// the minute for `named` are used up.
-async fn two_returns_after_the_extra_questions(
-    linked: &[(&'static str, bool)],
-    named: &str,
-) -> DaemonConfig {
-    let (config, account) = cloud_and_relay(linked).await;
-    exhaust_extra_questions(&config, &account, named).await;
-    let mut account = account.lock().unwrap();
-    account.linked.insert("two", true);
-    account.connected.insert("two");
-    drop(account);
-    config
-}
-
-// Copying an account or a Vault entry.
-#[tokio::test]
-async fn a_copy_finds_a_machine_that_just_returned() {
-    let config =
-        two_returns_after_the_extra_questions(&[("one", true), ("two", false)], "two").await;
-    let started = tokio::time::Instant::now();
-    let found = find_live_kernel(&config, "two").await.unwrap();
-    println!("COPY found after {:?}", started.elapsed());
-    assert_eq!(found.kernel_id, "two");
-    assert!(started.elapsed() < Duration::from_secs(7));
-}
-
-// Moving an agent to a machine by its name.
-#[tokio::test]
-async fn an_agent_moves_to_a_machine_that_just_returned() {
-    let linked = [("one", true), ("two", false), ("busy", true)];
-    // Bootstrap all three apps before exhausting the extra questions or starting any timer,
-    // so synchronous app setup never starves sibling futures on the single-threaded runtime
-    // or ages out the freshly prepared directory state.
-    let mut prepared = Vec::with_capacity(3);
-    for named in ["machine-two", "name-of-two", "name-of-busy"] {
-        let (config, account) = cloud_and_relay(&linked).await;
-        let route = crate::app::DaemonApp::bootstrap(config.clone())
-            .unwrap()
-            .remote_worker_route();
-        assert_eq!(account.lock().unwrap().lists, 0);
-        prepared.push((named, config, account, route));
-    }
-    let [(n0, c0, a0, r0), (n1, c1, a1, r1), (n2, c2, a2, r2)]: [_; 3] =
-        prepared.try_into().ok().unwrap();
-    tokio::join!(
-        exhaust_extra_questions(&c0, &a0, n0),
-        exhaust_extra_questions(&c1, &a1, n1),
-        exhaust_extra_questions(&c2, &a2, n2),
-    );
-    for account in [&a0, &a1, &a2] {
-        let mut account = account.lock().unwrap();
-        account.linked.insert("two", true);
-        account.connected.insert("two");
-    }
-    let [f0, f1, f2] =
-        [(n0, c0, r0), (n1, c1, r1), (n2, c2, r2)].map(|(named, config, route)| async move {
-            let since = tokio::time::Instant::now();
-            let discovery = route
-                .remote_worker_discovery_config(named, config)
-                .await
-                .unwrap();
-            let worker = route
-                .select_remote_kernel_for_machine_with_config(named, "codex", &discovery, since)
-                .await
-                .map(|kernel| kernel.kernel_id);
-            println!("MOVE to {named}: {worker:?} after {:?}", since.elapsed());
-            (worker, since.elapsed())
-        });
-    let (machine, name, busy) = tokio::join!(f0, f1, f2);
-    for (worker, took) in [machine, name] {
-        assert_eq!(worker.unwrap(), "two");
-        assert!(took < Duration::from_secs(7), "{took:?}");
-    }
-    // It is there and takes no agents: no newer list changes that.
-    assert!(busy.0.is_err());
-    assert!(busy.1 < Duration::from_secs(1), "{:?}", busy.1);
+    assert!(one <= 18, "{one} questions for one kernel");
+    assert!(all <= 64, "{all} questions: more than one a second");
 }
 
 // One message makes three attempts.
@@ -1753,35 +1588,4 @@ async fn an_agent_never_reaches_a_removed_kernel() {
     let account = account.lock().unwrap();
     assert!(account.connected.contains("two"));
     assert_eq!(account.grants, ["one+two", "one"]);
-}
-
-// Every event to a machine that is off looks for it, for 2 s at most. With the extra questions of
-// the minute used up no new list comes for it, so the last attempt waits for none.
-#[tokio::test]
-async fn an_event_to_a_machine_that_stays_off_waits_for_no_question() {
-    let (config, account) = cloud_and_relay(&[("one", true)]).await;
-    let profile = config.cloud_relay.as_ref().unwrap();
-    let ask = || async {
-        assert!(!authorization::lists_online(profile, "off").await.unwrap());
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    let began = tokio::time::Instant::now();
-    while began.elapsed() < Duration::from_secs(8) {
-        ask().await;
-    }
-    // The list is read again when it is 5 s old. Right after that the next question is a second away.
-    let lists = account.lock().unwrap().lists;
-    while account.lock().unwrap().lists == lists {
-        ask().await;
-    }
-    let now = tokio::time::Instant::now();
-    let wait = |named: &'static str| authorization::until_last_attempt(&config, named, now);
-    assert_eq!(wait("off").await, Duration::ZERO);
-    assert!(wait("not-asked-for-yet").await > Duration::ZERO);
-    get_live_peer(&config, "off").await.unwrap_err();
-    assert!(
-        now.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        now.elapsed()
-    );
 }

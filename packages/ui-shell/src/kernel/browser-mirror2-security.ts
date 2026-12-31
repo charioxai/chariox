@@ -43,13 +43,8 @@ function finite(values: readonly unknown[]): boolean {
 }
 
 const layoutSize = (value: unknown, min: number, max: number): boolean => Number.isSafeInteger(value) && (value as number) >= min && (value as number) <= max
-// Single same-document fragment-ID character class shared with `apps/kernel/slice-linux-docker/docker/kernel-browser-mirror2-observer.mjs` (parity test enforced).
-export const MIRROR2_FRAGMENT_BODY = '[\\p{L}\\p{N}_:.-]'
-const SVG_FRAGMENT_REQ = new RegExp(`^#${MIRROR2_FRAGMENT_BODY}+$`, 'u')
-const SVG_FRAGMENT_OPT = new RegExp(`^#${MIRROR2_FRAGMENT_BODY}*$`, 'u')
-const ATTR_FRAGMENT_URL = new RegExp(`^\\s*url\\(\\s*(?:"(#${MIRROR2_FRAGMENT_BODY}+)"|'(#${MIRROR2_FRAGMENT_BODY}+)'|(#${MIRROR2_FRAGMENT_BODY}+))\\s*\\)\\s*$`, 'u')
 const CSS_URL_ALL = /url\s*\(/gi
-const CSS_URL_ALLOWED = new RegExp(`url\\("(?:mr:r[0-9]{1,9}|#${MIRROR2_FRAGMENT_BODY}*)"\\)`, 'gu')
+const CSS_URL_ALLOWED = /url\("(?:mr:r[0-9]{1,9}|#[\w-]*)"\)/g
 const CSS_FORBIDDEN = /@import|expression\s*\(|javascript:|-moz-binding|(?:^|[;{\s])behavior\s*:/i
 // A CSS-escaped function name (`u\72l(`) would still fetch: none may remain.
 // Scan linearly from each backslash instead of using a backtracking regex so large stylesheets
@@ -117,9 +112,9 @@ function validateAttrs(record: Mirror2Record, visited = false): void {
     const lower = name.toLowerCase()
     if (!/^[a-zA-Z_:][-a-zA-Z0-9_:.]*$/.test(name) || name.length > 256 || typeof value !== 'string' || value.length > 65536 || lower.startsWith('on') || /javascript:/i.test(value)) fail('attribute')
     if (lower === 'style') { validateMirror2Css(value); continue }
-    if (lower === 'href') { if (!((value === '#' || visited && value === '') && !record.ns && (record.tag === 'a' || record.tag === 'area') || record.ns === 'svg' && SVG_FRAGMENT_OPT.test(value))) fail('link'); continue }
+    if (lower === 'href') { if (!((value === '#' || visited && value === '') && !record.ns && (record.tag === 'a' || record.tag === 'area') || record.ns === 'svg' && /^#[\w-]*$/.test(value))) fail('link'); continue }
     // `class` is a CSS selector token list (never fetched by the browser) and commonly holds Tailwind arbitrary `url(...)` classes.
-    if (DENY_ATTR.has(lower) || lower !== 'class' && /url\s*\(/i.test(value) && !ATTR_FRAGMENT_URL.test(value)) fail('attribute')
+    if (DENY_ATTR.has(lower) || lower !== 'class' && /url\s*\(/i.test(value) && !/^\s*url\(\s*["']?#[\w-]+["']?\s*\)\s*$/.test(value)) fail('attribute')
   }
   if (!record.ns && record.tag === 'input' && attrs.type !== undefined && !INPUT_TYPES.has(attrs.type.toLowerCase())) fail('form type')
   const editable = attrs.contenteditable
@@ -142,9 +137,9 @@ export function validMirror2Sprite(text: string, view: Window & typeof globalThi
       for (const { name, value } of Array.from(element.attributes)) {
         const lower = name.toLowerCase()
         if (!/^[a-zA-Z_][-a-zA-Z0-9_.]*$/.test(name) && lower !== 'xmlns' && lower !== 'xmlns:xlink' || lower.startsWith('on') || /javascript:/i.test(value)) return false
-        if (lower === 'href') { if (!SVG_FRAGMENT_REQ.test(value)) return false; continue }
+        if (lower === 'href') { if (!/^#[\w-]+$/.test(value)) return false; continue }
         if (lower === 'style') { validateMirror2Css(value); continue }
-        if (DENY_ATTR.has(lower) || /url\s*\(/i.test(value) && !ATTR_FRAGMENT_URL.test(value)) return false
+        if (DENY_ATTR.has(lower) || /url\s*\(/i.test(value) && !/^\s*url\(\s*["']?#[\w-]+["']?\s*\)\s*$/.test(value)) return false
       }
     }
     for (const node of Array.from(doc.childNodes)) if (node !== root) return false

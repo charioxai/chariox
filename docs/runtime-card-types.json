@@ -81,19 +81,7 @@
   },
   {
     "type": "credential_secret",
-    "class": "person action or answer",
-    "copy": {
-      "sign_in_action": "Sign in",
-      "save_action": "Save",
-      "vault_binding_subtitle": "Will be saved in your Vault for {host}.",
-      "username_label": "Username",
-      "username_placeholder": "Username or email",
-      "password_label": "Password",
-      "password_placeholder": "Password",
-      "missing_field_error": "Enter your {field}.",
-      "missing_username_error": "Enter your username.",
-      "missing_password_error": "Enter your password."
-    }
+    "class": "person action or answer"
   },
   {
     "type": "vault_unlock",

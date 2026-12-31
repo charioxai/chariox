@@ -259,7 +259,7 @@ test("row 1800: reopened Browser with watch() parked in state_wait waits for fre
   await new Promise(resolve => setTimeout(resolve, 10))
   // While waiting on coordinateHomeOpen, controller2 must stay in opening state (never drop into empty "+" state).
   assert.equal(controller2.homeOpening, true, "reopened controller reports homeOpening while waiting")
-  assert.equal(controller2.homeOpened, false, "homeOpened stays false while waiting so modal keeps 'Loading page…'")
+  assert.equal(controller2.homeOpened, false, "homeOpened stays false while waiting so modal keeps 'Opening the home page…'")
 
   const stopWatch = controller2.watch(() => false)
   await parkedWaitStarted.promise

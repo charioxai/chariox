@@ -129,7 +129,6 @@ export function useAppContractUpdate({
   installationId,
   appId,
   title,
-  knownInFlight,
   onUpdated,
 }: {
   readonly active: boolean
@@ -139,7 +138,6 @@ export function useAppContractUpdate({
   readonly installationId: string
   readonly appId?: string
   readonly title: string
-  readonly knownInFlight?: StoreInstallProgress
   readonly onUpdated?: () => void
 }) {
   const [state, setState] = useState<AppContractUpdateState>({ kind: "idle" })
@@ -409,11 +407,7 @@ export function useAppContractUpdate({
     const epoch = ++runEpochRef.current
     setState({ kind: "updating", message: "Starting update…", step: "starting" })
 
-    // Reuse an already-observed in-flight Store update when available; otherwise re-check before starting a new request.
-    if (knownInFlight && knownInFlight.appId === targetAppId && !hasEnded(knownInFlight)) {
-      followUpdate(epoch, targetAppId, knownInFlight.requestId, targetVersion, knownInFlight.step)
-      return
-    }
+    // Re-check for an already-running Store update before initiating a new request.
     try {
       const running = await readStoreInstalls(req => navigator.requestKernel(kernelId, req))
       if (runEpochRef.current !== epoch) return
@@ -496,7 +490,7 @@ export function useAppContractUpdate({
         appId: targetAppId,
       })
     }
-  }, [active, appId, clearPoll, developer, followUpdate, kernelId, knownInFlight, navigator, state, title, windowOpen])
+  }, [active, appId, clearPoll, developer, followUpdate, kernelId, navigator, state, title, windowOpen])
 
   useEffect(() => {
     if (!active) {

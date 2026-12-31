@@ -371,7 +371,6 @@ mod tests {
                     reply: None,
                     withdrawn: false,
                     files: Vec::new(),
-                    site_login: false,
                 });
             }
             Ok(crate::provider::ProviderNativeInteractionResolution {
@@ -380,7 +379,6 @@ mod tests {
                 reply: Some("allow".into()),
                 withdrawn: false,
                 files: Vec::new(),
-                site_login: false,
             })
         }
     }

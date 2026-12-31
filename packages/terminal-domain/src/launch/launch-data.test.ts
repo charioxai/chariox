@@ -15,7 +15,7 @@ import {
   registeredProviders,
   type ProviderCatalog,
 } from "./provider-catalog.js"
-import { recordedCatalogSnapshotReply, recordedKernelReply, registerRecordedKernelProviders } from "../kernel-wire/recorded-kernel-wire.fixture.js"
+import { recordedKernelReply, registerRecordedKernelProviders } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 
 test("legacy catalogs at 567 and 599 struct contracts never send null", () => {
   assert.deepEqual(catalogRequest(533, null), { GetProviderCatalog: {} })
@@ -60,20 +60,27 @@ test("readCatalogReply stores providers on LaunchCatalog and preserves them when
     provider_commands: "cmd-1",
     terminal_commands: "term-1",
   }
-  const first = readCatalogReply(recordedCatalogSnapshotReply({
-    revisions,
-    provider_catalog: { all: [], connected: [], default: {} },
-    provider_accounts: [],
-    provider_commands: recordedKernelReply("provider-command-catalogs").ProviderCommandCatalogs.catalogs,
-  }), null)
+  const first = readCatalogReply({
+    ClientCatalogSnapshot: {
+      snapshot: {
+        revisions,
+        provider_catalog: { all: [], connected: [], default: {} },
+        provider_accounts: [],
+        provider_commands: recordedKernelReply("provider-command-catalogs").ProviderCommandCatalogs.catalogs,
+      },
+    },
+  }, null)
   assert.ok(first)
   assert.deepEqual(first.providers?.map((entry) => entry.id), ["antigravity", "claude", "codex", "opencode"])
   assert.deepEqual(registeredProviders().map((entry) => entry.id), ["antigravity", "claude", "codex", "opencode"])
 
-  const unchanged = readCatalogReply(recordedCatalogSnapshotReply(
-    { revisions },
-    { omit: ["provider_catalog", "provider_accounts", "provider_commands", "terminal_commands"] },
-  ), first)
+  const unchanged = readCatalogReply({
+    ClientCatalogSnapshot: {
+      snapshot: {
+        revisions,
+      },
+    },
+  }, first)
   assert.ok(unchanged)
   assert.deepEqual(unchanged.providers, first.providers)
 })
@@ -108,12 +115,16 @@ test("row 1001: readCatalogReply derives provider registry from L18.3 provider_c
     default: { antigravity: "gemini-4-neon", "claude-p": "claude-sonnet-5-5", codex: "gpt-0.2-example", opencode: "big-pickle" },
   }
 
-  const parsed = readCatalogReply(recordedCatalogSnapshotReply({
-    revisions,
-    provider_catalog: l183Catalog,
-    provider_accounts: [],
-    provider_commands: l183ProviderCommands,
-  }), null)
+  const parsed = readCatalogReply({
+    ClientCatalogSnapshot: {
+      snapshot: {
+        revisions,
+        provider_catalog: l183Catalog,
+        provider_accounts: [],
+        provider_commands: l183ProviderCommands,
+      },
+    },
+  }, null)
   assert.ok(parsed)
   assert.deepEqual(registeredProviders().map((entry) => entry.id), ["antigravity", "claude", "codex", "opencode"])
   assert.deepEqual(parsed.providers?.map((entry) => entry.id), ["antigravity", "claude", "codex", "opencode"])
@@ -136,18 +147,26 @@ test("row 1001: readCatalogReply derives provider registry from L18.3 provider_c
 
   // Delta catalog refresh after an initially empty catalog still picks up prefixed backends when provider_commands is omitted.
   clearProviderRegistry()
-  const initialEmpty = readCatalogReply(recordedCatalogSnapshotReply({
-    revisions: { ...revisions, provider_catalog: "cat-empty" },
-    provider_catalog: { all: [], connected: [], default: {} },
-    provider_accounts: [],
-    provider_commands: l183ProviderCommands,
-  }), null)
+  const initialEmpty = readCatalogReply({
+    ClientCatalogSnapshot: {
+      snapshot: {
+        revisions: { ...revisions, provider_catalog: "cat-empty" },
+        provider_catalog: { all: [], connected: [], default: {} },
+        provider_accounts: [],
+        provider_commands: l183ProviderCommands,
+      },
+    },
+  }, null)
   assert.ok(initialEmpty)
   assert.deepEqual(providerCatalogBackendOptions(initialEmpty.catalog), [])
-  const afterSignIn = readCatalogReply(recordedCatalogSnapshotReply(
-    { revisions, provider_catalog: l183Catalog },
-    { omit: ["provider_accounts", "provider_commands", "terminal_commands"] },
-  ), initialEmpty)
+  const afterSignIn = readCatalogReply({
+    ClientCatalogSnapshot: {
+      snapshot: {
+        revisions,
+        provider_catalog: l183Catalog,
+      },
+    },
+  }, initialEmpty)
   assert.ok(afterSignIn)
   assert.deepEqual(providerCatalogBackendOptions(afterSignIn.catalog), ["antigravity", "claude-p", "claude-headless", "codex", "opencode"])
 })
@@ -176,19 +195,27 @@ test("row 1001 P1: pre-registry derived entries never overwrite authoritative wi
   }
 
   // 1. Authoritative L19+ kernel registers first; degraded L18.3 kernel replies second and must not overwrite it.
-  const l19 = readCatalogReply(recordedCatalogSnapshotReply({
-    revisions,
-    provider_catalog: claudeMultiCatalog,
-    provider_accounts: [],
-    provider_commands: recordedKernelReply("provider-command-catalogs").ProviderCommandCatalogs.catalogs,
-  }), null)
+  const l19 = readCatalogReply({
+    ClientCatalogSnapshot: {
+      snapshot: {
+        revisions,
+        provider_catalog: claudeMultiCatalog,
+        provider_accounts: [],
+        provider_commands: recordedKernelReply("provider-command-catalogs").ProviderCommandCatalogs.catalogs,
+      },
+    },
+  }, null)
   assert.ok(l19)
-  const degradedL183 = readCatalogReply(recordedCatalogSnapshotReply({
-    revisions,
-    provider_catalog: emptyCatalog,
-    provider_accounts: [],
-    provider_commands: l183Commands,
-  }), null)
+  const degradedL183 = readCatalogReply({
+    ClientCatalogSnapshot: {
+      snapshot: {
+        revisions,
+        provider_catalog: emptyCatalog,
+        provider_accounts: [],
+        provider_commands: l183Commands,
+      },
+    },
+  }, null)
   assert.ok(degradedL183)
   assert.deepEqual(
     registeredProviders().find((entry) => entry.id === "claude")?.backends.map((b) => b.id),
@@ -199,19 +226,27 @@ test("row 1001 P1: pre-registry derived entries never overwrite authoritative wi
 
   // 2. Two L18.3 kernels: multi-backend derived entry must not be downgraded by a second degraded L18.3 kernel.
   clearProviderRegistry()
-  const richL183 = readCatalogReply(recordedCatalogSnapshotReply({
-    revisions,
-    provider_catalog: claudeMultiCatalog,
-    provider_accounts: [],
-    provider_commands: l183Commands,
-  }), null)
+  const richL183 = readCatalogReply({
+    ClientCatalogSnapshot: {
+      snapshot: {
+        revisions,
+        provider_catalog: claudeMultiCatalog,
+        provider_accounts: [],
+        provider_commands: l183Commands,
+      },
+    },
+  }, null)
   assert.ok(richL183)
-  readCatalogReply(recordedCatalogSnapshotReply({
-    revisions,
-    provider_catalog: emptyCatalog,
-    provider_accounts: [],
-    provider_commands: l183Commands,
-  }), null)
+  readCatalogReply({
+    ClientCatalogSnapshot: {
+      snapshot: {
+        revisions,
+        provider_catalog: emptyCatalog,
+        provider_accounts: [],
+        provider_commands: l183Commands,
+      },
+    },
+  }, null)
   assert.deepEqual(
     registeredProviders().find((entry) => entry.id === "claude")?.backends.map((b) => b.id),
     ["claude-p", "claude-headless"],
@@ -220,18 +255,26 @@ test("row 1001 P1: pre-registry derived entries never overwrite authoritative wi
 
   // 3. Degraded L18.3 replies first; authoritative L19+ kernel replies second and replaces it.
   clearProviderRegistry()
-  readCatalogReply(recordedCatalogSnapshotReply({
-    revisions,
-    provider_catalog: emptyCatalog,
-    provider_accounts: [],
-    provider_commands: l183Commands,
-  }), null)
-  readCatalogReply(recordedCatalogSnapshotReply({
-    revisions,
-    provider_catalog: claudeMultiCatalog,
-    provider_accounts: [],
-    provider_commands: recordedKernelReply("provider-command-catalogs").ProviderCommandCatalogs.catalogs,
-  }), null)
+  readCatalogReply({
+    ClientCatalogSnapshot: {
+      snapshot: {
+        revisions,
+        provider_catalog: emptyCatalog,
+        provider_accounts: [],
+        provider_commands: l183Commands,
+      },
+    },
+  }, null)
+  readCatalogReply({
+    ClientCatalogSnapshot: {
+      snapshot: {
+        revisions,
+        provider_catalog: claudeMultiCatalog,
+        provider_accounts: [],
+        provider_commands: recordedKernelReply("provider-command-catalogs").ProviderCommandCatalogs.catalogs,
+      },
+    },
+  }, null)
   assert.deepEqual(
     registeredProviders().find((entry) => entry.id === "claude")?.backends.map((b) => b.id),
     ["claude-p", "claude-headless"],
@@ -264,17 +307,25 @@ test("row 1001 P2: catalog deltas never mutate authoritative L19+ entries, and d
     codex: { provider: "codex", display_name: "Codex", backends: [{ id: "codex", label: "Codex" }], hosts_third_party_models: false, source: "shipped", discovery: "none", commands: [] },
     opencode: { provider: "opencode", display_name: "OpenCode", backends: [{ id: "opencode", label: "OpenCode" }], hosts_third_party_models: true, source: "shipped", discovery: "none", commands: [] },
   }
-  const l19First = readCatalogReply(recordedCatalogSnapshotReply({
-    revisions: rev1,
-    provider_catalog: { all: [], connected: [], default: {} },
-    provider_accounts: [],
-    provider_commands: listingKernelCommands,
-  }), null)
+  const l19First = readCatalogReply({
+    ClientCatalogSnapshot: {
+      snapshot: {
+        revisions: rev1,
+        provider_catalog: { all: [], connected: [], default: {} },
+        provider_accounts: [],
+        provider_commands: listingKernelCommands,
+      },
+    },
+  }, null)
   assert.ok(l19First)
-  const l19Delta = readCatalogReply(recordedCatalogSnapshotReply(
-    { revisions: rev2, provider_catalog: thirdPartyProxyCatalog },
-    { omit: ["provider_accounts", "provider_commands", "terminal_commands"] },
-  ), l19First)
+  const l19Delta = readCatalogReply({
+    ClientCatalogSnapshot: {
+      snapshot: {
+        revisions: rev2,
+        provider_catalog: thirdPartyProxyCatalog,
+      },
+    },
+  }, l19First)
   assert.ok(l19Delta)
   assert.deepEqual(
     registeredProviders().find((entry) => entry.id === "codex")?.backends,
@@ -289,12 +340,16 @@ test("row 1001 P2: catalog deltas never mutate authoritative L19+ entries, and d
     codex: { provider: "codex", source: "shipped", discovery: "none", commands: [] },
     opencode: { provider: "opencode", source: "shipped", discovery: "none", commands: [] },
   }
-  const derivedFirst = readCatalogReply(recordedCatalogSnapshotReply({
-    revisions: rev1,
-    provider_catalog: thirdPartyProxyCatalog,
-    provider_accounts: [],
-    provider_commands: l183Commands,
-  }), null)
+  const derivedFirst = readCatalogReply({
+    ClientCatalogSnapshot: {
+      snapshot: {
+        revisions: rev1,
+        provider_catalog: thirdPartyProxyCatalog,
+        provider_accounts: [],
+        provider_commands: l183Commands,
+      },
+    },
+  }, null)
   assert.ok(derivedFirst)
   const exactCodexCatalog: ProviderCatalog = {
     all: [
@@ -304,10 +359,14 @@ test("row 1001 P2: catalog deltas never mutate authoritative L19+ entries, and d
     connected: ["opencode", "codex-proxy", "codex"],
     default: { opencode: "big-pickle", codex: "gpt-0.2-example" },
   }
-  const derivedRecovered = readCatalogReply(recordedCatalogSnapshotReply(
-    { revisions: rev2, provider_catalog: exactCodexCatalog },
-    { omit: ["provider_accounts", "provider_commands", "terminal_commands"] },
-  ), derivedFirst)
+  const derivedRecovered = readCatalogReply({
+    ClientCatalogSnapshot: {
+      snapshot: {
+        revisions: rev2,
+        provider_catalog: exactCodexCatalog,
+      },
+    },
+  }, derivedFirst)
   assert.ok(derivedRecovered)
   assert.deepEqual(
     registeredProviders().find((entry) => entry.id === "codex")?.backends,

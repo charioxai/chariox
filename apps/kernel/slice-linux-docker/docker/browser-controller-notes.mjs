@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 import { withBrowserFrames } from "./browser-controller-frames.mjs";
 import { observationProtectedVariants } from "./browser-controller-snapshot.mjs";
 // MD-N2 / MP-08 / MP-11: runs ONLY in the #607 controller isolated world.
@@ -90,18 +88,12 @@ function installNoteObserver() {
     dirty=false;
     protectedVariants=variants;
     const selection = document.getSelection();
-    if (!selection) return null;
-    let range = null;
+    if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null;
+    let range = selection.getRangeAt(0);
     if (typeof selection.getComposedRanges==='function') {
       const composed=selection.getComposedRanges({shadowRoots:roots().filter(root=>root instanceof ShadowRoot)});
-      if (composed.length===1 && !composed[0].collapsed) {
-        if (composed[0].startContainer.getRootNode()!==composed[0].endContainer.getRootNode()) return null;
-        range=document.createRange();range.setStart(composed[0].startContainer,composed[0].startOffset);range.setEnd(composed[0].endContainer,composed[0].endOffset);
-      }
-    }
-    if (!range) {
-      if (selection.isCollapsed || selection.rangeCount !== 1) return null;
-      range = selection.getRangeAt(0);
+      if (composed.length!==1) return null;
+      range=document.createRange();range.setStart(composed[0].startContainer,composed[0].startOffset);range.setEnd(composed[0].endContainer,composed[0].endOffset);
     }
     const root=range.startContainer.getRootNode();
     if (root!==range.endContainer.getRootNode()) return null;

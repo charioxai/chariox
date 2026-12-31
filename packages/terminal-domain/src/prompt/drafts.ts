@@ -19,22 +19,8 @@ interface RecoveryPart { readonly id: string; readonly sendId: string; readonly 
 interface StoredPromptDraft { readonly draft: PromptDraft; readonly recovery: readonly RecoveryPart[] }
 const emptyStoredDraft: StoredPromptDraft = { draft: emptyPromptDraft, recovery: [] }
 const draftLimit = 2 * 1024 * 1024
-/** Client-side file handles waiting to be uploaded via kernel file transfer; kept in tab memory and backed by IndexedDB across reload when available. */
-export const PROMPT_UPLOAD_ATTACHMENT_PREFIX = "chariox-terminal://prompt-upload/"
-export const isPendingUploadAttachment = (attachment: Pick<PromptAttachment, "url">): boolean =>
-  attachment.url.startsWith(PROMPT_UPLOAD_ATTACHMENT_PREFIX)
-/** Client-side attachment whose bytes are kept outside localStorage (IndexedDB or in-memory file handle). */
-export const isExternalDraftAttachment = (attachment: Pick<PromptAttachment, "url" | "contents_base64">): boolean =>
-  attachment.contents_base64 == null && attachment.url.startsWith("chariox-terminal://")
-export const withoutExternalDraftAttachments = (draft: PromptDraft): PromptDraft =>
-  draft.attachments.some(isExternalDraftAttachment)
-    ? { ...draft, attachments: draft.attachments.filter(attachment => !isExternalDraftAttachment(attachment)) }
-    : draft
 const singleAttachmentBytes = (attachment: PromptAttachment) => Math.ceil((attachment.contents_base64?.length ?? 0) * 3 / 4)
 const attachmentBytes = (draft: PromptDraft) => draft.attachments.reduce((sum, attachment) => sum + singleAttachmentBytes(attachment), 0)
-/** True when a draft carries an external stub, pending-upload handle, or inline attachments exceeding the 2 MB localStorage cap. */
-export const hasLargeDraftAttachments = (draft: PromptDraft): boolean =>
-  draft.attachments.length > 0 && (draft.attachments.some(isExternalDraftAttachment) || attachmentBytes(draft) > draftLimit)
 function isDraft(value: unknown): value is PromptDraft {
   if (!value || typeof value !== "object") return false
   const draft = value as PromptDraft

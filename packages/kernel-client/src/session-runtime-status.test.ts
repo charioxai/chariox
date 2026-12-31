@@ -42,7 +42,6 @@ import {
   agentRuntimeStateFromProjection,
   sessionAgentHasUnreadIdleOutput,
   sessionAgentPaneStatusBadge,
-  sessionAgentPaneStatusBadgeForSession,
   sessionAgentRuntimeActivityProjection,
   sessionAgentRuntimeActivityStatus,
   sessionAgentRuntimeDisplayState,
@@ -305,32 +304,6 @@ test("sessionAgentPaneStatusBadge projects explicit activity and prompt work", (
     agent: { ...idleAgent, state: "Error" },
     activeLabel: null,
   }), { label: "ERROR", tone: "error" })
-  assert.deepEqual(sessionAgentPaneStatusBadgeForSession({
-    session: {
-      id: "s1",
-      alias: "Room",
-      agents: [],
-      prompt_states: {},
-      agent_activity: {
-        "agent-1": { status: "error", busy: false, active_prompt_count: 0, queued_prompt_count: 0, unread_idle_output: false, waiting: false },
-      },
-    } as never,
-    agent: {
-      id: "agent-1",
-      agent_ref: "agent-1",
-      session_id: "s1",
-      provider: "claude",
-      state: "Error",
-      usage_limit_stop: {
-        provider: "claude",
-        account_profile: "work",
-        prompt_id: "p1",
-        stopped_at_ms: 1,
-        state: { state: "asking" },
-      },
-    } as never,
-    activeLabel: null,
-  }), { label: "USAGE OVER", tone: "error" })
   assert.deepEqual(sessionAgentPaneStatusBadge({
     agent: idleAgent,
     activeLabel: "patching",

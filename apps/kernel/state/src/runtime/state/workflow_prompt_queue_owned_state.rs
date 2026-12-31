@@ -702,10 +702,7 @@ impl KernelRuntimeOwnedState {
                         None,
                         self.attachment_store
                             .list_session_attachment_ids(&session_id),
-                        format!(
-                            "A scheduled workflow could not start: {}",
-                            crate::error::person_error_message(&error)
-                        ),
+                        format!("A scheduled workflow could not start: {error}"),
                     );
                 }
             }
@@ -1704,10 +1701,7 @@ impl KernelRuntimeOwnedState {
                             None,
                             self.attachment_store
                                 .list_session_attachment_ids(session_id),
-                            format!(
-                                "Failed to start a workflow instance: {}",
-                                crate::error::person_error_message(&error)
-                            ),
+                            format!("Failed to start a workflow instance: {error}"),
                         );
                         return accumulated;
                     }
@@ -1749,10 +1743,7 @@ impl KernelRuntimeOwnedState {
                                 None,
                                 self.attachment_store
                                     .list_session_attachment_ids(session_id),
-                                format!(
-                                    "Could not start a waiting task: {}",
-                                    crate::error::person_error_message(&error)
-                                ),
+                                format!("Could not start a waiting task: {error}"),
                             );
                             accumulated
                         }
@@ -1764,10 +1755,7 @@ impl KernelRuntimeOwnedState {
                         None,
                         self.attachment_store
                             .list_session_attachment_ids(session_id),
-                        format!(
-                            "Could not start a waiting workflow message: {}",
-                            crate::error::person_error_message(&error)
-                        ),
+                        format!("Could not start a waiting workflow message: {error}"),
                     );
                     return accumulated;
                 }
@@ -1855,10 +1843,7 @@ impl KernelRuntimeOwnedState {
             None,
             self.attachment_store
                 .list_session_attachment_ids(session_id),
-            format!(
-                "A waiting workflow message failed: {}",
-                crate::error::person_error_message(error)
-            ),
+            format!("A waiting workflow message failed: {error}"),
         );
     }
 

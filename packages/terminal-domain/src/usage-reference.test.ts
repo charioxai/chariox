@@ -16,8 +16,6 @@ import type { ClientStorage } from "./platform/client-storage.js"
 import type { KernelLinkStatus } from "./platform/kernel-link.js"
 import { startNavigator } from "./navigator/navigator.js"
 import { entry, FakeDirectory, FakeLink, kernelId, manualTimers, settle, snapshot } from "./navigator/test-support.js"
-import { clearProviderRegistry, readProviderRegistry, setProviderRegistry } from "./launch/provider-catalog.js"
-import { registerRecordedKernelProviders } from "./kernel-wire/recorded-kernel-wire.fixture.js"
 
 const agentReply = (agent = "a", used = 20) => ({ AgentUsageSnapshot: { snapshot: { session_id: "r", agent_id: agent, context: { used_tokens: used, limit_tokens: 100, observed_at_ms: 7 }, route: { target: "Local", target_kernel_id: "k" } } } })
 
@@ -385,9 +383,7 @@ test("usage meters say how old they are and show a window past its reset as not 
   assert.equal(failed.status, "Not measured yet")
 })
 
-test("MP-08/10 unlinked Claude and signed-in OpenCode explain their account status", (t) => {
-  registerRecordedKernelProviders()
-  t.after(registerRecordedKernelProviders)
+test("MP-08/10 unlinked Claude and signed-in OpenCode explain their account status", () => {
   const account = { ...meterAccount, account_id: "claude-empty", provider: "claude", label: "claude-1", auth_state: "not_configured", services: [], kernelId: kernelId("k"), kernelName: "Home", usage: { availability: "unavailable" } }
   const empty = providerUsageView([account])[0]!.accounts[0]!
   assert.equal(empty.status, "Not signed in")
@@ -396,14 +392,6 @@ test("MP-08/10 unlinked Claude and signed-in OpenCode explain their account stat
   assert.equal(open.status, "Login saved")
   assert.equal(open.statusTitle, "OpenCode Go, OpenCode Zen")
   assert.equal(open.meters.length, 0, "login state never invents plan usage")
-  assert.equal(providerUsageView([{ ...account, provider: "antigravity", account_id: "ag-linked", auth_state: "authenticated", services: [] }])[0]!.accounts[0]!.status, "Login saved")
-
-  // Older kernel omits reports_usage_meters: defaults cleanly to meter-reporting without naming any provider.
-  clearProviderRegistry()
-  setProviderRegistry(readProviderRegistry({
-    acme: { provider: "acme", display_name: "Acme", backends: [{ id: "acme", label: "Acme" }], hosts_third_party_models: false },
-  })!)
-  assert.equal(providerUsageView([{ ...account, provider: "acme", account_id: "acme-1", auth_state: "authenticated", services: [] }])[0]!.accounts[0]!.status, "Usage not checked")
 })
 
 test("MP-08/10 equal account labels are not account identities", () => {

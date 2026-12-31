@@ -5,9 +5,16 @@
 // announces it on every device ("<agent> is calling <number>" with Hang up / Take over).
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
+  callHangupRequest,
+  callInstructRequest,
+  callSetAudioRouteRequest,
+  callTakeOverRequest,
   phoneStatusResource,
+  readPhoneActionResponse,
+  whenKernelReady,
   type CallSnapshot,
   type KernelId,
+  type KernelRequest,
   type Navigator,
   type OutlineKernel,
   type PhoneStatus,
@@ -40,6 +47,16 @@ function pruneMapByKeys(current: ReadonlyMap<string, string>, liveKeys: Readonly
   const next = new Map<string, string>()
   for (const [key, message] of current) if (liveKeys.has(key)) next.set(key, message)
   return next
+}
+
+function mergeCallSnapshot(status: PhoneStatus, updated: CallSnapshot): PhoneStatus | null {
+  const existing = status.open_calls.find(call => call.call_id === updated.call_id)
+  // Never resurrect a call that already ended or disappeared on the live `calls` feed while the RPC was in flight.
+  if (updated.state !== "ended" && (!existing || existing.state === "ended")) return null
+  const openCalls = updated.state === "ended"
+    ? status.open_calls.filter(call => call.call_id !== updated.call_id)
+    : status.open_calls.map(call => (call.call_id === updated.call_id ? updated : call))
+  return { ...status, open_calls: openCalls }
 }
 
 const agentCallFailureFallback = (action: "hangup" | "take_over"): string =>
@@ -200,6 +217,47 @@ export function activePersonCallEntries(
     }
   }
   return entries
+}
+
+export function useRemoteCallHangup() {
+  return useKeyedAction<[ActiveRemoteCallEntry, Navigator["requestKernel"]]>(
+    "phone.remote-call.hangup",
+    entry => entry.key,
+    async (entry, requestKernel) => {
+      const response = await requestKernel(entry.kernel.id, callHangupRequest(entry.call.call_id))
+      if (!response || typeof response !== "object" || !("Call" in response)) {
+        throw new Error("The machine did not confirm the call action.")
+      }
+    },
+    {
+      failureMessage: agentCallFailureFallback("hangup"),
+      failureDetails: entry => ({ machineName: entry.kernel.name }),
+    },
+  )
+}
+
+// After a reconnect only a fresh status can confirm the original call. Retry the read, never the hangup.
+export async function remoteCallStillOpen(
+  entry: ActiveRemoteCallEntry,
+  kernels: Navigator["kernels"],
+  requestKernel: Navigator["requestKernel"],
+  cancelled: () => boolean,
+): Promise<boolean> {
+  const kernelId = entry.kernel.id
+  const statusRequest: KernelRequest = { Call: { command: { op: "status" } } }
+  for (let attempt = 0; attempt < 12; attempt++) {
+    await whenKernelReady(kernels, kernelId)
+    if (cancelled()) return false
+    try {
+      const response = await requestKernel(kernelId, statusRequest)
+      if (cancelled() || !response || typeof response !== "object" || !("Call" in response)) return false
+      const fresh = phoneStatusResource.sanitize(response.Call)
+      return fresh?.open_calls.some(call => call.call_id === entry.call.call_id && call.state !== "ended") ?? false
+    } catch {
+      if (attempt < 11) await new Promise(resolve => setTimeout(resolve, 300))
+    }
+  }
+  return false
 }
 
 export function useActiveAgentCalls(
@@ -389,18 +447,28 @@ export function useActiveAgentCalls(
         if (queued.kernelId === kernelId) { hasQueued = true; break }
       }
       if (hasQueued) {
-        void import("./active-agent-calls-rpc.js").then(({ pollQueuedHangupStatus }) => pollQueuedHangupStatus({
-          navigator,
-          kernelId,
-          isActive: () => active,
-          stillQueued: () => {
+        const statusReq: KernelRequest = { Call: { command: { op: "status" } } }
+        void (async () => {
+          for (let attempt = 0; attempt < 12 && active; attempt++) {
+            let stillQueued = false
             for (const queued of queuedHangupsRef.current.values()) {
-              if (queued.kernelId === kernelId) return true
+              if (queued.kernelId === kernelId) { stillQueued = true; break }
             }
-            return false
-          },
-          onFresh: fresh => flushQueuedHangupRef.current(kernelId, fresh),
-        })).catch(() => {})
+            if (!stillQueued) return
+            try {
+              const response = await navigator.requestKernel(kernelId, statusReq)
+              if (!active || !response || typeof response !== "object" || !("Call" in response)) return
+              const fresh = phoneStatusResource.sanitize((response as { readonly Call: unknown }).Call)
+              if (fresh) {
+                flushQueuedHangupRef.current(kernelId, fresh)
+                return
+              }
+              return
+            } catch {
+              if (attempt < 11) await new Promise(resolve => setTimeout(resolve, 300))
+            }
+          }
+        })()
       }
       return stop
     })
@@ -465,16 +533,16 @@ export function useActiveAgentCalls(
     return ids as ReadonlySet<KernelId>
   }, [byKernel])
 
-  const applyCallSnapshot = useCallback((kernelId: KernelId, updated: CallSnapshot, merge: typeof import("./active-agent-calls-rpc.js").mergeCallSnapshot) => {
+  const applyCallSnapshot = useCallback((kernelId: KernelId, updated: CallSnapshot) => {
     const current = byKernelRef.current.get(kernelId)
     const fallbackStoreView = !current ? dataStore?.view(phoneStatusResource, kernelId, undefined) : undefined
     const base = current ?? (fallbackStoreView?.state === "data" ? fallbackStoreView.data : undefined)
-    const mergedForStore = base ? merge(base, updated) : null
+    const mergedForStore = base ? mergeCallSnapshot(base, updated) : null
     if (mergedForStore) dataStore?.put(phoneStatusResource, kernelId, undefined, mergedForStore)
     setByKernel(previous => {
       const status = previous.get(kernelId)
       if (!status) return previous
-      const merged = merge(status, updated)
+      const merged = mergeCallSnapshot(status, updated)
       if (!merged) return previous
       const next = new Map(previous)
       next.set(kernelId, merged)
@@ -489,11 +557,16 @@ export function useActiveAgentCalls(
       setPending(current => new Set(current).add(entry.key))
       clearTimedError(actionErrorTimersRef.current, setActionErrors, entry.key)
       try {
-        const rpc = await import("./active-agent-calls-rpc.js")
-        const updated = await rpc.sendTakeOverCall(navigator, entry.kernel.id, entry.call.call_id)
-        if (updated) {
-          applyCallSnapshot(entry.kernel.id, updated, rpc.mergeCallSnapshot)
+        const response = await navigator.requestKernel(entry.kernel.id, callTakeOverRequest(entry.call.call_id))
+        if (!response || typeof response !== "object" || !("Call" in response)) {
+          throw new Error("The machine did not confirm the call action.")
+        }
+        try {
+          const updated = readPhoneActionResponse(response).detail.call
+          applyCallSnapshot(entry.kernel.id, updated)
           onCall?.(updated)
+        } catch {
+          // Live `calls` feed will still deliver the updated snapshot.
         }
       } catch (error) {
         const message = formatRollbackReason(agentCallFailureFallback("take_over"), error, { machineName: entry.kernel.name })
@@ -522,11 +595,16 @@ export function useActiveAgentCalls(
       setPending(current => new Set(current).add(hangupKey))
       clearTimedError(actionErrorTimersRef.current, setActionErrors, entry.key)
       try {
-        const rpc = await import("./active-agent-calls-rpc.js")
-        const updated = await rpc.sendHangupCall(navigator, entry.kernel.id, entry.call.call_id)
-        if (updated) {
-          applyCallSnapshot(entry.kernel.id, updated, rpc.mergeCallSnapshot)
+        const response = await navigator.requestKernel(entry.kernel.id, callHangupRequest(entry.call.call_id))
+        if (!response || typeof response !== "object" || !("Call" in response)) {
+          throw new Error("The machine did not confirm the call action.")
+        }
+        try {
+          const updated = readPhoneActionResponse(response).detail.call
+          applyCallSnapshot(entry.kernel.id, updated)
           onCall?.(updated)
+        } catch {
+          // Live `calls` feed will still deliver the updated snapshot.
         }
       } catch (error) {
         const message = formatRollbackReason(agentCallFailureFallback("hangup"), error, { machineName: entry.kernel.name })
@@ -618,9 +696,19 @@ export function useActiveAgentCalls(
       })
       clearTimedError(audioErrorTimersRef.current, setAudioErrors, entry.key)
       try {
-        const rpc = await import("./active-agent-calls-rpc.js")
-        const updated = await rpc.sendSetCallAudioRoute(navigator, entry.kernel.id, entry.call.call_id, muted, speaker)
-        if (updated) applyCallSnapshot(entry.kernel.id, updated, rpc.mergeCallSnapshot)
+        const response = await navigator.requestKernel(
+          entry.kernel.id,
+          callSetAudioRouteRequest(entry.call.call_id, muted, speaker),
+        )
+        if (!response || typeof response !== "object" || !("Call" in response)) {
+          throw new Error("The machine did not confirm the audio change.")
+        }
+        try {
+          const updated = readPhoneActionResponse(response).detail.call
+          applyCallSnapshot(entry.kernel.id, updated)
+        } catch {
+          // Live `calls` feed will still deliver the updated snapshot.
+        }
       } catch (error) {
         const message = formatRollbackReason("Couldn’t change call audio", error, { machineName: entry.kernel.name })
         setTimedError(audioErrorTimersRef.current, setAudioErrors, entry.key, message)
@@ -640,9 +728,12 @@ export function useActiveAgentCalls(
     "phone.agent-call.guide",
     (kernelId: KernelId, callId: string, _text: string) => `${kernelId}\u0000guide\u0000${callId}`,
     async (kernelId: KernelId, callId: string, text: string) => {
-      if (!text.trim()) return
-      const rpc = await import("./active-agent-calls-rpc.js")
-      await rpc.sendGuideCall(navigator, kernelId, callId, text)
+      const trimmed = text.trim()
+      if (!trimmed) return
+      const response = await navigator.requestKernel(kernelId, callInstructRequest(callId, trimmed))
+      if (!response || typeof response !== "object" || !("Call" in response)) {
+        throw new Error("The machine did not confirm the call guidance.")
+      }
     },
   )
 

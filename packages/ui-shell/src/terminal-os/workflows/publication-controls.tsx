@@ -3,10 +3,9 @@
 import { memo, useEffect, useState } from "react"
 import { ActionControl } from "../action-control.js"
 import { reportUiError } from "../ui-error.js"
-import { plainPublicationRuntimeError, publicationOpenUrl, publicationRuntimeError, publicationStatus } from "@chariox/terminal-domain/workflows"
+import { disableWorkflowPublicationRequest, publicationOpenUrl, publicationRuntimeError, publicationStatus } from "@chariox/terminal-domain"
 import type { RuntimeWorkflowPublicationSummary } from "@chariox/kernel-transport/runtime-types"
-import type { WorkflowSession } from "../data/workflow-session.js"
-import { workflowOperations } from "../data/workflow-operations.js"
+import type { WorkflowSession } from "./workflow-session.js"
 
 type Props = { readonly publication: RuntimeWorkflowPublicationSummary; readonly roomId: string; readonly controller: WorkflowSession; readonly run: (action: () => Promise<unknown>) => void }
 
@@ -18,33 +17,21 @@ export const PublicationCard = memo(function PublicationCard({ publication, room
 
 const PublicationControls = memo(function PublicationControls({ publication, roomId, controller, run }: Props) {
   const [controlling, setControlling] = useState(false)
-  const [startError, setStartError] = useState("")
   const status = publicationStatus(publication), address = publicationOpenUrl(publication), error = publicationRuntimeError(publication)
   const disabled = publication.enabled === false, appEvents = publication.kind === "event_based"
   const running = ["running", "ready", "starting"].includes(status.label)
-  const shownError = running || disabled ? "" : plainPublicationRuntimeError(startError || error)
-  useEffect(() => { if (running) setStartError("") }, [running])
   useEffect(() => { if (error) reportUiError("workflow.trigger-runtime", error) }, [error])
   const control = (action: "start" | "stop") => run(async () => {
     setControlling(true)
-    setStartError("")
     try { await controller.publicationRuntime(publication.id, action) }
-    catch (cause) {
-      reportUiError("workflow.trigger-control", cause)
-      if (action === "start") setStartError(plainPublicationRuntimeError(cause) || "The trigger could not start on this machine.")
-    }
+    catch (cause) { reportUiError("workflow.trigger-control", cause) }
     finally { setControlling(false) }
   })
   return <div className="workflow-trigger-row" data-publication-controls={publication.id}>
-    <span>
-      <strong>{status.label}</strong>
-      {shownError
-        ? <small role="alert" data-publication-error>{shownError}</small>
-        : <small>{address ?? (disabled ? "Disabled" : appEvents ? "Delivers App events" : "No address yet. Start the trigger to get one.")}</small>}
-    </span>
+    <span><strong>{status.label}</strong><small>{address ?? (disabled ? "Disabled" : appEvents ? "Delivers App events" : "No address yet. Start the trigger to get one.")}</small></span>
     <span>
       {disabled || appEvents ? null : <ActionControl action="workflow.publication"><button type="button" className={running ? "button-secondary button-compact" : "button-inverted button-compact"} disabled={controlling} onClick={() => control(running ? "stop" : "start")}>{running ? "Stop" : "Start"}</button></ActionControl>}
-      {disabled ? null : <ActionControl action="workflow.publication"><button type="button" className="button-secondary button-compact" onClick={() => run(() => workflowOperations(controller, roomId).disablePublication(publication.id))}>Disable</button></ActionControl>}
+      {disabled ? null : <ActionControl action="workflow.publication"><button type="button" className="button-secondary button-compact" onClick={() => run(() => controller.request(disableWorkflowPublicationRequest(roomId, publication.id)))}>Disable</button></ActionControl>}
     </span>
   </div>
 })

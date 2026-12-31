@@ -171,91 +171,6 @@ pub fn ensure_browser_secret_target_is_editable(
     })
 }
 
-pub fn ensure_browser_username_target_is_editable(
-    status: &serde_json::Value,
-    target: Option<&str>,
-) -> Result<(), DaemonError> {
-    let target = target.map(str::trim).filter(|value| !value.is_empty());
-    let field = match target {
-        Some(target) => status
-            .get("fields")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|fields| {
-                fields.iter().find(|field| {
-                    ["selector", "field_id"].iter().any(|key| {
-                        field
-                            .get(key)
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|value| value == target)
-                    })
-                })
-            }),
-        None => status.get("focusedElement"),
-    };
-    let is_username_field = field.is_some_and(|field| {
-        let is_input = field.get("kind").and_then(serde_json::Value::as_str) == Some("field")
-            && field
-                .get("tag")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|tag| tag.eq_ignore_ascii_case("input"))
-            && field
-                .get("contentEditable")
-                .and_then(serde_json::Value::as_bool)
-                != Some(true)
-            && field.get("disabled").and_then(serde_json::Value::as_bool) != Some(true)
-            && field.get("readOnly").and_then(serde_json::Value::as_bool) != Some(true);
-        if !is_input {
-            return false;
-        }
-        let input_type = field
-            .get("type")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or("text");
-        if !input_type.eq_ignore_ascii_case("text") && !input_type.eq_ignore_ascii_case("email") {
-            return false;
-        }
-        if field
-            .get("role")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|role| role.trim().eq_ignore_ascii_case("searchbox"))
-        {
-            return false;
-        }
-        if field
-            .get("inputMode")
-            .or_else(|| field.get("inputmode"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|mode| {
-                matches!(
-                    mode.trim().to_ascii_lowercase().as_str(),
-                    "numeric" | "decimal" | "tel" | "url" | "search"
-                )
-            })
-        {
-            return false;
-        }
-        if field
-            .get("autocomplete")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(
-                crate::runtime::state::kernel_browser_secret_runtime::autocomplete_forbids_username,
-            )
-        {
-            return false;
-        }
-        true
-    });
-    if is_username_field {
-        return Ok(());
-    }
-    Err(DaemonError::LocalTransport {
-        operation: "runtime_tool_paste_secret_to_slice",
-        message: "paste_secret_to_slice with field=username requires an observed editable text or email input (never search, address, free text, payment, or code fields)".to_string(),
-    })
-}
-
 pub fn browser_selector(selector: Option<&str>, field_id: Option<&str>) -> Option<String> {
     selector
         .or(field_id)
@@ -288,7 +203,6 @@ mod tests {
         });
         let args = crate::transport::runtime_tools::PasteSecretToSliceArgs {
             credential_id: "demo".to_string(),
-            field: crate::transport::runtime_tools::BrowserCredentialField::Password,
             submit: false,
             expected_host: Some("accounts.google.com".to_string()),
             expected_url: None,
@@ -372,44 +286,5 @@ mod tests {
             ensure_browser_secret_target_is_editable(&status, Some("field:readonly-password"))
                 .is_err()
         );
-    }
-
-    #[test]
-    fn browser_username_target_accepts_only_text_or_email_inputs() {
-        let status = serde_json::json!({
-            "fields": [
-                {"kind":"field","field_id":"f:text","tag":"input","type":"text","disabled":false,"readOnly":false},
-                {"kind":"field","field_id":"f:email","tag":"input","type":"email","disabled":false,"readOnly":false,"autocomplete":"username"},
-                {"kind":"field","field_id":"f:search","tag":"input","type":"search","disabled":false,"readOnly":false},
-                {"kind":"field","field_id":"f:searchbox","tag":"input","type":"text","role":"searchbox","disabled":false,"readOnly":false},
-                {"kind":"field","field_id":"f:url","tag":"input","type":"url","disabled":false,"readOnly":false},
-                {"kind":"field","field_id":"f:password","tag":"input","type":"password","disabled":false,"readOnly":false},
-                {"kind":"field","field_id":"f:textarea","tag":"textarea","disabled":false,"readOnly":false},
-                {"kind":"field","field_id":"f:cc","tag":"input","type":"text","autocomplete":"cc-number","disabled":false,"readOnly":false},
-                {"kind":"field","field_id":"f:otp","tag":"input","type":"text","autocomplete":"one-time-code","disabled":false,"readOnly":false},
-                {"kind":"field","field_id":"f:addr","tag":"input","type":"text","autocomplete":"street-address","disabled":false,"readOnly":false},
-                {"kind":"field","field_id":"f:num","tag":"input","type":"text","inputMode":"numeric","disabled":false,"readOnly":false}
-            ]
-        });
-        ensure_browser_username_target_is_editable(&status, Some("f:text"))
-            .expect("text input accepted");
-        ensure_browser_username_target_is_editable(&status, Some("f:email"))
-            .expect("email input accepted");
-        for rejected in [
-            "f:search",
-            "f:searchbox",
-            "f:url",
-            "f:password",
-            "f:textarea",
-            "f:cc",
-            "f:otp",
-            "f:addr",
-            "f:num",
-        ] {
-            assert!(
-                ensure_browser_username_target_is_editable(&status, Some(rejected)).is_err(),
-                "{rejected} must be refused for username fill"
-            );
-        }
     }
 }

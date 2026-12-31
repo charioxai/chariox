@@ -22,24 +22,6 @@ impl KernelRuntimeOwnedState {
         announced.insert(task.task_id.clone(), task.revision) != Some(task.revision)
     }
 
-    /// True when `agent_id` has an active or resumable (`Working`, `Waiting`, or `Blocked`)
-    /// task in `room_id` that still owes a reply.
-    pub(crate) fn agent_has_open_reply_task(&self, room_id: &str, agent_id: &str) -> bool {
-        self.durable_state_store
-            .agent_tasks(Some(room_id), Some(agent_id))
-            .unwrap_or_default()
-            .iter()
-            .any(|task| {
-                matches!(
-                    task.state,
-                    ExecutionState::Working | ExecutionState::Waiting | ExecutionState::Blocked
-                ) && self
-                    .durable_state_store
-                    .agent_task_owes_reply(task)
-                    .unwrap_or(false)
-            })
-    }
-
     /// Returns true when this admission created the task.
     pub fn admit_agent_task(
         &self,
@@ -1431,9 +1413,6 @@ impl KernelRuntimeState {
             ),
         );
         if waiting_for_usage && !(event.urgent && self.resume_for_urgent_message(target).await?) {
-            if event.urgent {
-                self.mark_delayed_urgent_delivery_notice(&event)?;
-            }
             self.publish_task_change(target_room);
             let name = target.alias().unwrap_or(target.agent_ref());
             let (status, note) = if event.urgent {
@@ -1864,7 +1843,6 @@ impl KernelRuntimeState {
     pub async fn settle_prompts_steered_into(
         &self,
         task: &AgentTaskExecution,
-        failure: Option<&crate::provider::TurnOutcome>,
     ) -> Result<(), DaemonError> {
         let Some(run) = task.provider_run_id.as_deref() else {
             return Ok(());
@@ -1885,44 +1863,13 @@ impl KernelRuntimeState {
                 "",
                 crate::session::PromptStatus::Completed,
             );
-            let target_failed_block = task.state == ExecutionState::Blocked
-                && (failure.is_some_and(crate::provider::TurnOutcome::is_error)
-                    || (failure.is_none()
-                        && task.owner_action.is_none()
-                        && !task.reason.is_empty()));
-            let target_failed = (task.state == ExecutionState::Cancelled
-                && !task.cancelled_on_purpose())
-                || target_failed_block;
-            let agent_cancelled = task.state == ExecutionState::Cancelled
-                && task.recorded_cancel_initiator() == ledger::CancelInitiator::Agent;
-            let settlement = if (task.state == ExecutionState::Cancelled
-                && !task.stopped_by_owner()
-                && !agent_cancelled)
-                || target_failed_block
-            {
-                let reason = if task.reason.is_empty() {
-                    failure
-                        .map(crate::provider::TurnOutcome::notice)
-                        .unwrap_or_default()
-                } else {
-                    task.reason.clone()
-                };
-                ledger::end_failed_turn(store, &steered, reason)?.map(|ended| (ended, false))
-            } else {
-                if agent_cancelled {
-                    let _ = store.agent_lifecycle(Operation::NoteTurnCancel {
-                        task: steered.task_id.clone(),
-                        initiator: ledger::CancelInitiator::Agent,
-                    });
-                }
-                self.owned.settle_agent_task(
-                    &task.room_id,
-                    &task.agent_id,
-                    &source,
-                    run,
-                    task.state == ExecutionState::Cancelled,
-                )?
-            };
+            let settlement = self.owned.settle_agent_task(
+                &task.room_id,
+                &task.agent_id,
+                &source,
+                run,
+                task.state == ExecutionState::Cancelled,
+            )?;
             crate::logging::info_with_fields(
                 "runtime.agent_lifecycle",
                 "a prompt steered into a turn settled with that turn",
@@ -1932,12 +1879,7 @@ impl KernelRuntimeState {
                     "state": settlement.as_ref().map(|(settled, _)| &settled.state),
                 }),
             );
-            Box::pin(self.finish_failed_agent_task_settlement(
-                settlement,
-                &source,
-                target_failed.then_some(failure).flatten(),
-            ))
-            .await?;
+            Box::pin(self.finish_agent_task_settlement(settlement, &source)).await?;
         }
         Ok(())
     }
@@ -1953,13 +1895,12 @@ impl KernelRuntimeState {
         let _settlement_guard = self.hold_task_settlement(&task.task_id);
         if task.state != ExecutionState::Working {
             self.owned.agent_wakes.task_settled(&task.task_id);
-            Box::pin(self.settle_prompts_steered_into(&task, failure)).await?;
+            Box::pin(self.settle_prompts_steered_into(&task)).await?;
         }
         match task.state {
             // Row 2760: a normal Done turn leaves pending or late-steered decisions on the
             // assistant so they wake its next turn instead of jumping over it to the person.
             ExecutionState::Done => {
-                self.owned.record_wait_started(&task);
                 self.settle_done_turn_decisions(
                     &task.room_id,
                     &task.agent_id,
@@ -2051,9 +1992,8 @@ impl KernelRuntimeState {
             && matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
             && (!resources_unsettled || left_work);
         let mut turn_ended = !correction && task.state != ExecutionState::Working;
-        if correction {
-            // The turn continues in its correction or next goal prompt. Any unrelated wait that
-            // finished here publishes before the continuation starts.
+        if correction && task.goal.is_some() {
+            // The goal goes on in its next prompt. A wait this turn ended is told before that.
             self.publish_other_finished_tasks(&task).await?;
         }
         if correction {
@@ -2228,21 +2168,10 @@ impl KernelRuntimeState {
         tasks: impl IntoIterator<Item = AgentTaskExecution>,
     ) {
         // A task that changed state may have ended a wait: only a snapshot takes that out of the
-        // published Room. Refresh task rooms before distinct parent rooms so a parent reading a
-        // cross-room child's cached projection never observes stale child tasks.
-        let mut task_rooms = BTreeSet::new();
-        let mut parent_rooms = BTreeSet::new();
+        // published Room.
+        let mut refresh_rooms = BTreeSet::new();
         for task in tasks {
-            task_rooms.insert(task.room_id.clone());
-            if let Ok(agent) = self.owned.agent_store.get_agent(&task.agent_id) {
-                if let Some(parent_id) = agent.parent_agent_id() {
-                    if let Ok(parent) = self.owned.agent_store.get_agent(parent_id) {
-                        if parent.session_id() != task.room_id {
-                            parent_rooms.insert(parent.session_id().to_owned());
-                        }
-                    }
-                }
-            }
+            refresh_rooms.insert(task.room_id.clone());
             let notice = match task.state {
                 ExecutionState::Blocked => self
                     .owned
@@ -2283,17 +2212,11 @@ impl KernelRuntimeState {
                 notice,
             );
         }
-        for room in &task_rooms {
-            let _ = self.owned.session_snapshot(room);
+        for room in refresh_rooms {
+            let _ = self.owned.session_snapshot(&room);
             self.owned
                 .terminal_stream
-                .notify_terminal_projection_change(room);
-        }
-        for room in &parent_rooms {
-            let _ = self.owned.session_snapshot(room);
-            self.owned
-                .terminal_stream
-                .notify_terminal_projection_change(room);
+                .notify_terminal_projection_change(&room);
         }
     }
     pub fn schedule_agent_lifecycle_sweep(&self) {
@@ -2579,29 +2502,15 @@ impl KernelRuntimeState {
                             deadline: false,
                         })?;
                 }
-                Ok(recipient) if recipient.archived() => {
-                    self.owned
-                        .durable_state_store
-                        .agent_lifecycle(Operation::RetireWakes {
+                Ok(recipient) if recipient.state() == crate::agent::AgentState::Error => {
+                    self.owned.durable_state_store.agent_lifecycle(
+                        Operation::DelegateUnavailable {
                             room,
-                            agent: Some(agent),
+                            agent,
+                            reason: ledger::DelegateGoneReason::SourceLost,
                             now,
-                            deadline: false,
-                        })?;
-                }
-                Ok(recipient)
-                    if recipient.state() == crate::agent::AgentState::Error
-                        && !self.owned.agent_has_open_reply_task(&room, &agent) =>
-                {
-                    self.owned
-                        .durable_state_store
-                        .agent_lifecycle(Operation::DelegateUnavailable {
-                        room,
-                        agent,
-                        reason:
-                            crate::durable_state::agent_lifecycle::DelegateGoneReason::SourceLost,
-                        now,
-                    })?;
+                        },
+                    )?;
                 }
                 Err(error) => return Err(error),
                 _ => {}
@@ -2789,7 +2698,6 @@ impl KernelRuntimeState {
             unreachable!()
         };
         self.record_task_transition_notices(blocked.into_iter().chain(changed));
-        self.move_unanswerable_decisions_up().await;
         let tasks = self.owned.durable_state_store.agent_tasks_to_sweep()?;
         self.owned
             .human_control_task_waits
@@ -2999,27 +2907,13 @@ impl KernelRuntimeState {
                                     *success
                                 }),
                         ),
-                        _ if !self
-                            .owned
-                            .agent_store
-                            .get_agent(source)
-                            .is_ok_and(|agent| !agent.archived()) =>
-                        {
-                            Some(false)
-                        }
-                        (Some(_), None) => None,
-                        // Row 3053: a live child stopped on a provider error with an open or
-                        // resumable reply task is not gone; only an agent in Error with no such
-                        // task reports source loss on an unbound delegate obligation.
-                        _ if self.owned.agent_store.get_agent(source).is_ok_and(|agent| {
-                            agent.state() == crate::agent::AgentState::Error
-                                && !self
-                                    .owned
-                                    .agent_has_open_reply_task(agent.session_id(), source)
+                        _ if !self.owned.agent_store.get_agent(source).is_ok_and(|agent| {
+                            agent.state() != crate::agent::AgentState::Error
                         }) =>
                         {
                             Some(false)
                         }
+                        (Some(_), None) => None,
                         // The child's bound task is gone, so nothing will ever end it: the
                         // delegated work is lost.
                         (None, _) if obligation.completion_task_id.is_some() => Some(false),

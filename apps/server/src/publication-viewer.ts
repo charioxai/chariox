@@ -1,5 +1,3 @@
-import { readFile } from "node:fs/promises"
-import { fileURLToPath } from "node:url"
 import type {
   PublicationTraceLevel,
   WorkflowInvocationResult,
@@ -9,19 +7,15 @@ import {
   collectPublicationTraceEvents,
   createPublicationTraceStreamState,
 } from "./publication-trace-events.js"
-import {
-  isTerminalWorkflowRunStatus,
-  WORKFLOW_RUN_STATUS_CLASSES,
-} from "./workflow-run-status.js"
+import { isTerminalWorkflowRunStatus } from "./workflow-run-status.js"
 
 type ViewerApp = {
-  get: (path: string, handler: (request: unknown, reply: ViewerReply) => unknown) => unknown
+  get: (path: string, handler: (_request: unknown, reply: ViewerReply) => unknown) => unknown
 }
 
 type ViewerReply = {
   code: (code: number) => ViewerReply
   type: (contentType: string) => ViewerReply
-  header?: (name: string, value: string) => ViewerReply
 }
 
 type ViewerTraceNode = {
@@ -33,34 +27,6 @@ type ViewerTraceNode = {
 
 export const PUBLICATION_VIEWER_FORM_INVOKE_PATH = "/.well-known/chariox/publication/human-http/invoke"
 export const PUBLICATION_VIEWER_INVOCATION_PATH = "/.well-known/chariox/publication/viewer/invocations"
-export const PUBLICATION_VIEWER_FONTS_PATH = "/.well-known/chariox/publication/viewer/fonts"
-
-const VIEWER_FONT_FILES: Readonly<Record<string, { readonly mime: string; readonly unicodeRange: string }>> = {
-  "instrument-sans-latin-ext.a7bedd76b981e6cc.woff2": {
-    mime: "font/woff2",
-    unicodeRange: "U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF",
-  },
-  "instrument-sans-latin.9a91efaa3599a6ef.woff2": {
-    mime: "font/woff2",
-    unicodeRange: "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD",
-  },
-}
-
-const viewerFontCache = new Map<string, Promise<Buffer | null>>()
-
-function loadViewerFont(file: string): Promise<Buffer | null> {
-  if (!Object.prototype.hasOwnProperty.call(VIEWER_FONT_FILES, file)) return Promise.resolve(null)
-  const cached = viewerFontCache.get(file)
-  if (cached) return cached
-  const path = fileURLToPath(new URL(`../../../packages/ui-shell/src/assets/fonts/${file}`, import.meta.url))
-  const pending = readFile(path).catch(() => null)
-  viewerFontCache.set(file, pending)
-  return pending
-}
-
-const VIEWER_FONT_FACES = Object.entries(VIEWER_FONT_FILES)
-  .map(([file, spec]) => `    @font-face { font-family: "Instrument Sans"; src: url("${PUBLICATION_VIEWER_FONTS_PATH}/${file}") format("woff2"); font-style: normal; font-weight: 400 700; font-display: swap; unicode-range: ${spec.unicodeRange}; }`)
-  .join("\n")
 
 export function installPublicationViewerRoutes(app: ViewerApp, publication: WorkflowPublicationConfig) {
   app.get("/", async (_request, reply) => {
@@ -70,23 +36,6 @@ export function installPublicationViewerRoutes(app: ViewerApp, publication: Work
     }
     reply.type("text/html; charset=utf-8")
     return publicationViewerPage(publication)
-  })
-  app.get(`${PUBLICATION_VIEWER_FONTS_PATH}/:file`, async (request, reply) => {
-    const params = (request as { params?: Record<string, unknown> } | null)?.params
-    const file = typeof params?.file === "string" ? params.file : ""
-    const spec = Object.prototype.hasOwnProperty.call(VIEWER_FONT_FILES, file) ? VIEWER_FONT_FILES[file] : undefined
-    if (!spec) {
-      reply.code(404)
-      return { error: "not found" }
-    }
-    const bytes = await loadViewerFont(file)
-    if (!bytes) {
-      reply.code(404)
-      return { error: "not found" }
-    }
-    reply.header?.("cache-control", "public, max-age=31536000, immutable")
-    reply.type(spec.mime)
-    return bytes
   })
 }
 
@@ -125,11 +74,10 @@ export function publicationViewerPage(
 ) {
   const transport = viewerTransport(publication) ?? "human_http"
   const traceNodes = viewerTraceNodes(publication)
-  const pageTitle = publicationTitle(publication)
   const config = {
     publicationId: publication.publication_id,
     transport,
-    title: pageTitle,
+    title: "Workflow Run",
     showComposer: viewerComposerEnabled(publication),
     initialResult: options.result ?? null,
     invocationRequestId: options.invocationRequestId ?? null,
@@ -145,28 +93,26 @@ export function publicationViewerPage(
     humanFormInvokePath: PUBLICATION_VIEWER_FORM_INVOKE_PATH,
     humanPromptTarget: promptTargetParts(publication.route ?? "/"),
     directRouteRoots: publicationDirectRouteRoots(publication),
-    statusClasses: WORKFLOW_RUN_STATUS_CLASSES,
   }
   const hasTraces = traceNodes.length > 0
   const showComposer = viewerComposerEnabled(publication)
   return htmlDocument(
-    pageTitle,
+    "Workflow Run",
     [
       `<main class="publication-viewer${hasTraces ? " has-traces" : ""}${showComposer ? " has-composer" : ""}">`,
       "  <section class=\"output-pane\">",
       "    <header class=\"viewer-bar\">",
-      `      <h1>${escapeHtml(pageTitle)}</h1>`,
-      "      <div id=\"run-state\" class=\"run-state\" hidden><span id=\"run-dot\" aria-hidden=\"true\"></span><span id=\"status\"></span></div>",
+      "      <div><span class=\"eyebrow\">Workflow public view</span><h1>Workflow Run</h1></div>",
+      "      <div class=\"run-state\"><span id=\"run-dot\"></span><span id=\"status\">Ready</span></div>",
       "      <p id=\"queue-status\" hidden></p>",
       "    </header>",
       "    <section id=\"output-surface\" class=\"output-surface\" aria-live=\"polite\">",
-      "      <div id=\"empty-output\" class=\"empty-state\"><span>Output</span><p>The latest update will appear here.</p></div>",
-      "      <div id=\"error-output\" class=\"error-state\" role=\"alert\" hidden></div>",
+      "      <div id=\"empty-output\" class=\"empty-state\"><span>Output</span><p>The latest workflow update will appear here.</p></div>",
       "      <pre id=\"output\" hidden></pre>",
       "      <div id=\"html-output\" class=\"html-output\" hidden></div>",
       "    </section>",
       "  </section>",
-      hasTraces ? "  <div id=\"rail-resizer\" class=\"rail-resizer\" role=\"separator\" aria-label=\"Resize activity\" aria-orientation=\"vertical\" tabindex=\"0\"></div>" : "",
+      hasTraces ? "  <div id=\"rail-resizer\" class=\"rail-resizer\" role=\"separator\" aria-label=\"Resize traces\" aria-orientation=\"vertical\" tabindex=\"0\"></div>" : "",
       hasTraces ? traceRailMarkup(traceNodes) : "",
       showComposer ? composerMarkup(hasTraces) : "",
       "</main>",
@@ -176,14 +122,6 @@ export function publicationViewerPage(
       "</script>",
     ].filter(Boolean).join("\n"),
   )
-}
-
-function publicationTitle(publication: WorkflowPublicationConfig): string {
-  const named = publication.workflow_name?.trim()
-  if (named) return named
-  const ref = publication.workflow_ref?.trim()
-  if (ref && !/^(?:wf[-_]|workflow[-_]|[0-9a-f]{8,}$|[0-9a-f]{8}-[0-9a-f]{4}-)/i.test(ref)) return ref
-  return "Workflow"
 }
 
 export function viewerTraceNodes(publication: WorkflowPublicationConfig): ViewerTraceNode[] {
@@ -222,15 +160,16 @@ function viewerTransport(publication: WorkflowPublicationConfig) {
 function traceRailMarkup(nodes: ViewerTraceNode[]) {
   return [
     "  <aside id=\"trace-rail\" class=\"trace-rail\">",
-    "    <header class=\"trace-bar\"><h2>Activity</h2></header>",
-    "    <nav id=\"trace-selector\" class=\"trace-selector\" aria-label=\"Activity\">",
+    "    <header class=\"trace-bar\"><div><span class=\"eyebrow\">Live detail</span><h2>Traces</h2></div><span id=\"trace-status\">Waiting</span></header>",
+    "    <nav id=\"trace-selector\" class=\"trace-selector\" aria-label=\"Trace pane\">",
     ...nodes.map((node, index) => `      <button type="button" data-trace-select="${escapeHtml(node.nodeId)}" aria-pressed="${index === 0 ? "true" : "false"}">${escapeHtml(node.nodeLabel)}</button>`),
     "    </nav>",
     "    <div id=\"trace-grid\" class=\"trace-grid\">",
     ...nodes.map((node, index) => [
       `      <section class="trace-agent-pane${index === 0 ? " is-selected" : ""}" data-trace-node="${escapeHtml(node.nodeId)}">`,
-      `        <header><strong>${escapeHtml(node.nodeLabel)}</strong></header>`,
-      "        <div class=\"trace-feed\"><div class=\"trace-empty\">No activity yet.</div></div>",
+      `        <header><strong>${escapeHtml(node.nodeLabel)}</strong><span>${node.levels.length} ${node.levels.length === 1 ? "trace" : "traces"}</span></header>`,
+      "        <div class=\"trace-feed\"><div class=\"trace-empty\">No trace activity yet.</div></div>",
+      `        <footer>${escapeHtml(node.agentAlias)}</footer>`,
       "      </section>",
     ].join("\n")),
     "    </div>",
@@ -241,16 +180,10 @@ function traceRailMarkup(nodes: ViewerTraceNode[]) {
 function composerMarkup(hasTraces: boolean) {
   return [
     `  <form id="invoke-form" class="invoke-form ${hasTraces ? "composer-under-traces" : "composer-under-output"}">`,
-    "    <p id=\"composer-error\" class=\"composer-error\" role=\"alert\" hidden></p>",
-    "    <div class=\"invoke-box\">",
-    "      <div id=\"attached-files\" class=\"attached-files\" hidden></div>",
-    "      <div class=\"invoke-row\">",
-    "        <label class=\"attach-button\" title=\"Attach files\"><input type=\"file\" name=\"artifact\" multiple><span class=\"invoke-icon\" aria-hidden=\"true\">+</span><span class=\"sr-only\">Attach files</span></label>",
-    "        <label for=\"prompt\" class=\"sr-only\">Prompt</label>",
-    "        <textarea id=\"prompt\" name=\"prompt\" rows=\"1\" placeholder=\"Send a prompt…\"></textarea>",
-    "        <button type=\"submit\" aria-label=\"Send prompt\"><span class=\"invoke-icon\" aria-hidden=\"true\">↑</span></button>",
-    "      </div>",
-    "    </div>",
+    "    <label for=\"prompt\" class=\"sr-only\">Prompt</label>",
+    "    <textarea id=\"prompt\" name=\"prompt\" rows=\"2\" placeholder=\"Send a prompt…\"></textarea>",
+    "    <label class=\"attach-button\" title=\"Attach files\"><input type=\"file\" name=\"artifact\" multiple><span aria-hidden=\"true\">＋</span><span class=\"sr-only\">Attach files</span></label>",
+    "    <button type=\"submit\" aria-label=\"Send prompt\">↑</button>",
     "  </form>",
   ].join("\n")
 }
@@ -261,19 +194,14 @@ function viewerScript() {
 const viewerConfig = window.__charioxPublicationViewerConfig || {};
 const rootEl = document.querySelector('.publication-viewer');
 const formEl = document.querySelector('#invoke-form');
-const promptEl = document.querySelector('#prompt');
-const fileInputEl = formEl?.querySelector('input[type="file"]');
-const attachedFilesEl = document.querySelector('#attached-files');
-const composerErrorEl = document.querySelector('#composer-error');
-const runStateEl = document.querySelector('#run-state');
 const statusEl = document.querySelector('#status');
 const runDotEl = document.querySelector('#run-dot');
 const queueStatusEl = document.querySelector('#queue-status');
 const outputEl = document.querySelector('#output');
 const emptyOutputEl = document.querySelector('#empty-output');
-const errorOutputEl = document.querySelector('#error-output');
 const htmlOutputEl = document.querySelector('#html-output');
 const traceRailEl = document.querySelector('#trace-rail');
+const traceStatusEl = document.querySelector('#trace-status');
 const traceKeys = new Set();
 const outputOnlyEmbed = new URLSearchParams(window.location.search).get('chariox_embed') === 'output';
 
@@ -297,42 +225,6 @@ if (!latestWorkflowRun) void hydrateLatestRun();
 if (viewerConfig.eventsUrl) subscribeHumanHttpEvents(viewerConfig.eventsUrl);
 if (viewerConfig.initialResult?.queued) renderQueueStatus(viewerConfig.initialResult.response || viewerConfig.initialResult);
 
-function syncPromptHeight() {
-  if (!promptEl) return;
-  promptEl.style.height = 'auto';
-  const maxPx = parseFloat(getComputedStyle(promptEl).maxHeight) || 144;
-  promptEl.style.height = Math.min(promptEl.scrollHeight, maxPx) + 'px';
-}
-
-function renderAttachedFiles() {
-  if (!attachedFilesEl || !fileInputEl) return;
-  const files = Array.from(fileInputEl.files || []);
-  attachedFilesEl.replaceChildren();
-  attachedFilesEl.hidden = files.length === 0;
-  for (const file of files) {
-    const chip = document.createElement('span');
-    chip.className = 'attached-file-chip';
-    chip.textContent = file.name;
-    attachedFilesEl.append(chip);
-  }
-}
-
-promptEl?.addEventListener('input', () => {
-  clearComposerError();
-  syncPromptHeight();
-});
-promptEl?.addEventListener('keydown', (event) => {
-  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
-    event.preventDefault();
-    formEl?.requestSubmit();
-  }
-});
-fileInputEl?.addEventListener('change', () => {
-  clearComposerError();
-  renderAttachedFiles();
-});
-syncPromptHeight();
-
 formEl?.addEventListener('submit', async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
@@ -340,6 +232,7 @@ formEl?.addEventListener('submit', async (event) => {
   const prompt = String(data.get('prompt') ?? '').trim();
   const files = data.getAll('artifact').filter((item) => item instanceof File && item.size > 0);
   if (!prompt && files.length === 0) return;
+  form.reset();
   const artifacts = await Promise.all(files.map(readArtifact));
   await invokePublication(prompt, artifacts);
 });
@@ -362,20 +255,11 @@ window.addEventListener('message', (event) => {
 async function invokePublication(prompt, artifacts) {
   const button = formEl?.querySelector('button[type="submit"]');
   if (button) button.disabled = true;
-  clearComposerError();
-  setStatus('Running');
+  setStatus('Submitting');
   try {
-    const outcome = await invokeHumanHttp(prompt, artifacts);
-    if (outcome.ok) return;
-    if (outcome.composerError) {
-      restoreRunState();
-      showComposerError(outcome.composerError);
-      return;
-    }
-    setStatus('Failed', true);
-  } catch {
-    restoreRunState();
-    showComposerError(SEND_ERROR_NO_CONNECTION);
+    await invokeHumanHttp(prompt, artifacts);
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : String(error), true);
   } finally {
     if (button) button.disabled = false;
   }
@@ -405,42 +289,31 @@ async function hydrateLatestRun() {
 }
 
 async function invokeHumanHttp(prompt, artifacts) {
-  let response;
-  try {
-    response = await fetch(publicationUrl(viewerConfig.humanFormInvokePath), {
-      method: 'POST',
-      headers: { accept: 'text/html', 'content-type': 'application/json' },
-      body: JSON.stringify({ prompt, artifacts }),
-    });
-  } catch {
-    return { ok: false, composerError: SEND_ERROR_NO_CONNECTION };
-  }
-  if (response.status === 413) {
-    return { ok: false, composerError: SEND_ERROR_FILE_TOO_LARGE };
-  }
-  if (response.status === 429) {
-    return { ok: false, composerError: SEND_ERROR_RATE_LIMITED };
-  }
-  const contentType = response.headers.get('content-type') || '';
-  if (!response.ok && !contentType.includes('text/html')) {
-    return { ok: false, composerError: null };
-  }
-  let html;
-  try {
-    html = await response.text();
-  } catch {
-    return { ok: false, composerError: SEND_ERROR_NO_CONNECTION };
-  }
-  formEl?.reset();
-  syncPromptHeight();
-  renderAttachedFiles();
+  resetForInvocation(prompt);
+  const response = await fetch(publicationUrl(viewerConfig.humanFormInvokePath), {
+    method: 'POST',
+    headers: { accept: 'text/html', 'content-type': 'application/json' },
+    body: JSON.stringify({ prompt, artifacts }),
+  });
+  const html = await response.text();
   const rootUrl = new URL(publicationUrl('/'), window.location.href);
   if (outputOnlyEmbed) rootUrl.searchParams.set('chariox_embed', 'output');
   window.history.replaceState(null, '', rootUrl.pathname + rootUrl.search);
   document.open();
   document.write(html);
   document.close();
-  return { ok: true, composerError: null };
+}
+
+function resetForInvocation(prompt) {
+  showEmptyOutput('Waiting for the first workflow update.');
+  traceKeys.clear();
+  document.querySelectorAll('.trace-feed').forEach((feed) => {
+    feed.innerHTML = '<div class="trace-empty">No trace activity yet.</div>';
+  });
+  if (traceStatusEl) traceStatusEl.textContent = 'Waiting';
+  renderOptimisticPrompt(prompt);
+  setStatus('Queued');
+  renderQueueStatus(null);
 }
 
 function renderOptimisticPrompt(prompt) {
@@ -477,6 +350,7 @@ function subscribeHumanHttpEvents(path) {
   events.addEventListener('final', (event) => { eventStreamSettled = true; applyPublicationEvent('final', parseEventData(event)); events.close(); });
   events.addEventListener('timeout', (event) => { applyPublicationEvent('timeout', parseEventData(event)); reconnect(); });
   events.addEventListener('error', () => {
+    if (!eventStreamSettled) setStatus('Still running · reconnecting');
     reconnect();
   });
 }
@@ -524,26 +398,20 @@ function applyPublicationEvent(type, payload) {
   if (type === 'partial') renderOutput(payload.message ?? '', 'progress');
   if (type === 'trace') renderTrace(payload);
   if (type === 'final') {
-    const finalStatus = payload.workflow_run?.status || 'Completed';
-    const failed = isFailureStatus(finalStatus);
-    if (!failed) {
-      const finalMessage = outputMessage(payload.workflow_run?.final_output);
-      if (finalMessage !== null) renderOutput(finalMessage, 'final');
-      else if (payload.message !== undefined) renderOutput(payload.message, 'final');
-      else renderRun(payload.workflow_run);
-    }
-    setStatus(finalStatus, failed, payload.workflow_run);
+    const finalMessage = outputMessage(payload.workflow_run?.final_output);
+    if (finalMessage !== null) renderOutput(finalMessage, 'final');
+    else if (payload.message !== undefined) renderOutput(payload.message, 'final');
+    else renderRun(payload.workflow_run);
+    setStatus(payload.workflow_run?.status || 'Completed', false, payload.workflow_run);
   }
-  if (type === 'timeout') setStatus('Running');
+  if (type === 'timeout') setStatus('Still running', true);
 }
 
 function renderRun(run) {
   if (!run) return false;
   latestWorkflowRun = run;
-  const failed = isFailureStatus(run.status);
-  setStatus(run.status || 'Running', failed, run);
+  setStatus(run.status || 'Accepted', false, run);
   if (queueStatusEl) { queueStatusEl.hidden = true; queueStatusEl.textContent = ''; }
-  if (failed) return true;
   const finalMessage = outputMessage(run.final_output);
   if (finalMessage !== null) {
     renderOutput(finalMessage, 'final');
@@ -567,7 +435,7 @@ function outputMessage(output) {
 }
 
 function renderQueueStatus(payload) {
-  setStatus('Waiting');
+  setStatus('Queued');
   if (!queueStatusEl) return;
   const position = payload?.queue_position ?? payload?.position ?? payload?.queued_prompt?.position ?? payload?.response?.queued_prompt?.position;
   const details = [];
@@ -577,88 +445,17 @@ function renderQueueStatus(payload) {
   queueStatusEl.textContent = details.length ? 'Queued · ' + details.join(' · ') : '';
 }
 
-const PUBLIC_ERROR_MESSAGE = 'This Workflow cannot run right now.';
-const SEND_ERROR_FILE_TOO_LARGE = 'That file is too large to send.';
-const SEND_ERROR_RATE_LIMITED = 'Please try again in a moment.';
-const SEND_ERROR_NO_CONNECTION = 'Could not send because there is no connection.';
-
-function statusClass(status) {
-  const key = String(status || '').trim().toLowerCase();
-  const classes = viewerConfig.statusClasses;
-  return classes && Object.prototype.hasOwnProperty.call(classes, key) ? classes[key] : null;
-}
-
-function isFailureStatus(status) {
-  return statusClass(status) === 'error';
-}
-
-function clearComposerError() {
-  if (!composerErrorEl) return;
-  composerErrorEl.hidden = true;
-  composerErrorEl.textContent = '';
-}
-
-function showComposerError(message) {
-  if (!composerErrorEl) {
-    showErrorOutput(message);
-    return;
-  }
-  composerErrorEl.textContent = message;
-  composerErrorEl.hidden = false;
-}
-
-function restoreRunState() {
-  setStatus(latestWorkflowRun && !isTerminalStatus(latestWorkflowRun.status) ? latestWorkflowRun.status : '');
-}
-
-function showErrorOutput(message) {
-  if (htmlOutputEl) { htmlOutputEl.hidden = true; htmlOutputEl.replaceChildren(); }
-  if (outputEl) { outputEl.hidden = true; outputEl.textContent = ''; }
-  if (emptyOutputEl) emptyOutputEl.hidden = true;
-  if (errorOutputEl) {
-    errorOutputEl.textContent = message;
-    errorOutputEl.hidden = false;
-  }
-  document.querySelectorAll('.trace-feed .trace-empty').forEach((node) => node.remove());
-}
-
 function setStatus(status, warning = false, workflowRun = null) {
-  const kind = statusClass(status);
-  const terminal = kind === 'done' || kind === 'error';
-  const failed = Boolean(warning) || kind === 'error';
-  const active = !failed && kind === 'active';
-  if (runStateEl && statusEl && runDotEl) {
-    if (failed) {
-      runStateEl.hidden = true;
-      delete runStateEl.dataset.state;
-      runStateEl.removeAttribute('role');
-      runDotEl.hidden = true;
-      runDotEl.removeAttribute('aria-label');
-      statusEl.textContent = '';
-      showErrorOutput(PUBLIC_ERROR_MESSAGE);
-    } else if (active) {
-      runStateEl.hidden = false;
-      runStateEl.dataset.state = 'active';
-      runStateEl.setAttribute('role', 'status');
-      runDotEl.hidden = false;
-      runDotEl.dataset.state = 'active';
-      runDotEl.setAttribute('aria-label', 'Working');
-      statusEl.textContent = '';
-    } else {
-      runStateEl.hidden = true;
-      delete runStateEl.dataset.state;
-      runStateEl.removeAttribute('role');
-      runDotEl.hidden = true;
-      runDotEl.removeAttribute('aria-label');
-      statusEl.textContent = '';
-    }
-  }
+  if (statusEl) statusEl.textContent = status;
+  const normalized = String(status || '').toLowerCase();
+  const terminal = isTerminalStatus(normalized);
+  if (runDotEl) runDotEl.dataset.state = warning ? 'warning' : terminal ? 'terminal' : normalized === 'ready' ? 'ready' : 'active';
   if (terminal) postSettledRun(status, workflowRun);
 }
 
 function isTerminalStatus(status) {
-  const kind = statusClass(status);
-  return kind === 'done' || kind === 'error';
+  const normalized = String(status || '').toLowerCase();
+  return ['completed', 'complete', 'done', 'failed', 'cancelled', 'canceled'].some((value) => normalized.includes(value));
 }
 
 function postSettledRun(status, workflowRun) {
@@ -671,10 +468,18 @@ function postSettledRun(status, workflowRun) {
   }, '*');
 }
 
+function showEmptyOutput(message) {
+  htmlOutputEl.hidden = true;
+  htmlOutputEl.replaceChildren();
+  outputEl.hidden = true;
+  outputEl.textContent = '';
+  emptyOutputEl.hidden = false;
+  emptyOutputEl.querySelector('p').textContent = message;
+}
+
 function renderOutput(message, phase) {
   const normalizedMessage = normalizeViewerMessage(message);
   emptyOutputEl.hidden = true;
-  if (errorOutputEl) { errorOutputEl.hidden = true; errorOutputEl.textContent = ''; }
   htmlOutputEl.hidden = true;
   htmlOutputEl.replaceChildren();
   outputEl.hidden = true;
@@ -816,6 +621,7 @@ function renderTrace(trace) {
   }
   if (traceKeys.has(key)) return;
   traceKeys.add(key);
+  if (traceStatusEl) traceStatusEl.textContent = 'Live';
   feed.querySelector('.trace-empty')?.remove();
   const item = document.createElement('article');
   item.className = 'trace-item trace-' + String(trace.level || 'event').replace(/[^a-z0-9_-]/gi, '-');
@@ -1065,139 +871,97 @@ function htmlDocument(title: string, body: string) {
     "  <link rel=\"icon\" href=\"data:,\">",
     `  <title>${escapeHtml(title)}</title>`,
     "  <style>",
-    VIEWER_FONT_FACES,
-    "    :root {",
-    "      color-scheme: light dark;",
-    "      --ink: #25211f; --muted: #685f58; --paper: #f8f7ef; --panel: #fffef5; --desktop: #ffffeb; --line: #ccc5bc;",
-    "      --accent: #75513c; --on-accent: #25211f; --action-fill: #25211f; --action-label: #fffef5;",
-    "      --warning: #c2410c; --surface-selected: #eee5dc; --surface-hover: color-mix(in srgb, var(--ink) 5.5%, transparent);",
-    "      --status-idle: #38a970; --status-unread: #438bd3; --status-waiting: #e0872a; --danger: #bf4038;",
-    "      --ui-font: \"Instrument Sans\", \"Avenir Next\", sans-serif;",
-    "      --mono-font: \"SFMono-Regular\", Consolas, monospace;",
-    "      --ui-text: 14px; --ui-text-small: 12px;",
-    "      --top-h: 34px; --density-row: 30px; --density-row-compact: 28px; --touch-target: 44px;",
-    "      --density-pad-block: 4px; --density-pad-inline: 8px; --density-gap: 8px; --density-radius: 8px;",
-    "      --rule: 1px solid var(--line);",
-    "      --window-shadow: 0 12px 32px rgba(27, 21, 18, 0.16), 0 2px 6px rgba(27, 21, 18, 0.08);",
-    "      --trace-width: min(44vw, 45rem);",
-    "    }",
-    "    @media (prefers-color-scheme: dark) {",
-    "      :root:not([data-theme=light]) {",
-    "        --ink: #cdd6f4; --muted: #a6adc8; --paper: #181825; --panel: #242438; --desktop: #11111b; --line: #4c4f69;",
-    "        --accent: #b4befe; --on-accent: #181825; --action-fill: #cba6f7; --action-label: #181825;",
-    "        --warning: #f9e2af; --surface-selected: #383a4c;",
-    "        --status-idle: #a6e3a1; --status-unread: #89b4fa; --status-waiting: #f9e2af; --danger: #f38ba8;",
-    "        --window-shadow: 0 16px 40px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.36);",
-    "      }",
-    "    }",
-    "    :root[data-theme=dark] {",
-    "      --ink: #cdd6f4; --muted: #a6adc8; --paper: #181825; --panel: #242438; --desktop: #11111b; --line: #4c4f69;",
-    "      --accent: #b4befe; --on-accent: #181825; --action-fill: #cba6f7; --action-label: #181825;",
-    "      --warning: #f9e2af; --surface-selected: #383a4c;",
-    "      --status-idle: #a6e3a1; --status-unread: #89b4fa; --status-waiting: #f9e2af; --danger: #f38ba8;",
-    "      --window-shadow: 0 16px 40px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.36);",
-    "    }",
+    "    :root { color-scheme: dark; --bg: #0c0e0d; --panel: #111411; --panel-2: #171a17; --line: #2b302b; --muted: #8d958b; --text: #ecf0e9; --accent: #f39a62; --green: #84d497; --trace-width: min(44vw, 720px); }",
     "    * { box-sizing: border-box; }",
     "    [hidden] { display: none !important; }",
     "    html, body { height: 100%; }",
-    "    body { margin: 0; overflow: hidden; font-family: var(--ui-font); font-size: var(--ui-text); line-height: 1.43; background: var(--paper); color: var(--ink); }",
-    "    button, textarea, input { font: inherit; color: inherit; }",
+    "    body { margin: 0; overflow: hidden; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; background: var(--bg); color: var(--text); }",
+    "    button, textarea, input { font: inherit; }",
     "    button { cursor: pointer; }",
     "    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }",
-    "    .publication-viewer { display: grid; grid-template: minmax(0,1fr) / minmax(0,1fr); width: 100vw; height: 100vh; background: var(--paper); }",
-    "    .publication-viewer.has-traces { grid-template-columns: minmax(22rem,1fr) 1px minmax(19rem,var(--trace-width)); }",
+    "    .publication-viewer { display: grid; grid-template: minmax(0,1fr) / minmax(0,1fr); width: 100vw; height: 100vh; background: var(--bg); }",
+    "    .publication-viewer.has-traces { grid-template-columns: minmax(360px,1fr) 7px minmax(300px,var(--trace-width)); }",
     "    .publication-viewer.has-traces.has-composer { grid-template-rows: minmax(0,1fr) auto; }",
     "    .publication-viewer.is-output-only, .publication-viewer.is-output-only.has-traces, .publication-viewer.is-output-only.has-traces.has-composer { grid-template: minmax(0,1fr) / minmax(0,1fr); }",
     "    .publication-viewer.is-output-only .output-pane { grid-column: 1; grid-row: 1; }",
     "    .publication-viewer.is-output-only .rail-resizer, .publication-viewer.is-output-only .trace-rail, .publication-viewer.is-output-only .invoke-form { display: none; }",
-    "    .output-pane { grid-column: 1; grid-row: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--desktop); }",
-    "    .publication-viewer.has-traces .output-pane { grid-row: 1 / -1; }",
-    "    .viewer-bar, .trace-bar { min-height: calc(var(--top-h) + var(--density-gap) * 2); padding: calc(var(--density-pad-block) * 2) calc(var(--density-pad-inline) * 2); border-bottom: var(--rule); display: flex; align-items: center; justify-content: space-between; gap: calc(var(--density-gap) * 1.5); background: var(--paper); }",
-    "    h1, h2 { margin: 0; font-size: var(--ui-text); font-weight: 600; line-height: 1.3; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
-    "    .run-state { display: inline-flex; align-items: center; gap: var(--density-gap); color: var(--muted); font-size: var(--ui-text-small); min-width: 0; }",
-    "    .run-state[data-state=error] { color: var(--danger); }",
-    "    #run-dot { display: inline-block; width: calc(var(--density-gap) * 1.25); height: calc(var(--density-gap) * 1.25); flex: 0 0 auto; border-radius: 50%; border: 2px solid color-mix(in srgb, var(--ink) 22%, transparent); border-top-color: var(--ink); animation: spin 720ms linear infinite; }",
-    "    #queue-status { position: absolute; top: calc(var(--top-h) + var(--density-gap) * 2.5); left: calc(var(--density-pad-inline) * 2); z-index: 2; margin: 0; padding: var(--density-pad-block) var(--density-pad-inline); background: var(--panel); border: var(--rule); border-color: color-mix(in srgb, var(--warning) 45%, var(--line)); border-radius: var(--density-radius); color: var(--warning); font-size: var(--ui-text-small); }",
+    "    .output-pane { grid-column: 1; grid-row: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: #080a09; }",
+    "    .viewer-bar, .trace-bar { min-height: 58px; padding: 11px 16px; border-bottom: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 14px; background: color-mix(in srgb, var(--panel) 92%, transparent); }",
+    "    .viewer-bar > div:first-child, .trace-bar > div:first-child { display: flex; align-items: baseline; gap: 11px; min-width: 0; }",
+    "    .eyebrow { color: var(--accent); font-size: 10px; text-transform: uppercase; letter-spacing: .14em; white-space: nowrap; }",
+    "    h1, h2 { margin: 0; font-size: 14px; line-height: 1.2; }",
+    "    .run-state { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }",
+    "    #run-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); box-shadow: 0 0 0 3px #252925; }",
+    "    #run-dot[data-state=active] { background: var(--accent); box-shadow: 0 0 0 3px #4a2c1e; animation: pulse 1.6s ease-in-out infinite; }",
+    "    #run-dot[data-state=terminal], #run-dot[data-state=ready] { background: var(--green); box-shadow: 0 0 0 3px #1d3a25; }",
+    "    #run-dot[data-state=warning] { background: #f16d6d; box-shadow: 0 0 0 3px #431e1e; }",
+    "    #queue-status { position: absolute; top: 58px; left: 16px; z-index: 2; margin: 0; padding: 5px 8px; background: #211b16; border: 1px solid #503520; color: #eeb185; font-size: 11px; }",
     "    .output-surface { min-height: 0; flex: 1; position: relative; overflow: auto; }",
-    "    .empty-state, .error-state { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; padding: calc(var(--density-gap) * 3); color: var(--muted); }",
-    "    .empty-state span { color: var(--ink); font-size: var(--ui-text); font-weight: 600; }",
-    "    .empty-state p { margin: var(--density-pad-block) 0 0; max-width: 24rem; font-size: var(--ui-text-small); line-height: 1.5; }",
-    "    .error-state { color: var(--danger); font-size: var(--ui-text); }",
-    "    #output { margin: 0; min-height: 100%; padding: calc(var(--density-gap) * 2.5); font-family: var(--ui-font); font-size: var(--ui-text); line-height: 1.58; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); }",
-    "    .html-output { width: 100%; height: 100%; min-height: 0; background: var(--panel); }",
-    "    .html-output iframe { display: block; width: 100%; height: 100%; border: 0; background: var(--panel); }",
+    "    .empty-state { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; color: var(--muted); }",
+    "    .empty-state span { color: #c8cec5; font-size: 13px; }",
+    "    .empty-state p { margin: 7px 0 0; max-width: 320px; font: 12px/1.5 ui-sans-serif, system-ui, sans-serif; }",
+    "    #output { margin: 0; min-height: 100%; padding: 22px; font: 14px/1.58 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; color: #e4e9e0; }",
+    "    .html-output { width: 100%; height: 100%; min-height: 0; background: #fff; }",
+    "    .html-output iframe { display: block; width: 100%; height: 100%; border: 0; background: #fff; }",
     "    .rail-resizer { grid-column: 2; grid-row: 1 / -1; position: relative; background: var(--line); cursor: col-resize; touch-action: none; z-index: 3; }",
-    "    .rail-resizer::after { content: ''; position: absolute; inset: 0 calc(var(--density-pad-block) * -1); }",
+    "    .rail-resizer::after { content: ''; position: absolute; inset: 0 -4px; }",
     "    .rail-resizer:focus-visible, .rail-resizer:hover { background: var(--accent); outline: none; }",
     "    body.is-resizing-rail { cursor: col-resize; user-select: none; }",
     "    body.is-resizing-rail iframe { pointer-events: none; }",
-    "    .trace-rail { grid-column: 3; grid-row: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--paper); }",
+    "    .trace-rail { grid-column: 3; grid-row: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--panel); }",
     "    .trace-bar { flex: 0 0 auto; }",
-    "    .trace-selector { display: none; gap: var(--density-pad-block); padding: var(--density-gap); border-bottom: var(--rule); overflow-x: auto; }",
-    "    .trace-selector button { min-height: var(--density-row-compact); border: var(--rule); border-radius: var(--density-radius); padding: var(--density-pad-block) calc(var(--density-pad-inline) * 1.25); background: var(--panel); color: var(--muted); font-size: var(--ui-text-small); white-space: nowrap; }",
-    "    .trace-selector button:hover { background: var(--surface-hover); color: var(--ink); }",
-    "    .trace-selector button[aria-pressed=true] { border-color: var(--accent); color: var(--ink); background: var(--surface-selected); font-weight: 600; }",
-    "    .trace-grid { min-height: 0; flex: 1; display: grid; grid-template-columns: repeat(2,minmax(14rem,1fr)); gap: var(--density-gap); padding: var(--density-gap); overflow: auto; }",
-    "    .trace-agent-pane { min-height: 16rem; display: grid; grid-template-rows: auto minmax(0,1fr); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); overflow: hidden; }",
+    "    #trace-status { color: var(--green); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }",
+    "    .trace-selector { display: none; gap: 5px; padding: 7px; border-bottom: 1px solid var(--line); overflow-x: auto; }",
+    "    .trace-selector button { border: 1px solid var(--line); border-radius: 3px; padding: 6px 9px; background: #101310; color: var(--muted); font-size: 11px; white-space: nowrap; }",
+    "    .trace-selector button[aria-pressed=true] { border-color: var(--accent); color: var(--text); background: #261b15; }",
+    "    .trace-grid { min-height: 0; flex: 1; display: grid; grid-template-columns: repeat(2,minmax(250px,1fr)); gap: 7px; padding: 7px; overflow: auto; }",
+    "    .trace-agent-pane { min-height: 270px; display: grid; grid-template-rows: auto minmax(0,1fr) auto; border: 1px solid var(--line); background: #0d100e; overflow: hidden; }",
     "    .trace-agent-pane:only-child { grid-column: 1 / -1; }",
-    "    .trace-agent-pane > header { min-height: var(--top-h); padding: var(--density-pad-block) calc(var(--density-pad-inline) * 1.25); display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); background: var(--paper); border-bottom: var(--rule); font-size: var(--ui-text); }",
-    "    .trace-feed { min-height: 0; overflow: auto; padding: var(--density-gap); display: flex; flex-direction: column; gap: var(--density-gap); }",
-    "    .trace-empty { margin: auto; color: var(--muted); font-size: var(--ui-text-small); }",
-    "    .trace-item { flex: 0 0 auto; border: var(--rule); border-radius: var(--density-radius); background: var(--paper); overflow: hidden; }",
-    "    .trace-meta { padding: var(--density-pad-block) var(--density-pad-inline); border-bottom: var(--rule); display: flex; justify-content: space-between; align-items: center; gap: var(--density-gap); color: var(--muted); font-size: var(--ui-text-small); }",
-    "    .trace-meta strong { color: var(--ink); font-weight: 600; }",
-    "    .trace-user_prompt { background: var(--surface-selected); }",
-    "    .trace-prose { padding: var(--density-gap) calc(var(--density-pad-inline) * 1.25); font-family: var(--ui-font); font-size: var(--ui-text); line-height: 1.5; color: var(--ink); overflow-wrap: anywhere; }",
-    "    .trace-prose p { margin: 0 0 var(--density-gap); }",
+    "    .trace-agent-pane > header, .trace-agent-pane > footer { min-height: 35px; padding: 8px 10px; display: flex; align-items: center; justify-content: space-between; gap: 9px; background: var(--panel-2); }",
+    "    .trace-agent-pane > header { border-bottom: 1px solid var(--line); font-size: 11px; }",
+    "    .trace-agent-pane > header span { color: var(--muted); font-size: 10px; }",
+    "    .trace-agent-pane > footer { border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; }",
+    "    .trace-agent-pane > footer::before { content: ''; width: 6px; height: 6px; margin-right: 7px; border-radius: 50%; background: var(--green); }",
+    "    .trace-feed { min-height: 0; overflow: auto; padding: 8px; display: flex; flex-direction: column; gap: 7px; }",
+    "    .trace-empty { margin: auto; color: #666e65; font-size: 11px; }",
+    "    .trace-item { border: 1px solid #282d28; background: #141714; }",
+    "    .trace-meta { padding: 6px 8px; border-bottom: 1px solid #282d28; display: flex; justify-content: space-between; gap: 10px; color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .06em; }",
+    "    .trace-meta strong { color: #c3c9c0; }",
+    "    .trace-user_prompt { border-color: #3b403b; background: #191c19; }",
+    "    .trace-user_prompt .trace-meta strong { color: var(--text); }",
+    "    .trace-tool_use .trace-meta strong { color: var(--accent); }",
+    "    .trace-output_summary .trace-meta strong { color: var(--green); }",
+    "    .trace-prose { padding: 10px; font: 12px/1.55 ui-sans-serif, system-ui, sans-serif; color: #dfe4dc; overflow-wrap: anywhere; }",
+    "    .trace-prose p { margin: 0 0 8px; }",
     "    .trace-prose p:last-child { margin-bottom: 0; }",
-    "    .trace-prose h3, .trace-prose h4, .trace-prose h5 { margin: 0 0 var(--density-pad-block); font-size: var(--ui-text); font-weight: 600; line-height: 1.35; color: var(--ink); }",
-    "    .trace-prose ul, .trace-prose ol { margin: 0 0 var(--density-gap); padding-left: 1.25rem; }",
-    "    .trace-prose li + li { margin-top: var(--density-pad-block); }",
-    "    .trace-prose code { padding: 0 var(--density-pad-block); border: var(--rule); border-radius: calc(var(--density-radius) / 2); background: var(--panel); font-family: var(--mono-font); font-size: var(--ui-text-small); color: var(--accent); }",
-    "    .trace-code { margin: 0; padding: var(--density-gap) calc(var(--density-pad-inline) * 1.25); background: var(--panel); font-family: var(--mono-font); font-size: var(--ui-text-small); line-height: 1.48; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); }",
-    "    .invoke-form { min-width: 0; padding: var(--density-gap); border-top: var(--rule); background: var(--paper); }",
-    "    .composer-error { margin: 0 0 var(--density-pad-block); padding: 0 var(--density-pad-block); color: var(--danger); font-size: var(--ui-text-small); }",
-    "    .invoke-box { display: flex; flex-direction: column; gap: var(--density-pad-block); padding: var(--density-gap); border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block) * 1.5); background: var(--panel); box-shadow: var(--window-shadow); }",
-    "    .invoke-box:focus-within { border-color: var(--accent); }",
-    "    .attached-files { display: flex; flex-wrap: wrap; gap: var(--density-pad-block); padding: 0 var(--density-pad-block); }",
-    "    .attached-file-chip { display: inline-flex; align-items: center; max-width: 100%; padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: var(--surface-selected); color: var(--ink); font-size: var(--ui-text-small); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
-    "    .invoke-row { min-width: 0; display: flex; align-items: flex-end; gap: var(--density-gap); }",
+    "    .trace-prose h3, .trace-prose h4, .trace-prose h5 { margin: 2px 0 8px; font: 600 12px/1.35 ui-sans-serif, system-ui, sans-serif; color: var(--text); }",
+    "    .trace-prose ul, .trace-prose ol { margin: 0 0 8px; padding-left: 20px; }",
+    "    .trace-prose li + li { margin-top: 4px; }",
+    "    .trace-prose code { padding: 1px 4px; border: 1px solid #303630; border-radius: 3px; background: #0b0e0c; font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #f0c2a5; }",
+    "    .trace-code { margin: 0; padding: 9px; background: #0b0e0c; font: 11px/1.48 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; color: #d9ded6; }",
+    "    .invoke-form { min-width: 0; display: grid; grid-template-columns: minmax(0,1fr) auto auto; gap: 7px; padding: 9px; border-top: 1px solid var(--line); background: #121512; }",
     "    .composer-under-traces { grid-column: 3; grid-row: 2; }",
     "    .composer-under-output { grid-column: 1; grid-row: 2; }",
     "    .publication-viewer:not(.has-traces).has-composer { grid-template-rows: minmax(0,1fr) auto; }",
-    "    textarea { flex: 1 1 auto; min-width: 0; min-height: var(--density-row); max-height: 9rem; margin: 0; padding: calc((var(--density-row) - 1.43em) / 2) var(--density-pad-block); border: 0; background: transparent; outline: none; resize: none; overflow-y: auto; line-height: 1.43; color: var(--ink); }",
-    "    textarea::placeholder { color: var(--muted); }",
-    "    .attach-button, .invoke-form button { flex: 0 0 auto; width: var(--density-row); height: var(--density-row); padding: 0; border: 0; background: transparent; display: grid; place-items: center; border-radius: 999px; }",
-    "    .invoke-icon { width: var(--density-row); height: var(--density-row); display: grid; place-items: center; border-radius: 999px; }",
-    "    .attach-button { position: relative; color: var(--muted); cursor: pointer; }",
-    "    .attach-button input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }",
-    "    .attach-button:hover .invoke-icon { background: var(--surface-hover); color: var(--ink); }",
-    "    .attach-button:focus-within .invoke-icon { outline: 2px solid var(--accent); outline-offset: 1px; color: var(--ink); }",
-    "    .invoke-form button { font-size: var(--ui-text); font-weight: 600; }",
-    "    .invoke-form button .invoke-icon { background: var(--action-fill); color: var(--action-label); }",
-    "    .invoke-form button:hover:not(:disabled) .invoke-icon { opacity: .9; }",
-    "    .invoke-form button:focus-visible { outline: none; }",
-    "    .invoke-form button:focus-visible .invoke-icon { outline: 2px solid var(--accent); outline-offset: 2px; }",
-    "    .invoke-form button:disabled { cursor: default; }",
-    "    .invoke-form button:disabled .invoke-icon { opacity: .45; }",
+    "    textarea { min-height: 44px; max-height: 140px; resize: vertical; padding: 11px 12px; border: 1px solid #343a34; border-radius: 4px; outline: none; background: #0b0e0c; color: var(--text); }",
+    "    textarea:focus { border-color: var(--accent); }",
+    "    .attach-button, .invoke-form button { width: 44px; height: 44px; display: grid; place-items: center; border: 1px solid #343a34; border-radius: 4px; background: #171b17; color: var(--text); }",
+    "    .attach-button input { display: none; }",
+    "    .attach-button:hover { border-color: #626962; }",
+    "    .invoke-form button { border-color: #a55d37; background: #a95f39; font-size: 22px; }",
+    "    .invoke-form button:disabled { opacity: .45; }",
     "    .trace-rail.is-narrow .trace-selector { display: flex; }",
     "    .trace-rail.is-narrow .trace-grid { display: block; overflow: hidden; }",
     "    .trace-rail.is-narrow .trace-agent-pane { display: none; height: 100%; min-height: 0; }",
     "    .trace-rail.is-narrow .trace-agent-pane.is-selected { display: grid; }",
-    "    @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(1turn); } }",
-    "    @media (prefers-reduced-motion: reduce) { #run-dot { animation: none; } }",
+    "    @keyframes pulse { 50% { opacity: .45; } }",
     "    @media (max-width: 760px) {",
-    "      .attach-button, .invoke-form button { width: var(--touch-target); height: var(--touch-target); }",
-    "      .invoke-icon { width: var(--top-h); height: var(--top-h); }",
-    "      textarea { min-height: var(--touch-target); padding: calc((var(--touch-target) - 1.43em) / 2) var(--density-pad-block); }",
-    "      .trace-selector button { min-height: var(--touch-target); min-width: var(--touch-target); }",
-    "      .publication-viewer, .publication-viewer.has-traces, .publication-viewer.has-traces.has-composer { height: 100dvh; grid-template-columns: 1fr; grid-template-rows: minmax(0,1fr) minmax(0,1fr) auto; }",
-    "      .publication-viewer:not(.has-traces).has-composer { grid-template-rows: minmax(0,1fr) auto; }",
-    "      .output-pane, .publication-viewer.has-traces .output-pane { grid-column: 1; grid-row: 1; min-height: 0; }",
+    "      body { overflow: auto; }",
+    "      .publication-viewer, .publication-viewer.has-traces, .publication-viewer.has-traces.has-composer { height: auto; min-height: 100vh; grid-template-columns: 1fr; grid-template-rows: minmax(56vh,1fr) minmax(380px,44vh) auto; }",
+    "      .output-pane { grid-column: 1; grid-row: 1; min-height: 56vh; }",
     "      .rail-resizer { display: none; }",
-    "      .trace-rail { grid-column: 1; grid-row: 2; min-height: 0; border-top: var(--rule); }",
-    "      .composer-under-traces, .composer-under-output { grid-column: 1; grid-row: 3; }",
-    "      .composer-under-output { grid-row: 2; }",
+    "      .trace-rail { grid-column: 1; grid-row: 2; min-height: 380px; border-top: 1px solid var(--line); }",
+    "      .composer-under-traces, .composer-under-output { grid-column: 1; grid-row: 3; position: sticky; bottom: 0; }",
     "      .trace-selector { display: flex; }",
     "      .trace-grid { display: block; overflow: hidden; }",
     "      .trace-agent-pane { display: none; height: 100%; min-height: 0; }",

@@ -21,37 +21,7 @@ type Axis = 'x' | 'y'
 // `at`: where the scroller stood after the glide's last write, as Chrome rounded it.
 type Glide = { el: Element; at: [number, number]; x: number; y: number; rx: number; ry: number; tau: number; last: number; end?: number; start?: number; grown: number; shrunk: number }
 
-const isVisibleOverflow = (v: string): boolean => !v || v === 'visible'
-// CSS Overflow 3 / Containment 2: <body> overflow propagates to the viewport only when both
-// <html> overflow axes are `visible`, <body> generates a box, and neither applies containment.
-export const bodyPropagatesToViewport = (doc: Document): boolean => {
-  const htmlEl = doc.documentElement, bodyEl = doc.body, win = doc.defaultView
-  if (!htmlEl || !bodyEl || !win) return false
-  const html = win.getComputedStyle(htmlEl), body = win.getComputedStyle(bodyEl)
-  return isVisibleOverflow(html.overflowX)
-    && isVisibleOverflow(html.overflowY)
-    && body.display !== 'contents'
-    && body.display !== 'none'
-    && !stopsBodyPropagation(html)
-    && !stopsBodyPropagation(body)
-}
-// CSS Overflow 3 / Containment 2: <body> scrolls on its own (separate from the viewport) when it
-// is not `scrollingElement`, its overflow does not propagate to the viewport, and it is a visible
-// scroll container.
-export const isIndependentBodyScroller = (el: Element): boolean => {
-  const doc = el.ownerDocument
-  if (!doc || el !== doc.body || el === doc.scrollingElement) return false
-  const win = doc.defaultView
-  if (!win) return false
-  const body = win.getComputedStyle(el)
-  if (hiddenVisibility(body) || body.display === 'none' || body.display === 'contents') return false
-  if (!scrollable(body.overflowX) && !scrollable(body.overflowY)) return false
-  return !bodyPropagatesToViewport(doc)
-}
-const root = (el: Element): boolean =>
-  el === el.ownerDocument.scrollingElement
-  || el === el.ownerDocument.documentElement
-  || (el === el.ownerDocument.body && !isIndependentBodyScroller(el))
+const root = (el: Element): boolean => el === el.ownerDocument.scrollingElement || el === el.ownerDocument.documentElement || el === el.ownerDocument.body
 const view = (el: Element): Window => el.ownerDocument.defaultView!
 const position = (el: Element): [number, number] => root(el) ? [view(el).scrollX, view(el).scrollY] : [el.scrollLeft, el.scrollTop]
 const limit = (el: Element): [number, number] => { const s = root(el) ? el.ownerDocument.scrollingElement ?? el : el; return [s.scrollWidth - s.clientWidth, s.scrollHeight - s.clientHeight] }
@@ -166,22 +136,16 @@ const hiddenOverflow = (overflow: string): boolean => overflow === 'hidden' || o
 export class Mirror2Wheel {
   private glides = new Map<Element, Glide>()
   private steps = new WeakMap<Element, number>() // the previous step's time per scroller
-  private movedEl: Element | null = null
   private frame = 0
   private readonly onTick: FrameRequestCallback = () => this.tick()
   // `anchored`: Chrome itself keeps the place of this document's own scroller when its content changes (scroll anchoring).
   // `onWrite`: notifies the renderer synchronously whenever a wheel glide moves a scroller, closing the gap before the async scroll event.
   constructor(private request: (fn: FrameRequestCallback) => number, private cancelFrame: (handle: number) => void, private anchored: (doc: Document) => boolean = () => false, private onWrite?: (el: Element) => void) {}
-  lastMoved(): Element | null { return this.movedEl }
   private write(glide: Glide, notify = true): void {
     const { el } = glide, [px, py] = position(el), options = { left: glide.x, top: glide.y, behavior: 'instant' as ScrollBehavior }
     if (root(el)) view(el).scrollTo(options); else el.scrollTo(options)
     glide.at = position(el)
-    const moved = glide.at[0] !== px || glide.at[1] !== py
-    if (notify && moved) {
-      this.movedEl = el
-      this.onWrite?.(el)
-    }
+    if (notify && (glide.at[0] !== px || glide.at[1] !== py)) this.onWrite?.(el)
   }
   // False when a native keyboard, scrollbar or layout move owns the position now. A page Chrome held in place under the glide
   // goes on from there with its remaining travel.
@@ -208,19 +172,12 @@ export class Mirror2Wheel {
   // 'scrolled': taken here (the caller prevents its default); 'native': the viewer's own wheel default
   // applies; 'page': nothing scrolls, so only the kernel's page can react (the caller forwards it).
   take(event: WheelEvent, target: Element | null, now = performance.now(), topDoc?: Document): 'scrolled' | 'native' | 'page' {
-    this.movedEl = null
     if (!target || event.ctrlKey) return 'native'
     const rawDx = event.deltaX, rawDy = event.deltaY
     if (!rawDx && !rawDy) return 'native'
     // A focused, editable <input type="number"> consumes vertical wheel events to step its value instead of scrolling the page.
     if (rawDy !== 0 && !event.shiftKey && focusedNumberInput(target)) { this.cancel(); return 'page' }
-    if (event.deltaMode !== 0 || event.shiftKey && !rawDx) {
-      const effDx = event.shiftKey && !rawDx ? rawDy : rawDx
-      const effDy = event.shiftKey && !rawDx ? 0 : rawDy
-      if (this.scroller(target, effDx, effDy, topDoc) === 'page') return 'page'
-      this.settle()
-      return 'native'
-    }
+    if (event.deltaMode !== 0 || event.shiftKey && !rawDx) { this.settle(); return 'native' }
     const picked = this.scroller(target, rawDx, rawDy, topDoc)
     if (picked === 'native') { this.settle(); return 'native' }
     if (picked === 'page') return 'page'
@@ -256,7 +213,7 @@ export class Mirror2Wheel {
       glide.tau = tau
       glide.end = isNotch ? now + NOTCH_DURATION_MS : undefined
       // An ordinary viewport starts at rest. A retargeted glide already has velocity.
-      glide.start = fresh && isNotch && (el === topDoc?.scrollingElement || (el === topDoc?.body && isIndependentBodyScroller(el))) ? glide.last : undefined
+      glide.start = fresh && isNotch && el === topDoc?.scrollingElement ? glide.last : undefined
       glide.rx = Math.min(mx, Math.max(0, glide.x + glide.rx + dx)) - glide.x
       glide.ry = Math.min(my, Math.max(0, glide.y + glide.ry + dy)) - glide.y
       if (!glide.tau) this.step(glide, now)
@@ -274,11 +231,6 @@ export class Mirror2Wheel {
     for (const glide of this.glides.values()) if (glide.el.ownerDocument === doc && root(glide.el)) return [glide.x + glide.rx, glide.y + glide.ry]
     return null
   }
-  // Remaining wheel target for a specific non-root scroll container (including an independent <body> scroller).
-  targetOf(el: Element): [number, number] | null {
-    const glide = this.glides.get(el)
-    return glide ? [glide.x + glide.rx, glide.y + glide.ry] : null
-  }
   // True while a wheel glide for `target` (document or overflow element) still has remaining travel.
   active(target: Node): boolean {
     for (const glide of this.glides.values()) {
@@ -286,11 +238,6 @@ export class Mirror2Wheel {
       const owner: Node = root(glide.el) ? glide.el.ownerDocument : glide.el
       if (owner === target) return true
     }
-    return false
-  }
-  /** True while any wheel glide still has remaining travel. */
-  hasActive(): boolean {
-    for (const glide of this.glides.values()) if (glide.el.isConnected) return true
     return false
   }
   // Ends every glide at its target and names the scrollers it moved: a wheel step the kernel's page takes must find them where
@@ -375,7 +322,6 @@ export class Mirror2Wheel {
     }
     const chainable = Boolean(topDoc && containsDoc(topDoc, startTarget.ownerDocument))
     for (let target: Element | null = startTarget, depth = 0; target && depth < 64; depth++) {
-      let bodyBoundary: { el: Element; sx: boolean; sy: boolean } | null = null
       for (let el: Element | null = target; el;) {
         if (root(el)) { el = flatParent(el); continue }
         const style = view(el).getComputedStyle(el)
@@ -391,18 +337,6 @@ export class Mirror2Wheel {
         // Non-overflowing CSS scroll containers (auto, scroll, overlay, hidden) still enforce overscroll-behavior on the wheel's axis.
         if (!sx && !sy && (scrollContainer(style.overflowX) || scrollContainer(style.overflowY)) && blocksChain(style, dx, dy)) return 'native'
         if (sx || sy) {
-          const elDoc = el.ownerDocument
-          const independentBody = el === elDoc.body && isIndependentBodyScroller(el)
-          if (independentBody) {
-            const htmlTop = elDoc.scrollingElement
-            const htmlStyle = elDoc.documentElement ? view(el).getComputedStyle(elDoc.documentElement) : null
-            const [hmx, hmy] = htmlTop ? limit(htmlTop) : [0, 0]
-            const htmlCanX = Boolean(htmlStyle && !hiddenOverflow(htmlStyle.overflowX) && hmx > 0.5)
-            const htmlCanY = Boolean(htmlStyle && !hiddenOverflow(htmlStyle.overflowY) && hmy > 0.5)
-            // When <html> itself can also scroll (e.g. CSS Containment 2 with visible overflowing html),
-            // leave the dual-scroller chaining to native wheel; otherwise follow <body> directly.
-            if (dx !== 0 && htmlCanX || dy !== 0 && htmlCanY) { this.cancel(el); return 'native' }
-          }
           // Native scrolling owns signed or reversed ranges (RTL, vertical writing, reversed flex).
           if (style.direction === 'rtl' || style.writingMode !== 'horizontal-tb' || style.flexDirection.endsWith('reverse')) { this.cancel(el); return 'native' }
           // Native scrolling owns flex-wrap: wrap-reverse signed negative scroll ranges too.
@@ -410,12 +344,8 @@ export class Mirror2Wheel {
           if (snapsAxis(style, dx, dy) || blocksChain(style, dx, dy)) return 'native'
           if (sx && subpixelEdge(el, 'x', dx) || sy && subpixelEdge(el, 'y', dy)) return 'native'
           if (sx && can(el, 'x', dx) || sy && can(el, 'y', dy)) {
-            if (independentBody) {
-              return (style.scrollSnapType || 'none').trim().toLowerCase() !== 'none' ? 'native' : { el, dx: sx ? dx : 0, dy: sy ? dy : 0 }
-            }
             return dx && !sx || dy && !sy || (style.scrollSnapType || 'none').trim().toLowerCase() !== 'none' ? 'native' : { el, dx, dy }
           }
-          if (independentBody && (dx !== 0 && sx || dy !== 0 && sy)) bodyBoundary = { el, sx, sy }
         }
         // Top-layer elements (:modal, :popover-open) use the viewport as their containing block, skipping DOM ancestors.
         if (isTopLayer(el)) break
@@ -444,9 +374,12 @@ export class Mirror2Wheel {
       // CSS Writing Modes §8: direction and writing-mode on <body> also propagate to the viewport's scroll origin.
       if (html.direction === 'rtl' || html.writingMode !== 'horizontal-tb' || body?.direction === 'rtl' || Boolean(body?.writingMode && body.writingMode !== 'horizontal-tb')) { this.cancel(top); return 'native' }
       // CSS Overflow 3: <body> overflow propagates to the viewport only when both html overflow axes are `visible`.
-      const propagate = bodyPropagatesToViewport(doc)
+      const isVisible = (v: string): boolean => !v || v === 'visible'
+      const propagate = Boolean(body && isVisible(html.overflowX) && isVisible(html.overflowY) && body.display !== 'contents' && body.display !== 'none' && !stopsBodyPropagation(html) && !stopsBodyPropagation(body))
       const overflow = (axis: 'overflowX' | 'overflowY'): string => propagate ? body![axis] : html[axis]
       if (html.scrollSnapType !== 'none') return 'native'
+      // A body that scrolls on its own (overflow did not propagate to the viewport and it is not itself the scrollingElement) is handled natively.
+      if (body && !propagate && doc.body !== top && !hiddenVisibility(body) && (scrollable(body.overflowX) && doc.body.scrollWidth > doc.body.clientWidth || scrollable(body.overflowY) && doc.body.scrollHeight > doc.body.clientHeight)) return 'native'
       const hiddenX = hiddenOverflow(overflow('overflowX'))
       const hiddenY = hiddenOverflow(overflow('overflowY'))
       const canX = !hiddenX && can(top, 'x', dx)
@@ -461,7 +394,6 @@ export class Mirror2Wheel {
       // flooding the kernel with non-coalescable wheel barriers. Only an unscrollable document forwards to 'page'.
       const [mx, my] = limit(top)
       if (dx !== 0 && !hiddenX && mx > 0.5 || dy !== 0 && !hiddenY && my > 0.5) return this.glides.has(top) ? { el: top, dx: hiddenX ? 0 : dx, dy: hiddenY ? 0 : dy } : 'native'
-      if (bodyBoundary) return this.glides.has(bodyBoundary.el) ? { el: bodyBoundary.el, dx: bodyBoundary.sx ? dx : 0, dy: bodyBoundary.sy ? dy : 0 } : 'native'
       return 'page'
     }
     return 'page'

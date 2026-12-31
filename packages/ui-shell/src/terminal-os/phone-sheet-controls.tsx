@@ -161,13 +161,10 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, onHome, open
       if (overlay) overlay.dataset.hasPhoneSheet = "true"
       if (modal) modal.dataset.hasPhoneSheet = "true"
       layer.style.setProperty("--phone-sheet-level", String(at))
-      if (at >= 2) layer.dataset.phoneSheetNested = "true"
-      else delete layer.dataset.phoneSheetNested
     }
     const undress = () => {
       delete sheet.dataset.phoneSheet
       delete sheet.dataset.phoneWindowSheet
-      delete layer.dataset.phoneSheetNested
       if (overlay) delete overlay.dataset.hasPhoneSheet
       if (modal) delete modal.dataset.hasPhoneSheet
       for (const name of ["--phone-sheet-top", "--phone-sheet-height"]) sheet.style.removeProperty(name)
@@ -209,13 +206,13 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, onHome, open
       scrim = doc.createElement("div")
       scrim.className = "phone-menu-scrim"
       scrim.setAttribute("aria-hidden", "true")
-      scrim.style.zIndex = "var(--z-sheet)"
+      scrim.style.zIndex = `calc(var(--z-toast) * 7 + var(--z-sidebar) + ${level - 1})`
       if (backRef.current) {
         scrim.dataset.phoneMenuScrim = "true"
         scrim.addEventListener("click", event => { event.stopPropagation(); backRef.current?.() })
       }
       // Append rather than insertBefore so Blink does not invalidate following .shell siblings;
-      // the open menu sits on --z-menu, strictly above scrim's --z-sheet, preserving identical stacking order.
+      // sheet z-index is strictly level+1 above scrim, preserving identical stacking order.
       sheet.parentElement.appendChild(scrim)
     }
     scrimRef.current = scrim

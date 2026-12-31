@@ -664,9 +664,8 @@ impl RuntimeSession {
         let pending_settlement = self.workflow_run_ids_pending_prompt_settlement();
         let mut snapshot = self.clone();
         snapshot.notification_errors.clear();
-        // Queued messages and transient child-wait projection are reconstructed from live state.
+        // Queued messages are reconstructed from the durable inbox.
         snapshot.queued_agent_messages = Arc::default();
-        snapshot.agents_waiting_on_children = Arc::default();
         // MP-08/MP-10/MP-11: official login challenges are ephemeral human UI.
         snapshot
             .active_interactions
@@ -697,7 +696,6 @@ impl RuntimeSession {
         tombstone.machine_approval_receipts.clear();
         tombstone.metaagent_tasks.clear();
         tombstone.agent_work = Arc::default();
-        tombstone.agents_waiting_on_children = Arc::default();
         tombstone.sudo_windows.clear();
         tombstone.agent_wakes = Arc::default();
         tombstone.queued_agent_messages = Arc::default();

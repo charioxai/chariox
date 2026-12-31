@@ -609,7 +609,6 @@ fn mp08_mp10_mp11_a07_only_owner_code_fill_opts_into_native_masking() {
                 append: false,
                 submit: false,
                 expected_document_url: Some("https://console.hetzner.cloud/firewalls".into()),
-                username_target: false,
             },
             "https://console.hetzner.cloud/firewalls",
         );

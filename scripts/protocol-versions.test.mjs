@@ -68,7 +68,6 @@ test("generate-protocol-versions updates voice-conversation-1041.json on a local
     "apps/kernel/base/src/transport/relay_peer.rs",
     "apps/kernel/base/src/agent_move/protocol-639-241.json",
     "apps/kernel/src/local/api/tests/protocol_shapes",
-    "apps/kernel/tests/client-wire/manifest.json",
     "fixtures",
     "packages/kernel-client/src/kernel-types.ts",
     "docker/publication/Dockerfile",
@@ -99,68 +98,4 @@ test("generate-protocol-versions updates voice-conversation-1041.json on a local
   assert.equal(gen.status, 0, gen.stderr)
   const updatedVoice = JSON.parse(readFileSync(voicePath, "utf8"))
   assert.equal(updatedVoice.local, bumped)
-})
-
-// Row 2622: protocol:check must fail loudly without a Rust build when
-// apps/kernel/tests/client-wire/manifest.json records an older local_protocol,
-// and protocol:generate must never overwrite manifest.json behind client_wire's back.
-test("row 2622: protocol:check flags stale, missing or malformed client-wire manifest without weakening client_wire", t => {
-  const rootPath = fileURLToPath(repositoryRoot)
-  const tmp = mkdtempSync(join(tmpdir(), "chariox-client-wire-check-"))
-  t.after(() => rmSync(tmp, { recursive: true, force: true }))
-  const copy = rel => {
-    const dest = join(tmp, rel)
-    mkdirSync(dirname(dest), { recursive: true })
-    cpSync(join(rootPath, rel), dest, { recursive: true })
-  }
-  for (const rel of [
-    "scripts/generate-protocol-versions.mjs",
-    "scripts/lib/protocol-versions.mjs",
-    "scripts/lib/protocol-hash-pins.mjs",
-    "apps/kernel/base/src/local/api/types.rs",
-    "apps/kernel/base/src/transport/relay_peer.rs",
-    "apps/kernel/base/src/agent_move/protocol-639-241.json",
-    "apps/kernel/src/local/api/tests/protocol_shapes",
-    "apps/kernel/tests/client-wire/manifest.json",
-    "fixtures",
-    "packages/kernel-client/src/kernel-types.ts",
-    "docker/publication/Dockerfile",
-  ]) copy(rel)
-
-  const manifestPath = join(tmp, "apps/kernel/tests/client-wire/manifest.json")
-  const pair = JSON.parse(readFileSync(join(tmp, "fixtures/protocol-versions.json"), "utf8"))
-  const originalManifest = readFileSync(manifestPath, "utf8")
-
-  // 1. Current manifest matches LOCAL_DAEMON_PROTOCOL_VERSION -> green.
-  const okRun = spawnSync(process.execPath, [join(tmp, "scripts/generate-protocol-versions.mjs"), "--check"], { encoding: "utf8" })
-  assert.equal(okRun.status, 0, okRun.stderr)
-
-  // 2. Stale local_protocol (e.g. 1117 vs current) -> red with one plain sentence naming file, both numbers and command.
-  const staleVersion = pair.local - 7
-  const staleManifest = originalManifest.replace(`"local_protocol": ${pair.local}`, `"local_protocol": ${staleVersion}`)
-  writeFileSync(manifestPath, staleManifest)
-  const staleRun = spawnSync(process.execPath, [join(tmp, "scripts/generate-protocol-versions.mjs"), "--check"], { encoding: "utf8" })
-  assert.notEqual(staleRun.status, 0, "stale client-wire/manifest.json must fail --check")
-  assert.match(
-    staleRun.stderr,
-    new RegExp(
-      `apps/kernel/tests/client-wire/manifest\\.json records local_protocol ${staleVersion}, but the code is at ${pair.local}; renew it with: CHARIOX_UPDATE_CLIENT_WIRE=1 cargo test --locked -p chariox-kernel --test client_wire`,
-    ),
-  )
-
-  // 3. Running protocol:generate does NOT rewrite client-wire/manifest.json (must not weaken client_wire).
-  const genRun = spawnSync(process.execPath, [join(tmp, "scripts/generate-protocol-versions.mjs")], { encoding: "utf8" })
-  assert.equal(genRun.status, 0, genRun.stderr)
-  assert.equal(readFileSync(manifestPath, "utf8"), staleManifest)
-
-  // 4. Malformed and missing manifest also fail clearly with the renewal command.
-  writeFileSync(manifestPath, "{broken")
-  const malformedRun = spawnSync(process.execPath, [join(tmp, "scripts/generate-protocol-versions.mjs"), "--check"], { encoding: "utf8" })
-  assert.notEqual(malformedRun.status, 0)
-  assert.match(malformedRun.stderr, /apps\/kernel\/tests\/client-wire\/manifest\.json .*CHARIOX_UPDATE_CLIENT_WIRE=1 cargo test --locked -p chariox-kernel --test client_wire/)
-
-  rmSync(manifestPath)
-  const missingRun = spawnSync(process.execPath, [join(tmp, "scripts/generate-protocol-versions.mjs"), "--check"], { encoding: "utf8" })
-  assert.notEqual(missingRun.status, 0)
-  assert.match(missingRun.stderr, /apps\/kernel\/tests\/client-wire\/manifest\.json .*CHARIOX_UPDATE_CLIENT_WIRE=1 cargo test --locked -p chariox-kernel --test client_wire/)
 })

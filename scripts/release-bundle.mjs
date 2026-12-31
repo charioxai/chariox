@@ -48,7 +48,6 @@ export const BUILTIN_APPS = 'share/chariox/apps';
 // Ready-built local HTTP trigger gateway run by apps/kernel/state/src/runtime/state/agent_trigger_gateway.rs.
 export const AGENT_TRIGGER_GATEWAY = 'share/chariox/agent-trigger-gateway';
 export const AGENT_TRIGGER_GATEWAY_ENTRY = 'agent-trigger-main.mjs';
-export const WORKFLOW_PUBLICATION_GATEWAY_ENTRY = 'workflow-publication-main.mjs';
 export const SLICE_PROVISIONER = 'apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh';
 // Preserve the complete browser-import helper tree shipped by earlier releases.
 const SLICE_SUPPORT_ROOTS = ['apps/browser-session-import'];
@@ -301,7 +300,7 @@ export async function assemble(options) {
   const sliceContext = resolve(options.sliceBuildContext ?? fail('--slice-build-context is required'));
   for (const path of [SLICE_ROOTS, SLICE_PROVISIONER]) await regularFile(join(sliceContext, path), `the slice build context's ${path}`);
   const gatewayDir = resolve(options.agentTriggerGateway ?? fail('--agent-trigger-gateway is required'));
-  for (const path of [AGENT_TRIGGER_GATEWAY_ENTRY, WORKFLOW_PUBLICATION_GATEWAY_ENTRY, 'agent-trigger-assets/viewer.js']) {
+  for (const path of [AGENT_TRIGGER_GATEWAY_ENTRY, 'agent-trigger-assets/viewer.js']) {
     await regularFile(join(gatewayDir, path), `the agent trigger gateway's ${path}`);
   }
   const gatewayEntries = await files(gatewayDir);

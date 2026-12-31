@@ -199,28 +199,6 @@ fn load_blob_content_page(
     Ok(SessionHistoryBlobContentPage { blob_id, entries })
 }
 
-/// Internal prompts whose text stays visible to the person in the outline, peek, and read_entry
-/// (currently only agent-inbox wakes; usage-resume turns keep their turn anchor and reply without
-/// showing a synthetic `"Usage is back, work goes on"` prompt row — rows 2979 / 3056).
-fn is_visible_internal_prompt_echo(event: &HistoryEvent) -> bool {
-    event.kind == HistoryEventKind::UserPrompt
-        && event
-            .prompt_id
-            .as_deref()
-            .is_some_and(crate::session::is_agent_inbox_prompt_id)
-}
-
-/// Internal prompts that still anchor a visible turn in the outline (including usage-resume turns,
-/// whose synthetic prompt text is cleared in `build_outline_turn` while the agent's reply stays).
-fn is_outline_turn_anchor_internal_prompt(event: &HistoryEvent) -> bool {
-    is_visible_internal_prompt_echo(event)
-        || (event.kind == HistoryEventKind::UserPrompt
-            && event
-                .prompt_id
-                .as_deref()
-                .is_some_and(crate::session::is_usage_resume_prompt_id))
-}
-
 /// What a row covering these sequences holds, as the pane shows it opened.
 fn load_blob_content_entries(
     operational_history: &OperationalHistoryStore,
@@ -240,7 +218,7 @@ fn load_blob_content_entries(
         .into_iter()
         .filter(|event| {
             !event.is_completion_check_turn()
-                && (!event.is_internal_prompt_echo() || is_visible_internal_prompt_echo(event))
+                && !event.is_internal_prompt_echo()
                 && !event.is_internal_dispatch_diagnostic()
         })
         .collect();
@@ -510,7 +488,14 @@ fn load_visible_outline_prompt_events(
         candidates.retain(|prompt| {
             !prompt.is_completion_check_turn()
                 && (!prompt.is_internal_prompt_echo()
-                    || is_outline_turn_anchor_internal_prompt(prompt))
+                    || prompt
+                        .prompt_id
+                        .as_deref()
+                        .is_some_and(crate::session::is_agent_inbox_prompt_id)
+                    || prompt
+                        .prompt_id
+                        .as_deref()
+                        .is_some_and(crate::session::is_usage_resume_prompt_id))
                 && !external_observed_tool_call_prompt(prompt)
                 && !external_recovery_envelope_prompt(prompt)
         });
@@ -916,21 +901,27 @@ fn outline_turn_from_events_with_lifecycle(
                 | crate::session::PromptOrigin::Http
                 | crate::session::PromptOrigin::Notification
         );
-    if !inbox_wake
+    if usage_resume {
+        // Show usage recovery as a short system line, never the machine's raw instruction.
+        user_prompt.entry.text = crate::session::USAGE_RESUME_DISPLAY_LINE.to_string();
+        user_prompt.fragment_start = 0;
+        user_prompt.fragment_end = user_prompt.entry.text.chars().count();
+        user_prompt.total_chars = user_prompt.fragment_end;
+    } else if !inbox_wake
         && prompt
             .prompt_id
             .as_deref()
             .is_some_and(crate::session::is_internal_prompt_echo_id)
     {
         // Retain the turn and reply attribution without presenting kernel
-        // instructions (including usage-resume retries) as user input.
+        // instructions as user input after a reconnect.
         user_prompt.entry.text.clear();
         user_prompt.fragment_start = 0;
         user_prompt.fragment_end = 0;
         user_prompt.total_chars = 0;
     }
     project_workflow_user_prompt(&mut user_prompt, prompt_origin);
-    if !inbox_wake && prompt.is_internal_prompt_echo() {
+    if !inbox_wake && !usage_resume && prompt.is_internal_prompt_echo() {
         // Preserve the agent's reply and turn identity without a user instruction row.
         user_prompt.entry.text.clear();
         user_prompt.fragment_start = 0;

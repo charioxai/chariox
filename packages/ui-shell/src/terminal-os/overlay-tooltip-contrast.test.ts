@@ -109,8 +109,7 @@ test("Row 1670: every lens overlay (including tooltips and toasts) pairs --lens 
       if (ruleBg) bg = ruleBg
       if (ruleFg) fg = ruleFg
     }
-    const expectedBg = id === "dialog" ? "var(--tint, var(--panel))" : "var(--lens)"
-    assert.equal(bg, expectedBg, `${id} should resolve to ${expectedBg} background`)
+    assert.equal(bg, "var(--lens)", `${id} should resolve to var(--lens) background`)
     assert.equal(fg, "var(--ink)", `${id} must resolve to var(--ink) text, not ${fg || "inherited"}`)
   }
 })

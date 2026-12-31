@@ -4,7 +4,6 @@
 // Uses the canonical `.status-row.settings-kernel` geometry with no per-row divider lines so
 // Mobile, Power, About, Sound, Bluetooth, and Software Update share one list-row style.
 import { memo, type ReactNode } from "react"
-import "./press-styles.js"
 
 export const SettingsRow = memo(function SettingsRow({
   label,

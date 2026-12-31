@@ -547,12 +547,10 @@ fn deliver_typed_question_answer(
 ) {
     let mut envelope = PromptEnvelope::new(answer, "", Vec::new(), Default::default());
     envelope.steering = true;
-    let attachment_root = crate::provider::prompt_attachments::agent_attachment_root_for_run(run);
-    let delivered = state.steer_channel.as_mut().is_some_and(|channel| {
-        channel
-            .enqueue_steer(run.id(), &envelope, attachment_root.as_deref())
-            .is_ok()
-    });
+    let delivered = state
+        .steer_channel
+        .as_mut()
+        .is_some_and(|channel| channel.enqueue_steer(run.id(), &envelope).is_ok());
     if !delivered {
         batch.notices.push(
             "Antigravity could not take the typed answer to its question. Send the answer as a message."

@@ -76,10 +76,9 @@ test("save_password BrowserDialog waits beside the page without stealing focus o
   assert.ok(dismissButton)
   assert.equal(saveButton.hasAttribute("data-autofocus"), false)
 
-  // A press on the outer offer layer does not dismiss the offer.
+  // A pointerdown on the outer offer layer does not dismiss the offer.
   await act(async () => {
     layer.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true, cancelable: true }))
-    layer.dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true }))
   })
   assert.deepEqual(answers, [])
 
@@ -169,7 +168,6 @@ test("modal BrowserDialog (confirm) still takes focus and dismisses on backdrop 
   assert.ok(layer)
   await act(async () => {
     layer.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true, cancelable: true }))
-    layer.dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true }))
   })
   assert.deepEqual(answers, ["dismiss"])
 })

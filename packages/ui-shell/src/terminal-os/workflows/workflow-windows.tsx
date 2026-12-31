@@ -2,20 +2,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's Workflows list, using the shared window cards.
 import { OpenArea } from "../../design-system/OpenArea.js"
-import { memo, useCallback, useMemo, useRef, useSyncExternalStore } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react"
 import type { Navigator } from "@chariox/terminal-domain"
 import { deskName, type ShellState } from "@chariox/terminal-os-model"
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 import { Overlay } from "../overlay.js"
-import { overviewStyles } from "../overview-styles.js"
 import { installOverviewStyles } from "../shell-sheets.js"
 import { RoomWindow } from "../lazy-surfaces.js"
 import { useCompact } from "../use-compact.js"
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { awaitsWorkflowRoom, workflowWindows } from "./workflow-window-state.js"
-
-installOverviewStyles(overviewStyles)
 
 const noop = () => {}
 const previewViews = { select: noop, selectSubAgent: noop, takeBrowserPage: noop, takeRevealHit: noop, subAgents: noop, filesSplit: noop, open: noop, remove: noop, closeTile: noop, arrange: noop, move: noop, fullScreen: noop, resize: noop, openRoom: noop, openApp: noop, workflow: noop, node: noop, openWorkflow: noop, surface: noop, run: noop }
@@ -52,6 +49,7 @@ export const WorkflowWindows = memo(function WorkflowWindows({ state, navigator,
   readonly choose: (deskId: string, windowId: string, tabId: string) => void
   readonly newWorkflow: () => void; readonly close: () => void
 }) {
+  useEffect(() => { void import("../overview-styles.js").then(module => installOverviewStyles(module.overviewStyles)) }, [])
   const compact = useCompact()
   const grid = useRef<HTMLDivElement | null>(null)
   useFastTouchTap(grid, compact, ".window-card", ".overview-sheet")

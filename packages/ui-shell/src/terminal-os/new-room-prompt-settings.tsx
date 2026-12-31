@@ -27,20 +27,16 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
     const k = navigator.kernels.get()
     const listed = (id: KernelId | null) => id !== null && (!directoryReady || listedKernelIds(k).includes(id)) ? id : null
     const sel = listed(selection.kernel) ?? listed(preferred) ?? defaultKernel(k)
-    const known = (id: KernelId | null) => id !== null && Boolean(k.byId[id]) ? id : null
-    const display = sel ?? known(selection.kernel) ?? known(preferred) ?? (k.order[0] ?? null)
-    const present = display ? k.byId[display] : undefined
+    const present = sel ? k.byId[sel] : undefined
     const selExists = selection.kernel !== null && Boolean(k.byId[selection.kernel])
-    return `${sel ?? ""}\0${display ?? ""}\0${present?.name ?? ""}\0${kernelEntrySupportsServiceTier(present) ? "1" : "0"}\0${selExists ? "1" : "0"}\0${k.order.length > 0 ? "1" : "0"}`
+    return `${sel ?? ""}\0${present?.name ?? ""}\0${kernelEntrySupportsServiceTier(present) ? "1" : "0"}\0${selExists ? "1" : "0"}`
   })
   const kernels = useMemo(() => { void kernelSig; return navigator.kernels.get() }, [navigator, kernelSig])
-  const [selectedKernelRaw, displayKernelRaw, , , selExistsFlag, hasMachinesFlag] = kernelSig.split("\0")
+  const [selectedKernelRaw, , , selExistsFlag] = kernelSig.split("\0")
   const selectedKernel = (selectedKernelRaw || null) as KernelId | null
-  const displayKernel = (displayKernelRaw || null) as KernelId | null
   const selectionKernelExists = selExistsFlag === "1"
-  const hasAnyMachine = hasMachinesFlag === "1"
-  const selectedLaunch = useSyncExternalStore(navigator.launch.subscribe, () => launchOf(navigator.launch.get(), (displayKernel ?? "") as KernelId))
-  const launches = useMemo<LaunchState>(() => (displayKernel ? { byKernel: { [displayKernel]: selectedLaunch } } : { byKernel: {} }), [displayKernel, selectedLaunch])
+  const selectedLaunch = useSyncExternalStore(navigator.launch.subscribe, () => launchOf(navigator.launch.get(), (selectedKernel ?? "") as KernelId))
+  const launches = useMemo<LaunchState>(() => (selectedKernel ? { byKernel: { [selectedKernel]: selectedLaunch } } : { byKernel: {} }), [selectedKernel, selectedLaunch])
   const providerRegistry = useProviderRegistry()
   // A kernel that is not connected is never kept as the selection once the directory is read: the last used one is preferred while it answers, else the first that does.
   const footer = useMemo(
@@ -62,23 +58,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
   useEffect(() => { if (kernel) navigator.warmLaunch(kernel, undefined, workspace) }, [navigator, kernel, workspace])
   useEffect(() => { if (directoryReady && selection.kernel !== kernel) change({ kernel, picks: selection.kernel !== null && !selectionKernelExists ? {} : selection.picks }) }, [selection, directoryReady, kernel, selectionKernelExists, change])
   // A control that waits longer than the patience settles into its own name, and fills in when the kernel answers.
-  // Only a real connected/listed kernel waits for launch data; no-machine, loading-directory, and offline kernels never say Loading…
-  const visibleValueKeys: readonly NewRoomRowKey[] = phone
-    ? ["model", "variant"]
-    : assistantMode
-      ? ["model", "account"]
-      : ["workspace", "worktree", "model", "account", "variant"]
-  const anyVisiblePending = visibleValueKeys.some(key => form.rows.find(row => row.key === key)?.display === null)
-  const anyVisibleKnown = visibleValueKeys.some(key => form.rows.find(row => row.key === key)?.display !== null)
-  const loading = useStillLoading(directoryReady && kernel !== null && anyVisiblePending, kernel ?? "")
-  const settledKernelRef = useRef<KernelId | null>(null)
-  if (kernel === null) settledKernelRef.current = null
-  else if (!anyVisiblePending) settledKernelRef.current = kernel
-  const holdingInitialLoad = kernel !== null && anyVisiblePending && loading && settledKernelRef.current !== kernel
-  const noMachine = directoryReady && !hasAnyMachine
-  const listComing = !directoryReady && !anyVisibleKnown
-  const offlineWithoutValues = hasAnyMachine && kernel === null && !anyVisibleKnown
-  const offlineWithValues = hasAnyMachine && kernel === null && anyVisibleKnown
+  const loading = useStillLoading(form.rows.some(row => (["workspace", "worktree", "provider", "account", "model", "variant", "mode", "permission"] as const).includes(row.key as "model") && row.display === null), kernel ?? "")
   const provider = form.rows.find(row => row.key === "provider")?.value ?? ""
   const account = form.rows.find(row => row.key === "account")?.value ?? ""
   const modelRow = form.rows.find(row => row.key === "model")!
@@ -143,32 +123,8 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
     applyPicks({ ...selection.picks, serviceTier: nextTier }, "serviceTier")
   }
   const modeLabel = provider ? backendExecutionModeLabel(provider) : null
-  const stripLabel = assistantMode ? "Assistant prompt configuration" : "New Room prompt configuration"
-
-  if (noMachine || listComing || offlineWithoutValues) {
-    const state = noMachine ? "no-machine" : listComing ? "pending" : "offline"
-    return <span className={`prompt-settings prompt-settings-new-room${phone ? " prompt-settings-phone" : ""}`} aria-label={phone ? "New Room prompt configuration" : stripLabel} data-prompt-settings-state={state} />
-  }
-
-  if (holdingInitialLoad) {
-    if (phone) {
-      return <span className="prompt-settings prompt-settings-new-room prompt-settings-phone" aria-label="New Room prompt configuration">
-        <button type="button" className="prompt-setting prompt-setting-model phone-model-trigger" data-phone-model-trigger="true" disabled aria-busy="true">
-          <span className="phone-model-trigger-name">Loading…</span>
-        </button>
-      </span>
-    }
-    return <span className="prompt-settings prompt-settings-new-room" aria-label={stripLabel}>
-      <span className="prompt-settings-full">
-        <span className="prompt-setting prompt-setting-pending" role="status" aria-busy="true">Loading…</span>
-      </span>
-    </span>
-  }
 
   if (phone) {
-    if (offlineWithValues && modelRow.display === null) {
-      return <span className="prompt-settings prompt-settings-new-room prompt-settings-phone" aria-label="New Room prompt configuration" data-prompt-settings-state="offline" />
-    }
     const modelLabel = modelRow.display === null ? (loading ? "Loading…" : modelRow.label) : (modelRow.value ? catalogModelDisplayName(launch.catalog?.catalog, modelRow.value, provider) : modelRow.display)
     const effortSummary = variantRow.value || (variantOptions.length ? variantRow.display : null) || (activeServiceTier && activeServiceTier !== "standard" ? formatServiceTierLabel([], activeServiceTier) : null)
     const summary = assistantMode ? "" : [accessModeLabel(access), effortSummary].filter(Boolean).join(" / ")
@@ -219,8 +175,6 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
       const row = form.rows.find(item => item.key === key)!
       // Without Git there is no worktree to choose: the chip is not there and the rest moves left.
       if (key === "worktree" && row.display !== null && row.options.length === 0) return null
-      // An offline machine keeps only its known values; unknown fields stay quiet rather than showing bare field names.
-      if (offlineWithValues && row.display === null) return null
       const speedLabel = key === "variant" && activeServiceTier && activeServiceTier !== "standard" ? formatServiceTierLabel([], activeServiceTier) : null
       const baseVariant = row.display === null ? (loading ? "Loading…" : row.label) : row.value || row.display
       const display = row.display === null ? (loading ? "Loading…" : row.label)

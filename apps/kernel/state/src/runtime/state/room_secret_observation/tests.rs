@@ -424,7 +424,6 @@ fn sealed_registry_recovers_scrubbing_and_masks_without_human_clearance() {
             append: false,
             submit: false,
             expected_document_url: Some("https://fixture.test".into()),
-            username_target: false,
         },
         timeout_ms: 1000,
     };

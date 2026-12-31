@@ -431,10 +431,6 @@ impl AppWorkerLease {
     pub fn is_delivering(&self) -> bool {
         self.0.admission.delivering()
     }
-    /// True while the worker has an active or queued call from a person, view, or agent.
-    pub fn has_active_calls(&self) -> bool {
-        self.0.peer.has_active_calls()
-    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_hold_delivery(&self) -> DeliveryHold {
         self.0.admission.admit_delivery().unwrap()

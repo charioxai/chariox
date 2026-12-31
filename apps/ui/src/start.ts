@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { phoneMediaQuery } from "@chariox/terminal-os-model"
 import { isLocalUiBootCandidate } from "@chariox/ui-web-platform/local-ui-boot"
 import { connectLocalUi } from "@chariox/ui-web-platform/local-ui-session"
 import { isFailedLoad, mayReloadForScreens, startLoadFailedEvent } from "./start-reload.js"
@@ -40,16 +39,9 @@ export async function startTerminalOs(document: Document, onFailure = showTermin
     // Asked while the shell loads: the page shows nothing stored before it knows whose it is.
     void connection?.identity.principal()
     const phone = new URLSearchParams(document.location.search).has("top_inset")
-    const narrow = phone || (document.defaultView?.matchMedia?.(phoneMediaQuery)?.matches ?? false)
-    const phoneLayoutChunks = narrow
-      ? Promise.all([
-          import("@chariox/ui-shell/terminal-os/phone-bar-chunk").then(part => part.phoneBarChunk.load()),
-          import("@chariox/ui-shell/terminal-os/phone-prompt-layout-chunk").then(part => part.phonePromptLayoutChunk.load()),
-        ]).catch(() => null)
-      : null
     const screens = local ? import("./device-screens.js") : null
     const onDemand = screens?.then(part => part.loadScreensOnDemand(phone)).then(() => null, (error: unknown) => ({ error }))
-    const [{ mount }] = await Promise.all([import("./mount.js"), screens?.then(part => part.loadScreensOfEveryStart(phone)), phoneLayoutChunks])
+    const [{ mount }] = await Promise.all([import("./mount.js"), screens?.then(part => part.loadScreensOfEveryStart(phone))])
     const lost = await waitForOnDemandScreens(onDemand, document.defaultView ?? (globalThis as unknown as Window))
     if (lost) {
       if ("timedOut" in lost) {

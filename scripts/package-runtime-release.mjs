@@ -20,8 +20,6 @@ const SHARED_OPTIONS = [
   'app-package', 'worker', 'node-worker', 'relay',
   'avcodec', 'avutil', 'libva', 'libva-drm', 'libdrm',
   'ffmpeg-license', 'vaapi-license', 'ffmpeg-notice',
-  'workflow-publication-gateway',
-  'agent-trigger-gateway',
   'builtin-apps-dir', 'source', 'output',
 ]
 
@@ -130,8 +128,6 @@ async function collectArtifacts(options, publicKeyBase64) {
   const ffmpegLicense = await readFile(options['--ffmpeg-license'])
   const vaapiLicense = await readFile(options['--vaapi-license'])
   const ffmpegNotice = await readFile(options['--ffmpeg-notice'])
-  const workflowPublicationGateway = await readFile(options['--workflow-publication-gateway'])
-  const agentTriggerGateway = await readFile(options['--agent-trigger-gateway'])
   const builtinAppsDir = resolve(options['--builtin-apps-dir'])
   const builtinAppsMeta = await lstat(builtinAppsDir)
   if (builtinAppsMeta.isSymbolicLink() || !builtinAppsMeta.isDirectory()) throw new Error('--builtin-apps-dir must be a real directory')
@@ -167,8 +163,6 @@ async function collectArtifacts(options, publicKeyBase64) {
       { name: 'libavcodec.so.61', sha256: sha(avcodec) }, { name: 'libavutil.so.59', sha256: sha(avutil) },
       { name: 'libva.so.2', sha256: sha(libva) }, { name: 'libva-drm.so.2', sha256: sha(libvaDrm) }, { name: 'libdrm.so.2', sha256: sha(libdrm) },
       { name: 'COPYING.LGPLv2.1', sha256: sha(ffmpegLicense) }, { name: 'COPYING.VAAPI-MIT', sha256: sha(vaapiLicense) }, { name: 'FFMPEG-NOTICE.txt', sha256: sha(ffmpegNotice) },
-      { name: 'workflow-publication-main.mjs', sha256: sha(workflowPublicationGateway) },
-      { name: 'agent-trigger-main.mjs', sha256: sha(agentTriggerGateway) },
       { name: 'chariox-builtin-apps', sha256: builtinAppsTreeDigest },
     ],
   }) + '\n')
@@ -179,8 +173,6 @@ async function collectArtifacts(options, publicKeyBase64) {
     ['libavcodec.so.61', avcodec], ['libavutil.so.59', avutil],
     ['libva.so.2', libva], ['libva-drm.so.2', libvaDrm], ['libdrm.so.2', libdrm],
     ['COPYING.LGPLv2.1', ffmpegLicense], ['COPYING.VAAPI-MIT', vaapiLicense], ['FFMPEG-NOTICE.txt', ffmpegNotice],
-    ['workflow-publication-main.mjs', workflowPublicationGateway],
-    ['agent-trigger-main.mjs', agentTriggerGateway],
     ...builtinApps,
     ['LICENSE', await readFile(join(source, 'LICENSE'))], ['THIRD_PARTY_LICENSES.md', await readFile(join(source, 'THIRD_PARTY_LICENSES.md'))],
     ['chariox-enrollment-observer', await readFile(options['--enrollment-observer'])],

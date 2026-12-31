@@ -138,29 +138,8 @@ export const tokens: readonly Token[] = [
   service("agent-pane", "ap-shimmer-duration", "duration", "4s"),
 ]
 
-/** The stacking layers, lowest first: fixed, not themeable (they decide what covers what). Every z-index reads one bare layer token. */
-export const layers = {
-  "z-behind": -1,
-  "z-base": 0,
-  "z-raised": 1,
-  "z-lifted": 2,
-  "z-overlay": 5,
-  "z-sidebar": 10,
-  "z-dropdown": 20,
-  "z-chrome": 80,
-  "z-panel": 140,
-  "z-dock": 160,
-  "z-modal": 200,
-  "z-sheet": 300,
-  "z-menu": 400,
-  "z-toast": 500,
-  "z-call": 550,
-  "z-tooltip": 600,
-  "z-drag": 700,
-  "z-approval": 800,
-  "z-lock": 850,
-  "z-topmost": 900,
-} as const
+/** The stacking layers, lowest first: fixed, not themeable (they decide what covers what). */
+export const layers = { "z-raised": 1, "z-overlay": 5, "z-sidebar": 10, "z-dropdown": 20, "z-modal": 50, "z-toast": 100 } as const
 
 export const phoneTypeScale = {
   text: "16px",
@@ -192,23 +171,8 @@ export const structure = {
   "line-1": "1px", "line-2": "2px",
   "motion-0": "0s", "motion-100": "100ms", "motion-120": "120ms", "motion-140": "140ms", "motion-160": "160ms", "motion-200": "200ms", "motion-260": "260ms",
   "caller-scale": "2",
-  // Shared prose scale for markdown headings and formulas across agent-pane and freeform views.
-  "prose-h1": "1.34em",
-  "prose-h2": "1.14em",
-  "prose-h3": "1.07em",
-  "prose-math": "1.1em",
-  // Shared display scale for lock screen, PIN pad, call screen, consent code, and landing heroes.
-  "display-sm": "19px",
-  "display-md": "28px",
-  "display-lg": "clamp(32px, 9vw, 36px)",
-  "display-xl": "64px",
   "font-mono": "\"SFMono-Regular\", \"JetBrains Mono\", ui-monospace, monospace",
-  "pane-font": "\"Bitstream Vera Sans\", sans-serif",
-  "ap-mono": "\"Bitstream Vera Sans Mono\", monospace",
-  "system-font": "system-ui, sans-serif",
-  "font-body": "\"Helvetica Neue\", system-ui, sans-serif",
   "phone-dock-height": "4rem",
-  "prompt-composer-line-height": "var(--size-20)",
   "cursor-default": "default",
   "cursor-pointer": "pointer",
   "cursor-progress": "progress",
@@ -223,13 +187,6 @@ export const structure = {
   "cursor-col-resize": "col-resize",
   "cursor-row-resize": "row-resize",
   "cursor-ns-resize": "ns-resize",
-  "cursor-ew-resize": "ew-resize",
-  "cursor-nesw-resize": "nesw-resize",
-  "cursor-nwse-resize": "nwse-resize",
-  "cursor-text": "text",
-  "cursor-crosshair": "crosshair",
-  "cursor-move": "move",
-  "cursor-zoom-in": "zoom-in",
   "grid-main": "16%",
   "grid-cross": "12%",
   // Opal Glass material system defaults & registered custom-property slots (re-evaluated on .terminal-os[data-look]).
@@ -253,31 +210,72 @@ export const structure = {
   "glass-sun-base": "#ffb043",
   "tile-caption-shadow": "0 1px 5px #0505121a",
   "icon-dark-outline": "drop-shadow(0 0 1px #fffd) drop-shadow(0 0 4px #fffb)",
+  "frame-curve": "initial",
+  "pane-curve": "initial",
+  "button-curve": "initial",
+  "cut": "initial",
+  "opal-tile-corner": "initial",
+  "tile-cut": "initial",
+  "tile-radius": "initial",
   "sheet-shade": "var(--glass-sheet-shade)",
+  "mist": "initial",
+  "card-glass": "initial",
+  "body-glass": "initial",
+  "glass-secondary": "initial",
+  "glass-danger": "initial",
+  "glass": "initial",
+  "lens": "initial",
+  "edge": "initial",
+  "panel-edge": "initial",
+  "shine": "initial",
+  "lift": "initial",
+  "cool": "initial",
+  "warm": "initial",
+  "sky": "initial",
+  "sun": "initial",
+  "wall": "initial",
+  "landscape": "initial",
+  "frost": "initial",
+  "caption-wash": "initial",
+  "tint": "initial",
+  "sheet": "initial",
+  "highlight": "initial",
+  "finish": "initial",
+  "tone": "initial",
+  "tile-face": "initial",
+  "tile-ink": "initial",
+  "tile-depth": "initial",
+  "desktop-tile-gap": "initial",
+  "glass-edge-ring": "initial",
+  "glass-edge-bottom": "initial",
+  "glass-shine-top": "initial",
+  "glass-menu-shadow": "initial",
+  "glass-card-shadow": "initial",
+  "glass-accent-bar": "initial",
+  // Runtime-measured / per-instance custom-property slots (set via style.setProperty or contextual rules; omitted from static declarations).
+  "phone-sheet-height": "initial",
+  "phone-sheet-top": "initial",
+  "phone-sheet-level": "initial",
+  "files-list-share": "initial",
+  "call-banners-top": "initial",
+  "call-dock-h": "initial",
+  "ui-text-user": "initial",
+  "ui-text-small-user": "initial",
+  "band-toolbar-bg": "initial",
+  "center-value-gap": "initial",
+  "landscape-frosted": "initial",
+  "move-duration": "initial",
+  "page-soft": "initial",
+  "panel-compact": "initial",
+  "prompt-desk-place": "initial",
+  "scroll-rail-h": "initial",
+  "scroll-thumb-h": "initial",
+  "scroll-thumb-y": "initial",
+  "sheet-way": "initial",
+  "surface-raised": "initial",
+  "wall-frosted": "initial",
+  "wash": "initial",
 } as const
-
-/**
- * Runtime-measured and scoped contextual CSS properties (NOT design tokens): written by JS
- * (`style.setProperty` / React `style`) or scoped look/layout rules and read by shell sheets.
- * Never emitted as `:root` defaults; `design-tokens` checks that every entry is both set and read.
- */
-export const runtimeProperties = [
-  // Opal Glass look/material properties (written in material-themes.ts / material-styles.ts).
-  "frame-curve", "pane-curve", "button-curve", "cut", "opal-tile-corner", "tile-cut", "tile-radius",
-  "mist", "card-glass", "body-glass", "glass-secondary", "glass-danger", "glass", "lens", "edge",
-  "panel-edge", "shine", "lift", "cool", "warm", "sky", "sun", "wall", "landscape", "frost",
-  "caption-wash", "tint", "sheet", "highlight", "finish", "tone", "tile-face", "tile-ink",
-  "tile-depth", "desktop-tile-gap", "glass-edge-ring", "glass-edge-bottom", "glass-shine-top",
-  "glass-menu-shadow", "glass-card-shadow", "glass-accent-bar", "landscape-frosted", "wall-frosted", "wash",
-  // Runtime-measured and layout-computed properties (written by JS or scoped layout rules).
-  "phone-sheet-height", "phone-sheet-top", "phone-title-need", "files-list-share", "inner-panel-width",
-  "call-banners-top", "call-dock-h", "ui-text-user", "ui-text-small-user", "band-toolbar-bg",
-  "center-value-gap", "move-duration", "page-soft", "panel-compact", "prompt-desk-place",
-  "scroll-rail-h", "scroll-thumb-h", "scroll-thumb-y", "sheet-way", "surface-raised",
-  "pane-active-shadow", "dock-w", "dock-room", "dock-column", "panel-expanded", "panel-pin",
-  "agent-col", "ap-surface", "ap-link", "ap-table-width",
-  "fp-left", "fp-top", "fp-bottom", "fp-width", "fp-max-width", "fp-max-height", "fp-top-inset", "fp-box-top", "fp-box-bottom",
-] as const
 
 const byName = new Map(tokens.map(token => [token.name, token]))
 export const tokenByName = (name: string): Token | undefined => byName.get(name)
@@ -298,5 +296,5 @@ export function layerDeclarations(): string {
 
 /** The CSS declarations of the fixed non-themeable structural constants, for the page root. */
 export function structureDeclarations(): string {
-  return (cachedStructureDeclarations ??= Object.entries(structure).map(([name, value]) => `--${name}: ${value};`).join(" "))
+  return (cachedStructureDeclarations ??= Object.entries(structure).filter(([, value]) => value !== "initial").map(([name, value]) => `--${name}: ${value};`).join(" "))
 }

@@ -4,12 +4,7 @@ import { BrowserKernelRenewalDeniedError } from "./browser-kernel-bootstrap-stat
 import { BrowserAuthenticationGenerationFence } from "./browser-authentication-generation.js"
 import { BrowserKernelLocalDirect } from "./browser-kernel-local-direct.js"
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
 import test from "node:test"
-
-function recordedWireReply(name: "provider-catalog" | "session-state"): Record<string, unknown> {
-  return JSON.parse(readFileSync(new URL(`../../../apps/kernel/tests/client-wire/${name}.json`, import.meta.url), "utf8"))
-}
 
 import {
   BrowserKernelClient,
@@ -137,7 +132,7 @@ test("ordinary client protocol hooks do not block automatic carrier replay", asy
     assert.equal(internals.requestSender.canReplayPendingControlRequests(), true)
   } finally {
     const pending = internals.pendingRequests.list("control")[0]
-    if (pending) internals.pendingRequests.take(pending.requestId)?.resolve(recordedWireReply("provider-catalog"))
+    if (pending) internals.pendingRequests.take(pending.requestId)?.resolve({ ProviderCatalog: { catalog: {} } })
     await response
     await client.close()
   }
@@ -1768,7 +1763,7 @@ test('catalog coalescing preserves caller admission and cancellation',async()=>{
  const request={GetProviderCatalog:{account_profiles:{},execution_location:{kind:'local'}}}
  const a=client.send(request),b=client.send(request);assert.equal(sent,1)
  const admitted=client.send(request,{beforeSend:()=>{}}),cancellable=client.send(request,{signal:new AbortController().signal});assert.equal(sent,3)
- resolve(recordedWireReply('provider-catalog'));await Promise.all([a,b,admitted,cancellable]);
+ resolve({ProviderCatalog:{catalog:{all:[]}}});await Promise.all([a,b,admitted,cancellable]);
 })
 
 test('catalog coalescing does not add a generation fence to replayed commands',async()=>{
@@ -2007,7 +2002,7 @@ test("a timed-out control request hands the other requests on its socket to repl
   const h = lostControlHarness(async <T>() => {
     sends += 1
     if (sends === 1) throw new Error("kernel request timed out")
-    return recordedWireReply("session-state") as T
+    return { SessionState: {} } as T
   })
   try {
     await h.client.send({ GetSessionState: { session_id: "session-1" } }, { timeoutMs: 10_000, retryOnTimeout: true })

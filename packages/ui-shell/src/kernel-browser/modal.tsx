@@ -7,7 +7,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, use
 import { createRoot } from "react-dom/client"
 import { multidomainEnabled } from "../platform/multidomain-feature.js"
 import { BrowserPagePlaceholder, BrowserPageSurface } from "./BrowserPageSurface.js"
-import { isVideoFallback, type BrowserPaintMode } from "./page-runtime.js"
+import { paintNotice, type BrowserPaintMode } from "./page-runtime.js"
 import { KernelBrowserController, type BrowserView, type ChromeWindow } from "./controller.js"
 import { WindowRebindHold, WINDOW_REBIND_HOLD_MS, BAND_OFFER_WAIT_MS, bandLayoutSettled } from "./window-rebind-hold.js"
 import { addressArrived, addressText, submittedAddress, type SubmittedAddress } from "./address-box.js"
@@ -29,7 +29,7 @@ import { supportsBrowserChromePopups, supportsBrowserLiveResize, supportsBrowser
 import { browserMirrorViewport, type BrowserViewport } from "./input.js"
 import { BrowserDialog } from "./BrowserDialog.js"
 import { BrowserSessionTools } from "./BrowserSessionTools.js"
-import { forgetBrowserTabPictures, newestBrowserPicture, pruneBrowserTabPictures, type PictureSize } from "./last-picture.js"
+import { newestBrowserPicture } from "./last-picture.js"
 import { HOVER_WARM_MS } from "./warm-tabs.js"
 import { excludeCaptureNode } from "../screenshot/capture-exclusions.js"
 import { useAgentPointer } from "./AgentPointer.js"
@@ -74,29 +74,10 @@ export function applyModalModeReport(cur: ModalModeState, mode: BrowserPaintMode
 }
 
 
-export function openingPlaceholderText(openingUrl: string | null): string {
-  if (!openingUrl) return "Opening the home page…"
-  try {
-    const host = new URL(openingUrl).host
-    if (host) return `Opening ${host}…`
-  } catch {
-    return "Opening the page…"
-  }
-  return "Opening the page…"
-}
-
 /** the kernel browser is a full window with Chromium-like chrome
  * (tab strip, toolbar, session controls). Status and errors float over the
  * page; nothing above the page explains the product. */
-export function KernelBrowserModal({ controller, open, kernelId, roomId = null, connecting = false, onRetryConnection, suspendSurfaces = false, chooseRoom, onClose, embedded = false, agentLine, onFailure, onActionFailure, onInputLost, openingGiveUpMs = browserOpeningGiveUpMs }: { controller: KernelBrowserController; open: boolean
-  /** Machine owning this browser instance (scopes kept page pictures cleanly across machines). */
-  kernelId?: string
-  /** Enclosing Room when embedded in a Room (evicts pictures when the Room closes). */
-  roomId?: string | null
-  /** True while the kernel browser link is still connecting on initial open. */
-  connecting?: boolean
-  /** Retries a stalled kernel browser link when the person clicks Try again. */
-  onRetryConnection?: () => void
+export function KernelBrowserModal({ controller, open, suspendSurfaces = false, chooseRoom, onClose, embedded = false, agentLine, onFailure, onActionFailure, onInputLost, openingGiveUpMs = browserOpeningGiveUpMs }: { controller: KernelBrowserController; open: boolean
   /** Phone off-screen suspension: unmount live page/display streams while preserving controller tabs for instant return. */
   suspendSurfaces?: boolean
   /** How long the home page may stay opening before the pane offers Try again. */
@@ -220,17 +201,13 @@ export function KernelBrowserModal({ controller, open, kernelId, roomId = null, 
   const actingLine = actingAgent ? agentLine?.(actingAgent) : undefined
   const pointerPlace = useAgentPointer(controller, actingAgent ? current : null, actingAgent?.actor_id, actingLine?.working !== false)
   const pointer = pointerPlace && actingAgent ? { ...pointerPlace, name: actingLine?.name ?? actingAgent.display_label, dimmed: false } : null
-  const headerProtocol = current?.client.localDaemonProtocolVersion ?? controller.rawClient()?.localDaemonProtocolVersion
-  // While the link is still connecting, keep Back/Forward in their final slots so the address bar never shifts once connected.
-  const headerAvailable = headerProtocol === undefined ? connecting : headerProtocol >= browserHeaderMinimumProtocol
+  const headerAvailable = (current?.client.localDaemonProtocolVersion ?? controller.rawClient()?.localDaemonProtocolVersion ?? 0) >= browserHeaderMinimumProtocol
   const historyAvailable = !!current && !controller.busy && (current.client.localDaemonProtocolVersion ?? 0) >= browserHeaderMinimumProtocol
   // The open view keeps its kernel client through a kernel blip (its pending keys replay on reconnect).
   const heldClient = current ? controller.rawClient() : null
   useEffect(() => (heldClient ? holdBrowserClient(heldClient) : undefined), [heldClient])
-  // Addresses submitted while the kernel browser link is still connecting are held and dispatched as soon as it connects.
-  const pendingConnectAddress = useRef<{ readonly url: string; readonly pending: SubmittedAddress } | null>(null)
-  // A fresh browser opens on the home page, like a browser window does, unless the person already submitted an address while connecting.
-  useEffect(() => { if (active && !connecting && !pendingConnectAddress.current) void controller.openHome() }, [active, connecting, controller.stateLoaded, current, controller.tabs.length, controller.busy, controller])
+  // A fresh browser opens on the home page, like a browser window does.
+  useEffect(() => { if (active) void controller.openHome() }, [active, controller.stateLoaded, current, controller.tabs.length, controller.busy, controller])
   // No Tab left (the last one closed): an empty address, never the closed Tab's.
   useEffect(() => { if ((!editing || (selectNewTabAddress.current && !url)) && !awaitingNewTab) setUrl(addressText(current?.tab ?? null, submitted)) }, [current?.tab.url, current?.tab.tab_id, editing, submitted, awaitingNewTab, url])
   useEffect(() => { if (submitted && addressArrived(current?.tab ?? null, submitted, !!controller.error)) setSubmitted(null) }, [submitted, current?.tab.url, current?.tab.tab_id, controller.error])
@@ -429,7 +406,7 @@ export function KernelBrowserModal({ controller, open, kernelId, roomId = null, 
   }
   // A fresh browser's first open (cold Chrome on a new machine takes seconds) shows the home
   // Tab opening, never an empty strip over a blank page (BROWSER-UX-01).
-  const waiting = !current && !controller.error && !controller.cannotStart && (controller.busy || controller.homeOpening || !!controller.openingUrl || !controller.stateLoaded || !controller.homeOpened)
+  const waiting = !current && !controller.error && !controller.cannotStart && (controller.busy || controller.homeOpening || !controller.stateLoaded || !controller.homeOpened)
   // A browser that cannot start would otherwise keep the pane "opening" for ever: the wait is bounded, then Try again.
   // The bound counts the time the pane is open; mounted closed, it neither runs nor keeps an expired state.
   const [gaveUp, setGaveUp] = useState(false), [attempt, setAttempt] = useState(0)
@@ -448,8 +425,7 @@ export function KernelBrowserModal({ controller, open, kernelId, roomId = null, 
   const pageStopped = controller.pageStopped && !!current && !restarting
   const emptyFailed = !current && !opening && !restarting && !layers.length && (controller.failed || gaveUp || !!controller.error || !!controller.cannotStart)
   const emptyFailureText = emptyFailed ? (controller.cannotStart ?? failure ?? (gaveUp ? "The browser did not open in time." : "The browser could not start on this machine.")) : null
-  const videoFallback = Boolean(current && isVideoFallback(paintMode, previewing))
-  const notice = restarting ?? (embedded || pageStopped || emptyFailed ? null : failure)
+  const notice = restarting ?? (embedded || pageStopped || emptyFailed ? null : failure) ?? (current ? paintNotice(paintMode, previewing) : null)
   // The Room's Browser view draws no failure sentence; its host logs it, and surfaces each direct user-action failure once.
   useEffect(() => { if (embedded && failure) onFailure?.(failure) }, [embedded, failure, onFailure])
   useEffect(() => {
@@ -459,15 +435,9 @@ export function KernelBrowserModal({ controller, open, kernelId, roomId = null, 
     if (message && !emptyFailed) onActionFailure(message)
   }, [embedded, controller, controller.actionError?.id, onActionFailure, emptyFailed])
   useEffect(() => { if (embedded && gaveUp) onFailure?.("The browser did not open in time") }, [embedded, gaveUp, onFailure])
-  useEffect(() => {
-    const queued = pendingConnectAddress.current
-    if (!queued || connecting) return
-    pendingConnectAddress.current = null
-    void controller.navigate(queued.url).finally(() => setSubmitted(latest => latest === queued.pending ? { ...queued.pending, settled: true } : latest))
-  }, [connecting, controller])
   // The last input edit can precede React's state commit; Enter uses the visible value.
   const submitAddress = (value: string) => {
-    const waitingNew = (openingFromRef.current !== null && (controller.current?.tab.tab_id ?? null) === openingFromRef.current.tabId) || controller.isReplacingLoadingHomeTab()
+    const waitingNew = openingFromRef.current !== null && (controller.current?.tab.tab_id ?? null) === openingFromRef.current.tabId
     openingFromRef.current = null
     setOpeningFrom(null)
     selectNewTabAddress.current = false
@@ -476,17 +446,13 @@ export function KernelBrowserModal({ controller, open, kernelId, roomId = null, 
     if (!phone) bandNavigation.begin()
     const pending = submittedAddress(waitingNew ? null : current?.tab ?? null, value)
     setSubmitted(pending)
-    if (connecting) {
-      pendingConnectAddress.current = { url: omniboxUrl(value), pending }
-      return Promise.resolve()
-    }
     return controller.navigate(omniboxUrl(value)).finally(() => setSubmitted(latest => latest === pending ? { ...pending, settled: true } : latest))
   }
   const addressTyping = useRef<(() => void) | null>(null)
   useEffect(() => () => addressTyping.current?.(), [])
   // Enter gives the focus to the Browser window: what is typed there next is for the page this address opens.
   const enterAddress = (value: string, browser: HTMLElement | null) => {
-    const waitingNew = (openingFromRef.current !== null && (controller.current?.tab.tab_id ?? null) === openingFromRef.current.tabId) || controller.isReplacingLoadingHomeTab()
+    const waitingNew = openingFromRef.current !== null && (controller.current?.tab.tab_id ?? null) === openingFromRef.current.tabId
     const before = waitingNew ? undefined : controller.current?.tab, navigated = submitAddress(value), opened = navigated.then(() => {
       const tab = controller.current?.tab
       // A download, a refused address or another tab: this address opened no page here.
@@ -542,23 +508,7 @@ export function KernelBrowserModal({ controller, open, kernelId, roomId = null, 
       },
     )
   }
-  const resolvedKernel = kernelId || windowElement.current?.closest<HTMLElement>("[data-room-window]")?.dataset.roomKernelId || windowElement.current?.closest<HTMLElement>("[data-browser-window]")?.dataset.browserKernel || ""
-  const prevTabIds = useRef<ReadonlySet<string>>(new Set())
-  if (resolvedKernel && (!opening || tabs.length > 0 || prevTabIds.current.size > 0)) {
-    const openIds = new Set(tabs.map(tab => tab.tab_id))
-    let removed = false
-    for (const previousId of prevTabIds.current) {
-      if (!openIds.has(previousId)) {
-        forgetBrowserTabPictures(resolvedKernel, previousId)
-        removed = true
-      }
-    }
-    if (removed || openIds.size > 0 || !opening) pruneBrowserTabPictures(resolvedKernel, openIds, roomId)
-    prevTabIds.current = openIds
-  }
   const closeTab = (tabId?: string) => {
-    const targetId = tabId ?? current?.tab.tab_id
-    if (resolvedKernel && targetId) forgetBrowserTabPictures(resolvedKernel, targetId)
     if (!tabId || pendingClaim.current?.tabId === tabId) cancelPendingClaim()
     void controller.close(tabId)
   }
@@ -617,7 +567,7 @@ export function KernelBrowserModal({ controller, open, kernelId, roomId = null, 
     const isCurrentView = !suspendSurfaces && currentKey !== null && key === currentKey
     return <div key={key} className="kernel-browser-layer" data-incoming={view === incoming || undefined} data-left={view === leaving || undefined}
       data-background={isBackground || undefined} inert={suspendSurfaces || view === incoming || isBackground || windowFront || !isCurrentView}>
-      <BrowserPageSurface view={view} kernelId={resolvedKernel || undefined} roomId={roomId} paneSize={pageArea.size} quiet={embedded} displayReady={controller.displayReadinessFor(view.generation, view.attachmentRevision)} retention={controller.retention} resizeCache={controller.resizeCache} track={controller.trackPage} registerHistoryPreview={controller.registerHistoryPreview} contextMenuActions={{ openTab: url => { void controller.open(url) }, back: () => { void controller.history("back") }, forward: () => { void controller.history("forward") }, reload: () => { void controller.reload() }, canGoBack: Boolean(historyAvailable && view.tab.can_go_back), canGoForward: Boolean(historyAvailable && view.tab.can_go_forward) }} pointer={isCurrentView ? pointer : null} anchor={native ? "top" : "center"} current={(embedded || !!area) && view !== incoming && !isBackground && isCurrentView} covered={windowFront} suspended={suspendSurfaces} layoutSettled={sizeSettled && !(phone && (editing || phoneKeyboardSettling))} onNavigation={onNavigation} onPlaying={onPlaying} onMode={onMode} onError={onError} {...embedded&&onInputLost?{onInputLost:onPageInputLost}:{}} onPainted={onPainted} onViewport={onPageViewport} onGeneration={onGeneration} onActivity={onActivity} />
+      <BrowserPageSurface view={view} quiet={embedded} displayReady={controller.displayReadinessFor(view.generation, view.attachmentRevision)} retention={controller.retention} resizeCache={controller.resizeCache} track={controller.trackPage} registerHistoryPreview={controller.registerHistoryPreview} contextMenuActions={{ openTab: url => { void controller.open(url) }, back: () => { void controller.history("back") }, forward: () => { void controller.history("forward") }, reload: () => { void controller.reload() }, canGoBack: Boolean(historyAvailable && view.tab.can_go_back), canGoForward: Boolean(historyAvailable && view.tab.can_go_forward) }} pointer={isCurrentView ? pointer : null} anchor={native ? "top" : "center"} current={(embedded || !!area) && view !== incoming && !isBackground && isCurrentView} covered={windowFront} suspended={suspendSurfaces} layoutSettled={sizeSettled && !(phone && (editing || phoneKeyboardSettling))} onNavigation={onNavigation} onPlaying={onPlaying} onMode={onMode} onError={onError} {...embedded&&onInputLost?{onInputLost:onPageInputLost}:{}} onPainted={onPainted} onViewport={onPageViewport} onGeneration={onGeneration} onActivity={onActivity} />
     </div>
   })
   return <><section ref={windowElement} role={embedded ? "region" : "dialog"} aria-modal={embedded ? undefined : "false"} data-embedded={embedded || undefined} data-phone={phone || undefined} data-suspended={suspendSurfaces ? "true" : undefined} aria-hidden={!open || undefined} inert={!open} className="kernel-browser-window" aria-label="Browser" onWheelCapture={event => { if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.noteForegroundInput() }} onPointerDownCapture={event => { if (!(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown() }} onKeyDownCapture={event => { const tabShortcut = browserTabShortcut(event); if (tabShortcut) { event.preventDefault(); event.stopPropagation(); handleTabShortcut(tabShortcut); return } if (event.isTrusted && !(event.target as Element).closest?.("[role=tab], .kernel-browser-tab")) controller.claimShown(); const direction = historyShortcut(event.nativeEvent); if (direction) { event.preventDefault(); event.stopPropagation(); void controller.history(direction) } }} data-band={native ? "" : undefined}
@@ -674,7 +624,7 @@ export function KernelBrowserModal({ controller, open, kernelId, roomId = null, 
         })}
         {(opening && !tabs.length) || comingTab ? <div className="kernel-browser-tab" data-selected data-opening-tab><button type="button" role="tab" aria-selected aria-busy disabled><IconWorld className="kernel-browser-tab-icon" size={16} aria-hidden="true" /><span className="kernel-browser-tab-title">New Tab</span></button></div> : null}
       </div>
-      <button type="button" className="kernel-browser-new-tab" aria-label="New tab" title="New tab" disabled={connecting || controller.busy || controller.homeOpening} onClick={openNewTab}>+</button>
+      <button type="button" className="kernel-browser-new-tab" aria-label="New tab" title="New tab" disabled={controller.busy || controller.homeOpening} onClick={openNewTab}>+</button>
     </div>
     <form className="kernel-browser-toolbar" onSubmit={event => { event.preventDefault(); startHeaderNavigation(() => submitAddress(url)) }}>
       {headerAvailable ? <><button type="button" className="kernel-browser-tool" aria-label="Back" title="Back" disabled={!historyAvailable || current?.tab.can_go_back !== true} onClick={() => { startHeaderNavigation(() => controller.history("back")) }}><IconArrowLeft size={18} aria-hidden="true" /></button>
@@ -697,7 +647,7 @@ export function KernelBrowserModal({ controller, open, kernelId, roomId = null, 
         />
       {!phone && session}
     </form></>}
-    <div className="kernel-browser-page" ref={pageArea.ref} data-paint-mode={current ? (paintMode ?? "loading") : undefined} data-video-fallback={videoFallback || undefined} data-has-notice={notice || pageStopped ? "true" : undefined} {...(native ? {} : { role: "tabpanel", "aria-labelledby": current ? `${panelId}-${current.tab.tab_id}` : undefined })} id={panelId}>
+    <div className="kernel-browser-page" ref={pageArea.ref} {...(native ? {} : { role: "tabpanel", "aria-labelledby": current ? `${panelId}-${current.tab.tab_id}` : undefined })} id={panelId}>
       {/* The pages keep one place in the tree whether or not Chrome's band is shown: a band that gives up must not remount them. */}
       <div className={nativeBand ? "kernel-browser-native" : "kernel-browser-plain"} style={nativeBand ? native.box ?? { inset: 0 } : undefined}>
         {nativeBand ? <div className="kernel-browser-band-slot" style={native.box ? { height: native.band } : undefined}>
@@ -718,14 +668,14 @@ export function KernelBrowserModal({ controller, open, kernelId, roomId = null, 
           <ChromePopups client={controller.bandClient() ?? current.client} tabId={bandTab.current!.tabId} generation={current.generation} deviceScaleFactor={current.deviceScaleFactor}
             windowGeneration={chromeWindow.window_generation} popups={popups} scale={liveResize ? 1 : native.box.width / pageSize.width} displayReady={controller.displayReadinessFor(current.generation, undefined, { windowGeneration: chromeWindow.window_generation, tabId: bandTab.current!.tabId })} onInputError={onBandError} onReply={onBandReply} /> : null}
       </div>
-      {opening && !layers.length ? <NewestPicture kernelId={resolvedKernel || undefined} roomId={roomId} paneSize={pageArea.size}>{<BrowserPagePlaceholder role="status">Loading page…</BrowserPagePlaceholder>}</NewestPicture> : null}
+      {opening && !layers.length ? <NewestPicture>{<BrowserPagePlaceholder role="status">Opening the home page…</BrowserPagePlaceholder>}</NewestPicture> : null}
       {!current && !opening && !layers.length ? <BrowserPagePlaceholder className="kernel-browser-empty">
         {emptyFailed
           ? <div className="kernel-browser-empty-failed" role="alert">
               <p className="kernel-browser-empty-message">{emptyFailureText}</p>
-              <button type="button" className="button-secondary" onClick={() => { setGaveUp(false); setAttempt(count => count + 1); onRetryConnection?.(); void controller.retry() }}>Try again</button>
+              <button type="button" className="button-secondary" onClick={() => { setGaveUp(false); setAttempt(count => count + 1); void controller.retry() }}>Try again</button>
             </div>
-          : <button type="button" className="kernel-browser-new-tab" aria-label="Open a new tab" title="New tab" disabled={connecting || controller.busy || controller.homeOpening} onClick={openNewTab}>+</button>}
+          : <button type="button" className="kernel-browser-new-tab" aria-label="Open a new tab" title="New tab" disabled={controller.busy || controller.homeOpening} onClick={openNewTab}>+</button>}
       </BrowserPagePlaceholder> : null}
       {pageStopped ? <p className="kernel-browser-notice" role="status">The page view stopped. <button type="button" className="kernel-browser-notice-action" onClick={() => { void controller.retry() }}>Try again</button></p> : null}
       {notice ? <p className="kernel-browser-notice" role={!embedded && !pageStopped && !restarting && failure ? "alert" : "status"}>{notice}</p> : null}
@@ -741,25 +691,22 @@ type Area = { left: number; top: number; width: number; height: number }
 export function nativeWindowBox(area: { width: number; height: number } | null, band: BrowserViewport | null, page: BrowserViewport = browserMirrorViewport, liveResize=false): { box: Area; band: number } | null {
   if (!area || area.width <= 0 || area.height <= 0) return null
   if(liveResize){
-    // BH / Row 2778: cover the full visible page area; BrowserPageSurface rounds the page up to even CSS pixels
-    // inside overflow:hidden so odd widths/heights never expose a 1 px --paper strip along the edge.
-    return {box:{left:0,top:0,width:area.width,height:area.height},band:Math.min(band?.height??87,area.height)}
+    // BH: the shown page fills the area's width (a page bounded below it is scaled up to it; panes narrower than 320 px stay inside the area and scale the 320 px floor down to fit).
+    const width=Math.max(1,Math.floor(area.width/2)*2)
+    return {box:{left:Math.max(0,Math.floor((area.width-width)/2)),top:0,width,height:area.height},band:Math.min(band?.height??87,area.height)}
   }
   const bandHeight = band && band.width === page.width ? band.height : 87
   const scale = Math.min(area.width / page.width, area.height / (bandHeight + page.height))
   const width = page.width * scale, height = (bandHeight + page.height) * scale
   return { box: { left: (area.width - width) / 2, top: 0, width, height }, band: bandHeight * scale }
 }
-/** BROWSER-UX-COLD-OPEN: until the view knows which Tab it shows, this surface paints the last picture it had for its `(kernel, roomId)`; `children` when there is none. */
-function NewestPicture({ kernelId, roomId = null, paneSize, children }: { readonly kernelId?: string; readonly roomId?: string | null; readonly paneSize?: PictureSize | null; readonly children: ReactNode }) {
-  const [image, setImage] = useState<string | null>(() => kernelId ? newestBrowserPicture(kernelId, paneSize, roomId) : null)
+/** BROWSER-UX-COLD-OPEN: until the view knows which Tab it shows, its Room's Browser paints the last picture it had; `children` when there is none. */
+function NewestPicture({ children }: { children: ReactNode }) {
+  const [image, setImage] = useState<string | null>(null)
   const marker = useCallback((element: HTMLElement | null) => {
-    const kernel = kernelId || element?.closest<HTMLElement>("[data-room-window]")?.dataset.roomKernelId || element?.closest<HTMLElement>("[data-browser-window]")?.dataset.browserKernel
-    setImage(kernel ? newestBrowserPicture(kernel, paneSize, roomId) : null)
-  }, [kernelId, roomId, paneSize?.width, paneSize?.height])
-  useEffect(() => {
-    if (kernelId) setImage(newestBrowserPicture(kernelId, paneSize, roomId))
-  }, [kernelId, roomId, paneSize?.width, paneSize?.height])
+    const kernel = element?.closest<HTMLElement>("[data-room-window]")?.dataset.roomKernelId
+    setImage(kernel ? newestBrowserPicture(kernel) : null)
+  }, [])
   return <><i hidden ref={marker} />{image ? <img className="kernel-browser-page-picture" alt="" draggable={false} src={image} ref={element => { if (element) excludeCaptureNode(element) }} /> : children}</>
 }
 function useElementSize(): { ref: (element: HTMLDivElement | null) => void; element: HTMLDivElement | null; size: { width: number; height: number } | null } {

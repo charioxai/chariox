@@ -42,7 +42,6 @@ export type TabDragHandle = {
 type WindowViewProps = {
   readonly phone: boolean
   readonly hidden: boolean
-  readonly covered?: boolean
   readonly putAway?: boolean
   readonly activeMachineId?: string | null
   readonly tabLabel: (tab: WindowTab) => string
@@ -55,7 +54,7 @@ type WindowViewProps = {
   readonly placed: PlacedWindow
   readonly focused: boolean
   readonly deskActive: boolean
-  readonly renderTab: (tab: WindowTab, windowId: string, focused: boolean, tabActive?: boolean, covered?: boolean) => ReactNode
+  readonly renderTab: (tab: WindowTab, windowId: string, focused: boolean, tabActive?: boolean) => ReactNode
   readonly beginSwap: (id: string, event: ReactPointerEvent<HTMLElement>) => void
   readonly actions: WindowActions
 }
@@ -101,7 +100,6 @@ function sameWindowViewProps(prev: WindowViewProps, next: WindowViewProps): bool
   if (skipHiddenPhoneWindowUpdate(prev, next)) return true
   return prev.phone === next.phone
     && prev.hidden === next.hidden
-    && Boolean(prev.covered) === Boolean(next.covered)
     && prev.putAway === next.putAway
     && prev.activeMachineId === next.activeMachineId
     && prev.tabLabel === next.tabLabel
@@ -117,7 +115,7 @@ function sameWindowViewProps(prev: WindowViewProps, next: WindowViewProps): bool
     && prev.actions === next.actions
 }
 
-export const WindowView = memo(function WindowView({ phone, hidden, covered = false, putAway = false, activeMachineId = null, beginSwap, frame, placed, deskActive, focused, actions, renderTab, tabStatus, tabAudio, tabLabel, tabDrag }: WindowViewProps) {
+export const WindowView = memo(function WindowView({ phone, hidden, putAway = false, activeMachineId = null, beginSwap, frame, placed, deskActive, focused, actions, renderTab, tabStatus, tabAudio, tabLabel, tabDrag }: WindowViewProps) {
   const frameRef = useRef<HTMLElement | null>(null)
   const lastControl = useRef<HTMLElement | null>(null)
   const visitedRoomTabs = useRef<string[]>([])
@@ -311,14 +309,14 @@ export const WindowView = memo(function WindowView({ phone, hidden, covered = fa
                   {placed.map(tab => {
                     const tabHidden = !putAway && isTabPutAway(tab, activeMachineId)
                     const preserveTabLayout = tab.kind === "app-view"
-                    return <section key={tab.id} className="tab-subwindow" data-tab-subwindow={tabHidden ? undefined : tab.id} data-app-view-panel={preserveTabLayout ? "" : undefined} data-put-away-tab={tabHidden ? tab.id : undefined} aria-label={String(tab.title ?? tab.id)} hidden={tabHidden} inert={tabHidden} style={tabHidden && !preserveTabLayout ? { display: "none" } : undefined} onPointerDownCapture={() => selectSubwindow(tab)} onFocusCapture={() => selectSubwindow(tab)}><div className="tab-subwindow-body">{renderTab(tab, frame.id, !hidden && !tabHidden && focused && tab.id === active.id, !hidden && !tabHidden, covered)}</div></section>
+                    return <section key={tab.id} className="tab-subwindow" data-tab-subwindow={tabHidden ? undefined : tab.id} data-app-view-panel={preserveTabLayout ? "" : undefined} data-put-away-tab={tabHidden ? tab.id : undefined} aria-label={String(tab.title ?? tab.id)} hidden={tabHidden} inert={tabHidden} style={tabHidden && !preserveTabLayout ? { display: "none" } : undefined} onPointerDownCapture={() => selectSubwindow(tab)} onFocusCapture={() => selectSubwindow(tab)}><div className="tab-subwindow-body">{renderTab(tab, frame.id, !hidden && !tabHidden && focused && tab.id === active.id, !hidden && !tabHidden)}</div></section>
                   })}
                 </div>
               )
             })}
             {allTabs.filter(tab => !placedIds.has(tab.id) && !putAway && isTabPutAway(tab, activeMachineId)).map(tab => {
               const preserveTabLayout = tab.kind === "app-view"
-              return <div key={tab.id} hidden inert data-put-away-tab={tab.id} data-app-view-panel={preserveTabLayout ? "" : undefined} style={!preserveTabLayout ? { display: "none" } : undefined}>{renderTab(tab, frame.id, false, false, false)}</div>
+              return <div key={tab.id} hidden inert data-put-away-tab={tab.id} data-app-view-panel={preserveTabLayout ? "" : undefined} style={!preserveTabLayout ? { display: "none" } : undefined}>{renderTab(tab, frame.id, false, false)}</div>
             })}
           </div>
         )
@@ -326,7 +324,7 @@ export const WindowView = memo(function WindowView({ phone, hidden, covered = fa
         const isActive = tab.id === active.id
         const tabPutAway = !putAway && isTabPutAway(tab, activeMachineId)
         const preserveTabLayout = tab.kind === "app-view"
-        return <div key={tab.id} className="window-body" data-tab-panel={tabPutAway ? undefined : tab.id} data-app-view-panel={preserveTabLayout ? "" : undefined} role={tabPutAway ? undefined : "region"} aria-label={String(tab.title ?? tab.id)} hidden={!isActive} inert={!isActive} data-put-away-tab={tabPutAway ? tab.id : undefined} style={!isActive && !preserveTabLayout ? { display: "none" } : undefined}>{renderTab(tab, frame.id, !hidden && !tabPutAway && focused && isActive, !hidden && isActive && !tabPutAway, covered)}</div>
+        return <div key={tab.id} className="window-body" data-tab-panel={tabPutAway ? undefined : tab.id} data-app-view-panel={preserveTabLayout ? "" : undefined} role={tabPutAway ? undefined : "region"} aria-label={String(tab.title ?? tab.id)} hidden={!isActive} inert={!isActive} data-put-away-tab={tabPutAway ? tab.id : undefined} style={!isActive && !preserveTabLayout ? { display: "none" } : undefined}>{renderTab(tab, frame.id, !hidden && !tabPutAway && focused && isActive, !hidden && isActive && !tabPutAway)}</div>
       })}
       {frame.float && !frame.maximized && !phone && !actions.returnWindow ? ["n", "e", "s", "w", "ne", "se", "sw", "nw"].map(edge => <span key={edge} className={`window-resize-handle resize-${edge}`} data-window-resize={edge} aria-hidden="true" onPointerDown={event => beginFloat(event, edge)} />) : null}
     </section>

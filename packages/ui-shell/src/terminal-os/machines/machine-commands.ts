@@ -7,7 +7,7 @@ import { useLayoutEffect, type RefObject } from "react"
 export type MachineCommand =
   | {
       readonly kind: "view"
-      readonly tab?: MachinesTab
+      readonly tab?: "machines" | "images"
       readonly expand?: string
       readonly collapse?: string
       readonly toggle?: string
@@ -115,26 +115,22 @@ export async function sendMachineCommand(scope: Document | HTMLElement | null, c
   return { ok: true, ...(detail.detail ? { detail: detail.detail } : {}) }
 }
 
-export type MachinesTab = string
+export type MachinesTab = "machines" | "images"
 type MachineViewCommand = Extract<MachineCommand, { readonly kind: "view" }>
 
 /** What a Machines window tells the view command about its tabs. */
-export interface MachinesTabs<T extends MachinesTab = MachinesTab> {
-  readonly tabs: readonly T[]
-  readonly tabLabels?: Readonly<Partial<Record<T, string>>>
+export interface MachinesTabs {
+  readonly tabs: readonly MachinesTab[]
   /** The tab whose content shows now; null while another view covers it. */
-  readonly shown: () => T | null
-  readonly select: (tab: T) => void
+  readonly shown: () => MachinesTab | null
+  readonly select: (tab: MachinesTab) => void
 }
-
-const tabLabel = (tab: MachinesTab, labels?: Readonly<Record<string, string | undefined>>): string =>
-  labels?.[tab] ?? (tab === "machines" ? "Machines" : tab === "images" ? "Images" : tab)
 
 /**
  * The window's half of a view command. It switches the tab, and hands what is left to the machine table once the table shows:
  * a table that is not on screen has no listener yet.
  */
-export function runMachinesTabCommand<T extends MachinesTab = MachinesTab>(envelope: MachineCommandEnvelope, doc: Document, window: MachinesTabs<T>): void {
+export function runMachinesTabCommand(envelope: MachineCommandEnvelope, doc: Document, window: MachinesTabs): void {
   if (envelope.command.kind !== "view") return
   const { tab, ...rest } = envelope.command as MachineViewCommand
   const forTable = rest.expand !== undefined || rest.collapse !== undefined || rest.toggle !== undefined || rest.sortByDisk !== undefined
@@ -142,23 +138,11 @@ export function runMachinesTabCommand<T extends MachinesTab = MachinesTab>(envel
     if (window.shown() !== "machines") failMachineEnvelope(envelope, "machine_list_hidden", "The machine list is not showing; add \"tab\":\"machines\" to show it.")
     return
   }
-  if (!window.tabs.includes(tab as T)) {
-    return failMachineEnvelope(
-      envelope,
-      "tab_unavailable",
-      `This Machines window has no ${tabLabel(tab, window.tabLabels)} tab (available: ${window.tabs.join(", ")}).`,
-    )
-  }
-  if (tab !== "machines" && forTable) {
-    return failMachineEnvelope(
-      envelope,
-      "invalid_input",
-      `expand, collapse, toggle and sort_by_disk work on the Machines tab, not on ${tabLabel(tab, window.tabLabels)}.`,
-    )
-  }
+  if (!window.tabs.includes(tab)) return failMachineEnvelope(envelope, "tab_unavailable", `This Machines window has no ${tab === "images" ? "Images" : "Machines"} tab.`)
+  if (tab === "images" && forTable) return failMachineEnvelope(envelope, "invalid_input", "expand, collapse, toggle and sort_by_disk work on the Machines tab, not on Images.")
   envelope.handled = true
   attachMachinePending(envelope, (async () => {
-    if (window.shown() !== tab) window.select(tab as T)
+    if (window.shown() !== tab) window.select(tab)
     for (let turn = 0; turn < 20 && window.shown() !== tab; turn++) await new Promise(resolve => setTimeout(resolve, 50))
     if (window.shown() !== tab) return failMachineEnvelope(envelope, "tab_not_shown", "The tab has not changed: another window is open and asks a question first. The tab opens once it is answered.")
     mergeMachineDetail(envelope, { tab })

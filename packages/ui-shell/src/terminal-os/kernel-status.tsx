@@ -3,6 +3,7 @@
 import { memo, useMemo, useRef, useSyncExternalStore } from "react"
 import { connectivityLabel, defaultKernel, kernelConnectivity, kernelEntrySupportsServiceTier, kernelIsListed, listedKernelIds, shownKernelIds, type KernelConnectivity, type KernelId, type KernelsState, type OutlineKernel, type Store } from "@chariox/terminal-domain"
 import { createContext, useContext } from "react"
+import { LocalDeviceKernelContext } from "./use-dictation.js"
 
 /** Plain-words phone connectivity status for transient reconnect, persistent offline, and restarted local session states. */
 export interface PhoneConnectivityDisplay {
@@ -21,9 +22,7 @@ export function phoneConnectivityState(connectivity: KernelConnectivity | null |
   const ownKernel = thisPhone && !networkOffline
   if (connectivity.state === "reconnecting") return { kind: "reconnecting", label: "Reconnecting…", hint: ownKernel ? reconnectingThisPhone : "Reconnecting…" }
   if (connectivity.state === "offline" || connectivity.state === "unreachable") {
-    return ownKernel
-      ? { kind: "reconnecting", label: "Reconnecting…", hint: reconnectingThisPhone }
-      : { kind: "offline", label: "Offline", hint: "Offline. Check connection." }
+    return ownKernel ? { kind: "reconnecting", label: "Reconnecting…", hint: reconnectingThisPhone } : { kind: "offline", label: "Offline", hint: "Offline. Check connection." }
   }
   return null
 }
@@ -103,35 +102,34 @@ export function machineChipPhoneStatus(kernels: KernelsState, id: string, thisPh
 }
 
 /**
- * On phone, when no machine is currently selected (for example when the only machine has settled offline/unreachable),
- * keep an away machine in the top-bar machine chip slot so connectivity status stays inline in the bar with no floating box.
+ * Minimal phone status pill: surfaces "Offline · Check connection" once reconnect settles persistently offline,
+ * "Reconnecting to this phone…" while this phone's own kernel is away, or "Reconnecting…" if the machine chip is hidden/absent.
  */
-export function phoneAwayFallbackKernel(outline: readonly OutlineKernel[], thisPhone: string | null): OutlineKernel | null {
-  if (outline.some(kernel => kernel.connectivity.state === "access-expired" && kernel.connectivity.issuer === "local")) {
+export const PhoneConnectivityPill = memo(function PhoneConnectivityPill({ selected, outline, chipVisible = true }: {
+  readonly selected: OutlineKernel | null
+  readonly outline?: readonly OutlineKernel[]
+  readonly chipVisible?: boolean
+}) {
+  const thisPhone = useContext(LocalDeviceKernelContext)
+  const lost = (kernel: OutlineKernel) => kernel.connectivity.state === "offline" || kernel.connectivity.state === "unreachable"
+  const status = phoneConnectivityState(selected?.connectivity, !!selected && selected.id === thisPhone)
+  if (status?.kind === "restarted" || outline?.some(kernel => kernel.connectivity.state === "access-expired" && kernel.connectivity.issuer === "local")) {
     return null
   }
-  const reconnecting = outline.find(kernel => kernel.connectivity.state === "reconnecting")
-  if (reconnecting) return reconnecting
-  const lost = (kernel: OutlineKernel) => kernel.connectivity.state === "offline" || kernel.connectivity.state === "unreachable"
-  if (thisPhone) {
-    const ownLost = outline.find(kernel => kernel.id === thisPhone && lost(kernel))
-    if (ownLost) return ownLost
-  }
-  return outline.find(lost) ?? null
-}
-
-/** Whether the phone top bar currently shows a connectivity/restart state that takes priority over transient top-bar notices. */
-export function phoneTopBarConnectivityState(
-  selected: OutlineKernel | null,
-  outline: readonly OutlineKernel[] | undefined,
-  thisPhone: string | null,
-): PhoneConnectivityDisplay | null {
-  if (outline?.some(kernel => kernel.connectivity.state === "access-expired" && kernel.connectivity.issuer === "local")) {
-    return { kind: "restarted", label: "Restarted", hint: "Chariox was restarted. Open it again to go on." }
-  }
-  const kernel = selected ?? (outline ? phoneAwayFallbackKernel(outline, thisPhone) : null)
-  return kernel ? phoneConnectivityState(kernel.connectivity, kernel.id === thisPhone) : null
-}
+  const pill = status?.kind === "offline"
+    ? { kind: "offline" as const, text: "Offline · Check connection" }
+    : status?.kind === "reconnecting" && (!chipVisible || (selected !== null && lost(selected)))
+      ? { kind: "reconnecting" as const, text: status.hint }
+      : !selected && outline?.some(kernel => kernel.connectivity.state === "reconnecting")
+        ? { kind: "reconnecting" as const, text: "Reconnecting…" }
+        : !selected && outline?.some(kernel => lost(kernel) && kernel.id === thisPhone) && deviceOnline()
+          ? { kind: "reconnecting" as const, text: reconnectingThisPhone }
+          : !selected && outline?.some(lost)
+            ? { kind: "offline" as const, text: "Offline · Check connection" }
+            : null
+  if (!pill) return null
+  return <div className="phone-connectivity-notice"><span className="phone-connectivity-pill" role="status" aria-live="polite" data-phone-connectivity={pill.kind}>{pill.text}</span></div>
+})
 
 /**
  * Every machine indicator renders the status already settled by the domain store. Only a link that was up and is being reopened spins;
@@ -240,21 +238,3 @@ export const KernelStatusLine = memo(function KernelStatusLine({ source, name, k
   if (!source.connectivity) return null
   return <span className="machines-status" data-tooltip={detail ?? undefined} data-tooltip-placement={detail ? "bottom" : undefined}><KernelStatus connectivity={source.connectivity} name={name} kernelId={kernelId} /><span>{connectivityLabel(source.connectivity)}{source.connectivity.state === "needs-update" && <span className="machines-step"> · {updateAdvice}</span>}</span></span>
 })
-
-/** Resolves live connectivity with outline fallback so machine chrome never reads `.connectivity` directly. */
-export function resolveKernelConnectivity(live: KernelConnectivity | null, kernel: OutlineKernel | null | undefined): KernelConnectivity | null {
-  return live ?? kernel?.connectivity ?? null
-}
-
-/** Returns disconnected/reconnecting kernel IDs to reconnect on tap, falling back to the displayed kernel. */
-export function reconnectableKernelIds(kernels: readonly OutlineKernel[], fallbackId: KernelId): readonly KernelId[] {
-  const targets = kernels
-    .filter(kernel => kernel.connectivity?.state === "offline" || kernel.connectivity?.state === "unreachable" || kernel.connectivity?.state === "reconnecting")
-    .map(kernel => kernel.id)
-  return targets.length > 0 ? targets : [fallbackId]
-}
-
-/** True when a chosen machine is not currently connected and should kick off a reconnect on selection. */
-export function kernelNeedsReconnect(kernel: OutlineKernel | undefined): boolean {
-  return Boolean(kernel?.connectivity && kernel.connectivity.state !== "connected")
-}

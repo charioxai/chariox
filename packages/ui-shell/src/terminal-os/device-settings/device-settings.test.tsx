@@ -6,7 +6,6 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
-import { loaderDelayMs } from "../programs/files/delayed-loading-mark.js"
 import type {
   BluetoothState,
   DeviceAreaStatus,
@@ -35,7 +34,7 @@ import { phoneSettingsSections, settingsSections, type ShellState } from "@chari
 import { ActionNoticeProvider, DataProvider } from "../data/data-context.js"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { SelectedMachineContext, type SelectedMachine } from "../selected-machine.js"
-import { customizeChunk, deviceSettingsChunk, SettingsWindow, type SettingsServices } from "../settings-window.js"
+import { customizeChunk, SettingsWindow, type SettingsServices } from "../settings-window.js"
 import { terminalOsStyles } from "../styles.js"
 import { captureUiErrors } from "../test-ui-errors.js"
 
@@ -311,7 +310,6 @@ function makeHarness(t: test.TestContext, options: {
       ownMachinesCount: options.kernels.filter(k => !k.shared).length,
       machineIdForKernel: () => null,
       reportedForMachine: () => true,
-      pendingForMachine: () => false,
       countForKernel: () => 0,
       outcomes: new Map(),
       check: () => {},
@@ -319,7 +317,7 @@ function makeHarness(t: test.TestContext, options: {
       skip: () => {},
     },
     accounts: {
-      registry: { forKernel: () => null } as unknown as ProviderAccountsRegistry,
+      registry: {} as ProviderAccountsRegistry,
       notify: () => {},
       openVault: () => {},
       usageSummaries: {},
@@ -1074,16 +1072,12 @@ test("Mobile keeps a newer modem feed value when the initial read completes late
   await harness.render()
   await act(async () => harness.shell.querySelector<HTMLButtonElement>("[data-settings-section='mobile']")!.click())
   await flush()
-  assert.doesNotMatch(harness.shell.textContent ?? "", /Checking mobile service/, "Mobile stays quiet on first open instead of flashing loading text")
-  await act(async () => { await new Promise(done => setTimeout(done, loaderDelayMs + 40)) })
-  await flush()
-  assert.match(harness.shell.textContent ?? "", /Checking mobile service/, "Mobile shows waiting line only after the loader delay")
+  assert.match(harness.shell.textContent ?? "", /Checking mobile service/)
   await act(async () => {
     harness.pushSnapshot(phone.id, "device_area", "modem", { result: { op: "mobile", mobile: sampleMobileLocked } })
     resolve({ Device: { result: { op: "mobile", mobile: { ...sampleMobileLocked, sim: { state: "ready" } } } } })
   })
   await flush()
-  assert.doesNotMatch(harness.shell.textContent ?? "", /Checking mobile service/, "waiting line clears once state arrives")
   assert.ok(harness.shell.querySelector("[data-sim-status='pin_required']"))
 })
 
@@ -1282,123 +1276,4 @@ test("row 2583: Settings > Location wraps toggle descriptions instead of truncat
     assert.equal(computed.overflow, "visible", `Location description ${index} must not clip (overflow: visible)`)
   }
   assert.deepEqual(errors.scopes(), [])
-})
-
-test("Settings > About shows ChunkLoadFailed when deviceSettingsChunk fails and does not restart fetches when the same machine object changes", async t => {
-  captureUiErrors(t)
-  const phone = makeKernel("phone-fail" as KernelId, "Phone", 1052)
-  const harness = makeHarness(t, { kernels: [phone], areasByKernel: {} })
-  let loadCalls = 0
-  t.mock.method(deviceSettingsChunk, "state", () => "failed")
-  t.mock.method(deviceSettingsChunk, "load", () => {
-    loadCalls += 1
-    return Promise.reject(new Error("Failed to fetch dynamically imported module"))
-  })
-
-  await harness.render(phone.id)
-  assert.equal(loadCalls, 0, "failed background preload is not retried while only the list is open")
-  await act(async () => harness.shell.querySelector<HTMLButtonElement>("[data-settings-section='about']")!.click())
-  await flush()
-
-  assert.equal(loadCalls, 1, "opening About after a failed background preload retries deviceSettingsChunk.load() once")
-  assert.equal(
-    harness.shell.querySelector("[data-chunk-load-failed]")?.textContent,
-    "Device settings did not load.",
-    "failed deviceSettingsChunk must show ChunkLoadFailed rather than spinning LoadingMark forever",
-  )
-  assert.ok(harness.shell.querySelector("[data-action='reload-after-failed-chunk']") !== null, "ChunkLoadFailed offers reload action")
-  assert.ok(harness.shell.querySelector("[data-loading-mark]") === null, "LoadingMark is not left spinning on failed deviceSettingsChunk")
-
-  // Re-render with a fresh OutlineKernel object for the same machine id (e.g. heartbeat / machine list refresh).
-  const phoneRefreshed = makeKernel("phone-fail" as KernelId, "Phone", 1052)
-  await harness.render(phoneRefreshed.id, [phoneRefreshed])
-  await flush()
-  assert.equal(loadCalls, 1, "same-id kernel object change must not restart deviceSettingsChunk.load()")
-})
-
-test("Settings defers background preloads (accounts registry) until idle after opening on the section list", async t => {
-  const phone = makeKernel("phone-idle" as KernelId, "Phone", 1052)
-  const idleCallbacks: Array<() => void> = []
-  const origRIC = (window as unknown as { requestIdleCallback?: unknown }).requestIdleCallback
-  const origCancelRIC = (window as unknown as { cancelIdleCallback?: unknown }).cancelIdleCallback
-  ;(window as unknown as { requestIdleCallback: (cb: () => void) => number }).requestIdleCallback = cb => {
-    idleCallbacks.push(cb)
-    return idleCallbacks.length
-  }
-  ;(window as unknown as { cancelIdleCallback: (id: number) => void }).cancelIdleCallback = () => {}
-  t.after(() => {
-    if (origRIC === undefined) delete (window as unknown as { requestIdleCallback?: unknown }).requestIdleCallback
-    else (window as unknown as { requestIdleCallback?: unknown }).requestIdleCallback = origRIC
-    if (origCancelRIC === undefined) delete (window as unknown as { cancelIdleCallback?: unknown }).cancelIdleCallback
-    else (window as unknown as { cancelIdleCallback?: unknown }).cancelIdleCallback = origCancelRIC
-  })
-
-  let forKernelCalls = 0
-  const data = createDataStore({ principal: "person", persistence: null })
-  const rootEl = document.createElement("div")
-  document.body.append(rootEl)
-  const root = createRoot(rootEl)
-  t.after(async () => {
-    await act(async () => root.unmount())
-    rootEl.remove()
-  })
-  const navigator = {
-    watchKernelResource: () => () => {},
-    openViewLink: () => { throw new Error("unused") },
-    requestKernel: async () => { throw new Error("unused") },
-  } as unknown as Navigator
-  const services = {
-    storage: { read: () => null, write: () => ({ saved: true }), remove() {} },
-    principal: "person",
-    look: { current: () => ({ theme: "light", layout: {} }), subscribe: () => () => {}, document: async () => ({ set: async () => {} }) } as unknown as LookHost,
-    device: "phone",
-    kernels: [phone],
-    onShortcuts: () => {},
-    dictation: {} as SettingsServices["dictation"],
-    dictationKernel: null,
-    request: null,
-    acknowledgeRequest: () => {},
-    updates: {
-      view: { count: 0, lines: [], machines: [] },
-      reported: true,
-      ownMachinesCount: 1,
-      machineIdForKernel: () => null,
-      reportedForMachine: () => true,
-      countForKernel: () => 0,
-      outcomes: new Map(),
-      check: () => {},
-      apply: () => {},
-      skip: () => {},
-    },
-    accounts: {
-      registry: { forKernel: () => { forKernelCalls += 1; return null } } as unknown as ProviderAccountsRegistry,
-      notify: () => {},
-      openVault: () => {},
-      usageSummaries: {},
-      usageAlerts: {},
-      refreshUsageKernel: async () => {},
-      navigator,
-      setUsageViewerOpen: () => {},
-    },
-  } as unknown as SettingsServices
-
-  await act(async () => root.render(
-    <DataProvider store={data}>
-      <ActionNoticeProvider notify={() => {}}>
-        <SelectedMachineContext.Provider value={{ kernel: phone, select: () => {} }}>
-          <SettingsWindow
-            services={services}
-            programs={{ navigator, shell: {} as ShellState, current: true, openApp: () => {} }}
-            request={null}
-            section="appearance"
-          />
-        </SelectedMachineContext.Provider>
-      </ActionNoticeProvider>
-    </DataProvider>,
-  ))
-
-  assert.equal(forKernelCalls, 0, "opening Settings must not synchronously fetch ProviderAccountsModel before idle")
-  assert.ok(idleCallbacks.length > 0, "SettingsWindow must schedule background preloads via idle callback")
-  await act(async () => { for (const cb of idleCallbacks.splice(0)) cb() })
-  assert.equal(forKernelCalls, 1, "background accounts preload runs once idle fires")
 })

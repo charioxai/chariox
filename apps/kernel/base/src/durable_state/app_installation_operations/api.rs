@@ -1,5 +1,4 @@
 //! Blocking calls retain their admission on the owning kernel task.
-use super::public_ops::PublicCommand;
 use super::*;
 
 impl DurableKernelStateStore {
@@ -23,31 +22,14 @@ impl DurableKernelStateStore {
         }
     }
     pub fn first_install(&self, command: Command) -> Result<Reply> {
-        let notifies_installations = matches!(
-            &command,
-            Command::Commit { .. }
-                | Command::Cancel { .. }
-                | Command::Finish { .. }
-                | Command::Public(
-                    PublicCommand::Fail { .. }
-                        | PublicCommand::Decide {
-                            accepted: false,
-                            ..
-                        }
-                )
-        );
         let (response, receiver) = mpsc::channel();
         self.writer
             .enqueue(DurableWriterRequest::AppInstallationOperation(Box::new(
                 AppInstallationOperationRequest { command, response },
             )))
             .map_err(|_| InstallOperationError::Storage)?;
-        let reply = crate::durable_state::await_writer_response(receiver)
-            .map_err(|_| InstallOperationError::CommitUnknown)??;
-        if notifies_installations {
-            self.kernel_resource_changes.notify();
-        }
-        Ok(reply)
+        crate::durable_state::await_writer_response(receiver)
+            .map_err(|_| InstallOperationError::CommitUnknown)?
     }
     pub fn begin_first_app_install(
         &self,

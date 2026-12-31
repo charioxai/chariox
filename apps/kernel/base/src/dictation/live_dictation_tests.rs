@@ -329,16 +329,20 @@ async fn remote_transcribe_partial_streams_incremental_text_with_local_agreement
 }
 
 #[tokio::test]
-async fn remote_transcribe_partial_uses_dictation_vault_key_and_isolates_owners() {
+async fn remote_transcribe_partial_uses_shared_voice_vault_key_and_isolates_owners() {
     let (url, accepts, server) = scripted_keep_alive_server(vec![
         (Duration::ZERO, r#"{"text":"hola mundo"}"#.into()),
         (Duration::ZERO, r#"{"text":"hola mundo final"}"#.into()),
     ]);
-    let dictation_key = vault_key(OWNER, DictationProvider::Openai).unwrap();
+    let shared_voice_key = crate::device_shared::voice_types::vault_key(
+        OWNER,
+        crate::device_shared::voice_types::VoiceProvider::Openai,
+    )
+    .unwrap();
     let (_dir, service, vault) = live_remote_service(
-        "dictation-only-key",
+        "shared-voice-key",
         url,
-        Some((&dictation_key, "synthetic-dictation-openai-key")),
+        Some((&shared_voice_key, "synthetic-voice-openai-key")),
         true,
     );
     service
@@ -358,11 +362,11 @@ async fn remote_transcribe_partial_uses_dictation_vault_key_and_isolates_owners(
             .await
             .unwrap()
     else {
-        panic!("expected PartialTranscript using dictation Vault key");
+        panic!("expected PartialTranscript using shared Voice Vault key");
     };
     assert_eq!(text, "hola mundo");
 
-    // Final Stop must resolve the same dictation Vault key end-to-end.
+    // Final Stop must resolve the same shared Voice Vault key end-to-end instead of failing with dictation_no_key.
     let DictationResult::Transcript { text, .. } = service
         .handle_with_vault(
             OWNER,
@@ -375,11 +379,11 @@ async fn remote_transcribe_partial_uses_dictation_vault_key_and_isolates_owners(
         .await
         .unwrap()
     else {
-        panic!("expected final Transcript using dictation Vault key");
+        panic!("expected final Transcript using shared Voice Vault key");
     };
     assert_eq!(text, "hola mundo final");
 
-    // Different user must not borrow OWNER's dictation Vault key for either partials or final Stop.
+    // Different user must not borrow OWNER's shared Voice Vault key for either partials or final Stop.
     append(&service, "other-user", "es-2", 0, &one_sec).await;
     let err = request_partial(&service, "other-user", "es-2", &vault)
         .await
@@ -1339,198 +1343,4 @@ async fn remote_and_local_agc_lift_minus_32_dbfs_speech_despite_tap_click_and_dc
         local_peak <= 0.95,
         "expected local soft limiter peak <= 0.95, got {local_peak}"
     );
-}
-
-#[tokio::test]
-async fn row3142_local_dictation_never_prewarms_or_streams_partials_to_openai_with_talk_key() {
-    use base64::Engine as _;
-    use std::io::Read;
-    use std::net::TcpListener;
-    use std::sync::atomic::AtomicBool;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let addr = listener.local_addr().unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let hits_server = Arc::clone(&hits);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_server = Arc::clone(&stop);
-    let server = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !stop_server.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            if let Ok((mut stream, _)) = listener.accept() {
-                hits_server.fetch_add(1, Ordering::SeqCst);
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-                let mut buf = [0u8; 512];
-                let _ = stream.read(&mut buf);
-                let _ = std::io::Write::write_all(
-                    &mut stream,
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"text\":\"no\"}",
-                );
-            } else {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-    });
-
-    let dir = TestTempDir::new("chariox-r3142-local-no-prewarm");
-    let spec = ModelSpec {
-        id: "r3142-local".into(),
-        file_name: "model.bin".into(),
-        url: String::new(),
-        sha256: String::new(),
-        size_bytes: 4,
-    };
-    std::fs::write(spec.path(dir.path()), b"tiny").unwrap();
-    let engine = Arc::new(CountingLocalEngine {
-        warm_calls: AtomicUsize::new(0),
-        transcribe_calls: AtomicUsize::new(0),
-    });
-    let mut service = DictationService::with_parts(dir.path().to_path_buf(), spec, engine.clone());
-    Arc::get_mut(&mut service).unwrap().services =
-        remote::SpeechServices::for_test_with_prewarm(format!("http://{addr}/transcribe"));
-
-    let vault_path = dir.path().join("vault.json");
-    crate::secret::create_chariox_encrypted_vault_for_test(&vault_path, "synthetic-passphrase")
-        .unwrap();
-    crate::secret::unlock_chariox_encrypted_vault(
-        &vault_path,
-        "synthetic-passphrase",
-        crate::secret::VaultUnlockLease::KernelShutdown,
-    )
-    .unwrap();
-    let vault = crate::config::UserCredentialVaultConfig {
-        backend: crate::config::CredentialVaultBackend::CharioxEncrypted,
-        service: "r3142-local-no-prewarm".into(),
-        path: vault_path.display().to_string(),
-        ..Default::default()
-    };
-    let talk_key = crate::device_shared::voice_types::vault_key(
-        OWNER,
-        crate::device_shared::voice_types::VoiceProvider::Openai,
-    )
-    .unwrap();
-    crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &vault)
-        .unwrap()
-        .set_vault_secret(&talk_key, "synthetic-talk-openai-key")
-        .unwrap();
-
-    let one_sec = pcm_tone(1000, 4000);
-    service
-        .handle_with_vault(
-            OWNER,
-            DictationCommand::AppendAudio {
-                upload_id: "u1".into(),
-                offset: 0,
-                pcm_base64: base64::engine::general_purpose::STANDARD.encode(&one_sec),
-            },
-            Some(vault.clone()),
-        )
-        .await
-        .unwrap();
-
-    // Give any stray prewarm task a moment to dial if broken.
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
-    let DictationResult::PartialTranscript { text, .. } = service
-        .handle_with_vault(
-            OWNER,
-            DictationCommand::TranscribePartial {
-                upload_id: "u1".into(),
-                context: None,
-            },
-            Some(vault.clone()),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("expected local PartialTranscript");
-    };
-    assert_eq!(text, "local speech");
-    assert_eq!(engine.transcribe_calls.load(Ordering::SeqCst), 1);
-
-    stop.store(true, Ordering::SeqCst);
-    server.join().unwrap();
-    assert_eq!(
-        hits.load(Ordering::SeqCst),
-        0,
-        "local dictation must neither prewarm nor stream partials to OpenAI when a Talk key exists"
-    );
-
-    let _ = crate::secret::lock_chariox_encrypted_vault(&vault_path);
-}
-
-#[tokio::test]
-async fn row3142_load_resets_unexplicit_remote_service_to_local_and_keeps_explicit_choice() {
-    let spec = || ModelSpec {
-        id: "r3142-load".into(),
-        file_name: "model.bin".into(),
-        url: String::new(),
-        sha256: String::new(),
-        size_bytes: 4,
-    };
-    let engine = || {
-        Arc::new(CountingLocalEngine {
-            warm_calls: AtomicUsize::new(0),
-            transcribe_calls: AtomicUsize::new(0),
-        })
-    };
-
-    // 1. service=openai with service_explicit=false and a ready local model resets to Local (configured=true).
-    let dir_false = TestTempDir::new("chariox-r3142-load-false");
-    std::fs::write(spec().path(dir_false.path()), b"tiny").unwrap();
-    std::fs::write(
-        dir_false.path().join("settings.json"),
-        r#"{"configured":true,"service":"openai","service_explicit":false,"recognition":{}}"#,
-    )
-    .unwrap();
-    let svc_false = DictationService::with_parts(dir_false.path().to_path_buf(), spec(), engine());
-    let status_false = svc_false.status(OWNER);
-    assert_eq!(status_false.service, DictationProvider::Local);
-    assert!(status_false.configured);
-    assert_eq!(status_false.model, DictationModelState::Ready);
-
-    // 2. service=openai with service_explicit missing and NO local model resets to Local (configured=false,
-    //    so the page offers the local model as today; never a silent way to a service).
-    let dir_missing = TestTempDir::new("chariox-r3142-load-missing");
-    std::fs::write(
-        dir_missing.path().join("settings.json"),
-        r#"{"configured":true,"service":"openai","recognition":{}}"#,
-    )
-    .unwrap();
-    let svc_missing =
-        DictationService::with_parts(dir_missing.path().to_path_buf(), spec(), engine());
-    let status_missing = svc_missing.status(OWNER);
-    assert_eq!(status_missing.service, DictationProvider::Local);
-    assert!(!status_missing.configured);
-    assert_eq!(status_missing.model, DictationModelState::NotDownloaded);
-
-    // 3. service=openai with service_explicit=true (chosen by the person) stays OpenAI on load.
-    let dir_true = TestTempDir::new("chariox-r3142-load-true");
-    std::fs::write(
-        dir_true.path().join("settings.json"),
-        r#"{"configured":true,"service":"openai","service_explicit":true,"recognition":{}}"#,
-    )
-    .unwrap();
-    let svc_true = DictationService::with_parts(dir_true.path().to_path_buf(), spec(), engine());
-    let status_true = svc_true.status(OWNER);
-    assert_eq!(status_true.service, DictationProvider::Openai);
-    assert!(status_true.configured);
-
-    // 4. Choosing OpenAI via SetService persists service_explicit=true and survives restart.
-    let dir_set = TestTempDir::new("chariox-r3142-load-set");
-    let svc_set = DictationService::with_parts(dir_set.path().to_path_buf(), spec(), engine());
-    svc_set
-        .handle(
-            OWNER,
-            DictationCommand::SetService {
-                service: DictationProvider::Openai,
-            },
-        )
-        .await
-        .unwrap();
-    let svc_reloaded = DictationService::with_parts(dir_set.path().to_path_buf(), spec(), engine());
-    let status_reloaded = svc_reloaded.status(OWNER);
-    assert_eq!(status_reloaded.service, DictationProvider::Openai);
-    assert!(status_reloaded.configured);
 }

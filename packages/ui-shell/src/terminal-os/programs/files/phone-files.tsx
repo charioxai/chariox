@@ -4,7 +4,7 @@ import { byteLabel } from "./files-format.js"
 import { localDay } from "../../local-time.js"
 import { Icon } from "../../icon.js"
 import { memo, useLayoutEffect, useRef, type ReactNode } from "react"
-import { DelayedLoadingMark } from "./delayed-loading-mark.js"
+import { LoadingMark } from "../../loading-mark.js"
 import { ActionControl } from "../../action-control.js"
 import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { useServiceHistory } from "../use-service-history.js"
@@ -74,7 +74,7 @@ export const PhoneFiles = memo(function PhoneFiles({ folder, active, read, conte
     <ActionControl action="files.navigate"><button hidden type="button" data-phone-service-forward disabled={!forward} onClick={forward}>Forward</button></ActionControl>
     <div hidden={!!active} className="phone-files-list" ref={list} onScroll={e => { if (!active) positions.current.set(folder, e.currentTarget.scrollTop) }}>
       {drawn.map(entry => <PhoneFileRow key={entry.path} entry={entry} selected={context.selected.has(entry.path)} dimmed={context.cut.has(entry.path)} open={context.open} menu={context.menu} />)}
-      {folderLoading(read) && <DelayedLoadingMark />}
+      {folderLoading(read) && <LoadingMark />}
       <FolderEmpty read={read} />
       {!read.listing && read.refusal && <p role="alert">{read.refusal}</p>}
     </div>

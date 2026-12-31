@@ -21,21 +21,12 @@ function protectedPlace(message: string): string | null {
 // arbitrary program/command/file text stays letter-for-letter unchanged.
 const kernelClockRefusalCode = /\b(?:code=|with code `)(?:agent_deadline_reached|provider_profile_usage_exhausted)\b/i
 
-export const PROMPT_TOO_LARGE_MESSAGE = "This file is too large to send with a prompt. Files up to 8 MB total work."
-
-/** Client or kernel refusal for a prompt + attachments exceeding the relay request size limit. */
-export function isPromptTooLargeError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : typeof error === "string" ? error : ""
-  return /exceed the \d+\s*MiB relay request limit/i.test(message)
-}
-
 /**
  * The sentence a person reads for a kernel refusal: the relay's or client's
  * "local/kernel transport `op` failed: … (code=… retryable=…)" or "relay transport `op` failed with code `…` (retryable=…): …"
  * wrapper is dropped and only the kernel's own explanation stays.
  */
 export function plainKernelFailure(message: string): string {
-  if (/exceed the \d+\s*MiB relay request limit/i.test(message)) return PROMPT_TOO_LARGE_MESSAGE
   if (/session alias .* is invalid: alias must use lowercase letters/i.test(message)) return "Use A-Z, 0-9, spaces, - or _. Capital letters become lowercase and spaces become underscores."
   if (isKernelAwayMessage(message)) return "Reconnecting to the machine…"
   if (/\(code=session_not_found\b/i.test(message)) return "This Room is no longer available. Close it and reopen it from the Sidebar."

@@ -199,9 +199,6 @@ mod tests {
             inline_prompt_attachment_root, materialize_inline_prompt_attachments,
         };
         use base64::Engine as _;
-        let _env = crate::env_lock::lock();
-        let home = crate::test_support::TestTempDir::new("raster-att-home");
-        std::env::set_var("CHARIOX_HOME", home.path());
         let captured = crop_png(&fixture(), &region(), &[]).unwrap();
         let session = format!("screenshot-test-{:016x}", rand::random::<u64>());
         let attachment = crate::session::PromptAttachment::new(

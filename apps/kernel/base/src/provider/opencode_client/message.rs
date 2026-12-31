@@ -14,7 +14,6 @@ pub fn opencode_error_text(error: &Value, message: &str) -> String {
         (Some("ProviderAuthError"), _) => "provider_auth_error",
         (Some("MessageAbortedError"), _) => "message_aborted",
         (Some("ContextOverflowError"), _) => "context_window_exceeded",
-        (Some("CompactionError"), _) => "compaction_failed",
         (Some("MessageOutputLengthError"), _) => "max_output_tokens",
         (Some("APIError"), Some(408)) => "http_status_408",
         (Some("APIError"), Some(401)) => "unauthorized",

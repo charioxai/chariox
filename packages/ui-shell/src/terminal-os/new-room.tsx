@@ -13,7 +13,7 @@ import { KernelStatusOf, useKernelRoster } from "./kernel-status.js"
 import { newRoomKernelConnected, newRoomMachineChoices } from "./data/new-room-machines.js"
 import { createPortal } from "react-dom"
 import { memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { createWorktreeValue, defaultAgentName, defaultKernel, existingWorktreeValue, formatServiceTierLabel, kernelEntrySupportsServiceTier, plainFailureText, providerCatalogBackendOptions, listedKernelIds, readNewRoomPicks, roomsOf, type KernelRooms, type LaunchWorktrees, launchOf, resolveNewRoom, type Collaborator, type CollaborationLevel, type ClientStorage, type KernelId, type Navigator, type NewRoomOptions, type NewRoomPicks, type NewRoomSlice, type NewRoomRow, type NewRoomRowKey } from "@chariox/terminal-domain"
+import { createWorktreeValue, defaultAgentName, defaultKernel, existingWorktreeValue, formatServiceTierLabel, kernelEntrySupportsServiceTier, providerCatalogBackendOptions, listedKernelIds, readNewRoomPicks, type LaunchWorktrees, launchOf, resolveNewRoom, type Collaborator, type CollaborationLevel, type ClientStorage, type KernelId, type Navigator, type NewRoomOptions, type NewRoomPicks, type NewRoomSlice, type NewRoomRow, type NewRoomRowKey } from "@chariox/terminal-domain"
 
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
@@ -25,10 +25,8 @@ import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { listedRoomSelection, pickNewRoomOption } from "./new-room-selection.js"
-import { validateRoomAlias, type NewRoomRowError } from "./new-room-validation.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { useWorkspaceDirectories } from "./use-workspace-directories.js"
-import "./press-styles.js"
 
 /** The Machine row's choice for setting up a new machine: it opens the new-machine sheet, the same one the prompt bar's machine chip opens. */
 const newManagedMachine = "new-managed-machine"
@@ -40,28 +38,13 @@ const rowIcons: Readonly<Record<NewRoomRowKey, string>> = {
   permission: "vault", alias: "room", agentName: "agent", workspace: "folder", worktree: "history", publish: "rocket", slice: "slices", collaborations: "people",
 }
 
-const subscribeNever = () => () => {}
-const emptyKernelRooms: KernelRooms = { phase: { state: "loading" }, projects: [], rooms: [] }
-
 /** The choices a person made, so a refused create can bring them back. */
 export interface NewRoomDraft { readonly kernel: KernelId; readonly picks: NewRoomPicks; readonly alias: string; readonly agentName: string; readonly directory?: string }
 export interface NewRoomRetry extends NewRoomDraft {
   readonly preparation?: { readonly requested: NewRoomOptions; readonly ready: NewRoomOptions }
-  /** Plain-word reason the previous Create Room attempt failed, shown when the dialog reopens without an inline row refusal. */
-  readonly problem?: string
-  readonly refusal?: NewRoomRowError
 }
 
-function sliceUnavailableMessage(error: unknown): string | null {
-  const code = typeof error === "object" && error !== null && "code" in error ? (error as { code?: unknown }).code : null
-  const text = plainFailureText(error, "")
-  if (code === "slice_service_missing" || /slice_service_missing|cannot run slices/i.test(text)) {
-    return text || "This machine cannot run slices: its Chariox release has no slice service."
-  }
-  return null
-}
-
-export const NewRoom = memo(function NewRoom({ navigator, storage, principal, preferred, chooseMachine, initialPicks, restored, begin, close, openAccounts, openMachines, setupActions, autoCreate = false, landed, initialNames }: {readonly initialNames?: { readonly alias: string; readonly agentName: string };  readonly setupActions?: MachineSetupActions; readonly autoCreate?: boolean; /** The Project a Cloud machine launch carried to its kernel, which that kernel confirmed. */ readonly landed?: PreparedProject; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string; readonly preferred: KernelId | null; /** The machine the dialog shows is the prompt bar's too: it follows every change made here. */ readonly chooseMachine?: (kernel: KernelId) => void; readonly initialPicks?: NewRoomPicks; readonly restored: NewRoomRetry | null; readonly begin: (kernel: KernelId, options: NewRoomOptions, projectName: string | null, draft: NewRoomDraft) => void; readonly close: () => void; readonly openAccounts: (kernel: KernelId) => void; readonly openMachines?: (() => void) | undefined }) {
+export const NewRoom = memo(function NewRoom({ navigator, storage, principal, preferred, chooseMachine, initialPicks, restored, begin, close, openAccounts, setupActions, autoCreate = false, landed, initialNames }: {readonly initialNames?: { readonly alias: string; readonly agentName: string };  readonly setupActions?: MachineSetupActions; readonly autoCreate?: boolean; /** The Project a Cloud machine launch carried to its kernel, which that kernel confirmed. */ readonly landed?: PreparedProject; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string; readonly preferred: KernelId | null; /** The machine the dialog shows is the prompt bar's too: it follows every change made here. */ readonly chooseMachine?: (kernel: KernelId) => void; readonly initialPicks?: NewRoomPicks; readonly restored: NewRoomRetry | null; readonly begin: (kernel: KernelId, options: NewRoomOptions, projectName: string | null, draft: NewRoomDraft) => void; readonly close: () => void; readonly openAccounts: (kernel: KernelId) => void }) {
   const compact = useCompact()
   const setupDescription = useContext(MachineContributionsContext)?.setupDescription
   const kernels = useKernelRoster(navigator.kernels)
@@ -82,20 +65,6 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   const [alias, setAlias] = useState(restored?.alias ?? initialNames?.alias ?? "")
   const [agentName, setAgentName] = useState(restored?.agentName ?? initialNames?.agentName ?? "")
   const [savedPicks, setPicks] = useState<NewRoomPicks>(restored && restored.kernel === openedOn ? restored.picks : { ...(openedOn === null || openedOn === remembered.on ? remembered.picks : {}), ...initialPicks })
-  const [createProblem, setCreateProblem] = useState<string | null>(restored?.problem ?? null)
-  useEffect(() => { setCreateProblem(restored?.problem ?? null) }, [restored?.problem])
-  const [refusal, setRefusal] = useState<NewRoomRowError | null>(restored?.refusal ?? null)
-  useEffect(() => { setRefusal(restored?.refusal ?? null) }, [restored])
-  const clearRefusalFor = (key: NewRoomRowKey) => {
-    setRefusal(current => {
-      if (!current) return null
-      if (current.row === key) return null
-      // Switching machine, project or workspace invalidates workspace/alias/worktree refusals tied to the prior scope.
-      if (key === "machine") return null
-      if ((key === "workspace" || key === "project") && (current.row === "alias" || current.row === "workspace" || current.row === "worktree")) return null
-      return current
-    })
-  }
   const [leavingMachine, setLeavingMachine] = useState<string | null>(null)
   const [confirmSavedRetry, setConfirmSavedRetry] = useState<string | null>(null)
   const [pendingCreate, setPendingCreate] = useState<(() => void) | null>(null)
@@ -122,7 +91,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
     setEditor(null)
     if (dismiss) setChoice(null)
   }
-  const [slices, setSlices] = useState<{ readonly kernel: string; readonly rows: readonly NewRoomSlice[]; readonly unavailableReason: string | null } | null>(null)
+  const [slices, setSlices] = useState<{ readonly kernel: string; readonly rows: readonly NewRoomSlice[] } | null>(null)
   const [choice, setChoice] = useState<{ readonly key: NewRoomRowKey; readonly trigger: HTMLElement } | null>(null)
   const menu = useRef<HTMLDivElement>(null)
   const kernel: string = selection.kernel ?? defaultKernel(kernels) ?? choices[0]?.id ?? ""
@@ -143,18 +112,12 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   // Until the directory answers, the choices are only remembered names; the chooser offers kernels the directory lists.
   const kernelName = pendingMachine ? `New machine: ${pendingMachine.label}` : choices.find(choice => choice.id === kernel)?.name ?? ""
   const present = kernels.byId[kernel]
-  const displayKernel = kernel || (kernels.order[0] ?? "")
-  const noMachine = directory.state === "ready" && kernels.order.length === 0 && !pendingMachine
   const kernelConnected = newRoomKernelConnected(kernels, kernel)
   const [retrySeq, setRetrySeq] = useState(0)
   useEffect(() => { if (kernel) navigator.warmLaunch(kernel as KernelId, undefined, undefined, { force: true }) }, [navigator, kernel, retrySeq])
   const listedLaunch = useSyncExternalStore(
     navigator.launch.subscribe,
-    () => launchOf(navigator.launch.get(), displayKernel as KernelId),
-  )
-  const kernelRooms = useSyncExternalStore(
-    navigator.rooms ? navigator.rooms.subscribe : subscribeNever,
-    () => navigator.rooms && kernel ? roomsOf(navigator.rooms.get(), kernel as KernelId) : emptyKernelRooms,
+    () => launchOf(navigator.launch.get(), kernel as KernelId),
   )
   // The Room list this page read may predate the Project the launch brought: the kernel confirmed it, so the Room goes into it and not into a second Project for its folder.
   const launch = landed && landed.kernelId === kernel && listedLaunch.projects && !listedLaunch.projects.some(item => item.id === landed.projectId)
@@ -191,10 +154,9 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   const trees = differentWorkspace ? checkedWorkspace && !directoryStatus.exists ? { workspaceId: workspace!, list: [], empty: false } : otherTrees?.kernel === kernel && otherTrees.workspace === workspace ? otherTrees.value : null : launch.worktrees
   const form = useMemo(() => {
     void providerRegistry
-    const kernelSlices = slices?.kernel === kernel ? slices : null
-    return resolveNewRoom({ kernelId: kernel as KernelId, kernelName, launch: { ...launch, worktrees: trees }, alias: currentAlias, agentName: currentAgentName, autoAlias, picks, slices: kernelSlices?.rows ?? [], slicesUnavailableReason: kernelSlices?.unavailableReason ?? null, supportsServiceTier: kernelEntrySupportsServiceTier(present), now: Date.now() })
+    return resolveNewRoom({ kernelId: kernel as KernelId, kernelName, launch: { ...launch, worktrees: trees }, alias: currentAlias, agentName: currentAgentName, autoAlias, picks, slices: slices?.kernel === kernel ? slices.rows : [], supportsServiceTier: kernelEntrySupportsServiceTier(present), now: Date.now() })
   }, [launch, kernel, kernelName, present, remembered, currentAlias, currentAgentName, autoAlias, picks, workspace, trees, differentWorkspace, slices, providerRegistry])
-  const loading = useStillLoading(directory.state === "ready" && kernel !== "" && form.rows.some(row => row.display === null && row.key !== "alias" && row.key !== "agentName"), `${kernel}:${retrySeq}`)
+  const loading = useStillLoading(form.rows.some(row => row.display === null && row.key !== "alias" && row.key !== "agentName"), `${kernel}:${retrySeq}`)
   const retryCatalog = () => {
     if (!kernel) return
     navigator.reconnectKernel(kernel as KernelId)
@@ -209,17 +171,11 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   useEffect(() => {
     if (selectedProvider && selectedAccount) navigator.warmLaunch(kernel as KernelId, { provider: selectedProvider, account: selectedAccount })
   }, [navigator, kernel, selectedProvider, selectedAccount])
-  const aliasError = useMemo(() => validateRoomAlias(currentAlias, kernelRooms.rooms, workspace), [currentAlias, kernelRooms.rooms, workspace])
-  const rowErrorOf = (key: NewRoomRowKey): string | null => {
-    if (key === "alias" && aliasError) return aliasError
-    return refusal?.row === key ? refusal.message : null
-  }
-  const errorIdPrefix = useId()
   // Provider setup uses Accounts on this kernel; Create still waits for a usable catalog unless a new managed machine is configured (and no other managed machine launch is already in flight).
-  const waiting = aliasError !== null || (pendingMachine
+  const waiting = pendingMachine
     ? setupActions?.busy === true
     : kernel === "" || !kernelConnected || (differentWorkspace && trees === null) || !form.create.ready
-      || (workspaceNeedsCheck && (directoryStatus?.kernel !== kernel || directoryStatus.path !== workspacePath)))
+      || (workspaceNeedsCheck && (directoryStatus?.kernel !== kernel || directoryStatus.path !== workspacePath))
   const unreadyId = useId()
   const unreadyReason = !pendingMachine && launch.catalog !== null && !loading && kernel !== "" && kernelConnected && !form.create.ready ? form.create.reason : null
   const create = () => {
@@ -243,7 +199,6 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
       return
     }
     if (!form.create.ready) return
-    setCreateProblem(null)
     const { options, projectName } = form.create
     const startExisting = () => begin(kernel as KernelId, options, projectName, { kernel: kernel as KernelId, picks, alias: currentAlias, agentName: currentAgentName, directory: workspacePath })
     const ambiguousSaved = setupActions?.ambiguousSavedImages?.find(entry => entry.kernelId === kernel) ?? null
@@ -271,19 +226,11 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   const choiceRow = choice ? setupRows.find(row => row.key === choice.key) : null
   const choiceOptions: readonly ChoiceOption[] = choice?.key === "machine" ? machineChoices : choice?.key === "collaborations" && person ? ["Private", "Transparent", "Full"].map(level => ({ value: level.toLowerCase(), label: level })) : choiceRow?.options ?? []
   useEffect(() => {
-    if (!kernel || !kernelConnected) return
+    if (choice?.key !== "slice" && !picks.slice?.startsWith("existing:")) return
     let current = true
-    void navigator.prompts.roomSlices(kernel as KernelId).then(
-      rows => { if (current) setSlices({ kernel, rows, unavailableReason: null }) },
-      error => {
-        if (!current) return
-        const unavailableReason = sliceUnavailableMessage(error)
-        if (unavailableReason) setSlices({ kernel, rows: [], unavailableReason })
-        else reportUiError("new-room.slices", error)
-      },
-    )
+    void navigator.prompts.roomSlices(kernel as KernelId).then(rows => { if (current) setSlices({ kernel, rows }) }, error => { if (current) reportUiError("new-room.slices", error) })
     return () => { current = false }
-  }, [navigator, kernel, kernelConnected, choice?.key, picks.slice])
+  }, [navigator, kernel, choice?.key, picks.slice])
   useEffect(() => {
     if (choice?.key !== "collaborations" || !navigator.prompts.canInviteByLink) return
     let current = true
@@ -296,8 +243,6 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   useFastTouchTap(menu, compact && choice !== null && !editingWorkspace, 'button[role="menuitemradio"]:not(:disabled), button[role="menuitem"]:not(:disabled)', ".agent-option-submenu, .agent-option-choices")
   const selectChoice = (value: string) => {
     if (!choice) return
-    setCreateProblem(null)
-    clearRefusalFor(choice.key)
     if (choice.key === "collaborations") {
       if (!person) { setPerson(people.find(person => person.userId === value) ?? null); return }
       const previous = picks.collaborators ?? []
@@ -314,69 +259,12 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
     else setPicks(pickNewRoomOption(picks, choice.key, value, choiceRow?.value))
     choice.trigger.focus(); setChoice(null); setPerson(null)
   }
-  const openAddMachine = () => {
-    const doc = menu.current?.ownerDocument ?? (typeof document !== "undefined" ? document : null)
-    const alreadyOpenButton = doc?.querySelector<HTMLButtonElement>("[data-settings-window] [data-action='add-this-machine']") ?? null
-    close()
-    openMachines?.()
-    if (alreadyOpenButton && alreadyOpenButton.isConnected) {
-      const view = doc?.defaultView
-      if (view) view.requestAnimationFrame(() => { if (alreadyOpenButton.isConnected) alreadyOpenButton.click() })
-      else alreadyOpenButton.click()
-    }
-  }
   const worktree = form.rows.find(row => row.key === "worktree")
-  if (noMachine) {
-    const machineRow = setupRows.find(row => row.key === "machine")
-    const hasSetupActions = setupActions !== undefined
-    return (
-      <>
-      <Overlay label="New Room" className="app-popup new-room-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={closeDialog}>
-        <div data-new-room className="app-popup-body">
-          <div className="new-room-scroll">
-            {hasSetupActions && machineRow ? (
-              <div className="room-setup-list">
-                <button
-                  type="button"
-                  className="room-setup-row"
-                  data-row="machine"
-                  data-autofocus
-                  aria-haspopup="menu"
-                  aria-expanded={choice?.key === "machine"}
-                  onClick={event => setChoice(choice?.key === "machine" ? null : { key: "machine", trigger: event.currentTarget })}
-                >
-                  <Icon name={rowIcons.machine} />
-                  <span className="room-setup-label">{machineRow.label}</span>
-                  <strong>{machineRow.display}</strong>
-                  <Icon name="chevron" />
-                </button>
-              </div>
-            ) : null}
-            {openMachines ? (
-              <button
-                type="button"
-                className="nav-row nav-row-primary"
-                data-action="add-this-machine"
-                {...(!hasSetupActions ? { "data-autofocus": true } : {})}
-                onClick={openAddMachine}
-              >
-                <Icon name="plus" />
-                <span>Add this machine</span>
-              </button>
-            ) : null}
-          </div>
-          {choice?.trigger.closest(".shell-overlay") ? createPortal(<div data-new-room-choices ref={menu} className="provider-menu agent-option-submenu" role="menu" aria-label="Choose machine">{<PhoneSheet back={backChoice} opener={choice.trigger} deferFocus={compact} />}<div className="agent-option-choices">{choiceOptions.map(option => <button key={option.value} type="button" role="menuitemradio" aria-checked={false} data-value={option.value} data-tooltip={option.label} data-tooltip-overflow="span" disabled={option.disabled === true} className="agent-option-choice" onClick={() => selectChoice(option.value)}>{"icon" in option && typeof option.icon === "string" ? <Icon name={option.icon} /> : null}{option.detail ? <span className="kernel-choice-name"><span>{option.label}</span><small>{option.detail}</small></span> : <span>{option.label}</span>}</button>)}</div></div>, choice.trigger.closest(".shell-overlay")!) : null}
-        </div>
-      </Overlay>
-      </>
-    )
-  }
   return (
     <>
     <Overlay label="New Room" className="app-popup new-room-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={closeDialog}>
       <form data-new-room className="app-popup-body" onSubmit={event => { event.preventDefault(); create() }}
         onKeyDown={event => { if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !choice) { event.preventDefault(); create() } }}>
-        <div className="new-room-scroll">
         <div className="room-setup-list">
           {setupRows.map(row => {
             const providerSetup = row.key === "provider" && needsProvider
@@ -384,11 +272,8 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
             const hasChoices = (row.key === "machine" && (machineChoices.length > 1 || machineChoices.some(item => item.value === newManagedMachine || item.disabled))) || row.options.length > 0 || (row.key === "workspace" || ["account", "collaborations"].includes(row.key))
             const icon = row.key === "machine" ? (pendingMachine ? <Icon name="cloud" /> : present ? <KernelStatusOf kernels={kernels} id={kernel} /> : <Icon name={rowIcons[row.key]} />) : <Icon name={rowIcons[row.key]} />
             const label = <span className="room-setup-label">{row.label}</span>
-            const rowError = rowErrorOf(row.key)
-            const rowErrorId = rowError ? `${errorIdPrefix}-${row.key}` : undefined
-            const errorEl = rowError ? <span id={rowErrorId} className="room-setup-error" role="alert" data-row-error={row.key}>{rowError}</span> : null
-            if (editing) return <div key={row.key} tabIndex={-1} className="room-setup-row" data-row={row.key} data-invalid={rowError ? "true" : undefined}>{icon}{label}<input autoFocus aria-label={row.key === "workspace" ? "Workspace path" : row.label} aria-invalid={rowError ? "true" : undefined} aria-describedby={rowErrorId} value={editor.value} maxLength={row.key === "workspace" ? undefined : 80} placeholder={row.key === "alias" ? "Auto" : row.key === "agentName" ? defaultAgentName : undefined}
-              onChange={event => { clearRefusalFor(row.key); setEditor({ ...editor, value: event.target.value }) }}
+            if (editing) return <div key={row.key} tabIndex={-1} className="room-setup-row" data-row={row.key}>{icon}{label}<input autoFocus aria-label={row.key === "workspace" ? "Workspace path" : row.label} value={editor.value} maxLength={row.key === "workspace" ? undefined : 80} placeholder={row.key === "alias" ? "Auto" : row.key === "agentName" ? defaultAgentName : undefined}
+              onChange={event => { setEditor({ ...editor, value: event.target.value }) }}
               onBlur={event => { if (!cancelledEditor.current) commitEditor(editor, !menu.current?.contains(event.relatedTarget as Node | null)) }}
               onKeyDown={event => {
                 if (event.key === "Tab") { commitEditor(editor); return }
@@ -397,22 +282,21 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
                 if (event.key === "Enter") commitEditor(editor)
                 else { cancelledEditor.current = true; setEditor(null); setChoice(null) }
                 event.currentTarget.closest<HTMLElement>(".room-setup-row")?.focus()
-              }} />{errorEl}{hasChoices ? <Icon name="chevron" /> : null}</div>
+              }} />{hasChoices ? <Icon name="chevron" /> : null}</div>
             const value = <strong {...(row.display === null && loading ? { "data-pending": "", "aria-busy": true } : {})}>{row.key === "provider" && row.value ? <ProviderIcon provider={row.value} /> : row.key === "permission" && row.value === "yolo" ? <Icon name="unlock" /> : null}{providerSetup ? "Set up a provider" : row.display ?? (loading ? "Loading…" : "—")}</strong>
-            if (row.checked !== undefined) return <div key={row.key} className="room-setup-row" data-row={row.key} data-invalid={rowError ? "true" : undefined}>{icon}{label}<label className="new-room-check"><input type="checkbox" aria-label={row.label} checked={row.checked} onChange={event => { clearRefusalFor(row.key); setPicks({ ...picks, publish: event.target.checked }) }} /></label>{errorEl}</div>
-            if (row.key === "slice" && row.detail) return <div key={row.key}><div className="room-setup-row" data-row={row.key} data-invalid={rowError ? "true" : undefined}>{icon}{label}{value}{errorEl}</div><p className="new-room-status" data-new-room-slice-unavailable>{row.detail}</p></div>
-            if (row.key === "machine" && !hasChoices) return <div key={row.key} className="room-setup-row" data-row={row.key} data-invalid={rowError ? "true" : undefined}>{icon}{label}{value}{errorEl}</div>
-            if (row.key === "alias" || row.key === "agentName" || row.key === "workspace") return <div key={row.key} role="button" tabIndex={0} className="room-setup-row" data-row={row.key} data-invalid={rowError ? "true" : undefined} aria-describedby={rowErrorId}
+            if (row.checked !== undefined) return <div key={row.key} className="room-setup-row" data-row={row.key}>{icon}{label}<label className="new-room-check"><input type="checkbox" aria-label={row.label} checked={row.checked} onChange={event => { setPicks({ ...picks, publish: event.target.checked }) }} /></label></div>
+            if (row.key === "machine" && !hasChoices) return <div key={row.key} className="room-setup-row" data-row={row.key}>{icon}{label}{value}</div>
+            if (row.key === "alias" || row.key === "agentName" || row.key === "workspace") return <div key={row.key} role="button" tabIndex={0} className="room-setup-row" data-row={row.key}
               onClick={event => { cancelledEditor.current = false; setEditor({ key: row.key as "alias" | "agentName" | "workspace", value: row.key === "alias" ? alias : row.key === "agentName" ? agentName : workspacePath }); if (row.key === "workspace") setChoice({ key: "workspace", trigger: event.currentTarget }); else setChoice(null) }}
-              onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.currentTarget.click() } }}>{icon}{label}{value}{errorEl}{hasChoices ? <Icon name="chevron" /> : null}</div>
-            return <button key={row.key} type="button" className="room-setup-row" data-row={row.key} data-invalid={rowError ? "true" : undefined} aria-describedby={rowErrorId}
+              onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.currentTarget.click() } }}>{icon}{label}{value}{hasChoices ? <Icon name="chevron" /> : null}</div>
+            return <button key={row.key} type="button" className="room-setup-row" data-row={row.key}
               {...(row.key === (focusMachine ? "machine" : "project") ? { "data-autofocus": true } : {})}
               {...(hasChoices ? { "aria-haspopup": "menu" as const, "aria-expanded": choice?.key === row.key } : {})}
               onClick={event => {
                 setEditor(null)
                 if (providerSetup) { setupAccounts(); return }
                 if (hasChoices) { setPerson(null); setChoice(choice?.key === row.key ? null : { key: row.key, trigger: event.currentTarget }) }
-              }}>{icon}{label}{value}{errorEl}{hasChoices || providerSetup ? <Icon name="chevron" /> : null}</button>
+              }}>{icon}{label}{value}{hasChoices || providerSetup ? <Icon name="chevron" /> : null}</button>
           })}
           {!kernelEntrySupportsServiceTier(present) && picks.serviceTier ? (
             <button
@@ -429,17 +313,13 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
           ) : null}
         </div>
         {picks.project === "new" ? <label className="work-editor-field"><span>Name</span><input aria-label="Name" value={picks.projectName ?? ""} onChange={event => { setPicks({ ...picks, projectName: event.target.value }) }} onKeyDown={event => { if (event.key === "Enter" || event.key === "Escape") { event.preventDefault(); event.stopPropagation(); event.currentTarget.blur() } }} /></label> : null}
-        </div>
         {choice?.trigger.closest(".shell-overlay") ? createPortal(<div data-new-room-choices ref={menu} className="provider-menu agent-option-submenu" role="menu" aria-label={person ? `Collaboration level for ${person.name}` : `Choose ${choiceRow?.label.toLowerCase()}`}>{!editingWorkspace && <PhoneSheet back={backChoice} opener={choice.trigger} deferFocus={compact} />}<div className="agent-option-choices">{choice.key === "collaborations" && navigator.prompts.canInviteByLink && !person && !people.length && peopleRead ? <button type="button" role="menuitem" className="agent-option-choice" disabled><span>No collaborators</span></button> : null}{choiceOptions.map(option => <button key={option.value} type="button" role="menuitemradio" aria-checked={option.value === (choice.key === "machine" ? (pendingMachine ? newManagedMachine : machine) : person ? picks.collaborators?.find(item => item.userId === person.userId)?.level : choiceRow?.value)} data-value={option.value} data-tooltip={option.label} data-tooltip-overflow="span"
           disabled={option.disabled === true} className={`agent-option-choice${option.value === (choice.key === "machine" ? (pendingMachine ? newManagedMachine : machine) : person ? picks.collaborators?.find(item => item.userId === person.userId)?.level : choiceRow?.value) ? " selected" : ""}`} onClick={() => selectChoice(option.value)}>{choice.key === "provider" ? <ProviderIcon provider={option.value} /> : choice.key === "permission" && option.value === "yolo" ? <Icon name="unlock" /> : "icon" in option && typeof option.icon === "string" ? <Icon name={option.icon} /> : null}{option.detail ? <span className="kernel-choice-name"><span>{option.label}</span><small>{option.detail}</small></span> : <span>{option.label}</span>}</button>)}{choice.key === "account" ? <ActionControl action="settings.open"><button type="button" role="menuitem" className="agent-option-choice" onClick={setupAccounts}><span>Link a new account</span></button></ActionControl> : null}</div></div>, (editingWorkspace && choice.trigger.closest("[data-phone-sheet]")) || choice.trigger.closest(".shell-overlay")!) : null}
-        {createProblem && !refusal ? <p className="machine-setup-error" role="alert" data-new-room-error>{createProblem}</p> : null}
-        <div className="new-room-actions">
         {setupActions?.refusal ? <p className="machine-setup-error" role="alert">{setupActions.refusal.message}</p> : pendingMachine && setupActions?.busy ? <p className="machine-setup-error" role="alert">Another new machine is already starting. Wait for it or cancel it first.</p> : null}
         {!pendingMachine && launch.catalog !== null && launch.refreshing ? <p className="new-room-status" data-new-room-status="refreshing">Refreshing…</p> : null}
         {!pendingMachine && launch.catalog === null && !loading && kernel !== "" && !needsProvider ? <p className="new-room-status" data-new-room-status="cold-retry"><span>Providers not ready yet.</span><button type="button" className="new-room-retry" data-new-room-retry onClick={retryCatalog}>Retry</button></p> : null}
         {unreadyReason ? <p id={unreadyId} className="new-room-status" role="status" data-new-room-status="unready"><span>{unreadyReason}</span>{form.createAction === "accounts" ? <ActionControl action="settings.open"><button type="button" className="new-room-retry" data-new-room-accounts onClick={setupAccounts}>Accounts</button></ActionControl> : null}</p> : null}
         <button type="submit" className="create-room-button" disabled={waiting} aria-describedby={unreadyReason ? unreadyId : undefined}><Icon name="plus" /><span>Create Room</span></button>
-        </div>
       </form>
     </Overlay>
     {leavingMachine && setupActions?.leaveUnfinished ? <KeepMachineQuestion note={setupActions.keepQuestion} name={leavingMachine} onDelete={() => setupActions.leaveUnfinished!("delete").then(left => { setLeavingMachine(null); const next = pendingCreate; setPendingCreate(null); if (left) { if (next) next(); else close() } })} onKeep={() => void setupActions.leaveUnfinished!("keep").then(left => { setLeavingMachine(null); const next = pendingCreate; setPendingCreate(null); if (left) { if (next) next(); else close() } })} onClose={() => { setLeavingMachine(null); setPendingCreate(null) }} /> : null}

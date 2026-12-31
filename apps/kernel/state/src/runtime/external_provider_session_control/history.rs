@@ -214,11 +214,6 @@ pub fn append_observed_external_turns_for_attached_target(
         })
         .flatten();
     for (index, (turn, observed)) in candidate_turns.iter().zip(decisions.iter()).enumerate() {
-        if turn.role == ObservedExternalProviderTurnRole::User
-            && turn.user_origin == crate::provider::ClaudeUserTurnOrigin::TaskNotification
-        {
-            continue;
-        }
         if turn.role == ObservedExternalProviderTurnRole::Compaction {
             let model = provider_run_id
                 .as_deref()
@@ -432,10 +427,7 @@ impl ObservedExternalTurnImportState {
     ) -> Self {
         let candidate_user_turn_ids = candidate_turns
             .iter()
-            .filter(|turn| {
-                turn.role == ObservedExternalProviderTurnRole::User
-                    && turn.user_origin != crate::provider::ClaudeUserTurnOrigin::TaskNotification
-            })
+            .filter(|turn| turn.role == ObservedExternalProviderTurnRole::User)
             .map(ObservedExternalProviderTurn::provider_turn_id_or_fallback)
             .collect::<BTreeSet<_>>();
         Self {
@@ -494,7 +486,6 @@ impl ObservedExternalTurnImportState {
 
         for (index, turn) in candidate_turns.iter().enumerate().rev() {
             if turn.role != ObservedExternalProviderTurnRole::User
-                || turn.user_origin == crate::provider::ClaudeUserTurnOrigin::TaskNotification
                 || owned_user_indices.contains(&index)
                 || is_cursor_pre_watermark(index, turn)
             {
@@ -510,7 +501,7 @@ impl ObservedExternalTurnImportState {
                     .chariox_owned_provider_turn_ids
                     .contains(&merge_turn_id))
                 || (self.active_prompt_is_chariox_owned
-                    && policy.observed_user_turn_is_internal_control(turn))
+                    && policy.user_prompt_is_internal_control(&turn.text))
                 || consume_chariox_owned_prompt_text_match(
                     &mut self.active_and_queued_prompt_counts,
                     &turn.text,
@@ -543,9 +534,7 @@ impl ObservedExternalTurnImportState {
     ) -> ObservedExternalTurnImportDecision {
         let kind = turn.role.session_history_kind();
         let merge_turn_id = turn.provider_turn_id_or_fallback();
-        if turn.role == ObservedExternalProviderTurnRole::User
-            && turn.user_origin != crate::provider::ClaudeUserTurnOrigin::TaskNotification
-        {
+        if turn.role == ObservedExternalProviderTurnRole::User {
             self.visible_provider_turn_id = Some(merge_turn_id.clone());
             self.current_observed_turn_is_chariox_owned = user_turn_is_chariox_owned;
         }

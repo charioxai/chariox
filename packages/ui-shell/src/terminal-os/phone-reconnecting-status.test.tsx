@@ -113,17 +113,19 @@ async function settleOffline(t: TestContext, deviceOnline: boolean) {
   return { shell, chip }
 }
 
-test("row 1478: this phone's own kernel lost while the device has network reads Reconnecting to this phone… in the top bar, never Check connection", async t => {
+test("row 1478: this phone's own kernel lost while the device has network reads Reconnecting to this phone…, never Check connection", async t => {
   const { shell, chip } = await settleOffline(t, true)
   assert.equal(chip().getAttribute("data-connectivity-state"), "reconnecting")
   assert.equal(chip().textContent, "Reconnecting…")
-  assert.equal(chip().querySelector("[role='status']")?.textContent, "Reconnecting…")
-  assert.equal(chip().querySelectorAll(".kernel-status-dot line").length, 8, "shows spinner while reconnecting to this phone")
   assert.match(chip().getAttribute("aria-label") ?? "", /mobian.*Reconnecting to this phone…/)
-  assert.ok(!shell.doc.querySelector("[data-phone-connectivity]"), "no floating pill over content")
+  const pill = shell.doc.querySelector<HTMLElement>("[data-phone-connectivity]")
+  assert.ok(pill, "shows the reconnecting pill")
+  assert.equal(pill.getAttribute("data-phone-connectivity"), "reconnecting")
+  assert.equal(pill.getAttribute("role"), "status")
+  assert.equal(pill.textContent, "Reconnecting to this phone…")
   assert.ok(!shell.doc.body.textContent?.includes("Check connection"), "never tells the person to check a working network")
 
-  // Recovery clears the inline status cleanly.
+  // Recovery clears both.
   await act(async () => {
     shell.navigator.reconnectKernel(id("k1"))
     shell.kernel.setStatus({ state: "ready", protocol: 1041 })
@@ -133,15 +135,18 @@ test("row 1478: this phone's own kernel lost while the device has network reads 
   assert.ok(!shell.doc.querySelector("[data-phone-connectivity]"))
 })
 
-test("row 1309: phone window header shows Offline in the top bar once reconnect settles persistently offline while the device has no network", async t => {
+test("row 1309: phone window header shows Offline · Check connection once reconnect settles persistently offline while the device has no network", async t => {
   const { shell, chip } = await settleOffline(t, false)
   assert.equal(chip().getAttribute("data-connectivity-state"), "offline")
   assert.equal(chip().textContent, "Offline")
-  assert.equal(chip().querySelector("[role='status']")?.textContent, "Offline")
   assert.match(chip().getAttribute("aria-label") ?? "", /mobian.*Offline\. Check connection\./)
-  assert.ok(!shell.doc.querySelector("[data-phone-connectivity]"), "no floating pill over content")
+  const pill = shell.doc.querySelector<HTMLElement>("[data-phone-connectivity='offline']")
+  assert.ok(pill, "shows calm persistent offline pill")
+  assert.equal(pill.getAttribute("role"), "status")
+  assert.equal(pill.getAttribute("aria-live"), "polite")
+  assert.equal(pill.textContent, "Offline · Check connection")
 
-  // Recovery restores the machine name cleanly.
+  // Recovery clears both the Offline label and the glass pill.
   await act(async () => {
     shell.navigator.reconnectKernel(id("k1"))
     shell.kernel.setStatus({ state: "ready", protocol: 1041 })
@@ -163,7 +168,7 @@ test("row 1309: desktop machine chip keeps the machine name and cold phone load 
   assert.ok(!coldPhone.doc.querySelector("[data-phone-connectivity]"))
 })
 
-test("row 1309 + row 3064: non-kiosk phone keeps Offline in the top-bar machine slot after reconnect settles unreachable with no floating pill", async t => {
+test("row 1309: non-kiosk phone browser keeps Offline · Check connection pill visible after reconnect settles unreachable and hides MachineChip", async t => {
   let now = Date.now()
   const timers = new Map<() => void, number>()
   const shell = await mount(t, {
@@ -186,14 +191,13 @@ test("row 1309 + row 3064: non-kiosk phone keeps Offline in the top-bar machine 
   await tick(5_001)
   assert.equal(shell.doc.querySelector("[data-machine-chip]")?.textContent, "Reconnecting…")
 
-  // Once unreachable past grace, Offline stays in the top-bar machine slot instead of spawning a floating pill.
+  // Once unreachable past grace, resolveSelectedMachine returns null (MachineChip hides), and the offline glass pill must stay visible.
   await tick(70_000)
   await act(async () => { shell.kernel.setStatus({ state: "reconnecting", reason: "retry failed", attemptFailed: true }) })
-  const offlineChip = shell.doc.querySelector<HTMLElement>(".phone-bar [data-machine-chip]")
-  assert.ok(offlineChip, "non-kiosk phone keeps Offline in the top-bar machine slot")
-  assert.equal(offlineChip.getAttribute("data-connectivity-state"), "offline")
-  assert.equal(offlineChip.textContent, "Offline")
-  assert.ok(!shell.doc.querySelector("[data-phone-connectivity]"), "no floating pill over Desktop content")
+  assert.ok(!shell.doc.querySelector("[data-machine-chip]"), "non-kiosk phone hides MachineChip when the only default machine is unreachable")
+  const pill = shell.doc.querySelector<HTMLElement>("[data-phone-connectivity='offline']")
+  assert.ok(pill, "non-kiosk phone keeps Offline · Check connection pill visible")
+  assert.equal(pill.textContent, "Offline · Check connection")
 
   await act(async () => {
     shell.navigator.reconnectKernel(id("k1"))

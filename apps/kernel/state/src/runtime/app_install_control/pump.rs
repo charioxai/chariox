@@ -854,7 +854,6 @@ mod tests {
             reply: None,
             withdrawn: false,
             files: Vec::new(),
-            site_login: false,
         };
         assert_eq!(install_decision(&timed_out), None);
 
@@ -864,7 +863,6 @@ mod tests {
             reply: Some("decline".into()),
             withdrawn: false,
             files: Vec::new(),
-            site_login: false,
         };
         assert_eq!(install_decision(&timed_out_default), None);
 
@@ -874,7 +872,6 @@ mod tests {
             reply: Some("decline".into()),
             withdrawn: false,
             files: Vec::new(),
-            site_login: false,
         };
         assert_eq!(install_decision(&declined), Some(false));
 
@@ -884,7 +881,6 @@ mod tests {
             reply: Some("approve".into()),
             withdrawn: false,
             files: Vec::new(),
-            site_login: false,
         };
         assert_eq!(install_decision(&approved), Some(true));
     }

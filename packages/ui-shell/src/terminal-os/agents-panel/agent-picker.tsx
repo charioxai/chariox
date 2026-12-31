@@ -11,14 +11,14 @@ import {
 import { useAppAgentPermissions } from "../data/use-app-agent-permissions.js"
 import { usePersonAgents } from "../data/use-person-agents.js"
 import { useHeadStyle } from "../head-style.js"
-import { DelayedLoadingMark } from "../programs/files/delayed-loading-mark.js"
+import { LoadingMark } from "../loading-mark.js"
 import type { AppKnownAgent, AppPickedAgent } from "../programs/app-view-chrome-bridge.js"
 import { useStore } from "../use-store.js"
 import { AgentsPanel, type AgentsPanelPlace } from "./agents-panel.js"
 
-export const agentPickerStyles = `
-.terminal-os .agent-picker-scrim { position: absolute; inset: 0; z-index: var(--z-dropdown); background: color-mix(in srgb, var(--ink) 18%, transparent); }
-.terminal-os .shell .workspace-app-view .agents-panel.agent-picker { position: absolute; inset: var(--density-gap) auto var(--density-gap) 50%; z-index: var(--z-chrome); width: min(var(--panel-compact), calc(100% - var(--density-gap) * 2)); height: auto; margin: 0; translate: -50% 0; transition: none; border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block)); outline: 0; background: var(--panel); }
+const agentPickerStyles = `
+.terminal-os .agent-picker-scrim { position: absolute; inset: 0; z-index: calc(var(--z-dropdown) + var(--z-overlay) + var(--z-raised)); background: color-mix(in srgb, var(--ink) 18%, transparent); }
+.terminal-os .shell .workspace-app-view .agents-panel.agent-picker { position: absolute; inset: var(--density-gap) auto var(--density-gap) 50%; z-index: calc(var(--z-dropdown) + var(--z-overlay) + var(--z-raised)); width: min(var(--panel-compact), calc(100% - var(--density-gap) * 2)); height: auto; margin: 0; translate: -50% 0; transition: none; border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block)); outline: 0; background: var(--panel); }
 .terminal-os .shell .workspace-app-view .agents-panel.agent-picker[data-phone-start-panel] { inset: 0; width: auto; translate: none; transform: none; opacity: 1; border: 0; border-radius: 0; }
 .terminal-os .shell .workspace-app-view .agents-panel.agent-picker[data-phone-start-panel]::before { display: none; }
 .terminal-os .agent-picker[data-phone-start-panel] .agents-list { padding-bottom: var(--phone-prompt-reserve, var(--density-gap)); }
@@ -159,7 +159,7 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
       <div ref={dialog} className="agents-panel agent-picker" role="dialog" aria-modal="true" tabIndex={-1} aria-label={`Choose an agent for ${appName}`} data-agent-picker data-width="compact" {...(agents?.groups.machines.length ?? 0) > 1 ? {} : { "data-one-machine": "" }} {...phone ? { "data-phone-start-panel": "" } : {}}>
         {save.state === "failed" ? <p role="alert" className="agent-picker-error">Your choice couldn’t be saved. Try again.</p> : null}
         {save.state === "apart" ? <p role="alert" className="agent-picker-error">{`${appName}’s machine isn’t connected to your account, so it can’t reach ${save.machine}. Connect it first, or choose an agent on its own machine.`}</p> : null}
-        {agents === null || looking ? <DelayedLoadingMark /> : (
+        {agents === null || looking ? <LoadingMark /> : (
           <AgentsPanel navigator={navigator} agents={agents} assistants={assistants} place={place}
             choices={choices} change={setChoices} search={search} onSearch={setSearch}
             collapsedStatuses={collapsed} onToggleStatus={status => setCollapsed(current => current.includes(status) ? current.filter(entry => entry !== status) : [...current, status])}

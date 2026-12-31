@@ -3,7 +3,7 @@ mod drain;
 mod events;
 #[cfg(unix)]
 mod handover;
-pub(crate) mod input;
+mod input;
 pub mod interrupt;
 mod lifecycle;
 mod model_usage;

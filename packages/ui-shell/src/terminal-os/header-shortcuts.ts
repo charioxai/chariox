@@ -38,29 +38,14 @@ function focusedWindow(state: ShellState): HTMLElement | null {
   return findWindowElement(findActiveDesk(state).focusedWindowId)
 }
 
-/** The tab's own panel inside `window`, whether shown side by side (`data-tab-subwindow`) or stacked (`data-tab-panel`). */
-function tabScope(window: HTMLElement, tabId: string): HTMLElement {
-  const subwindows = window.querySelectorAll<HTMLElement>("[data-tab-subwindow]")
-  for (let i = 0; i < subwindows.length; i++) {
-    const candidate = subwindows[i]!
-    if (candidate.dataset.tabSubwindow === tabId) return candidate
-  }
-  const panels = window.querySelectorAll<HTMLElement>("[data-tab-panel]")
-  for (let i = 0; i < panels.length; i++) {
-    const candidate = panels[i]!
-    if (candidate.dataset.tabPanel === tabId) return candidate
-  }
-  return window
-}
-
-/** A window by id, or the panel of its tab `tabId` when the window holds several tabs. */
+/** A window by id, or the sub-window of its tab `tabId` when the window shows several tabs side by side. */
 export function windowScope(windowId: string, tabId: string): HTMLElement | null {
   const window = [...document.querySelectorAll<HTMLElement>("[data-window-id]")].find(candidate => candidate.dataset.windowId === windowId)
   if (!window) return null
-  return tabScope(window, tabId)
+  return [...window.querySelectorAll<HTMLElement>("[data-tab-subwindow]")].find(candidate => candidate.dataset.tabSubwindow === tabId) ?? window
 }
 
-/** The focused window, or the panel of its selected tab when the window holds several tabs. */
+/** The focused window, or the sub-window of its selected tab when the window shows several tabs side by side. */
 function focusedScope(state: ShellState): HTMLElement | null {
   const desk = findActiveDesk(state)
   const window = findWindowElement(desk.focusedWindowId)
@@ -74,7 +59,14 @@ function focusedScope(state: ShellState): HTMLElement | null {
     }
   }
   const tabId = frame ? findActiveTabId(frame) : null
-  return tabId ? tabScope(window, tabId) : window
+  if (tabId) {
+    const nodes = window.querySelectorAll<HTMLElement>("[data-tab-subwindow]")
+    for (let i = 0; i < nodes.length; i++) {
+      const candidate = nodes[i]!
+      if (candidate.dataset.tabSubwindow === tabId) return candidate
+    }
+  }
+  return window
 }
 
 function press(scope: ParentNode | null, selector: string): void {

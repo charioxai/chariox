@@ -83,11 +83,11 @@ export const CompactFilter = memo(function CompactFilter({ summary, chosen, grou
 })
 
 /** A section's title with its count; collapsible sections (status groups and Hidden) toggle with a chevron; a Room's or Project's title opens it. */
-export const SectionTitle = memo(function SectionTitle({ label, count, hidden, collapsible = false, collapsed, onToggle, openKind, onWarm, onOpen }: { readonly label: string; readonly count: number; readonly hidden: boolean | undefined; readonly collapsible?: boolean; readonly collapsed: boolean | undefined; readonly onToggle?: () => void; readonly openKind?: "room" | "project" | undefined; readonly onWarm?: (() => void) | undefined; readonly onOpen?: () => void }) {
+export const SectionTitle = memo(function SectionTitle({ label, count, hidden, collapsible = false, collapsed, onToggle, openKind, onOpen }: { readonly label: string; readonly count: number; readonly hidden: boolean | undefined; readonly collapsible?: boolean; readonly collapsed: boolean | undefined; readonly onToggle?: () => void; readonly openKind?: "room" | "project" | undefined; readonly onOpen?: () => void }) {
   if (hidden) return <ActionControl action="panel.hidden"><button type="button" className={`agents-section-toggle${collapsed ? "" : " expanded"}`} aria-expanded={!collapsed} onClick={onToggle}><span>{label}</span><small>{count}</small><Icon name="chevron" /></button></ActionControl>
   if (collapsible) return <ActionControl action="panel.group"><button type="button" className={`agents-section-toggle${collapsed ? "" : " expanded"}`} aria-expanded={!collapsed} onClick={onToggle}><span>{label}</span><small>{count}</small><Icon name="chevron" /></button></ActionControl>
   if (openKind === "project") return <ActionControl action="project.open"><button type="button" className="agents-section-title agents-section-open" aria-label={`Open ${label}`} onClick={onOpen}><span>{label}</span><small>{count}</small></button></ActionControl>
-  if (openKind === "room") return <ActionControl action="room.open"><button type="button" className="agents-section-title agents-section-open" aria-label={`Open ${label}`} onPointerEnter={onWarm} onPointerDown={onWarm} onClick={onOpen}><span>{label}</span><small>{count}</small></button></ActionControl>
+  if (openKind === "room") return <ActionControl action="room.open"><button type="button" className="agents-section-title agents-section-open" aria-label={`Open ${label}`} onClick={onOpen}><span>{label}</span><small>{count}</small></button></ActionControl>
   return <span className="agents-section-title"><span>{label}</span><small>{count}</small></span>
 })
 
@@ -96,7 +96,7 @@ export const SectionTitle = memo(function SectionTitle({ label, count, hidden, c
  * here with the machine and the Room), then the expanded columns (`columns`: what it does now and where it lives), which only the
  * whole panel draws: compact hides them, and the first paint is compact or about to be the whole panel.
  */
-export const AgentRow = memo(function AgentRow({ row, where, chip, active, columns, menuOpen, matchBelow = false, onMenu, onWarm, onOpen, now = Date.now() }: { readonly row: PersonAgentRow; readonly where: RowPlace; readonly chip: boolean; readonly active: boolean; readonly columns?: ReactNode; /** A search line stands below the row. */ readonly matchBelow?: boolean; readonly menuOpen: boolean; readonly onMenu?: (anchor: HTMLElement) => void; readonly onWarm?: (() => void) | undefined; readonly onOpen?: () => void; readonly now?: number }) {
+export const AgentRow = memo(function AgentRow({ row, where, chip, active, columns, menuOpen, matchBelow = false, onMenu, onOpen, now = Date.now() }: { readonly row: PersonAgentRow; readonly where: RowPlace; readonly chip: boolean; readonly active: boolean; readonly columns?: ReactNode; /** A search line stands below the row. */ readonly matchBelow?: boolean; readonly menuOpen: boolean; readonly onMenu?: (anchor: HTMLElement) => void; readonly onOpen?: () => void; readonly now?: number }) {
   const dot = dotOf(row)
   const settled = row.last_active_ms
   const elapsed = dot === "idle" && settled !== null && now - settled >= 60_000 ? formatElapsed(settled, now) : null
@@ -107,7 +107,7 @@ export const AgentRow = memo(function AgentRow({ row, where, chip, active, colum
   const inlineRoute = !row.worktree && routeChip !== null
   return (
     <div className={`room-agent-item has-agent-menu agents-item${menuOpen ? " menu-open" : ""}`} data-match-below={matchBelow ? "true" : undefined}>
-      <ActionControl action="room.open"><button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`} data-agent={personAgentKey(row)} data-status={dot} data-waiting-line={waitText ? "true" : undefined} aria-pressed={active} onPointerEnter={onWarm} onPointerDown={onWarm} onClick={onOpen}>
+      <ActionControl action="room.open"><button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`} data-agent={personAgentKey(row)} data-status={dot} data-waiting-line={waitText ? "true" : undefined} aria-pressed={active} onClick={onOpen}>
         <span className="room-agent-content agents-cell-agent">
           <span className="room-agent-primary" data-idle-dot={dot === "idle" ? "true" : undefined} data-active-dot={dot !== "idle" ? "true" : undefined}><strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong><span className="room-agent-state" data-has-time={elapsed !== null ? "true" : undefined}>{elapsed === null ? null : <time dateTime={new Date(settled!).toISOString()} aria-label={`Updated ${elapsed} ago`}>{elapsed}</time>}<AgentDot status={dot} /></span></span>
           {waitText ? <small className="agents-wait-line" data-agent-wait={personAgentKey(row)} data-tooltip={waitText} data-tooltip-overflow>{waitText}</small> : null}
@@ -132,7 +132,7 @@ export const AgentRow = memo(function AgentRow({ row, where, chip, active, colum
  */
 export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows, totalCount, machineLabel, machineFiltered, machineMenuOpen, selectedKey, menuKey = null, defaultAssistantKey, emptyText, onMachineMenu, onCreate, onOpen, onMenu, now: nowProp }: {
   readonly rows: readonly PersonAssistantRow[]
-  readonly totalCount: number | null
+  readonly totalCount: number
   readonly machineLabel: string
   readonly machineFiltered: boolean
   readonly machineMenuOpen: boolean
@@ -154,7 +154,7 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
   return (
     <div className="agents-assistants" data-assistants-section role="group" aria-label="Assistants">
       <header className="agents-assistants-head">
-        <span className="agents-section-title"><span>Assistants</span>{totalCount !== null ? <small>{totalCount}</small> : null}</span>
+        <span className="agents-section-title"><span>Assistants</span><small>{totalCount}</small></span>
         <span className="agents-assistants-actions">
           <button
             type="button"

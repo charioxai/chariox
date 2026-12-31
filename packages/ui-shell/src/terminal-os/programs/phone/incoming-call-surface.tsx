@@ -22,7 +22,7 @@ import { CompactPersonCallBanner, personCallBannerStyles } from "./person-call-b
 import { CallBanners, CallDock, CallScreen } from "./call-layer.js"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import { useCallScreenDrawn, type CallScreenDrawn } from "./use-call-screen-drawn.js"
-import { memo, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
+import { memo, useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import {
   insertDictatedWords,
   type CallSnapshot,
@@ -36,8 +36,7 @@ import {
 } from "@chariox/terminal-domain"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { formatCallDuration, formatDialNumber, kernelSupportsRemoteCallAudio } from "@chariox/terminal-domain/phone"
-import { agentCallAudioControlPendingKey, agentCallAudioPendingKey, agentCallHangupPendingKey, type ActiveAgentCallEntry, type ActivePersonCallEntry, type ActiveRemoteCallEntry } from "../../data/use-active-agent-calls.js"
-import { remoteCallStillOpen, useRemoteCallHangup } from "../../data/remote-call-actions.js"
+import { agentCallAudioControlPendingKey, agentCallAudioPendingKey, agentCallHangupPendingKey, remoteCallStillOpen, useRemoteCallHangup, type ActiveAgentCallEntry, type ActivePersonCallEntry, type ActiveRemoteCallEntry } from "../../data/use-active-agent-calls.js"
 import type { InboxEntry } from "../../data/use-person-inbox.js"
 import {
   useRemoteCallAudio,
@@ -50,7 +49,7 @@ import { Icon } from "../../icon.js"
 import type { InteractionActions } from "../../interaction-stripes.js"
 import { CenterCallBanner, renderCenterInteractionCard, type CenterCallBannerAction } from "../../notification-center/center-interaction-card.js"
 import { notificationCenterStyles } from "../../notification-center/notification-center-styles.js"
-import { isDictationLive, useDictation, useDictationKernel } from "../../use-dictation.js"
+import { isDictationLive, useDictation } from "../../use-dictation.js"
 
 export interface IncomingCallDeviceContext {
   readonly interactionKernelId: KernelId
@@ -141,7 +140,6 @@ export const incomingCallStyles = `
 .terminal-os .incoming-call-screen-actions > button:only-child { grid-column: 1 / -1; }
 .terminal-os .incoming-call-screen-actions > button.incoming-call-choice-wide { grid-column: 1 / -1; min-height: calc(var(--px) * 46); }
 .terminal-os .incoming-call-screen-bar { width: 100%; display: flex; align-items: center; justify-content: flex-start; flex-shrink: 0; }
-.terminal-os .incoming-call-talk-notice { flex-shrink: 0; width: 100%; display: flex; justify-content: center; padding-block: var(--density-pad-block); }
 .terminal-os .incoming-call-minimize-btn { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); min-height: calc(var(--px) * 36); padding: 0 calc(var(--density-pad-inline) * 1.1); border: var(--rule); border-radius: calc(var(--px) * 999); background: var(--panel); color: var(--ink); font: inherit; font-weight: 600; cursor: var(--cursor-pointer); }
 .terminal-os .incoming-call-minimize-btn > .icon { width: calc(var(--px) * 16); height: calc(var(--px) * 16); flex: 0 0 auto; }
 .terminal-os .incoming-call-screen .incoming-call-unlock-cue { appearance: none; border: 0; background: transparent; padding: calc(var(--density-gap) * 0.5) calc(var(--density-gap) * 2) calc(var(--px) * 4); min-height: calc(var(--px) * 44); width: 100%; display: grid; justify-items: center; gap: calc(var(--px) * 8); color: var(--muted); font: inherit; font-weight: 600; cursor: var(--cursor-pointer); }
@@ -150,7 +148,7 @@ export const incomingCallStyles = `
 .terminal-os .incoming-call-screen .call-phone-prompt { grid-area: auto; position: static; inset: auto; transform: none; transition: none; padding: 0; width: 100%; min-width: 0; }
 .terminal-os .incoming-call-screen .call-phone-prompt .prompt-box { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--density-pad-block); padding: calc(var(--density-pad-block) * 1.5) var(--density-pad-inline); border-radius: calc(var(--density-radius) * 2.5); }
 .terminal-os .incoming-call-screen .call-phone-prompt .prompt-box[data-dictating="true"] { grid-template-columns: minmax(0, 1fr); }
-.terminal-os .incoming-call-screen .call-phone-prompt .call-prompt-input { box-sizing: border-box; width: 100%; min-width: 0; min-height: var(--touch-target); border: 0; background: transparent; color: var(--ink); font: inherit; outline: 0; padding: calc(var(--density-pad-block) * 1.25) var(--density-pad-block); }
+.terminal-os .incoming-call-screen .call-phone-prompt .call-prompt-input { width: 100%; min-width: 0; border: 0; background: transparent; color: var(--ink); font: inherit; outline: 0; padding: calc(var(--density-pad-block) * 1.25) var(--density-pad-block); }
 .terminal-os .incoming-call-screen .call-phone-prompt .call-prompt-input::placeholder { color: var(--muted); }
 .terminal-os .incoming-call-screen .call-phone-prompt .call-prompt-controls { display: flex; align-items: center; gap: var(--density-pad-block); min-width: 0; }
 .terminal-os .incoming-call-screen .call-phone-prompt .prompt-toolbar { display: inline-flex; align-items: center; gap: var(--density-pad-block); flex: 0 0 auto; }
@@ -163,9 +161,7 @@ export const incomingCallStyles = `
 .terminal-os .call-guidance-note { margin: var(--density-pad-block) 0 0; color: var(--muted); text-align: center; }
 .terminal-os .call-guidance-note[role="alert"] { color: var(--danger); font-weight: 500; }
 
-.terminal-os .center-view.incoming-call-banners { --call-banners-top: calc(var(--system-row-h) + var(--density-gap) * 1.5); position: fixed; margin: 0; padding: 0; border: 0; inset: auto; overflow-x: visible; overflow-y: auto; overscroll-behavior: contain; max-height: calc(100dvh - var(--call-banners-top) - var(--density-gap) * 1.5); background: transparent; color: var(--ink); z-index: var(--z-call); top: var(--call-banners-top); right: calc(var(--density-gap) * 1.5); display: grid; align-content: start; gap: var(--density-gap); width: min(calc(var(--px) * 380), calc(100vw - var(--density-gap) * 3)); pointer-events: none; }
-/* Row 2279: a locked phone's own call/takeover banner is mounted after .device-lock-screen and sits above it. */
-.terminal-os .device-lock-screen ~ .center-view.incoming-call-banners { z-index: var(--z-topmost); }
+.terminal-os .center-view.incoming-call-banners { --call-banners-top: calc(var(--system-row-h) + var(--density-gap) * 1.5); position: fixed; margin: 0; padding: 0; border: 0; inset: auto; overflow-x: visible; overflow-y: auto; overscroll-behavior: contain; max-height: calc(100dvh - var(--call-banners-top) - var(--density-gap) * 1.5); background: transparent; color: var(--ink); z-index: calc(var(--z-toast) + 1); top: var(--call-banners-top); right: calc(var(--density-gap) * 1.5); display: grid; align-content: start; gap: var(--density-gap); width: min(calc(var(--px) * 380), calc(100vw - var(--density-gap) * 3)); pointer-events: none; }
 .terminal-os .shell[data-has-call-dock="true"] .center-view.incoming-call-banners,
 .terminal-os[data-has-call-dock="true"] .center-view.incoming-call-banners { --call-banners-top: calc(var(--system-row-h) + var(--call-dock-h, calc(var(--density-row-compact) + var(--density-gap) * 1.2 + var(--px))) + var(--density-gap) * 1.5); }
 @media (max-width: 700px) { .terminal-os .center-view.incoming-call-banners { --call-banners-top: calc(max(var(--system-row-h, 0px), env(safe-area-inset-top, 0px)) + var(--density-gap)); left: var(--density-gap); right: var(--density-gap); width: auto; } }
@@ -267,12 +263,11 @@ const CallGuidanceComposer = memo(function CallGuidanceComposer({
     return () => clearTimeout(timer)
   }, [note])
 
-  const dictationKernelId = useDictationKernel(kernelId) ?? kernelId
   const dictation = useDictation(
     {
       recorder: dictationRecorder,
       navigator: navigator ?? fallbackDictationNavigator,
-      kernelId: dictationKernelId,
+      kernelId,
     },
     words => {
       const next = insertDictatedWords(latestTextRef.current, { start: latestTextRef.current.length, end: latestTextRef.current.length }, words).text
@@ -282,7 +277,7 @@ const CallGuidanceComposer = memo(function CallGuidanceComposer({
     message => setDictationProblem(message),
     targetKey,
     () => {
-      if (onOpenDictationSettings) onOpenDictationSettings(dictationKernelId)
+      if (onOpenDictationSettings) onOpenDictationSettings(kernelId)
       else setDictationProblem("Set up dictation in Voice settings to speak guidance.")
     },
   )
@@ -502,10 +497,8 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
   onUnlockRequest,
   onMinimize,
   locked,
-  talkNotice,
 }: {
   readonly locked: boolean
-  readonly talkNotice?: ReactNode | undefined
   readonly entry: ActiveAgentCallEntry
   readonly currentMs: number
   readonly pending: boolean
@@ -588,7 +581,6 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
           </button>
         </div>
       ) : null}
-      {talkNotice ? <div className="incoming-call-talk-notice">{talkNotice}</div> : null}
       <div className="incoming-call-screen-top" data-incoming-call-caller>
         <CallerAvatar name={entry.call.contact_name} />
         <div className="incoming-call-screen-head">
@@ -690,7 +682,6 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   device,
   compact,
   locked = false,
-  talkNotice = null,
   lockOwnedCallId = null,
   lockPlacingEmergency = false,
   suppressLockedAgentCallId = null,
@@ -725,7 +716,6 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   readonly device: PersonDocDevice
   readonly compact: boolean
   readonly locked?: boolean | undefined
-  readonly talkNotice?: ReactNode | undefined
   readonly lockOwnedCallId?: string | null | undefined
   readonly lockPlacingEmergency?: boolean | undefined
   /** Hides the locked agent call overlay while the person enters their PIN on the lock screen (Row 2390). */
@@ -1064,7 +1054,6 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
     <>
       {answeredHere && dictationNavigator && !activeFullIncoming && !activeFullAgent ?
         <CallScreen aria-label="Phone call" data-over-lock={locked ? "true" : undefined}>
-          {talkNotice ? <div className="incoming-call-talk-notice">{talkNotice}</div> : null}
           <PhoneWindow
             navigator={dictationNavigator}
             initial={answeredHere.kernel.id}
@@ -1104,7 +1093,6 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
             data-incoming-call-fullscreen={interaction.id}
             data-over-lock={locked ? "true" : undefined}
           >
-            {talkNotice ? <div className="incoming-call-talk-notice">{talkNotice}</div> : null}
             <div className="incoming-call-screen-top" data-incoming-call-caller>
               <div className="incoming-call-screen-badge" aria-hidden="true">
                 <Icon name="phone" />
@@ -1213,7 +1201,6 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
             onGuideAgentCall={onGuideAgentCall}
             onUnlockRequest={locked && onUnlockLockedAgentCall ? digit => onUnlockLockedAgentCall(activeFullAgent.call.call_id, digit) : undefined}
             onMinimize={!locked ? () => setMinimizedAgentCallId(activeFullAgent.call.call_id) : undefined}
-            talkNotice={talkNotice}
           />
         )
       })() : null}

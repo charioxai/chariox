@@ -6,7 +6,6 @@ import { memo, useEffect, useRef, useSyncExternalStore } from "react"
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { carrierLabel, carrierModes, type CarrierMode, type LinkCarriers } from "./link-developer-tool.js"
-import "./press-styles.js"
 
 /** The prototype's right-side inspector, over the focused Room window. */
 export const LinkDeveloperTool = memo(function LinkDeveloperTool({ carriers, kernelName, onClose }: { readonly carriers: LinkCarriers; readonly kernelName: (kernelId: string) => string; readonly onClose: () => void }) {

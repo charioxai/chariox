@@ -116,34 +116,6 @@ impl KernelRuntimeOwnedState {
                 })
                 .collect(),
         );
-        let sub_agents = self.agent_store.get_session_sub_agents(session_id);
-        let waiting_on_children = if sub_agents.is_empty() {
-            BTreeSet::new()
-        } else {
-            let yielded = crate::runtime::projection::YieldedSources::for_running_child_waits(
-                session_id,
-                session.agent_tasks(),
-                super::agent_task_projection::VISIBLE_FINISHED_TASKS,
-                &sub_agents,
-                |child_room| {
-                    self.session_projection
-                        .get_shared(child_room)
-                        .map(|projected| projected.agent_tasks().to_vec())
-                        .unwrap_or_else(|| {
-                            self.durable_state_store
-                                .agent_unfinished_tasks(child_room, None)
-                                .unwrap_or_default()
-                        })
-                },
-                || {
-                    self.durable_state_store
-                        .agent_tasks_with_cancelled_or_left_delegates(session_id)
-                        .unwrap_or_default()
-                },
-            );
-            crate::runtime::projection::parents_with_running_child_waits(&yielded)
-        };
-        session.set_agents_waiting_on_children(waiting_on_children);
         session.set_queued_agent_messages(self.queued_agent_messages_of(session_id)?);
         let messages_read = self.durable_state_store.last_read_order();
         // Person-card wakes (`owner_wait` / `interaction`) whose card is active in this Room are

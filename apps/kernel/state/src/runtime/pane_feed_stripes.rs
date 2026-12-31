@@ -40,29 +40,19 @@ pub fn stripes(
     stripes.extend(metaagent_tasks(session, agent_id));
     stripes.extend(workflows(session, agent));
     if let Some(limit) = agent.usage_limit_stop() {
-        let now_ms = crate::session::unix_epoch_ms();
-        // Never claim usage is back before a try has actually succeeded.
-        let trying = matches!(
+        // Once the kernel found usage back, the reset the provider named before is no news.
+        let back = matches!(
             limit.state,
-            crate::agent::UsageLimitStopState::Armed { at_ms } if at_ms <= now_ms
-        ) || matches!(
-            limit.state,
-            crate::agent::UsageLimitStopState::Resuming { .. }
+            crate::agent::UsageLimitStopState::Armed { at_ms }
+                if at_ms <= crate::session::unix_epoch_ms()
         );
-        let (text, at_ms) = if trying {
-            (format!("Trying again on {}", limit.account_label), None)
+        let text = if back {
+            format!("Usage is back on {}", limit.account_label)
         } else {
-            let scheduled_at = match limit.state {
-                crate::agent::UsageLimitStopState::Armed { at_ms } => Some(at_ms),
-                _ => limit.resumes_at_ms.filter(|&at| at > now_ms),
-            };
-            (
-                format!("Usage limit reached on {}", limit.account_label),
-                scheduled_at,
-            )
+            format!("Usage limit reached on {}", limit.account_label)
         };
         stripes.push(PaneStripe {
-            at_ms,
+            at_ms: limit.resumes_at_ms.filter(|_| !back),
             ..stripe(
                 format!("usage-limit:{}", limit.prompt_id),
                 "Usage limit",

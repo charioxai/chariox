@@ -760,11 +760,62 @@ fn parse_kernel_request(
             *args = serde_json::Value::Null;
         }
     }
-    serde_json::from_value(request.clone()).map_err(|error| {
-        crate::runtime::kernel_access::error(crate::transport::request_decode_error::tool_message(
-            &error, &request,
+    serde_json::from_value(request).map_err(|error| {
+        crate::runtime::kernel_access::error(format!(
+            "invalid kernel request ({}): use externally tagged JSON in request, for example {{\"AliasSession\":{{\"session_id\":\"SESSION_ID\",\"alias\":\"new-name\"}}}}; do not use method/params or type fields",
+            request_shape_problem(&error)
         ))
     })
+}
+
+/// What is wrong with the request's shape, so the agent can fix the call: the missing or mistyped
+/// field, or for an unknown request name the requests whose names share a word with it (serde's
+/// list of every request is too long to read).
+fn request_shape_problem(error: &serde_json::Error) -> String {
+    let problem = error.to_string();
+    let Some((unknown, expected)) = problem.split_once(", expected one of ") else {
+        return problem;
+    };
+    let words = |name: &str| -> Vec<String> {
+        let mut words = Vec::new();
+        for c in name.chars() {
+            if c.is_uppercase() || words.is_empty() {
+                words.push(String::new());
+            }
+            if let Some(word) = words.last_mut() {
+                word.extend(c.to_lowercase());
+            }
+        }
+        words
+    };
+    let asked = words(unknown.rsplit('`').nth(1).unwrap_or_default());
+    // Most words in common first; on a tie, the one that starts with the same verb.
+    let mut similar: Vec<(usize, bool, &str)> = expected
+        .split(", ")
+        .map(|name| name.trim_matches(|c: char| c == '`' || c == ' '))
+        .filter_map(|name| {
+            let named = words(name);
+            let shared = named
+                .iter()
+                .filter(|word| word.len() > 2 && asked.contains(word))
+                .count();
+            (shared > 0).then(|| (shared, named.first() == asked.first(), name))
+        })
+        .collect();
+    similar.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+    let similar: Vec<&str> = similar
+        .into_iter()
+        .take(12)
+        .map(|(.., name)| name)
+        .collect();
+    if similar.is_empty() {
+        unknown.to_owned()
+    } else {
+        format!(
+            "{unknown}; requests with a similar name: {}",
+            similar.join(", ")
+        )
+    }
 }
 
 /// `kernel` of `chariox_kernel_request`: absent or blank is this kernel; else one name, a list

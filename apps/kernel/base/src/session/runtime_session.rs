@@ -67,10 +67,6 @@ pub struct AgentOutputReadState {
     latest_output_sequence: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     seen_sequences_by_user: BTreeMap<String, u64>,
-    #[serde(skip)]
-    latest_unsequenced_output: u64,
-    #[serde(skip)]
-    seen_unsequenced_by_user: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,10 +213,6 @@ pub struct RuntimeSession {
         with = "crate::durable_state::agent_lifecycle::work_rows"
     )]
     agent_work: Arc<Vec<crate::durable_state::agent_lifecycle::AgentTaskExecution>>,
-    /// Parents in this Room whose running children make them Waiting once their own turn ends,
-    /// computed from `agent_liveness::parents_with_running_child_waits` when the snapshot is built.
-    #[serde(skip)]
-    agents_waiting_on_children: Arc<BTreeSet<String>>,
     /// Protocol 460: live sudo windows projected for every client's status row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sudo_windows: Vec<crate::local::KernelSudoTurn>,
@@ -297,12 +289,6 @@ impl RuntimeSession {
                 .collect(),
         );
     }
-    pub fn agents_waiting_on_children(&self) -> &BTreeSet<String> {
-        &self.agents_waiting_on_children
-    }
-    pub fn set_agents_waiting_on_children(&mut self, waiting: BTreeSet<String>) {
-        self.agents_waiting_on_children = Arc::new(waiting);
-    }
     pub fn set_sudo_windows(&mut self, windows: Vec<crate::local::KernelSudoTurn>) {
         self.sudo_windows = windows;
     }
@@ -367,7 +353,6 @@ impl RuntimeSession {
         };
         if stale(self.order.tasks, theirs.tasks, self.agent_work.is_empty()) {
             self.agent_work = Arc::clone(&published.agent_work);
-            self.agents_waiting_on_children = Arc::clone(&published.agents_waiting_on_children);
             self.order.tasks = theirs.tasks;
         }
         if stale(self.order.wakes, theirs.wakes, self.agent_wakes.is_empty()) {
@@ -420,9 +405,6 @@ impl RuntimeSession {
         self.workflow_schedules = state.workflow_schedules;
         self.workflow_consoles = state.workflow_consoles;
         self.workflow_publication_state.workflow_publications = state.workflow_publications;
-        for publication in &mut self.workflow_publication_state.workflow_publications {
-            publication.clear_stale_running_status_on_restore();
-        }
         self.workflow_publication_state
             .workflow_publication_snapshots = state.workflow_publication_snapshots;
     }
@@ -498,7 +480,6 @@ impl RuntimeSession {
             machine_approval_receipts: Vec::new(),
             metaagent_tasks: Vec::new(),
             agent_work: Arc::default(),
-            agents_waiting_on_children: Arc::default(),
             sudo_windows: Vec::new(),
             agent_wakes: Arc::default(),
             queued_agent_messages: Arc::default(),
@@ -950,21 +931,6 @@ impl RuntimeSession {
         true
     }
 
-    pub fn note_unsequenced_agent_output(&mut self, agent_id: &str) -> bool {
-        let state = Arc::make_mut(&mut self.agent_output_read_state)
-            .entry(agent_id.to_string())
-            .or_default();
-        state.latest_unsequenced_output = state.latest_unsequenced_output.saturating_add(1);
-        true
-    }
-
-    pub fn note_agent_output(&mut self, agent_id: &str, sequence: Option<u64>) -> bool {
-        match sequence {
-            Some(sequence) => self.note_agent_output_sequence(agent_id, sequence),
-            None => self.note_unsequenced_agent_output(agent_id),
-        }
-    }
-
     pub fn acknowledge_agent_output_seen(&mut self, user_id: &str, agent_id: &str) -> bool {
         let Some(state) = Arc::make_mut(&mut self.agent_output_read_state).get_mut(agent_id) else {
             return false;
@@ -973,38 +939,24 @@ impl RuntimeSession {
             .seen_sequences_by_user
             .insert(user_id.to_string(), state.latest_output_sequence)
             .unwrap_or(0);
-        let previous_unsequenced = if state.latest_unsequenced_output > 0 {
-            state
-                .seen_unsequenced_by_user
-                .insert(user_id.to_string(), state.latest_unsequenced_output)
-                .unwrap_or(0)
-        } else {
-            0
-        };
         previous != state.latest_output_sequence
-            || previous_unsequenced != state.latest_unsequenced_output
     }
 
     /// The agent is registered for an event the kernel controls and will be woken by it: a task in a
-    /// wait, a timer or watched source it keeps, a card it asked that waits on an answer, or a
-    /// running child once its own turn has ended (Row 790 / Row 2995).
+    /// wait, a timer or watched source it keeps, or a card it asked that waits on an answer.
     pub fn agent_is_waiting(&self, agent_id: &str) -> bool {
-        (self.active_prompt_for_agent(agent_id).is_none()
-            && self.agents_waiting_on_children.contains(agent_id))
-            || self.agent_work.iter().any(|task| {
-                task.agent_id == agent_id
-                    && task.state == crate::durable_state::agent_lifecycle::ExecutionState::Waiting
-                    && task.wait.is_some()
-            })
-            || self.agent_wakes.iter().any(|wake| {
-                wake.agent_id == agent_id
-                    && matches!(wake.state.as_str(), "scheduled" | "starting" | "running")
-            })
-            || self.active_interactions().iter().any(|interaction| {
-                interaction.is_card()
-                    && (interaction.agent_id() == Some(agent_id)
-                        || interaction.related_agent_id() == Some(agent_id))
-            })
+        self.agent_work.iter().any(|task| {
+            task.agent_id == agent_id
+                && task.state == crate::durable_state::agent_lifecycle::ExecutionState::Waiting
+                && task.wait.is_some()
+        }) || self.agent_wakes.iter().any(|wake| {
+            wake.agent_id == agent_id
+                && matches!(wake.state.as_str(), "scheduled" | "starting" | "running")
+        }) || self.active_interactions().iter().any(|interaction| {
+            interaction.is_card()
+                && (interaction.agent_id() == Some(agent_id)
+                    || interaction.related_agent_id() == Some(agent_id))
+        })
     }
 
     pub fn clear_agent_unread_output(&mut self, agent_id: &str) {
@@ -1024,12 +976,6 @@ impl RuntimeSession {
                 .get(user_id)
                 .copied()
                 .unwrap_or(0)
-            || state.latest_unsequenced_output
-                > state
-                    .seen_unsequenced_by_user
-                    .get(user_id)
-                    .copied()
-                    .unwrap_or(0)
     }
 
     pub fn attachment_ids(&self) -> &BTreeSet<String> {

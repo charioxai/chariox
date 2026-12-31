@@ -345,7 +345,7 @@ export class Mirror2Navigation {
     // The viewer's page area sets the layout size (protocol 560/168 layout_width/height); canonical when unset.
     // A composited frame draws greyscale-antialiased text, as the kernel's Chrome draws the native page: with LCD
     // subpixel text every glyph edge differed from the native preview, so each handover re-rendered the page's text.
-    frame.style.cssText = 'width:var(--mirror-frame-width,calc(var(--px) * 1280));height:var(--mirror-frame-height,calc(var(--px) * 800));border:0;display:block;visibility:hidden;background:white;will-change:transform;position:relative;z-index:var(--z-raised)'
+    frame.style.cssText = 'width:var(--mirror-frame-width,1280px);height:var(--mirror-frame-height,800px);border:0;display:block;visibility:hidden;background:white;will-change:transform;position:relative;z-index:1'
     if (spare) { frame.inert = true; frame.style.display = 'none' }
     const html = `<html><head><meta http-equiv="Content-Security-Policy" content="${mirror2SandboxCsp}"></head><body></body></html>`
     if (mode !== 'no-quirks') {

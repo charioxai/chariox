@@ -23,7 +23,7 @@ export const freeformStylesPart005 = `.hero-panel,
 .grid {display: grid;grid-template-columns: repeat(3, minmax(0, 1fr));gap: calc(var(--px)*14);}
 .panel,
 .metric {padding: calc(var(--px)*18);}
-.metric strong {display: block;margin-bottom: var(--ap-gap-small);font-family: var(--ui-font);font-size: var(--display-md);}
+.metric strong {display: block;margin-bottom: var(--ap-gap-small);font-family: var(--ui-font);font-size: calc(var(--px)*28);}
 .status-pill {display: inline-flex;width: fit-content;align-items: center;border: var(--px) solid color-mix(in srgb, var(--accent) 42%, var(--line));border-radius: var(--agent-pane-radius);padding: var(--tooltip-pad-inline) var(--ap-kind);color: var(--accent);background: color-mix(in srgb, var(--accent) 8%, transparent);}
 .field {display: grid;gap: var(--density-gap);color: var(--muted);font-family: var(--ui-font);font-size: var(--ui-text-small);}
 .field input {min-height: calc(var(--px)*52);border: var(--rule);border-radius: var(--agent-pane-radius);padding: 0 calc(var(--px)*16);color: var(--text);background: var(--panel);outline: none;}
@@ -65,7 +65,7 @@ to {transform: rotate(-9deg) translate3d(var(--ap-kind), calc(var(--px)*-8), 0);
 .top-actions {position: fixed;top: var(--ap-kind);right: auto;left: calc(var(--px)*200);width: calc(var(--px)*106);gap: var(--density-gap);}
 .top-actions .nav-action {display: none;}
 .github-link {display: none;}
-h2 {font-size: var(--display-lg);line-height: 1.05;}
+h2 {font-size: calc(var(--px)*36);line-height: 1.05;}
 .hero-actions,
 .button-row {align-items: stretch;flex-direction: column;}
 .button {width: 100%;}

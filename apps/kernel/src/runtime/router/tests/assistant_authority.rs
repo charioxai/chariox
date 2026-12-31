@@ -1678,7 +1678,7 @@ fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_
                     let (_assistant, assistant_token, sitter_token) =
                         ensure_assistant_and_sitter(&home, &app, &router).await;
 
-                    let (room_id, sitter_id, guest_agent_token) = {
+                    let (room_id, guest_agent_token) = {
                         let mut app = app.lock().await;
                         let room_id = app
                             .sessions()
@@ -1686,14 +1686,6 @@ fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_
                             .into_iter()
                             .find(|session| session.assistant().is_none())
                             .expect("sitter room")
-                            .id()
-                            .to_string();
-                        let sitter_id = app
-                            .agents()
-                            .get_session_agents(&room_id)
-                            .into_iter()
-                            .next()
-                            .expect("sitter agent")
                             .id()
                             .to_string();
                         let (_, invite) = app
@@ -1704,7 +1696,7 @@ fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_
                                 crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
                                 None,
                                 Some(1),
-                                crate::session::CollaborationLevel::Full,
+                                crate::session::CollaborationLevel::Private,
                             )
                             .unwrap();
                         app.sessions_mut()
@@ -1715,8 +1707,6 @@ fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_
                                 1,
                             )
                             .unwrap();
-                        let session = app.sessions().get_session(&room_id).unwrap();
-                        app.update_session_projection(session);
                         let mut guest_agent_req =
                             crate::agent::CreateAgentRequest::new(room_id.clone(), "dev-stub");
                         guest_agent_req.alias = Some("guest-agent".to_string());
@@ -1734,7 +1724,7 @@ fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_
                         .runtime_mcp_auth_token()
                         .unwrap()
                         .to_string();
-                        (room_id, sitter_id, guest_agent_token)
+                        (room_id, guest_agent_token)
                     };
 
                     let bearer_secret = "tok-bearer-secret-998877665544332211";
@@ -1804,61 +1794,14 @@ fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_
                         );
                     }
 
-                    // 2. Ordinary owner Room agent also exports a redacted debug bundle (row 2782)
-                    //    with the exact same redaction and zero added secrets.
-                    let sitter_exported =
-                        kernel_request(&router, &sitter_token, export_json.clone())
-                            .await
-                            .expect("ordinary owner Room agent must be able to export a debug bundle");
-                    let sitter_logs_path = sitter_exported["DebugBundleExported"]["logs_path"]
-                        .as_str()
-                        .expect("sitter logs_path");
-                    let sitter_logs_body = std::fs::read_to_string(sitter_logs_path).unwrap();
-                    assert!(
-                        sitter_logs_body.contains("hello-debug-line"),
-                        "expected session log line in ordinary agent bundle: {sitter_logs_body}"
-                    );
-                    for leaked in [
-                        bearer_secret,
-                        api_key_secret,
-                        room_vault_secret,
-                        browser_vault_secret,
-                    ] {
-                        assert!(
-                            !sitter_logs_body.contains(leaked),
-                            "ordinary agent debug bundle must not contain key/token/Vault value `{leaked}`: {sitter_logs_body}"
-                        );
-                    }
-
-                    // 2b. Guest check in front: once a guest writes in the ordinary owner agent's
-                    //     active turn (admitted by `launch_test_provider` when `room_agent_tools`
-                    //     is enabled), debug bundle export is refused.
-                    router
-                        .runtime_state()
-                        .note_someone_writes(
-                            &room_id,
-                            &sitter_id,
-                            Ok((crate::session::PromptWriter::Guest, None)),
-                        )
-                        .expect("sitter already has an active turn to mark guest-written");
-                    let sitter_session = router
-                        .runtime_state()
-                        .session_snapshot(&room_id)
-                        .await
-                        .unwrap();
-                    assert!(
-                        router
-                            .runtime_state()
-                            .a_guest_wrote_in_the_turn(&sitter_session, &sitter_id),
-                        "sitter turn must be marked guest-written before export attempt"
-                    );
-                    let guest_turn_refused =
+                    // 2. Ordinary Room agent stays refused.
+                    let sitter_refused =
                         kernel_request(&router, &sitter_token, export_json.clone())
                             .await
                             .unwrap_err();
                     assert!(
-                        guest_turn_refused.contains("Only the person"),
-                        "owner agent acting on a guest-written turn must be refused: {guest_turn_refused}"
+                        sitter_refused.contains("Only the person"),
+                        "ordinary Room agent must stay refused: {sitter_refused}"
                     );
 
                     // 3. Guest (invited guest terminal, uninvited guest terminal, and guest Room
@@ -1904,111 +1847,6 @@ fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_
                         ext_err.to_string().contains("Only the person")
                             || ext_err.to_string().contains("not allowed"),
                         "unexpected external-agent refusal: {ext_err}"
-                    );
-                })
-        })
-        .unwrap()
-        .join()
-        .unwrap_or_else(|error| std::panic::resume_unwind(error));
-}
-
-/// An export that waits for another one still scrubs a browser profile that came meanwhile.
-#[test]
-fn waiting_debug_bundle_export_scrubs_a_browser_profile_added_while_it_waited() {
-    crate::test_support::isolated_env_test!();
-    std::thread::Builder::new()
-        .stack_size(32 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    let home = crate::test_support::TestWorktree::new("waiting_debug_bundle");
-                    let log_dir = home.path().join("logs");
-                    std::fs::create_dir_all(&log_dir).unwrap();
-                    std::env::set_var("CHARIOX_LOG_DIR", &log_dir);
-                    let mut config = DaemonConfig::for_tests();
-                    config.user_config_path = home.path().join("config.toml");
-                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
-                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
-                    let created = owner(
-                        &router,
-                        serde_json::json!({"CreateSession": {
-                            "workspace_id": home.path(), "worktree_id": home.path(),
-                        }}),
-                    )
-                    .await
-                    .unwrap();
-                    let created = serde_json::to_value(created).unwrap();
-                    let room_id = created["SessionCreated"]["session"]["id"]
-                        .as_str()
-                        .expect("Room id")
-                        .to_string();
-                    let secret = "plainlatebrowservalue66778899";
-                    std::fs::write(
-                        log_dir.join("daemon-test.ndjson"),
-                        format!(
-                            "{}\n",
-                            serde_json::json!({
-                                "timestamp_ms": 1_700_000_000_000u64,
-                                "session_id": room_id,
-                                "message": format!("late-profile-line typed={secret}"),
-                            })
-                        ),
-                    )
-                    .unwrap();
-
-                    let (running, first_runs) = tokio::sync::oneshot::channel();
-                    let (release, released) = std::sync::mpsc::channel::<()>();
-                    let first = tokio::spawn(crate::runtime::debug_bundle_control::in_export_turn(
-                        move || {
-                            running.send(()).expect("test waits");
-                            Ok(released
-                                .recv_timeout(std::time::Duration::from_secs(20))
-                                .is_ok())
-                        },
-                    ));
-                    first_runs.await.expect("the first export should run");
-
-                    let waiting = owner(
-                        &router,
-                        serde_json::json!({"ExportDebugBundle": {
-                            "session_id": room_id, "bundle_label": "late", "limit": 50,
-                        }}),
-                    );
-                    let meanwhile = async {
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                        let host = &router.runtime_state().owned.kernel_browser_host;
-                        let scope =
-                            crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key(
-                                "late-user",
-                            );
-                        std::fs::create_dir_all(host.root.join(&scope)).unwrap();
-                        router
-                            .runtime_state()
-                            .owned
-                            .kernel_browser_secret_observations
-                            .register(&scope, secret)
-                            .unwrap();
-                        release.send(()).expect("the first export still runs");
-                    };
-                    let (exported, ()) = tokio::join!(waiting, meanwhile);
-                    assert!(first.await.unwrap().unwrap(), "the second export waited");
-
-                    let exported = serde_json::to_value(exported.unwrap()).unwrap();
-                    let logs = std::fs::read_to_string(
-                        exported["DebugBundleExported"]["logs_path"]
-                            .as_str()
-                            .expect("logs_path"),
-                    )
-                    .unwrap();
-                    assert!(logs.contains("late-profile-line"), "{logs}");
-                    assert!(
-                        !logs.contains(secret),
-                        "a value of the new browser profile leaked: {logs}"
                     );
                 })
         })
@@ -2623,111 +2461,6 @@ fn assistant_locks_vault_while_sitter_guest_and_external_stay_refused() {
                             .unwrap()
                             .unlocked,
                         "refused callers must leave the Vault unlocked"
-                    );
-                })
-        })
-        .unwrap()
-        .join()
-        .unwrap_or_else(|error| std::panic::resume_unwind(error));
-}
-
-#[test]
-fn row_2960_assistant_cloud_pairing_link_refusal_and_self_hosted_guidance() {
-    crate::test_support::isolated_env_test!();
-    std::thread::Builder::new()
-        .stack_size(32 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    let expected_refusal = "This machine is in Chariox Cloud and needs no pairing link. Open Chariox in the other browser and sign in with the same account.";
-                    let home = crate::test_support::TestWorktree::new("assistant_row_2960");
-                    std::env::set_var("CHARIOX_HOME", home.path().join("home"));
-                    let mut config = DaemonConfig::for_tests();
-                    config.user_config_path = home.path().join("config.toml");
-                    config.room_agent_tools = true;
-                    config.relay_url = Some("wss://cloud-relay.example.test".into());
-                    config.relay_token = Some("synthetic-cloud-relay-token".into());
-                    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
-                        api_url: "https://cloud.example.test".into(),
-                        email: "owner@example.test".into(),
-                        account_id: "acct-1".into(),
-                        user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
-                        account_slug: "owner".into(),
-                        realm_id: "realm-1".into(),
-                        relay_url: "wss://cloud-relay.example.test".into(),
-                        issuer_id: "issuer-1".into(),
-                        kernel_credential: Some("synthetic-kernel-credential".into()),
-                        ..Default::default()
-                    });
-                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
-                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
-                    let (_assistant, assistant_token, _) =
-                        ensure_assistant_and_sitter(&home, &app, &router).await;
-
-                    for req in [
-                        serde_json::json!({ "CreateTerminalPairingLink": {} }),
-                        serde_json::json!({ "CreateTerminalPairingLink": { "terminal_type": "web" } }),
-                    ] {
-                        let err = kernel_request(&router, &assistant_token, req.clone())
-                            .await
-                            .expect_err("Assistant on Cloud must be refused browser/untyped pairing link");
-                        assert!(
-                            err.contains(expected_refusal),
-                            "unexpected refusal for {req}: {err}"
-                        );
-                    }
-
-                    let terminals = serde_json::to_value(
-                        owner(&router, serde_json::json!({ "ListTerminals": null }))
-                            .await
-                            .unwrap(),
-                    )
-                    .unwrap();
-                    assert_eq!(
-                        terminals["TerminalsListed"]["terminals"]
-                            .as_array()
-                            .unwrap()
-                            .len(),
-                        0,
-                        "refused Cloud pairing links must leave ListTerminals empty"
-                    );
-
-                    let cli_link = kernel_request(
-                        &router,
-                        &assistant_token,
-                        serde_json::json!({
-                            "CreateTerminalPairingLink": {
-                                "terminal_type": "cli",
-                                "alias": "Cloud CLI"
-                            }
-                        }),
-                    )
-                    .await
-                    .expect("Assistant explicit CLI pairing link on Cloud must stay allowed");
-                    assert!(
-                        cli_link.get("TerminalPairingLinkCreated").is_some(),
-                        "{cli_link}"
-                    );
-
-                    let instructions = include_str!(
-                        "../../../../base/src/provider/assistant_runtime_instructions.md"
-                    );
-                    assert!(
-                        instructions.contains("Settings > Machines > Add this machine")
-                            && instructions.contains("Chariox Cloud"),
-                        "assistant instructions must state where to paste a self-hosted pairing link and how Cloud connects another browser"
-                    );
-                    let tool_desc =
-                        crate::runtime::state::tool_dispatch::sudo_tool_spec().description;
-                    assert!(
-                        tool_desc.contains("Settings > Machines > Add this machine")
-                            && tool_desc.contains("Chariox Cloud"),
-                        "chariox_kernel_request description must state where to paste a self-hosted pairing link and how Cloud connects another browser"
                     );
                 })
         })

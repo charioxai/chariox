@@ -18,30 +18,17 @@ use crate::local::UsageLimitStopAction as UsageLimitAction;
 /// starts its provider, before its sender gets the answer that it is still pending.
 const RESUME_SEND_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub fn clock(at_ms: u64, owner_time_zone: Option<&str>) -> String {
-    let Some(time) = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(at_ms as i64) else {
-        return String::new();
-    };
-    if let Some(zone) = owner_time_zone
-        .map(str::trim)
-        .filter(|raw| !raw.is_empty())
-        .and_then(|raw| raw.parse::<chrono_tz::Tz>().ok())
-    {
-        let local = time.with_timezone(&zone);
-        let now = chrono::Utc::now().with_timezone(&zone);
-        let format = if local.date_naive() == now.date_naive() {
-            "%H:%M"
-        } else {
-            "%b %-d %H:%M"
-        };
-        return local.format(format).to_string();
-    }
-    let format = if time.date_naive() == chrono::Utc::now().date_naive() {
-        "%H:%M UTC"
-    } else {
-        "%b %-d %H:%M UTC"
-    };
-    time.format(format).to_string()
+pub fn clock(at_ms: u64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(at_ms as i64)
+        .map(|time| {
+            let format = if time.date_naive() == chrono::Utc::now().date_naive() {
+                "%H:%M UTC"
+            } else {
+                "%b %-d %H:%M UTC"
+            };
+            time.format(format).to_string()
+        })
+        .unwrap_or_default()
 }
 
 /// Why a resume is taken, which decides what the stop may be when the claim is made.
@@ -114,20 +101,11 @@ impl KernelRuntimeOwnedState {
             .filter(|stop| stop.prompt_id == task.prompt_id)?;
         match stop.state {
             UsageLimitStopState::Armed { at_ms } if at_ms <= crate::session::unix_epoch_ms() => {
-                Some("Trying again in a moment".to_string())
+                Some("Usage is back, resumes in a moment".to_string())
             }
             UsageLimitStopState::Armed { at_ms } => {
-                let verb = if stop.resumes_at_ms == Some(at_ms) {
-                    "resumes at"
-                } else {
-                    "tries again at"
-                };
-                Some(format!(
-                    "Waiting for usage, {verb} {}",
-                    clock(at_ms, self.owner_time_zone().as_deref())
-                ))
+                Some(format!("Waiting for usage, resumes at {}", clock(at_ms)))
             }
-            UsageLimitStopState::Resuming { .. } => Some("Trying again".to_string()),
             _ => None,
         }
     }
@@ -298,7 +276,7 @@ impl KernelRuntimeOwnedState {
             },
         )?;
         if let Some(updated) = changed {
-            let notice = event_notice(&event, None, None);
+            let notice = event_notice(&event, None);
             self.notice_usage_limit_stop(&updated, &notice);
             self.close_usage_limit_decision(&updated, stop, notice)?;
             let _ = self.session_snapshot(agent.session_id());
@@ -385,8 +363,7 @@ impl KernelRuntimeState {
         let UsageLimitStopState::Armed { at_ms } = after.state else {
             return None;
         };
-        let owner_tz = self.owned.owner_time_zone();
-        let reset = (after.named_reset == Some(at_ms)).then(|| clock(at_ms, owner_tz.as_deref()));
+        let reset = (after.named_reset == Some(at_ms)).then(|| clock(at_ms));
         Some(failure.notice_resuming(reset.as_deref()))
     }
 
@@ -483,11 +460,7 @@ impl KernelRuntimeState {
         let Some(agent) = changed else {
             return Ok(None);
         };
-        let owner_tz = self.owned.owner_time_zone();
-        let notice = event_notice(event, agent.usage_limit_stop(), owner_tz.as_deref());
-        if agent.usage_limit_stop().is_none() || agent.usage_limit_auto_resuming() {
-            let _ = self.retract_all_failed_turn_notices_for_agent(agent.session_id(), agent.id());
-        }
+        let notice = event_notice(event, agent.usage_limit_stop());
         if let StopEvent::Reset { selected, .. } = event {
             self.owned
                 .close_usage_limit_decision(&agent, selected, notice.clone())?;
@@ -1073,7 +1046,7 @@ impl KernelRuntimeState {
             format!("usage-resume-{}-{}", agent.id(), crate::session::unix_epoch_ms()),
             &attachment,
             agent.id(),
-            "[Chariox usage resume] Trying again after the provider usage limit pause. Continue the work you were doing when it stopped. Do not repeat completed work.",
+            "[Chariox usage resume] The provider usage limit has reset. Continue the work you were doing when it stopped. Do not repeat completed work.",
             crate::session::PromptStatus::Queued,
         );
         if for_a_guest {
@@ -1241,7 +1214,7 @@ pub struct AppliedStop {
 
 /// The stop owns the displayed time. The settled outcome keeps the provider's
 /// reason for history and agents following the turn.
-fn usage_limit_card_reason(stop: &UsageLimitStop, owner_time_zone: Option<&str>) -> String {
+fn usage_limit_card_reason(stop: &UsageLimitStop) -> String {
     let account = &stop.account_label;
     match stop.state {
         UsageLimitStopState::Armed { at_ms } => {
@@ -1250,10 +1223,7 @@ fn usage_limit_card_reason(stop: &UsageLimitStop, owner_time_zone: Option<&str>)
             } else {
                 "Next try at"
             };
-            format!(
-                "Usage is over on {account}. {action} {}.",
-                clock(at_ms, owner_time_zone)
-            )
+            format!("Usage is over on {account}. {action} {}.", clock(at_ms))
         }
         _ => format!("Usage is over on {account}."),
     }
@@ -1262,18 +1232,12 @@ fn usage_limit_card_reason(stop: &UsageLimitStop, owner_time_zone: Option<&str>)
 /// The line the session gets when `event` moved the stop to `stop`; empty for a move that is not news.
 /// Only the first usage-over stop is announced; retries ("still limited"), arming, resets, and
 /// continuations stay silent so the conversation never accumulates a second usage line.
-fn event_notice(
-    event: &StopEvent<'_>,
-    stop: Option<&UsageLimitStop>,
-    owner_time_zone: Option<&str>,
-) -> String {
+fn event_notice(event: &StopEvent<'_>, stop: Option<&UsageLimitStop>) -> String {
     let Some(stop) = stop else {
         return String::new();
     };
     match event {
-        StopEvent::Hit { .. } if stop.refused == 0 => {
-            usage_limit_card_reason(stop, owner_time_zone)
-        }
+        StopEvent::Hit { .. } if stop.refused == 0 => usage_limit_card_reason(stop),
         _ => String::new(),
     }
 }
@@ -1301,8 +1265,8 @@ mod row2950_tests {
         let mut stop = sample_stop(1, at_ms);
         stop.resumes_at_ms = Some(at_ms - 60_000);
         assert_eq!(
-            usage_limit_card_reason(&stop, None),
-            format!("Usage is over on Work. Next try at {}.", clock(at_ms, None))
+            usage_limit_card_reason(&stop),
+            format!("Usage is over on Work. Next try at {}.", clock(at_ms))
         );
     }
 
@@ -1329,11 +1293,10 @@ mod row2950_tests {
                     hit,
                 },
                 Some(&stop),
-                None,
             );
             assert_eq!(
                 notice,
-                format!("Usage is over on Work. {action} {}.", clock(at_ms, None))
+                format!("Usage is over on Work. {action} {}.", clock(at_ms))
             );
         }
     }
@@ -1359,11 +1322,10 @@ mod row2950_tests {
                 hit: limit_hit,
             },
             Some(&hit_stop),
-            None,
         );
         assert_eq!(
             hit,
-            format!("Usage is over on Work. Goes on at {}.", clock(at_ms, None))
+            format!("Usage is over on Work. Goes on at {}.", clock(at_ms))
         );
         assert!(
             !hit.to_ascii_lowercase().contains("kernel"),
@@ -1377,7 +1339,6 @@ mod row2950_tests {
                 hit: limit_hit,
             },
             Some(&again_stop),
-            None,
         );
         assert!(
             again.is_empty(),
@@ -1390,7 +1351,6 @@ mod row2950_tests {
                 at_ms,
             },
             Some(&hit_stop),
-            None,
         );
         assert!(
             armed.is_empty(),
@@ -1404,7 +1364,6 @@ mod row2950_tests {
                 now: at_ms - 30_000,
             },
             Some(&again_stop),
-            None,
         );
         assert!(
             deferred.is_empty(),
@@ -1417,7 +1376,6 @@ mod row2950_tests {
                 now: at_ms,
             },
             Some(&hit_stop),
-            None,
         );
         assert!(
             reset.is_empty(),
@@ -1429,25 +1387,21 @@ mod row2950_tests {
                 account_label: "Work",
             },
             None,
-            None,
         );
         assert!(
             continued.is_empty(),
             "continued must stay hidden (work simply goes on): {continued}"
         );
 
-        let card_armed = usage_limit_card_reason(&hit_stop, None);
+        let card_armed = usage_limit_card_reason(&hit_stop);
         assert!(card_armed.starts_with("Usage is over on Work. Goes on at "));
         assert!(!card_armed.to_ascii_lowercase().contains("kernel"));
 
-        let card_asking = usage_limit_card_reason(
-            &UsageLimitStop {
-                state: UsageLimitStopState::Asking,
-                resumes_at_ms: None,
-                ..hit_stop
-            },
-            None,
-        );
+        let card_asking = usage_limit_card_reason(&UsageLimitStop {
+            state: UsageLimitStopState::Asking,
+            resumes_at_ms: None,
+            ..hit_stop
+        });
         assert_eq!(card_asking, "Usage is over on Work.");
     }
 }

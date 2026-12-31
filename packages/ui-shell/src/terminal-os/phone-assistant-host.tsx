@@ -6,7 +6,7 @@ import { AssistantThread } from "./assistants/assistant-thread.js"
 import PhoneAssistantWindow from "./phone-assistant-window.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 
-const PhoneAssistantHost = memo(function PhoneAssistantHost({ rows, navigator, storage, selectedId, openSequence, parkSequence = 0, focused, roomBrowser, onOpenBrowserTab, onSelect, onClose }: {
+const PhoneAssistantHost = memo(function PhoneAssistantHost({ rows, navigator, storage, selectedId, openSequence, parkSequence = 0, focused, waitingSessions, roomBrowser, onOpenBrowserTab, onSelect, onClose }: {
   readonly rows: readonly PersonAssistantRow[]
   readonly navigator: Navigator
   readonly storage: ClientStorage
@@ -14,6 +14,7 @@ const PhoneAssistantHost = memo(function PhoneAssistantHost({ rows, navigator, s
   readonly focused: boolean
   readonly openSequence: number
   readonly parkSequence?: number
+  readonly waitingSessions?: ReadonlySet<string>
   readonly roomBrowser?: RoomBrowserHost
   readonly onOpenBrowserTab?: (kernelId: KernelId, tabId: string) => void
   readonly onSelect: (id: string) => void
@@ -26,15 +27,17 @@ const PhoneAssistantHost = memo(function PhoneAssistantHost({ rows, navigator, s
   const assistant = useMemo(() => rows.find(row => assistantKey(row) === selectedId), [rows, selectedId])
   const assistants = useMemo(() => rows.map(row => {
     const id = assistantKey(row)
-    // Row 2995: authoritative assistant activity (live thread or kernel AssistantView);
-    // never infer Waiting from session-wide passkey prompts so a helper's approval leaves an idle root Idle.
-    const status = row.unreachable
+    const baseStatus = row.unreachable
       ? "unreachable"
       : id === selectedId && liveStatus?.key === selectedId
         ? liveStatus.status
         : assistantStatusDot(row)
+    const status = baseStatus !== "unreachable" && baseStatus !== "error"
+      && row.session_id && waitingSessions?.has(`${row.kernel_id}\n${row.session_id}`)
+      ? "waiting"
+      : baseStatus
     return { id, name: row.name, machine: row.machine, status }
-  }), [rows, selectedId, liveStatus])
+  }), [rows, selectedId, liveStatus, waitingSessions])
   if (!assistant) return null
   return <PhoneAssistantWindow assistants={assistants} selectedId={selectedId} storage={storage} openSequence={openSequence} parkSequence={parkSequence} onSelect={onSelect} onClose={onClose}>
     {visible => <AssistantThread assistant={assistant} navigator={navigator} compact

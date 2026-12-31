@@ -284,10 +284,7 @@ impl ProviderProcessService {
         session_id: &str,
         run_id: &str,
     ) -> Result<ProviderRunEndedOutcome, DaemonError> {
-        let (outcome, reply) =
-            self.end_run_provider_only(session_id, run_id, crate::provider::RunEnding::Ended)?;
-        self.finish_stop(run_id, reply, std::time::Instant::now());
-        Ok(outcome)
+        self.end_run_provider_only(session_id, run_id, crate::provider::RunEnding::Ended)
     }
 
     fn end_run_provider_only(
@@ -295,13 +292,7 @@ impl ProviderProcessService {
         session_id: &str,
         run_id: &str,
         ending: crate::provider::RunEnding,
-    ) -> Result<
-        (
-            ProviderRunEndedOutcome,
-            Option<std::sync::mpsc::Receiver<()>>,
-        ),
-        DaemonError,
-    > {
+    ) -> Result<ProviderRunEndedOutcome, DaemonError> {
         let run_snapshot = self.get_run(run_id)?;
 
         if run_snapshot.session_id() != session_id {
@@ -313,7 +304,8 @@ impl ProviderProcessService {
 
         if run_snapshot.state() == ProviderRunState::Ended {
             self.clear_runtime(run_id);
-            return Ok((ProviderRunEndedOutcome { run: run_snapshot }, None));
+            super::super::mcp_proxy::shutdown_provider_mcp_proxy_run(run_id);
+            return Ok(ProviderRunEndedOutcome { run: run_snapshot });
         }
 
         let adapter = self.adapter_for(run_snapshot.adapter_key())?;
@@ -323,21 +315,11 @@ impl ProviderProcessService {
         run.mark_ended();
         let run = run.clone();
 
-        let reply = self
-            .run_actor_mailbox
-            .begin_terminate(run_id.to_string(), run.clone(), ending);
-        Ok((ProviderRunEndedOutcome { run }, reply))
-    }
-
-    fn finish_stop(
-        &self,
-        run_id: &str,
-        reply: Option<std::sync::mpsc::Receiver<()>>,
-        started: std::time::Instant,
-    ) {
         self.run_actor_mailbox
-            .finish_terminate(run_id, reply, started);
+            .spawn_terminate(run_id.to_string(), run.clone(), ending);
         super::super::mcp_proxy::shutdown_provider_mcp_proxy_run(run_id);
+
+        Ok(ProviderRunEndedOutcome { run })
     }
 
     pub fn bind_turn_substitute_to_admitted_prompt(
@@ -604,21 +586,13 @@ impl ProviderProcessService {
             .map(|run| run.id().to_string())
             .collect();
 
-        // Tell every worker first. Even a partial failure must finish the
-        // stops already enqueued, with a single acknowledgement budget.
-        let mut pending = Vec::with_capacity(run_ids.len());
-        let result = run_ids.into_iter().try_for_each(|run_id| {
-            let stop = self.end_run_provider_only(session_id, &run_id, ending)?;
-            pending.push(stop);
-            Ok::<_, DaemonError>(())
-        });
-        let started = std::time::Instant::now();
-        let mut terminated_runs = Vec::with_capacity(pending.len());
-        for (outcome, reply) in pending {
-            self.finish_stop(outcome.run().id(), reply, started);
+        let mut terminated_runs = Vec::with_capacity(run_ids.len());
+
+        for run_id in run_ids {
+            let outcome = self.end_run_provider_only(session_id, &run_id, ending)?;
             terminated_runs.push(outcome);
         }
-        result?;
+
         Ok(ProviderSessionRunsTerminatedOutcome {
             runs: terminated_runs,
         })

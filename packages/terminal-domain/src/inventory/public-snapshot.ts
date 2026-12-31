@@ -37,7 +37,6 @@ export interface InventorySessionSource extends SessionSource {
   readonly pinned?: boolean
   readonly alias?: string | null
   readonly project_id?: string | null
-  readonly workspace_id?: string | null
   readonly repository_state?: "ready" | "not-repository" | "unborn" | null
   readonly directory?: string | null
   readonly worktree_label?: string | null
@@ -69,7 +68,6 @@ export interface PublicSnapshot {
   readonly inventory_version: string
   readonly structural_version?: string
   readonly activity_revision?: string
-  readonly generated_at_ms?: number
   readonly projects?: readonly ProjectSource[]
   readonly provider_accounts?: readonly ProviderAccountSource[]
   readonly sessions: readonly InventorySessionSource[]
@@ -79,8 +77,6 @@ export interface PublicSnapshot {
   readonly launch_target?: LaunchTarget | null
   /** Row 1134: the person's assistants on this machine. Their threads' Rooms are never in `sessions`. */
   readonly assistants?: readonly AssistantView[]
-  /** Row 2739: newest time the person cleared their default assistant on this machine. */
-  readonly assistant_default_cleared_at_ms?: number | null
 }
 
 export interface LaunchTarget {
@@ -122,12 +118,8 @@ export function readPublicSnapshotResponse(response: unknown): PublicSnapshotRea
 const pageInventoryVersion = (snapshot: PublicSnapshot) => snapshot.schema_version === publicSnapshotSchemaVersion ? { inventory_version: snapshot.inventory_version } : {}
 
 /** Publish a complete list once. A changing inventory is read again instead of flashing a partial tree. */
-export async function readCompletePublicSnapshot(
-  link: Pick<KernelLink, "send">,
-  options?: { readonly onAttemptStart?: () => void },
-): Promise<PublicSnapshotReading> {
+export async function readCompletePublicSnapshot(link: Pick<KernelLink, "send">): Promise<PublicSnapshotReading> {
   for (let attempt = 0; attempt < 3; attempt++) {
-    options?.onAttemptStart?.()
     const reading = readPublicSnapshotResponse(await link.send(getPublicSnapshotRequest()))
     if (reading.kind !== "snapshot") return reading
     if (!reading.snapshot.sessions_next_cursor) {

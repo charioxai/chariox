@@ -11,7 +11,6 @@ import { SkillsWindow } from "./programs/skills-window.js"
 import { SlicesWindowChunk } from "./lazy-surfaces.js"
 import type { RoomApp } from "./room-apps.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
-import "./press-styles.js"
 
 /** What the machine's sections read: the shell for the Room they act in, and whether Settings is the window in front. */
 export type SettingsPrograms = {

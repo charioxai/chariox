@@ -76,12 +76,6 @@ pub fn leased_turn_still_running(error: &DaemonError) -> bool {
     )
 }
 
-pub struct DrainedProjectionAcknowledgement {
-    pub binding: crate::agent::RemoteAgentBinding,
-    pub sequence: Option<u64>,
-    pub note_stopped_completions: bool,
-}
-
 impl KernelRuntimeState {
     pub async fn update_relay_leased_prompt_admission_receipt(
         &self,
@@ -1300,7 +1294,6 @@ impl KernelRuntimeState {
         let target_home_prompt_id = target_home_prompt_id.to_string();
         let prompt = prompt.to_string();
         let hidden_system_context = hidden_system_context.to_string();
-        let mut authorized = false;
         loop {
             let provider_run_id = self
                 .with_app_side_effect(|app| {
@@ -1311,14 +1304,10 @@ impl KernelRuntimeState {
                     session_id: format!("leased-agent:{leased_agent_id}"),
                 })?;
             let _permit = self.provider_runtime_lanes.acquire(&provider_run_id).await;
-            if !authorized {
-                self.with_app_side_effect(|app| {
-                    RemoteLeaseRuntime::new(app)
-                        .consume_leased_agent_authorization(&leased_agent_id)
-                })
-                .await?;
-                authorized = true;
-            }
+            self.with_app_side_effect(|app| {
+                RemoteLeaseRuntime::new(app).consume_leased_agent_authorization(&leased_agent_id)
+            })
+            .await?;
             let prepared_result = self
                 .with_app_side_effect(|app| {
                     RemoteLeaseRuntime::new(app).prepare_leased_prompt_steer(
@@ -1720,7 +1709,7 @@ impl KernelRuntimeState {
         authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
         event: crate::transport::relay_peer::RelayPeerEvent,
     ) -> Result<(), DaemonError> {
-        self.apply_remote_runtime_projection(authority, event, None, None)
+        self.apply_remote_runtime_projection(authority, event, None)
             .await
             .map(drop)
     }
@@ -1733,16 +1722,10 @@ impl KernelRuntimeState {
         &self,
         authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
         event: crate::transport::relay_peer::RelayPeerEvent,
-        acknowledgement: DrainedProjectionAcknowledgement,
     ) -> Result<bool, DaemonError> {
         let stopping = std::sync::Arc::clone(&self.owned.kernel_stopping);
-        self.apply_remote_runtime_projection(
-            authority,
-            event,
-            Some(stopping),
-            Some(acknowledgement),
-        )
-        .await
+        self.apply_remote_runtime_projection(authority, event, Some(stopping))
+            .await
     }
 
     pub async fn apply_remote_runtime_projection(
@@ -1750,7 +1733,6 @@ impl KernelRuntimeState {
         authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
         event: crate::transport::relay_peer::RelayPeerEvent,
         kernel_stopping: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-        acknowledgement: Option<DrainedProjectionAcknowledgement>,
     ) -> Result<bool, DaemonError> {
         let crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
             home_session_id,
@@ -1783,15 +1765,9 @@ impl KernelRuntimeState {
         });
         let session_id = home_session_id.clone();
         let agent_id = home_agent_id.clone();
-        let completed_for_stopped_runs: Vec<String> = completions
-            .iter()
-            .filter(|c| !c.is_notification_end())
-            .filter_map(|completion| completion.home_prompt_id.clone())
-            .collect();
         let worked = output_chunks
             .iter()
             .any(|chunk| crate::app::is_work_of_a_turn(&chunk.kind, &chunk.bytes));
-        let projection_sequence = acknowledgement.as_ref().and_then(|ack| ack.sequence);
         let outcome = self
             .with_app_side_effect_blocking(move |app| {
                 // Read under the app lock the stop's cleanup takes, so the turns are still there.
@@ -1800,72 +1776,15 @@ impl KernelRuntimeState {
                 {
                     return Ok(None);
                 }
-                let outcome = RemoteLeaseRuntime::new(app)
-                    .project_remote_runtime_projection_with_sequence(
-                        authority,
-                        event,
-                        projection_sequence,
-                    )?;
-                // Hold any workflow remote dispatches promoted by this projection until the
-                // projection acknowledgement is persisted.
-                let deferred_workflow_dispatches =
-                    app.take_deferred_workflow_remote_prompt_dispatches();
-                Ok(Some((outcome, deferred_workflow_dispatches)))
+                RemoteLeaseRuntime::new(app)
+                    .project_remote_runtime_projection(authority, event)
+                    .map(Some)
             })
             .await?;
-        let Some((outcome, deferred_workflow_dispatches)) = outcome else {
+        let Some(outcome) = outcome else {
             return Ok(false);
         };
-        if let Some(ack) = acknowledgement {
-            let receipt = super::remote_prompt_ending_runtime::ProjectionReceipt {
-                binding: ack.binding,
-                sequence: ack.sequence,
-                worker_run: worker_provider_run_id.clone(),
-                stopped_prompt_ids: if ack.note_stopped_completions {
-                    completed_for_stopped_runs
-                } else {
-                    Vec::new()
-                },
-                accepted: outcome.accepted,
-            };
-            if let Err(error) = self.save_projection_receipt(&session_id, &agent_id, &receipt) {
-                if outcome.completions.is_empty() {
-                    self.retry_stopped_projection(&session_id, &agent_id, receipt);
-                } else {
-                    let mut completions = outcome.completions.into_iter().peekable();
-                    let mut remote_dispatches: Vec<_> = outcome
-                        .remote_dispatches
-                        .into_iter()
-                        .map(|intent| intent.dispatch)
-                        .collect();
-                    let mut workflow_remote_dispatches = deferred_workflow_dispatches;
-                    while let Some(completion) = completions.next() {
-                        if completions.peek().is_none() {
-                            self.retry_remote_prompt_settlement_after_projection_ack_failure(
-                                &session_id,
-                                Some(completion.completed.id()),
-                                super::remote_prompt_ending_runtime::DeferredProjectionRetry {
-                                    agent_id: agent_id.clone(),
-                                    receipt: receipt.clone(),
-                                    remote_dispatches: std::mem::take(&mut remote_dispatches),
-                                    workflow_remote_dispatches: std::mem::take(
-                                        &mut workflow_remote_dispatches,
-                                    ),
-                                },
-                            );
-                        } else {
-                            self.retry_remote_prompt_settlement(
-                                &session_id,
-                                completion.completed.id(),
-                            );
-                        }
-                    }
-                }
-                return Err(error);
-            }
-        }
         if !outcome.accepted {
-            self.spawn_deferred_workflow_remote_prompt_dispatches(deferred_workflow_dispatches);
             return Ok(true);
         }
         if let Some(leased_agent_id) = self
@@ -1913,7 +1832,6 @@ impl KernelRuntimeState {
         if let Some(harvest) = outcome.completion_harvest {
             self.harvest_remote_completion_observations(harvest).await;
         }
-        self.spawn_deferred_workflow_remote_prompt_dispatches(deferred_workflow_dispatches);
         for intent in outcome.remote_dispatches {
             self.spawn_remote_prompt_dispatch(intent.dispatch);
         }
@@ -1926,22 +1844,9 @@ impl KernelRuntimeState {
             .get_agent(&agent_id)
             .ok()
             .and_then(|agent| agent.remote_execution().map(|r| r.leased_agent_id.clone()));
-        let is_ephemeral = self.owned.session_store.is_ephemeral_session(&session_id);
         for completion in outcome.completions {
             self.inject_metaagent_turn_completion_event(&session_id, &agent_id, &completion)?;
-            if !is_ephemeral {
-                if let Err(error) = self
-                    .resume_remote_prompt_settlement(&session_id, completion.completed.id())
-                    .await
-                {
-                    self.retry_remote_prompt_settlement(&session_id, completion.completed.id());
-                    crate::logging::warn_with_fields(
-                        "daemon.agent_lifecycle",
-                        "MP-08/MP-09/MP-10/MP-11 A10: leased task settlement retained for retry",
-                        serde_json::json!({"error": crate::secret_redaction::redact_secrets(&error.to_string())}),
-                    );
-                }
-            } else if let Some(leased_agent_id) = leased_agent_id.as_deref() {
+            if let Some(leased_agent_id) = leased_agent_id.as_deref() {
                 if let Err(error) = self
                     .settle_leased_agent_task(
                         &session_id,

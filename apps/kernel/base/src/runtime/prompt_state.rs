@@ -903,23 +903,12 @@ impl PromptStateOwner {
         session: &RuntimeSession,
         agent_id: &str,
     ) -> Option<PromptQueueItem> {
-        self.active_prompt_if_tracked(session.id(), agent_id)
-            .flatten()
-    }
-
-    /// Returns `Some(active_prompt)` when `prompt_state_owner` already tracks `(session_id,
-    /// agent_id)`, or `None` when state has not been initialized for that agent yet.
-    pub fn active_prompt_if_tracked(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-    ) -> Option<Option<PromptQueueItem>> {
-        let key = PromptStateKey::new(session_id, agent_id);
+        let key = PromptStateKey::new(session.id(), agent_id);
         crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .states
             .get(&key)
-            .map(|state| state.active_prompt.clone())
+            .and_then(|state| state.active_prompt.clone())
     }
 
     /// The agent's active prompt and the first one queued behind it, read without creating state.
@@ -1056,162 +1045,6 @@ impl PromptStateOwner {
         allow_queue: bool,
     ) -> Result<PromptSubmissionOutcome, DaemonError> {
         self.submit_prepared_prompt_inner(session, prompt, force_queue, allow_queue, false)
-    }
-
-    /// Submits `prompt` only once `commit` made the resulting `(active, queued)` state durable,
-    /// while admission and cancellation cannot replace it: a failed commit leaves in-memory prompt
-    /// state untouched (store first, memory second). Returns `(outcome, replayed)`.
-    /// The callback must not reenter this owner.
-    pub fn submit_prepared_prompt_with_commit(
-        &self,
-        session: &RuntimeSession,
-        mut prompt: PromptQueueItem,
-        force_queue: bool,
-        allow_queue: bool,
-        commit: impl FnOnce(
-            Option<&PromptQueueItem>,
-            &VecDeque<PromptQueueItem>,
-            Option<&crate::durable_prompt_state::EndedTurnSettlement>,
-            &PromptSubmissionOutcome,
-        ) -> Result<(), DaemonError>,
-    ) -> Result<(PromptSubmissionOutcome, bool), DaemonError> {
-        let agent_id = prompt.target_agent_id().to_string();
-        let mut owner =
-            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if owner.fenced_for_deletion.contains(&agent_id) {
-            return Err(agent_being_deleted_error("submit prompt", &agent_id));
-        }
-        if session
-            .agents()
-            .iter()
-            .any(|agent| agent.id() == agent_id && agent.archived())
-        {
-            return Err(DaemonError::LocalTransport {
-                operation: "submit prompt",
-                message: "Unarchive this agent before sending it work.".into(),
-            });
-        }
-        if let (Some(operation_id), Some(fingerprint)) = (
-            prompt.durable_operation_id(),
-            prompt.durable_operation_fingerprint(),
-        ) {
-            if let Some(outcome) = owner.submission_for_durable_operation(
-                session.id(),
-                operation_id,
-                fingerprint,
-                &prompt,
-            )? {
-                return Ok((outcome, true));
-            }
-        }
-        let backlog_parked = backlog_parked(session, &agent_id);
-        let state = owner.ensure_agent_state(session, &agent_id);
-        if let Some(reason) = state
-            .queued_prompts
-            .iter()
-            .find_map(PromptQueueItem::launch_wait)
-            .filter(|_| !backlog_parked)
-        {
-            prompt.set_launch_wait(Some(reason.to_owned()));
-        }
-        let starts = self.admission_starts(&mut owner, session, &prompt, force_queue);
-        let (next_active, next_queued, outcome, has_launch_wait) = if starts {
-            let state = owner.ensure_agent_state(session, &agent_id);
-            prompt.set_durable_initially_queued(false);
-            prompt.set_durable_delivery(
-                crate::session::DurablePromptDeliveryPhase::Accepted,
-                None,
-                None,
-            );
-            prompt.set_status(PromptStatus::Running);
-            let next_queued = state.queued_prompts.clone();
-            let outcome = PromptSubmissionOutcome::Started {
-                prompt: prompt.clone(),
-            };
-            (Some(prompt), next_queued, outcome, false)
-        } else {
-            if !allow_queue {
-                return Err(DaemonError::LocalTransport {
-                    operation: "send agent message",
-                    message: TARGET_BUSY_MESSAGE.to_string(),
-                });
-            }
-            let keeps_id = prompt.durable_operation_id().is_some() || prompt.is_visitor_request();
-            let pending_prompt_id = if keeps_id {
-                prompt.id().to_string()
-            } else {
-                owner.next_pending_prompt_id()
-            };
-            let state = owner.ensure_agent_state(session, &agent_id);
-            if state.queued_prompts.len() >= PROMPT_QUEUE_LIMIT && !continues_catalog_task(&prompt)
-            {
-                crate::logging::warn_with_fields(
-                    "daemon.prompt_queue",
-                    "agent prompt queue overloaded",
-                    serde_json::json!({
-                        "session_id": session.id(),
-                        "agent_id": agent_id,
-                        "prompt_id": prompt.id(),
-                        "queued_prompts": state.queued_prompts.len(),
-                        "queue_limit": PROMPT_QUEUE_LIMIT,
-                    }),
-                );
-                return Err(DaemonError::LocalTransport {
-                    operation: "queue prompt",
-                    message: format!(
-                        "agent prompt queue overloaded: queued prompt limit {PROMPT_QUEUE_LIMIT} reached"
-                    ),
-                });
-            }
-            prompt.set_durable_initially_queued(true);
-            prompt.set_durable_delivery(
-                crate::session::DurablePromptDeliveryPhase::Accepted,
-                None,
-                None,
-            );
-            prompt = prompt.into_pending_queue_item(pending_prompt_id);
-            let has_launch_wait = prompt.launch_wait().is_some();
-            let mut next_queued = state.queued_prompts.clone();
-            if has_launch_wait && prompt.comes_from_person() {
-                let after_submitted_steer = next_queued
-                    .iter()
-                    .rposition(PromptQueueItem::remote_steer_reserved)
-                    .map_or(0, |index| index + 1);
-                next_queued.push_back(prompt.clone());
-                next_queued.make_contiguous()[after_submitted_steer..]
-                    .sort_by_key(|queued| !queued.comes_from_person());
-            } else if prompt.workflow_run_id().is_some() {
-                next_queued.push_back(prompt.clone());
-            } else {
-                let insert_at = next_queued
-                    .iter()
-                    .position(|queued| queued.workflow_run_id().is_some())
-                    .unwrap_or(next_queued.len());
-                next_queued.insert(insert_at, prompt.clone());
-            }
-            let next_active = state.active_prompt.clone();
-            let outcome = PromptSubmissionOutcome::Queued { prompt };
-            (next_active, next_queued, outcome, has_launch_wait)
-        };
-        let ended_turn = self.held_ended_turn(session.id(), &agent_id);
-        commit(
-            next_active.as_ref(),
-            &next_queued,
-            ended_turn.as_ref(),
-            &outcome,
-        )?;
-        if has_launch_wait {
-            self.mark_provider_launch_waiters();
-        }
-        let state = owner.ensure_agent_state(session, &agent_id);
-        if starts {
-            state.set_active_prompt(next_active);
-            state.bind_sudo_work();
-        } else {
-            state.queued_prompts = next_queued;
-        }
-        Ok((outcome, false))
     }
 
     /// The prompt whose start was stopped becomes the turn that Stop ends (row 1527). No provider
@@ -1483,39 +1316,6 @@ impl PromptStateOwner {
         Ok(Some(queued.clone()))
     }
 
-    /// Appends a steer onto a queued front prompt that has not yet been activated for provider
-    /// dispatch, running `before_update` under the queue lock so receipt persistence and queue
-    /// mutation cannot race with queue promotion.
-    #[allow(clippy::too_many_arguments)]
-    pub fn append_steer_to_queued_prompt_with(
-        &self,
-        session: &RuntimeSession,
-        agent_id: &str,
-        prompt_id: &str,
-        prompt: &str,
-        hidden_system_context: &str,
-        attachments: Vec<crate::session::PromptAttachment>,
-        before_update: impl FnOnce() -> Result<(), DaemonError>,
-    ) -> Result<Option<PromptQueueItem>, DaemonError> {
-        let mut owner =
-            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
-                .expect("prompt state owner lock should not be poisoned");
-        let state = owner.ensure_agent_state(session, agent_id);
-        if state.active_prompt.is_some() {
-            return Ok(None);
-        }
-        let Some(queued) = state
-            .queued_prompts
-            .front_mut()
-            .filter(|queued| queued.id() == prompt_id && !queued.remote_steer_reserved())
-        else {
-            return Ok(None);
-        };
-        before_update()?;
-        queued.append_steer(prompt, hidden_system_context, attachments);
-        Ok(Some(queued.clone()))
-    }
-
     pub fn complete_active_prompt_if_matches(
         &self,
         session: &RuntimeSession,
@@ -1561,13 +1361,7 @@ impl PromptStateOwner {
         let mut completed = state
             .take_active_prompt()
             .expect("the active prompt was checked above under this lock");
-        // A Stop that marked the turn Cancelling before commit wins over normal completion.
-        let status = if completed.status() == PromptStatus::Cancelling {
-            PromptStatus::Cancelled
-        } else {
-            PromptStatus::Completed
-        };
-        completed.set_status(status);
+        completed.set_status(PromptStatus::Completed);
         drop(owner);
         self.notify_prompt_cleared();
         Ok(Some(completed))

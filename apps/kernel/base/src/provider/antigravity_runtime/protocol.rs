@@ -1,5 +1,4 @@
-use std::path::Path;
-
+use base64::Engine as _;
 use serde_json::{json, Value};
 
 use crate::error::DaemonError;
@@ -82,7 +81,6 @@ pub fn build_prompt_blocks(
     visible_prompt: &str,
     inline_hidden_context: Option<&str>,
     attachments: &[PromptAttachment],
-    attachment_root: Option<&Path>,
 ) -> Vec<Value> {
     let mut blocks = Vec::new();
     let mut text = String::new();
@@ -99,9 +97,8 @@ pub fn build_prompt_blocks(
         blocks.push(json!({ "type": "text", "text": text }));
     }
 
-    let mut budget = crate::provider::prompt_attachments::InlineTextBudget::new(attachment_root);
     for attachment in attachments {
-        blocks.extend(attachment_blocks(attachment, &mut budget));
+        blocks.extend(attachment_blocks(attachment));
     }
 
     if blocks.is_empty() {
@@ -110,35 +107,69 @@ pub fn build_prompt_blocks(
     blocks
 }
 
-fn attachment_blocks(
-    attachment: &PromptAttachment,
-    budget: &mut crate::provider::prompt_attachments::InlineTextBudget<'_>,
-) -> Vec<Value> {
+fn attachment_blocks(attachment: &PromptAttachment) -> Vec<Value> {
+    let label = attachment
+        .filename()
+        .map(str::to_string)
+        .unwrap_or_else(|| attachment.url().to_string());
     let mime = attachment.mime();
     if let Some(data) = attachment.contents_base64() {
-        if crate::provider::prompt_attachments::is_picture_attachment(attachment) {
+        if mime.starts_with("image/") {
             return vec![json!({
                 "type": "image",
                 "mimeType": mime,
                 "data": data,
             })];
         }
-        if crate::provider::prompt_attachments::is_audio_attachment(attachment) {
+        if mime.starts_with("audio/") {
             return vec![json!({
                 "type": "audio",
                 "mimeType": mime,
                 "data": data,
             })];
         }
+        if attachment_is_textual(mime) {
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
+                if let Ok(text) = String::from_utf8(bytes) {
+                    return vec![json!({
+                        "type": "resource",
+                        "resource": {
+                            "uri": attachment.url(),
+                            "mimeType": mime,
+                            "text": text,
+                        }
+                    })];
+                }
+            }
+        }
     }
-    let inline_text = budget.take_text(attachment);
+    if mime == "application/pdf" {
+        return vec![json!({
+            "type": "resource_link",
+            "uri": attachment.url(),
+            "name": label,
+            "mimeType": mime,
+        })];
+    }
     vec![json!({
         "type": "text",
-        "text": crate::provider::prompt_attachments::format_file_attachment_with_inline_text(
-            attachment,
-            inline_text.as_deref(),
-        ),
+        "text": format!("Attachment: {label} ({mime}) at {}", attachment.url()),
     })]
+}
+
+fn attachment_is_textual(mime: &str) -> bool {
+    mime.starts_with("text/")
+        || matches!(
+            mime,
+            "application/json"
+                | "application/javascript"
+                | "application/typescript"
+                | "application/xml"
+                | "application/yaml"
+                | "application/x-yaml"
+        )
+        || mime.ends_with("+json")
+        || mime.ends_with("+xml")
 }
 
 pub fn supports_system_prompt_append(init_result: &Value) -> bool {

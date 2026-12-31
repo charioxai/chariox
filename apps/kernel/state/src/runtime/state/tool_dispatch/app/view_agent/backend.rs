@@ -108,7 +108,7 @@ impl KernelRuntimeState {
         )>,
         ViewError,
     > {
-        if !self.agent_can_use_app(agent, installation) {
+        if !agent.has_extension_grant(ExtensionKind::App, installation) {
             return Ok(None);
         }
         let store = self.owned.durable_state_store.clone();
@@ -127,30 +127,13 @@ impl KernelRuntimeState {
             }
             _ => return Ok(None),
         };
-        // An eligible local assistant without an explicit App grant acts with the person's
-        // installed Apps (row 3147), but retains a live guard so waiting view calls (`changes`,
-        // `batch`, etc.) cancel immediately if a phone call or collaborator share begins.
-        let explicit_grant = agent.has_extension_grant(ExtensionKind::App, installation);
-        let mut authority = AppViewAuthority::new(
+        let authority = AppViewAuthority::new(
             self.owned.agent_store.clone(),
-            explicit_grant.then_some(agent),
+            Some(agent),
             installation,
             None,
             Some(self.app_binding_epoch(agent.id(), installation)),
         );
-        if !explicit_grant {
-            let state = self.clone();
-            let agent_id = agent.id().to_owned();
-            authority = authority.with_live_guard(move || {
-                state
-                    .owned
-                    .agent_store
-                    .get_agent(&agent_id)
-                    .is_ok_and(|current| {
-                        !current.archived() && state.assistant_uses_person_apps(&current)
-                    })
-            });
-        }
         authority.check()?;
         let changes = catalog
             .app_catalog()

@@ -6,10 +6,7 @@
 //! only delays the delete.
 use super::follow::offline::{link_stopped, relay_error, restarted};
 use super::*;
-use crate::local::{
-    DeleteSessionRequest, DestroyAgentRequest, EndSessionRequest, LocalDaemonRequest,
-    RestoreSessionRequest,
-};
+use crate::local::{DestroyAgentRequest, EndSessionRequest, LocalDaemonRequest};
 use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
 use crate::transport::relay_peer::{
     PeerAgentRefusal, RelayPeerResponse, PEER_AGENT_PROTOCOL_VERSION,
@@ -268,8 +265,7 @@ fn link_losing_the_answer(kernel: &Kernel, code: &'static str) {
 }
 
 #[test]
-fn a_peer_survives_room_close_and_ends_when_active_creator_room_is_deleted_even_after_lost_spawn_answer(
-) {
+fn a_peer_ends_when_the_room_of_its_creator_ends_and_a_lost_spawn_answer_leaves_it_deletable() {
     run_peer_test("created-peer-room-end", || async {
         let (a, b) = two_kernels(
             "created-peer-room-end",
@@ -288,34 +284,10 @@ fn a_peer_survives_room_close_and_ends_when_active_creator_room_is_deleted_even_
         assert!(lost.contains("uncertain"), "{lost}");
         assert!(aliases(&b, &b.room).await.contains(&"reviewer".to_string()));
 
-        // Closing/archiving the creator's Room keeps the remote peer alive and keeps its link dormant.
         dispatch_as_owner(
             &a.router,
             LocalDaemonRequest::EndSession(EndSessionRequest {
                 session_id: a.room.clone(),
-            }),
-        )
-        .await;
-        finish_deletes(&a.router).await;
-        assert!(
-            aliases(&b, &b.room).await.contains(&"reviewer".to_string()),
-            "closing/archiving the creator Room must not delete the peer in another Room"
-        );
-        assert_eq!(links(&a).await, 1, "dormant link stays while archived");
-
-        // Bringing the creator Room back and deleting it while active takes the peer along.
-        dispatch_as_owner(
-            &a.router,
-            LocalDaemonRequest::RestoreSession(RestoreSessionRequest {
-                session_id: a.room.clone(),
-            }),
-        )
-        .await;
-        dispatch_as_owner(
-            &a.router,
-            LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
-                session_ref: a.room.clone(),
-                workspace_id: None,
             }),
         )
         .await;
@@ -323,53 +295,7 @@ fn a_peer_survives_room_close_and_ends_when_active_creator_room_is_deleted_even_
 
         assert!(
             gone_from(&b, &b.room, "reviewer").await,
-            "the peer ends when its active creator Room is deleted, though the creator never learned its id"
-        );
-        unlink(&[&a, &b]);
-    });
-}
-
-#[test]
-fn deleting_an_already_archived_creator_room_keeps_remote_peer_alive_and_releases_link() {
-    run_peer_test("created-peer-delete-archived-room", || async {
-        let (a, b) = two_kernels(
-            "created-peer-delete-archived-room",
-            AgentPermissionLevel::Required,
-            AgentPermissionLevel::Yolo,
-        );
-        a.command(format!(
-            "agent spawn reviewer --room {} --kernel {} --no-follow",
-            b.room, b.name
-        ))
-        .await
-        .expect("a peer spawns on the other kernel");
-        assert!(aliases(&b, &b.room).await.contains(&"reviewer".to_string()));
-
-        dispatch_as_owner(
-            &a.router,
-            LocalDaemonRequest::EndSession(EndSessionRequest {
-                session_id: a.room.clone(),
-            }),
-        )
-        .await;
-        dispatch_as_owner(
-            &a.router,
-            LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
-                session_ref: a.room.clone(),
-                workspace_id: None,
-            }),
-        )
-        .await;
-        finish_deletes(&a.router).await;
-
-        assert!(
-            aliases(&b, &b.room).await.contains(&"reviewer".to_string()),
-            "deleting an already closed/archived Room must not delete the remote peer"
-        );
-        assert_eq!(
-            links(&a).await,
-            0,
-            "the link is released when the archived Room is deleted"
+            "the peer ends with the room of its creator, though the creator never learned its id"
         );
         unlink(&[&a, &b]);
     });

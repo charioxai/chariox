@@ -10,7 +10,7 @@ import type { KernelId, Navigator, RoomSession } from "@chariox/terminal-domain"
 import type { RuntimeWorkflowNodeSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { phoneServiceStyles } from "../phone-service-styles.js"
 import { NodeSettings } from "./node-settings.js"
-import type { WorkflowSession } from "../data/workflow-session.js"
+import type { WorkflowSession } from "./workflow-session.js"
 import { workflowWorkbenchStyles } from "./workflow-workbench-styles.js"
 
 const store = <T,>(value: T) => ({ get: () => value, subscribe: () => () => {} })

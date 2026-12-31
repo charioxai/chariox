@@ -11,7 +11,7 @@ import { ActionNoticeProvider } from "../data/data-context.js"
 import { id, mount } from "../shell-test-support.js"
 import { sendWorkflowCommand } from "./workflow-commands.js"
 import { workflowInspectorTitle } from "./workflow-inspector-title.js"
-import type { WorkflowSession } from "../data/workflow-session.js"
+import type { WorkflowSession } from "./workflow-session.js"
 import { workflowViewports } from "./workflow-viewports.js"
 import WorkflowWorkbench from "./workflow-workbench.js"
 

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // first-screen subset of the shared token palette and type scale.
-import { layerDeclarations, neutralPagePalette, structureDeclarations, tokenByName } from "@chariox/terminal-os-model"
+import { layerDeclarations, structureDeclarations, tokenByName } from "@chariox/terminal-os-model"
 
 const firstScreenTokenNames = [
   "ui-text",
@@ -23,7 +23,7 @@ const firstScreenRegistryDefaults = firstScreenTokenNames
 const compactDecls = (s: string) => s.replaceAll(": ", ":").replaceAll("; ", ";")
 
 export const firstScreenTokens = `
-:root{${firstScreenRegistryDefaults}${compactDecls(layerDeclarations())}${compactDecls(structureDeclarations())}--page:${neutralPagePalette.dark.page};--text:${neutralPagePalette.dark.text};--muted:${neutralPagePalette.dark.muted};--line:${neutralPagePalette.dark.line};--background:var(--page);}
-:root[data-theme="light"]{--page:${neutralPagePalette.light.page};--text:${neutralPagePalette.light.text};--muted:${neutralPagePalette.light.muted};--line:${neutralPagePalette.light.line}}
-:root[data-route-shell="terminal"]{--page:var(--skin-page,${tokenByName("desktop")!.default});--text:var(--skin-ink,${tokenByName("ink")!.default});--muted:var(--skin-muted,${tokenByName("muted")!.default});--line:var(--skin-line,${tokenByName("line")!.default});color-scheme:var(--skin-scheme,light)}
+:root{${firstScreenRegistryDefaults}${compactDecls(layerDeclarations())}${compactDecls(structureDeclarations())}--page:#080808;--text:#f2f2f2;--muted:#a6a6a6;--line:#292929;--background:var(--page);--font-body:"Helvetica Neue",system-ui,sans-serif;}
+:root[data-theme="light"]{--page:#f7f7f7;--text:#111111;--muted:#5f5f5f;--line:#dedede}
+:root[data-route-shell="terminal"]{--page:var(--skin-page,#ffffeb);--text:var(--skin-ink,#25211f);--muted:var(--skin-muted,#685f58);--line:var(--skin-line,#ccc5bc);color-scheme:var(--skin-scheme,light)}
 `

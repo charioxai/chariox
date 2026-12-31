@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import { readRoomSnapshot } from "./room-state.js"
 import { parseSessionHistoryOutlineResponse } from "./history.js"
 import { turnOutcomeExplanation } from "./turn-outcome.js"
@@ -12,7 +11,7 @@ for (const kind of kinds) test(`MP-08 EA2-80 state and history retain ${kind}`, 
   const success = kind === "completed" || kind === "cancelled"
   const outcome = { kind, retryable: !success, reason: success ? "" : "The provider stopped\nTry later" }
   const expected = { ...outcome, kind: kind === "future_failure" ? "unknown" : kind }
-  const state = readRoomSnapshot(recordedSessionStateReply({ session: { id: "r", agents: [{ id: "a" }] }, agent_activity: { a: { status: success ? "idle" : "error", last_completed_turn: { turn_id: "t", outcome } } } }), "r")
+  const state = readRoomSnapshot({ SessionState: { session: { id: "r", agents: [{ id: "a" }] }, agent_activity: { a: { status: success ? "idle" : "error", last_completed_turn: { turn_id: "t", outcome } } } } }, "r")
   assert.deepEqual((state.agents[0] as unknown as { outcome: unknown }).outcome, expected)
   assert.equal(state.agents[0]!.status, success ? "idle" : "error")
   const history = parseSessionHistoryOutlineResponse({ SessionHistoryOutline: { agents: [{ agent_id: "a", turns: [{ turn_id: "t", started_at_ms: 1, lifecycle: success ? kind : "failed", outcome }] }] } })
@@ -20,7 +19,7 @@ for (const kind of kinds) test(`MP-08 EA2-80 state and history retain ${kind}`, 
 })
 
 test("MP-08 EA2-80 a prior failed outcome does not mark a new turn as failed", () => {
-  const state = readRoomSnapshot(recordedSessionStateReply({ session: { id: "r", agents: [{ id: "a" }] }, agent_activity: { a: { status: "working", busy: true, last_completed_turn: { outcome: { kind: "network", reason: "Lost connection", retryable: true } } } } }), "r")
+  const state = readRoomSnapshot({ SessionState: { session: { id: "r", agents: [{ id: "a" }] }, agent_activity: { a: { status: "working", busy: true, last_completed_turn: { outcome: { kind: "network", reason: "Lost connection", retryable: true } } } } } }, "r")
   assert.equal(state.agents[0]!.status, "working")
 })
 
@@ -30,7 +29,7 @@ for (const outcome of [{ kind: 9, retryable: true, reason: "bad" }, { kind: "net
 
 test("MP-08 EA2-80 completed and cancelled are not error states", () => {
   for (const kind of ["completed", "cancelled"]) {
-    const state = readRoomSnapshot(recordedSessionStateReply({ session: { id: "r", agents: [{ id: "a" }] }, agent_activity: { a: { status: "error", last_completed_turn: { outcome: { kind, reason: "", retryable: false } } } } }), "r")
+    const state = readRoomSnapshot({ SessionState: { session: { id: "r", agents: [{ id: "a" }] }, agent_activity: { a: { status: "error", last_completed_turn: { outcome: { kind, reason: "", retryable: false } } } } } }, "r")
     assert.equal(state.agents[0]!.status, "idle")
   }
 })

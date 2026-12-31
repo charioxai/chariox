@@ -24,7 +24,6 @@ pub struct DeferredProviderTerminalOutcome {
     pub message: String,
     pub termination: Option<crate::provider::ProviderRunTermination>,
     pub outcome: Option<crate::provider::TurnOutcome>,
-    pub suppressed_failure_output: bool,
 }
 
 type RunPromptKey = (String, Option<String>);
@@ -51,7 +50,6 @@ impl StructuredOutputRecordStore {
         message: String,
         termination: Option<crate::provider::ProviderRunTermination>,
         outcome: Option<crate::provider::TurnOutcome>,
-        suppressed_failure_output: bool,
     ) {
         self.terminal_outcomes
             .lock()
@@ -61,7 +59,6 @@ impl StructuredOutputRecordStore {
                 message,
                 termination,
                 outcome,
-                suppressed_failure_output,
             });
     }
 

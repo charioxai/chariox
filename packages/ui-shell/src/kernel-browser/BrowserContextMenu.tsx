@@ -250,7 +250,7 @@ export const BrowserContextMenu = memo(function BrowserContextMenu({
       role="menu"
       aria-label="Page actions"
       className="ds-menu kernel-browser-context-menu"
-      style={{ position: "fixed", left: `${position.left}px`, top: `${position.top}px`, zIndex: "var(--z-menu)", width: "max-content", minWidth: "calc(var(--px) * 160)", maxWidth: `calc(100vw - ${EDGE_MARGIN_PX * 2}px)` }}
+      style={{ position: "fixed", left: `${position.left}px`, top: `${position.top}px`, zIndex: "var(--z-toast)", width: "max-content", minWidth: "calc(var(--px) * 160)", maxWidth: `calc(100vw - ${EDGE_MARGIN_PX * 2}px)` }}
       onKeyDown={handleKeyDown}
       onContextMenu={event => event.preventDefault()}
     >

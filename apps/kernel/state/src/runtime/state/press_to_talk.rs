@@ -1013,7 +1013,6 @@ impl KernelRuntimeState {
                 effort: defaults.effort,
                 account_profile: defaults.account_profile,
             },
-            after_ms: None,
         };
         let mut command = KernelCommand::from_local_request_with_source(
             format!("spoken-assistant-{:032x}", rand::random::<u128>()),

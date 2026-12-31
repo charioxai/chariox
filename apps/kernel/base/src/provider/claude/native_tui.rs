@@ -275,33 +275,12 @@ pub fn prepare_claude_native_tui_files(
             message: error.to_string(),
         }
     })?;
-    let visitor =
-        crate::provider::visitor_place::shared_folder(&request.provider_config_overrides).is_some();
-    let settings_root = if visitor {
-        PathBuf::from(crate::provider::visitor_place::RUNTIME_HOOKS_MOUNT)
-    } else {
-        root.path().to_path_buf()
-    };
-    let hook_node_cmd = if visitor {
-        crate::provider::visitor_place::hook_node_path().map_or_else(
-            || "node".to_string(),
-            |path| super::usage_capture::shell_quote_path(&path),
-        )
-    } else {
-        super::usage_capture::claude_hook_node_command()
-    };
-    let settings_hook_handler = settings_root.join("hook-handler.mjs");
-    let settings_events_file = settings_root.join("events.jsonl");
-    let settings_context_file = settings_root.join("hidden-context.txt");
-    let settings_context_response_dir = settings_root.join("hook-context-responses");
-    let settings_permission_response_dir = settings_root.join("permission-responses");
     let hook_command = claude_native_hook_command(
-        &settings_hook_handler,
-        &settings_events_file,
-        &settings_context_file,
-        &settings_context_response_dir,
-        &settings_permission_response_dir,
-        &hook_node_cmd,
+        &hook_handler_file,
+        &events_file,
+        &context_file,
+        &context_response_dir,
+        &permission_response_dir,
         None,
     );
     let prompt_hooks = (0..CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS)
@@ -309,12 +288,11 @@ pub fn prepare_claude_native_tui_files(
             serde_json::json!({
                 "type": "command",
                 "command": claude_native_hook_command(
-                    &settings_hook_handler,
-                    &settings_events_file,
-                    &settings_context_file,
-                    &settings_context_response_dir,
-                    &settings_permission_response_dir,
-                    &hook_node_cmd,
+                    &hook_handler_file,
+                    &events_file,
+                    &context_file,
+                    &context_response_dir,
+                    &permission_response_dir,
                     Some(chunk_index),
                 )
             })
@@ -322,11 +300,7 @@ pub fn prepare_claude_native_tui_files(
         .collect::<Vec<_>>();
     let mut status_line = serde_json::json!({
         "type": "command",
-        "command": if visitor {
-            usage_capture.command_in(&settings_root, &hook_node_cmd)
-        } else {
-            usage_capture.command()
-        }
+        "command": usage_capture.command()
     });
     if terminal_pane.is_some() {
         status_line["refreshInterval"] = CLAUDE_PANE_STATUS_REFRESH_SECS.into();
@@ -353,20 +327,18 @@ pub fn prepare_claude_native_tui_files(
             "BASH_MAX_TIMEOUT_MS": "7200000"
         }
     });
-    if !visitor {
-        let chosen = super::state_path::for_launch(Some(request))
-            .ok()
-            .and_then(|state_file| super::command_shell::chosen_in_settings(&state_file));
-        let shell = super::command_shell::materialize(root.path(), chosen).map_err(|error| {
-            DaemonError::LocalTransport {
-                operation: "prepare claude command shell",
-                message: error.to_string(),
-            }
-        })?;
-        if let Some(shell) = shell {
-            settings["env"][super::command_shell::CLAUDE_SHELL_ENV] =
-                serde_json::json!(shell.display().to_string());
+    let chosen = super::state_path::for_launch(Some(request))
+        .ok()
+        .and_then(|state_file| super::command_shell::chosen_in_settings(&state_file));
+    let shell = super::command_shell::materialize(root.path(), chosen).map_err(|error| {
+        DaemonError::LocalTransport {
+            operation: "prepare claude command shell",
+            message: error.to_string(),
         }
+    })?;
+    if let Some(shell) = shell {
+        settings["env"][super::command_shell::CLAUDE_SHELL_ENV] =
+            serde_json::json!(shell.display().to_string());
     }
     match request.service_tier.as_deref() {
         Some("fast") => {
@@ -405,7 +377,6 @@ fn claude_native_hook_command(
     context_file: &Path,
     context_response_dir: &Path,
     permission_response_dir: &Path,
-    node_command: &str,
     context_chunk_index: Option<usize>,
 ) -> String {
     let quoted = |path: &Path| {
@@ -422,7 +393,7 @@ fn claude_native_hook_command(
         quoted(context_response_dir),
         quoted(permission_response_dir),
         context_chunk,
-        node_command,
+        super::usage_capture::claude_hook_node_command(),
         quoted(hook_handler_file),
     )
 }
@@ -949,7 +920,6 @@ mod tests {
             .parent()
             .expect("events file should have a root")
             .to_path_buf();
-        let armed = root.join("armed");
         let jump = root.join("jump");
         let saw_jump = root.join("saw-jump");
         let preload = root.join("clock.cjs");
@@ -957,18 +927,9 @@ mod tests {
             &preload,
             format!(
                 "const fs = require('node:fs'); const now = Date.now; \
-                 let postEventCalls = 0, jumpedChecks = 0, noted = false; \
+                 let jumpedChecks = 0, noted = false; \
                  Date.now = () => {{ \
-                   let eventWritten = false; \
-                   try {{ eventWritten = fs.statSync({:?}).size > 0; }} catch {{}} \
-                   if (eventWritten) {{ \
-                     postEventCalls += 1; \
-                     if (postEventCalls === 1) {{ \
-                       fs.writeFileSync({:?}, '1'); \
-                       return now(); \
-                     }} \
-                   }} \
-                   if (!eventWritten || !fs.existsSync({:?})) return now(); \
+                   if (!fs.existsSync({:?})) return now(); \
                    jumpedChecks += 1; \
                    if (jumpedChecks >= 2 && !noted) {{ \
                      noted = true; \
@@ -976,8 +937,6 @@ mod tests {
                    }} \
                    return now() + 86400000; \
                  }};",
-                native.events_file.to_string_lossy(),
-                armed.to_string_lossy(),
                 jump.to_string_lossy(),
                 saw_jump.to_string_lossy(),
             ),
@@ -1034,14 +993,6 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
-        let arm_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !armed.exists() {
-            assert!(
-                std::time::Instant::now() < arm_deadline,
-                "the hook never reached its permission wait"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
         fs::write(&jump, "").expect("clock jump should write");
         (native, child, request_id, saw_jump)
     }

@@ -156,8 +156,8 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
   }
   useMachineCommands(table, envelope => {
     if (envelope.command.kind !== "view") return
-    // A phone page would cover any other tab.
-    if (envelope.command.tab !== undefined && envelope.command.tab !== "machines") setPhonePath([])
+    // A phone page would cover the other tab.
+    if (envelope.command.tab === "images") setPhonePath([])
     // A command that names a tab belongs to the window, which passes the rest on once that tab shows.
     if (envelope.command.tab !== undefined || table.current?.closest("[role='tabpanel'][hidden]")) return
     for (const change of ["expand", "collapse", "toggle"] as const) {
@@ -275,22 +275,10 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
   </tr>{!collapsed.has(node.id) && ordered(node.children).map(child => render(child, depth + 1, row))}</Fragment>
   const machine = (row: Row) => {
     const open = expanded.has(row.id)
-    const rowDetail = detail(row)
-    const rowNotes = screenNotes(row)
     return <Fragment key={row.id}><tr onContextMenu={openActions} data-machine-id={row.id} data-machine-name={row.name} data-machine-status={row.status ?? undefined} data-machine-node="machine" data-node-id={row.node.id}>
-      <th scope="row">{phone ? <ActionControl action="machine.view"><button className="nav-row machines-phone-row" data-phone-machine-open onClick={event => {
+      <th scope="row">{phone ? <ActionControl action="machine.view"><button className="nav-row" data-phone-machine-open onClick={event => {
         event.currentTarget.focus(); setPhonePath([row.node.id])
-      }}>
-        <span className="machines-phone-main">
-          <span className="machines-phone-head">
-            <span className="machines-phone-name">{row.name}</span>
-            <small className="machines-phone-state">{state(row, waitingCount(row.node))}</small>
-          </span>
-          {rowDetail ? <small className="machines-phone-detail">{rowDetail}</small> : null}
-          {rowNotes.length > 0 ? <span className="machines-phone-notes">{rowNotes}</span> : null}
-        </span>
-        <Icon name="chevron" />
-      </button></ActionControl> : identity(row.node, open, () => setExpanded(before => toggle(before, row.id)), 0, row.name, rowDetail, rowNotes)}</th>
+      }}>{row.name}</button></ActionControl> : identity(row.node, open, () => setExpanded(before => toggle(before, row.id)), 0, row.name, detail(row), screenNotes(row))}</th>
       <td>{state(row, waitingCount(row.node))}</td>{metrics(row.node)}
       <td>{menu(row)}</td>
     </tr>{open && ordered(row.node.children).map(child => render(child, 1, row))}</Fragment>
@@ -309,7 +297,7 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
         {depth === 0 ? <>{state(pathRow, waitingCount(current))}{screenNotes(pathRow).map(note => <p key={note.key}>{note}</p>)}</> : stateCell(current, waitingCount(current), pathRow)}
         <dl>{load(current).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
         {depth === 0 ? menu(pathRow) : actions(current)}
-        {ordered(current.children).map(child => <ActionControl key={child.id} action="machine.view"><button key={child.id} className="nav-row phone-machine-child" data-phone-machine-child={child.id} onClick={event => { event.currentTarget.focus(); setPhonePath(path => [...path.slice(0, depth + 1), child.id]) }}><span>{child.label}</span>{child.detail ? <small>{child.detail}</small> : null}</button></ActionControl>)}
+        {ordered(current.children).map(child => <ActionControl key={child.id} action="machine.view"><button key={child.id} className="nav-row" onClick={event => { event.currentTarget.focus(); setPhonePath(path => [...path.slice(0, depth + 1), child.id]) }}>{child.label}</button></ActionControl>)}
       </Overlay>)
       node = current.children.find(child => child.id === phonePath[depth + 1])
     }
@@ -320,7 +308,7 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
       <td/><td/><td/><td/><td/><td/>
     </tr>
     {offlineOpen && offline.map(row => <tr key={row.machineId} onContextMenu={openActions} data-machine-node="offline" data-offline-machine={row.machineId} data-machine-name={row.name}>
-      <th scope="row"><div className="machines-identity" style={{paddingLeft: "calc(var(--px) * 18)"}}><span className="machines-leaf"/><div data-tooltip={row.name} data-tooltip-overflow="span"><span>{row.name}</span><small>{row.kind ?? "Own"}{phone ? " · Offline" : ""}</small></div></div></th>
+      <th scope="row"><div className="machines-identity" style={{paddingLeft: "calc(var(--px) * 18)"}}><span className="machines-leaf"/><div data-tooltip={row.name} data-tooltip-overflow="span"><span>{row.name}</span><small>{row.kind ?? "Own"}</small></div></div></th>
       <td><span className="machines-state"><span>Offline</span></span></td><td data-align="right" data-numeric="true">—</td><td data-align="right" data-numeric="true">—</td><td data-align="right" data-numeric="true">—</td><td data-align="right" data-numeric="true" title="Last seen">{created(row.lastSeenMs)}</td>
       <td><RowMenu label={row.name} actions={["remove"]} busy={machineBusy.has(row.machineId)} onPick={() => onRemove(row)}/></td>
     </tr>)}

@@ -4,7 +4,7 @@
 export const phoneAssistantStyles = `
 .terminal-os .phone-assistant-menu {
   transition-property: none;
-  position: fixed; z-index: var(--z-menu);
+  position: fixed; z-index: calc(var(--z-toast) * 6 + var(--z-modal) + 2);
   color: var(--ink); background: var(--panel); box-shadow: var(--window-shadow) !important;
   border: var(--rule); width: min(18rem, 92vw); border-radius: 1rem; padding: var(--density-gap); overflow: auto; overscroll-behavior: contain;
   box-sizing: border-box;

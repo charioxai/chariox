@@ -17,11 +17,10 @@ import { providerAccountCopiesResource, providerAccountsResource, vaultEntriesRe
 import { decodeWindowResources } from "./window-resources.js"
 import { archivedRoomsResource } from "../room/archived-rooms.js"
 import { kernelAddressesResource } from "../room/kernel-addresses.js"
-import { messagesThreadDetailResource, messagesThreadsResource } from "../messages/messages-client.js"
 
 await decodeWindowResources()
 
-const resources = [...eagerResources, appInstallationsResource, appDevModeResource, appFolderGrantsResource, appAgentPermissionsResource, agentTextsSwitchResource, appAgentExceptionsResource, filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource, vaultStatusResource, vaultEntriesResource, providerAccountsResource, providerAccountCopiesResource, projectEnvironmentResource, archivedRoomsResource, kernelAddressesResource, messagesThreadsResource, messagesThreadDetailResource]
+const resources = [...eagerResources, appInstallationsResource, appDevModeResource, appFolderGrantsResource, appAgentPermissionsResource, agentTextsSwitchResource, appAgentExceptionsResource, filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource, vaultStatusResource, vaultEntriesResource, providerAccountsResource, providerAccountCopiesResource, projectEnvironmentResource, archivedRoomsResource, kernelAddressesResource]
 
 const secret = "SECRET-VALUE-that-must-never-be-stored"
 const snapshot = { schema_version: 14, inventory_version: "i", structural_version: "s", activity_revision: "r", sessions: [{ id: "room-1", title: "Room", api_token: secret, agents: [{ id: "a", private_key: secret }] }], projects: [{ id: "p", name: "Main", relay_token: secret }], access_token: secret }
@@ -83,8 +82,6 @@ const fixtures: Readonly<Record<string, unknown>> = {
   "kernel.slices": [{ id: "slice-1", name: "qa-browser", backend: "local_docker", os: "linux", status: "running", worker_kernel_ref: "slice-k1", display_mode: "headed", provider_auth: [{ provider: "codex", state: "authenticated", email: "me@example.test", source: "slice_provider_auth_file", api_key: secret }], token: secret }],
   "room.apps": { installations: [{ installation_id: "i1", app_id: "notes", active_release: { id: "r" }, api_key: secret }] },
   "rooms.archived": { rooms: [{ id: "r9", alias: "Old spike", project_id: null, archived_at_ms: 1, api_token: secret }, { id: "r8", alias: null, project_id: "p", archived_at_ms: null, secret }], token: secret },
-  "messages.threads": [{ thread_id: "t-1", peer: "+15550101", contact_name: "Ada", can_reply: true, last_message_preview: "Hi", last_message_at_ms: 100, unread_count: 0, last_message_direction: "inbound", api_token: secret }],
-  "messages.thread": { thread: { thread_id: "t-1", peer: "+15550101", contact_name: "Ada", can_reply: true, last_message_preview: "Hi", last_message_at_ms: 100, unread_count: 0, last_message_direction: "inbound", token: secret }, messages: [{ seq: 1, message_id: "m-1", thread_id: "t-1", peer: "+15550101", direction: "inbound", state: "received", body: "Hi", timestamp_ms: 100, sent_by: "person", password: secret }], secret },
   "kernel.addresses": [{ id: "t1", sessionId: "r1", roomName: "Build", agentId: "a1", agentName: "builder", route: "/", methods: ["GET", "POST"], enabled: true, audience: "local", ingress_id: secret, token: secret }],
   owner_view: { generation: "g1", tab_id: null, watchers: [{ agent_id: "a1", name: "one", token: secret }], secret },
   person_inbox: { cards: [
@@ -156,7 +153,7 @@ test("dp-S2 sanitize drops secret-shaped fields wherever they are, for every res
 
 test("dp-S2 sanitize refuses a value of the wrong shape instead of storing it", () => {
   // A list resource keeps an empty list: the kernel said there is nothing.
-  const lists = new Set(["kernels", "app.agent_exceptions", "app.agent_permissions", "agents.search", "kernel.terminals", "room.finished_work", "room.collaborators", "files.transfers", "vault.entries", "accounts", "accounts.copies", "kernel.addresses", "kernel.apps", "kernel.app_installations", "kernel.slices", "room.apps", "kernel_access.grants", "pending_kernel_removals", "component_updates", "phone.history", "contacts.list", "files.folder_syncs", "rooms.archived", "messages.threads"])
+  const lists = new Set(["kernels", "app.agent_exceptions", "app.agent_permissions", "agents.search", "kernel.terminals", "room.finished_work", "room.collaborators", "files.transfers", "vault.entries", "accounts", "accounts.copies", "kernel.addresses", "kernel.apps", "kernel.app_installations", "kernel.slices", "room.apps", "kernel_access.grants", "pending_kernel_removals", "component_updates", "phone.history", "contacts.list", "files.folder_syncs", "rooms.archived"])
   for (const resource of resources) for (const wrong of [null, "text", 7, []]) assert.ok(resource.sanitize(wrong) === undefined || (Array.isArray(wrong) && lists.has(resource.name)), `${resource.name} kept ${JSON.stringify(wrong)}`)
   assert.deepEqual(resources.find(resource => resource.name === "kernels")!.sanitize([]), [], "an empty directory is a value")
   assert.ok(resources.find(resource => resource.name === "room_list")!.sanitize({ ...snapshot, sessions_next_cursor: "more" }) === undefined, "a page of the Room list is not the Room list")

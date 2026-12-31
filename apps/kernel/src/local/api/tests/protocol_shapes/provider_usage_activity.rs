@@ -837,7 +837,6 @@ fn local_daemon_protocol_provider_run_usage_shape_is_versioned() {
             interaction_id: "interaction-1".to_string(),
             choice_id: "custom".to_string(),
             custom_reply: Some("Blue".to_string()),
-            username: None,
             passkey: None,
             passkey_remember_minutes: None,
             files: None,

@@ -5,7 +5,7 @@
 // package index (index.ts), which the first paint loads whole.
 import { savingStoppedAdvice } from "../failure/saving-stopped.js"
 import type { RelayTokenIssuer } from "../platform/kernel-link.js"
-import { plainFailureText, PROMPT_TOO_LARGE_MESSAGE } from "../failure/plain-kernel-failure.js"
+import { plainFailureText } from "../failure/plain-kernel-failure.js"
 import { providerName } from "../provider-accounts/copy-wording.js"
 import type { PromptFailure, PromptFailureText } from "./prompt-failure.js"
 
@@ -66,7 +66,6 @@ export function promptFailureText(failure: PromptFailure): PromptFailureText {
       return { what: `${kernelName} can no longer save, so ${words.missed}.`, todo: action === "send" ? `${draft} ${advice}` : advice }
     }
     case "unsaved": return { what: `${words.cannot}.`, todo: action === "send" ? draft : words.again }
-    case "too-large": return { what: PROMPT_TOO_LARGE_MESSAGE, todo: draft }
     case "refused": {
       const signedOutProvider = unauthenticatedProviderRefusal(cause.reason)
       if (signedOutProvider) {

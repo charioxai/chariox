@@ -79,17 +79,6 @@ impl KernelRuntimeState {
                             let _ = driver.cancel(wake);
                         }
                     }
-                    if wake.kind == "timer" {
-                        if let Ok(Some(owner_task)) = store.agent_task(&wake.task_id) {
-                            if owner_task.state
-                                == crate::durable_state::agent_lifecycle::ExecutionState::Done
-                                && owner_task.wait.is_none()
-                                && !self.owned.has_live_detached_timers(&owner_task)
-                            {
-                                self.owned.record_wait_ended(&owner_task, "message");
-                            }
-                        }
-                    }
                     ended = true;
                 }
                 Err(error) => tracing::warn!(%error, wake = %wake.id,

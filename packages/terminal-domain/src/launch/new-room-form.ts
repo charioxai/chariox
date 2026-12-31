@@ -86,8 +86,6 @@ export interface NewRoomRow {
   readonly options: readonly NewRoomOption[]
   /** Present on a row that is a checkbox rather than a choice: whether it is checked. */
   readonly checked?: boolean
-  /** One-sentence explanation shown when a row's capability is unavailable on this machine. */
-  readonly detail?: string
 }
 
 export type NewRoomCreate =
@@ -113,8 +111,6 @@ export interface NewRoomFormInput {
   readonly autoAlias?: string | null
   readonly picks: NewRoomPicks
   readonly slices?: readonly NewRoomSlice[]
-  /** One-sentence reason why this machine cannot run slices, when reported by the kernel. */
-  readonly slicesUnavailableReason?: string | null
   readonly supportsServiceTier?: boolean
   readonly now: number
 }
@@ -253,13 +249,10 @@ export function resolveNewRoom(input: NewRoomFormInput): NewRoomForm {
   })
   const text = (key: NewRoomRowKey, label: string, display: string | null): NewRoomRow => ({ key, label, options: [], value: "", display })
   const accountOptions = profiles.map(profile => ({ value: profile.profile_id, label: providerAccountOptionLabel(profile, input.now, model?.id) }))
-  const slicesUnavailableReason = input.slicesUnavailableReason?.trim() || null
-  const sliceOptions: NewRoomOption[] = slicesUnavailableReason
-    ? []
-    : worktree === createWorktreeValue ? [{ value: "off", label: "Off" }] : [{ value: "off", label: "Off" }, { value: "new-headless", label: "New headless" }, { value: "new-headed", label: "New headed" },
-      ...(input.slices ?? []).filter(slice => slice.workspaceId === workspaceId && slice.worktreeId === worktree?.slice("existing:".length)).map(slice => ({ value: `existing:${slice.id}`, label: `Reuse ${slice.name}` }))]
+  const sliceOptions: NewRoomOption[] = worktree === createWorktreeValue ? [{ value: "off", label: "Off" }] : [{ value: "off", label: "Off" }, { value: "new-headless", label: "New headless" }, { value: "new-headed", label: "New headed" },
+    ...(input.slices ?? []).filter(slice => slice.workspaceId === workspaceId && slice.worktreeId === worktree?.slice("existing:".length)).map(slice => ({ value: `existing:${slice.id}`, label: `Reuse ${slice.name}` }))]
   // The kernel makes a new worktree after the Room exists, so a slice, which belongs to a worktree that exists, waits for it.
-  const slice = slicesUnavailableReason || worktree === createWorktreeValue ? "off" : picks.slice ?? "off"
+  const slice = worktree === createWorktreeValue ? "off" : picks.slice ?? "off"
   const initGit = worktree === initGitValue
   // Only a folder the kernel found empty offers to become a private repository; ticking it has the Room initialize Git and publish.
   const canPublish = canInitGit && launch.worktrees?.workspaceId === workspaceId && launch.worktrees.empty
@@ -290,14 +283,14 @@ export function resolveNewRoom(input: NewRoomFormInput): NewRoomForm {
     text("workspace", "Workspace", launch.projects === null ? null : workspaceChanged ? chosenFolder || "No workspace" : target?.directory?.trim() || workspaceId || "No workspace"),
     worktreesUnavailable && !canInitGit ? text("worktree", "Worktree", workspaceChanged ? "Workspace directory" : repository === "unborn" ? "No commits yet" : "Not a repository") : choice("worktree", "Worktree", worktreeOptions, worktree),
     ...(canPublish ? [{ key: "publish" as const, label: "Initialize as a private repository", options: [], value: "", display: "", checked: publish }] : []),
-    slicesUnavailableReason ? { ...text("slice", "Slice", "Unavailable"), detail: slicesUnavailableReason } : choice("slice", "Slice", sliceOptions, slice),
+    choice("slice", "Slice", sliceOptions, slice),
     text("collaborations", "Collaborations", String(picks.collaborators?.length ?? 0)),
   ]
 
   const blocker = ((): { readonly reason: string; readonly action?: NewRoomUnreadyAction } | null => {
     if (catalog === null || (!knownProvider && defaults === null) || launch.projects === null) return { reason: `Connecting to ${input.kernelName}…` }
     if (project === "new" && !projectName) return { reason: "Name the new Project" }
-    if (!slicesUnavailableReason && !sliceOptions.some(option => option.value === slice)) return { reason: "Choose an available slice" }
+    if (!sliceOptions.some(option => option.value === slice)) return { reason: "Choose an available slice" }
     if (provider === null) return { reason: "No provider is signed in on this machine", action: "accounts" }
     if (accounts !== null && profiles.length === 0 && !freeOpenCodeNoAccount) return { reason: `${formatBackendProviderLabel(provider)} has no account on this machine. Sign in to it there first`, action: "accounts" }
     if (modelCatalog === null) return { reason: provider && account ? launch.accountCatalogProblems?.[launchCatalogScopeKey({ provider, account })] ?? "Reading this account’s models…" : "Reading this account’s models…" }

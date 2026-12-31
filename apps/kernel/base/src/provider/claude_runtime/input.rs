@@ -1,24 +1,14 @@
-use std::path::Path;
-
 use serde_json::{json, Value};
 
-use crate::provider::prompt_attachments::{
-    format_file_attachment_with_inline_text, is_picture_attachment, InlineTextBudget,
-};
 use crate::session::PromptAttachment;
 
-pub fn claude_user_content(
-    prompt: &str,
-    attachments: &[PromptAttachment],
-    attachment_root: Option<&Path>,
-) -> Vec<Value> {
+pub fn claude_user_content(prompt: &str, attachments: &[PromptAttachment]) -> Vec<Value> {
     let mut content = Vec::new();
     if !prompt.trim().is_empty() {
         content.push(json!({ "type": "text", "text": prompt }));
     }
-    let mut budget = InlineTextBudget::new(attachment_root);
     for attachment in attachments {
-        content.extend(claude_attachment_content(attachment, &mut budget));
+        content.extend(claude_attachment_content(attachment));
     }
     if content.is_empty() {
         content.push(json!({ "type": "text", "text": "" }));
@@ -26,12 +16,13 @@ pub fn claude_user_content(
     content
 }
 
-fn claude_attachment_content(
-    attachment: &PromptAttachment,
-    budget: &mut InlineTextBudget<'_>,
-) -> Vec<Value> {
-    if is_picture_attachment(attachment) {
-        if let Some(data) = attachment.contents_base64() {
+fn claude_attachment_content(attachment: &PromptAttachment) -> Vec<Value> {
+    let label = attachment
+        .filename()
+        .map(str::to_string)
+        .unwrap_or_else(|| attachment.url().to_string());
+    if let Some(data) = attachment.contents_base64() {
+        if attachment.mime().starts_with("image/") {
             return vec![json!({
                 "type": "image",
                 "source": {
@@ -41,10 +32,22 @@ fn claude_attachment_content(
                 }
             })];
         }
+        if let Some(text) = attachment.text_contents() {
+            return vec![json!({
+                "type": "text",
+                "text": format!(
+                    "Attachment: {label} ({}) at {}\n\n{}",
+                    attachment.mime(), attachment.url(), text,
+                ),
+            })];
+        }
     }
-    let inline_text = budget.take_text(attachment);
     vec![json!({
         "type": "text",
-        "text": format_file_attachment_with_inline_text(attachment, inline_text.as_deref()),
+        "text": format!(
+            "Attachment: {label} ({}) at {}",
+            attachment.mime(),
+            attachment.url(),
+        ),
     })]
 }

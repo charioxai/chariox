@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: authenticated source/task admission.
 use super::*;
-use crate::durable_state::agent_lifecycle::{
-    self as ledger, ExecutionState, Operation, Outcome, Registration,
-};
+use crate::durable_state::agent_lifecycle::{self as ledger, Operation, Outcome, Registration};
 use crate::runtime::state::agent_inbox_sender::SenderRelation;
 impl KernelRuntimeState {
     pub async fn dispatch_agent_event_tool(
@@ -478,11 +476,6 @@ impl KernelRuntimeState {
                     .owned
                     .durable_state_store
                     .agent_tasks(Some(room), Some(&target_id))?;
-                let goal_task_ids: std::collections::HashSet<String> = all_tasks
-                    .iter()
-                    .filter(|t| t.goal.is_some())
-                    .map(|t| t.task_id.clone())
-                    .collect();
                 let waiting_tasks: Vec<_> = all_tasks
                     .iter()
                     .filter(|t| t.state == ledger::ExecutionState::Waiting && t.wait.is_some())
@@ -490,147 +483,77 @@ impl KernelRuntimeState {
                     .collect();
                 let mut cancelled_waits = Vec::new();
                 let mut cancelled_wakes = Vec::new();
-                let mut skipped_goal_waits = Vec::new();
-                let mut all_stopped = Vec::new();
-                let mut any_notice = false;
-                let mut any_wait_closed = false;
+                let mut seen_keys = std::collections::BTreeSet::new();
                 for waiting_task in waiting_tasks {
                     let Some(wait) = waiting_task.wait.as_ref() else {
                         continue;
                     };
-                    // Row 3046: goal waits end only with their goal; keep them and stop normal waits.
-                    if waiting_task.goal.is_some() {
-                        if !skipped_goal_waits.contains(&waiting_task.task_id) {
-                            skipped_goal_waits.push(waiting_task.task_id);
-                        }
-                        continue;
-                    }
-                    match self.owned.durable_state_store.agent_lifecycle(
+                    seen_keys.insert((waiting_task.task_id.clone(), wait.started_at_ms));
+                    let Outcome::OwnerCancelled {
+                        wakes: stopped,
+                        notice,
+                    } = self.owned.durable_state_store.agent_lifecycle(
                         Operation::CancelOwnerWait {
                             task: waiting_task.task_id.clone(),
                             room: room.to_string(),
                             owner: owner.clone(),
                             started_at_ms: wait.started_at_ms,
                         },
-                    ) {
-                        Ok(Outcome::OwnerCancelled {
-                            wakes: stopped,
-                            notice,
-                        }) => {
-                            self.owned.record_wait_cancelled(&waiting_task);
-                            any_notice |= notice;
-                            any_wait_closed = true;
-                            for wake in stopped {
-                                if !cancelled_wakes.contains(&wake.id) {
-                                    cancelled_wakes.push(wake.id.clone());
-                                }
-                                all_stopped.push(wake);
-                            }
-                            if !cancelled_waits.contains(&waiting_task.task_id) {
-                                cancelled_waits.push(waiting_task.task_id);
-                            }
-                        }
-                        Err(DaemonError::MachineRequest { code, .. })
-                            if code == ledger::WAIT_ALREADY_ENDED_CODE
-                                || code == ledger::WAIT_HAS_OTHER_OPEN_WORK_CODE =>
-                        {
-                            // Wait ended concurrently or shares the task with non-wait obligations:
-                            // the per-wake pass below stops any remaining individual wakes.
-                        }
-                        Err(err) => return Err(err),
-                        Ok(_) => unreachable!(),
+                    )?
+                    else {
+                        unreachable!()
+                    };
+                    self.owned.record_wait_cancelled(&waiting_task);
+                    for wake in &stopped {
+                        cancelled_wakes.push(wake.id.clone());
+                        self.stop_cancelled_wait_source(wake, notice).await;
                     }
+                    cancelled_waits.push(waiting_task.task_id);
                 }
-                // Row 1256 / Row 3046: also cancel live detached or per-wake non-card, non-goal
-                // wakes on `target_id` and coalesce every cancelled wake into one combined notice.
-                let remaining_wakes: Vec<_> = self
+                // Row 1256: also cancel live detached wakes (declared waits / post-turn timers)
+                // on completed turns of `target_id`, keyed by `(task_id, wake.created_at_ms)`.
+                let detached_wakes: Vec<_> = self
                     .owned
                     .durable_state_store
                     .agent_live_wakes(room)?
                     .into_iter()
                     .filter(|w| w.agent_id == target_id)
                     .collect();
-                for wake in remaining_wakes {
-                    if matches!(wake.kind.as_str(), "owner_wait" | "interaction") {
+                for wake in detached_wakes {
+                    if !seen_keys.insert((wake.task_id.clone(), wake.created_at_ms)) {
                         continue;
                     }
-                    if goal_task_ids.contains(&wake.task_id) {
-                        if !skipped_goal_waits.contains(&wake.task_id) {
-                            skipped_goal_waits.push(wake.task_id);
-                        }
-                        continue;
-                    }
-                    if cancelled_wakes.contains(&wake.id) {
-                        continue;
-                    }
-                    match self.owned.durable_state_store.agent_lifecycle(
-                        Operation::CancelOwnerWake {
-                            id: wake.id.clone(),
-                            room: room.to_string(),
-                            owner: owner.clone(),
-                        },
-                    ) {
-                        Ok(Outcome::OwnerCancelled {
-                            wakes: stopped,
-                            notice,
-                        }) => {
-                            any_notice |= notice;
-                            for stopped_wake in stopped {
-                                if !cancelled_wakes.contains(&stopped_wake.id) {
-                                    cancelled_wakes.push(stopped_wake.id.clone());
-                                }
-                                if !cancelled_waits.contains(&stopped_wake.task_id) {
-                                    cancelled_waits.push(stopped_wake.task_id.clone());
-                                }
-                                all_stopped.push(stopped_wake);
-                            }
-                        }
-                        Err(DaemonError::MachineRequest { code, .. })
-                            if code == ledger::WAIT_ALREADY_ENDED_CODE => {}
-                        Err(err) => return Err(err),
-                        Ok(_) => unreachable!(),
-                    }
-                }
-                let mut stopped_with_status = Vec::with_capacity(all_stopped.len());
-                for wake in &all_stopped {
-                    let command_stopped = self.stop_cancelled_wait_source_only(wake).await;
-                    stopped_with_status.push((wake, command_stopped));
-                }
-                if !stopped_with_status.is_empty() {
-                    self.tell_agent_waits_cancelled(&stopped_with_status, any_notice)
-                        .await;
-                }
-                // Tell the agent before clearing the unread dot so the cancel notice itself does
-                // not leave an unread dot behind on the closed wait.
-                for wake in &all_stopped {
-                    if crate::durable_state::agent_lifecycle::owner_wait_closed(wake) {
-                        self.record_owner_cancelled_wait_if_closed(wake);
-                    } else if let Some(task) = all_tasks.iter().find(|t| t.task_id == wake.task_id)
+                    if let Ok(Outcome::OwnerCancelled {
+                        wakes: stopped,
+                        notice,
+                    }) =
+                        self.owned
+                            .durable_state_store
+                            .agent_lifecycle(Operation::CancelOwnerWait {
+                                task: wake.task_id.clone(),
+                                room: room.to_string(),
+                                owner: owner.clone(),
+                                started_at_ms: wake.created_at_ms,
+                            })
                     {
-                        if task.state == ExecutionState::Waiting
-                            || !self.owned.has_live_detached_timers(task)
-                        {
+                        if let Some(task) = all_tasks.iter().find(|t| t.task_id == wake.task_id) {
                             self.owned.record_wait_cancelled(task);
                         }
+                        for stopped_wake in &stopped {
+                            cancelled_wakes.push(stopped_wake.id.clone());
+                            self.stop_cancelled_wait_source(stopped_wake, notice).await;
+                        }
+                        if !cancelled_waits.contains(&wake.task_id) {
+                            cancelled_waits.push(wake.task_id);
+                        }
                     }
                 }
-                if any_wait_closed {
-                    self.owned
-                        .session_store
-                        .clear_agent_unread_output(room, &target_id)?;
-                }
                 self.refresh_wake_projection(room);
-                let mut payload = serde_json::json!({
+                serde_json::json!({
                     "agent_id": target_id,
                     "cancelled_waits": cancelled_waits,
                     "cancelled_wakes": cancelled_wakes,
-                    "skipped_goal_waits": skipped_goal_waits,
-                });
-                if !skipped_goal_waits.is_empty() {
-                    payload["note"] =
-                        serde_json::json!("Goal waits were kept; stop the goal to end them.");
-                }
-                payload
+                })
             }
             "chariox.agents.hide_sub_agents" => {
                 let caller = self.owned.agent_store.get_agent(actor)?;
@@ -768,17 +691,6 @@ impl KernelRuntimeState {
                     peer: true,
                 },
             })?;
-        let peer_name = peer
-            .alias()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| peer.agent_ref());
-        if !peer_name.is_empty() {
-            let _ = self
-                .owned
-                .durable_state_store
-                .set_agent_registration_label(&id, &format!("agent {peer_name}"));
-        }
         Ok(
             serde_json::json!({"registration_id":id,"source_id":followed,"agent_id":peer.id(),"room":other}),
         )

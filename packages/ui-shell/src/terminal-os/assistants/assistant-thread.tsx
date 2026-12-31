@@ -124,23 +124,13 @@ const ConnectedAssistantThread = memo(function ConnectedAssistantThread({
   )
   const agent = liveAgent ?? fallbackAgent
   const transcript = state.transcripts[agent.id]
-  const cardOwnerById = useMemo(
-    () => new Map(state.interactions.map(item => [item.id, item.agentId ?? item.relatedAgentId ?? null])),
-    [state.interactions],
-  )
-  const ownsCard = (id: string, ownerAgentId: string | null | undefined, shownInAgentId: string | null | undefined) => {
-    if (!liveAgent) return false
-    const owner = ownerAgentId || cardOwnerById.get(id) || null
-    return owner ? owner === liveAgent.id : shownInAgentId === liveAgent.id
-  }
   const waitingForPerson = liveAgent !== null && (
-    (liveAgent.interactions?.some(item => ownsCard(item.id, item.agentId, item.shownInAgentId ?? liveAgent.id)) ?? false)
-    || state.decisions.some(decision => ownsCard(decision.id, decision.agentId, decision.shownInAgentId))
-    || state.interactions.some(interaction => ownsCard(interaction.id, interaction.agentId ?? interaction.relatedAgentId, interaction.shownInAgentId))
+    (liveAgent.interactions?.length ?? 0) > 0
+    || state.decisions.some(decision => !decision.agentId || decision.agentId === liveAgent.id)
+    || state.interactions.some(interaction => interaction.shownInAgentId === liveAgent.id)
   )
-  // Row 2995: working wins while a turn runs; card placement stays separate from activity.
   const liveStatus: AgentStatus | undefined = liveAgent
-    ? (waitingForPerson && liveAgent.status !== "working" && liveAgent.status !== "error" && liveAgent.status !== "unreachable"
+    ? (waitingForPerson && liveAgent.status !== "error" && liveAgent.status !== "unreachable"
       ? "waiting"
       : liveAgent.status)
     : undefined
@@ -185,6 +175,7 @@ const ConnectedAssistantThread = memo(function ConnectedAssistantThread({
         showPage={showPage}
         transcript={transcript}
         session={session}
+        audit={[]}
         active
         focused={focused}
         deskActive={deskActive}

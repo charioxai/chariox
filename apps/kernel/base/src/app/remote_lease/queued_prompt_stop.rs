@@ -87,7 +87,6 @@ impl RemoteLeaseRuntime<'_> {
         self.app
             .mirror_prompt_owner_agent_state(session_id, agent_id)?;
         self.app.leased_workflow_turns.remove(&backing_prompt_id);
-        let _ = self.settle_queued_leased_prompt_steers(&backing_prompt_id, false);
         if let Some(agent) = self
             .app
             .leased_agents
@@ -156,7 +155,6 @@ impl RemoteLeaseRuntime<'_> {
                     .prompt_state_owner
                     .remove_queued_prompt(&session, agent_id, prompt.id());
                 self.app.leased_workflow_turns.remove(prompt.id());
-                let _ = self.settle_queued_leased_prompt_steers(prompt.id(), false);
             }
         }
         self.app

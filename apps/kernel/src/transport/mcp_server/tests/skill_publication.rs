@@ -217,7 +217,6 @@ impl Fixture {
                 interaction_id: interaction.id().into(),
                 choice_id: choice.into(),
                 custom_reply: None,
-                username: None,
                 passkey: None,
                 passkey_remember_minutes: None,
                 files: None,

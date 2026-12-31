@@ -8,7 +8,7 @@ import { ActionControl } from "../../action-control.js"
 import { Icon } from "../../icon.js"
 
 import type { FilesView, FinderMode } from "./files-state.js"
-import { syncPillLabel, syncPillToneClass, syncPillTooltip } from "./files-sync.js"
+import { syncPillLabel, syncToneClass } from "./files-sync.js"
 
 function SwitchImpl<T extends string>({ label, value, options, choose, attribute }: { readonly label: string; readonly value: T; readonly options: readonly { readonly id: T; readonly label: string }[]; readonly choose: (id: T) => void; readonly attribute: string }) {
   return <div className="files-switch" role="tablist" aria-label={label}>
@@ -55,7 +55,7 @@ export const FilesToolbar = memo(function FilesToolbar(props: ToolbarProps) {
     <ActionControl action="files.entry"><ActionButton ref={props.pasteRef} kind="secondary" className="files-toolbar-action" data-labeled={props.phoneMenu ? "true" : undefined} data-files-paste disabled={!props.canPaste} onClick={props.paste} aria-label="Paste" data-tooltip="Paste"><Icon name="paste" />{props.phoneMenu && <small>Paste</small>}</ActionButton></ActionControl>
     <ActionControl action="files.entry"><ActionButton kind="secondary" className="files-toolbar-action" data-labeled={props.phoneMenu ? "true" : undefined} data-files-download disabled={!props.canDownload} onClick={props.download} aria-label="Download" data-tooltip="Download"><Icon name="download" />{props.phoneMenu && <small>Download</small>}</ActionButton></ActionControl>
     <ActionControl action="files.entry"><ActionButton kind="secondary" className="files-toolbar-action" data-labeled={props.phoneMenu ? "true" : undefined} data-files-upload onClick={props.upload} aria-label="Upload" data-tooltip="Upload"><Icon name="upload" />{props.phoneMenu && <small>Upload</small>}</ActionButton></ActionControl>
-    {props.showSyncControl && props.toggleSync ? <button type="button" className={`button-secondary files-sync-pill${props.activeSync ? ` ${syncPillToneClass(props.activeSync)}` : ""}`} data-files-sync-toggle data-files-sync-state={props.activeSync?.state} aria-haspopup="dialog" aria-expanded={Boolean(props.syncOpen)} onClick={event => props.toggleSync!(event.currentTarget)} aria-label={props.activeSync ? syncPillTooltip(props.activeSync) : "Sync folder"} data-tooltip={props.activeSync ? syncPillTooltip(props.activeSync) : "Sync folder"}>
+    {props.showSyncControl && props.toggleSync ? <button type="button" className={`button-secondary files-sync-pill${props.activeSync ? ` ${syncToneClass(props.activeSync.state)}` : ""}`} data-files-sync-toggle data-files-sync-state={props.activeSync?.state} aria-haspopup="dialog" aria-expanded={Boolean(props.syncOpen)} onClick={event => props.toggleSync!(event.currentTarget)} aria-label={props.activeSync ? syncPillLabel(props.activeSync) : "Sync folder"} data-tooltip={props.activeSync ? syncPillLabel(props.activeSync) : "Sync folder"}>
       {props.activeSync ? <>
         {props.activeSync.state === "syncing" ? <span className="files-transfer-spinner" aria-hidden="true" /> : <span className="files-sync-dot" aria-hidden="true" />}
         <span className="files-sync-pill-label">{syncPillLabel(props.activeSync)}</span>

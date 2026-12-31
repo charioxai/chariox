@@ -183,7 +183,6 @@ pub struct KernelBrowserAdmission {
     pub user: String,
     pub agent: Option<String>,
     pub agent_label: Option<String>,
-    pub(crate) browser_prompt_id: Option<String>,
     pub epoch: Arc<BrowserCancellation>,
     pub cancellation: Arc<BrowserCancellation>,
     pub terminal_lifetime: Option<crate::runtime::command::TerminalLifetime>,
@@ -574,7 +573,6 @@ impl KernelBrowserHost {
             user: user.into(),
             agent: None,
             agent_label: None,
-            browser_prompt_id: None,
             epoch: epoch.clone(),
             capability: KernelBrowserCapability::Browser,
             terminal_lifetime: Some(lifetime.clone()),
@@ -796,7 +794,6 @@ impl KernelBrowserHost {
                             | "screenshot"
                             | "save"
                             | "wait"
-                            | "rest"
                             | "unsubscribe"
                             | "display_subscribe"
                             | "display_attach"
@@ -848,7 +845,6 @@ impl KernelBrowserHost {
         // Host-side intent only: the controller never sees it.
         if let Some(request) = params.as_object_mut() {
             request.remove("unless_stopped");
-            request.remove("_agent_turn");
         }
         if input {
             params["_person_idle_checked"] = agent_tab.is_some().into();
@@ -861,20 +857,8 @@ impl KernelBrowserHost {
                 .inner
                 .lock()
                 .map_err(|_| "MD-3: browser host lock poisoned")?;
-            // Registration and dispatch hold the backend lock, so retirement
-            // cannot overtake the request. Prompt IDs never leave the kernel.
-            let presence = state
-                .presence
-                .entry((user.into(), agent.into()))
-                .or_insert_with(presence::AgentPresence::new);
-            params["_subscription_owner"] = presence.scope.clone().into();
-            if let Some(id) = &admission.browser_prompt_id {
-                let scope = presence
-                    .browser_turns
-                    .entry(id.clone())
-                    .or_insert_with(|| format!("turn-{:032x}", rand::random::<u128>()));
-                params["_agent_turn"] = scope.clone().into();
-            }
+            params["_subscription_owner"] =
+                Self::subscription_scope(&mut state, user, agent).into();
         }
         self.check_admission(admission)?;
         backend.protect_host(policy)?;

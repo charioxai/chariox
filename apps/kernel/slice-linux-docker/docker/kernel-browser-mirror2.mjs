@@ -133,20 +133,10 @@ const POINTER_COSMETIC_ATTR = name =>
 const HISTORY_BYTES = 8 * 1024 * 1024;
 // GATE-bytes: sheets from this size (normalized text) are pruned to their used rules for a first paint.
 const FIRST_PAINT_SHEET = 32 * 1024;
-// At most one bulk packet (>= 32 KB on the wire: large reset, continuation chunk, or deferred sheets)
-// stays unacknowledged ahead of background continuation/sheets so backfill never queues ahead of
+// At most one bulk packet (>= 32 KB on the wire: large reset, continuation chunk, deferred sheets, or
+// resource batch) stays unacknowledged in flight so background page backfill never queues ahead of
 // user input echoes or navigations on bandwidth-limited links.
 const BULK_PACKET_BYTES = 32 * 1024;
-// Resource batches pipeline while unacked bulk bytes stay below 320 KB (at most ~2 full 256 KB
-// resource packets in flight, ~580 KB max unacked) so WAN links avoid per-packet RTT dead air
-// while viewer memory stays tightly bounded and recent user input falls back to single-bulk pacing.
-// On high-RTT / slow links (ack >= 180 ms, e.g. 150 ms / 5 Mbps), halve slice size (128 KB) and
-// pipeline threshold (160 KB -> <= ~260 KB max in flight, identical to one 256 KB packet) so
-// mid-burst clicks/DOM echoes do not suffer extra serialization delay while the pipe stays full.
-const RESOURCE_PIPELINE_BYTES = 320 * 1024;
-const SLOW_LINK_ACK_MS = 180;
-const SLOW_RESOURCE_PACKET_BYTES = 128 * 1024;
-const SLOW_RESOURCE_PIPELINE_BYTES = 160 * 1024;
 // The observer's own pattern: selectors on a link's or element's value (sheetCss).
 const VALUE_SELECTOR = { href: /\[\s*chariox-href\s*[~|^$*]?=/i, src: /\[\s*chariox-src\s*[~|^$*]?=/i };
 // A font sent as a subset is checked against the document's characters at most this often.
@@ -210,12 +200,6 @@ const MAX_WAIT_MS = 10_000, RESOURCE_PACKET_BYTES = 256 * 1024, RESOURCE_BYTES =
 // Stills (base64 PNG) in one packet; with its resources and body the packet stays under one relay reply (MAX_REPLY_BYTES,
 // 1 MiB): a larger reply is refused on every retry and the viewer stays on its old frame (vimeo, browserfidelity r3).
 const STILL_PACKET_BYTES = 512 * 1024;
-// Mirror2 viewer tile packet bounds (must match packages/ui-shell/src/kernel/browser-mirror2-security.ts).
-const MAX_PACKET_TILES = 256, MAX_TILE_BYTES = 8 * 1024 * 1024, VALID_TILE_NODE_ID = /^n[1-9][0-9]{0,15}$/;
-// Row 2842: bounded pre-capture for near-viewport ready <video> tiles so scrolling into a video shows its
-// first frame immediately without pre-capturing far-off videos or blowing past packet/memory limits.
-export const MAX_NEAR_VIDEO_STILLS = 4;
-export const NEAR_VIDEO_STILL_BUDGET = 96 * 1024;
 // Protocol 489: resource bytes travel in slices (base64 characters, a multiple
 // of 4) of at most a packet budget; during recent input keep resource slices under
 // BULK_PACKET_BYTES (24 KB) so clicks/keys never queue behind a large image slice.
@@ -671,101 +655,10 @@ export class ParsedSheets {
 const ARRIVAL_ISSUED = Symbol('mirror credit arrival');
 const MIRROR_YIELD = Object.freeze(Object.assign(new Error('mirror credit yields to a region operation'), { code: 'mirror_yield' }));
 const MAX_MIRROR2_URL_LENGTH = 8192;
-const RESPONSE_WAKE_COALESCE_MS = 16;
 const mirrorPacketUrl = url => typeof url === 'string' && url.length > 0 && url.length <= MAX_MIRROR2_URL_LENGTH ? url : undefined;
 
 export class Mirror2 {
-  constructor(service) { this.service = service; this.host = service.host; this.frames = new MirrorFrames(this); this.css = new MirrorCssEvents(); this.regions = new Mirror2Regions(this); this.parsedSheets = new ParsedSheets(); this.sanitizedSheets = new Map(); this.sanitizedChars = 0; this.fontSubsets = new FontSubsets(); this.pushConnections = new WeakSet(); this.pushSessions = new WeakMap(); this.responseBodySources = new WeakSet(); this.host.visitedLinks?.listeners.add((origin, url) => this.visited(origin, url)); this.ensureResponseBodyWake(); }
-  ensureResponseBodyWake() {
-    const rb = this.host.browser?.responseBodies;
-    if (!rb?.listeners || this.responseBodySources.has(rb)) return;
-    this.responseBodySources.add(rb);
-    rb.listeners.add(event => this.onResponseSettled(event));
-  }
-  responseWorldMatchesEvent(world, event) {
-    if (!world || world.sessionId !== event.sessionId) return false;
-    const frameId = world.frame?.id;
-    const loaderId = world.documentId ?? world.frame?.loaderId;
-    if (event.frameId && frameId && event.frameId !== frameId) {
-      const sameOrigin = this.host.browser?.responseBodies?.sameOriginChildren?.(world);
-      if (!Array.isArray(sameOrigin)) return false;
-      return sameOrigin.some(child => child?.frameId === event.frameId && (!event.loaderId || !child.loaderId || child.loaderId === event.loaderId));
-    }
-    if (event.loaderId && loaderId && event.loaderId !== loaderId) return false;
-    return true;
-  }
-  liveDocumentForWake(stream, world) {
-    if (!stream || stream.wire !== 2 || stream.disposed || !world || stream.world !== world) return null;
-    if (stream.hiddenAt !== undefined) return null;
-    const tab = this.host.tabs?.get(stream.tab_id);
-    if (!tab) return null;
-    if (this.host.frozenTargets?.has(tab.target_id) || this.host.freezingTargets?.has(tab.target_id)) return null;
-    if (this.isLeaving(tab, world)) return null;
-    if (world.connection?.isOpen?.() === false) return null;
-    const expectedDoc = world.frame?.loaderId ?? stream.document_id ?? null;
-    const liveDoc = this.host.browser?.documentIdsByTarget?.get(tab.target_id) ?? tab.document_id;
-    if (liveDoc && expectedDoc && liveDoc !== expectedDoc) return null;
-    return expectedDoc ?? liveDoc ?? '';
-  }
-  canWakeForResponse(stream, expectedWorld, expectedDoc) {
-    const liveDoc = this.liveDocumentForWake(stream, expectedWorld);
-    if (liveDoc === null) return false;
-    if (expectedDoc && liveDoc && liveDoc !== expectedDoc) return false;
-    if (!this.resourcesReady(stream) || this.inputBurst(stream) || (stream.regionWaiting ?? 0) > 0) return false;
-    return true;
-  }
-  onResponseSettled(event) {
-    if (!event?.sessionId || !event.urls?.size) return;
-    for (const stream of this.service.streams?.values?.() ?? []) {
-      if (!stream || stream.wire !== 2 || stream.disposed || !stream.world || !stream.resources?.size) continue;
-      const world = stream.world;
-      const expectedDoc = this.liveDocumentForWake(stream, world);
-      if (expectedDoc === null) continue;
-      const mainMatches = this.responseWorldMatchesEvent(world, event);
-      let matchingSlots = null;
-      if (stream.frameSlots?.size) {
-        for (const [slot, slotEntry] of stream.frameSlots) {
-          if (this.responseWorldMatchesEvent(slotEntry?.child, event)) {
-            (matchingSlots ??= new Set()).add(slot);
-          }
-        }
-      }
-      if (!mainMatches && !matchingSlots) continue;
-      let needed = false;
-      for (const entry of stream.resources.values()) {
-        if (entry.state !== 'waiting' && entry.state !== 'new' && entry.provisional !== true) continue;
-        const slot = entry.slot ?? 0;
-        if (slot === 0 ? !mainMatches : !matchingSlots?.has(slot)) continue;
-        const rawUrl = entry.url;
-        if (!rawUrl) continue;
-        const hashAt = rawUrl.indexOf('#');
-        const unhashed = hashAt >= 0 ? rawUrl.slice(0, hashAt) : rawUrl;
-        if (event.urls.has(rawUrl) || (unhashed !== rawUrl && event.urls.has(unhashed))) { needed = true; break; }
-      }
-      if (!needed) continue;
-      stream.responseSettledSeq = (stream.responseSettledSeq ?? 0) + 1;
-      if (this.canWakeForResponse(stream, world, expectedDoc)) this.scheduleResponseWake(stream, world, expectedDoc);
-    }
-  }
-  scheduleResponseWake(stream, expectedWorld, expectedDoc) {
-    if (!this.canWakeForResponse(stream, expectedWorld, expectedDoc)) return;
-    const elapsed = Date.now() - (stream.responseWakeAt ?? 0);
-    if (elapsed >= RESPONSE_WAKE_COALESCE_MS) {
-      if (stream.responseWakeTimer) { clearTimeout(stream.responseWakeTimer); stream.responseWakeTimer = null; }
-      stream.responseWakeAt = Date.now();
-      this.wake(stream);
-      return;
-    }
-    if (stream.responseWakeTimer) return;
-    const delay = Math.max(1, RESPONSE_WAKE_COALESCE_MS - elapsed);
-    stream.responseWakeTimer = setTimeout(() => {
-      stream.responseWakeTimer = null;
-      if (!this.canWakeForResponse(stream, expectedWorld, expectedDoc)) return;
-      stream.responseWakeAt = Date.now();
-      this.wake(stream);
-    }, delay);
-    stream.responseWakeTimer.unref?.();
-  }
+  constructor(service) { this.service = service; this.host = service.host; this.frames = new MirrorFrames(this); this.css = new MirrorCssEvents(); this.regions = new Mirror2Regions(this); this.parsedSheets = new ParsedSheets(); this.sanitizedSheets = new Map(); this.sanitizedChars = 0; this.fontSubsets = new FontSubsets(); this.pushConnections = new WeakSet(); this.pushSessions = new WeakMap(); this.host.visitedLinks?.listeners.add((origin, url) => this.visited(origin, url)); }
   ensurePushBinding(connection, sessionId) {
     if (!connection || !sessionId) return;
     if (!this.pushConnections.has(connection) && typeof connection.subscribe === 'function') {
@@ -972,7 +865,7 @@ export class Mirror2 {
       }
     }
     const ops = [];
-    let needsResyncAfterLeave = Boolean(pushed.sheets?.length || pushed.childSheets?.length || pushed.closed_candidates || pushed.lossy_roots?.length);
+    let needsResyncAfterLeave = Boolean(pushed.sheets?.length || pushed.childSheets?.length || pushed.closed_candidates);
     for (const op of pushed.ops ?? []) {
       if (op.op === 'scroll') {
         stream.scrollEpoch = (stream.scrollEpoch ?? 0) + 1;
@@ -981,15 +874,7 @@ export class Mirror2 {
         stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
         if (stream.hasOpaque) { stream.movedAt = Date.now(); stream.scrollTilesPending = true; }
       }
-      if (op.op === 'children' && op.nodes?.some?.(r => r.foreign)) {
-        needsResyncAfterLeave = true;
-        // Convert unattached foreign frames into opaque tiles before the wire so internal `foreign: true`
-        // never trips viewer record validation and forces a transient Video fallback during navigation.
-        const nodes = op.nodes.map(r => (r.foreign ? { ...r, ...(Array.isArray(r.size) && r.size.length === 2 ? {} : { size: [0, 0] }) } : r));
-        this.opaque(nodes, nodes.filter(r => r.foreign).map(r => r.id));
-        ops.push({ ...op, nodes });
-        continue;
-      }
+      if (op.op === 'children' && op.nodes?.some?.(r => r.foreign)) needsResyncAfterLeave = true;
       ops.push(op);
     }
     const projected = this.frames.project(stream, {
@@ -1254,7 +1139,7 @@ export class Mirror2 {
   }
   // Row 486: the page or one of its attached child frames plays a video or audio element (muted or not).
   mediaPlaying(stream, source) { return source?.media_playing === true || [...(stream.frames?.values() ?? [])].some(entry => entry.playing === true); }
-  invalidate(stream) { stream.policy = null; stream.early = null; stream.replies = null; stream.history = null; stream.historyBytes = 0; stream.resources.clear(); stream.inflightBulk?.clear(); stream.ackTimed?.clear(); }
+  invalidate(stream) { stream.policy = null; stream.early = null; stream.replies = null; stream.history = null; stream.historyBytes = 0; stream.resources.clear(); }
   cancelPostScrollRehover(stream) {
     if (stream?.hoverRefreshTimer) {
       clearTimeout(stream.hoverRefreshTimer);
@@ -1298,9 +1183,6 @@ export class Mirror2 {
     stream.frozenWake?.(); stream.frozenWake = null;
     stream.pushWake?.(); stream.pushWake = null; stream.pushedDeltas = null;
     if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
-    if (stream.responseWakeTimer) { clearTimeout(stream.responseWakeTimer); stream.responseWakeTimer = null; }
-    stream.inflightBulk?.clear();
-    stream.ackTimed?.clear();
     if (stream.askedFonts) this.host.browser?.responseBodies?.forgetFonts(stream.world);
     this.regions.retireStream(stream);
     stream.deflate?.close(); stream.deflate = null; this.css.release(stream.id);
@@ -1309,7 +1191,7 @@ export class Mirror2 {
   }
   stream(stream) {
     this.host.timing?.(`mirror2_subscribe ${this.service.streams.size}`, timestamp());
-    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, inkStills: new Set(), dormantInkStills: new Set(), fallback: null, frames: new Map(), frameSlots: new Map(), deferredFrames: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, scrollDirY: 0, scrollDirX: 0, lastScrollPos: null, lastElementScrollPos: new Map(), scrollRebalancePending: false, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
+    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, fallback: null, frames: new Map(), frameSlots: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
     return stream;
   }
   // Closed shadow roots (owner decision: opaque regions): inspect only hosts
@@ -1360,26 +1242,20 @@ export class Mirror2 {
     const firstCredit = () => this.next(stream, { subscription_id: stream.id, generation, after_sequence: 0, wait_ms: 0, _early: true, ...(known_sheets !== undefined ? { known_sheets } : {}), ...(known_fonts !== undefined ? { known_fonts } : {}) }, scope);
     let early;
     if (await_navigation && stream.initialDocument) {
-      const startTab = this.host.tabs?.get(stream.tab_id);
-      if (this.host.isUncommittedDeferredBlank?.(startTab)) {
-        // Row 3011: buildLive waits for the deferred tab's real document to commit instead of falling through to about:blank after 250 ms.
-        early = firstCredit();
-      } else {
-        early = (async () => {
-          const tab = this.host.tabs?.get(stream.tab_id);
-          const frameEntry = tab ? (this.host.browser?.pageFramesByTarget?.get(tab.target_id) ?? this.host.browser?.suspendedPageFrames?.get?.(tab.target_id)) : null;
-          if (tab && (!frameEntry?.frame?.url || frameEntry.frame.url === 'about:blank') && typeof this.host.browser?.whenDocumentMoves === 'function') {
-            const watch = this.host.browser.whenDocumentMoves(tab.target_id, stream.initialDocument);
-            let timer;
-            try { await Promise.race([watch.promise, new Promise(resolve => { timer = setTimeout(resolve, 250); })]); }
-            finally { clearTimeout(timer); watch.cancel(); }
-            const liveDoc = this.host.browser?.documentIdsByTarget?.get(tab.target_id);
-            if (typeof liveDoc === 'string' && liveDoc) stream.initialDocument = liveDoc;
-          }
-          if (!this.service.streams.has(stream.id) || this.host.generation !== generation) return null;
-          return firstCredit();
-        })();
-      }
+      early = (async () => {
+        const tab = this.host.tabs?.get(stream.tab_id);
+        const frameEntry = tab ? (this.host.browser?.pageFramesByTarget?.get(tab.target_id) ?? this.host.browser?.suspendedPageFrames?.get?.(tab.target_id)) : null;
+        if (tab && (!frameEntry?.frame?.url || frameEntry.frame.url === 'about:blank') && typeof this.host.browser?.whenDocumentMoves === 'function') {
+          const watch = this.host.browser.whenDocumentMoves(tab.target_id, stream.initialDocument);
+          let timer;
+          try { await Promise.race([watch.promise, new Promise(resolve => { timer = setTimeout(resolve, 250); })]); }
+          finally { clearTimeout(timer); watch.cancel(); }
+          const liveDoc = this.host.browser?.documentIdsByTarget?.get(tab.target_id);
+          if (typeof liveDoc === 'string' && liveDoc) stream.initialDocument = liveDoc;
+        }
+        if (!this.service.streams.has(stream.id) || this.host.generation !== generation) return null;
+        return firstCredit();
+      })();
     } else {
       early = firstCredit();
     }
@@ -1444,11 +1320,8 @@ export class Mirror2 {
     // bulk packet is acknowledged, preventing multi-packet bufferbloat ahead of navigations/echoes.
     if (command.after_sequence > 0 && command.after_sequence <= (stream.issued ?? 0)) {
       const prevAcked = stream.acked ?? 0;
-      const wasBulkBlocked = !this.bulkReady(stream);
-      const wasResBlocked = !this.resourcesReady(stream);
       stream.acked = Math.max(prevAcked, command.after_sequence);
-      this.pruneInflightBulk(stream);
-      if ((wasBulkBlocked && this.bulkReady(stream)) || (wasResBlocked && this.resourcesReady(stream))) this.wake(stream);
+      if ((stream.bulkSeq ?? 0) > prevAcked && stream.acked >= stream.bulkSeq) this.wake(stream);
     }
     // A reset credit (lost base) must not queue behind a waiting long poll.
     if (command.after_sequence === 0 || resend || command.flush) this.hurry(stream);
@@ -1610,8 +1483,7 @@ export class Mirror2 {
   // A renderer that stays busy past the bounded wait is not an observer verdict: while a native preview covers the document
   // the viewer is told to keep waiting (the credit stays on this subscription) instead of being sent to a video fallback.
   async packet(stream, command, scope, signal, deadline, hurry, hard) {
-    const hardDeadline = hard ?? (deadline ?? Date.now()) + (this.busyMs ?? BUSY_RENDERER_MS) + (this.creditSlackMs ?? CREDIT_SLACK_MS);
-    try { return await this.withinDeadline(stream, signal, hardDeadline, async limit => { await stream.abandoned; return this.build(stream, command, scope, limit, deadline, hurry, hardDeadline); }); }
+    try { return await this.withinDeadline(stream, signal, hard ?? (deadline ?? Date.now()) + (this.busyMs ?? BUSY_RENDERER_MS) + (this.creditSlackMs ?? CREDIT_SLACK_MS), async limit => { await stream.abandoned; return this.build(stream, command, scope, limit, deadline, hurry); }); }
     catch (error) {
       if (error?.code !== 'browser_cdp_timeout' || !stream.navigationPreview || !stream.previewDocument || stream.previewDocument === stream.document_id) throw error;
       // Prefer a newer committed URL only for the same preview loader; never substitute an older
@@ -1653,7 +1525,7 @@ export class Mirror2 {
     }
     finally { clearTimeout(timer); if (onDisposed) disposeCtrl.signal.removeEventListener('abort', onDisposed); }
   }
-  async build(stream, command, scope, signal, deadline = Date.now(), hurry = stream.hurry, hard = Date.now() + (this.deferredCommitWaitMs ?? this.busyMs ?? BUSY_RENDERER_MS)) {
+  async build(stream, command, scope, signal, deadline = Date.now(), hurry = stream.hurry) {
     this.service.require(command.subscription_id, scope, command.generation);
     // Row 1484: never poke a frozen/freezing renderer over CDP. Resting/flush/resend credits on a
     // hidden frozen stream answer or park without CDP; any credit that must read the DOM wakes first.
@@ -1678,7 +1550,7 @@ export class Mirror2 {
     const cdpDone = new Promise(resolve => { finishCdp = resolve; });
     stream.cdpInFlight = cdpDone;
     try {
-      return await this.buildLive(stream, command, scope, signal, deadline, hurry, hard);
+      return await this.buildLive(stream, command, scope, signal, deadline, hurry);
     } catch (error) {
       if (error !== MIRROR_YIELD) this.creditFailed(stream);
       throw error;
@@ -1687,63 +1559,7 @@ export class Mirror2 {
       finishCdp();
     }
   }
-  async waitForDeferredBlankCommit(stream, tab, signal, hard = Date.now() + (this.deferredCommitWaitMs ?? this.busyMs ?? BUSY_RENDERER_MS)) {
-    const browser = this.host.browser;
-    let current = tab;
-    while (this.host.isUncommittedDeferredBlank?.(current)) {
-      const disposeCtrl = stream.disposeAbort ??= new AbortController();
-      if (stream.disposed || disposeCtrl.signal.aborted || this.service.streams.get(stream.id) !== stream) {
-        throw new Error('MP-11: stale or foreign mirror');
-      }
-      assertNotCancelled(signal);
-      const remaining = Math.max(0, hard - Date.now());
-      if (remaining <= 0) {
-        throw Object.assign(new Error('deferred restored tab is still loading'), { code: 'browser_cdp_timeout' });
-      }
-      const deferred = this.host.deferredRestoreTabs?.get(current.tab_id);
-      const blankDoc = deferred?.blankDocId ?? browser?.documentIdsByTarget?.get?.(current.target_id) ?? current.document_id;
-      if (typeof browser?.whenDocumentMoves !== 'function' || !blankDoc) {
-        throw Object.assign(new Error('deferred restored tab is still loading'), { code: 'browser_cdp_timeout' });
-      }
-      const watch = browser.whenDocumentMoves(current.target_id, blankDoc);
-      let timer, onAbort, onDisposed;
-      const races = [
-        watch.promise,
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(Object.assign(new Error('deferred restored tab is still loading'), { code: 'browser_cdp_timeout' })), remaining);
-        }),
-        new Promise((_, reject) => {
-          onDisposed = () => reject(new Error('MP-11: stale or foreign mirror'));
-          if (disposeCtrl.signal.aborted || stream.disposed) onDisposed();
-          else disposeCtrl.signal.addEventListener('abort', onDisposed, { once: true });
-        }),
-      ];
-      if (signal) {
-        races.push(new Promise((_, reject) => {
-          onAbort = () => reject(stream.disposed || disposeCtrl.signal.aborted
-            ? new Error('MP-11: stale or foreign mirror')
-            : Object.assign(new Error('deferred restored tab is still loading'), { code: 'browser_cdp_timeout' }));
-          if (signal.aborted) onAbort();
-          else signal.addEventListener('abort', onAbort, { once: true });
-        }));
-      }
-      try {
-        await Promise.race(races);
-      } finally {
-        clearTimeout(timer);
-        watch.cancel();
-        if (onDisposed) disposeCtrl.signal.removeEventListener('abort', onDisposed);
-        if (onAbort) signal?.removeEventListener('abort', onAbort);
-      }
-      if (stream.disposed || disposeCtrl.signal.aborted || this.service.streams.get(stream.id) !== stream) {
-        throw new Error('MP-11: stale or foreign mirror');
-      }
-      assertNotCancelled(signal);
-      current = await (this.host.mirrorTarget ?? this.host.displayTarget).call(this.host, { tab_id: stream.tab_id, generation: this.host.generation });
-    }
-    return current;
-  }
-  async buildLive(stream, command, scope, signal, deadline = Date.now(), hurry = stream.hurry, hard = Date.now() + (this.deferredCommitWaitMs ?? this.busyMs ?? BUSY_RENDERER_MS)) {
+  async buildLive(stream, command, scope, signal, deadline = Date.now(), hurry = stream.hurry) {
     const started = timestamp(); let stage = started;
     const mark = name => { this.host.timing?.(`mirror2_${name}`, stage); stage = timestamp(); };
     const busyMs = this.busyMs ?? BUSY_RENDERER_MS, patience = () => Math.max(Math.min(1000, busyMs), busyMs - (timestamp() - started));
@@ -1758,16 +1574,9 @@ export class Mirror2 {
     // MP-08/MP-10: between packets the page session's navigation events keep the document current, so an
     // unchanged document reuses its world without renderer round trips (a busy page answers those only after
     // its task, holding the next long poll and its echo behind it). Anything else resolves afresh.
-    let kept = this.kept(stream, command.generation);
-    let tab = kept?.tab ?? await (this.host.mirrorTarget ?? this.host.displayTarget).call(this.host, { tab_id: stream.tab_id, generation: command.generation });
+    const kept = this.kept(stream, command.generation);
+    const tab = kept?.tab ?? await (this.host.mirrorTarget ?? this.host.displayTarget).call(this.host, { tab_id: stream.tab_id, generation: command.generation });
     assertNotCancelled(signal);
-    if (this.host.isUncommittedDeferredBlank?.(tab)) {
-      kept = null;
-      tab = await this.waitForDeferredBlankCommit(stream, tab, signal, hard);
-      if (stream.initialDocument && !stream.document_id && tab.document_id && tab.document_id !== stream.initialDocument) {
-        stream.initialDocument = tab.document_id;
-      }
-    }
     // MP-08/MP-10/MP-11: negotiate native preview before any observer/CSS work.
     // It is an ordinary protected display, never a raster in the mirror packet.
     const previousDocument = stream.document_id ?? stream.initialDocument;
@@ -1792,7 +1601,6 @@ export class Mirror2 {
     }
     const world = kept?.world ?? prewarmed ?? await this.world(tab, stream, patience), policy = this.host.protection;
     stream.world = world;
-    this.ensureResponseBodyWake();
     if (world.cssFailed) throw new Error('MP-11: mirror CSS observation unavailable');
     mark('world');
     const after = command.after_sequence;
@@ -1835,16 +1643,13 @@ export class Mirror2 {
     // Recent input guards its echo in the document it targeted: a followed link's click must not hold the new page's bytes.
     if (stream.document_id !== tab.document_id) {
       if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
-      if (stream.responseWakeTimer) { clearTimeout(stream.responseWakeTimer); stream.responseWakeTimer = null; }
-      stream.responseSettledSeq = 0;
       this.cancelPostScrollRehover(stream);
       // Observer copy numbers start at a random value in each document.
       stream.snapshotCopy = undefined;
-      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
+      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
-      stream.hasOpaque = false; stream.scrollTilesPending = false; stream.inkStills = new Set(); stream.dormantInkStills = new Set(); stream.videoReadyGen = 0; stream.videoStills = new Set(); stream.unreadableStills = new Map();
-      stream.deferredFrames?.clear(); stream.scrollDirY = 0; stream.scrollDirX = 0; stream.lastScrollPos = null; stream.lastElementScrollPos?.clear(); stream.scrollRebalancePending = false;
+      stream.hasOpaque = false; stream.scrollTilesPending = false;
       stream.pushedDeltas = this.pushedSince(world, stream, tab.document_id); stream.leavingNeedsResync = false; stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); stream.lastFocused = null; stream.hoverScrollEpoch = 0; stream.lastPointer = null;
     }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
@@ -1954,8 +1759,6 @@ export class Mirror2 {
           await this.resolveLossyAdopted(world, snap);
           const framesAt = timestamp();
           // Cross-origin frames: child DOM under the owner, or an opaque region.
-          stream.deferredFrames?.clear();
-          if (Array.isArray(snap.scroll) && snap.scroll.length === 2) stream.lastScrollPos = [Number(snap.scroll[0]) || 0, Number(snap.scroll[1]) || 0];
           const frames = await this.frames.attach(world, stream, snap.nodes.filter(r => r.foreign).map(r => r.id), maskPolicy(stream, policy), tab);
           this.host.timing?.('mirror2_frames', framesAt);
           return frames;
@@ -1999,14 +1802,12 @@ export class Mirror2 {
       const holdBulk = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
       const ops = [], resources = [...delta.resources], childSheets = [...(delta.childSheets ?? [])];
       const scrollKey = JSON.stringify(delta.scroll);
-      let scrolled = false;
       if (scrollKey !== stream.pageScroll) {
         // The first position after a snapshot is not a scroll: it must not leave below-the-fold tiles pending
         // or tear down active direct region leases when the scroll position matches the snapshot.
         const previous = stream.pageScroll ?? (stream.sentScroll ? JSON.stringify(stream.sentScroll) : undefined);
-        scrolled = previous !== undefined && scrollKey !== previous;
+        const scrolled = previous !== undefined && scrollKey !== previous;
         stream.pageScroll = scrollKey;
-        this.noteScrollDirection(stream, delta.scroll);
         const reconciledAt = stream.reconciledScrolls?.get(scrollKey);
         if (scrolled && !(stream.scrollToInFlight > 0) && !(typeof reconciledAt === 'number' && Date.now() - reconciledAt < 500)) {
           stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
@@ -2018,10 +1819,6 @@ export class Mirror2 {
       for (const op of delta.ops) {
         if (op.op === 'scroll') {
           stream.scrollEpoch = (stream.scrollEpoch ?? 0) + 1;
-          if (stream.deferredFrames?.size > 0) {
-            this.noteElementScrollDirection(stream, op.id, op.scroll);
-            stream.scrollRebalancePending = true;
-          }
           if (stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)) continue; // this viewer's own scroll
           stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
           if (stream.hasOpaque) { stream.movedAt = Date.now(); stream.scrollTilesPending = true; }
@@ -2034,20 +1831,11 @@ export class Mirror2 {
           resources.push(...(frames.resources ?? []));
         } else ops.push(op);
       }
-      let rebalanced = null;
-      if (stream.deferredFrames?.size > 0 && typeof this.frames.rebalance === 'function' && (scrolled || stream.scrollRebalancePending)) {
-        stream.scrollRebalancePending = false;
-        rebalanced = await this.frames.rebalance(stream, maskPolicy(stream, policy), tab, holdBulk);
-        if (rebalanced.ops?.length) ops.push(...rebalanced.ops);
-        if (rebalanced.sheetOps?.length) childSheets.push(...rebalanced.sheetOps);
-        if (rebalanced.resources?.length) resources.push(...rebalanced.resources);
-        if (rebalanced.opaqueGrew) { stream.tilesPending = true; stream.tilesAt = 0; }
-      }
       const handed = stream.handed === true; stream.handed = true;
       const children = await this.frames.drain(stream, maskPolicy(stream, policy), tab, holdBulk);
-      stream.handed = handed || Boolean(rebalanced?.ops?.length) || this.carriesChange(children) || children.sheetOps?.length > 0;
+      stream.handed = handed || this.carriesChange(children) || children.sheetOps?.length > 0;
       const childOps = children.ops.filter(op => !(op.op === 'scroll' && stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)));
-      return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...childOps]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed], ...(children.opaqueGrew || rebalanced?.opaqueGrew ? { childOpaqueGrew: true } : {}) });
+      return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...childOps]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed], ...(children.opaqueGrew ? { childOpaqueGrew: true } : {}) });
     };
     let resources = [], prunedOnly = false, leavingSource = false;
     if (staleBudgetFallback) {
@@ -2130,11 +1918,10 @@ export class Mirror2 {
       const fontsAt = timestamp();
       if (!reset && !this.inputBurst(stream)) await this.refreshFonts(stream, world);
       prunedOnly = !reset && this.prunedSheetsOnly(stream, source);
-      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.resourcesReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : this.resourcesReady(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
+      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : this.bulkReady(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
       if (reset) this.host.timing?.('mirror2_fonts', fontsAt);
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
-      let retriedSettled = false;
       while (!reset && !resources.length && this.empty(stream, source) && !this.sheetsDue(stream) && Date.now() < deadline && stream.hurry === hurry && !(yieldable && stream.regionWaiting > 0) && !moved()) {
         if (this.isLeaving(tab, world)) {
           const pushed = this.takePushedDeltas(stream);
@@ -2159,13 +1946,10 @@ export class Mirror2 {
         // Re-check kernel-side bulk eligibility after awaiting syncScriptFonts so a viewer ack that
         // arrived during the await delivers pending sheets or resources immediately instead of parking.
         if (this.sheetsDue(stream)) break;
-        const settledBefore = stream.responseSettledSeq ?? 0;
-        if (this.resourcesReady(stream) && !this.inputBurst(stream) && !(yieldable && stream.regionWaiting > 0)) {
+        if (this.bulkReady(stream) && !this.inputBurst(stream)) {
           resources = await this.materialize(world, stream, null, source.loaded);
           if (resources.length) break;
-          if (!retriedSettled && (stream.responseSettledSeq ?? 0) > settledBefore) { retriedSettled = true; continue; }
         }
-        retriedSettled = false;
         const waitMs = Math.max(1, Math.min(500, refine, this.inputTilesWaitMs(stream), deadline - Date.now()));
         const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
         const drained = await waitDrain(moveWatch, holdContinuation ? `${waitMs},true` : `${waitMs}`);
@@ -2179,10 +1963,7 @@ export class Mirror2 {
         if (this.empty(stream, source)) {
           await this.refreshFonts(stream, world);
           assertLiveStream();
-          resources = this.resourcesReady(stream) && !this.inputBurst(stream) && !(yieldable && stream.regionWaiting > 0) ? await this.materialize(world, stream, null, more.loaded) : [];
-        } else if (this.resourcesReady(stream) && !this.inputBurst(stream) && !(yieldable && stream.regionWaiting > 0) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || this.prunedSheetsOnly(stream, source))) {
-          const prunedRide = this.prunedSheetsOnly(stream, source);
-          resources = await this.materialize(world, stream, null, more.loaded, prunedRide);
+          resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : [];
         }
         if (this.empty(stream, source)) { assertLiveStream(); await this.askWheel(stream, world); }
       }
@@ -2289,23 +2070,14 @@ export class Mirror2 {
     const inputStill = quietDom && this.inputTilesDue(stream);
     // Row 1106: once scrolling settles on a document with opaque regions, capture newly
     // revealed below-the-fold tiles immediately even if tileKeys was empty.
-    let videoReadyStill = false;
     if (!fallback) {
       stream.hasOpaque = source?.opaque !== false || stream.frames.size > 0;
       const opaqueCount = Number.isInteger(source?.opaque_count) ? source.opaque_count : null;
-      const videoReadyGen = Number.isInteger(source?.video_ready_gen) ? source.video_ready_gen : 0;
-      if (reset) {
-        stream.videoReadyGen = videoReadyGen;
-      } else {
+      if (!reset) {
         const addedTile = source?.ops?.some(op => op.op === 'children' && op.nodes?.some(record => record?.kind === 'tile' || record?.foreign));
         const knownMainTiles = stream.tileKeys ? stream.tileKeys.split(',').filter(id => id && !slotOf(id)).length : 0;
         const countGrew = opaqueCount !== null && opaqueCount > (stream.opaqueCount ?? 0);
         const childReveal = source?.childOpaqueGrew === true || (stream.frames.size > 0 && ((source?.childSheets?.length ?? 0) > 0 || source?.ops?.some(op => slotOf(op.id) > 0 && this.hasTileRevealDelta([op]))));
-        if (videoReadyGen !== (stream.videoReadyGen ?? 0)) {
-          videoReadyStill = !sized && !this.recentInput(stream);
-          stream.tilesPending = true;
-          stream.videoReadyGen = videoReadyGen;
-        }
         if (addedTile || countGrew || childReveal || (opaqueCount !== null && opaqueCount > knownMainTiles && this.hasTileRevealDelta(source?.ops, source?.sheets))) {
           stream.tilesPending = true;
         }
@@ -2314,14 +2086,9 @@ export class Mirror2 {
     }
     const scrollStill = !reset && !sized && !fallback && (quietDom || !this.recentInput(stream)) && this.scrollTilesDue(stream);
     const dueStill = !reset && !sized && !fallback && !this.recentInput(stream) && this.tilesDue(stream);
-    const still = reset || sized || inputStill || scrollStill || videoReadyStill || dueStill || (quietDom && !this.recentInput(stream) && !this.scrollingTiles(stream));
+    const still = reset || sized || inputStill || scrollStill || dueStill || (quietDom && !this.recentInput(stream) && !this.scrollingTiles(stream));
     assertLiveStream();
-    if (!fallback && !leavingSource) {
-      const freshKinds = new Map();
-      for (const r of reset ? (source?.nodes ?? []) : []) if (r?.id) freshKinds.set(r.id, r.kind);
-      for (const op of source?.ops ?? []) if (op?.op === 'children') for (const r of op.nodes ?? []) if (r?.id) freshKinds.set(r.id, r.kind);
-      tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill || videoReadyStill, freshKinds);
-    }
+    if (!fallback && !leavingSource) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill);
     mark('tiles');
     if (await this.host.browser.appTabs?.flushDrafts(tab.target_id)) await this.host.sampleLane(tab).run('sample', () => this.host.save());
     // The page session's navigation events arrive in order with the replies above: a cached document equal to the
@@ -2387,30 +2154,6 @@ export class Mirror2 {
       if (wheelOps.length) packet.ops = [...(packet.ops ?? []), ...wheelOps];
     }
     this.regions.record(stream, packet);
-    if (stream.dormantInkStills?.size && stream.regionRecords) {
-      for (const id of stream.dormantInkStills) if (stream.regionRecords.get(id)?.kind !== 'tile') stream.dormantInkStills.delete(id);
-    }
-    if (packet.tiles?.length && stream.regionRecords) {
-      const liveTiles = [];
-      for (const tile of packet.tiles) {
-        if (VALID_TILE_NODE_ID.test(tile.node_id) && stream.regionRecords.get(tile.node_id)?.kind === 'tile') {
-          liveTiles.push(tile);
-        } else {
-          stream.inkStills?.delete(tile.node_id);
-          stream.dormantInkStills?.delete(tile.node_id);
-          stream.videoStills?.delete(tile.node_id);
-          stream.tileHashes?.delete(tile.node_id);
-          stream.realStills?.delete(tile.node_id);
-          stream.opaqueStills?.delete(tile.node_id);
-          stream.unreadableStills?.delete(tile.node_id);
-        }
-      }
-      if (liveTiles.length) packet.tiles = liveTiles;
-      else delete packet.tiles;
-    }
-    if (stream.deferredFrames?.size) {
-      for (const meta of stream.deferredFrames.values()) if (meta?.pendingPublish) delete meta.pendingPublish;
-    }
     if (!reset && attrChangedIds.length) this.regions?.noteAttrNodes?.(stream, attrChangedIds, sequence);
     if (reset) stream.sheetRefs = new Set(stream.knownSheets ?? []);
     dedupeMirrorSheets(packet, stream.sheetRefs ??= new Set());
@@ -2424,7 +2167,7 @@ export class Mirror2 {
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
     // Row 1870: which copy of the page the viewer saw at which sequence, and what changed in it since.
     if (reset && stream.snapshotCopy !== undefined) stream.copies = [...(stream.copies ?? []), { sequence, copy: stream.snapshotCopy, introduced: stream.introduced, identity: stream.identity, lists: stream.lists }].slice(-3);
-    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); }
+    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); }
     stream.header = sent; stream.sentScroll = header.scroll;
     if (reset) stream.pageScroll = JSON.stringify(header.scroll);
     // A position the viewer did not set has reached it: echoes count again.
@@ -2438,13 +2181,7 @@ export class Mirror2 {
     if (!follows) this.layoutMoved(stream, tab, layoutKey);
     const wireBytes = this.remember(stream, sequence, wire, reset);
     stream.handed = false;
-    const sentAt = Date.now();
-    if (wireBytes >= BULK_PACKET_BYTES) {
-      stream.bulkSeq = sequence;
-      (stream.inflightBulk ??= new Map()).set(sequence, { bytes: wireBytes, sentAt });
-    } else if (reset) {
-      (stream.ackTimed ??= new Map()).set(sequence, sentAt);
-    }
+    if (wireBytes >= BULK_PACKET_BYTES) stream.bulkSeq = sequence;
     if (!reset && packetAffectsRegionLayout(packet.ops)) this.regions.revalidateStreamLeases?.(stream);
     mark('serialize'); this.host.timing?.('mirror2_total', started);
     return wire;
@@ -2568,7 +2305,7 @@ export class Mirror2 {
     }
     return delta;
   }
-  empty(stream, source) { return this.emptyDom(stream, source) && !this.tilesDue(stream) && !this.inputTilesDue(stream) && !(stream.scrollRebalancePending && stream.deferredFrames?.size > 0) && !(this.followsLayout(stream) && this.sizeDue(stream)); }
+  empty(stream, source) { return this.emptyDom(stream, source) && !this.tilesDue(stream) && !this.inputTilesDue(stream) && !(this.followsLayout(stream) && this.sizeDue(stream)); }
   // Protocol 1015: a stream whose viewer asked for `layout_delta` follows page size changes by delta: the viewer lays its
   // copy out itself. Deferred boxes (an incomplete copy) keep the old layout's geometry. Another width moves nearly every
   // box, so such a copy is read again; another height moves only what is sized or placed by the window's height, and the
@@ -2657,48 +2394,8 @@ export class Mirror2 {
     }
     return now;
   }
-  isSlowLink(stream) { return (stream.ackRttMs ?? 0) >= SLOW_LINK_ACK_MS; }
-  packetBytes(stream) { return this.recentInput(stream) ? INPUT_PACKET_BYTES : this.isSlowLink(stream) ? SLOW_RESOURCE_PACKET_BYTES : RESOURCE_PACKET_BYTES; }
-  resourcePipelineBytes(stream) { return this.isSlowLink(stream) ? SLOW_RESOURCE_PIPELINE_BYTES : RESOURCE_PIPELINE_BYTES; }
-  recordAckRtt(stream, sentAt) {
-    if (!Number.isFinite(sentAt)) return;
-    const sample = Date.now() - sentAt;
-    if (sample < 0 || sample > 5000) return;
-    stream.ackRttMs = stream.ackRttMs === undefined ? sample : Math.round(stream.ackRttMs * 0.6 + sample * 0.4);
-  }
-  pruneInflightBulk(stream) {
-    const acked = stream.acked ?? 0;
-    let latestSeq = 0;
-    let latestSentAt;
-    if (stream.ackTimed?.size) {
-      for (const [seq, sentAt] of stream.ackTimed) {
-        if (seq <= acked) {
-          stream.ackTimed.delete(seq);
-          if (seq > latestSeq) { latestSeq = seq; latestSentAt = sentAt; }
-        }
-      }
-    }
-    let total = 0;
-    if (stream.inflightBulk?.size) {
-      for (const [seq, entry] of stream.inflightBulk) {
-        const bytes = typeof entry === 'number' ? entry : entry.bytes;
-        if (seq <= acked) {
-          stream.inflightBulk.delete(seq);
-          if (typeof entry === 'object' && seq > latestSeq) { latestSeq = seq; latestSentAt = entry.sentAt; }
-        } else {
-          total += bytes;
-        }
-      }
-    }
-    if (latestSentAt !== undefined && stream.hiddenAt === undefined) this.recordAckRtt(stream, latestSentAt);
-    return total;
-  }
-  inflightBulkBytes(stream) {
-    if (stream.inflightBulk) return this.pruneInflightBulk(stream);
-    return this.bulkReady(stream) ? 0 : this.resourcePipelineBytes(stream);
-  }
+  packetBytes(stream) { return this.recentInput(stream) ? INPUT_PACKET_BYTES : RESOURCE_PACKET_BYTES; }
   bulkReady(stream) { return (stream.bulkSeq ?? 0) <= (stream.acked ?? 0); }
-  resourcesReady(stream) { return this.recentInput(stream) ? this.bulkReady(stream) : this.inflightBulkBytes(stream) < this.resourcePipelineBytes(stream); }
   sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0 || Boolean(this.frames.hasPendingSheets?.(stream))) && !this.recentInput(stream) && this.bulkReady(stream); }
   // Pruned first-paint full copies already have every active selector on the viewer; let ready
   // fonts and in-viewport images complete handover before shipping unused full CSS rules.
@@ -2755,51 +2452,23 @@ export class Mirror2 {
     }
     return due;
   }
-  noteScrollDirection(stream, nextScroll) {
-    if (!Array.isArray(nextScroll) || nextScroll.length !== 2) return;
-    const x = Number(nextScroll[0]) || 0, y = Number(nextScroll[1]) || 0;
-    const prev = stream.lastScrollPos;
-    stream.lastScrollPos = [x, y];
-    if (!prev) return;
-    const dx = x - prev[0], dy = y - prev[1];
-    if (dy !== 0) stream.scrollDirY = dy > 0 ? 1 : -1;
-    if (dx !== 0) stream.scrollDirX = dx > 0 ? 1 : -1;
-    if ((dx !== 0 || dy !== 0) && stream.deferredFrames?.size > 0) stream.scrollRebalancePending = true;
-  }
-  noteElementScrollDirection(stream, id, nextScroll) {
-    if (!id || !Array.isArray(nextScroll) || nextScroll.length !== 2) return;
-    const x = Number(nextScroll[0]) || 0, y = Number(nextScroll[1]) || 0;
-    const map = stream.lastElementScrollPos ?? (stream.lastElementScrollPos = new Map());
-    const prev = map.get(id) ?? [0, 0];
-    map.set(id, [x, y]);
-    if (map.size > 64) map.delete(map.keys().next().value);
-    const dx = x - prev[0], dy = y - prev[1];
-    if (dy !== 0) stream.scrollDirY = dy > 0 ? 1 : -1;
-    if (dx !== 0) stream.scrollDirX = dx > 0 ? 1 : -1;
-    if ((dx !== 0 || dy !== 0) && stream.deferredFrames?.size > 0) stream.scrollRebalancePending = true;
-  }
-  hasPresentedRegion(stream, id) {
-    if (typeof this.regions?.hasPresentedDisplay === 'function') return this.regions.hasPresentedDisplay(stream, id);
-    return Boolean(this.regions?.hasActiveDisplay?.(stream, id));
-  }
   scrollingTiles(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt < SETTLE_MS; }
   scrollTilesDue(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt >= SETTLE_MS; }
   tilesDue(stream) { return this.scrollTilesDue(stream) || (this.hasUnbackedTiles(stream) || stream.tilesPending) && Date.now() - stream.tilesAt >= TILE_REFRESH_MS && !this.recentInput(stream) && !this.scrollingTiles(stream); }
   hasUnbackedTiles(stream) {
     if (!stream.tileKeys) return false;
-    for (const id of stream.tileKeys.split(',')) if (id && !this.hasPresentedRegion(stream, id)) return true;
+    for (const id of stream.tileKeys.split(',')) if (id && !this.regions?.hasActiveDisplay?.(stream, id)) return true;
     return false;
   }
-  hasInputTileWatch(stream) { return this.hasUnbackedTiles(stream) || Boolean(stream.inkStills?.size) || Boolean(stream.dormantInkStills?.size); }
   inputTilesWaitMs(stream) {
-    if (!((stream.tilesDirtyAt ?? 0) > (stream.tilesInputAt ?? 0)) || !this.hasInputTileWatch(stream)) return Infinity;
+    if (!((stream.tilesDirtyAt ?? 0) > (stream.tilesInputAt ?? 0)) || !this.hasUnbackedTiles(stream)) return Infinity;
     return Math.max(1, stream.tilesDirtyAt + INPUT_TILE_SETTLE_MS - Date.now());
   }
   inputTilesDue(stream) {
-    return (stream.tilesDirtyAt ?? 0) > (stream.tilesInputAt ?? 0) && this.hasInputTileWatch(stream) && Date.now() - stream.tilesDirtyAt >= INPUT_TILE_SETTLE_MS;
+    return (stream.tilesDirtyAt ?? 0) > (stream.tilesInputAt ?? 0) && this.hasUnbackedTiles(stream) && Date.now() - stream.tilesDirtyAt >= INPUT_TILE_SETTLE_MS;
   }
   scheduleInputTileWake(stream) {
-    if (!this.hasInputTileWatch(stream) || stream.inputTileWakeTimer) return;
+    if (!this.hasUnbackedTiles(stream) || stream.inputTileWakeTimer) return;
     const delay = this.inputTilesWaitMs(stream);
     if (!Number.isFinite(delay)) return;
     stream.inputTileWakeTimer = setTimeout(() => {
@@ -3370,7 +3039,7 @@ export class Mirror2 {
     const current=()=>owner?owner.assertCurrent():assertCurrentDocument(world.connection,world.sessionId,tab.target_id,tab.document_id);
     await current();
     await this.protectTargets(world, tab, maskPolicy(stream, this.host.protection));
-    const boxes = [...(await this.evaluate(world, `${world.ref}.regionBoxes()`)).filter(b => !stream.frames.has(b.id) && !stream.deferredFrames?.has(b.id)), ...await this.frames.regionBoxes(stream, world, tab, maskPolicy(stream, this.host.protection))];
+    const boxes = [...(await this.evaluate(world, `${world.ref}.regionBoxes()`)).filter(b => !stream.frames.has(b.id)), ...await this.frames.regionBoxes(stream, world, tab, maskPolicy(stream, this.host.protection))];
     await current();
     assertNotCancelled(signal); return boxes;
   }
@@ -3391,7 +3060,7 @@ export class Mirror2 {
     const current = () => owner ? owner.assertCurrent() : assertCurrentDocument(world.connection, world.sessionId, tab.target_id, tab.document_id);
     await current();
     await this.protectTargets(world, tab, maskPolicy(stream, this.host.protection));
-    if (stream.frames.has(regionId) || stream.deferredFrames?.has(regionId)) {
+    if (stream.frames.has(regionId)) {
       await current();
       assertNotCancelled(signal);
       return { missing: 'frame' };
@@ -3401,11 +3070,11 @@ export class Mirror2 {
     assertNotCancelled(signal);
     return result && typeof result === 'object' ? result : { missing: 'shape' };
   }
-  async opaqueBoxes(world, stream, viewport = null) { return [...(await this.evaluate(world, `${world.ref}.opaqueBoxes()`)).filter(b => !b.foreign || (!stream.frames.has(b.id) && !stream.deferredFrames?.has(b.id))), ...await this.frames.opaqueBoxes(stream, world, viewport)]; }
-  async tiles(world, tab, stream, reset, still, none = false, force = false, freshKinds = null) {
+  async opaqueBoxes(world, stream) { return [...(await this.evaluate(world, `${world.ref}.opaqueBoxes()`)).filter(b => !b.foreign || !stream.frames.has(b.id)), ...await this.frames.opaqueBoxes(stream, world)]; }
+  async tiles(world, tab, stream, reset, still, none = false, force = false) {
     // No opaque region in the page and no attached frame: nothing to place or capture. A DOM echo does not wait
     // for an evaluation in the page's next task (MP-08 click path, 8-12 ms behind a busy source page).
-    if (none && !stream.frames.size) { stream.tileKeys = ''; stream.tilesPending = false; stream.hasOpaque = false; stream.scrollTilesPending = false; stream.inkStills?.clear(); stream.dormantInkStills?.clear(); return []; }
+    if (none && !stream.frames.size) { stream.tileKeys = ''; stream.tilesPending = false; stream.hasOpaque = false; stream.scrollTilesPending = false; return []; }
     // MP-08/MP-10: a DOM packet right after viewer input carries no still; its regions (and the 25% budget)
     // are measured by the next quiet packet, so an echo does not wait for an evaluation in a busy page.
     if (!reset && !still && this.recentInput(stream)) { stream.tilesPending = true; return []; }
@@ -3416,47 +3085,15 @@ export class Mirror2 {
     }
     stream.tilesPending = false;
     const scrollMark = stream.movedAt;
-    const viewport = this.host.pageSize(tab.tab_id);
-    const area = b => b.ink ?? b.box;
-    const visibleAreaOf = b => {
-      const [bx, by, bw, bh] = area(b);
-      const w = Math.max(0, Math.min(viewport.width, bx + bw) - Math.max(0, bx));
-      const h = Math.max(0, Math.min(viewport.height, by + bh) - Math.max(0, by));
-      return w * h;
-    };
-    const allBoxes = await this.opaqueBoxes(world, stream, viewport);
-    const nearVideos = allBoxes.filter(b => b.nearVideo === true);
-    let boxes = allBoxes.filter(b => !b.nearVideo && visibleAreaOf(b) > 0);
+    let boxes = await this.opaqueBoxes(world, stream);
     stream.tileKeys = boxes.map(b => b.id).join(',');
+    // Opaque regions over most of the viewport are carried by their region video leases alone (viewport-clipped): their
+    // lossless stills would be megabytes ahead of the page copy's handover. Media area never retires the page copy.
+    // A lease captures the browser's native window: a headless browser (always on macOS) has none, so the still stays.
+    const viewport = this.host.pageSize(tab.tab_id);
     const clearScrollTiles = () => { if (stream.movedAt === scrollMark) stream.scrollTilesPending = false; };
-    // The viewer keeps a still until replaced: unchanged pixels are not sent again.
-    if (reset || !stream.tileHashes) stream.tileHashes = new Map();
-    // T3: the regions whose last sent still was proven opaque from its own pixels (elementPixels' `opaque`), never shown.
-    if (reset || !stream.opaqueStills) stream.opaqueStills = new Set();
-    // Regions whose viewer still is a real picture (not CLEAR_STILL): a clear readback replaces one only when proven (own.flat).
-    if (reset || !stream.realStills) stream.realStills = new Set();
-    // Closed-root hosts whose viewer currently draws an external ink still (`b.ink`) and hosts cleared once their modal closed.
-    if (reset || !stream.inkStills) stream.inkStills = new Set();
-    if (reset || !stream.dormantInkStills) stream.dormantInkStills = new Set();
-    // Row 2842: kernel-owned bounded FIFO/LRU of <video> stills so off-screen video stills stay <= MAX_NEAR_VIDEO_STILLS
-    // in lockstep between kernel and viewer (evictions emit CLEAR_STILL so scroll-back always re-captures cleanly).
-    if (reset || !stream.videoStills) stream.videoStills = new Set();
-    // Skip re-probing unreadable/clear overBudget startOnly and pendingNear regions on every scroll packet
-    // until their size, attributes, video decode gen, or discrete page input changes (or document resets).
-    if (reset || !stream.unreadableStills) stream.unreadableStills = new Map();
-    const visibleIds = new Set(boxes.map(b => b.id));
-    const missingInk = !reset && stream.inkStills.size ? [...stream.inkStills].filter(id => !visibleIds.has(id)) : [];
-    const hasPendingVideoEvictions = !reset && (stream.videoStills?.size ?? 0) > MAX_NEAR_VIDEO_STILLS;
-    if (!boxes.length && !nearVideos.length && !hasPendingVideoEvictions && !missingInk.length) {
-      if (reset || force || (still && this.scrollTilesDue(stream))) clearScrollTiles();
-      if (still && stream.tilesDirtyAt) {
-        const now = Date.now();
-        stream.tilesInputAt = Math.max(stream.tilesInputAt ?? 0, stream.tilesDirtyAt, Math.min(stream.inputAt || now, now));
-        if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
-      }
-      return [];
-    }
-    if (!still) { if (missingInk.length) stream.tilesPending = true; return []; }
+    if (!boxes.length) { if (reset || force || (still && this.scrollTilesDue(stream))) clearScrollTiles(); return []; }
+    if (!still) return [];
     clearScrollTiles();
     const tileCaptureAt = Date.now();
     stream.tilesAt = tileCaptureAt;
@@ -3464,230 +3101,77 @@ export class Mirror2 {
       stream.tilesInputAt = Math.max(stream.tilesInputAt ?? 0, stream.tilesDirtyAt, Math.min(stream.inputAt || tileCaptureAt, tileCaptureAt));
       if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
     }
-    const unreadableKey = b => `${Math.round(b.box[2])}x${Math.round(b.box[3])}:${stream.attrSequence?.get(b.id) ?? 0}:${b.video || b.nearVideo ? (stream.videoReadyGen ?? 0) : (stream.inputAt ?? 0)}`;
-    const markUnreadable = b => {
-      if (stream.unreadableStills.size >= 256 && !stream.unreadableStills.has(b.id)) stream.unreadableStills.delete(stream.unreadableStills.keys().next().value);
-      stream.unreadableStills.set(b.id, unreadableKey(b));
-    };
-    const currentNearIds = new Set(nearVideos.map(b => b.id));
-    const isKnownTile = id => {
-      if (typeof id !== 'string' || !id) return false;
-      if (freshKinds?.has(id)) return VALID_TILE_NODE_ID.test(id) && freshKinds.get(id) === 'tile';
-      if (!reset && stream.regionRecords) return VALID_TILE_NODE_ID.test(id) && stream.regionRecords.get(id)?.kind === 'tile';
-      return true;
-    };
-    const validTilePayload = tile =>
-      tile && Number.isFinite(tile.x) && Number.isFinite(tile.y)
-      && Number.isFinite(tile.width) && Number.isFinite(tile.height)
-      && tile.width > 0 && tile.height > 0
-      && typeof tile.data_base64 === 'string' && tile.data_base64.length <= MAX_TILE_BYTES;
-    const forgetTile = id => {
-      stream.inkStills.delete(id);
-      stream.dormantInkStills.delete(id);
-      stream.videoStills.delete(id);
-      stream.tileHashes.delete(id);
-      stream.realStills.delete(id);
-      stream.opaqueStills.delete(id);
-      stream.unreadableStills.delete(id);
-    };
-    const trackVideoStill = id => {
-      stream.videoStills.delete(id);
-      stream.videoStills.add(id);
-    };
-    const evictOffscreenVideoStills = () => {
-      let offscreenCount = 0;
-      for (const id of stream.videoStills) if (!visibleIds.has(id)) offscreenCount++;
-      while (offscreenCount > MAX_NEAR_VIDEO_STILLS) {
-        let victim = null;
-        for (const cand of stream.videoStills) {
-          if (!visibleIds.has(cand) && !currentNearIds.has(cand)) { victim = cand; break; }
-        }
-        if (!victim) {
-          for (const cand of stream.videoStills) {
-            if (!visibleIds.has(cand)) { victim = cand; break; }
-          }
-        }
-        if (!victim) break;
-        if (!isKnownTile(victim)) {
-          stream.videoStills.delete(victim);
-          stream.tileHashes.delete(victim);
-          stream.realStills.delete(victim);
-          stream.opaqueStills.delete(victim);
-          stream.unreadableStills.delete(victim);
-          offscreenCount--;
-          continue;
-        }
-        if (out.length >= MAX_PACKET_TILES) {
-          stream.tilesPending = true;
-          break;
-        }
-        stream.videoStills.delete(victim);
-        stream.tileHashes.delete(victim);
-        stream.realStills.delete(victim);
-        stream.opaqueStills.delete(victim);
-        stream.unreadableStills.delete(victim);
-        out.push({ node_id: victim, x: 0, y: 0, width: 1, height: 1, data_base64: CLEAR_STILL });
-        offscreenCount--;
-      }
-    };
+    // The viewer keeps a still until replaced: unchanged pixels are not sent again.
+    if (reset || !stream.tileHashes) stream.tileHashes = new Map();
+    // T3: the regions whose last sent still was proven opaque from its own pixels (elementPixels' `opaque`), never shown.
+    if (reset || !stream.opaqueStills) stream.opaqueStills = new Set();
+    // Regions whose viewer still is a real picture (not CLEAR_STILL): a clear readback replaces one only when proven (own.flat).
+    if (reset || !stream.realStills) stream.realStills = new Set();
+    // Skip redundant 1 Hz lossless PNG stills for regions already painted by an active live region video display
+    // before checking regionOverBudget so an active video lease never starves stills for other unbacked regions.
+    if (!reset && this.regions?.hasActiveDisplay) boxes = boxes.filter(b => !this.regions.hasActiveDisplay(stream, b.id));
+    if (!boxes.length) return [];
+    // Row 448: the refresh is done even when its leases carry the pixels. Left due, it ended every long poll at once:
+    // a static full-page canvas answered each credit with an empty packet (~1300 a second) and its leases churned.
+    // Only regions with a positive own box can open a region video lease; a 0x0 closed_shadow host paints via its ink still alone.
+    if (this.host.h264 !== false && this.host.chromium?.display && regionOverBudget(boxes.filter(b => b.box[2] > 0 && b.box[3] > 0), viewport)) {
+      boxes = boxes.filter(b => !(b.box[2] > 0 && b.box[3] > 0));
+      if (!boxes.length) return [];
+    }
     const scale = this.host.scales.get(tab.tab_id) ?? 1, out = [], shots = [];
     // A still that does not fit what is left of the packet's budget, even at the lowest density, follows at the next refresh.
     // T3: each region's own pixels may take an even share of what is left, so the first of two stills over one box (subvysion:
     // a hidden video under the canvas that paints it) cannot leave the one on top at a lower density; a share it leaves unused
     // goes to the regions after it.
     let budget = STILL_PACKET_BYTES;
-
-    const send = (id, { opaque, ...tile }) => {
-      if (!isKnownTile(id) || !validTilePayload(tile)) return false;
-      const digest = createHash('sha256').update(`${tile.x},${tile.y},${tile.width},${tile.height},${tile.data_base64}`).digest('hex');
-      if (stream.tileHashes.get(id) === digest) return false;
-      if (out.length >= MAX_PACKET_TILES) { stream.tilesPending = true; return false; }
-      stream.tileHashes.set(id, digest);
-      budget -= tile.data_base64.length;
-      out.push({ node_id: id, ...tile });
-      if (opaque === true) stream.opaqueStills.add(id); else stream.opaqueStills.delete(id);
-      if (tile.data_base64 === CLEAR_STILL) stream.realStills.delete(id); else { stream.realStills.add(id); stream.unreadableStills.delete(id); }
-      return true;
-    };
-    if (missingInk.length) {
-      const bySlot = new Map();
-      for (const id of missingInk) {
-        const slot = slotOf(id);
-        let list = bySlot.get(slot);
-        if (!list) bySlot.set(slot, list = []);
-        list.push(id);
-      }
-      for (const [slot, ids] of bySlot) {
-        const owner = slot ? stream.frameSlots?.get(slot)?.child : world;
-        if (!owner) { for (const id of ids) forgetTile(id); continue; }
-        const localIds = slot ? ids.map(localId) : ids;
-        const check = await this.evaluate(owner, `${owner.ref}.emptyInk(${JSON.stringify(localIds)})`, true).catch(() => null);
-        if (!check || typeof check !== 'object') continue;
-        for (const lid of check.gone ?? []) forgetTile(slot ? rebaseId(lid, slot) : lid);
-        for (const lid of check.clear ?? []) {
-          const id = slot ? rebaseId(lid, slot) : lid;
-          if (!isKnownTile(id)) { forgetTile(id); continue; }
-          if (out.length >= MAX_PACKET_TILES) { stream.tilesPending = true; continue; }
-          send(id, { x: 0, y: 0, width: 1, height: 1, data_base64: CLEAR_STILL });
-          stream.inkStills.delete(id);
-          stream.dormantInkStills.add(id);
-        }
-      }
-    }
-    // Row 2961: skip a still ONLY when a bound live region display has actually presented its first frame.
-    // Row 448 + Row 2961: when unpresented regions exceed 60% of the viewport on a headed display, keep one compact
-    // elementPixels start picture where a video or canvas gives its own pixels (!realStills.has(id)), and never
-    // fall through to a whole-page Page.captureScreenshot (shots).
-    if (!reset) boxes = boxes.filter(b => !this.hasPresentedRegion(stream, b.id));
-    const overBudget = this.host.h264 !== false && this.host.chromium?.display && regionOverBudget(boxes.filter(b => b.box[2] > 0 && b.box[3] > 0), viewport);
-    if (overBudget) {
-      boxes = boxes
-        .filter(b => !(b.box[2] > 0 && b.box[3] > 0) || (!b.foreign && !b.posterOnly && !stream.realStills.has(b.id) && stream.unreadableStills.get(b.id) !== unreadableKey(b)))
-        .map(b => (b.box[2] > 0 && b.box[3] > 0 ? { ...b, startOnly: true } : b));
-    }
-    const pendingNear = nearVideos
-      .filter(b => !b.foreign && !slotOf(b.id) && !stream.realStills.has(b.id) && !this.hasPresentedRegion(stream, b.id) && stream.unreadableStills.get(b.id) !== unreadableKey(b))
-      .slice(0, MAX_NEAR_VIDEO_STILLS);
-    if (!boxes.length && !pendingNear.length && !hasPendingVideoEvictions) return out;
+    const send = (id, { opaque, ...tile }) => { const digest = createHash('sha256').update(`${tile.x},${tile.y},${tile.width},${tile.height},${tile.data_base64}`).digest('hex'); if (stream.tileHashes.get(id) === digest) return; stream.tileHashes.set(id, digest); budget -= tile.data_base64.length; out.push({ node_id: id, ...tile }); if (opaque === true) stream.opaqueStills.add(id); else stream.opaqueStills.delete(id); if (tile.data_base64 === CLEAR_STILL) stream.realStills.delete(id); else stream.realStills.add(id); };
     // T3: a region an opaque still covers from above (coveredBy) is never seen: the regions on top take the budget first, and a
     // covered one is skipped while its cover's still in the viewer was proven opaque (opaqueStills); otherwise it is captured.
-    // Within each tier, unbacked tiles and larger visible regions take the packet budget first.
     const main = boxes.filter(b => !b.foreign && !slotOf(b.id)).map(b => b.id);
     const covers = main.length > 1 ? await this.evaluate(world, `${world.ref}.coveredBy(${JSON.stringify(main)})`, true).catch(() => ({})) ?? {} : {};
-    const rankVisible = (a, b) => Number(stream.realStills.has(a.id)) - Number(stream.realStills.has(b.id)) || visibleAreaOf(b) - visibleAreaOf(a);
-    const uncoveredBoxes = boxes.filter(b => !covers[b.id]).sort(rankVisible);
-    const coveredBoxes = boxes.filter(b => covers[b.id]).sort(rankVisible);
-    const order = [...uncoveredBoxes, ...coveredBoxes], uncovered = uncoveredBoxes.length;
+    const order = [...boxes.filter(b => !covers[b.id]), ...boxes.filter(b => covers[b.id])], uncovered = order.length - Object.keys(covers).length;
     for (const [index, b] of order.entries()) {
       // The cover's still that the viewer shows (now or before) must itself be proven opaque: a moving cover proven on one frame
       // and captured on the next can be transparent there.
       if (covers[b.id] && stream.opaqueStills.has(covers[b.id])) continue;
       // An unloaded <video poster> without native controls paints only its poster, which the viewer already renders from record.res.
       if (b.posterOnly && !stream.realStills.has(b.id)) continue;
-      const slot = slotOf(b.id), owner = slot ? stream.frameSlots.get(slot)?.child : world, rawShare = Math.floor(budget / (index < uncovered ? uncovered - index : order.length - index));
-      const share = b.startOnly ? Math.min(rawShare, NEAR_VIDEO_STILL_BUDGET) : rawShare;
-      if (share <= 0) continue;
+      const slot = slotOf(b.id), owner = slot ? stream.frameSlots.get(slot)?.child : world, share = Math.floor(budget / (index < uncovered ? uncovered - index : order.length - index));
       const own = b.foreign || !owner ? null : await this.evaluate(owner, `${owner.ref}.elementPixels(${JSON.stringify(slot ? localId(b.id) : b.id)},${scale},${share})`, true).catch(() => null);
       if (!own) stream.opaqueStills.delete(b.id); // no still of its own this time: it proves nothing
       // YM-C1: a transformed, faded or stacked canvas whose own pixels read clear shows the page through it: a transparent
       // still replaces the viewer's placeholder (its screenshot would hold its compositing, applied again by the mirror).
-      if (own?.clear) { if (b.distorted && b.distorted !== 'canvas') { if (own.flat || !stream.realStills.has(b.id)) send(b.id, { x: 0, y: 0, width: b.box[2], height: b.box[3], data_base64: CLEAR_STILL }); } else if (!b.startOnly) shots.push(b); if (b.startOnly) markUnreadable(b); }
-      else if (own && typeof own.data_base64 === 'string') { if (send(b.id, own) && b.video) trackVideoStill(b.id); }
+      if (own?.clear) { if (b.distorted && b.distorted !== 'canvas') { if (own.flat || !stream.realStills.has(b.id)) send(b.id, { x: 0, y: 0, width: b.box[2], height: b.box[3], data_base64: CLEAR_STILL }); } else shots.push(b); }
+      else if (own) send(b.id, own);
       // A distorted region's screenshot already holds its compositing: as the element's background the mirrored DOM
       // would apply the transform/opacity again, so such a region carries no still (its video lease shows it).
       // The canvas marker only selects video placement; its untransformed PNG fallback remains valid.
-      else if (!b.startOnly && (!b.distorted || b.distorted === 'canvas')) shots.push(b);
-      else if (b.startOnly) markUnreadable(b);
+      else if (!b.distorted || b.distorted === 'canvas') shots.push(b);
     }
-    if (pendingNear.length && budget > 0) {
-      for (let i = 0; i < pendingNear.length && budget > 0; i++) {
-        const b = pendingNear[i];
-        const share = Math.min(Math.floor(budget / (pendingNear.length - i)), NEAR_VIDEO_STILL_BUDGET);
-        if (share <= 0) break;
-        const own = await this.evaluate(world, `${world.ref}.elementPixels(${JSON.stringify(b.id)},${scale},${share})`, true).catch(() => null);
-        if (!own || own.clear || typeof own.data_base64 !== 'string') { markUnreadable(b); continue; }
-        if (send(b.id, own)) trackVideoStill(b.id);
-      }
-    }
-    evictOffscreenVideoStills();
     if (!shots.length) return out;
     // Do not block initial reset DOM delivery on a slow CDP viewport screenshot crop when a live display is present;
     // capture the crop on the immediately following credit once the page copy is already painted.
     if (reset && this.host.h264 !== false && this.host.chromium?.display) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
     if (budget <= 0) return out;
     boxes = shots;
-    const readVideoLayers = async b => {
-      const slot = slotOf(b.id), owner = slot ? stream.frameSlots?.get(slot)?.child : world;
-      if (!owner) return { layers: [], exclude: [] };
-      const raw = await this.evaluate(owner, `${owner.ref}.videoLayers(${JSON.stringify(slot ? localId(b.id) : b.id)})`).catch(() => []);
-      if (raw === null) return null;
-      if (Array.isArray(raw)) return { layers: raw, exclude: [] };
-      return { layers: Array.isArray(raw?.layers) ? raw.layers : [], exclude: Array.isArray(raw?.exclude) ? raw.exclude : [] };
-    };
-    const sameQuads = (a, b) => {
-      const la = a ?? [], lb = b ?? [];
-      if (la.length !== lb.length) return false;
-      for (let i = 0; i < la.length; i++) {
-        for (let j = 0; j < 4; j++) if (la[i]?.[j] !== lb[i]?.[j]) return false;
-      }
-      return true;
-    };
-    const sameLayerState = (a, b) => sameQuads(a?.layers, b?.layers) && sameQuads(a?.exclude, b?.exclude);
-    const videoLayers = new Map();
-    const occludedVideos = new Set();
-    for (const b of boxes) {
-      if (b.layers?.length) { videoLayers.set(b.id, { layers: b.layers, exclude: [] }); continue; }
-      if (!b.video || b.foreign) continue;
-      const state = await readVideoLayers(b);
-      if (state === null) { occludedVideos.add(b.id); continue; }
-      if (state.layers.length) videoLayers.set(b.id, state);
-    }
-    // Never bake an opaque cover (e.g. a cookie modal) into a video's fallback still; retry at the next refresh or input.
-    if (occludedVideos.size) {
-      stream.tilesPending = true;
-      boxes = boxes.filter(b => !occludedVideos.has(b.id));
-      if (!boxes.length) return out;
-    }
     // A closed root's still covers what its content paints (ink), placed relative to its host's box.
+    const area = b => b.ink ?? b.box;
     const x0 = Math.max(0, Math.floor(Math.min(...boxes.map(b => area(b)[0])))), y0 = Math.max(0, Math.floor(Math.min(...boxes.map(b => area(b)[1]))));
     const x1 = Math.min(viewport.width, Math.ceil(Math.max(...boxes.map(b => area(b)[0] + area(b)[2])))), y1 = Math.min(viewport.height, Math.ceil(Math.max(...boxes.map(b => area(b)[1] + area(b)[3]))));
     if (x1 <= x0 || y1 <= y0) return out;
     const clip = { x: x0, y: y0, width: x1 - x0, height: y1 - y0, scale: 1 };
+    const videoLayers = new Map();
+    for (const b of boxes) {
+      if (b.layers?.length) { videoLayers.set(b.id, b.layers); continue; }
+      if (!b.video || b.foreign) continue;
+      const slot = slotOf(b.id), owner = slot ? stream.frameSlots?.get(slot)?.child : world;
+      if (!owner) continue;
+      const layers = await this.evaluate(owner, `${owner.ref}.videoLayers(${JSON.stringify(slot ? localId(b.id) : b.id)})`).catch(() => []);
+      if (layers?.length) videoLayers.set(b.id, layers);
+    }
     const masks = await captureRegionMasks(world.connection, world.sessionId);
     const captured = await this.host.screenshot(tab, clip);
     const protectedRegions = await masks.afterCapture({ width: viewport.width * scale, height: viewport.height * scale });
-    // Re-read videoLayers after the screenshot so a backdrop or modal that appeared or vanished mid-capture is discarded
-    // instead of applying stale withoutLayers() math to the wrong pixels.
-    const racedVideos = new Set();
-    for (const b of boxes) {
-      if (b.layers?.length || !b.video || b.foreign) continue;
-      const after = await readVideoLayers(b);
-      if (after === null || !sameLayerState(videoLayers.get(b.id), after)) racedVideos.add(b.id);
-    }
-    if (racedVideos.size) {
-      stream.tilesPending = true;
-      stream.tilesAt = Math.min(stream.tilesAt, Date.now() - TILE_REFRESH_MS + 150);
-    }
     const decoded = decodePng(captured.data_base64, scale);
     // Row 532: refuse to slice opaque regions from a screenshot whose physical dimensions disagree with the clip*scale
     // coordinate space (e.g. a DPR1 surface during a DPR2 tab scale), which would crop another region's pixels into a tile.
@@ -3695,35 +3179,19 @@ export class Mirror2 {
       stream.tilesAt = 0; stream.tilesPending = true; return out;
     }
     const frame = maskPixels(decoded, protectedRegions.map(r => [r.x - clip.x * scale, r.y - clip.y * scale, r.width, r.height]));
-    for (const [index, b] of boxes.entries()) {
+    for (const b of boxes) {
       if (budget <= 0) break;
-      const remaining = boxes.length - index;
-      const shotBudget = remaining > 1 ? Math.max(Math.min(budget, 16384), Math.floor(budget / remaining)) : budget;
       const { id, box } = b, [ax, ay, aw, ah] = area(b);
-      if (racedVideos.has(id)) continue;
       const left = Math.max(ax, x0), top = Math.max(ay, y0), right = Math.min(ax + aw, x1), bottom = Math.min(ay + ah, y1);
       const x = Math.floor((left - x0) * scale), y = Math.floor((top - y0) * scale);
       const w = Math.min(frame.width, Math.ceil((right - x0) * scale)) - x, h = Math.min(frame.height, Math.ceil((bottom - y0) * scale)) - y;
       if (w <= 0 || h <= 0) continue;
       let still = regionPixels(frame, x, y, w, h), data;
-      const entry = videoLayers.get(id);
-      if (entry?.layers?.length) {
-        const ox = x / scale + x0 - box[0], oy = y / scale + y0 - box[1];
-        const excludePx = entry.exclude.map(([rx, ry, rw, rh]) => {
-          const ex = Math.floor((rx - ox) * scale), ey = Math.floor((ry - oy) * scale);
-          return [ex, ey, Math.ceil((rx + rw - ox) * scale) - ex, Math.ceil((ry + rh - oy) * scale) - ey];
-        });
-        still = withoutLayers(still, entry.layers, excludePx);
-      }
-      while ((data = encodePng(still.width, still.height, still.pixels)).length > shotBudget && (still.width > 1 || still.height > 1)) still = halvePixels(still);
-      if (data.length <= budget) {
-        const sent = send(id, { x: x / scale + x0 - box[0], y: y / scale + y0 - box[1], width: w / scale, height: h / scale, data_base64: data });
-        if (sent && b.video) trackVideoStill(id);
-        if (b.ink) { if (sent || stream.realStills.has(id)) { stream.inkStills.add(id); stream.dormantInkStills.delete(id); } }
-        else if (sent) stream.inkStills.delete(id);
-      }
+      const layers = videoLayers.get(id);
+      if (layers?.length) still = withoutLayers(still, layers);
+      while ((data = encodePng(still.width, still.height, still.pixels)).length > budget && (still.width > 1 || still.height > 1)) still = halvePixels(still);
+      if (data.length <= budget) send(id, { x: x / scale + x0 - box[0], y: y / scale + y0 - box[1], width: w / scale, height: h / scale, data_base64: data });
     }
-    evictOffscreenVideoStills();
     return out;
   }
   async resolveInput(stream, tab, input, scope, signal, { late = false } = {}) {
@@ -4036,7 +3504,6 @@ export class Mirror2 {
           if (prevChildPos !== childPosKey) {
             stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
             this.schedulePostScrollRehover(stream, tab, world);
-            if (stream.deferredFrames?.size > 0) { stream.scrollRebalancePending = true; this.wake(stream); }
           } else if (stream.lastPointer && stream.lastPointer.document_id === tab.document_id && stream.lastPointer.scrollEpoch !== (stream.hoverScrollEpoch ?? 0)) {
             this.schedulePostScrollRehover(stream, tab, world);
           }
@@ -4054,8 +3521,6 @@ export class Mirror2 {
         const pos = Array.isArray(out) ? out : out.pos;
         const movedAt = Math.max((stream.movedAt ?? 0) + 1, Date.now());
         stream.movedAt = movedAt;
-        if (!action.node_id) this.noteScrollDirection(stream, pos);
-        else this.noteElementScrollDirection(stream, action.node_id, pos);
         const posKey = JSON.stringify(pos);
         // The copy the viewer shows by now was built before this scroll: it still has to hear of it.
         const shown = input.sequence >= stream.resetAt;
@@ -4074,7 +3539,6 @@ export class Mirror2 {
         if (prevPosKey !== posKey) {
           stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
           this.schedulePostScrollRehover(stream, tab, world);
-          if (stream.deferredFrames?.size > 0) { stream.scrollRebalancePending = true; this.wake(stream); }
         } else if (stream.lastPointer && stream.lastPointer.document_id === tab.document_id && stream.lastPointer.scrollEpoch !== (stream.hoverScrollEpoch ?? 0)) {
           this.schedulePostScrollRehover(stream, tab, world);
         }

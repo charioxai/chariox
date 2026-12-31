@@ -41,7 +41,6 @@ impl KernelRuntimeOwnedState {
     /// since has moved the task on, or ended the wait through an event that names no task.
     pub fn record_wait_started(&self, task: &AgentTaskExecution) {
         let Some(wait) = task.wait.as_ref() else {
-            self.record_detached_timer_wait_started(task);
             return;
         };
         let _rows = wait_rows_guard();
@@ -78,133 +77,8 @@ impl KernelRuntimeOwnedState {
             }),
         );
         if let Some(event) = ended_by {
-            let (kind, label) = self.wait_woken_by_for_event(task, &event);
-            self.close_wait_row(task, &key, kind, &event.source_id, label.as_deref());
+            self.close_wait_row(task, &key, &event.kind, &event.source_id);
         }
-    }
-
-    fn record_detached_timer_wait_started(&self, task: &AgentTaskExecution) {
-        if task.state != ExecutionState::Done || !task.obligations.iter().any(|o| o.kind == "timer")
-        {
-            return;
-        }
-        let _rows = wait_rows_guard();
-        let Some(current) = self
-            .durable_state_store
-            .agent_task(&task.task_id)
-            .ok()
-            .flatten()
-            .filter(|current| current.state == ExecutionState::Done && current.wait.is_none())
-        else {
-            return;
-        };
-        let live_timers = self.live_detached_timers(&current);
-        if let Some(earliest) = live_timers.iter().min_by_key(|wake| wake.created_at_ms) {
-            let started_at_ms = earliest.created_at_ms;
-            let key = wait_merge_key(&current.task_id, started_at_ms);
-            if self.latest_wait_row(&current, &key).is_some() {
-                return;
-            }
-            let deadline_ms = live_timers.iter().filter_map(|wake| wake.next_due_ms).min();
-            self.write_task_wait_row(
-                &current,
-                &key,
-                serde_json::json!({
-                    "tool": WAIT_TOOL, "id": key, "work_id": current.task_id, "status": "running", "background": true,
-                    "input": {"reason": earliest.label, "deadline_ms": deadline_ms},
-                    "started_at_ms": started_at_ms, "finished_at_ms": null,
-                }),
-            );
-            let ended_by = self
-                .durable_state_store
-                .agent_inbox_recent(&current.room_id, &current.agent_id, 64)
-                .unwrap_or_default()
-                .into_iter()
-                .find(|event| {
-                    event.attempted_at_ms.is_some()
-                        && event.state != "pending"
-                        && !event.is_retired_fire()
-                        && event.is_timer_event()
-                        && live_timers.iter().any(|wake| wake.id == event.source_id)
-                });
-            if let Some(event) = ended_by {
-                self.close_wait_row(&current, &key, &event.kind, &event.source_id, None);
-            }
-            return;
-        }
-        // Race guard: a detached timer fired right after the turn settled Done and before this
-        // row write ran. Look up only this task's own timer obligations by primary key so retained
-        // finished wakes are never scanned, and write nothing for timers cancelled in the same turn.
-        let fired_timers: Vec<_> = current
-            .obligations
-            .iter()
-            .filter(|obligation| obligation.kind == "timer" && obligation.status != "cancelled")
-            .filter_map(|obligation| {
-                self.durable_state_store
-                    .agent_wake(&obligation.id)
-                    .ok()
-                    .flatten()
-            })
-            .filter(|wake| {
-                wake.task_id == current.task_id && wake.kind == "timer" && wake.state == "fired"
-            })
-            .collect();
-        let Some(earliest_fired) = fired_timers.iter().min_by_key(|wake| wake.created_at_ms) else {
-            return;
-        };
-        let Some(event) = self
-            .durable_state_store
-            .agent_inbox_recent(&current.room_id, &current.agent_id, 64)
-            .unwrap_or_default()
-            .into_iter()
-            .find(|event| {
-                event.attempted_at_ms.is_some()
-                    && event.state != "pending"
-                    && !event.is_retired_fire()
-                    && event.is_timer_event()
-                    && event.payload["after_turn"] == true
-                    && fired_timers.iter().any(|wake| wake.id == event.source_id)
-            })
-        else {
-            return;
-        };
-        let started_at_ms = earliest_fired.created_at_ms;
-        let key = wait_merge_key(&current.task_id, started_at_ms);
-        if self.latest_wait_row(&current, &key).is_some() {
-            return;
-        }
-        self.write_task_wait_row(
-            &current,
-            &key,
-            serde_json::json!({
-                "tool": WAIT_TOOL, "id": key, "work_id": current.task_id, "status": "running", "background": true,
-                "input": {"reason": earliest_fired.label, "deadline_ms": earliest_fired.next_due_ms},
-                "started_at_ms": started_at_ms, "finished_at_ms": null,
-            }),
-        );
-        self.close_wait_row(&current, &key, &event.kind, &event.source_id, None);
-    }
-
-    fn live_detached_timers(
-        &self,
-        task: &AgentTaskExecution,
-    ) -> Vec<crate::durable_state::agent_lifecycle::AgentWake> {
-        self.durable_state_store
-            .agent_live_wakes_for_agent(&task.room_id, &task.agent_id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|wake| {
-                wake.task_id == task.task_id
-                    && wake.kind == "timer"
-                    && matches!(wake.state.as_str(), "scheduled" | "starting" | "running")
-            })
-            .collect()
-    }
-
-    pub fn has_live_detached_timers(&self, task: &AgentTaskExecution) -> bool {
-        task.wait.is_none()
-            && task.state == ExecutionState::Done
-            && !self.live_detached_timers(task).is_empty()
     }
 
     /// The delivery attempt of `event` (and the rows that share its prompt) ends the waits it ends:
@@ -240,39 +114,13 @@ impl KernelRuntimeOwnedState {
                 Some(event)
             };
             if let Some(ended_by) = ended_by {
-                let (kind, label) = self.wait_woken_by_for_event(task, ended_by);
                 self.close_wait_row(
                     task,
                     &wait_merge_key(&task.task_id, wait.started_at_ms),
-                    kind,
+                    &ended_by.kind,
                     &ended_by.source_id,
-                    label.as_deref(),
                 );
             }
-        }
-        for e in &batch {
-            if !e.is_timer_event() || e.is_retired_fire() {
-                continue;
-            }
-            let Ok(Some(wake)) = self.durable_state_store.agent_wake(&e.source_id) else {
-                continue;
-            };
-            if wake.kind != "timer" || before.iter().any(|t| t.task_id == wake.task_id) {
-                continue;
-            }
-            let Ok(Some(task)) = self.durable_state_store.agent_task(&wake.task_id) else {
-                continue;
-            };
-            if task.state == ExecutionState::Waiting || task.wait.is_some() {
-                continue;
-            }
-            self.close_wait_row(
-                &task,
-                &format!("{WAIT_ROW_KEY_PREFIX}{}:", task.task_id),
-                &e.kind,
-                &e.source_id,
-                None,
-            );
         }
     }
 
@@ -288,21 +136,6 @@ impl KernelRuntimeOwnedState {
                 &wait_merge_key(&task.task_id, wait.started_at_ms),
                 event,
             );
-        }
-        if event.is_timer_event() && !event.is_retired_fire() {
-            if let Ok(Some(wake)) = self.durable_state_store.agent_wake(&event.source_id) {
-                if wake.kind == "timer" && wake.state != "cancelled" {
-                    if let Ok(Some(task)) = self.durable_state_store.agent_task(&wake.task_id) {
-                        if task.state == ExecutionState::Done && task.wait.is_none() {
-                            self.reopen_wait_row(
-                                &task,
-                                &format!("{WAIT_ROW_KEY_PREFIX}{}:", task.task_id),
-                                event,
-                            );
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -374,147 +207,16 @@ impl KernelRuntimeOwnedState {
     /// Closes the transcript wait row of `task` with `kind` (`cancelled`, `deadline_reached`,
     /// `source_lost`) when its wait ends outside a wake delivery.
     pub fn record_wait_ended(&self, task: &AgentTaskExecution, kind: &str) {
-        let _rows = wait_rows_guard();
         self.close_wait_row(
             task,
             &format!("{WAIT_ROW_KEY_PREFIX}{}:", task.task_id),
             kind,
             &task.task_id,
-            None,
         );
     }
 
-    /// Maps an inbox wake event to the wait row's `woken_by` kind and optional human-readable
-    /// target name, distinguishing removed machines and lost connections from genuine peer wakes.
-    fn wait_woken_by_for_event<'a>(
-        &self,
-        task: &AgentTaskExecution,
-        event: &'a InboxEvent,
-    ) -> (&'a str, Option<String>) {
-        if event.kind == "peer_event" {
-            let is_lost = event.occurrence_id.starts_with(
-                crate::durable_state::agent_lifecycle::peer_follows::SOURCE_LOST_OCCURRENCE,
-            ) || event
-                .payload
-                .get("event")
-                .and_then(serde_json::Value::as_str)
-                == Some("source_lost");
-            if is_lost {
-                if event.occurrence_id.starts_with("source-lost-unpaired-") {
-                    return ("machine_removed", None);
-                }
-                let label = self.wait_row_target_label(task, event);
-                if self.is_connection_loss_event(event) {
-                    return ("connection_lost", label);
-                }
-                return ("source_lost", label);
-            }
-            return ("peer_event", None);
-        }
-        if event.kind == "source_lost" {
-            let label = self.wait_row_target_label(task, event);
-            if self.is_connection_loss_event(event) {
-                return ("connection_lost", label);
-            }
-            return ("source_lost", label);
-        }
-        (event.kind.as_str(), None)
-    }
-
-    fn is_connection_loss_event(&self, event: &InboxEvent) -> bool {
-        let answer = event.payload.get("public_answer");
-        if answer.and_then(|a| a.get("host")).is_some() {
-            return true;
-        }
-        if let Some(reason) = answer
-            .and_then(|a| a.get("outcome"))
-            .and_then(|o| o.get("reason"))
-            .and_then(serde_json::Value::as_str)
-        {
-            let lower = reason.to_ascii_lowercase();
-            if lower.contains("offline")
-                || lower.contains("worker kernel")
-                || lower.contains("disconnect")
-                || lower.contains("connection")
-            {
-                return true;
-            }
-        }
-        if let Some(agent) = self.agent_for_wait_event(event) {
-            if agent.remote_execution().is_some() {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn agent_for_wait_event(&self, event: &InboxEvent) -> Option<crate::agent::AgentInstance> {
-        let candidate = event
-            .payload
-            .get("public_answer")
-            .and_then(|a| a.get("agent_id"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(&event.source_id);
-        self.agent_store.get_agent(candidate).ok()
-    }
-
-    fn wait_row_target_label(
-        &self,
-        task: &AgentTaskExecution,
-        event: &InboxEvent,
-    ) -> Option<String> {
-        if let Some(agent) = self.agent_for_wait_event(event) {
-            if let Some(alias) = agent.alias().map(str::trim).filter(|a| !a.is_empty()) {
-                return Some(alias.to_owned());
-            }
-            if let Some(binding) = agent.remote_execution() {
-                if let Some(machine) = self.remote_machine_display_name(binding) {
-                    return Some(machine);
-                }
-            }
-            let r = agent.agent_ref().trim();
-            if !r.is_empty() && !r.starts_with("agent-") {
-                return Some(r.to_owned());
-            }
-        }
-        if let Ok(Some(stored)) = self
-            .durable_state_store
-            .agent_registration_label_for_source(&task.task_id, &event.source_id)
-        {
-            let clean = stored
-                .strip_prefix("agent ")
-                .or_else(|| stored.strip_prefix("sub-agent "))
-                .unwrap_or(&stored)
-                .trim();
-            if !clean.is_empty() {
-                return Some(clean.to_owned());
-            }
-        }
-        let mut parts = event.source_id.split('/');
-        if let (Some(kernel_id), Some(_room_id), Some(_agent_id), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        {
-            if let Some(machine) = self
-                .notification_inventory_projection
-                .kernel_display_names()
-                .get(kernel_id)
-                .cloned()
-            {
-                return Some(machine);
-            }
-        }
-        None
-    }
-
     /// Rewrites the newest row whose key starts with `prefix` as completed, in place, unless it already is.
-    fn close_wait_row(
-        &self,
-        task: &AgentTaskExecution,
-        prefix: &str,
-        kind: &str,
-        source: &str,
-        label: Option<&str>,
-    ) {
+    fn close_wait_row(&self, task: &AgentTaskExecution, prefix: &str, kind: &str, source: &str) {
         let Some((key, run, mut row)) = self.latest_wait_row(task, prefix) else {
             return;
         };
@@ -523,11 +225,7 @@ impl KernelRuntimeOwnedState {
         }
         row["status"] = "completed".into();
         row["finished_at_ms"] = crate::session::unix_epoch_ms().into();
-        let mut woken_by = serde_json::json!({"kind": kind, "source_id": source});
-        if let Some(label) = label.map(str::trim).filter(|label| !label.is_empty()) {
-            woken_by["label"] = label.into();
-        }
-        row["woken_by"] = woken_by;
+        row["woken_by"] = serde_json::json!({"kind": kind, "source_id": source});
         self.write_wait_row(task, &run, &key, row);
     }
 
@@ -536,9 +234,8 @@ impl KernelRuntimeOwnedState {
         let Some((key, run, mut row)) = self.latest_wait_row(task, key) else {
             return;
         };
-        let (expected_kind, _) = self.wait_woken_by_for_event(task, event);
         if row["status"] != "completed"
-            || row["woken_by"]["kind"] != expected_kind
+            || row["woken_by"]["kind"] != event.kind.as_str()
             || row["woken_by"]["source_id"] != event.source_id.as_str()
         {
             return;
@@ -651,7 +348,7 @@ impl KernelRuntimeOwnedState {
                 source_attachment_id: None,
                 kind: TerminalOutputKind::ProviderTool,
                 merge_key: Some(key.to_owned()),
-                sequence: (event.sequence > 0).then_some(event.sequence),
+                sequence: Some(event.sequence),
                 recipient_attachment_ids: recipients.into(),
                 bytes: text.into_bytes(),
                 replaces: false,

@@ -447,7 +447,6 @@ impl KernelRuntimeState {
                             reply: Some(RESTART_INTERRUPTED_MESSAGE.into()),
                             withdrawn: false,
                             files: Vec::new(),
-                            site_login: false,
                         }
                     }
                     Err(_) => return,
@@ -601,37 +600,24 @@ pub async fn finish_adopted_waiting_tool_call(
                         .map(|lifetime| lifetime.agent_id.as_str()),
                 )
             };
-            let mut credential_to_store = (**credential).clone();
-            if !resolution.site_login {
-                if let Some(binding) = credential_to_store
-                    .metadata
-                    .as_mut()
-                    .and_then(|metadata| metadata.use_binding.as_mut())
-                {
-                    if binding.value_kind == crate::config::VaultValueKind::SiteLogin {
-                        binding.value_kind = crate::config::VaultValueKind::Secret;
-                    }
-                }
-            }
             let service = state.home_runtime_secret_service()?;
             let registry = crate::credential::CharioxCredentialRegistry::user()?;
             let result = state
                 .upsert_observed_vault_credential(
                     &service,
                     &registry,
-                    credential_to_store,
+                    (**credential).clone(),
                     secret.as_str(),
                     *overwrite,
                 )
                 .await?;
-            let mut payload = serde_json::json!({
-                "credential_id": result.credential_id,
-                "status": "stored",
-            });
-            if result.has_username {
-                payload["has_username"] = true.into();
-            }
-            Ok(crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload })
+            Ok(crate::transport::runtime_tools::RuntimeToolResult {
+                ok: true,
+                payload: serde_json::json!({
+                    "credential_id": result.credential_id,
+                    "status": "stored",
+                }),
+            })
         }
         WaitingToolCallKind::ActionCard {
             owner_user_id,

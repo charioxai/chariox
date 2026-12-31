@@ -6,13 +6,7 @@ import test from "node:test"
 import { kernelsResource, launchCatalogResource, roomListResource, roomViewResource } from "../data/resources.js"
 import { createDataStore } from "../data/store.js"
 import { memoryPersistence, rememberedStore } from "../data/test-support.js"
-import { recordedKernelReply, recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
-
-function catalogSnapshotReply(snapshot: Record<string, unknown>) {
-  const reply = recordedKernelReply("client-catalog-snapshot")
-  ;(reply.ClientCatalogSnapshot as { snapshot: Record<string, unknown> }).snapshot = snapshot
-  return reply
-}
+import { recordedKernelReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import { clearProviderRegistry, providerFamilyName, registeredProviders } from "../launch/provider-catalog.js"
 import { launchOf } from "./launch-store.js"
 import { roomsOf } from "./rooms-store.js"
@@ -96,7 +90,7 @@ test("dp-S2 a Room view that changes many times is remembered once per gap, and 
     if ("AttachSessionView" in request) return {
       SessionViewAttached: {
         attachment: { id: "attachment", session_id: "room-1" },
-        state: recordedSessionStateReply({ session: { id: "room-1", alias: "Room", agents: [] }, agent_activity: {} }),
+        state: { SessionState: { session: { id: "room-1", alias: "Room", agents: [] }, agent_activity: {} } },
         history: { SessionHistoryOutline: { agents: [] } },
       },
     }
@@ -327,13 +321,17 @@ test("reloaded cached LaunchCatalog restores the provider registry before the ke
         if ("GetRoomListSnapshot" in request) return reply(snapshot([]))
         if ("GetUserConfig" in request) return { UserConfig: { config: {} } }
         if ("GetClientCatalogSnapshot" in request) {
-          return catalogSnapshotReply({
-            revisions,
-            provider_catalog: { all: [], connected: ["claude-p"], default: {} },
-            provider_accounts: [],
-            provider_commands: recordedKernelReply("provider-command-catalogs").ProviderCommandCatalogs.catalogs,
-            terminal_commands: { nodes: [] },
-          })
+          return {
+            ClientCatalogSnapshot: {
+              snapshot: {
+                revisions,
+                provider_catalog: { all: [], connected: ["claude-p"], default: {} },
+                provider_accounts: [],
+                provider_commands: recordedKernelReply("provider-command-catalogs").ProviderCommandCatalogs.catalogs,
+                terminal_commands: { nodes: [] },
+              },
+            },
+          }
         }
         return {}
       }
@@ -371,12 +369,16 @@ test("reloaded cached LaunchCatalog restores the provider registry before the ke
           const known = (request.GetClientCatalogSnapshot as { known: typeof revisions | null }).known
           seenKnown.push(known)
           // Kernel omits unchanged sections when known revisions match.
-          return catalogSnapshotReply({
-            revisions,
-            ...(known?.provider_catalog === revisions.provider_catalog ? {} : { provider_catalog: { all: [], connected: ["claude-p"], default: {} } }),
-            ...(known?.provider_accounts === revisions.provider_accounts ? {} : { provider_accounts: [] }),
-            ...(known?.provider_commands === revisions.provider_commands ? {} : { provider_commands: recordedKernelReply("provider-command-catalogs").ProviderCommandCatalogs.catalogs }),
-          })
+          return {
+            ClientCatalogSnapshot: {
+              snapshot: {
+                revisions,
+                ...(known?.provider_catalog === revisions.provider_catalog ? {} : { provider_catalog: { all: [], connected: ["claude-p"], default: {} } }),
+                ...(known?.provider_accounts === revisions.provider_accounts ? {} : { provider_accounts: [] }),
+                ...(known?.provider_commands === revisions.provider_commands ? {} : { provider_commands: recordedKernelReply("provider-command-catalogs").ProviderCommandCatalogs.catalogs }),
+              },
+            },
+          }
         }
         return {}
       }
@@ -428,13 +430,17 @@ test("old schema 1 cached launch.catalog without providers is dropped on reload 
         if ("GetUserConfig" in request) return { UserConfig: { config: {} } }
         if ("GetClientCatalogSnapshot" in request) {
           seenKnown.push((request.GetClientCatalogSnapshot as { known: unknown }).known)
-          return catalogSnapshotReply({
-            revisions,
-            provider_catalog: { all: [], connected: ["claude-p"], default: {} },
-            provider_accounts: [],
-            provider_commands: recordedKernelReply("provider-command-catalogs").ProviderCommandCatalogs.catalogs,
-            terminal_commands: { nodes: [] },
-          })
+          return {
+            ClientCatalogSnapshot: {
+              snapshot: {
+                revisions,
+                provider_catalog: { all: [], connected: ["claude-p"], default: {} },
+                provider_accounts: [],
+                provider_commands: recordedKernelReply("provider-command-catalogs").ProviderCommandCatalogs.catalogs,
+                terminal_commands: { nodes: [] },
+              },
+            },
+          }
         }
         return {}
       }
@@ -494,19 +500,27 @@ test("row 1001 P1: a cached kernel without providers still refetches provider_co
         if ("GetClientCatalogSnapshot" in request) {
           const known = (request.GetClientCatalogSnapshot as { known: typeof revB | null }).known
           if (id === "a") {
-            return catalogSnapshotReply({
-              revisions: revA,
-              provider_catalog: { all: [], connected: [], default: {} },
-              provider_accounts: [],
-              provider_commands: { claude: { provider: "claude", source: "shipped", discovery: "none", commands: [] } },
-              terminal_commands: { nodes: [] },
-            })
+            return {
+              ClientCatalogSnapshot: {
+                snapshot: {
+                  revisions: revA,
+                  provider_catalog: { all: [], connected: [], default: {} },
+                  provider_accounts: [],
+                  provider_commands: { claude: { provider: "claude", source: "shipped", discovery: "none", commands: [] } },
+                  terminal_commands: { nodes: [] },
+                },
+              },
+            }
           }
           seenKnownB.push(known)
-          return catalogSnapshotReply({
-            revisions: revB,
-            ...(known?.provider_commands === revB.provider_commands ? {} : { provider_commands: recordedKernelReply("provider-command-catalogs").ProviderCommandCatalogs.catalogs }),
-          })
+          return {
+            ClientCatalogSnapshot: {
+              snapshot: {
+                revisions: revB,
+                ...(known?.provider_commands === revB.provider_commands ? {} : { provider_commands: recordedKernelReply("provider-command-catalogs").ProviderCommandCatalogs.catalogs }),
+              },
+            },
+          }
         }
         return {}
       }

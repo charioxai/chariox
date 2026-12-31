@@ -5,4 +5,4 @@ export {
   grantsForKind,
   extensionGrantKey,
   hasExtensionGrant,
-} from "@chariox/terminal-domain/extensions"
+} from "@chariox/terminal-domain"

@@ -4,7 +4,6 @@ import {
   createProviderAccountProfileRequest,
 } from "@chariox/kernel-transport/provider-account-requests"
 
-import { providerLoginMethods } from "../launch/provider-catalog.js"
 import type { VaultEntry } from "../vault/entries.js"
 import type { ProviderAccountPort, ProviderLoginStart } from "./types.js"
 import { requireProviderAccountScope, signInProviderAccount } from "./accounts.js"
@@ -15,34 +14,36 @@ export type ProviderLoginMethodOption = {
   readonly label: string
 }
 
-// Empty value lets startProviderLoginRequest omit `method` so an older kernel picks its own default.
-const DEFAULT_LOGIN_METHOD: ProviderLoginMethodOption = { value: "", label: "Provider sign-in" }
-
-/** Sign-in methods offered per provider from the kernel's provider table; the first option is the default. `preferred` is the method the machine names to be offered first. */
+/** Sign-in methods offered per provider; the first option is the default. `preferred` is the method the machine names to be offered first. */
 export function providerLoginMethodOptions(provider: string, preferred: string | null = null): readonly ProviderLoginMethodOption[] {
-  const methods = providerLoginMethods(provider)
-  if (methods.length === 0) return [DEFAULT_LOGIN_METHOD]
-  if (preferred) {
-    const chosen = methods.find(method => method.value === preferred)
-    if (chosen) {
-      return [
-        { value: chosen.value, label: chosen.label },
-        ...methods.filter(method => method.value !== preferred).map(({ value, label }) => ({ value, label })),
-      ]
+  switch (provider) {
+    case "codex":
+      return [{ value: "device_code", label: "ChatGPT subscription" }]
+    case "claude": {
+      // Without a word from the machine there is one sign-in: the account's own Claude login runs all of its agents.
+      const subscription = { value: "terminal", label: "Claude subscription" }
+      const token = { value: "setup_token", label: "Claude setup token (1 year)" }
+      return preferred === "setup_token" ? [token, subscription] : preferred === "terminal" ? [subscription, token] : [subscription]
     }
+    case "antigravity":
+      return [{ value: "terminal", label: "Google Antigravity sign-in" }]
+    case "opencode":
+      return [
+        { value: "opencode_go_api_key", label: "OpenCode Go" },
+        { value: "opencode_zen_api_key", label: "OpenCode Zen" },
+        { value: "terminal", label: "Other OpenCode provider" },
+      ]
+    default:
+      return [{ value: "terminal", label: "Provider sign-in" }]
   }
-  const visible = methods.filter(method => !method.only_when_preferred)
-  const offered = visible.length > 0 ? visible : methods
-  return offered.map(({ value, label }) => ({ value, label }))
 }
 
 /**
- * The one site a Vault entry must be bound to for a provider's API-key sign-in, read from the
- * kernel's provider table (`provider_enrollment_vault_origin`).
+ * The one site a Vault entry must be bound to for a provider's API-key sign-in; the kernel enforces the same map
+ * (`provider_enrollment_vault_origin`), this one only decides which entries to offer.
  */
 export function providerLoginVaultOrigin(provider: string, method: string | null): string | null {
-  if (!method) return null
-  return providerLoginMethods(provider).find(entry => entry.value === method)?.vault_origin ?? null
+  return provider === "opencode" && (method === "opencode_go_api_key" || method === "opencode_zen_api_key") ? "https://opencode.ai" : null
 }
 
 /** The owner's secrets bound to exactly that site: the entries the kernel will accept for the sign-in. */

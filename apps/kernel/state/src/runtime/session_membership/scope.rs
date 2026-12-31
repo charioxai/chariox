@@ -1203,7 +1203,6 @@ mod tests {
                     interaction_id: "interaction-1".to_string(),
                     choice_id: "cancel".to_string(),
                     custom_reply: None,
-                    username: None,
                     passkey: None,
                     passkey_remember_minutes: None,
                     files: None,

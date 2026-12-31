@@ -306,12 +306,10 @@ impl KernelRuntimeOwnedState {
             answer.text = crate::secret_redaction::redact_secrets(&answer.text).into_owned();
         }
         turn.answers.retain(|answer| !answer.text.trim().is_empty());
-        let places = self.picture_places(session, agent_id)?;
+        let folders = self.picture_folders(session, agent_id)?;
         for answer in &turn.answers {
             for reference in image_references(&answer.text) {
-                if picture_in_places(&reference, &places).is_some()
-                    && !turn.images.contains(&reference)
-                {
+                if picture_in(&reference, &folders).is_some() && !turn.images.contains(&reference) {
                     turn.images.push(reference);
                 }
             }
@@ -326,43 +324,18 @@ impl KernelRuntimeOwnedState {
         session: &crate::session::RuntimeSession,
         agent_id: &str,
     ) -> Result<Vec<String>, DaemonError> {
-        Ok(self
-            .picture_places(session, agent_id)?
-            .into_iter()
-            .map(|place| place.host)
-            .collect())
-    }
-
-    /// Host folders and their visitor-visible mount roots for resolving picture references.
-    pub fn picture_places(
-        &self,
-        session: &crate::session::RuntimeSession,
-        agent_id: &str,
-    ) -> Result<Vec<PicturePlace>, DaemonError> {
         let agent = match self.agent_store.get_agent(agent_id) {
             Ok(agent) => agent,
             Err(DaemonError::AgentNotFound { .. }) => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
         let folder = crate::app::chosen_workspace(session.worktree_id(), agent.worktree_id());
-        let mut places = Vec::with_capacity(2);
+        let mut folders = vec![folder.display().to_string()];
         if agent.answers_visitor() {
             let place = crate::provider::visitor_place::VisitorPlace::of(session.id(), agent_id);
-            places.push(PicturePlace {
-                host: place.files().display().to_string(),
-                mounted_as: Some(crate::provider::visitor_place::FILES_MOUNT),
-            });
-            places.push(PicturePlace {
-                host: folder.display().to_string(),
-                mounted_as: Some(crate::provider::visitor_place::SHARED_MOUNT),
-            });
-        } else {
-            places.push(PicturePlace {
-                host: folder.display().to_string(),
-                mounted_as: None,
-            });
+            folders.insert(0, place.files().display().to_string());
         }
-        Ok(places)
+        Ok(folders)
     }
 }
 
@@ -555,14 +528,14 @@ impl KernelRuntimeState {
         let (session, trigger) = self
             .owned
             .http_trigger(&request.session_id, &request.trigger_id)?;
-        let places = self.owned.picture_places(
+        let folders = self.owned.picture_folders(
             &session,
             answered_by.as_deref().unwrap_or(trigger.agent_id()),
         )?;
         let (worktree, path) = turn
             .images
             .get(request.image)
-            .and_then(|reference| picture_in_places(reference, &places))
+            .and_then(|reference| picture_in(reference, &folders))
             .ok_or_else(|| http_error("no answer to this visitor names this picture"))?;
         let workspace = session.workspace_id().to_string();
         tokio::task::spawn_blocking(move || {
@@ -686,47 +659,14 @@ pub fn percent_decoded(text: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// One host folder where an answer's pictures may live, and the short mount root a visitor's
-/// process sees it at.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PicturePlace {
-    pub host: String,
-    pub mounted_as: Option<&'static str>,
-}
-
 /// The folder a picture lies in and its path there.
 pub fn picture_in(reference: &str, folders: &[String]) -> Option<(String, String)> {
-    let places: Vec<PicturePlace> = folders
-        .iter()
-        .map(|folder| PicturePlace {
-            host: folder.clone(),
-            mounted_as: None,
-        })
-        .collect();
-    picture_in_places(reference, &places)
-}
-
-/// The folder a picture lies in and its normalized relative path there, resolving visitor-visible
-/// mount roots (`/files`, `/shared`) back to this visitor's own host folder only when the
-/// canonical file remains inside that folder.
-pub fn picture_in_places(reference: &str, places: &[PicturePlace]) -> Option<(String, String)> {
-    places.iter().find_map(|place| {
-        let path = place
-            .mounted_as
-            .and_then(|mount| workspace_image_path(reference, mount))
-            .or_else(|| workspace_image_path(reference, &place.host))?;
-        let root_path = std::path::Path::new(&place.host);
-        if place.mounted_as == Some(crate::provider::visitor_place::FILES_MOUNT)
-            && std::fs::symlink_metadata(root_path)
-                .ok()?
-                .file_type()
-                .is_symlink()
-        {
-            return None;
-        }
-        let root = root_path.canonicalize().ok()?;
-        let resolved = root.join(&path).canonicalize().ok()?;
-        (resolved.starts_with(&root) && resolved.is_file()).then(|| (place.host.clone(), path))
+    folders.iter().find_map(|folder| {
+        let path = workspace_image_path(reference, folder)?;
+        std::path::Path::new(folder)
+            .join(&path)
+            .is_file()
+            .then(|| (folder.clone(), path))
     })
 }
 

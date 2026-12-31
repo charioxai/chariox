@@ -306,9 +306,6 @@ static DELETE_CLOSED_REGISTRATION: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-const DELETE_CLOSED_REGISTRATION_LABEL: &str =
-    "DELETE FROM agent_registration_labels WHERE registration_id = ?1";
-const DELETE_TASK_REGISTRATION_LABELS: &str = "DELETE FROM agent_registration_labels WHERE registration_id IN (SELECT id FROM agent_registrations WHERE task_id = ?1)";
 const DELETE_TASK_REGISTRATIONS: &str = "DELETE FROM agent_registrations WHERE task_id = ?1";
 /// The other rows a pruned task leaves behind, each found through an index on the task.
 const TASK_ROW_DELETES: [(&str, &str); 4] = [
@@ -700,11 +697,6 @@ fn prune_settled_tasks(
         if task.handing_over() {
             continue;
         }
-        tx.prepare_cached(DELETE_TASK_REGISTRATION_LABELS)
-            .and_then(|mut statement| statement.execute([task_id]))
-            .map_err(|error| {
-                sql_error("durable_state.maintenance.delete_task_reg_labels", error)
-            })?;
         let registrations = tx
             .prepare_cached(DELETE_TASK_REGISTRATIONS)
             .and_then(|mut statement| statement.execute([task_id]))
@@ -810,19 +802,11 @@ fn prune_closed_registrations(
     let mut statement = tx
         .prepare_cached(&DELETE_CLOSED_REGISTRATION)
         .map_err(|error| sql_error("durable_state.maintenance.delete_closed_regs", error))?;
-    let mut delete_label = tx
-        .prepare_cached(DELETE_CLOSED_REGISTRATION_LABEL)
-        .map_err(|error| sql_error("durable_state.maintenance.delete_closed_reg_labels", error))?;
     let mut removed = Removed::default();
     for id in ids {
         let deleted = statement
             .execute(named_params! { ":id": id, ":cutoff_ms": sql_i64(cutoff_ms) })
             .map_err(|error| sql_error("durable_state.maintenance.delete_closed_regs", error))?;
-        if deleted > 0 {
-            delete_label.execute([id]).map_err(|error| {
-                sql_error("durable_state.maintenance.delete_closed_reg_labels", error)
-            })?;
-        }
         removed.pruned_registrations += deleted as u64;
     }
     Ok(removed)
@@ -1012,115 +996,6 @@ mod tests {
         assert_eq!(gauges.agent_registrations_total, 1);
         assert_eq!(gauges.agent_registrations_live, 1);
         assert_eq!(gauges.agent_registrations_closed, 0);
-    }
-
-    #[test]
-    fn row_3025_maintenance_prunes_closed_and_task_registration_labels_and_keeps_live_labels() {
-        let temp = TestTempDir::new("storage-maintenance-reg-labels");
-        let store = DurableKernelStateStore::open(temp.path().join("state.sqlite")).unwrap();
-        let db = Connection::open(store.path()).unwrap();
-        let old_ms = 1_000;
-        let now_ms = old_ms + SETTLED_TASK_RETENTION_MS + 10_000;
-        // 1) Retained task pinned by a living registration whose label must stay.
-        seed_task(
-            &db,
-            "old-peer-holder",
-            "done",
-            old_ms,
-            serde_json::json!([]),
-        );
-        db.execute(
-            "INSERT INTO agent_registrations(id,task_id,payload) VALUES('peer-live','old-peer-holder',?1)",
-            [serde_json::json!({
-                "id": "peer-live",
-                "task_id": "old-peer-holder",
-                "source_id": "peer-agent",
-                "obligation_id": null,
-                "source_cursor": 0,
-                "live": true,
-                "peer": true,
-            })
-            .to_string()],
-        )
-        .unwrap();
-        // 2) Closed orphaned registration pruned by `prune_closed_registrations`.
-        db.execute(
-            "INSERT INTO agent_registrations(id,task_id,payload) VALUES('orphan-dead','missing-task',?1)",
-            [serde_json::json!({
-                "id": "orphan-dead",
-                "task_id": "missing-task",
-                "source_id": "child-1",
-                "obligation_id": null,
-                "source_cursor": 0,
-                "live": false,
-                "peer": false,
-            })
-            .to_string()],
-        )
-        .unwrap();
-        // 3) Old finished task pruned by `prune_old_finished_tasks` (with a newer task above it).
-        seed_task(&db, "old-done-task", "done", old_ms, serde_json::json!([]));
-        db.execute(
-            "INSERT INTO agent_registrations(id,task_id,payload) VALUES('task-reg','old-done-task',?1)",
-            [serde_json::json!({
-                "id": "task-reg",
-                "task_id": "old-done-task",
-                "source_id": "peer-2",
-                "obligation_id": null,
-                "source_cursor": 0,
-                "live": false,
-                "peer": true,
-            })
-            .to_string()],
-        )
-        .unwrap();
-        seed_task(
-            &db,
-            "newest-running",
-            "working",
-            old_ms + 100,
-            serde_json::json!([]),
-        );
-        drop(db);
-
-        store
-            .set_agent_registration_label("peer-live", "agent worker-live")
-            .unwrap();
-        store
-            .set_agent_registration_label("orphan-dead", "agent worker-orphan")
-            .unwrap();
-        store
-            .set_agent_registration_label("task-reg", "agent worker-old-task")
-            .unwrap();
-
-        let outcome = store
-            .maintain_storage(now_ms, StorageRetentionPolicy::default())
-            .unwrap();
-        assert_eq!(outcome.pruned_tasks, 1, "old-done-task must be pruned");
-        assert_eq!(
-            outcome.pruned_registrations, 2,
-            "both closed registrations must be pruned"
-        );
-        let labels = store
-            .agent_registration_labels(&[
-                "peer-live".into(),
-                "orphan-dead".into(),
-                "task-reg".into(),
-            ])
-            .unwrap();
-        assert_eq!(
-            labels.get("peer-live").map(String::as_str),
-            Some("agent worker-live"),
-            "living registration label must stay: {labels:?}"
-        );
-        assert!(
-            !labels.contains_key("orphan-dead"),
-            "closed orphaned registration label must be pruned: {labels:?}"
-        );
-        assert!(
-            !labels.contains_key("task-reg"),
-            "pruned task registration label must be pruned: {labels:?}"
-        );
     }
 
     #[test]
@@ -1876,8 +1751,6 @@ mod tests {
             PRUNABLE_TASK.as_str(),
             COMPACTABLE_TASK.as_str(),
             DELETE_CLOSED_REGISTRATION.as_str(),
-            DELETE_CLOSED_REGISTRATION_LABEL,
-            DELETE_TASK_REGISTRATION_LABELS,
             DELETE_TASK_REGISTRATIONS,
             DELETE_TERMINAL_OCCURRENCE,
         ]

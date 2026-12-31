@@ -111,7 +111,6 @@ fn locked_start_names_the_phone_and_keeps_the_existing_unlock_action() {
                 interaction_id,
                 choice_id: "cancel".into(),
                 custom_reply: None,
-                username: None,
                 passkey: None,
                 passkey_remember_minutes: None,
                 files: None,
@@ -217,9 +216,8 @@ fn exhausted_allowance() {
             assert!(
                 got.starts_with("Its account Private reached its usage limit until ")
                     && got.ends_with(
-                        ". Choose another account for the call agent in Phone settings."
-                    )
-                    && !got.contains("UTC"),
+                        " UTC. Choose another account for the call agent in Phone settings."
+                    ),
                 "unexpected refusal reason: {got}"
             );
         },

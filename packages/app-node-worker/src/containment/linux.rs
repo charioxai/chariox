@@ -4,7 +4,7 @@
 //! `clone`, `clone3`, `execveat`) are denied by seccomp; host filesystem access
 //! is denied by Landlock.
 use super::{apply_rlimits, landlock, prepare_rlimits, ContainmentPaths, Rlimits};
-use std::{io, path::Path};
+use std::io;
 
 const ALLOW: u32 = 0x7fff0000;
 const DENY: u32 = 0x00050000 | libc::EPERM as u32;
@@ -54,14 +54,6 @@ pub(super) struct PreparedLinux {
 }
 
 pub(super) fn prepare(paths: &ContainmentPaths) -> io::Result<PreparedLinux> {
-    prepare_with_landlock(landlock::prepare(paths)?)
-}
-
-pub(super) fn prepare_probe(node_binary: &Path) -> io::Result<PreparedLinux> {
-    prepare_with_landlock(landlock::prepare_probe(node_binary)?)
-}
-
-fn prepare_with_landlock(landlock: landlock::PreparedLandlock) -> io::Result<PreparedLinux> {
     let personality = unsafe { libc::personality(0xffffffff) };
     if personality < 0 || personality & libc::READ_IMPLIES_EXEC != 0 {
         return Err(io::Error::other(
@@ -69,6 +61,7 @@ fn prepare_with_landlock(landlock: landlock::PreparedLandlock) -> io::Result<Pre
         ));
     }
     let rlimits = prepare_rlimits()?;
+    let landlock = landlock::prepare(paths)?;
     let filter = build_seccomp_filter();
     Ok(PreparedLinux {
         rlimits,

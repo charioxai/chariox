@@ -218,7 +218,6 @@ impl KernelRuntimeState {
                             reply: resolution.reply,
                             withdrawn: resolution.withdrawn,
                             files,
-                            site_login: resolution.site_login,
                         });
                     }
                 });
@@ -576,35 +575,6 @@ impl KernelRuntimeState {
         passkey_remember_minutes: Option<u32>,
         connection_class: Option<crate::local::KernelConnectionClass>,
     ) -> Result<crate::local::InteractionOutcome, DaemonError> {
-        self.answer_terminal_runtime_interaction_with_files_and_username(
-            session_id,
-            interaction_id,
-            choice_id,
-            custom_reply,
-            None,
-            files,
-            caller_user_id,
-            passkey,
-            passkey_remember_minutes,
-            connection_class,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn answer_terminal_runtime_interaction_with_files_and_username(
-        &self,
-        session_id: &str,
-        interaction_id: &str,
-        choice_id: &str,
-        custom_reply: Option<&str>,
-        username: Option<&str>,
-        files: Option<&[crate::local::InteractionFileReply]>,
-        caller_user_id: Option<&str>,
-        passkey: Option<&crate::local::ApprovalPasskey>,
-        passkey_remember_minutes: Option<u32>,
-        connection_class: Option<crate::local::KernelConnectionClass>,
-    ) -> Result<crate::local::InteractionOutcome, DaemonError> {
         let agent = self.answering_agent();
         // The session passes only a person's own identity. An owner's agent driving the Room
         // through reach answers as the owner its run acts for, which the kernel set on its caller.
@@ -698,24 +668,13 @@ impl KernelRuntimeState {
             .await?;
         // Row 539: a secret card's answer goes into the Vault entry it names before the card closes;
         // a refused store leaves the card open, and the agent only ever reads that it was stored.
-        let (_reservation, _vault_guard, undo, stored_has_username) = if choice_id == "secret" {
+        let (_reservation, _vault_guard, undo) = if choice_id == "secret" {
             match self
-                .store_card_secret(
-                    session_id,
-                    interaction_id,
-                    custom_reply,
-                    username,
-                    agent.is_some(),
-                )
+                .store_card_secret(session_id, interaction_id, custom_reply, agent.is_some())
                 .await?
             {
-                Some((reservation, guard, undo, has_username)) => (
-                    Some(reservation),
-                    Some(guard),
-                    Some(undo),
-                    Some(has_username),
-                ),
-                None => (None, None, None, None),
+                Some((reservation, guard, undo)) => (Some(reservation), Some(guard), Some(undo)),
+                None => (None, None, None),
             }
         } else if self
             .owned
@@ -727,7 +686,7 @@ impl KernelRuntimeState {
                 message: "The secret is being stored; answer again in a moment".into(),
             });
         } else {
-            (None, None, None, None)
+            (None, None, None)
         };
         let delivered_files = match files {
             Some(files) => {
@@ -737,13 +696,11 @@ impl KernelRuntimeState {
         };
         let resolved = self
             .owned
-            .resolve_attributed_terminal_runtime_interaction_with_files_and_username(
+            .resolve_attributed_terminal_runtime_interaction_with_files(
                 session_id,
                 interaction_id,
                 choice_id,
                 custom_reply,
-                username,
-                stored_has_username,
                 delivered_files.clone(),
                 caller_user_id,
                 authorization.verified,
@@ -852,14 +809,12 @@ impl KernelRuntimeState {
         session_id: &str,
         interaction_id: &str,
         custom_reply: Option<&str>,
-        username: Option<&str>,
         answered_by_agent: bool,
     ) -> Result<
         Option<(
             super::runtime_interaction_owned_state::SecretStoreReservation,
             tokio::sync::OwnedRwLockWriteGuard<()>,
-            super::room_secret_observation::lifecycle::VaultEntryRollback,
-            bool,
+            SecretUndo,
         )>,
         DaemonError,
     > {
@@ -895,55 +850,12 @@ impl KernelRuntimeState {
         }
         let secret = custom_reply.ok_or_else(|| DaemonError::LocalTransport {
             operation: "credential secret card",
-            message: if custom_choice.username().is_some() {
-                crate::session::runtime_card_copy("credential_secret", "missing_password_error")
-                    .unwrap_or("Enter your password.")
-            } else {
-                "the secret is required"
-            }
-            .into(),
+            message: "the secret is required".into(),
         })?;
-        let mut credential_to_store = request.credential.clone();
-        let stored_value = if custom_choice.username().is_some() {
-            match username {
-                Some(typed_username) => {
-                    let login = crate::config::SiteLogin::new(typed_username, secret)?;
-                    login.canonical()
-                }
-                None => {
-                    // Older client that omitted `username`: validate password only, never store
-                    // an unsubmitted prefill, and downgrade `SiteLogin` -> `Secret` so a brand-new
-                    // entry saves password-only while overwriting an existing same-site `SiteLogin`
-                    // preserves its saved username.
-                    super::runtime_interaction_owned_state::validate_runtime_interaction_custom_reply(
-                        custom_choice,
-                        secret,
-                    )?;
-                    if let Some(binding) = credential_to_store
-                        .metadata
-                        .as_mut()
-                        .and_then(|metadata| metadata.use_binding.as_mut())
-                    {
-                        if binding.value_kind == crate::config::VaultValueKind::SiteLogin {
-                            binding.value_kind = crate::config::VaultValueKind::Secret;
-                        }
-                    }
-                    zeroize::Zeroizing::new(secret.to_owned())
-                }
-            }
-        } else {
-            if username.is_some() {
-                return Err(DaemonError::LocalTransport {
-                    operation: "credential secret card",
-                    message: "This card does not ask for a username.".into(),
-                });
-            }
-            super::runtime_interaction_owned_state::validate_runtime_interaction_custom_reply(
-                custom_choice,
-                secret,
-            )?;
-            zeroize::Zeroizing::new(secret.to_owned())
-        };
+        super::runtime_interaction_owned_state::validate_runtime_interaction_custom_reply(
+            custom_choice,
+            secret,
+        )?;
         let reservation = self
             .owned
             .reserve_secret_store(session_id, interaction_id)?;
@@ -957,26 +869,16 @@ impl KernelRuntimeState {
         // resolution and any rollback: nothing else can change the entry in between, so taking a refused
         // answer back never undoes another operation's update.
         let vault_guard = self.vault_observation_mutation_guard().await;
-        let undo = super::room_secret_observation::lifecycle::VaultEntryRollback::capture(
+        let undo = SecretUndo::capture(&service, &registry, &request.credential)?;
+        self.upsert_vault_credential_locked(
             &service,
             &registry,
-            &credential_to_store,
-        )?;
-        let upsert_result = self
-            .upsert_vault_credential_locked(
-                &service,
-                &registry,
-                credential_to_store,
-                stored_value.as_str(),
-                request.overwrite,
-            )
-            .await?;
-        Ok(Some((
-            reservation,
-            vault_guard,
-            undo,
-            upsert_result.has_username,
-        )))
+            request.credential.clone(),
+            secret,
+            request.overwrite,
+        )
+        .await?;
+        Ok(Some((reservation, vault_guard, undo)))
     }
 
     /// Protocol 1101 (row 2409): validate, sanitize, and write private copies of files chosen by
@@ -1160,5 +1062,63 @@ impl KernelRuntimeState {
             });
         }
         Ok(delivered)
+    }
+}
+
+/// What the Vault held for a secret card's entry before its answer was stored, so an answer the card
+/// then refuses (its asking agent was destroyed, its Room ended) leaves the Vault as it was.
+struct SecretUndo {
+    service: crate::secret::RuntimeSecretService,
+    registry: crate::credential::CharioxCredentialRegistry,
+    credential_id: String,
+    vault_key: Option<String>,
+    previous_entry: Option<crate::config::UserCredentialConfig>,
+    previous_value: Option<zeroize::Zeroizing<String>>,
+}
+
+impl SecretUndo {
+    fn capture(
+        service: &crate::secret::RuntimeSecretService,
+        registry: &crate::credential::CharioxCredentialRegistry,
+        credential: &crate::config::UserCredentialConfig,
+    ) -> Result<Self, DaemonError> {
+        let vault_key = match &credential.source {
+            crate::config::UserCredentialSourceConfig::Vault { key } => Some(key.clone()),
+            _ => None,
+        };
+        let previous_value = match &vault_key {
+            Some(key) => service.vault_secret_for_dictation(key)?,
+            None => None,
+        };
+        Ok(Self {
+            service: service.clone(),
+            registry: registry.clone(),
+            credential_id: credential.id.clone(),
+            vault_key,
+            previous_entry: registry.get(&credential.id)?,
+            previous_value,
+        })
+    }
+
+    fn restore(self) {
+        let outcome = (|| -> Result<(), DaemonError> {
+            match (&self.vault_key, &self.previous_value) {
+                (Some(key), Some(value)) => self.service.set_vault_secret(key, value.as_str())?,
+                (Some(key), None) => self.service.delete_vault_secret(key)?,
+                (None, _) => {}
+            }
+            match self.previous_entry {
+                Some(entry) => {
+                    self.registry.upsert(entry)?;
+                }
+                None => {
+                    self.registry.remove(&self.credential_id)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = outcome {
+            tracing::error!(%error, "a refused secret answer could not be taken back from the Vault");
+        }
     }
 }

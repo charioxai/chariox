@@ -190,15 +190,6 @@ pub fn inspect_publisher(bytes: &[u8], limits: &crate::Limits) -> crate::Result<
 /// Retained archive digests let the supervisor select storage for deletion
 /// even after a publisher has been revoked.
 pub fn inspect_manifest(bytes: &[u8], limits: &crate::Limits) -> crate::Result<ReleaseManifest> {
-    inspect_manifest_and_actions(bytes, limits).map(|(manifest, _)| manifest)
-}
-
-/// Bounded metadata inspection of both the manifest and declared actions (when present),
-/// without enforcing the active contract floor so older installed packages remain readable.
-pub fn inspect_manifest_and_actions(
-    bytes: &[u8],
-    limits: &crate::Limits,
-) -> crate::Result<(ReleaseManifest, Vec<crate::ActionDeclaration>)> {
     let entries = crate::archive::parse(bytes, limits)?;
     let value: serde_json::Value = crate::json::read_json(
         entries[0].data,
@@ -207,7 +198,7 @@ pub fn inspect_manifest_and_actions(
         crate::ErrorCode::InvalidManifest,
         true,
     )?;
-    let manifest = match value["schema"].as_str() {
+    match value["schema"].as_str() {
         Some(v2::APP_SCHEMA_V2) => {
             let manifest: v2::ManifestV2 = serde_json::from_value(value).map_err(|_| {
                 crate::PackageError::new(
@@ -216,38 +207,16 @@ pub fn inspect_manifest_and_actions(
                 )
             })?;
             manifest.validate(limits)?;
-            ReleaseManifest::Wasm(manifest)
+            Ok(ReleaseManifest::Wasm(manifest))
         }
-        Some(crate::APP_SCHEMA) => {
-            ReleaseManifest::Node(crate::inspect_untrusted(bytes, limits)?.manifest)
-        }
-        _ => {
-            return Err(crate::PackageError::new(
-                crate::ErrorCode::IncompatibleContract,
-                "unsupported App package schema; rebuild as chariox.app.v2",
-            ))
-        }
-    };
-    let actions_path = match &manifest {
-        ReleaseManifest::Node(m) => m.actions.as_deref(),
-        ReleaseManifest::Wasm(m) => m.actions.as_deref(),
-    };
-    let actions = match actions_path {
-        Some(path) => {
-            let entry = entries
-                .iter()
-                .find(|entry| entry.path == path)
-                .ok_or_else(|| {
-                    crate::PackageError::new(
-                        crate::ErrorCode::MissingEntry,
-                        "missing actions declaration file",
-                    )
-                })?;
-            crate::declarations::read_actions_document(entry.data, limits)?
-        }
-        None => Vec::new(),
-    };
-    Ok((manifest, actions))
+        Some(crate::APP_SCHEMA) => Ok(ReleaseManifest::Node(
+            crate::inspect_untrusted(bytes, limits)?.manifest,
+        )),
+        _ => Err(crate::PackageError::new(
+            crate::ErrorCode::IncompatibleContract,
+            "unsupported App package schema; rebuild as chariox.app.v2",
+        )),
+    }
 }
 
 /// Features this kernel wires and enforces for v2 App packages.

@@ -4,7 +4,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { publishSubAgentTree, readSubAgentTrees } from "./sub-agent-trees.js"
-import { keptMs, openSubAgentFeed } from "./data/sub-agent-feed.js"
+import { keptMs } from "./room-audit-channel.js"
+import { openSubAgentFeed } from "./sub-agent-feed.js"
 
 const machine = "machine-1" as KernelId
 const agent = (id: string) => ({ id, status: "idle", tools: 0, decisions: 0 })

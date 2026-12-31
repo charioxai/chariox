@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { CommandFailure } from "./agent-command-table.js"
 import { runInbox, type InboxSend } from "./inbox-command.js"
-import { rowOf, type InboxCardAction, type InboxCardEntry } from "./inbox-model.js"
+import type { InboxCardAction, InboxCardEntry } from "./inbox-model.js"
 
 const change = (card_id: string, id: string, label: string, value: unknown): InboxCardAction =>
   ({ id, label, run: { send: { request: { SetInboxCardState: { card_ids: [card_id], change: value } } } } })
@@ -192,51 +192,4 @@ test("an outside agent's chariox inbox reaches the kernel on its own socket, not
     await new Promise<void>(resolve => onSocket.close(() => http.close(() => resolve())))
     rmSync(dir, { recursive: true, force: true })
   }
-})
-
-test("row 2032: inbox rowOf formats OpenCode, Codex, and Claude command approvals once and keeps differing patterns", () => {
-  const machine = { machine: "round-m2", kernelId: "k1", entries: [], mutes: [] }
-  const makeEntry = (card_id: string, title: string, message: string): InboxCardEntry => ({
-    card: {
-      card_id,
-      session_id: "room-1",
-      origin: { kind: "room_agent", label: "agent-1 · home-2" },
-      body: { needs_you: { interaction: { kind: "permission", title, message, requested_at_ms: 1 } } },
-    },
-    section: "needs_you",
-    group: "home-2",
-    rank: [0, 0, -1],
-    actions: [],
-  })
-
-  const same = rowOf({
-    machine,
-    entry: makeEntry(
-      "oc-same",
-      "OpenCode Bash approval required",
-      "Approve OpenCode bash request?\n\ncommand: echo hello-row-2032\n\npatterns: echo hello-row-2032",
-    ),
-  })
-  assert.equal(same.title, "OpenCode Bash approval required")
-  assert.equal(same.preview, "echo hello-row-2032")
-
-  const diff = rowOf({
-    machine,
-    entry: makeEntry(
-      "oc-diff",
-      "OpenCode Bash approval required",
-      "Approve OpenCode bash request?\n\ncommand: echo hello-row-2032\n\npatterns: echo *",
-    ),
-  })
-  assert.equal(diff.preview, "echo hello-row-2032 · patterns: echo *")
-
-  const codex = rowOf({
-    machine,
-    entry: makeEntry(
-      "codex-1",
-      "Command approval required",
-      "Approve command execution?\n\ngit status\n\ncwd: /srv/app\n\nreason: Check tree",
-    ),
-  })
-  assert.equal(codex.preview, "git status · Folder: /srv/app · Check tree")
 })

@@ -61,7 +61,6 @@ pub mod app_worker_lifecycle;
 pub mod apps;
 #[cfg(test)]
 mod apps_tests;
-pub mod assistant_default_clear;
 pub mod browser_import;
 pub mod created_resources;
 pub mod decision_holders;
@@ -191,7 +190,6 @@ pub struct DurableKernelStateStore {
     deleted_agents: Arc<Mutex<agent_subtree_deletion::DeletedAgents>>,
     pub active_release_cache: Arc<app_active_release::ActiveReleaseMetadataCache>,
     text_lock: Arc<text_lock::TextLock>,
-    kernel_resource_changes: crate::boundary_stores::KernelResourceChanges,
 }
 
 /// How long a finished record stays readable before the next write or the next start drops it.
@@ -501,10 +499,6 @@ pub enum DurableWriteOperation {
         session_id: String,
         agent_ids: Vec<String>,
     },
-    RemoveAgentFromDeletingMark {
-        event_sequence: i64,
-        agent_id: String,
-    },
 }
 
 #[derive(Debug)]
@@ -766,12 +760,6 @@ impl DurableKernelStateStore {
             operation: "durable_state.owner_view",
             message: error.to_string(),
         })?;
-        assistant_default_clear::initialize(&connection).map_err(|error| {
-            DaemonError::LocalTransport {
-                operation: "durable_state.assistant_default_clear",
-                message: error.to_string(),
-            }
-        })?;
         person_inbox::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.person_inbox",
             message: error.to_string(),
@@ -950,12 +938,7 @@ impl DurableKernelStateStore {
             deleted_agents: Default::default(),
             active_release_cache: Default::default(),
             text_lock: Arc::new(text_lock),
-            kernel_resource_changes: Default::default(),
         })
-    }
-
-    pub fn kernel_resource_changes(&self) -> crate::boundary_stores::KernelResourceChanges {
-        self.kernel_resource_changes.clone()
     }
 
     pub fn committed_event_sequence(&self) -> u64 {
@@ -1889,8 +1872,6 @@ impl DurableKernelStateStore {
                 message: error.to_string(),
             })?;
         LAST_LOCK_ORDER.set(crate::session::next_read_order());
-        #[cfg(any(test, feature = "test-support"))]
-        DB_LOCK_READS.with(|count| count.set(count.get() + 1));
         Ok(connection)
     }
 
@@ -1898,11 +1879,6 @@ impl DurableKernelStateStore {
     /// the read. Numbered under the lock the reads take turns on, so the numbers follow them.
     pub fn last_read_order(&self) -> u64 {
         LAST_LOCK_ORDER.get()
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn lock_read_count() -> u64 {
-        DB_LOCK_READS.with(|count| count.get())
     }
 
     pub fn enqueue_custom_write(
@@ -1921,8 +1897,6 @@ impl DurableKernelStateStore {
 
 std::thread_local! {
     static LAST_LOCK_ORDER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    #[cfg(any(test, feature = "test-support"))]
-    static DB_LOCK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2767,14 +2741,6 @@ fn commit_durable_write_batch(
                 session_id,
                 agent_ids,
             ),
-            DurableWriteOperation::RemoveAgentFromDeletingMark {
-                event_sequence,
-                agent_id,
-            } => agent_subtree_deletion::write_remove_agent_from_deleting_mark(
-                &transaction,
-                *event_sequence,
-                agent_id,
-            ),
         };
         match result {
             Ok(sequence) => results.push(sequence),
@@ -2874,7 +2840,6 @@ fn insert_event_in(
     event_connection_imports::apply_event(transaction, kind, payload_json)?;
     decision_holders::apply_event(transaction, kind, payload_json)?;
     owner_view::apply_event(transaction, kind, payload_json)?;
-    assistant_default_clear::apply_event(transaction, kind, payload_json)?;
     if kind.starts_with("person_inbox.") || kind.starts_with("messages.") {
         overwriting_deleted(transaction, || {
             person_inbox::apply_event(transaction, kind, payload_json)?;

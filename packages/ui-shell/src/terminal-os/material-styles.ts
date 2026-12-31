@@ -34,7 +34,6 @@ export const materialStyles = materialThemes + materialSurfaces + `
   --edge: color-mix(in srgb, var(--ink) 16%, transparent);
   --shine: var(--glass-shine);
   --lift: 0 calc(8 * var(--px)) calc(22 * var(--px)) calc(-8 * var(--px)) color-mix(in srgb, var(--desktop) 25%, var(--glass-lift-shadow-base)), inset 0 var(--px) var(--shine);
-  --prompt-lift: 0 calc(10 * var(--px)) calc(14 * var(--px)) calc(-6 * var(--px)) color-mix(in srgb, var(--desktop) 25%, var(--glass-lift-shadow-base)), inset 0 var(--px) var(--shine);
   --glass-edge-ring: inset 0 0 0 var(--px) var(--edge);
   --glass-edge-bottom: inset 0 calc(-1 * var(--px)) var(--edge);
   --glass-shine-top: inset 0 var(--px) var(--shine);
@@ -75,10 +74,6 @@ export const materialStyles = materialThemes + materialSurfaces + `
   background: var(--glass);
   border-color: var(--edge);
   box-shadow: var(--lift) !important;
-}
-/* Row 2778: keep the Prompt card's shadow strictly below its top edge so it never bleeds upward over a Browser page on desktop or phone. */
-.terminal-os .shell .prompt-bar .prompt-box {
-  box-shadow: var(--prompt-lift) !important;
 }
 .terminal-os[data-look] .shell .window-frame { background: var(--frame-surface); }
 .terminal-os .shell .desk-preview-surface { background: var(--wall), var(--desktop); }
@@ -157,7 +152,6 @@ export const materialStyles = materialThemes + materialSurfaces + `
   --lens: color-mix(in srgb, var(--tint, var(--panel)) 94%, transparent);
   --edge: color-mix(in srgb, var(--ink) 23%, transparent);
   --lift: inset 0 var(--px) var(--shine), 0 calc(12 * var(--px)) calc(26 * var(--px)) calc(-8 * var(--px)) var(--glass-lift-non-opal-deep), 0 calc(2 * var(--px)) calc(5 * var(--px)) var(--glass-lift-non-opal-soft);
-  --prompt-lift: inset 0 var(--px) var(--shine), 0 calc(12 * var(--px)) calc(16 * var(--px)) calc(-8 * var(--px)) var(--glass-lift-non-opal-deep), 0 calc(4 * var(--px)) calc(4 * var(--px)) calc(-2 * var(--px)) var(--glass-lift-non-opal-soft);
 }
 .terminal-os[data-look]:not([data-look="opal-light"], [data-look="opal-dark"]) .shell .desktop-icon-bubble {
   --tile-ink: var(--highlight, var(--ink));

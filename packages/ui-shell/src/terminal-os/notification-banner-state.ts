@@ -4,7 +4,6 @@
 // Consumes the kernel's PersonInbox projection directly: once per terminal and card, hides on close/auto-hide
 // without touching the center, and hides everywhere when answered/withdrawn/handled.
 import type { PersonInboxCard } from "@chariox/terminal-domain"
-import { formatCommandApprovalSummary, parseCommandApproval } from "@chariox/kernel-client/command-approval"
 import { appInstallNoticeSummary } from "@chariox/terminal-domain/passkeys/app-install"
 import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model"
 import { isSavingStopped, type InboxEntry } from "./data/use-person-inbox.js"
@@ -205,10 +204,7 @@ export function bannerContent(
     const rawMessage = interaction.message.trim()
     const [firstLine, ...restLines] = rawMessage.split("\n")
     const title = (interaction.title?.trim() || firstLine || "Action needed")
-    const commandApproval = interaction.kind === "permission" && !interaction.appConfirmation && !interaction.payment && interaction.cardType !== "sudo_task_approval" && !interaction.sudoRequest
-      ? parseCommandApproval(rawMessage)
-      : null
-    const remainder = commandApproval ? formatCommandApprovalSummary(commandApproval) : (interaction.title?.trim() ? rawMessage : restLines.join(" ").trim())
+    const remainder = interaction.title?.trim() ? rawMessage : restLines.join(" ").trim()
     const preview = remainder && remainder !== title ? remainder : null
 
     if (isSmsReply) {

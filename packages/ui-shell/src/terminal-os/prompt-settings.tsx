@@ -124,24 +124,10 @@ const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, a
   }, [canConfigureSubstitutes, substitutesOpen])
   const compactTrigger = useRef<HTMLButtonElement>(null)
   const closeMenu = () => setMenu(false)
-  const settingsCloseRef = useRef(settings.close)
-  settingsCloseRef.current = settings.close
   const [collapsed, setCollapsed] = useState(false)
   const compact = !readOnly && (collapsed || menu)
   const root = useRef<HTMLSpanElement>(null)
   const full = useRef<HTMLSpanElement>(null)
-  // Close PromptOptionsMenu, any second-level AgentChoices opened from it (anchored outside .prompt-box), and kernelMenu when the prompt enters hidden-and-closed.
-  useLayoutEffect(() => {
-    const bar = root.current?.closest<HTMLElement>(".prompt-bar")
-    if (!bar) return
-    const onPromptClosed = () => {
-      settingsCloseRef.current()
-      setMenu(false)
-      setKernelMenu(null)
-    }
-    bar.addEventListener("chariox:floating-prompt-closed", onPromptClosed)
-    return () => bar.removeEventListener("chariox:floating-prompt-closed", onPromptClosed)
-  }, [])
   useLayoutEffect(() => {
     const row = root.current, content = full.current, view = row?.ownerDocument.defaultView
     if (!row || !content || !view) return

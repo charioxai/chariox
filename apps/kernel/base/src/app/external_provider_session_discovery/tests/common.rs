@@ -213,7 +213,6 @@ fn observed_turn_model_derives_history_kind_and_external_keys() {
         text: "external prompt".to_string(),
         provider_turn_id: Some("provider-user-1".to_string()),
         observed_at_ms: Some(1_000),
-        user_origin: Default::default(),
     };
     assert_eq!(
         user.role.session_history_kind(),
@@ -230,7 +229,6 @@ fn observed_turn_model_derives_history_kind_and_external_keys() {
         text: "tool output".to_string(),
         provider_turn_id: None,
         observed_at_ms: Some(1_100),
-        user_origin: Default::default(),
     };
     assert_eq!(
         tool.role.session_history_kind(),
@@ -593,6 +591,5 @@ fn observed_turn(
         text: text.to_string(),
         provider_turn_id: None,
         observed_at_ms: None,
-        user_origin: Default::default(),
     }
 }

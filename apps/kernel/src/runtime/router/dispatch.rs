@@ -122,6 +122,7 @@ impl CommandRouter {
                 follow_request,
                 LocalDaemonRequest::DestroyAgent(_)
                     | LocalDaemonRequest::DeleteFinishedAgents(_)
+                    | LocalDaemonRequest::EndSession(_)
                     | LocalDaemonRequest::DeleteSession(_)
             )
         {

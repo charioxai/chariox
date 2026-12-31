@@ -366,37 +366,3 @@ test("Row 2580: with no signed-in provider, free OpenCode models are chosen over
   assert.equal(row(form, "account").display, "Free model · no sign-in needed")
   assert.equal(form.create.ready, true)
 })
-
-test("Row 2977: slicesUnavailableReason removes New headless/headed options, ignores stale slice picks, and keeps plain Room creation ready", () => {
-  const reason = "This machine cannot run slices: its Chariox release has no slice service."
-  const form = resolveNewRoom({
-    kernelId: "k1" as KernelId,
-    kernelName: "boat-s",
-    launch: {
-      target: { workspace_id: "/w1", worktree_id: "/w1", directory: "/w1", repository_state: "ready" },
-      defaults: { provider: "claude-p", model: null, effort: null },
-      catalog: {
-        catalog: {
-          all: [{ id: "claude-p", name: "Claude", models: Object.fromEntries([model("claude-haiku-5-5", ["low"])]) }],
-          default: { "claude-p": "claude-haiku-5-5" },
-          connected: ["claude-p"],
-        },
-        accounts: [account("claude", "claude-1", "claude-1", true, "authenticated")],
-        revisions: null,
-      },
-      projects: [{ id: "p1", name: "Main", kind: "default", workspace_id: "/w1", status: "active" }],
-      worktrees: { workspaceId: "/w1", list: [{ path: "/w1", branch: "main", label: null, current: true }], empty: false },
-    },
-    alias: "",
-    picks: { slice: "new-headless" },
-    slices: [],
-    slicesUnavailableReason: reason,
-    now: 1,
-  })
-  const sliceRow = row(form, "slice")
-  assert.equal(sliceRow.display, "Unavailable")
-  assert.deepEqual(sliceRow.options, [])
-  assert.equal(sliceRow.detail, reason)
-  assert.equal(form.create.ready, true)
-  if (form.create.ready) assert.equal(form.create.options.slice, undefined)
-})

@@ -2,14 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import { readRoomSnapshot } from "../room/room-state.js"
 
 // MP-08 / MP-09 / MP-10 / MP-11: a card payment is one of the asking agent's Room decisions, kept by its id in every snapshot.
 const choices = [{ id: "allow", label: "Allow once", reply: "allow", requires_passkey: true }, { id: "cancel", label: "Cancel", reply: "cancel", style: "danger" }]
 const payment = { origin: "https://shop.example", entry: "Company card", card_last4: "4242", card_brand: "Visa", agent_claim: { merchant: "Example Shop", amount: "12.50", currency: "EUR" }, requested_by_agent_id: "a1", session_id: "room-1" }
 const card = (id: string, extra: Record<string, unknown> = {}) => ({ surface: "card", card_type: "vault_payment_approval", id, agent_id: "a1", kind: "choice", level: "critical", title: "Use payment card", message: "Allow Company card to be used at https://shop.example?", requested_at_ms: 5, timeout_sec: 86400, choices, payment, ...extra })
-const snapshot = (...active_interactions: unknown[]) => recordedSessionStateReply({ session: { id: "room-1", title: "Shop", owner_user_id: "local", agents: [{ id: "a1", name: "Buyer", provider: "codex", model: "m", status: "running" }], active_interactions }, agent_activity: {} })
+const snapshot = (...active_interactions: unknown[]) => ({ SessionState: { session: { id: "room-1", title: "Shop", owner_user_id: "local", agents: [{ id: "a1", name: "Buyer", provider: "codex", model: "m", status: "running" }], active_interactions }, agent_activity: {} } })
 
 test("a card decision in the Room carries its payment; a malformed one shows no payment", () => {
   const { interactions } = readRoomSnapshot(snapshot(

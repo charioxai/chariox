@@ -52,7 +52,7 @@ dialog.ds-modal[data-phone-kbd-open="true"] > .ds-modal-inner[data-phone-sheet] 
   max-width: none;
   height: auto;
   margin: 0;
-  z-index: var(--z-drag);
+  z-index: calc(var(--z-toast) * 9 + var(--z-modal));
   display: flex;
   flex-direction: column;
   padding: calc(var(--px) * 4) calc(var(--px) * 3) max(calc(var(--px) * 6), env(safe-area-inset-bottom));

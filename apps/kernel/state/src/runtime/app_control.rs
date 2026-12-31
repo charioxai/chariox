@@ -29,8 +29,6 @@ pub mod workers;
 pub use workers::AppWorkerPublisher;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub mod catalog;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-pub use catalog::SwitchedOffAppNote;
 #[cfg(all(
     any(test, feature = "test-support"),
     any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
@@ -99,8 +97,6 @@ pub struct AppControlService {
     pub oauth_flows: super::app_oauth::AppOAuthFlowRegistry,
     /// Running Store installs, for the pages that show their progress.
     pub store_installs: super::store::progress::StoreInstalls,
-    /// Deferred automatic Store App updates waiting for an in-use App to become idle.
-    pub deferred_store_updates: super::store::auto_update::DeferredStoreUpdates,
     /// Agents with a delayed App catalog refresh pending (at most one each).
     pub catalog_refreshes: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -231,7 +227,6 @@ impl AppControlService {
             confirmation_inputs,
             oauth_flows,
             store_installs: Default::default(),
-            deferred_store_updates: Default::default(),
             catalog_refreshes: Default::default(),
             #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
             workers,
@@ -298,10 +293,6 @@ impl AppControlService {
         &self.store_installs
     }
 
-    pub fn deferred_store_updates(&self) -> &super::store::auto_update::DeferredStoreUpdates {
-        &self.deferred_store_updates
-    }
-
     pub fn publishers(&self) -> &super::app_publisher_control::AppPublisherControl {
         &self.publishers
     }
@@ -365,18 +356,6 @@ impl AppControlService {
         self.store
             .path()
             .with_extension("app-scheduled-events.sqlite")
-    }
-
-    pub fn scheduled_events_if_present(
-        &self,
-    ) -> Option<&chariox_app_runtime::scheduled_events::ScheduledEventStore> {
-        if let Some(existing) = self.scheduled_events.get() {
-            return Some(existing);
-        }
-        if !self.scheduled_events_path().exists() {
-            return None;
-        }
-        self.scheduled_events().ok()
     }
 
     pub fn scheduled_events(

@@ -22,12 +22,6 @@ const fullscreenUaLayer = `@layer chariox-native-fullscreen{
 :where([chariox-fullscreen])::backdrop{position:fixed;inset:0;background:${structure["fullscreen-backdrop"]}}
 }`
 
-// Row 2925: disable Chrome's native link-drag hijack on ordinary links so dragging inside a link selects text
-// cleanly while explicit draggable="true" links and images inside links keep forwarding drags.
-const linkSelectionLayer = `@layer chariox-mirror-selection{
-:where(a[href]:not([draggable="true"])){-webkit-user-drag:none;user-drag:none}
-}`
-
 /** Chrome and Safari lay a styled bar out at its own width on every platform, overlay scrollbars included. */
 export function nativeScrollbarStyle(width = 0): string {
   return (width > 0 ? `@layer chariox-native-scrollbar{
@@ -37,7 +31,7 @@ export function nativeScrollbarStyle(width = 0): string {
 ${parts}{all:initial!important}
 }` : `@layer chariox-native-scrollbar{
 :where(*){scrollbar-width:none!important}
-}`) + '\n' + fullscreenUaLayer + '\n' + linkSelectionLayer
+}`) + '\n' + fullscreenUaLayer
 }
 
 const hiddenScrollbars = new WeakMap<Document, { x: boolean; y: boolean }>()

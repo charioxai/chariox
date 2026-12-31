@@ -142,10 +142,7 @@ impl KernelRuntimeOwnedState {
                         None,
                         self.attachment_store
                             .list_session_attachment_ids(session_id),
-                        format!(
-                            "Workflow could not resume a step: {}",
-                            crate::error::person_error_message(&error)
-                        ),
+                        format!("Workflow could not resume a step: {error}"),
                     );
                 }
             }

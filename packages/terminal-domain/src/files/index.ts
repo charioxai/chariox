@@ -5,6 +5,4 @@ export type { ClipboardItem, CreateFolderSyncInput, FileConflict, FileEntry, Fil
 export { detectFormat } from "./format.js"
 export { readTextPage } from "./text-page.js"
 export { FilesRegistry } from "./registry.js"
-export { decodeBase64 } from "./base64.js"
-export { joinPath } from "./requests.js"
 export { filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource } from "../data/files-resources.js"

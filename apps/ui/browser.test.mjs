@@ -6,7 +6,6 @@ import { join } from "node:path"
 import test from "node:test"
 import { chromium } from "playwright-core"
 import { roundTenthPx } from "./measure-px.mjs"
-import { notificationBannerStyles } from "@chariox/ui-shell/terminal-os/notification-banner-styles"
 import { phoneShellStyles } from "@chariox/ui-shell/terminal-os/phone-shell-styles"
 import { terminalOsStyles } from "@chariox/ui-shell/terminal-os/styles"
 import { filesStyles, phoneFilesStyles } from "@chariox/ui-shell/terminal-os/programs/files/files-styles"
@@ -196,7 +195,7 @@ test("a phone sheet opened after an approval lies above it and takes the taps", 
   await page.route("**/*", route => {
     const { pathname } = new URL(route.request().url())
     if (pathname === "/sheet.js") return route.fulfill({ contentType: "application/javascript", body: built.outputFiles[0].text })
-    return pathname === "/check" ? route.fulfill({ contentType: "text/html", body: `<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width"><style>${terminalOsStyles}${notificationBannerStyles}</style></head>
+    return pathname === "/check" ? route.fulfill({ contentType: "text/html", body: `<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width"><style>${terminalOsStyles}</style></head>
       <body style="margin:0"><div class="terminal-os" data-look="opal-light"><div class="shell variant-a" tabindex="-1" style="width:100vw;height:100vh"><div id="app"></div></div></div><script type="module" src="/sheet.js"></script></body></html>` }) : route.abort()
   })
   await page.goto("http://127.0.0.1:4175/check")
@@ -206,8 +205,7 @@ test("a phone sheet opened after an approval lies above it and takes the taps", 
     return at && button.contains(document.elementFromPoint(at.x + at.width / 2, at.y + at.height / 2))
   }, id, { timeout: 5000 })
   await onTop("#allow")
-  const banner = await page.evaluate(() => { const node = document.createElement("div"); node.className = "notification-banner-layer"; node.dataset.compact = "true"; document.querySelector(".shell").append(node); const z = Number(getComputedStyle(node).zIndex); node.remove(); return z })
-  assert.ok(Number.isFinite(banner) && banner > 0, `the notice layer must resolve to a positive z-index (got ${banner})`)
+  const banner = await page.evaluate(() => { const node = document.createElement("i"); node.style.cssText = "position:fixed;z-index:calc(var(--z-toast) * 8)"; document.querySelector(".shell").append(node); const z = Number(getComputedStyle(node).zIndex); node.remove(); return z })
   assert.ok(await layerOf("#allow") > banner, "the approval alone stands above a notice")
   await page.evaluate(() => window.openLater())
   await onTop("#unlock")

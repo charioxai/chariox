@@ -19,8 +19,7 @@ import { markPressed, useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useFirstPicture } from "./use-first-picture.js"
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react"
 import { RoomViewRegistryContext } from "./room-view-registry-context.js"
-import { agentsOfRoom, promptStarting, plainFailureText, type AppWindowMode, type ClientStorage, type DictationRecorder, pendingRoom, paneDecisions, roomsOf, type FilesRegistryApi, type KernelId, type RoomChange, type Navigator, type RoomAgent, type RoomBanner, type RoomDecision, type RoomSession } from "@chariox/terminal-domain"
-import { changeWorkflow } from "@chariox/terminal-domain/workflows"
+import { agentsOfRoom, promptStarting, plainFailureText, type AppWindowMode, type ClientStorage, type DictationRecorder, pendingRoom, paneDecisions, roomsOf, changeWorkflow, type FilesRegistryApi, type KernelId, type RoomChange, type Navigator, type RoomAgent, type RoomBanner, type RoomDecision, type RoomSession } from "@chariox/terminal-domain"
 import { filesSplitOf, widthFromDrag, shouldCollapseInnerPanel, subAgentsView, rememberedSubAgents, sameRememberedSubAgents, creatingRoomOf, roomCatalogViews, roomLayoutOf, roomOpenViews, loadRoomPaneFocus, saveRoomPaneFocus, type DropOptions, type RoomBrowserPage, type RoomCatalogView, type RememberedSubAgent, type WindowTab } from "@chariox/terminal-os-model"
 import { stripPanes } from "@chariox/terminal-os-model/dist/pane-strip.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
@@ -55,6 +54,7 @@ import { useKeyPlatform } from "./key-platform.js"
 import { orderAgentsByActivity, subAgentIconState, subAgentPanelRows, subAgentRows, type SubAgentRow } from "./sub-agent-list.js"
 import { subAgentPath } from "./sub-agent-path.js"
 import { useSubAgentTrees, useSubAgentTreesRead } from "./sub-agent-trees.js"
+import { useRoomAudit } from "./use-room-audit.js"
 import { useSubAgentFeed } from "./use-sub-agent-feed.js"
 import { useKept, useSteadyActions } from "./use-kept.js"
 import { useRoomState } from "./use-room-state.js"
@@ -71,7 +71,7 @@ import { revealHitOf } from "./prepared-rooms.js"
 import { loadRoomTerminal, roomTerminalChunk } from "./room-terminal-chunk.js"
 import { RoomTaskHistoryChunk } from "./room-task-history-chunk.js"
 import { RoomCollaboratorsChunk } from "./room-collaborators-chunk.js"
-import type { WorkflowSession } from "./data/workflow-session.js"
+import type { WorkflowSession } from "./workflows/workflow-session.js"
 import type { WorkflowActions } from "./workflows/workflow-workbench.js"
 
 type RoomBrowserProps = ComponentProps<typeof import("./room-browser.js")["default"]>
@@ -193,6 +193,7 @@ export const RoomWindow = memo(function RoomWindow({ favorite, prepared, navigat
 })
 
 const NO_DECISIONS: readonly RoomDecision[] = []
+const NO_AUDIT: readonly RoomBanner[] = []
 
 const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernelId, roomId, live, tab, deskActive, focused, onTarget, onClose, onRenamed, roomBrowser, files, views, storage, principal, rememberedPrincipal, dictationRecorder, openDictationSettings }: { /** A page another window asked this Room to show: the Room opens its Browser on it and reports the request taken. */ readonly favorite?: RoomFavorite; readonly files?: FilesRegistryApi; readonly storage: ClientStorage | null; readonly principal: string | null; readonly rememberedPrincipal: string | null; readonly onClose: () => void; readonly onRenamed: (title: string) => void; readonly navigator: Navigator; readonly preparedWorkflows?: WorkflowSession; readonly session: RoomSession; readonly kernelId: KernelId; readonly roomId: string; readonly live: boolean; readonly tab: WindowTab; readonly deskActive: boolean; readonly focused: boolean; readonly onTarget: (agentId: string | null) => void; readonly roomBrowser: RoomBrowserHost | undefined; readonly views: RoomViewActions; readonly dictationRecorder?: DictationRecorder | undefined; readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined }) {
   const viewports = useMemo(() => workflowViewports(storage, principal), [storage, principal])
@@ -740,6 +741,7 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
     document.addEventListener("keydown", leave)
     return () => document.removeEventListener("keydown", leave)
   }, [focused, deskActive, activeStrip.overview, activeStrip.layout.fullScreen, activeStrip])
+  const { banners: audit, refresh: refreshAudit } = useRoomAudit(navigator, kernelId, roomId, roomAgents, state.transcripts, live)
   const counts = useMemo(() => {
     const total = { working: 0, waiting: 0, idle: 0, done: 0, error: 0, unreachable: 0 }
     for (const agent of displayAgents) total[agent.status === "unread" ? "done" : agent.status] += 1
@@ -798,7 +800,7 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
                 if (!drawn) return <article key={id} className="agent-pane" data-room-pane={id} />
                 const agent = shownDisplay.find(candidate => candidate.id === id)!
                 return (
-                  <AgentPane interactionBrowser={interactionBrowser} deskActive={deskActive} creation={creating} windowTab={steady.windowTab} key={agent.id} onHide={tab.kind === "room" ? steady.hide : undefined} navigator={navigator} kernelId={kernelId} roomId={roomId} agent={agent} mentions={mentioned} onMention={steady.reveal} decisions={decisions[agent.id] ?? NO_DECISIONS} subAgents={subAgentsOf.get(agent.id)} showPage={showPage && steady.showPage} transcript={state.transcripts[agent.id]} session={session} active={agent.id === selected} canControlGoal={viewerOwnsRoom}
+                  <AgentPane interactionBrowser={interactionBrowser} deskActive={deskActive} creation={creating} windowTab={steady.windowTab} key={agent.id} onHide={tab.kind === "room" ? steady.hide : undefined} navigator={navigator} kernelId={kernelId} roomId={roomId} agent={agent} mentions={mentioned} onMention={steady.reveal} decisions={decisions[agent.id] ?? NO_DECISIONS} subAgents={subAgentsOf.get(agent.id)} showPage={showPage && steady.showPage} transcript={state.transcripts[agent.id]} session={session} audit={audit[agent.id] ?? NO_AUDIT} active={agent.id === selected} canControlGoal={viewerOwnsRoom}
                   focused={focused && state.phase === "ready"} ready={state.phase === "ready"} onFocus={steady.focusAgent} holdDone={unseen.has(agent.id)} />
                 )
               }} />
@@ -821,7 +823,7 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
                   <CrossRoomSubAgentPane key={row.id} row={row as Partial<SubAgentRow> & typeof row} unreachable={agent.status === "unreachable"} active={isActive} onSelect={() => selectSubAgentOnly(row.id)} />
                 ) : (
                   <AgentPane key={agent.id} deskActive={deskActive} windowTab={steady.windowTab} navigator={navigator} kernelId={kernelId} roomId={roomId} agent={agent} mentions={mentioned} onMention={steady.reveal}
-                    subAgent={{ path: subAgentPath(subAgentTrees, agent.id, nameOfAgent) ?? [{ id: agent.id, name: agent.name }], open: steady.openAncestor, settings, liveness: (row as Partial<SubAgentRow>).liveness, usageLimit: rowUsageLimit, reason: (row as Partial<SubAgentRow>).reason }} subAgents={subAgentsOf.get(agent.id)} decisions={subAgentDecisions(agent.id)} transcript={state.transcripts[agent.id]} session={session}
+                    subAgent={{ path: subAgentPath(subAgentTrees, agent.id, nameOfAgent) ?? [{ id: agent.id, name: agent.name }], open: steady.openAncestor, settings, liveness: (row as Partial<SubAgentRow>).liveness, usageLimit: rowUsageLimit, reason: (row as Partial<SubAgentRow>).reason }} subAgents={subAgentsOf.get(agent.id)} decisions={subAgentDecisions(agent.id)} transcript={state.transcripts[agent.id]} session={session} audit={audit[agent.id] ?? NO_AUDIT}
                     active={isActive} focused={focused && state.phase === "ready" && isActive} ready={state.phase === "ready"} onFocus={steady.focusSubAgent} />
                 )
               }} />
@@ -843,7 +845,7 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
         return <RoomCollaboratorsChunk navigator={navigator} kernelId={kernelId} roomId={roomId} title={state.title} names={state.collaborators} canInvite={viewerOwnsRoom} inviteAvailable={navigator.prompts.canInviteByLink} />
       case "extensions":
         if (!viewerOwnsRoom) return <section className="workspace-surface workspace-extensions" />
-        return <section className="workspace-surface workspace-extensions"><RoomExtensions navigator={navigator} kernelId={kernelId} roomId={roomId} agentId={selected} /></section>
+        return <section className="workspace-surface workspace-extensions"><RoomExtensions navigator={navigator} kernelId={kernelId} roomId={roomId} agentId={selected} onChanged={refreshAudit} /></section>
       case "slices":
         if (!viewerOwnsRoom) return <section className="workspace-surface workspace-slices" />
         return <section className="workspace-surface workspace-slices"><SlicesWindowChunk navigator={navigator} kernelId={kernelId} title="Slices" current={deskActive && focused} roomId={roomId} /></section>

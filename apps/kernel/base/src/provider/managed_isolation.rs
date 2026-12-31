@@ -561,36 +561,6 @@ fn provider_reported_path_binding(
     reported_path: &str,
 ) -> Option<(PathBuf, bool)> {
     let reported_path = Path::new(reported_path);
-    if super::visitor_place::shared_folder(run.provider_config_overrides()).is_some() {
-        let agent_id = run.agent_instance_id()?;
-        let place = super::visitor_place::VisitorPlace::of(run.session_id(), agent_id);
-        let project_mount = Path::new(super::visitor_place::PROFILE_PROJECT_MOUNT);
-        let (host_root, relative) = if let Ok(rel) = reported_path.strip_prefix(project_mount) {
-            (
-                place.existing_claude_project_dir()?.canonicalize().ok()?,
-                rel,
-            )
-        } else {
-            let profile = place.profile_path().canonicalize().ok()?;
-            let profile_mount = Path::new(super::visitor_place::PROFILE_MOUNT);
-            let rel = reported_path
-                .strip_prefix(profile_mount)
-                .or_else(|_| reported_path.strip_prefix(&profile))
-                .ok()?;
-            (profile, rel)
-        };
-        if relative.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::ParentDir
-                    | std::path::Component::RootDir
-                    | std::path::Component::Prefix(_)
-            )
-        }) {
-            return None;
-        }
-        return Some((host_root.join(relative), true));
-    }
     let managed = run
         .pty_args()
         .windows(3)
@@ -1281,8 +1251,11 @@ pub fn apply_managed_provider_isolation(
         let runtime_command_roots = managed_runtime_command_roots()?;
 
         let resolver = managed_resolver_binding()?;
-        let (mut args, mut created_directories) =
-            managed_namespace_args(resolver.as_deref(), Path::exists, None);
+        let (mut args, mut created_directories) = managed_namespace_args(
+            resolver.as_deref(),
+            Path::exists,
+            prompt_attachment_root.as_deref(),
+        );
         // Ordinary workspaces may contain runtime control paths. Bind them
         // before protection so a home-root repository cannot cover the masks.
         // A selected path below the synthetic provider HOME is the exception:
@@ -1337,30 +1310,6 @@ pub fn apply_managed_provider_isolation(
         let mut protected_directories = protected_namespace_roots.clone();
         protected_directories.push(provider_home.clone());
         protected_directories.extend(account_bindings.iter().map(|(source, _)| source.clone()));
-        // Shared browser upload staging (`~/.cache/chariox-prompt-attachments`) holds files for
-        // all Rooms and agents; hide it from every provider run and expose only files staged into
-        // the target agent's own `<session>/<agent>` attachment folder.
-        if let Some(home) = runtime_user_home.as_deref() {
-            let upload_cache =
-                crate::provider::prompt_attachments::prompt_upload_cache_root_for_home(home);
-            if let Ok(validated) = validate_boundary_directory(&upload_cache, "prompt upload cache")
-            {
-                protected_directories.push(validated);
-            } else if let Ok(canonical) = std::fs::canonicalize(&upload_cache) {
-                if canonical.is_dir() && canonical != Path::new("/") {
-                    protected_directories.push(canonical);
-                }
-            }
-        }
-        // Mask the parent prompt-attachments directory holding all Rooms/agents, then re-bind
-        // only this agent's own `<room>/<agent>` subfolder read-only below.
-        let prompt_attachment_base =
-            crate::boundary_helpers::prompt_attachment_materialization::inline_prompt_attachment_base();
-        if let Ok(canonical) = std::fs::canonicalize(&prompt_attachment_base) {
-            if canonical.is_dir() && canonical != Path::new("/") {
-                protected_directories.push(canonical);
-            }
-        }
         append_managed_protected_namespace_file_parent_anchors(
             &mut args,
             &protected_namespace_files,
@@ -1425,10 +1374,6 @@ pub fn apply_managed_provider_isolation(
                 &[workflow_instructions],
                 &mut created_directories,
             );
-        }
-
-        if let Some(root) = prompt_attachment_root.as_deref() {
-            append_read_only_bind(&mut args, root, root, &mut created_directories);
         }
 
         if let Some(directory) = agent_temp {
@@ -1958,9 +1903,6 @@ fn managed_namespace_args_with_process_temp_root(
 fn managed_prompt_attachment_root(
     request: &LaunchProviderRequest,
 ) -> Result<Option<PathBuf>, DaemonError> {
-    if request.session_id == "provider-account" {
-        return Ok(None);
-    }
     let Some(agent_id) = request.agent_id.as_deref() else {
         return Ok(None);
     };
@@ -1984,18 +1926,17 @@ fn managed_prompt_attachment_root(
             "managed provider prompt attachment path must be a nonsymlink directory",
         ));
     }
-    let base =
-        crate::boundary_helpers::prompt_attachment_materialization::inline_prompt_attachment_base();
-    let relative = root.strip_prefix(&base).map_err(|_| {
+    let temp_root = std::env::temp_dir();
+    let relative = root.strip_prefix(&temp_root).map_err(|_| {
         isolation_error(
-            "managed provider prompt attachment path must stay under the prompt attachment root",
+            "managed provider prompt attachment path must stay under the process temp directory",
         )
     })?;
-    let expected = base
+    let expected = temp_root
         .canonicalize()
         .map_err(|error| {
             isolation_error(format!(
-                "managed provider prompt attachment base directory could not be resolved: {error}"
+                "managed provider temp directory could not be resolved: {error}"
             ))
         })?
         .join(relative);
@@ -6620,11 +6561,9 @@ printf 'managed account environment probe passed\n'
     #[cfg(target_os = "linux")]
     #[test]
     fn managed_namespace_exposes_materialized_prompt_attachment_to_its_provider() {
+        use crate::boundary_helpers::prompt_attachment_materialization::INLINE_PROMPT_ATTACHMENT_DIR;
         use base64::Engine;
 
-        let _env = crate::env_lock::lock();
-        let home_dir = crate::test_support::TestTempDir::new("managed-att-home");
-        std::env::set_var("CHARIOX_HOME", home_dir.path());
         let session_id = format!(
             "managed-attachment-session-{}-{}",
             std::process::id(),
@@ -6636,9 +6575,12 @@ printf 'managed account environment probe passed\n'
         let attachment_root = managed_prompt_attachment_root(&request)
             .expect("managed attachment root should prepare")
             .expect("agent-bound launches should have an attachment root");
-        let global_root =
-            crate::boundary_helpers::prompt_attachment_materialization::inline_prompt_attachment_base();
-        assert!(attachment_root.starts_with(&global_root));
+        let _cleanup = crate::test_support::TestTempPath::in_shared_directory(
+            attachment_root
+                .parent()
+                .expect("attachment root should have a session parent")
+                .to_path_buf(),
+        );
         let attachment = crate::session::PromptAttachment::new(
             "chariox-cloud://artifact/art-1",
             "text/plain",
@@ -6670,40 +6612,12 @@ printf 'managed account environment probe passed\n'
                 && window[1] == attachment_root.to_string_lossy()
                 && window[2] == attachment_root.to_string_lossy()
         }));
+        let global_root = std::env::temp_dir().join(INLINE_PROMPT_ATTACHMENT_DIR);
         assert!(!args.windows(3).any(|window| {
             window[0] == "--ro-bind"
                 && window[1] == global_root.to_string_lossy()
                 && window[2] == global_root.to_string_lossy()
         }));
-
-        // A symlinked agent attachment folder must be rejected.
-        let outside = home_dir.path().join("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        let sym_agent = global_root.join(&session_id).join("agent-sym");
-        std::os::unix::fs::symlink(&outside, &sym_agent).unwrap();
-        let sym_request =
-            LaunchProviderRequest::new(&session_id, "codex", "codex", "default", "gpt-5.6-luna")
-                .with_agent_id("agent-sym");
-        assert!(
-            managed_prompt_attachment_root(&sym_request).is_err(),
-            "symlinked agent attachment folder must be rejected"
-        );
-
-        // Sign-in / account-check runs (`provider-account`) must NEVER receive an attachment root.
-        let account_request = LaunchProviderRequest::new(
-            "provider-account",
-            "opencode",
-            "opencode",
-            "default",
-            "opencode/big-pickle",
-        )
-        .with_agent_id("agent:two");
-        assert_eq!(
-            managed_prompt_attachment_root(&account_request)
-                .expect("provider-account attachment root lookup should succeed"),
-            None,
-            "provider-account runs must never bind any prompt attachment directory"
-        );
     }
 
     #[cfg(unix)]

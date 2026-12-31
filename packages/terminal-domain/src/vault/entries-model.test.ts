@@ -69,16 +69,6 @@ test("a reveal never enters shared state and Activity admits only value-free eve
   const before = model.state.get()
   const revealed = await model.reveal(owner.id)
   assert.ok(revealed.ok && revealed.value === sentinel)
-  assert.equal("username" in revealed, false, "password-only reveal omits username")
-
-  const loginModel = new VaultEntriesModel({
-    send: async () => reply("revealed", { id: owner.id, value: sentinel, username: "octocat@example.com" }),
-  })
-  const revealedLogin = await loginModel.reveal(owner.id)
-  assert.ok(revealedLogin.ok)
-  assert.equal(revealedLogin.value, sentinel)
-  assert.equal(revealedLogin.username, "octocat@example.com")
-  assert.equal(JSON.stringify(loginModel.state.get()).includes("octocat@example.com"), false, "revealed username never enters shared state")
   assert.ok(model.state.get() === before)
   const activity = await model.activity(owner.id)
   assert.deepEqual(activity, [{ at: 123, event: "Viewed by owner" }])

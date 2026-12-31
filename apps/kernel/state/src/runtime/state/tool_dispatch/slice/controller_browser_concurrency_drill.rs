@@ -362,7 +362,6 @@ async fn run(runtime: &KernelRuntimeState, room: &str, agents: [&str; 3]) {
         append: false,
         submit: false,
         expected_document_url: None,
-        username_target: false,
     };
     let first = mutation(runtime, room, agents[0], &same_note, fill("first"));
     let queue_and_other = async {

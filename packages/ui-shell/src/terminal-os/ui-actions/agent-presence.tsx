@@ -33,9 +33,7 @@ export const AgentPresenceLayer = memo(function AgentPresenceLayer({ presence }:
   </div>
 })
 
-const usingNames = (names: readonly string[]) => (names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : (names[0] ?? ""))
-
-const usingVerb = (count: number) => ` ${count > 1 ? "are" : "is"} using your screen`
+const usingText = (names: readonly string[]) => `${names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0]} ${names.length > 1 ? "are" : "is"} using your screen`
 
 /** The top bar's pill, like a window reference: who is using the screen. No Stop of its own; the agent's Stop ends its turn. */
 export const AgentPresencePill = memo(function AgentPresencePill({ presence }: { readonly presence: Store<UiPresence> }) {
@@ -44,9 +42,6 @@ export const AgentPresencePill = memo(function AgentPresencePill({ presence }: {
   if (using.length === 0) return null
   return <div className="system-window-reference ui-agent-pill" role="status" data-color={using[0]!.colour}>
     <span className="ui-agent-dot" aria-hidden="true" />
-    <span className="system-window-label">
-      <span className="ui-agent-names">{usingNames(using.map(agent => agent.name))}</span>
-      <span className="ui-agent-verb">{usingVerb(using.length)}</span>
-    </span>
+    <span className="system-window-label">{usingText(using.map(agent => agent.name))}</span>
   </div>
 })

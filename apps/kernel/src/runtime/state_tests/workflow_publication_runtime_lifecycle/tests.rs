@@ -48,17 +48,13 @@ async fn orphaned_deployment_scan_allocates_nothing_per_room() {
 #[test]
 fn launched_publication_runtime_status_cases() {
     {
-        eprintln!("case: launched_bound_ingress_runtime_waits_for_endpoint_registration");
-        assert_eq!(launched_publication_runtime_status(false, true), "starting");
+        eprintln!("case: launched_ingress_runtime_waits_for_endpoint_registration");
+        assert_eq!(launched_publication_runtime_status(false), "starting");
         assert!(launched_publication_runtime_message(false).contains("endpoint registration"));
     }
     {
-        eprintln!("case: launched_local_ingress_runtime_is_running_once_healthy");
-        assert_eq!(launched_publication_runtime_status(false, false), "running");
-    }
-    {
         eprintln!("case: launched_runtime_without_ingress_is_running_without_registration");
-        assert_eq!(launched_publication_runtime_status(true, true), "running");
+        assert_eq!(launched_publication_runtime_status(true), "running");
         assert!(launched_publication_runtime_message(true).contains("no ingress endpoint"));
     }
 }
@@ -155,13 +151,10 @@ async fn publications_started_together_each_get_their_own_free_port() {
 }
 
 #[test]
-fn no_free_port_in_the_search_range_gives_plain_sentence() {
+fn no_free_port_in_the_search_range_says_which_range_was_tried() {
     let error = super::first_free_runtime_port_in("127.0.0.1", 3000, 0, &|_| false)
         .expect_err("nothing is free");
-    assert!(
-        error.to_string().contains("No free port on this machine."),
-        "{error}"
-    );
+    assert!(error.to_string().contains("3000"), "{error}");
 }
 
 #[test]
@@ -176,12 +169,9 @@ fn ingress_runtime_local_url_points_to_gateway_root() {
 fn ingress_runtime_rejects_zero_port() {
     let error = validate_publication_runtime_bind_address("127.0.0.1", 0, false)
         .expect_err("ingress port 0 should be rejected");
-    assert!(
-        error
-            .to_string()
-            .contains("That port is not valid on this machine."),
-        "{error}"
-    );
+    assert!(error
+        .to_string()
+        .contains("port must be between 1 and 65535"));
 }
 
 #[test]
@@ -192,12 +182,8 @@ fn bind_cases() {
         let port = listener.local_addr().expect("local addr").port();
         let error = validate_publication_runtime_bind_address("127.0.0.1", port, false)
             .expect_err("occupied ingress port should be rejected");
-        assert!(
-            error
-                .to_string()
-                .contains("That port is already in use on this machine."),
-            "{error}"
-        );
+        assert!(error.to_string().contains("not available"));
+        assert!(error.to_string().contains(&port.to_string()));
     }
     {
         eprintln!("case: schedule_only_runtime_skips_ingress_port_check");
@@ -470,16 +456,9 @@ async fn an_ingressless_gateway_starts_once_it_consumed_its_caller_claims_config
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("gateway");
-    super::wait_for_publication_runtime_start(
-        &mut child,
-        "127.0.0.1",
-        0,
-        true,
-        Some(&config),
-        None,
-    )
-    .await
-    .expect("started once the config is consumed");
+    super::wait_for_publication_runtime_start(&mut child, "127.0.0.1", 0, true, Some(&config))
+        .await
+        .expect("started once the config is consumed");
     assert!(!config.exists());
     let _ = child.kill().await;
 
@@ -491,94 +470,12 @@ async fn an_ingressless_gateway_starts_once_it_consumed_its_caller_claims_config
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("gateway");
-    let error = super::wait_for_publication_runtime_start(
-        &mut child,
-        "127.0.0.1",
-        0,
-        true,
-        Some(&config),
-        None,
-    )
-    .await
-    .expect_err("exited before starting");
+    let error =
+        super::wait_for_publication_runtime_start(&mut child, "127.0.0.1", 0, true, Some(&config))
+            .await
+            .expect_err("exited before starting");
     assert!(error.contains("exited before becoming ready"), "{error}");
     assert!(error.contains("no deployment config"), "{error}");
-}
-
-#[tokio::test]
-async fn no_ingress_gateway_waits_for_auth_token_consumption_before_reporting_started() {
-    let auth_token = std::env::temp_dir().join(format!(
-        "chariox-no-ingress-auth-{}.token",
-        std::process::id()
-    ));
-    struct Cleanup<'a>(&'a std::path::Path);
-    impl Drop for Cleanup<'_> {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(self.0);
-        }
-    }
-    let _cleanup = Cleanup(&auth_token);
-    fs::write(&auth_token, "secret-token\n").expect("auth token");
-    let mut child = crate::process_spawn::async_command("sh")
-        .arg("-c")
-        .arg(format!("sleep 0.25; rm {}; sleep 5", auth_token.display()))
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("gateway");
-    super::wait_for_publication_runtime_start(
-        &mut child,
-        "127.0.0.1",
-        0,
-        true,
-        None,
-        Some(&auth_token),
-    )
-    .await
-    .expect("started only after auth token file is consumed");
-    assert!(!auth_token.exists());
-    let _ = child.kill().await;
-
-    fs::write(&auth_token, "secret-token\n").expect("auth token");
-    let mut child = crate::process_spawn::async_command("sh")
-        .arg("-c")
-        .arg("echo failed before reading auth token >&2; exit 1")
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("gateway");
-    let error = super::wait_for_publication_runtime_start(
-        &mut child,
-        "127.0.0.1",
-        0,
-        true,
-        None,
-        Some(&auth_token),
-    )
-    .await
-    .expect_err("exited before consuming auth token");
-    assert!(error.contains("exited before becoming ready"), "{error}");
-    assert!(
-        error.contains("failed before reading auth token"),
-        "{error}"
-    );
-}
-
-#[test]
-fn publication_runtime_kernel_url_defaults_to_canonical_loopback_origin_without_path() {
-    let mut config = crate::config::DaemonConfig::for_tests();
-    config.kernel_websocket_host = "0.0.0.0".into();
-    config.kernel_websocket_port = 43210;
-    let app = crate::DaemonApp::bootstrap(config).expect("daemon app");
-    let state = crate::runtime::router::CommandRouter::with_interactive_capacity(
-        std::sync::Arc::new(tokio::sync::Mutex::new(app)),
-        1,
-    )
-    .runtime_state();
-    let url = super::publication_runtime_kernel_url(&state, None);
-    assert_eq!(url, "ws://127.0.0.1:43210");
-    assert!(
-        !url.ends_with("/kernel"),
-        "CHARIOX_KERNEL_URL must omit /kernel so consumeKernelLocalAuthTokenFromEnv accepts it: {url}"
-    );
 }
 
 #[tokio::test]
@@ -672,224 +569,4 @@ async fn a_recovered_runtime_that_exits_soon_waits_before_relaunching() {
             .recovery_due("publication-1", 2_100 + stable, "sha256:a")
             .await
     );
-}
-
-#[test]
-fn row3009_resolves_shipped_workflow_publication_gateway_matching_release_manifests_and_fails_plainly(
-) {
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("workspace root");
-    let release_bundle = fs::read_to_string(repo_root.join("scripts/release-bundle.mjs"))
-        .expect("read release-bundle.mjs");
-    let boot_release =
-        fs::read_to_string(repo_root.join("deploy/runtime-release/boot-release.mjs"))
-            .expect("read boot-release.mjs");
-    let extract_quoted = |source: &str, needle: &str| -> String {
-        let after = source
-            .split_once(needle)
-            .unwrap_or_else(|| panic!("missing `{needle}`"))
-            .1;
-        let start = after.find('\'').expect("opening quote") + 1;
-        let rest = &after[start..];
-        let end = rest.find('\'').expect("closing quote");
-        rest[..end].to_string()
-    };
-    let gateway_dir = extract_quoted(&release_bundle, "export const AGENT_TRIGGER_GATEWAY = ");
-    let gateway_file = extract_quoted(
-        &release_bundle,
-        "export const WORKFLOW_PUBLICATION_GATEWAY_ENTRY = ",
-    );
-    let shipped_relative = format!("{gateway_dir}/{gateway_file}");
-    let expected_boot_path = format!("/usr/local/{shipped_relative}");
-    assert!(
-        boot_release.contains(&format!("['{gateway_file}', '{expected_boot_path}']")),
-        "boot-release.mjs must ship {gateway_file} at {expected_boot_path}"
-    );
-
-    let temp = crate::test_support::TestTempDir::new("row3009-pub-gateway");
-    let kernel = temp.path().join("bin/chariox-kernel");
-    let entry = temp.path().join(&shipped_relative);
-    fs::create_dir_all(kernel.parent().unwrap()).unwrap();
-    fs::create_dir_all(entry.parent().unwrap()).unwrap();
-    fs::write(&kernel, "").unwrap();
-    fs::write(&entry, "export {};\n").unwrap();
-
-    let resolved =
-        super::resolve_workflow_publication_gateway_entry_from(None, Some(&kernel), true)
-            .expect("resolve shipped workflow publication gateway");
-    assert_eq!(resolved, entry.canonicalize().unwrap());
-
-    fs::remove_file(&entry).unwrap();
-    let missing = super::resolve_workflow_publication_gateway_entry_from(None, Some(&kernel), true)
-        .expect_err("missing gateway must fail");
-    let text = missing.to_string();
-    assert!(
-        text.contains("This machine's Chariox is incomplete. Update it."),
-        "expected plain missing-server sentence, got: {text}"
-    );
-    assert!(
-        !text.contains("chariox-cli")
-            && !text.contains("CHARIOX_")
-            && !text.contains(&kernel.display().to_string()),
-        "failure must contain no command, env var, or path: {text}"
-    );
-
-    let busy = super::plain_publication_start_failure("listen EADDRINUSE 127.0.0.1:4123", 4123);
-    assert!(busy.contains("That port is already in use on this machine."));
-    let crashed = super::plain_publication_start_failure(
-        "publication gateway exited before becoming ready with status exit status: 1: /usr/local/bin/node error",
-        4123,
-    );
-    assert!(!crashed.contains("/usr/") && !crashed.contains("exit status"));
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[tokio::test]
-async fn adopted_process_identity_blocks_missing_or_reused_pid() {
-    let mut child = crate::process_spawn::async_command("sleep")
-        .arg("30")
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn dummy process");
-    let pid = child.id().expect("child pid");
-    let real_identity = super::publication_process_identity(pid)
-        .expect("live process must have a verifiable identity marker");
-
-    assert_eq!(
-        super::verified_adopted_process(Some(pid), Some(&real_identity)),
-        Some(pid)
-    );
-    assert_eq!(super::verified_adopted_process(Some(pid), None), None);
-    assert_eq!(super::verified_adopted_process(Some(pid), Some("")), None);
-    assert_eq!(
-        super::verified_adopted_process(Some(pid), Some("stale-or-reused-identity")),
-        None
-    );
-
-    // A mismatched identity (PID reuse) must refuse to signal the live process.
-    super::stop_adopted_publication_pid(pid, "stale-or-reused-identity").await;
-    assert!(
-        child.try_wait().unwrap().is_none(),
-        "stop_adopted_publication_pid must not signal a process with a mismatched identity"
-    );
-
-    // The matching kernel-persisted identity stops the adopted process cleanly.
-    super::stop_adopted_publication_pid(pid, &real_identity).await;
-    let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
-        .await
-        .expect("matching identity must terminate the adopted process")
-        .expect("wait on stopped child");
-    assert!(!status.success() || status.code().is_some());
-}
-
-#[test]
-fn inspect_start_and_endpoint_registration_preserve_recovery_intent_and_process_identity() {
-    let mut publication = crate::session::WorkflowPublicationDefinition::new(
-        "pub-recover-intent",
-        "session-1",
-        "wf-1",
-        "ep-1",
-        None,
-        Some("public".to_string()),
-        "ingress",
-        Some("/".to_string()),
-        vec!["GET".to_string()],
-        None,
-        None,
-        None,
-        None,
-        Some("async".to_string()),
-        None,
-        None,
-        "owner-1",
-    );
-    let initial = super::publication_runtime_deployment_metadata(
-        "running",
-        "127.0.0.1",
-        4123,
-        Some("http://127.0.0.1:4123/"),
-        "ws://127.0.0.1:43118",
-        Some(4242),
-        Some("4242:100:boot-1:pid:[4026531836]"),
-        None,
-    );
-    publication.mark_runtime_status(
-        "running",
-        Some(Some("http://127.0.0.1:4123/".to_string())),
-        Some(initial),
-    );
-    let running = super::RunningPublicationRuntime {
-        process_id: Some(4242),
-        process_identity: Some("4242:100:boot-1:pid:[4026531836]".to_string()),
-        host: "127.0.0.1".to_string(),
-        port: 4123,
-        local_url: Some("http://127.0.0.1:4123/".to_string()),
-    };
-
-    // Inspect and repeat Start must keep desired_state=running and process_identity.
-    for force_running_intent in [false, true] {
-        let refreshed = super::running_publication_runtime_metadata(
-            &publication,
-            &running,
-            force_running_intent,
-        );
-        publication.mark_runtime_status(
-            "running",
-            Some(Some("http://127.0.0.1:4123/".to_string())),
-            Some(refreshed),
-        );
-        assert_eq!(
-            publication
-                .deployment()
-                .and_then(|d| d.get("desired_state"))
-                .and_then(serde_json::Value::as_str),
-            Some("running")
-        );
-        assert_eq!(
-            publication
-                .deployment()
-                .and_then(|d| d.get("process_identity"))
-                .and_then(serde_json::Value::as_str),
-            Some("4242:100:boot-1:pid:[4026531836]")
-        );
-    }
-
-    // Periodic endpoint registration changes `kind` to "local" or "tunnel"; recovery intent
-    // and process identity must remain intact so exit reconciliation and restart recovery work.
-    for kind in ["local", "tunnel"] {
-        let mut endpoint_deployment = publication
-            .deployment()
-            .and_then(serde_json::Value::as_object)
-            .cloned()
-            .unwrap();
-        endpoint_deployment.insert("kind".to_string(), serde_json::json!(kind));
-        endpoint_deployment.insert(
-            "url".to_string(),
-            serde_json::json!("http://127.0.0.1:4123/"),
-        );
-        endpoint_deployment.insert(
-            "local_url".to_string(),
-            serde_json::json!("http://127.0.0.1:4123/"),
-        );
-        publication.mark_served(
-            "running",
-            "http://127.0.0.1:4123/",
-            serde_json::Value::Object(endpoint_deployment),
-        );
-        assert!(
-            super::local_publication_wants_running(&publication),
-            "publication must still want running after Inspect + Start + endpoint registration ({kind})"
-        );
-        assert_eq!(
-            super::saved_local_publication_endpoint(&publication),
-            (
-                "127.0.0.1".to_string(),
-                Some(4123),
-                Some(4242),
-                Some("4242:100:boot-1:pid:[4026531836]".to_string()),
-            )
-        );
-    }
 }

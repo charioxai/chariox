@@ -198,12 +198,10 @@ async fn changing_kind_and_use_keeps_the_entry_and_value_and_takes_effect_at_onc
     assert!(second.requests.lock().unwrap()[0].contains(&format!("bearer {}", KEY.to_lowercase())));
 
     let LocalDaemonResponse::OwnerVault {
-        result:
-            OwnerVaultResult::Revealed {
-                id: revealed,
-                value,
-                username: None,
-            },
+        result: OwnerVaultResult::Revealed {
+            id: revealed,
+            value,
+        },
     } = owner(&f, OwnerVaultRequest::Reveal { id: id.clone() })
         .await
         .unwrap()

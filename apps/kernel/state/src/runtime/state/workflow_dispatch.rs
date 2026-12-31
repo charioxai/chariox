@@ -51,10 +51,7 @@ impl KernelRuntimeOwnedState {
                         None,
                         self.attachment_store
                             .list_session_attachment_ids(session_id),
-                        format!(
-                            "Workflow could not prepare the next step: {}",
-                            crate::error::person_error_message(&error)
-                        ),
+                        format!("Workflow could not prepare the next step: {error}"),
                     );
                     continue;
                 }
@@ -85,10 +82,7 @@ impl KernelRuntimeOwnedState {
                         None,
                         self.attachment_store
                             .list_session_attachment_ids(session_id),
-                        format!(
-                            "Workflow could not schedule the next step: {}",
-                            crate::error::person_error_message(&error)
-                        ),
+                        format!("Workflow could not schedule the next step: {error}"),
                     );
                     continue;
                 }
@@ -135,10 +129,7 @@ impl KernelRuntimeOwnedState {
                             None,
                             self.attachment_store
                                 .list_session_attachment_ids(session_id),
-                            format!(
-                                "Workflow could not schedule the next step: {}",
-                                crate::error::person_error_message(&error)
-                            ),
+                            format!("Workflow could not schedule the next step: {error}"),
                         );
                         continue;
                     }
@@ -194,10 +185,7 @@ impl KernelRuntimeOwnedState {
                         None,
                         self.attachment_store
                             .list_session_attachment_ids(session_id),
-                        format!(
-                            "Workflow could not schedule the next step: {}",
-                            crate::error::person_error_message(&error)
-                        ),
+                        format!("Workflow could not schedule the next step: {error}"),
                     );
                     self.workflow_fail_node_after_dispatch_error(
                         session_id,

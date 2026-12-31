@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react"
 import { PhoneTerminalKeys, type PhoneTerminalDictation } from "./phone-terminal-keys.js"
-import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "./head-style.js"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { phoneTerminalStyles } from "./phone-terminal-styles.js"
 import { reportUiError } from "./ui-error.js"
-import { useDictation, useDictationKernel } from "./use-dictation.js"
+import { useDictation } from "./use-dictation.js"
 
 warmHeadStyle("phone-terminal", phoneTerminalStyles)
 import { Overlay } from "./overlay.js"
@@ -32,13 +32,11 @@ import { useRoomLayoutTerminal } from "./room-view-layout.js"
 import { roomAgentLine } from "./room-agent-line.js"
 import { RoomRoute, type RoomMachine } from "./room-machine.js"
 import { keepTerminalLink, takeTerminalLink } from "./kept-terminal-links.js"
-import { areKeptTerminalScreensSuspended, clearKeptTerminalScreen, keptTerminalScreen, pruneKeptTerminalScreens, recordKeptTerminalOutput, recordKeptTerminalViewState, terminalScreenKey } from "./kept-terminal-screens.js"
-import { useScreenLocked } from "./screen-lock-context.js"
 import { holdRoomBrowserLink } from "./room-browser-link.js"
-import { cachedRoomTerminalEmulator, loadRoomTerminalEmulator, type CreateRoomTerminalEmulator, type RoomTerminalEmulator } from "./room-terminal-emulator.js"
+import { loadRoomTerminalEmulator, type RoomTerminalEmulator } from "./room-terminal-emulator.js"
 import { TerminalMachineLink } from "./room-terminal-machine-link.js"
-import { RoomTerminalList, refusalText } from "./data/room-terminal-list.js"
-import { prepareTerminalOnClient, RoomTerminalSession } from "./data/room-terminal-session.js"
+import { RoomTerminalList, refusalText } from "./room-terminal-list.js"
+import { RoomTerminalSession } from "./room-terminal-session.js"
 import { useMenuKeys } from "./use-choice-menu.js"
 
 /** The terminals a view shows: a Room's, or with no Room the kernel's own. */
@@ -77,19 +75,6 @@ const hideCursor = new TextEncoder().encode("\x1b[?25l")
 
 type TerminalDictationNavigator = Pick<Navigator, "dictation" | "openViewLink"> & { readonly requestKernel?: Navigator["requestKernel"] }
 
-const noopTerminalKey = () => {}
-const PENDING_TERMINAL_DICTATION: PhoneTerminalDictation = {
-  phase: "idle",
-  levels: [],
-  problem: null,
-  canUnmuteMic: false,
-  unmuting: false,
-  onToggle: noopTerminalKey,
-  onCancel: noopTerminalKey,
-  onUnmuteAndRetry: noopTerminalKey,
-  onDismissProblem: noopTerminalKey,
-}
-
 const FALLBACK_DICTATION_NAVIGATOR: TerminalDictationNavigator = {
   openViewLink: () => () => {},
   dictation: {
@@ -108,153 +93,26 @@ const holdTerminalLink = (host: RoomBrowserHost, kernelId: KernelId, onChange: (
   return kept ?? holdRoomBrowserLink(host, kernelId, onChange)
 }
 
-/**
- * Prepares a desktop Terminal window before mounting its frame: reuses/parks the kernel link, lists or opens
- * the first shell, and captures its first prompt bytes into the warm screen cache (capped at `maxMs`) so the
- * window appears once with its tab and prompt already painted instead of an empty canvas followed by output.
- */
-const inFlightTerminalPreparations = new WeakMap<RoomBrowserHost, Map<KernelId, Promise<void>>>()
-
-function measureCompactTerminalSize(create: CreateRoomTerminalEmulator | null): { readonly cols: number; readonly rows: number } {
-  const fallback = { cols: 40, rows: 24 }
-  if (!create || typeof document === "undefined") return fallback
-  const layer = document.querySelector<HTMLElement>(".terminal-os > .shell > .desktop > .window-layer")
-  if (!layer) return fallback
-  ensureHeadStyle(document, "phone-terminal", phoneTerminalStyles)
-  const frame = document.createElement("section")
-  frame.className = "window-frame"
-  frame.style.cssText = "position:absolute;inset:0;visibility:hidden;pointer-events:none;z-index:var(--z-behind);animation:none"
-  // Match .shell[data-phone-window="true"] (where the phone dock hides) so .room-terminal-surface bottom inset matches the opened window.
-  frame.style.setProperty("--phone-prompt-reserve", "calc(env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--density-radius))")
-  const body = document.createElement("div")
-  body.className = "window-body"
-  const win = document.createElement("section")
-  win.className = "workspace-surface workspace-terminal-window"
-  win.dataset.terminalWindow = ""
-  const term = document.createElement("section")
-  term.className = "workspace-surface workspace-terminal"
-  term.dataset.roomTerminal = ""
-  const screens = document.createElement("div")
-  screens.className = "room-terminal-screens"
-  const screen = document.createElement("div")
-  screen.className = "agent-terminal terminal-screen"
-  screen.dataset.terminalKeys = "true"
-  const surface = document.createElement("div")
-  surface.className = "room-terminal-surface"
-  screen.append(surface)
-  screens.append(screen)
-  term.append(screens)
-  win.append(term)
-  body.append(win)
-  frame.append(body)
-  layer.append(frame)
-  try {
-    const emu = create(surface, { onInput: () => {}, onResize: () => {} })
-    try {
-      const measured = emu.fit()
-      if (measured && measured.cols > 0 && measured.rows > 0) return measured
-    } finally {
-      emu.dispose()
-    }
-  } catch { /* fall back to default size when layout or canvas is unavailable */ } finally {
-    frame.remove()
-  }
-  return fallback
-}
-
-export function prepareMachineTerminal(
-  host: RoomBrowserHost,
-  navigator: Navigator,
-  kernelId: KernelId,
-  maxMs = 240,
-  compact = false,
-): Promise<void> | null {
-  if (areKeptTerminalScreensSuspended()) return null
-  const linkStatus = navigator.kernels.get().byId[kernelId]?.link
-  if (needsTerminalUpdate(linkStatus) || terminalLinkLine(linkStatus) !== null) return null
-  const view = navigator.data?.view(kernelTerminalsResource, kernelId, undefined)
-  const remembered = view?.state === "data" ? view.data : []
-  const existing = remembered.find(t => t.status.state === "running") ?? remembered[0]
-  if (existing && keptTerminalScreen(host, terminalScreenKey(kernelId, null, existing.terminal_id)) && cachedRoomTerminalEmulator()) return null
-
-  let byKernel = inFlightTerminalPreparations.get(host)
-  const inflight = byKernel?.get(kernelId)
-  if (inflight) return inflight
-  if (!byKernel) {
-    byKernel = new Map<KernelId, Promise<void>>()
-    inFlightTerminalPreparations.set(host, byKernel)
-  }
-
-  const run = (async () => {
-    const emulatorReady = loadRoomTerminalEmulator().catch(() => null)
-    const compactSizeReady = compact ? emulatorReady.then(ctor => measureCompactTerminalSize(ctor)) : null
-    let cancelled = false
-    let resolveClient!: (client: RoomBrowserClient | null) => void
-    let clientResolved = false
-    const clientPromise = new Promise<RoomBrowserClient | null>(resolve => { resolveClient = resolve })
-    const held = holdTerminalLink(host, kernelId, state => {
-      if (state.client && !clientResolved) { clientResolved = true; resolveClient(state.client) }
-    })
-    const streamRef: { stop?: () => void } = {}
-    const terminalWork = (async () => {
-      const client = await clientPromise
-      if (cancelled || !client || areKeptTerminalScreensSuspended()) return
-      await prepareTerminalOnClient({
-        client,
-        target: terminalTarget(null),
-        getOpenSize: async () => (compactSizeReady ? await compactSizeReady : { cols: 120, rows: 32 }),
-        isCancelled: () => cancelled || areKeptTerminalScreensSuspended(),
-        onTerminals: terminals => { navigator.data?.put(kernelTerminalsResource, kernelId, undefined, terminals) },
-        alreadyCached: active => Boolean(keptTerminalScreen(host, terminalScreenKey(kernelId, null, active.terminal_id))),
-        onFirstOutput: (active, data, nextOffset) => {
-          const screenKey = terminalScreenKey(kernelId, null, active.terminal_id)
-          recordKeptTerminalOutput(host, screenKey, data, nextOffset, true)
-          if (active.cols > 0 && active.rows > 0) {
-            recordKeptTerminalViewState(host, screenKey, { cols: active.cols, rows: active.rows, viewportY: 0, atBottom: true })
-          }
-        },
-        onStream: stop => { streamRef.stop = stop },
-      })
-    })().catch(() => {})
-
-    await new Promise<void>(resolve => {
-      let done = false
-      const finish = () => { if (done) return; done = true; clearTimeout(timer); resolve() }
-      const timer = setTimeout(() => { cancelled = true; finish() }, maxMs)
-      void Promise.all([emulatorReady, terminalWork]).finally(finish)
-    })
-    cancelled = true
-    streamRef.stop?.()
-    if (!clientResolved) { clientResolved = true; resolveClient(null) }
-    keepTerminalLink(host, kernelId, held)
-  })().finally(() => {
-    const map = inFlightTerminalPreparations.get(host)
-    if (map?.get(kernelId) === run) {
-      map.delete(kernelId)
-      if (map.size === 0) inFlightTerminalPreparations.delete(host)
-    }
-  })
-  byKernel.set(kernelId, run)
-  return run
-}
-
 /** The Room's Terminal view: the Room's terminals as tabs, the active one drawn by a terminal emulator. */
 const RoomTerminal = memo(function RoomTerminal({ host, kernelId, roomId, agents, selectedAgent, machineOf, visible = true, offlineLine = null, navigator, dictationRecorder, openDictationSettings }: { readonly host: RoomBrowserHost; readonly kernelId: KernelId; readonly roomId: string | null; readonly name: string; readonly agents: readonly RoomAgent[]; readonly selectedAgent: string | null; readonly machineOf: (agentId: string) => RoomMachine | null; readonly visible?: boolean; /** What the one shared link state says of an unreachable kernel; shown only while there is no terminal to show. */ readonly offlineLine?: string | null; readonly navigator?: TerminalDictationNavigator | undefined; readonly dictationRecorder?: DictationRecorder | undefined; readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined }) {
   const [clientRef] = useState(() => new TerminalMachineLink())
   const visibleRef = useRef(visible)
   visibleRef.current = visible
-  const list = useMemo(() => new RoomTerminalList({ client: () => clientRef.current, target: terminalTarget(roomId) }), [clientRef, host, kernelId, roomId])
+  const [list, setList] = useState<RoomTerminalList | null>(null)
   useEffect(() => {
-    void loadRoomTerminalEmulator().catch(() => {})
-    const held = holdTerminalLink(host, kernelId, (state: Link) => { clientRef.current = state.client; if (state.client && visibleRef.current) void list.refresh() })
-    if (visibleRef.current) list.start()
-    return () => { keepTerminalLink(host, kernelId, held); list.stop(); clientRef.current = null }
-  }, [clientRef, host, kernelId, list])
+    const created = new RoomTerminalList({ client: () => clientRef.current, target: terminalTarget(roomId) })
+    const held = holdTerminalLink(host, kernelId, (state: Link) => { clientRef.current = state.client; if (state.client && visibleRef.current) void created.refresh() })
+    setList(created)
+    if (visibleRef.current) created.start()
+    return () => { keepTerminalLink(host, kernelId, held); created.stop(); clientRef.current = null; setList(null) }
+  }, [host, kernelId, roomId])
   useEffect(() => {
+    if (!list) return
     if (visible) list.start()
     else list.pause()
   }, [list, visible])
-  return <TerminalTabs host={host} offlineLine={offlineLine} visible={visible} list={list} clientRef={clientRef} kernelId={kernelId} roomId={roomId} agents={agents} selectedAgent={selectedAgent} machineOf={machineOf} navigator={navigator} dictationRecorder={dictationRecorder} openDictationSettings={openDictationSettings} />
+  if (!list) return null
+  return <TerminalTabs offlineLine={offlineLine} visible={visible} list={list} clientRef={clientRef} kernelId={kernelId} roomId={roomId} agents={agents} selectedAgent={selectedAgent} machineOf={machineOf} navigator={navigator} dictationRecorder={dictationRecorder} openDictationSettings={openDictationSettings} />
 })
 
 export default RoomTerminal
@@ -266,7 +124,7 @@ function useCloseButton(strip: RefObject<HTMLElement | null>, asking: string | n
   return button
 }
 
-const TerminalTabs = memo(function TerminalTabs({ host, offlineLine, visible, list, clientRef, kernelId, roomId, agents, selectedAgent, machineOf, navigator, dictationRecorder, openDictationSettings }: { readonly host: RoomBrowserHost; readonly offlineLine: string | null; readonly visible: boolean; readonly list: RoomTerminalList; readonly clientRef: TerminalMachineLink; readonly kernelId: KernelId; readonly roomId: string | null; readonly agents: readonly RoomAgent[]; readonly selectedAgent: string | null; readonly machineOf: (agentId: string) => RoomMachine | null; readonly navigator?: TerminalDictationNavigator | undefined; readonly dictationRecorder?: DictationRecorder | undefined; readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined }) {
+const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, clientRef, kernelId, roomId, agents, selectedAgent, machineOf, navigator, dictationRecorder, openDictationSettings }: { readonly offlineLine: string | null; readonly visible: boolean; readonly list: RoomTerminalList; readonly clientRef: TerminalMachineLink; readonly kernelId: KernelId; readonly roomId: string | null; readonly agents: readonly RoomAgent[]; readonly selectedAgent: string | null; readonly machineOf: (agentId: string) => RoomMachine | null; readonly navigator?: TerminalDictationNavigator | undefined; readonly dictationRecorder?: DictationRecorder | undefined; readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined }) {
   const state = useSyncExternalStore(list.subscribe.bind(list), () => list.state)
   const [chosen, setChosen] = useState<string | null>(null)
   const phone = useCompact()
@@ -277,11 +135,6 @@ const TerminalTabs = memo(function TerminalTabs({ host, offlineLine, visible, li
   const screens = useRef<HTMLDivElement>(null)
   const agentLine = useMemo(() => roomAgentLine(agents), [agents])
   const terminals = state.terminals
-  useEffect(() => {
-    if (state.loaded && state.refusal === null && state.notices.length === 0) {
-      pruneKeptTerminalScreens(host, kernelId, roomId, new Set(terminals.map(terminal => terminal.terminal_id)))
-    }
-  }, [host, kernelId, roomId, state.loaded, state.refusal, state.notices.length, terminals])
   const canOpen = terminals.length < maxTerminals
   // The view opens on a shell that runs: an ended terminal first in the list must not take the keys while others run. Once picked, the pick stays until the person chooses another.
   const firstShown = terminals.find(terminal => terminal.status.state === "running") ?? terminals[0]
@@ -309,7 +162,7 @@ const TerminalTabs = memo(function TerminalTabs({ host, offlineLine, visible, li
   const closeTerminal = async (id: string, unlessBusy = true) => {
     try {
       if (await list.close(id, unlessBusy) === "busy") setAsking(id)
-      else { clearKeptTerminalScreen(host, terminalScreenKey(kernelId, roomId, id)); setOpenRefusal(null) }
+      else setOpenRefusal(null)
     } catch (error) { setOpenRefusal(closeRefusal(error)); logFailure("close a Room terminal")(error) }
   }
   const asked = terminals.find(terminal => terminal.terminal_id === asking)
@@ -388,13 +241,7 @@ const TerminalTabs = memo(function TerminalTabs({ host, offlineLine, visible, li
       {choosing && visible && <Overlay label="Terminals" className="phone-terminal-sessions short-sheet" deferFocus="after-transition" onClose={() => setChoosing(false)}>{sessions}</Overlay>}
     </> : sessions}
     <div ref={screens} className="room-terminal-screens">
-      {terminals.map(terminal => <TerminalScreen key={terminal.terminal_id} host={host} terminal={terminal} kernelId={kernelId} roomId={roomId} clientRef={clientRef} tabs={list} phone={phone} shown={visible && terminal.terminal_id === active?.terminal_id} navigator={navigator} dictationRecorder={dictationRecorder} openDictationSettings={openDictationSettings} />)}
-      {phone && visible && terminals.length === 0 && !offlineLine && !state.loadFailed && refusals.length === 0 ? (
-        <div className="agent-terminal terminal-screen" data-terminal-keys="true" data-terminal-keys-pending="true" role="log" aria-label="Terminal">
-          <div className="room-terminal-surface" />
-          <PhoneTerminalKeys ctrl={false} toggle={noopTerminalKey} pressKey={noopTerminalKey} dictation={PENDING_TERMINAL_DICTATION} />
-        </div>
-      ) : null}
+      {terminals.map(terminal => <TerminalScreen key={terminal.terminal_id} terminal={terminal} kernelId={kernelId} roomId={roomId} clientRef={clientRef} tabs={list} phone={phone} shown={visible && terminal.terminal_id === active?.terminal_id} navigator={navigator} dictationRecorder={dictationRecorder} openDictationSettings={openDictationSettings} />)}
       {phone && asked && visible ? <Overlay label={`Close ${asked.title}`} className="phone-terminal-confirm" deferFocus="after-transition" onClose={dismiss}>{confirm}</Overlay> : confirm}
     </div>
     {refusals.length > 0 ? <section className="agent-work-stack" aria-label="Terminal refused">{refusals.map(text => <article key={text} className="agent-work-item">
@@ -414,10 +261,7 @@ const TerminalTabs = memo(function TerminalTabs({ host, offlineLine, visible, li
 })
 
 /** One terminal's screen. It stays mounted, laid out at the view's size but not painted, while another tab shows: switching back never redraws from nothing, and rows drawn while it was away are never cut off by a later fit. */
-const TerminalScreen = memo(function TerminalScreen({ host, terminal, kernelId, roomId, clientRef, tabs, shown, phone, navigator, dictationRecorder, openDictationSettings }: { readonly host: RoomBrowserHost; readonly phone: boolean; readonly terminal: RoomTerminalSummary; readonly kernelId: KernelId; readonly roomId: string | null; readonly clientRef: TerminalMachineLink; readonly tabs: RoomTerminalList; readonly shown: boolean; readonly navigator?: TerminalDictationNavigator | undefined; readonly dictationRecorder?: DictationRecorder | undefined; readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined }) {
-  const screenLocked = useScreenLocked()
-  const screenLockedRef = useRef(screenLocked)
-  screenLockedRef.current = screenLocked
+const TerminalScreen = memo(function TerminalScreen({ terminal, kernelId, roomId, clientRef, tabs, shown, phone, navigator, dictationRecorder, openDictationSettings }: { readonly phone: boolean; readonly terminal: RoomTerminalSummary; readonly kernelId: KernelId; readonly roomId: string | null; readonly clientRef: TerminalMachineLink; readonly tabs: RoomTerminalList; readonly shown: boolean; readonly navigator?: TerminalDictationNavigator | undefined; readonly dictationRecorder?: DictationRecorder | undefined; readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined }) {
   // The emulator measures the box it opens in, so that box carries no padding of its own: the screen's inset is the surface's offset.
   const surface = useRef<HTMLDivElement>(null)
   const emulator = useRef<RoomTerminalEmulator | null>(null)
@@ -439,12 +283,11 @@ const TerminalScreen = memo(function TerminalScreen({ host, terminal, kernelId, 
     }
     session.current?.input(data)
   }
-  const dictationKernelId = useDictationKernel(kernelId)
   const dictation = useDictation(
     {
       recorder: phone && navigator ? dictationRecorder : undefined,
       navigator: navigator ?? FALLBACK_DICTATION_NAVIGATOR,
-      kernelId: dictationKernelId,
+      kernelId,
     },
     words => {
       const trimmed = words.trim()
@@ -460,7 +303,7 @@ const TerminalScreen = memo(function TerminalScreen({ host, terminal, kernelId, 
     `terminal:${kernelId}:${roomId ?? "machine"}:${terminal.terminal_id}`,
     () => {
       setDictationProblem("Set up dictation in Settings → Dictation, then try again.")
-      openDictationSettings?.(dictationKernelId)
+      openDictationSettings?.(kernelId)
     },
   )
   const toggleDictation = useCallback(() => {
@@ -496,16 +339,13 @@ const TerminalScreen = memo(function TerminalScreen({ host, terminal, kernelId, 
     // The kernel refuses a size, like keys, for a terminal that has ended: the pane keeps what it drew.
     if (size && latest.current.terminal.status.state !== "ended") session.current?.resize(size.cols, size.rows, force)
   }
-  useLayoutEffect(() => {
+  useEffect(() => {
     let disposed = false
     let stopObserving = () => {}
-    const screenKey = terminalScreenKey(kernelId, roomId, terminal.terminal_id)
-    const mount = (create: CreateRoomTerminalEmulator) => {
+    void loadRoomTerminalEmulator().then(create => {
       if (disposed || !surface.current) return
       const element = surface.current
-      const kept = screenLockedRef.current || areKeptTerminalScreensSuspended() ? null : keptTerminalScreen(host, screenKey)
-      const initialSize = kept?.cols && kept?.rows ? { cols: kept.cols, rows: kept.rows } : undefined
-      const made = create(element, { onInput: input, onResize: (cols, rows) => { if (latest.current.terminal.status.state !== "ended") session.current?.resize(cols, rows) }, ...(initialSize ? { initialSize } : {}) })
+      const made = create(element, { onInput: input, onResize: (cols, rows) => { if (latest.current.terminal.status.state !== "ended") session.current?.resize(cols, rows) } })
       emulator.current = made
       const encoder = new TextEncoder()
       const textarea = element.querySelector<HTMLTextAreaElement>("textarea")
@@ -543,25 +383,10 @@ const TerminalScreen = memo(function TerminalScreen({ host, terminal, kernelId, 
           textarea.removeAttribute("inputmode")
         }
       }
-      let initialReady: Promise<void> | undefined
-      if (kept) {
-        initialReady = made.screen.write(kept.bytes, true).then(() => {
-          if (!disposed && kept.viewportY !== undefined) {
-            made.restoreScroll?.({ viewportY: kept.viewportY, atBottom: kept.atBottom ?? true })
-          }
-        })
-        made.screen.ready()
-      }
       session.current = new RoomTerminalSession({
         client: () => clientRef.ready(),
         target: roomId !== null && terminal.host_agent ? { sessionId: roomId, hostAgent: terminal.host_agent } : terminalTarget(roomId),
         terminalId: terminal.terminal_id, screen: made.screen,
-        initialOffset: kept?.offset,
-        initialReady,
-        ...(terminal.cols > 0 && terminal.rows > 0 ? { initialSize: { cols: terminal.cols, rows: terminal.rows } } : {}),
-        onOutput: (data, nextOffset, reset) => {
-          if (!screenLockedRef.current && !areKeptTerminalScreensSuspended()) recordKeptTerminalOutput(host, screenKey, data, nextOffset, reset)
-        },
         // An ended terminal shows what it last drew, without a cursor waiting for keys.
         onSummary: summary => { if (summary.status.state === "ended") void made.screen.write(hideCursor) },
         tabs,
@@ -600,28 +425,17 @@ const TerminalScreen = memo(function TerminalScreen({ host, terminal, kernelId, 
       const shell = element.closest(".terminal-os") ?? document.documentElement
       for (const target of new Set([shell, document.documentElement])) themed.observe(target, { attributes: true, attributeFilter: ["data-theme", "data-look", "class", "style"] })
       stopObserving = () => { unregisterKeyboard(); sized?.disconnect(); themed.disconnect(); element.ownerDocument.removeEventListener("visibilitychange", syncVisibility) }
-      if (!initialSize) fit(false)
+      fit(latest.current.shown)
       if (latest.current.shown) stopClaiming.current = claimFocus(() => made.focus(), element)
-    }
-    const cached = cachedRoomTerminalEmulator()
-    if (cached) mount(cached)
-    else void loadRoomTerminalEmulator().then(mount, () => {})
-    return () => {
-      if (!screenLockedRef.current && !areKeptTerminalScreensSuspended() && emulator.current?.scrollState) {
-        recordKeptTerminalViewState(host, screenKey, emulator.current.scrollState())
-      }
-      disposed = true; stopClaiming.current(); stopObserving(); session.current?.stop(); emulator.current?.dispose(); session.current = null; emulator.current = null
-    }
-  }, [host, kernelId, terminal.terminal_id, roomId])
-  const prevShownRef = useRef(shown)
+    }, () => {})
+    return () => { disposed = true; stopClaiming.current(); stopObserving(); session.current?.stop(); emulator.current?.dispose(); session.current = null; emulator.current = null }
+  }, [terminal.terminal_id, roomId])
   useEffect(() => {
-    const wasShown = prevShownRef.current
-    prevShownRef.current = shown
     session.current?.setVisible(shown && surface.current?.ownerDocument.visibilityState !== "hidden")
     if (!shown || !emulator.current) return
     themeDirty.current = false
     emulator.current.applyTheme()
-    if (!wasShown) fit(true)
+    fit(true)
     stopClaiming.current()
     stopClaiming.current = claimFocus(() => emulator.current?.focus(), surface.current!)
   }, [shown])
@@ -649,9 +463,6 @@ interface KernelTerminalPool {
   readonly kernelId: KernelId
   readonly list: RoomTerminalList
   readonly clientRef: TerminalMachineLink
-  attached: boolean
-  /** Attaches link, list subscription, and polling after commit (never during render). */
-  readonly attach: () => void
   /** `keep`: the window closed, and the machine's link waits a while for the next one. */
   readonly close: (keep?: boolean) => void
 }
@@ -695,58 +506,7 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
       return inventory.map(k => `${k.id}:${needsTerminalUpdate(byId[k.id]?.link) ? 1 : 0}`).join("\n")
     },
   )
-  const byIdForPools = navigator.kernels.get().byId
-  const ensurePool = (id: KernelId): KernelTerminalPool => {
-    const existing = pools.current.get(id)
-    if (existing) return existing
-    const clientRef = new TerminalMachineLink()
-    const list = new RoomTerminalList({
-      client: () => clientRef.current,
-      target: terminalTarget(null),
-      initial: rememberedOf(id),
-      onTerminals: terminals => {
-        navigator.data?.put(kernelTerminalsResource, id, undefined, terminals)
-        if (list.state.loaded && list.state.refusal === null && list.state.notices.length === 0) {
-          pruneKeptTerminalScreens(host, id, null, new Set(terminals.map(terminal => terminal.terminal_id)))
-        }
-      },
-    })
-    let detach: ((keep?: boolean) => void) | null = null
-    const created: KernelTerminalPool = {
-      kernelId: id,
-      list,
-      clientRef,
-      attached: false,
-      attach: () => {
-        if (created.attached) return
-        created.attached = true
-        const unsub = list.subscribe(() => bump(v => v + 1))
-        const held = holdTerminalLink(host, id, (state: Link) => { clientRef.current = state.client; if (state.client && visibleRef.current) void list.refresh() })
-        if (visibleRef.current) list.start()
-        detach = (keep = false) => {
-          created.attached = false
-          unsub()
-          if (keep) keepTerminalLink(host, id, held)
-          else held.close()
-          list.stop()
-          clientRef.current = null
-        }
-      },
-      close: (keep = false) => {
-        const stop = detach
-        detach = null
-        if (stop) stop(keep)
-        else { list.stop(); clientRef.current = null }
-      },
-    }
-    pools.current.set(id, created)
-    return created
-  }
-  if (selected && kernels.some(k => k.id === selected.id) && !needsTerminalUpdate(byIdForPools[selected.id]?.link)) {
-    ensurePool(selected.id)
-  }
   useEffect(() => {
-    void loadRoomTerminalEmulator().catch(() => {})
     const byId = navigator.kernels.get().byId
     const usable = (kernel: OutlineKernel) => !needsTerminalUpdate(byId[kernel.id]?.link)
     // A machine whose terminals the window holds keeps them while it cannot be chosen (asleep, unreachable): its tabs, screens and
@@ -754,21 +514,27 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
     // A machine dropped before it showed any terminal has nothing to keep: it goes like one never reached.
     const listed = new Set(kernels.map(k => k.id))
     const kept = new Set(inventory.filter(usable).map(k => k.id))
-    let changed = false
     for (const [id, pool] of [...pools.current.entries()]) {
-      if (!kept.has(id) || !listed.has(id) && pool.list.state.terminals.length === 0) { pool.close(); pools.current.delete(id); changed = true }
+      if (!kept.has(id) || !listed.has(id) && pool.list.state.terminals.length === 0) { pool.close(); pools.current.delete(id) }
     }
     for (const id of kernels.filter(usable).map(k => k.id)) {
-      const existed = pools.current.has(id)
-      const pool = ensurePool(id)
-      pool.attach()
-      if (!existed) changed = true
+      if (pools.current.has(id)) continue
+      const clientRef = new TerminalMachineLink()
+      const list = new RoomTerminalList({
+        client: () => clientRef.current,
+        target: terminalTarget(null),
+        initial: rememberedOf(id),
+        onTerminals: terminals => { navigator.data?.put(kernelTerminalsResource, id, undefined, terminals) },
+      })
+      const unsub = list.subscribe(() => bump(v => v + 1))
+      const held = holdTerminalLink(host, id, (state: Link) => { clientRef.current = state.client; if (state.client && visibleRef.current) void list.refresh() })
+      if (visibleRef.current) list.start()
+      pools.current.set(id, { kernelId: id, list, clientRef, close: (keep = false) => { unsub(); if (keep) keepTerminalLink(host, id, held); else held.close(); list.stop(); clientRef.current = null } })
     }
-    if (changed) bump(v => v + 1)
+    bump(v => v + 1)
   }, [host, navigator, kernelIds, outdatedKey])
   useEffect(() => {
     for (const pool of pools.current.values()) {
-      if (!pool.attached) continue
       if (visible) pool.list.start()
       else pool.list.pause()
     }
@@ -781,7 +547,7 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
       bump(v => v + 1)
     })
   }, [navigator])
-  useEffect(() => () => { for (const pool of pools.current.values()) pool.close(true) }, [])
+  useEffect(() => () => { for (const pool of pools.current.values()) pool.close(true); pools.current.clear() }, [])
 
   // Only the selected machine's terminals are shown, falling back to remembered terminals before its pool attaches.
   const pool = selected ? pools.current.get(selected.id) : undefined
@@ -830,14 +596,13 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
     if (!entry.pool) return
     try {
       if (await entry.pool.list.close(entry.terminal.terminal_id, unlessBusy) === "busy") setAsking(entry.key)
-      else { clearKeptTerminalScreen(host, terminalScreenKey(entry.kernel.id, null, entry.terminal.terminal_id)); setOpenRefusal(null) }
+      else setOpenRefusal(null)
     } catch (error) { setOpenRefusal(closeRefusal(error)); logFailure("close a kernel terminal")(error) }
   }
   const asked = entries.find(entry => entry.key === asking)
   const refusals = [openRefusal, ...kernels.flatMap(k => { const st = pools.current.get(k.id)?.list.state; return st ? [st.refusal, ...st.notices] : [] })].filter((text): text is string => text !== null)
   const canOpen = !!pool && pool.list.state.loaded && pool.list.state.terminals.length < maxTerminals
 
-  const openingTab = entries.length === 0 && !offlineLine && !pool?.list.state.loadFailed && refusals.length === 0
   const sessions = <header className="workspace-related-header room-view-header">
     <div ref={tabStrip} className="room-view-tabs" role="tablist" aria-label="Terminals">
       {entries.map(entry => {
@@ -851,7 +616,6 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
           {entries.length > 1 ? <button type="button" className="window-tab-action window-tab-close" data-terminal-close={entry.key} aria-label={`Close ${entry.terminal.title} terminal`} data-tooltip="Close terminal" data-tooltip-placement="bottom" onClick={() => { void closeEntry(entry) }}><Icon name="close" /></button> : null}
         </div>
       })}
-      {openingTab ? <div className="window-tab active" data-opening-tab role="presentation"><button type="button" className="window-tab-main" role="tab" aria-selected aria-busy disabled><Icon name="code" /><TabText label="Terminal" agent={undefined} agentLine={undefined} /></button></div> : null}
     </div>
     <span className="room-view-header-actions">
       <button type="button" className="pane-action" data-terminal-new aria-label="New terminal" data-tooltip="New terminal" data-tooltip-placement="bottom" disabled={!canOpen} onClick={() => { if (selected) openOnKernel(selected.id) }}><Icon name="plus" /></button>
@@ -874,13 +638,7 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
       {choosing && visible && <Overlay label="Terminals" className="phone-terminal-sessions short-sheet" deferFocus="after-transition" onClose={() => setChoosing(false)}>{sessions}</Overlay>}
     </> : sessions}
     <div ref={screens} className="room-terminal-screens">
-      {entries.map(entry => entry.pool ? <TerminalScreen key={entry.key} host={host} terminal={entry.terminal} kernelId={entry.kernel.id} roomId={null} clientRef={entry.pool.clientRef} tabs={entry.pool.list} phone={phone} shown={visible && entry.key === active?.key} navigator={navigator} dictationRecorder={dictationRecorder} openDictationSettings={openDictationSettings} /> : null)}
-      {phone && visible && openingTab ? (
-        <div className="agent-terminal terminal-screen" data-terminal-keys="true" data-terminal-keys-pending="true" role="log" aria-label="Terminal">
-          <div className="room-terminal-surface" />
-          <PhoneTerminalKeys ctrl={false} toggle={noopTerminalKey} pressKey={noopTerminalKey} dictation={PENDING_TERMINAL_DICTATION} />
-        </div>
-      ) : null}
+      {entries.map(entry => entry.pool ? <TerminalScreen key={entry.key} terminal={entry.terminal} kernelId={entry.kernel.id} roomId={null} clientRef={entry.pool.clientRef} tabs={entry.pool.list} phone={phone} shown={visible && entry.key === active?.key} navigator={navigator} dictationRecorder={dictationRecorder} openDictationSettings={openDictationSettings} /> : null)}
       {phone && asked && visible ? <Overlay label={`Close ${asked.terminal.title}`} className="phone-terminal-confirm" deferFocus="after-transition" onClose={dismiss}>{confirm}</Overlay> : confirm}
     </div>
     {refusals.length > 0 ? <section className="agent-work-stack" aria-label="Terminal refused">{refusals.map(text => <article key={text} className="agent-work-item">

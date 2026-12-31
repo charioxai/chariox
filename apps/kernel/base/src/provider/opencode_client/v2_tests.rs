@@ -328,7 +328,6 @@ fn a_prompt_sets_agent_model_and_context_before_the_message() {
             Some("high"),
             crate::provider::AgentExecutionMode::Plan,
             steering,
-            None,
         )
     };
     submit("ses_1", Some("Hidden"), false).unwrap();

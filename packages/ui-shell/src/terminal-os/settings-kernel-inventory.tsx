@@ -15,7 +15,6 @@ import { useMinuteNow } from "./minute-tick.js"
 import { Overlay } from "./overlay.js"
 import { SETTINGS_COMMAND_EVENT, type SettingsCommandEnvelope } from "./ui-actions/settings-commands.js"
 import { useCompact } from "./use-compact.js"
-import "./press-styles.js"
 
 export const SettingsKernelLastSeen = memo(function SettingsKernelLastSeen({ kernel, now, tag }: { readonly kernel: OutlineKernel; readonly now: number; readonly tag?: string | null }) {
   const { label, connected } = kernelManagementStatus(kernel)

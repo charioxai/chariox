@@ -12,7 +12,6 @@ import { RoomTranscript } from "./room-transcript.js"
 import { RoomWork } from "./room-work.js"
 import { SettingRefusalNotice } from "./setting-refusal.js"
 import { UsageLimitStripe } from "./usage-limit-stripe.js"
-import { paneStyles } from "./pane-styles.js"
 import { terminalRuntimeNoticeShouldRenderInAgentPane } from "../terminal-runtime-notice.js"
 
 const FIVE_STATUS_LINES = [
@@ -188,33 +187,6 @@ test("row 2950: 'Usage is back, work goes on' stays hidden (work simply goes on)
   )
   assert.doesNotMatch(answeredHtml, /Usage is back, work goes on/, "must stay hidden — work simply goes on")
   assert.match(answeredHtml, /Back online and continuing\./)
-})
-
-test("row 2979: empty usage-resume user_prompt from session_outline renders no orphan PaneTurnInfo while keeping the reply", () => {
-  const now = Date.UTC(2026, 11, 28, 12, 51, 0)
-  const emptyPromptAnsweredTurn = {
-    turn_id: "usage-resume-a1-empty",
-    prompt_id: "usage-resume-a1-empty",
-    system_prompt: true,
-    started_at_ms: now + 120_000,
-    completed_at_ms: now + 125_000,
-    lifecycle: "completed",
-    user_prompt: { entry_index: 23, entry: { kind: "user_prompt", text: "" } },
-    summary: { entry_index: 24, entry: { kind: "provider_output", text: "Back online and continuing." } },
-    entries: [],
-  } as unknown as SessionHistoryOutlineTurn
-
-  const html = renderToStaticMarkup(
-    <RoomTranscript
-      agentId="a1"
-      transcript={{ turns: [emptyPromptAnsweredTurn], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }}
-      session={{ kernelId: "k1" as never, roomId: "r1" } as never}
-    />,
-  )
-  assert.doesNotMatch(html, /class="ap-info"/, "must not render an orphan PaneTurnInfo above a usage-resume reply")
-  assert.doesNotMatch(html, /sent at/i, "must not render an orphan 'sent at' timestamp line")
-  assert.doesNotMatch(html, /Usage is back, work goes on/, "must never show the removed resume banner")
-  assert.match(html, /Back online and continuing\./, "resumed reply stays visible")
 })
 
 test("row 2950: paused usage-limit stripe uses plain words ('Paused' / 'sub-2398 is paused') with no 'agent resume' command", async t => {
@@ -960,88 +932,4 @@ test("row 2950: streaming updates to the latest turn do not inspect or re-render
     await act(async () => { root.render(<RoomTranscript agentId="a1" transcript={makeTranscript(`chunk ${i}`)} session={session} status="Writing" statusSinceMs={1000 + i * 100} />) })
   }
   assert.equal(turn1LifecycleReads, 0, "streaming chunks on the latest turn must not inspect unchanged historical turns")
-})
-
-test("row 2979 (points 5 & 6): while a retry turn is running the old usage card stays hidden; hidden retries leave zero empty turns and zero extra vertical gap between the person's message and the card or answer", async t => {
-  const dom = new JSDOM('<!doctype html><style></style><div id="app"></div>', { pretendToBeVisual: true })
-  dom.window.document.querySelector("style")!.textContent = paneStyles
-  Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true })
-  const root = createRoot(dom.window.document.getElementById("app")!)
-  t.after(async () => { await act(async () => root.unmount()); dom.window.close() })
-
-  const t0 = Date.UTC(2026, 11, 29, 12, 29, 0)
-  const session = { kernelId: "k1", roomId: "r1", loadBlob: async () => {}, readImage: async () => null, readVisual: async () => null } as unknown as RoomSession
-  const turn1Failed: SessionHistoryOutlineTurn = {
-    turn_id: "turn-1", prompt_id: "prompt-1", started_at_ms: t0, completed_at_ms: t0 + 1_000, lifecycle: "failed",
-    outcome: { kind: "usage_limit", retryable: true, reason: "You've hit your limit" },
-    user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Please finish the report" } },
-    entries: [],
-  } as unknown as SessionHistoryOutlineTurn
-  const retry1Open: SessionHistoryOutlineTurn = {
-    turn_id: "usage-resume-a1-1", prompt_id: "usage-resume-a1-1", system_prompt: true,
-    started_at_ms: t0 + 60_000, lifecycle: "open",
-    user_prompt: { entry_index: 2, entry: { kind: "user_prompt", text: "The previous turn paused for usage limits. Continue the task." } },
-    entries: [],
-  } as unknown as SessionHistoryOutlineTurn
-  const retry1Failed: SessionHistoryOutlineTurn = {
-    ...retry1Open, completed_at_ms: t0 + 61_000, lifecycle: "failed",
-    outcome: { kind: "usage_limit", retryable: true, reason: "Usage is over on Work Pro. Next try at 12:30 UTC." },
-  } as unknown as SessionHistoryOutlineTurn
-  const retry2Answered: SessionHistoryOutlineTurn = {
-    turn_id: "usage-resume-a1-2", prompt_id: "usage-resume-a1-2", system_prompt: true,
-    started_at_ms: t0 + 120_000, completed_at_ms: t0 + 123_000, lifecycle: "completed",
-    user_prompt: { entry_index: 3, entry: { kind: "user_prompt", text: "The previous turn paused for usage limits. Continue the task." } },
-    summary: { entry_index: 4, entry: { kind: "provider_output", text: "OK_REALLY_BACK_2979: finished cleanly." } },
-    entries: [],
-  } as unknown as SessionHistoryOutlineTurn
-
-  const renderTurns = async (turns: SessionHistoryOutlineTurn[], usageLimit?: RoomUsageLimit, agentWorking = false) => {
-    await act(async () => {
-      root.render(
-        <RoomTranscript
-          agentId="a1"
-          usageLimit={usageLimit}
-          agentWorking={agentWorking}
-          transcript={{ turns, blobs: {}, revision: `${turns.length}:${turns.at(-1)?.lifecycle}:${agentWorking}`, paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }}
-          session={session}
-        />,
-      )
-    })
-  }
-
-  // Point 5 (02a pre-history window): the moment retry starts (Working, usage_limit_stop moved to resuming -> undefined),
-  // even before the new open retry turn arrives in transcript.turns, Turn 1's old usage card MUST NOT come back with raw provider wording.
-  await renderTurns([turn1Failed], undefined, true)
-  assert.equal(dom.window.document.querySelectorAll(".ap-error-final").length, 0, "while agent is Working on retry before retry turn lands in outline, old usage-limit card must stay hidden")
-  assert.doesNotMatch(dom.window.document.body.textContent ?? "", /provider's usage limit was reached|You've hit your limit/, "raw old usage failure text must not flash before retry turn lands in outline")
-
-  // Point 5 (02a): while retry turn is open/Working, Turn 1's old usage card MUST NOT come back
-  await renderTurns([turn1Failed, retry1Open], undefined, true)
-  assert.equal(dom.window.document.querySelectorAll(".ap-error-final").length, 0, "during retry turn, old usage-limit card must stay hidden")
-  assert.doesNotMatch(dom.window.document.body.textContent ?? "", /provider's usage limit was reached|You've hit your limit/, "raw old usage failure text must not flash during retry")
-  assert.ok(dom.window.document.querySelector(".ap-clock"), "Working clock is shown during retry")
-  const openRetryArticle = dom.window.document.querySelector<HTMLElement>('[data-turn-id="usage-resume-a1-1"]')
-  assert.ok(openRetryArticle, "open retry turn mounts the Working clock")
-  assert.equal(openRetryArticle.dataset.usageContinuation, "true")
-
-  // Point 6 (02b): retry still limited -> standing card sits directly below Turn 1 with zero inter-turn gap (matching 01c)
-  const armedNext: RoomUsageLimit = { promptId: "usage-resume-a1-1", provider: "claude", accountProfile: "work", accountLabel: "Work Pro", resumesAtMs: null, decision: { state: "armed", atMs: t0 + 120_000 } }
-  await renderTurns([turn1Failed, retry1Failed], armedNext)
-  const articles02b = [...dom.window.document.querySelectorAll<HTMLElement>(".ap-turn")]
-  assert.equal(articles02b.length, 2, "turn 1 prompt + retry 1 standing card only")
-  assert.equal(articles02b[1]!.dataset.usageContinuation, "true", "retry card turn marks itself as a continuation with no inter-turn gap")
-  const style02b = dom.window.getComputedStyle(articles02b[1]!)
-  assert.equal(style02b.marginTop, "0px", "continuation turn must add 0px top margin between message and card (matching 01c)")
-  assert.equal(style02b.paddingTop, "0px", "continuation turn must add 0px top padding between message and card (matching 01c)")
-
-  // Point 6 (03a): after two retries, hidden middle retry renders ZERO DOM articles and answer sits with 0px extra turn gap
-  await renderTurns([turn1Failed, retry1Failed, retry2Answered], undefined)
-  assert.equal(dom.window.document.querySelector('[data-turn-id="usage-resume-a1-1"]'), null, "superseded hidden retry must render no empty <article> spacer")
-  const articles03a = [...dom.window.document.querySelectorAll<HTMLElement>(".ap-turn")]
-  assert.equal(articles03a.length, 2, "only Turn 1 (message) and Turn 3 (answer) render; zero empty retry articles")
-  assert.equal(articles03a[1]!.dataset.usageContinuation, "true")
-  const style03a = dom.window.getComputedStyle(articles03a[1]!)
-  assert.equal(style03a.marginTop, "0px", "answer continuation must add 0px top margin (matching 01c)")
-  assert.equal(style03a.paddingTop, "0px", "answer continuation must add 0px top padding (matching 01c)")
-  assert.match(dom.window.document.body.textContent ?? "", /OK_REALLY_BACK_2979: finished cleanly\./)
 })

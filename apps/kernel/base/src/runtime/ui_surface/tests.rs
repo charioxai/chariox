@@ -111,7 +111,7 @@ fn the_shell_catalogue_parses_with_unique_names() {
         .iter()
         .map(|action| action.name.as_str())
         .collect();
-    assert_eq!(catalogue().len(), 165);
+    assert_eq!(catalogue().len(), 164);
     assert_eq!(
         names.len(),
         catalogue().len(),
@@ -165,7 +165,6 @@ fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
         "kernel.remove",
         "kernel.undo_remove",
         "settings.kernel",
-        "prompt.hide",
     ] {
         assert!(names.contains(name), "{name} is in the catalogue");
         assert!(
@@ -246,7 +245,6 @@ fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
         "a paid machine for a waiting command is the person's click"
     );
     for stays_person_only in [
-        "prompt.send",
         "vault.unlock",
         "vault.reveal",
         "payment.approve",
@@ -258,10 +256,6 @@ fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
             "{stays_person_only} stays person-only"
         );
     }
-    let prompt_hide = declared("prompt.hide");
-    assert!(check_input(&prompt_hide, &json!({"hidden": true})).is_ok());
-    assert!(check_input(&prompt_hide, &json!({"hidden": false})).is_ok());
-    assert!(check_input(&prompt_hide, &json!({})).is_err());
     let room_open = declared("room.open");
     assert!(
         check_input(&room_open, &json!({"room": "Landing", "at_sequence": 4})).is_err(),

@@ -22,7 +22,6 @@ import {
 import { recordedKernelReply, registerRecordedKernelProviders } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import { kernelAccessRequester, kernelAccessRequesterHarnessLabel, kernelAccessRequesterLabels } from "../passkeys/kernel-access-requester.js"
 import { providerAccountProviders } from "../provider-accounts/accounts.js"
-import { providerLoginMethodOptions, providerLoginVaultOrigin } from "../provider-accounts/enrollment.js"
 import { providerName } from "../provider-accounts/copy-wording.js"
 import { providerFamily, providerLabel } from "../skills/skills-references.js"
 import { providerUsageView, type NamedUsageAccount } from "../usage-view.js"
@@ -90,38 +89,38 @@ test("a fifth provider sent in a kernel catalog snapshot reaches every web consu
   assert.equal(isBackendProviderId("fifth-cli"), false)
 
   // A kernel catalog snapshot adds `fifth` in `provider_commands`.
-  const snapshotReply = recordedKernelReply("client-catalog-snapshot")
-  Object.assign(snapshotReply.ClientCatalogSnapshot.snapshot, {
-    revisions: {
-      provider_accounts: "rev-1",
-      provider_catalog: "rev-1",
-      provider_commands: "rev-2",
-      terminal_commands: "rev-1",
-    },
-    provider_commands: {
-      ...recordedKernelReply("provider-command-catalogs").ProviderCommandCatalogs.catalogs,
-      fifth: {
-        provider: "fifth",
-        display_name: "Fifth",
-        backends: [
-          { id: "fifth-cli", label: "Fifth CLI" },
-          { id: "fifth-batch", label: "Fifth Batch" },
-        ],
-        hosts_third_party_models: false,
-        login_methods: [
-          { value: "fifth_api_key", label: "Fifth API key", vault_origin: "https://fifth.example" },
-          { value: "fifth_token", label: "Fifth token", only_when_preferred: true },
-        ],
-        reports_usage_meters: false,
-        source: "shipped",
-        discovery: "none",
-        commands: [],
+  const reply = readCatalogReply(
+    {
+      ClientCatalogSnapshot: {
+        snapshot: {
+          revisions: {
+            provider_accounts: "rev-1",
+            provider_catalog: "rev-1",
+            provider_commands: "rev-2",
+            terminal_commands: "rev-1",
+          },
+          provider_commands: {
+            ...recordedKernelReply("provider-command-catalogs").ProviderCommandCatalogs.catalogs,
+            fifth: {
+              provider: "fifth",
+              display_name: "Fifth",
+              backends: [
+                { id: "fifth-cli", label: "Fifth CLI" },
+                { id: "fifth-batch", label: "Fifth Batch" },
+              ],
+              hosts_third_party_models: false,
+              source: "shipped",
+              discovery: "none",
+              commands: [],
+            },
+          },
+          provider_catalog: catalog,
+          provider_accounts: [],
+        },
       },
     },
-    provider_catalog: catalog,
-    provider_accounts: [],
-  })
-  const reply = readCatalogReply(snapshotReply, null)
+    null,
+  )
   assert.ok(reply, "snapshot reply parses")
 
   // 1. Accounts editor provider list.
@@ -165,11 +164,6 @@ test("a fifth provider sent in a kernel catalog snapshot reaches every web consu
       { provider: "unregistered", label: "unregistered" },
     ],
   )
-  assert.equal(rankedUsage.find((group) => group.provider === "fifth")!.accounts[0]!.status, "Login saved")
-  assert.deepEqual(providerLoginMethodOptions("fifth"), [{ value: "fifth_api_key", label: "Fifth API key" }])
-  assert.deepEqual(providerLoginMethodOptions("fifth", "fifth_token").map((option) => option.value), ["fifth_token", "fifth_api_key"])
-  assert.equal(providerLoginVaultOrigin("fifth", "fifth_api_key"), "https://fifth.example")
-  assert.equal(providerLoginVaultOrigin("fifth", "fifth_token"), null)
 
   // 4. Room flyout provider name (reads providerFamilyName on the agent's backend id) and family mapping.
   assert.equal(providerFamilyName("fifth-cli"), "Fifth")

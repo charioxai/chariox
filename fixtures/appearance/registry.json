@@ -819,26 +819,12 @@
     }
   ],
   "layers": {
-    "z-behind": -1,
-    "z-base": 0,
     "z-raised": 1,
-    "z-lifted": 2,
     "z-overlay": 5,
     "z-sidebar": 10,
     "z-dropdown": 20,
-    "z-chrome": 80,
-    "z-panel": 140,
-    "z-dock": 160,
-    "z-modal": 200,
-    "z-sheet": 300,
-    "z-menu": 400,
-    "z-toast": 500,
-    "z-call": 550,
-    "z-tooltip": 600,
-    "z-drag": 700,
-    "z-approval": 800,
-    "z-lock": 850,
-    "z-topmost": 900
+    "z-modal": 50,
+    "z-toast": 100
   },
   "services": {
     "panes": "pane-",

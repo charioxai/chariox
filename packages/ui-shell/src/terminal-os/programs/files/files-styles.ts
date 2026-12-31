@@ -7,7 +7,6 @@ import { fileViewerStyles } from "./file-viewer-styles.js"
 export const filesStyles = `
 .terminal-os .files-phone-conflict-name { display: none; }
 .terminal-os .files-window { container: files-window / inline-size; display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; background: var(--panel); color: var(--ink); outline: none; }
-.terminal-os .files-window .loading-mark { background: transparent; }
 .terminal-os .files-toolbar { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--density-pad-block); min-height: calc(var(--density-row) + var(--density-gap)); padding: var(--density-pad-block) var(--density-pad-inline); overflow-x: auto; scrollbar-width: none; border-bottom: var(--rule); }
 .terminal-os .files-kernel-picker > span:not(.kernel-status-dot) { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .files-toolbar-spacer { flex: 1; }
@@ -54,7 +53,7 @@ export const filesStyles = `
 .terminal-os [data-files-drop-target] { background: color-mix(in srgb, var(--accent) 14%, var(--surface-selected)); outline: var(--px) solid var(--accent); outline-offset: -2px; }
 .terminal-os .files-list .inventory-table tr[data-files-drop-target] td { color: var(--ink); }
 .terminal-os .files-drag-ghost { position: fixed; top: -200px; left: -200px; display: flex; align-items: center; gap: var(--density-gap); max-width: calc(var(--px) * 240); padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); }
-.terminal-os .files-drag-hint { position: fixed; z-index: var(--z-drag); pointer-events: none; padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); white-space: nowrap; }
+.terminal-os .files-drag-hint { position: fixed; z-index: calc(var(--z-dropdown) + var(--z-sidebar)); pointer-events: none; padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); white-space: nowrap; }
 .terminal-os .files-drag-count { flex: 0 0 auto; min-width: calc(var(--px) * 16); padding: 0 var(--density-pad-block); border-radius: var(--density-radius); background: var(--accent); color: var(--panel); line-height: calc(var(--px) * 16); text-align: center; }
 .terminal-os .files-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .files-name-cell { display: flex; align-items: center; gap: var(--density-gap); min-width: 0; }

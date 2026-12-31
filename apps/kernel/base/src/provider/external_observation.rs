@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use crate::history::SessionHistoryExternalObservation;
 use crate::provider::ProviderRunTokenUsage;
 use serde_json::Value;
@@ -10,14 +8,9 @@ pub struct ObservedExternalProviderTurn {
     pub text: String,
     pub provider_turn_id: Option<String>,
     pub observed_at_ms: Option<u64>,
-    pub user_origin: crate::provider::ClaudeUserTurnOrigin,
 }
 
 impl ObservedExternalProviderTurn {
-    pub fn with_user_origin(mut self, user_origin: crate::provider::ClaudeUserTurnOrigin) -> Self {
-        self.user_origin = user_origin;
-        self
-    }
     pub fn stable_fallback_id(&self) -> String {
         format!(
             "observed-v1-{}-{:016x}",
@@ -232,11 +225,7 @@ const EXTERNAL_PROVIDER_OBSERVATION_SPECS: &[ExternalProviderObservationSpec] = 
         requires_explicit_completion: false,
         settling_status_prefixes: &["claude message completed"],
         settling_status_fragments: &[],
-        passive_status_prefixes: &[
-            "claude last-prompt",
-            "claude ai-title",
-            "claude queue-operation",
-        ],
+        passive_status_prefixes: &["claude last-prompt", "claude ai-title"],
         projects_token_usage: false,
         observed_user_turn_can_grow: false,
     },
@@ -293,22 +282,6 @@ impl<'a> ExternalProviderObservationPolicy<'a> {
             .is_some_and(|spec| spec.observed_user_turn_can_grow)
     }
 
-    /// Decides whether an observed user turn is provider-internal control,
-    /// honouring explicit provider provenance before falling back to unmarked
-    /// text heuristics for older provider versions.
-    pub fn observed_user_turn_is_internal_control(
-        self,
-        turn: &ObservedExternalProviderTurn,
-    ) -> bool {
-        match turn.user_origin {
-            crate::provider::ClaudeUserTurnOrigin::Person => false,
-            crate::provider::ClaudeUserTurnOrigin::TaskNotification => true,
-            crate::provider::ClaudeUserTurnOrigin::Unknown => {
-                self.user_prompt_is_internal_control(&turn.text)
-            }
-        }
-    }
-
     pub fn user_prompt_is_internal_control(self, text: &str) -> bool {
         if !self.provider.trim().eq_ignore_ascii_case("claude") {
             return false;
@@ -320,7 +293,7 @@ impl<'a> ExternalProviderObservationPolicy<'a> {
             .is_some_and(|body| body.trim_start().starts_with("Summary:"));
         self.user_prompt_is_compaction_control(text)
             || self.user_prompt_is_interrupt_marker(text)
-            || crate::provider::is_claude_task_notification_envelope(text)
+            || (text.starts_with("<task-notification>") && text.ends_with("</task-notification>"))
             || continuation
     }
 

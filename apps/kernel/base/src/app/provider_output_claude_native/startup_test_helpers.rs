@@ -58,7 +58,6 @@ impl StartupTrustBridge {
                 reply: Some(reply.to_string()),
                 withdrawn: false,
                 files: Vec::new(),
-                site_login: false,
             });
         wake.notify_all();
     }
@@ -74,7 +73,6 @@ impl StartupTrustBridge {
                 reply: Some("deny".to_string()),
                 withdrawn: false,
                 files: Vec::new(),
-                site_login: false,
             });
         wake.notify_all();
     }
@@ -90,7 +88,6 @@ impl StartupTrustBridge {
                 reply: None,
                 withdrawn: true,
                 files: Vec::new(),
-                site_login: false,
             });
         wake.notify_all();
     }

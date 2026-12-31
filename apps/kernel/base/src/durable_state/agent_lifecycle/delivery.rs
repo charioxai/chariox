@@ -280,113 +280,6 @@ pub fn is_timer_event_in(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, D
     .map_err(sql)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_attempt(
-    tx: &Transaction<'_>,
-    room: &str,
-    agent: &str,
-    sequence: u64,
-    prompt: &str,
-    target: Option<String>,
-    run: Option<String>,
-    now: u64,
-    work: Option<String>,
-    through: u64,
-) -> Result<AttemptOutcome, DaemonError> {
-    let mut e = get_event(tx, room, agent, sequence)?;
-    if work
-        .as_deref()
-        .is_some_and(|work| !super::work_correlated(&e, work))
-    {
-        return Err(error("event is outside the authorized work binding"));
-    }
-    if e.kind == "message" {
-        super::deadlines::ensure_before_deadline(tx, room, agent)?;
-    }
-    if e.state != "pending" {
-        return Ok(AttemptOutcome::AlreadyAdmitted(e));
-    }
-    // An urgent row goes ahead of earlier non-urgent rows and quarantined `blocked` rows:
-    // - while steering (`target.is_some()`), only an unattempted urgent row steers a
-    //   running turn and preserves FIFO order with earlier unattempted urgent rows;
-    // - while idle (`target.is_none()`), any pending urgent row (including one previously
-    //   deferred or rejected) may pass held, backed-off or quarantined older rows.
-    // In-flight (`submitting`) and unconfirmed (`uncertain`) deliveries still serialize first.
-    let idle_urgent = target.is_none() && e.urgent;
-    let steer_urgent = target.is_some() && e.urgent && e.attempted_at_ms.is_none();
-    let urgent_bypass = idle_urgent || steer_urgent;
-    let correlated = super::WORK_CORRELATED.replace("?3", "?5");
-    let (earlier, in_flight): (i64, i64) = tx
-        .query_row(
-            &format!(
-                "SELECT count(*), coalesce(sum(CASE WHEN json_valid(payload) AND json_extract(payload,'$.state') IN ('submitting','uncertain') THEN 1 ELSE 0 END), 0) FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence<>?3 AND CASE WHEN json_valid(payload) THEN (?4=1 AND json_extract(payload,'$.state') IN ('submitting','uncertain')) OR (?4=0 AND json_extract(payload,'$.state') IN ('submitting','uncertain','blocked')) OR (sequence<?3 AND json_extract(payload,'$.state')='pending' AND {WAKE_KIND} AND NOT ({QUEUED_MESSAGE}) AND (?5 IS NULL OR {correlated}) AND (?4=0 OR (?6=1 AND json_extract(payload,'$.urgent')=1 AND json_extract(payload,'$.attempted_at_ms') IS NULL))) ELSE 1 END"
-            ),
-            params![
-                room,
-                agent,
-                sql_integer(sequence)?,
-                urgent_bypass,
-                work,
-                steer_urgent
-            ],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .map_err(sql)?;
-    if earlier != 0 {
-        return Ok(AttemptOutcome::EarlierMustSettle {
-            in_flight: in_flight != 0,
-        });
-    }
-    // Owner Resume/correction already owns the next turn. Do not let
-    // an idle inbox attempt race its admission into a second task.
-    if target.is_none()
-        && e.kind != "message"
-        && continuing_tasks(tx, room, agent)?.iter().any(|t| {
-            t.room_id == room
-                && t.agent_id == agent
-                && t.pending_prompt_id.is_some()
-                && (e.payload["task_id"].as_str() == Some(t.task_id.as_str())
-                    || e.payload["task_ids"].as_array().is_some_and(|ids| {
-                        ids.iter().any(|id| id.as_str() == Some(t.task_id.as_str()))
-                    }))
-        })
-    {
-        return Ok(AttemptOutcome::ContinuationPending);
-    }
-    replies::bind(tx, &e, target.as_deref(), prompt)?;
-    let mut slot = WakeSlot::new(live_tasks(tx, room, agent)?);
-    slot.take(&e);
-    admit(tx, &mut e, prompt, target.as_deref(), run.as_deref(), now)?;
-    // One wake covers every row it may deliver; the rows share this
-    // prompt and settle together through its receipt. A reply
-    // request is answered by its own turn, so it is never batched,
-    // and a prompt resumes one task, so a row that wakes a second
-    // task starts the next wake (`agent_delivery_batch` plans the
-    // same batch through the same slot).
-    if !e.reply_requested {
-        for mut member in recipient_events_between(tx, room, agent, e.sequence, through)? {
-            if member.reply_requested {
-                break;
-            }
-            if !batch_member(&member, target.is_some(), work.as_deref()) {
-                continue;
-            }
-            if !slot.take(&member) {
-                break;
-            }
-            admit(
-                tx,
-                &mut member,
-                prompt,
-                target.as_deref(),
-                run.as_deref(),
-                now,
-            )?;
-        }
-    }
-    Ok(AttemptOutcome::Admitted(e))
-}
-
 /// A wake whose prompt carried the event's text needs nothing more from the agent, unless the
 /// event asks something of it: a decision, a reply, a loss, or an ended child limit.
 fn settles_on_receipt(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {
@@ -459,15 +352,6 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             replies::withdraw(tx, &room, &agent, sequence, now)?;
             Ok(Outcome::Saved)
         }
-        Operation::BindReplyRepeat {
-            room,
-            agent,
-            original_task,
-            repeat_task,
-        } => {
-            replies::bind_repeat(tx, &room, &agent, &original_task, &repeat_task)?;
-            Ok(Outcome::Saved)
-        }
         Operation::Occur(e) => Ok(Outcome::Event(event(tx, e)?)),
         Operation::Attempt {
             room,
@@ -479,33 +363,86 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             now,
             work,
             through,
-        } => match try_attempt(
-            tx, &room, &agent, sequence, &prompt, target, run, now, work, through,
-        )? {
-            AttemptOutcome::Admitted(e) => Ok(Outcome::Event(e)),
-            AttemptOutcome::AlreadyAdmitted(_) => Err(error(
-                "delivery is already admitted; reconcile its exact receipt",
-            )),
-            AttemptOutcome::EarlierMustSettle { .. } => {
-                Err(error("earlier recipient delivery must settle first"))
+        } => {
+            let mut e = get_event(tx, &room, &agent, sequence)?;
+            if work
+                .as_deref()
+                .is_some_and(|work| !super::work_correlated(&e, work))
+            {
+                return Err(error("event is outside the authorized work binding"));
             }
-            AttemptOutcome::ContinuationPending => {
-                Err(error("task continuation must settle before inbox delivery"))
+            if e.kind == "message" {
+                super::deadlines::ensure_before_deadline(tx, &room, &agent)?;
             }
-        },
-        Operation::TryAttempt {
-            room,
-            agent,
-            sequence,
-            prompt,
-            target,
-            run,
-            now,
-            work,
-            through,
-        } => Ok(Outcome::Attempt(try_attempt(
-            tx, &room, &agent, sequence, &prompt, target, run, now, work, through,
-        )?)),
+            if e.state != "pending" {
+                return Err(error(
+                    "delivery is already admitted; reconcile its exact receipt",
+                ));
+            }
+            // An urgent row goes ahead of earlier non-urgent rows and quarantined `blocked` rows:
+            // - while steering (`target.is_some()`), only an unattempted urgent row steers a
+            //   running turn and preserves FIFO order with earlier unattempted urgent rows;
+            // - while idle (`target.is_none()`), any pending urgent row (including one previously
+            //   deferred or rejected) may pass held, backed-off or quarantined older rows.
+            // In-flight (`submitting`) and unconfirmed (`uncertain`) deliveries still serialize first.
+            let idle_urgent = target.is_none() && e.urgent;
+            let steer_urgent = target.is_some() && e.urgent && e.attempted_at_ms.is_none();
+            let urgent_bypass = idle_urgent || steer_urgent;
+            let correlated = super::WORK_CORRELATED.replace("?3", "?5");
+            let earlier:i64=tx.query_row(&format!("SELECT count(*) FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence<>?3 AND CASE WHEN json_valid(payload) THEN (?4=1 AND json_extract(payload,'$.state') IN ('submitting','uncertain')) OR (?4=0 AND json_extract(payload,'$.state') IN ('submitting','uncertain','blocked')) OR (sequence<?3 AND json_extract(payload,'$.state')='pending' AND {WAKE_KIND} AND NOT ({QUEUED_MESSAGE}) AND (?5 IS NULL OR {correlated}) AND (?4=0 OR (?6=1 AND json_extract(payload,'$.urgent')=1 AND json_extract(payload,'$.attempted_at_ms') IS NULL))) ELSE 1 END"),params![room,agent,sql_integer(sequence)?,urgent_bypass,work,steer_urgent],|r|r.get(0)).map_err(sql)?;
+            if earlier != 0 {
+                return Err(error("earlier recipient delivery must settle first"));
+            }
+            // Owner Resume/correction already owns the next turn. Do not let
+            // an idle inbox attempt race its admission into a second task.
+            if target.is_none()
+                && e.kind != "message"
+                && continuing_tasks(tx, &room, &agent)?.iter().any(|t| {
+                    t.room_id == room
+                        && t.agent_id == agent
+                        && t.pending_prompt_id.is_some()
+                        && (e.payload["task_id"].as_str() == Some(t.task_id.as_str())
+                            || e.payload["task_ids"].as_array().is_some_and(|ids| {
+                                ids.iter().any(|id| id.as_str() == Some(t.task_id.as_str()))
+                            }))
+                })
+            {
+                return Err(error("task continuation must settle before inbox delivery"));
+            }
+            replies::bind(tx, &e, target.as_deref(), &prompt)?;
+            let mut slot = WakeSlot::new(live_tasks(tx, &room, &agent)?);
+            slot.take(&e);
+            admit(tx, &mut e, &prompt, target.as_deref(), run.as_deref(), now)?;
+            // One wake covers every row it may deliver; the rows share this
+            // prompt and settle together through its receipt. A reply
+            // request is answered by its own turn, so it is never batched,
+            // and a prompt resumes one task, so a row that wakes a second
+            // task starts the next wake (`agent_delivery_batch` plans the
+            // same batch through the same slot).
+            if !e.reply_requested {
+                for mut member in recipient_events_between(tx, &room, &agent, e.sequence, through)?
+                {
+                    if member.reply_requested {
+                        break;
+                    }
+                    if !batch_member(&member, target.is_some(), work.as_deref()) {
+                        continue;
+                    }
+                    if !slot.take(&member) {
+                        break;
+                    }
+                    admit(
+                        tx,
+                        &mut member,
+                        &prompt,
+                        target.as_deref(),
+                        run.as_deref(),
+                        now,
+                    )?;
+                }
+            }
+            Ok(Outcome::Event(e))
+        }
         Operation::MarkRead {
             room,
             agent,
@@ -538,7 +475,6 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     event.state = "accepted".into();
                     save_event(tx, &event)?;
                     super::wakes::record_delivery(tx, &event)?;
-                    notify_delayed_message_delivered(tx, &event, true)?;
                 }
             }
             Ok(Outcome::Saved)
@@ -562,7 +498,6 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     .filter(|event| event.state == "accepted")
                 {
                     super::wait_takeovers::end_got(tx, &event, None)?;
-                    notify_delayed_message_delivered(tx, &event, false)?;
                 }
             }
             Ok(Outcome::Saved)
@@ -626,32 +561,6 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             e.attempted_at_ms.get_or_insert(now);
             save_event(tx, &e)?;
             super::wakes::record_delivery(tx, &e)?;
-            Ok(Outcome::Event(e))
-        }
-        Operation::MarkDeliveryNotice {
-            room,
-            agent,
-            sequence,
-        } => {
-            let Some(mut e) = find_event(tx, &room, &agent, sequence)? else {
-                return Ok(Outcome::Saved);
-            };
-            if e.kind != "message" || !e.urgent || !e.payload["sender_kernel_id"].is_null() {
-                return Ok(Outcome::Event(e));
-            }
-            if e.payload[super::NOTIFY_SENDER_ON_DELIVERY] != true {
-                e.payload[super::NOTIFY_SENDER_ON_DELIVERY] = true.into();
-                save_event(tx, &e)?;
-            }
-            if matches!(e.state.as_str(), "accepted" | "acknowledged" | "handled") {
-                let via_inbox_read = e.prompt_id.is_none() && e.target_prompt_id.is_none();
-                if via_inbox_read
-                    || e.target_prompt_id.is_none()
-                    || super::unread_steers::shown(tx, e.sequence)?
-                {
-                    notify_delayed_message_delivered(tx, &e, via_inbox_read)?;
-                }
-            }
             Ok(Outcome::Event(e))
         }
         Operation::BindSubmission {
@@ -829,11 +738,6 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 }
             }
             replies::reconcile_event(tx, &e)?;
-            if e.state == "accepted"
-                && (e.target_prompt_id.is_none() || super::unread_steers::shown(tx, e.sequence)?)
-            {
-                notify_delayed_message_delivered(tx, &e, false)?;
-            }
             if e.state == "accepted" && settles_on_receipt(tx, &e)? {
                 if let Outcome::Event(acked) = apply_row(
                     tx,
@@ -1514,75 +1418,4 @@ fn admit(
     t.state = ExecutionState::Working;
     t.revision += 1;
     save(tx, &t)
-}
-
-/// Emits one idempotent `message_delivered` inbox row on the local sender when an urgent message
-/// that had to wait for its recipient finally arrives (accepted for a turn or read from inbox).
-fn notify_delayed_message_delivered(
-    tx: &Transaction<'_>,
-    e: &InboxEvent,
-    via_inbox_read: bool,
-) -> Result<bool, DaemonError> {
-    if e.kind != "message"
-        || !e.urgent
-        || e.payload[super::NOTIFY_SENDER_ON_DELIVERY] != true
-        || !e.payload["sender_kernel_id"].is_null()
-        || e.source_id.trim().is_empty()
-        || e.source_id == e.agent_id
-    {
-        return Ok(false);
-    }
-    let sender_room = e.payload["sender_room_id"].as_str().unwrap_or(&e.room_id);
-    let occurrence_id = format!("message-delivered-{}", e.sequence);
-    let told: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND occurrence_id=?4)",
-            params![sender_room, e.source_id, e.agent_id, occurrence_id],
-            |r| r.get(0),
-        )
-        .map_err(sql)?;
-    if told {
-        return Ok(false);
-    }
-    let delivery = if via_inbox_read {
-        "read_in_inbox"
-    } else if e.target_prompt_id.is_some() {
-        "steered"
-    } else {
-        "started_next_turn"
-    };
-    let summary = match delivery {
-        "read_in_inbox" => format!(
-            "Your delayed urgent message (sequence {}) arrived: the recipient read it from its inbox.",
-            e.sequence
-        ),
-        "steered" => format!(
-            "Your delayed urgent message (sequence {}) arrived in the recipient's running turn.",
-            e.sequence
-        ),
-        _ => format!(
-            "Your delayed urgent message (sequence {}) arrived and started the recipient's next turn.",
-            e.sequence
-        ),
-    };
-    event(
-        tx,
-        occurrence(
-            sender_room,
-            &e.source_id,
-            &e.agent_id,
-            &occurrence_id,
-            super::MESSAGE_DELIVERED,
-            serde_json::json!({
-                "agent_id": e.agent_id,
-                "room_id": e.room_id,
-                "message_sequence": e.sequence,
-                "delivery": delivery,
-                "prompt_id": e.prompt_id,
-                "target_prompt_id": e.target_prompt_id,
-                "summary": summary,
-            }),
-        ),
-    )?;
-    Ok(true)
 }

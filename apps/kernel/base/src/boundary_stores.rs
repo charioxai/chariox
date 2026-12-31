@@ -318,7 +318,7 @@ impl SudoWindowProjection {
 // ---------------------------------------------------------------------------
 
 /// Bumped after every request that may change a watched resource.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct KernelResourceChanges(Arc<watch::Sender<u64>>);
 
 impl Default for KernelResourceChanges {

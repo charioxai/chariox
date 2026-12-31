@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useAppVisibility } from "./data/use-messages-unread.js"
-import { useStableVisibleOrder } from "./data/use-machine-services.js"
 // The Desktop: the active Desk's windows, tiled in the split tree. A compact
 // screen shows the focused window whole; the System bar switches windows.
 import { memo, useCallback, useEffect, useMemo, useRef, type ReactNode } from "react"
@@ -24,7 +23,7 @@ import { useWindowFocus } from "./use-window-focus.js"
 import { useWindowSwap } from "./use-window-swap.js"
 import { useTabDrag, type TabDragActions } from "./use-tab-drag.js"
 import { WindowIcon } from "./window-icon.js"
-import { isPoppedOutFrame } from "./window-popout-target.js"
+import { isPoppedOutFrame } from "./popout-queue.js"
 import { WindowView, type WindowActions } from "./window-view.js"
 
 export type DesktopActions = WindowActions & TabDragActions & {
@@ -95,11 +94,10 @@ const DesktopHomeGrid = memo(function DesktopHomeGrid({ visible, kept, badges, a
   readonly onOpenApp: (app: MachineAppEntry) => void
   readonly onFavoriteActions: () => ShellOpeners
 }) {
-  const filteredDesktop = useMemo(
+  const tilesForDesktop = useMemo(
     () => launcherApps.filter(visible),
     [visible],
   )
-  const tilesForDesktop = useStableVisibleOrder(filteredDesktop, app => app.id)
   // Some touch browsers emit only a click on release, even after a long press.
   const pressedAt = useRef(0)
   const revealUnpin = (button: HTMLButtonElement) => button.parentElement?.querySelector<HTMLButtonElement>(".desktop-tile-star")?.focus({ preventScroll: true })
@@ -182,22 +180,7 @@ const DesktopHomeGrid = memo(function DesktopHomeGrid({ visible, kept, badges, a
   )
 })
 
-/** Whether a placed window is overlapped by any floating window stacked above it on this Desk. */
-export function isWindowCovered(entry: PlacedWindow | undefined, floats: readonly PlacedWindow[], isFloat: boolean): boolean {
-  if (!entry || floats.length === 0) return false
-  const start = isFloat ? floats.findIndex(other => other.id === entry.id) + 1 : 0
-  if (isFloat && start <= 0) return false
-  const { x, y, w, h } = entry.rect
-  for (let i = start; i < floats.length; i++) {
-    const other = floats[i]!
-    if (other.id === entry.id) continue
-    const r = other.rect
-    if (x < r.x + r.w && r.x < x + w && y < r.y + r.h && r.y < y + h) return true
-  }
-  return false
-}
-
-export const Desktop = memo(function Desktop({ favorites, favoriteActions, apps, openApp, builtins, desk, active, compact, actions, renderTab, tabStatus, tabAudio, tabLabel }: { readonly favorites: FavoriteEntries; readonly favoriteActions: ShellOpeners; readonly apps: readonly MachineAppEntry[]; readonly openApp: (app: MachineAppEntry) => void; readonly builtins: DesktopBuiltins; readonly tabLabel: (tab: WindowTab) => string; readonly tabStatus: (tab: WindowTab) => "unread" | "waiting" | null; readonly tabAudio?: ((tab: WindowTab) => { readonly playing: boolean; readonly mute: () => void } | null) | undefined; readonly desk: Desk; readonly active: boolean; readonly compact: boolean; readonly actions: DesktopActions; readonly renderTab: (tab: WindowTab, windowId: string, focused: boolean, tabActive?: boolean, covered?: boolean) => ReactNode }) {
+export const Desktop = memo(function Desktop({ favorites, favoriteActions, apps, openApp, builtins, desk, active, compact, actions, renderTab, tabStatus, tabAudio, tabLabel }: { readonly favorites: FavoriteEntries; readonly favoriteActions: ShellOpeners; readonly apps: readonly MachineAppEntry[]; readonly openApp: (app: MachineAppEntry) => void; readonly builtins: DesktopBuiltins; readonly tabLabel: (tab: WindowTab) => string; readonly tabStatus: (tab: WindowTab) => "unread" | "waiting" | null; readonly tabAudio?: ((tab: WindowTab) => { readonly playing: boolean; readonly mute: () => void } | null) | undefined; readonly desk: Desk; readonly active: boolean; readonly compact: boolean; readonly actions: DesktopActions; readonly renderTab: (tab: WindowTab, windowId: string, focused: boolean, tabActive?: boolean) => ReactNode }) {
   const visible = useAppVisibility()
   const area = useRef<HTMLElement | null>(null)
   const tabDrag = useTabDrag(desk, actions, active)
@@ -266,13 +249,12 @@ export const Desktop = memo(function Desktop({ favorites, favoriteActions, apps,
           const entry = putAway ? undefined : placement.get(frame.id)
           const focused = !putAway && frame.id === desk.focusedWindowId
           const hidden = putAway || (phone ? !focused || !!frame.minimized : !entry)
-          const covered = !hidden && isWindowCovered(entry, layout.floats, Boolean(frame.float))
           const retain = phone || displaysApp(frame) || frameMachineOwner(frame) !== null
           if (!hidden && retain) visited.current.add(frame.id)
           if (hidden && (!retain || !visited.current.has(frame.id) || isPoppedOutFrame(frame))) return null
           // Keep the frame at the same DOM position. Reparenting an iframe reloads even a verified App document,
           // and keeping put-away machine windows mounted preserves running terminals, browser pages, Files, and Vault.
-          return <WindowView key={frame.id} phone={phone} hidden={hidden} covered={covered} putAway={putAway} activeMachineId={desk.activeMachineId ?? null} frame={frame} placed={stablePlaced(frame.id, entry)} deskActive={active && !putAway} focused={focused && !hidden} actions={actions} renderTab={renderTab} tabStatus={tabStatus} tabAudio={tabAudio} tabLabel={tabLabel} beginSwap={beginSwap} tabDrag={tabDragHandle} />
+          return <WindowView key={frame.id} phone={phone} hidden={hidden} putAway={putAway} activeMachineId={desk.activeMachineId ?? null} frame={frame} placed={stablePlaced(frame.id, entry)} deskActive={active && !putAway} focused={focused && !hidden} actions={actions} renderTab={renderTab} tabStatus={tabStatus} tabAudio={tabAudio} tabLabel={tabLabel} beginSwap={beginSwap} tabDrag={tabDragHandle} />
         })}
         {layout.splits.map(split => <Splitter key={split.path} split={split} desktop={area} onResize={actions.resizeSplit} />)}
       </div>

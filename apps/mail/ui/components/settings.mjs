@@ -62,9 +62,9 @@ export function describeOAuthErrorCode(errorCode, providerId) {
     case 'imap_disabled_by_tenant':
       return `Your ${label} organization does not let mail apps read this mailbox. Ask its administrator to allow IMAP, or use another mailbox.`;
     case 'redirect_rejected':
-      return `${label} did not accept the sign-in from this machine. Open "Manual setup" below and choose "App password" instead.`;
+      return `${label} did not accept the sign-in from this machine. Choose "App password" below instead.`;
     case 'client_not_configured':
-      return `Sign-in with ${label} is not set up on this machine. Open "Manual setup" below and choose "App password" instead.`;
+      return `Sign-in with ${label} is not set up on this machine. Choose "App password" below instead.`;
     case 'vault_locked':
       return 'Vault is locked. Unlock it, then sign in again.';
     case 'callback_timeout':
@@ -72,7 +72,7 @@ export function describeOAuthErrorCode(errorCode, providerId) {
     case 'reauth_required':
       return `${label} did not allow Mail to stay signed in. Sign in again and allow it.`;
     default:
-      return `The sign-in with ${label} could not be completed. Try again, or open "Manual setup" below and choose "App password".`;
+      return `The sign-in with ${label} could not be completed. Try again, or choose "App password" below.`;
   }
 }
 
@@ -466,7 +466,6 @@ export function createSettingsController({
         }
         if (started?.status === 'failed' || !started?.flow_id) {
           stopOAuthPoll();
-          statusMsg.textContent = '';
           errBox.textContent = describeOAuthErrorCode(started?.error_code, providerId);
           return;
         }
@@ -521,16 +520,13 @@ export function createSettingsController({
                   waitForServer(accountId, email);
                   callbacks.onAccountsChanged?.({ added: true, accountId });
                 } catch (regErr) {
-                  statusMsg.textContent = '';
                   errBox.textContent = regErr?.message || 'Sign-in succeeded, but saving the mail account failed.';
                 }
               } else if (flow.binding_status === 'denied') {
                 stopOAuthPoll();
-                statusMsg.textContent = '';
                 errBox.textContent = 'Account connection was cancelled; nothing was saved.';
               } else if (flow.binding_status === 'failed') {
                 stopOAuthPoll();
-                statusMsg.textContent = '';
                 errBox.textContent = 'Sign-in succeeded, but connecting the account failed. Try again.';
               }
             }
@@ -541,7 +537,6 @@ export function createSettingsController({
       } catch (err) {
         if (thisAttempt !== attempt) return;
         stopOAuthPoll();
-        statusMsg.textContent = '';
         errBox.textContent = describeOAuthErrorCode(err?.code, providerId);
       }
     });
@@ -1108,11 +1103,11 @@ export function createSettingsController({
       if (!connecting) return null;
       const { accountId, email, statusMsg, errBox } = connecting;
       const account = accounts.find(({ id }) => id === accountId);
-      const failed = account?.status === 'error';
-      if (!failed && (letIn.has(accountId) || account?.serverReached || account?.status === 'connected')) {
+      if (letIn.has(accountId) || account?.status === 'connected') {
         close();
         return email;
       }
+      const failed = account?.status === 'error';
       statusMsg.textContent = failed ? '' : `Connecting ${email}…`;
       errBox.textContent = (failed && accountTrouble(account)?.text) || '';
       return null;

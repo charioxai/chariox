@@ -6,14 +6,9 @@ import type { AssistantActivity, AssistantView } from "../assistants/assistants.
 import { isRecord } from "../data/sanitize.js"
 
 export const assistantsMinimumProtocolVersion = 1041
-export const assistantsDefaultClearProtocolVersion = 1134
 
 export function kernelSupportsAssistants(protocol: number | null | undefined): boolean {
   return typeof protocol === "number" && Number.isInteger(protocol) && protocol >= assistantsMinimumProtocolVersion
-}
-
-export function kernelSupportsAssistantDefaultClear(protocol: number | null | undefined): boolean {
-  return typeof protocol === "number" && Number.isInteger(protocol) && protocol >= assistantsDefaultClearProtocolVersion
 }
 
 export function kernelEntrySupportsAssistants(

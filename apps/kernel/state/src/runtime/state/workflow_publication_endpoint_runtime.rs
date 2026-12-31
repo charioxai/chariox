@@ -101,12 +101,7 @@ pub async fn execute_register_workflow_publication_endpoint_request(
         preferred_tunnel_id.as_deref(),
     )
     .await?;
-    let current_publication = runtime_state
-        .owned
-        .session_store
-        .read()
-        .resolve_workflow_publication_ref(&request.session_id, &request.publication_ref)?;
-    let mut deployment = current_publication
+    let mut deployment = publication
         .deployment()
         .and_then(serde_json::Value::as_object)
         .cloned()

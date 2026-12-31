@@ -28,7 +28,7 @@ import { DictationModelMenu } from "../../lazy-surfaces.js"
 import { reportUiError } from "../../ui-error.js"
 import { useCompact } from "../../use-compact.js"
 import { useFastTouchTap } from "../../use-fast-touch-tap.js"
-import { isDictationLive, useDictation, useDictationKernel } from "../../use-dictation.js"
+import { isDictationLive, useDictation } from "../../use-dictation.js"
 import { PlaceholderView } from "../program-window.js"
 import { MessagesRulesPanel, type AgentChoice } from "./messages-rules-panel.js"
 import { MessageBubble } from "./message-bubble.js"
@@ -118,11 +118,9 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
     messages,
     contacts,
     loadingMessages,
-    stale,
     error,
     selectedThreadId,
     selectThread,
-    holdReorder,
     sendMessage,
     deleteMessage,
     deleteThread,
@@ -186,7 +184,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
   const [dictationProblem, setDictationProblem] = useState<string | null>(null)
   const [setupMenuOpen, setSetupMenuOpen] = useState(false)
 
-  const dictationKernel = useDictationKernel(client?.kernelId ?? initial ?? kernels[0]?.id ?? null)
+  const dictationKernel = client?.kernelId ?? initial ?? kernels[0]?.id ?? null
   const dictationTarget = viewMode === "compose"
     ? `messages:compose:${dictationKernel ?? ""}`
     : viewMode === "threads"
@@ -463,7 +461,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
   return (
     <div ref={windowRef} className="messages-window" data-messages-window data-compact={compact ? "true" : "false"}>
 
-      {!client && <div role="status" data-deferred-loading="true">Reconnecting…</div>}
+      {!client && <div role="status">Reconnecting…</div>}
       {showTopHeader ? (
         <header className="messages-header">
           <div className="messages-header-left">
@@ -500,27 +498,10 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
         </div>
       ) : null}
 
-      {stale ? (
-        <div className="messages-stale-note" role="status" data-messages-stale="true">
-          Offline — showing last known conversations.
-        </div>
-      ) : null}
-
       <div className="messages-body">
         {showSidebar ? (
-          <aside
-            className="messages-sidebar"
-            aria-label="Message threads"
-            data-messages-thread-list
-            onPointerDown={() => holdReorder(true)}
-            onPointerUp={() => holdReorder(false)}
-            onPointerCancel={() => holdReorder(false)}
-          >
-            {!threadsLoaded && threads.length === 0 ? (
-              <div className="messages-empty" data-messages-threads-loading data-deferred-loading="true">
-                Loading conversations…
-              </div>
-            ) : threads.length === 0 ? (
+          <aside className="messages-sidebar" aria-label="Message threads" data-messages-thread-list>
+            {threads.length === 0 ? (
               <div className="messages-empty" data-messages-empty>
                 No conversations yet. Tap New to send a text message.
               </div>
@@ -700,7 +681,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
 
               <div className="messages-scroll" data-messages-message-list>
                 {loadingMessages && messages.length === 0 ? (
-                  <div className="messages-empty" data-deferred-loading="true">Loading messages…</div>
+                  <div className="messages-empty">Loading messages…</div>
                 ) : (
                   messages.map((msg, index) => (
                     <Fragment key={msg.message_id}>
@@ -799,7 +780,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
             </section>
           ) : (
             <section className="messages-main">
-              <div className="messages-empty" data-deferred-loading={selectedThreadId && loadingMessages ? "true" : undefined}>{selectedThreadId && loadingMessages ? "Loading messages…" : "Select a conversation or tap New to start one."}</div>
+              <div className="messages-empty">{selectedThreadId && loadingMessages ? "Loading messages…" : "Select a conversation or tap New to start one."}</div>
             </section>
           )
         ) : null}

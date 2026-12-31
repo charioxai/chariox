@@ -593,8 +593,6 @@ mod platform {
                 "--unshare-pid",
                 "--unshare-ipc",
                 "--unshare-uts",
-                "--hostname",
-                "visitor",
                 "--die-with-parent",
                 "--cap-drop",
                 "ALL",
@@ -607,27 +605,20 @@ mod platform {
             ]
             .map(str::to_string),
         );
+        let mut mount = |kind: &str, from: &Path, to: &Path| {
+            wrapped.extend([kind.to_string(), path_arg(from), path_arg(to)]);
+        };
         for (target, link) in &view.links {
-            wrapped.extend(["--symlink".to_string(), path_arg(target), path_arg(link)]);
+            mount("--symlink", target, link);
         }
-        for entry in &view.mounts {
-            match entry {
-                crate::provider::visitor_place::Mount::ReadOnly(from, to) => {
-                    wrapped.extend(["--ro-bind".to_string(), path_arg(from), path_arg(to)]);
-                }
-                crate::provider::visitor_place::Mount::Writable(from, to) => {
-                    wrapped.extend(["--bind".to_string(), path_arg(from), path_arg(to)]);
-                }
-                crate::provider::visitor_place::Mount::EmptyDir(at) => {
-                    wrapped.extend(["--tmpfs".to_string(), path_arg(at)]);
-                }
-            }
+        for (from, to) in &view.read_only {
+            mount("--ro-bind", from, to);
         }
-        for name in &view.env_unset {
-            wrapped.extend(["--unsetenv".to_string(), name.clone()]);
+        for path in &view.writable {
+            mount("--bind", path, path);
         }
-        for (name, value) in &view.env_set {
-            wrapped.extend(["--setenv".to_string(), name.clone(), value.clone()]);
+        for path in &view.pinned {
+            mount("--ro-bind", path, path);
         }
         wrapped.extend(["--remount-ro".to_string(), "/".to_string()]);
         wrapped.extend(["--chdir".to_string(), path_arg(&view.directory)]);

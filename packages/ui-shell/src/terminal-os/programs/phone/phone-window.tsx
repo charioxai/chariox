@@ -157,8 +157,6 @@ export const PhoneWindow = memo(function PhoneWindow({
     activeCall,
     transcript,
     history,
-    historyLoaded,
-    historyFailed,
     readError,
     applyOutcome,
     forgetCall,
@@ -507,8 +505,6 @@ export const PhoneWindow = memo(function PhoneWindow({
   }
 
   const isContactsTab = !activeCall && (tab === "contacts" || showRecentContact)
-  const recentsFailureShown = !activeCall && tab === "recents" && !showRecentContact && !recentEntry && historyFailed
-  const bannerError = actionError?.message ?? failure ?? (recentsFailureShown ? null : readError)
 
   return (
     <div className="phone-window" data-phone-window>
@@ -529,9 +525,9 @@ export const PhoneWindow = memo(function PhoneWindow({
         </div>
       ) : null}
 
-      {!activeCall && bannerError ? (
+      {!activeCall && error ? (
         <div className="phone-error" role="alert" data-phone-error>
-          <span className="phone-error-text">{bannerError}</span>
+          <span className="phone-error-text">{error}</span>
           <ToolbarButton
             className="phone-error-dismiss"
             data-action="dismiss-phone-error"
@@ -675,9 +671,6 @@ export const PhoneWindow = memo(function PhoneWindow({
             contacts={sharedContacts.contacts}
             filter={recentsFilter}
             busy={dialBusy}
-            loaded={historyLoaded}
-            failed={historyFailed}
-            onRetry={() => { void resync() }}
             onInfo={entry => { setAttempt(null); setRecent({ callId: entry.call_id, entry }); setViewingRecentContact(false) }}
             nowMs={now()}
             onFilterChange={setRecentsFilter}

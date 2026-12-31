@@ -113,7 +113,6 @@ async fn person_answers(
             interaction_id: id.into(),
             choice_id: choice.into(),
             custom_reply: None,
-            username: None,
             passkey: None,
             passkey_remember_minutes: None,
             files: None,

@@ -27,6 +27,3 @@ export { kernelSpeaksRoomBrowserDownloads, roomBrowserDownloadsMinimumProtocol }
 
 // Row 871: kernel-enforced Room vs Person Tab ownership, scoped StateWait, and DisplayFocus (protocol 1041).
 export const browserRoomOwnershipMinimumProtocol = 1041
-
-// Row 3011: background prewarm marks mirror_subscribe/display_subscribe with `prefetch: true` (protocol 1135).
-export const browserPrefetchMinimumProtocol = 1135

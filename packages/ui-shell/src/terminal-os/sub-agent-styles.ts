@@ -7,24 +7,20 @@ export const subAgentStyles = `
 .terminal-os [data-sub-agents-card] .project-tree-item,
 .terminal-os [data-sub-agents-card] .project-tree-row,
 .terminal-os [data-sub-agents-card] .sub-agent-footer { border-top: 0; border-bottom: 0; }
-.terminal-os [data-sub-agents-card] .sub-agent-entry { border-radius: var(--density-radius); }
-.terminal-os [data-sub-agents-card] .sub-agent-entry:hover,
-.terminal-os [data-sub-agents-card] .sub-agent-entry:focus-within { background: var(--surface-hover); }
-.terminal-os [data-sub-agents-card] .sub-agent-entry > .project-tree-row.nav-row:hover,
-.terminal-os [data-sub-agents-card] .sub-agent-entry > .project-tree-row.nav-row:focus-within { background: transparent; }
 .terminal-os [data-sub-agents-card] .project-tree-row .tree-name { color: var(--ink); opacity: 1; }
 .terminal-os [data-sub-agents-card] .project-tree-row[data-dimmed] .tree-name,
 .terminal-os [data-sub-agents-card] .project-tree-row[data-dimmed] .project-session-count { opacity: 1; }
 .terminal-os [data-sub-agents-card] .project-session-count { display: inline-flex; align-items: center; justify-content: flex-end; min-width: var(--size-16); }
 .terminal-os [data-sub-agents-card] .agent-dot.idle,
 .terminal-os [data-sub-agent-tree] .agent-dot.idle { display: inline-block; background: var(--status-idle); }
-.terminal-os [data-sub-agents-card] .sub-agent-footer { position: relative; overflow: hidden; padding: 0 var(--size-7) var(--size-6); min-width: 0; color: var(--muted); -webkit-mask-image: linear-gradient(to right, var(--ink) calc(100% - calc(var(--px) * 36)), transparent); mask-image: linear-gradient(to right, var(--ink) calc(100% - calc(var(--px) * 36)), transparent); }
+.terminal-os [data-sub-agents-card] .sub-agent-footer { position: relative; overflow: hidden; padding: 0 var(--size-7) var(--size-6); min-width: 0; color: var(--muted); }
 .terminal-os [data-sub-agents-card] .sub-agent-config-line { display: block; min-width: 0; overflow: hidden; white-space: nowrap; color: var(--muted); }
 .terminal-os [data-sub-agents-card] .sub-agent-footer :is(.prompt-settings, .prompt-settings-full) { flex-wrap: nowrap; width: max-content; max-width: none; overflow: visible; height: auto; gap: var(--size-2); }
 .terminal-os [data-sub-agents-card] .sub-agent-footer .prompt-setting,
 .terminal-os [data-sub-agents-card] .sub-agent-footer .prompt-setting:disabled { flex: 0 0 auto; max-width: none; overflow: visible; color: var(--muted); opacity: 1; padding: 0 var(--size-4); cursor: var(--cursor-default); }
 .terminal-os [data-sub-agents-card] .sub-agent-footer .prompt-setting:first-child { padding-left: 0; }
 .terminal-os [data-sub-agents-card] .sub-agent-footer .prompt-setting span { overflow: visible; text-overflow: clip; white-space: nowrap; }
+.terminal-os [data-sub-agents-card] .sub-agent-footer::after { content: ""; position: absolute; top: 0; right: 0; bottom: 0; width: calc(var(--px) * 36); background: linear-gradient(to right, transparent, var(--panel)); pointer-events: none; }
 .terminal-os [data-sub-agents-card] .sub-agent-reason { margin: 0; padding: 0 var(--size-7) var(--size-4); color: var(--muted); }
 
 /* Sub-agent view: a selected sub-agent pane keeps the focused frame even when only one pane is open (not in Overview). */
@@ -34,7 +30,7 @@ export const subAgentStyles = `
   border-width: var(--line-2);
   margin: -1px;
   background: var(--pane-active-surface);
-  box-shadow: var(--pane-active-shadow) !important;
+  box-shadow: inset 0 8px 18px color-mix(in srgb, var(--ink) var(--pane-active-shadow-deep), transparent), inset 6px 0 13px color-mix(in srgb, var(--ink) var(--pane-active-shadow-side), transparent), inset -3px -3px 6px color-mix(in srgb, var(--paper) var(--pane-active-shadow-lift), transparent), inset 0 0 0 1px color-mix(in srgb, var(--ink) var(--pane-active-shadow-edge), transparent) !important;
   transform: translateY(var(--size-1));
 }
 

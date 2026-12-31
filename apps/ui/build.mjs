@@ -48,7 +48,6 @@ await writeFile(join(output, "index.html"), [
   '<html lang="en" data-route-shell="terminal" data-theme="dark" data-terminal-boot="pending">',
   `<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, interactive-widget=resizes-visual"><meta name="chariox-web-build" content="${entryBuildId}"><title>Chariox</title>`,
   `<script data-chariox-document-script="skin">${skinFirstPaintScript()}</script>`,
-  "<style>html{background:var(--skin-page,#ffffeb)}</style>",
   `<script data-chariox-document-script="start-reload">${startReload.outputFiles[0].text.trim()}</script>`,
   `<link rel="stylesheet" href="${stylesUrl}"><script type="module" src="./assets/${basename(entry)}"></script></head>`,
   '<body><div id="app"><p data-terminal-boot-placeholder role="status">Opening Chariox…</p></div></body></html>',

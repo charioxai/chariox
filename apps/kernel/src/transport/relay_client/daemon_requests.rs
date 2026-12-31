@@ -1106,25 +1106,6 @@ async fn dispatch_on_behalf_of(
     // version allowed one; everything else is judged as any agent's.
     let state = router.runtime_state();
     let mut on_behalf_of = std::borrow::Cow::Borrowed(on_behalf_of);
-    // Row 2782: an owner's agent on another kernel may export a debug bundle only when that
-    // origin kernel enforces the guest-in-turn check; older or unknown kernels stay refused.
-    if matches!(request, LocalDaemonRequest::ExportDebugBundle(_))
-        && on_behalf_of
-            .grant_id
-            .starts_with(crate::runtime::state::reach::REACH_PREFIX)
-        && !state.kernel_checks_for_guests(&on_behalf_of.origin_kernel)
-    {
-        if let Some((reason, retryable)) = state
-            .assistant_word_refusal(&on_behalf_of.origin_kernel)
-            .await
-        {
-            return RelayDispatchOutcome::RelayError(relay_error(
-                crate::runtime::kernel_access::Refusal::HumanOnly.code(),
-                reason,
-                retryable,
-            ));
-        }
-    }
     if on_behalf_of.is_owner_assistant()
         && !crate::runtime::state::kernel_access::policy::assistant_allowed_without_guest_check(
             &request,

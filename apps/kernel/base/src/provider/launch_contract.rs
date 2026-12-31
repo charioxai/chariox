@@ -539,9 +539,6 @@ impl ProviderResumeState {
             ("opencode", "provider_stream/empty_idle_assistant") => {
                 Some(self.without_provider_session_id(provider))
             }
-            ("opencode", "provider_stream/compaction_failed") => {
-                Some(self.without_provider_session_id(provider))
-            }
             _ => None,
         }
     }

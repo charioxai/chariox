@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import { FakeLink, kernelId } from "../navigator/test-support.js"
 import { personInboxResource } from "../notification-center/person-inbox.js"
 import { startRoomSession } from "./room-session.js"
@@ -12,7 +11,7 @@ const settle = () => new Promise<void>(resolve => setImmediate(resolve))
 function fixture() {
   const link = new FakeLink(kernelId("card-taxonomy")); link.statusValue = { state: "ready", protocol: 1017 }
   let session: Record<string, unknown> = { id: "room", agents: [{ id: "agent", alias: "Worker" }], active_interactions: [] }
-  const state = () => recordedSessionStateReply({ replaceSession: session, agent_activity: { agent: { status: "idle" } } })
+  const state = () => ({ SessionState: { session, agent_activity: { agent: { status: "idle" } } } })
   link.answer = request => {
     if ("AttachSessionView" in request) return { SessionViewAttached: { attachment: { id: "attachment", session_id: "room" }, state: state(), history: { SessionHistoryOutline: { agents: [] } } } }
     if ("GetSessionState" in request) return state()

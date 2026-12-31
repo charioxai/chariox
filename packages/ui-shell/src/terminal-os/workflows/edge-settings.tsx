@@ -3,14 +3,14 @@
 import { ServiceSection } from "../service-section.js"
 import { ActionControl } from "../action-control.js"
 import { DetailsMenu } from "../details-menu.js"
-import { workflowEdgeHandoffHistory } from "@chariox/terminal-domain/workflows"
+import { workflowEdgeHandoffHistory } from "../../react/workflows/workflow-model.js"
 import { memo, useState } from "react"
-import { invokeWorkflowEndpointRequest } from "@chariox/terminal-domain/workflows"
+import { invokeWorkflowEndpointRequest } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowEdgeSummary, RuntimeWorkflowEndpointSummary, RuntimeWorkflowNodeSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { Icon } from "../icon.js"
 import { SchemaControl } from "./schema-control.js"
 import { workflowNodeDisplayName } from "./workflow-node-name.js"
-import type { WorkflowSession } from "../data/workflow-session.js"
+import type { WorkflowSession } from "./workflow-session.js"
 
 type Action = (action: () => Promise<unknown>) => void
 

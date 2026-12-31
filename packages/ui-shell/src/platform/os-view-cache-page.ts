@@ -403,12 +403,11 @@ export function startOsViewCache(document: Document): void {
           if (!browserQuiet && !video) return
           // Row 486: a mirrored page has no new picture (no kernel screenshot): the one this document already has stands.
           const captured = await osBrowserPreview(element, surface, documentId, () => valid() && browserQuiet && JSON.stringify(identity(element)) === JSON.stringify(id))
-            ?? lastBrowserPicture({ tab_id: surface.source.tab_id, generation: surface.source.generation, document_id: documentId, url: address ?? "" }, id.kernel)
+            ?? lastBrowserPicture({ tab_id: surface.source.tab_id, generation: surface.source.generation, document_id: documentId, url: address ?? "" })
           if (!captured) { if (element.getAttribute("data-paint-mode") === "mirror") unpictured++; continue }
           image = captured
           images.set(key, image)
-          const rect = element.getBoundingClientRect()
-          rememberBrowserPicture({ tab_id: surface.source.tab_id, generation: surface.source.generation, document_id: documentId, url: address ?? "" }, image, id.kernel, rect.width > 0 && rect.height > 0 ? { width: rect.width, height: rect.height } : null, id.room ?? null)
+          rememberBrowserPicture({ tab_id: surface.source.tab_id, generation: surface.source.generation, document_id: documentId, url: address ?? "" }, image, id.kernel)
           while (images.size > 6) images.delete(images.keys().next().value!)
         }
         const place = placeOf(element)

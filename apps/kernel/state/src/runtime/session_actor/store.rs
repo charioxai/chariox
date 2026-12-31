@@ -1117,21 +1117,18 @@ impl SessionRuntimeStore {
             interaction_id,
             choice_id,
             custom_reply,
-            username,
             passkey,
             passkey_remember_minutes,
             files,
         } = request;
         let custom_reply = custom_reply.map(zeroize::Zeroizing::new);
-        let username = username.map(zeroize::Zeroizing::new);
         let outcome = match self
             .state
-            .answer_terminal_runtime_interaction_with_files_and_username(
+            .answer_terminal_runtime_interaction_with_files(
                 &session_id,
                 &interaction_id,
                 &choice_id,
                 custom_reply.as_deref().map(String::as_str),
-                username.as_deref().map(String::as_str),
                 files.as_deref(),
                 owner_user_id.as_deref(),
                 passkey.as_ref(),

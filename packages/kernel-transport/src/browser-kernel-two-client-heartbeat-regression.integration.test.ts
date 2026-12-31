@@ -2,12 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { BrowserAuthenticationGenerationFence } from "./browser-authentication-generation.js"
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
 import test from "node:test"
-
-function recordedSessionStateReply(): { SessionState: Record<string, unknown> } {
-  return JSON.parse(readFileSync(new URL("../../../apps/kernel/tests/client-wire/session-state.json", import.meta.url), "utf8"))
-}
 
 import {
   BrowserKernelClient,
@@ -1145,15 +1140,16 @@ function sessionStateResponse(
       active_prompt_count: 0,
       queued_prompt_count: 0,
     }
-  const reply = recordedSessionStateReply()
-  reply.SessionState.session = {
-    ...(reply.SessionState.session as Record<string, unknown>),
-    id: sessionId,
-    alias: "two-client regression",
+  return {
+    SessionState: {
+      session: {
+        id: sessionId,
+        alias: "two-client regression",
+      },
+      agent_activity: { [agentId]: agentActivity },
+      agent_activity_revision: revision,
+    },
   }
-  reply.SessionState.agent_activity = { [agentId]: agentActivity }
-  reply.SessionState.agent_activity_revision = revision
-  return reply
 }
 
 class FakeClock {

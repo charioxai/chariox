@@ -177,7 +177,6 @@ async fn the_owner_gets_one_card_and_approving_it_lets_the_kernel_join() {
         interaction_id: listed[0].0.clone(),
         choice_id: "approve".into(),
         custom_reply: None,
-        username: None,
         passkey: None,
         passkey_remember_minutes: None,
         files: None,

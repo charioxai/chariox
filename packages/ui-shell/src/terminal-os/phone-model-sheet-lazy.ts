@@ -3,7 +3,7 @@
 import { createElement, memo, type ComponentProps } from "react"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
-import { DeferredOverlay as Overlay } from "./deferred-overlay.js"
+import { Overlay } from "./overlay.js"
 import type PhoneModelSheetModule from "./phone-model-sheet.js"
 
 const phoneModelSheet = deferredChunk("phone-model-sheet.load", () => import("./phone-model-sheet.js"))

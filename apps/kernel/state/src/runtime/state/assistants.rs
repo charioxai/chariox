@@ -20,13 +20,6 @@ fn refused(message: impl Into<String>) -> DaemonError {
     crate::room_exec::error("assistant_refused", message)
 }
 
-fn validate_after_ms(after_ms: u64) -> Result<(), DaemonError> {
-    if after_ms >= i64::MAX as u64 {
-        return Err(refused("default timestamp exceeds supported range"));
-    }
-    Ok(())
-}
-
 impl KernelRuntimeState {
     /// Only the machine's owner, or an agent acting as the owner, keeps assistants.
     pub fn check_assistant_caller(&self, command: &KernelCommand) -> Result<String, DaemonError> {
@@ -246,17 +239,6 @@ impl KernelRuntimeState {
         self.default_assistant(person)
     }
 
-    /// The newest time `person` cleared their default assistant on this machine, independent of
-    /// whether any assistant Room still exists.
-    pub fn assistant_default_cleared_at_ms(
-        &self,
-        person: &str,
-    ) -> Result<Option<u64>, DaemonError> {
-        self.owned
-            .durable_state_store
-            .assistant_default_cleared_at_ms(person)
-    }
-
     /// The default of `person` for a home prompt: their visible default first; else their first
     /// visible assistant (promoted to stored default if none is stored, or used in place while a
     /// stored default is hidden); else a hidden stored default if no visible assistant exists;
@@ -264,32 +246,19 @@ impl KernelRuntimeState {
     pub async fn default_or_first_assistant(
         &self,
         person: &str,
-        after_ms: Option<u64>,
     ) -> Result<Option<AssistantView>, DaemonError> {
-        if let Some(after) = after_ms {
-            validate_after_ms(after)?;
-        }
         let own = self.own_assistant_rooms(person);
         let visible: Vec<_> = own
             .iter()
             .filter(|room| Self::is_visible_assistant_room(room))
             .filter_map(|room| self.assistant_view(room))
             .collect();
-        let floor = self
-            .assistant_default_cleared_at_ms(person)?
-            .unwrap_or_default()
-            .max(after_ms.unwrap_or_default());
         if let Some(assistant) = visible.iter().find(|assistant| assistant.is_default) {
-            if floor > 0 && assistant.default_since_ms.unwrap_or_default() <= floor {
-                self.set_default_assistant(person, &assistant.assistant_id, Some(floor))
-                    .await?;
-                return Ok(self.default_assistant(person));
-            }
             return Ok(Some(assistant.clone()));
         }
         if let Some(mut first) = visible.into_iter().next() {
             if self.default_assistant(person).is_none() {
-                self.set_default_assistant(person, &first.assistant_id, after_ms)
+                self.set_default_assistant(person, &first.assistant_id)
                     .await?;
                 return Ok(self.default_assistant(person));
             }
@@ -300,18 +269,14 @@ impl KernelRuntimeState {
         Ok(self.default_assistant(person))
     }
 
-    /// Only deleting the marked assistant needs a replacement. Zero (or one past an earlier clear
-    /// on this machine) leaves every newer explicit choice on another machine ahead of this
-    /// provisional mark.
+    /// Only deleting the marked assistant needs a replacement. Zero leaves every
+    /// explicit choice on another machine ahead of this provisional mark.
     pub(crate) async fn mark_replacement_default(&self, person: &str) -> Result<(), DaemonError> {
         if let Some(first) = self.default_or_first_assistant_readonly(person) {
             if !first.is_default {
-                let provisional = self
-                    .assistant_default_cleared_at_ms(person)?
-                    .map_or(0, |cleared| cleared.saturating_add(1));
                 self.update_assistant(
                     &first.thread.session_id,
-                    |assistant| assistant.default_since_ms = Some(provisional),
+                    |assistant| assistant.default_since_ms = Some(0),
                     "assistant_default_changed",
                 )
                 .await?;
@@ -321,36 +286,22 @@ impl KernelRuntimeState {
     }
 
     /// Makes `assistant_id` the default of `person` and clears their others here. It has to be one
-    /// they can prompt; the defaults of other people stay. `after_ms` lets a slower clock stamp
-    /// strictly past a newer clear or default decision seen on another machine.
+    /// they can prompt; the defaults of other people stay.
     pub async fn set_default_assistant(
         &self,
         person: &str,
         assistant_id: &str,
-        after_ms: Option<u64>,
     ) -> Result<AssistantsResult, DaemonError> {
         let room = self.assistant_room(assistant_id)?;
         if !self.acts_for_room_owner(&room, person) {
             return Err(refused("a default assistant is one of your own"));
         }
-        if let Some(after) = after_ms {
-            validate_after_ms(after)?;
-        }
-        let local_cleared = self
-            .assistant_default_cleared_at_ms(person)?
-            .unwrap_or_default();
-        let floor = local_cleared.max(after_ms.unwrap_or_default());
-        let now = crate::session::unix_epoch_ms().max(1);
-        let stamp = if floor > 0 {
-            now.max(floor.saturating_add(1))
-        } else {
-            now
-        };
+        let now = crate::session::unix_epoch_ms();
         for room in self.own_assistant_rooms(person) {
             let target = room
                 .assistant()
                 .is_some_and(|a| a.assistant_id == assistant_id);
-            let since = target.then_some(stamp);
+            let since = target.then_some(now);
             if room.assistant().map(|a| a.default_since_ms) == Some(since) {
                 continue;
             }
@@ -366,110 +317,6 @@ impl KernelRuntimeState {
             assistant: self
                 .assistant_view(&room)
                 .ok_or_else(|| refused("the assistant has no thread"))?,
-        })
-    }
-
-    /// Clears the person's default mark on this machine without promoting another assistant and
-    /// durably records the clear timestamp for `person` independent of any assistant Room.
-    ///
-    /// When `sync_cleared_at_ms` is supplied (propagating a clear already decided on another
-    /// machine when both machines are seen together), only local defaults at or before that time
-    /// are cleared and the stored timestamp is never advanced past it by this machine's clock.
-    pub async fn clear_default_assistant(
-        &self,
-        person: &str,
-        assistant_id: Option<&str>,
-        after_ms: Option<u64>,
-        sync_cleared_at_ms: Option<u64>,
-    ) -> Result<AssistantsResult, DaemonError> {
-        if let Some(id) = assistant_id {
-            let room = self.assistant_room(id)?;
-            if !self.acts_for_room_owner(&room, person) {
-                return Err(refused("a default assistant is one of your own"));
-            }
-        }
-        let prev_cleared = self
-            .assistant_default_cleared_at_ms(person)?
-            .unwrap_or_default();
-        let mut changed = false;
-        let stored_cleared_at_ms = if let Some(synced) = sync_cleared_at_ms {
-            if synced == 0 || i64::try_from(synced).is_err() {
-                return Err(refused(
-                    "a synced default clear requires a positive supported timestamp",
-                ));
-            }
-            for room in self.own_assistant_rooms(person) {
-                if room
-                    .assistant()
-                    .and_then(|assistant| assistant.default_since_ms)
-                    .is_some_and(|since| since <= synced)
-                {
-                    self.update_assistant(
-                        room.id(),
-                        |assistant| assistant.default_since_ms = None,
-                        "assistant_default_cleared",
-                    )
-                    .await?;
-                    changed = true;
-                }
-            }
-            self.owned
-                .durable_state_store
-                .record_assistant_default_cleared_at_ms(person, synced)?
-        } else {
-            if let Some(after) = after_ms {
-                validate_after_ms(after)?;
-            }
-            let own_rooms = self.own_assistant_rooms(person);
-            let local_max_default = own_rooms
-                .iter()
-                .filter_map(|room| room.assistant().and_then(|a| a.default_since_ms))
-                .max()
-                .unwrap_or_default();
-            let floor = local_max_default
-                .max(prev_cleared)
-                .max(after_ms.unwrap_or_default());
-            let now = crate::session::unix_epoch_ms().max(1);
-            let cleared_at = if floor > 0 {
-                now.max(floor.saturating_add(1))
-            } else {
-                now
-            };
-            for room in own_rooms {
-                if room
-                    .assistant()
-                    .and_then(|assistant| assistant.default_since_ms)
-                    .is_some()
-                {
-                    self.update_assistant(
-                        room.id(),
-                        |assistant| assistant.default_since_ms = None,
-                        "assistant_default_cleared",
-                    )
-                    .await?;
-                    changed = true;
-                }
-            }
-            self.owned
-                .durable_state_store
-                .record_assistant_default_cleared_at_ms(person, cleared_at)?
-        };
-        if changed || stored_cleared_at_ms != prev_cleared {
-            self.owned.runtime_projection_changes.record_change();
-        }
-        let assistant = match assistant_id {
-            Some(id) => {
-                let room = self.assistant_room(id)?;
-                Some(
-                    self.assistant_view(&room)
-                        .ok_or_else(|| refused("the assistant has no thread"))?,
-                )
-            }
-            None => None,
-        };
-        Ok(AssistantsResult::DefaultCleared {
-            assistant,
-            default_cleared_at_ms: stored_cleared_at_ms,
         })
     }
 

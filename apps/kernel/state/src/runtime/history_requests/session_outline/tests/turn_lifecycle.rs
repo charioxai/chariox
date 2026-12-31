@@ -3234,8 +3234,11 @@ async fn row_1727_usage_resume_turn_projects_as_small_system_line_not_user_promp
     assert_eq!(agents[0].turns.len(), 1);
     let turn = &agents[0].turns[0];
     assert!(turn.system_prompt);
-    assert_eq!(turn.user_prompt.entry.text, "");
-    assert_eq!(turn.user_prompt.total_chars, 0);
+    assert_eq!(turn.user_prompt.entry.text, "Usage is back, work goes on");
+    assert_eq!(
+        turn.user_prompt.total_chars,
+        "Usage is back, work goes on".chars().count()
+    );
     assert_eq!(
         turn.summary.as_ref().unwrap().entry.text,
         "Continuing after reset."

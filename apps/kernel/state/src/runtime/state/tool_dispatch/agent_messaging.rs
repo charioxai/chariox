@@ -138,11 +138,8 @@ impl KernelRuntimeState {
                 operation: "runtime_tool.promote_agent_message",
                 message: format!("invalid promote-agent-message arguments: {error}"),
             })?;
-        let message_id = args.message_id.clone();
         let result = self.promote_agent_message(session, sender, args).await;
-        self.project_agent_message_result(session.id(), sender.id(), result, || {
-            self.deadline_target_for_promote_message(&message_id)
-        })
+        self.project_agent_message_result(session.id(), sender.id(), result)
     }
 
     /// A room command's promotion: the tool's own path, on behalf of the provider run that ran it.
@@ -176,102 +173,8 @@ impl KernelRuntimeState {
         sender: &crate::agent::AgentInstance,
         arguments: serde_json::Value,
     ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
-        let target_kernel = arguments
-            .get("kernel")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        let target_room = arguments
-            .get("room")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        let target_agent = arguments
-            .get("agent")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
         let result = self.send_agent_message(session, sender, arguments).await;
-        self.project_agent_message_result(session.id(), sender.id(), result, || {
-            self.deadline_target_for_send_message(
-                session,
-                sender,
-                target_kernel.as_deref(),
-                target_room.as_deref(),
-                target_agent.as_deref(),
-            )
-        })
-    }
-
-    fn deadline_target_for_send_message(
-        &self,
-        session: &crate::session::RuntimeSession,
-        sender: &crate::agent::AgentInstance,
-        target_kernel: Option<&str>,
-        target_room: Option<&str>,
-        target_agent: Option<&str>,
-    ) -> (Option<String>, Option<u64>) {
-        let Some(agent_ref) = target_agent else {
-            return (None, None);
-        };
-        if target_kernel.is_some() {
-            let name = agent_ref.trim().trim_start_matches('@');
-            return ((!name.is_empty()).then(|| name.to_owned()), None);
-        }
-        let target = self
-            .resolve_message_target(session, sender, target_room, agent_ref)
-            .ok()
-            .or_else(|| {
-                let agents = self.session_agents(session.id());
-                resolve_session_agent(&agents, agent_ref).ok().cloned()
-            });
-        let Some(target) = target else {
-            return (None, None);
-        };
-        self.deadline_target_summary(&target)
-    }
-
-    fn deadline_target_for_promote_message(
-        &self,
-        message_id: &str,
-    ) -> (Option<String>, Option<u64>) {
-        if let Some(peer) = message_id.strip_prefix("peer:") {
-            let name = peer
-                .split(':')
-                .nth(2)
-                .map(|agent| agent.trim().trim_start_matches('@'))
-                .filter(|agent| !agent.is_empty())
-                .map(str::to_owned);
-            return (name, None);
-        }
-        let Some(sequence) = message_id.trim().parse::<u64>().ok() else {
-            return (None, None);
-        };
-        let Ok(Some((event, _))) = self.owned.durable_state_store.agent_inbox_event(sequence)
-        else {
-            return (None, None);
-        };
-        let Ok(target) = self.owned.agent_store.get_agent(&event.agent_id) else {
-            return (None, None);
-        };
-        self.deadline_target_summary(&target)
-    }
-
-    fn deadline_target_summary(
-        &self,
-        target: &crate::agent::AgentInstance,
-    ) -> (Option<String>, Option<u64>) {
-        let name = target
-            .alias()
-            .map(str::trim)
-            .filter(|alias| !alias.is_empty())
-            .unwrap_or_else(|| target.agent_ref())
-            .to_owned();
-        let deadline_ms = self
-            .owned
-            .durable_state_store
-            .agent_deadline(target.session_id(), target.id())
-            .ok()
-            .flatten()
-            .map(|deadline| deadline.deadline_ms);
-        (Some(name), deadline_ms)
+        self.project_agent_message_result(session.id(), sender.id(), result)
     }
 
     fn project_agent_message_result(
@@ -279,33 +182,21 @@ impl KernelRuntimeState {
         room: &str,
         sender: &str,
         result: Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError>,
-        resolve_deadline_target: impl FnOnce() -> (Option<String>, Option<u64>),
     ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
         match result {
             Err(error) if crate::error::is_agent_deadline_refusal(&error) => {
-                let mut agent_message = error.to_string();
+                let mut message = error.to_string();
                 // A sub-agent whose parent ended is told who hears it now.
                 if let Ok(sender) = self.owned.agent_store.get_agent(sender) {
                     if self.parent_limit_ended(&sender) {
-                        agent_message = format!("{agent_message} {}", self.receiver_line(&sender));
+                        message = format!("{message} {}", self.receiver_line(&sender));
                     }
                 }
-                let (target_name, deadline_ms) = resolve_deadline_target();
-                let person_notice = crate::error::agent_deadline_person_notice(
-                    target_name.as_deref(),
-                    deadline_ms,
-                    &error,
-                );
                 // The sender's turn continues with no deadline card of its own, so emit Error
-                // for Row 2950's error-only visibility rule with one short person sentence while
-                // keeping the exact agent instruction in the tool result.
-                let mut notice = crate::history::SessionHistoryEntry::notice(
-                    room,
-                    None,
-                    Some(sender),
-                    &person_notice,
-                )
-                .with_notice_kind(crate::history::RuntimeNoticeKind::Error);
+                // for Row 2950's error-only visibility rule to show the refusal in the sender pane.
+                let mut notice =
+                    crate::history::SessionHistoryEntry::notice(room, None, Some(sender), &message)
+                        .with_notice_kind(crate::history::RuntimeNoticeKind::Error);
                 notice.notice_reason =
                     Some(crate::history::SessionHistoryNoticeReason::AgentDeadlineReached);
                 self.owned.record_notice_entry(
@@ -318,7 +209,7 @@ impl KernelRuntimeState {
                     ok: false,
                     payload: serde_json::json!({
                         "code": crate::error::AGENT_DEADLINE_REACHED,
-                        "error": agent_message,
+                        "error": message,
                     }),
                 })
             }
@@ -339,9 +230,6 @@ impl KernelRuntimeState {
             operation: "runtime_tool.send_agent_message",
             message: format!("invalid send-agent-message arguments: {error}"),
         })?;
-        if let Err(error) = crate::runtime::agent_actor::prompt_attachment_materialization::validate_inline_prompt_attachments(&args.attachments) {
-            return Ok(agent_message_failure(error));
-        }
         if self.owned.config_projection.snapshot().room_agent_tools {
             return self.send_durable_agent_message(session, sender, args).await;
         }
@@ -672,12 +560,6 @@ impl KernelRuntimeState {
             crate::prompt_assembly::bundled_agent_message_context_template(),
             &[("SOURCE_IDENTITY", &source_identity.to_string())],
         );
-        let materialized_attachments =
-            crate::runtime::agent_actor::prompt_attachment_materialization::materialize_inline_prompt_attachments(
-                session.id(),
-                target.id(),
-                attachments.to_vec(),
-            )?;
         let mut prompt = crate::session::PromptQueueItem::new(
             prompt_id.clone(),
             source_attachment_id,
@@ -686,7 +568,7 @@ impl KernelRuntimeState {
             crate::session::PromptStatus::Queued,
         )
         .with_hidden_system_context(hidden_context)
-        .with_attachments(materialized_attachments);
+        .with_attachments(attachments.to_vec());
         if let Some((operation_id, fingerprint)) = durable_identity.as_ref() {
             prompt = prompt.with_durable_operation(operation_id, fingerprint);
         }

@@ -66,9 +66,6 @@ pub const PERSON_ONLY_UI_ACTION_PREFIXES: &[&str] = &[
 ];
 
 pub fn is_person_only_ui_action(name: &str) -> bool {
-    if name == "prompt.hide" {
-        return false;
-    }
     PERSON_ONLY_UI_ACTION_PREFIXES
         .iter()
         .any(|prefix| name.starts_with(prefix))

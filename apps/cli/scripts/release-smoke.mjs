@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 // Smoke-tests a compiled `chariox` release executable with neither Node nor Bun
 // on its PATH, the way a release installation runs it:
 //
@@ -56,9 +54,9 @@ async function smokeAccessNoWait() {
       ["access", "request", "--until-exit", "--no-wait", "--socket", socketPath],
       { encoding: "utf8", env, timeout: 15_000 }).catch(error => error)
     assert.equal(result.code, 6, result.stderr)
-    assert.deepEqual(JSON.parse(result.stdout), { status: "pending",
+    assert.deepEqual(JSON.parse(result.stdout), { status: "pending", holder_pid: 4242,
       message: "Waiting for the owner.",
-      note: "Access is bound to your running agent session (if your agent exits, the request is withdrawn). Run chariox access status to check the decision." })
+      note: "Keep holder PID 4242 running while waiting for approval (if it exits, the request is withdrawn). Run chariox access status to check the decision." })
     // The kernel owns the pending request and picks the holder: no pid, no waiter process.
     assert.deepEqual(received.request, { RequestKernelAccess: { term: "until_holder_exits", no_wait: true } })
   } finally {

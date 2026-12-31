@@ -19,12 +19,12 @@ export const freeformMarkdownStyles = `
 .freeform-markdown h4,
 .freeform-markdown h5,
 .freeform-markdown h6 {margin-bottom: 0;color: var(--text);font-weight: 700;line-height: 1.25;}
-.freeform-markdown h1 { font-size: var(--prose-h1); }
-.freeform-markdown h2 { font-size: var(--prose-h2); }
-.freeform-markdown h3 { font-size: var(--prose-h3); }
+.freeform-markdown h1 { font-size: 1.32em; }
+.freeform-markdown h2 { font-size: 1.18em; }
+.freeform-markdown h3 { font-size: 1.06em; }
 .freeform-markdown h4,
 .freeform-markdown h5,
-.freeform-markdown h6 { font-size: inherit; color: color-mix(in srgb, var(--text) 82%, var(--muted)); }
+.freeform-markdown h6 { font-size: 1em; color: color-mix(in srgb, var(--text) 82%, var(--muted)); }
 .freeform-markdown > :is(h1, h2, h3, h4, h5, h6) + :where(blockquote, details, div, figure, h1, h2, h3, h4, h5, h6, hr, ol, p, pre, table, ul) {margin-top: 0.35em;}
 .freeform-markdown ul {margin: 0;padding-left: 1.5em;}
 .freeform-markdown ol {margin: 0;padding-left: 2.75em;}
@@ -34,7 +34,7 @@ export const freeformMarkdownStyles = `
 .freeform-markdown li::marker {color: var(--muted);}
 .freeform-markdown .freeform-md-task-list {padding-left: 0.2em;list-style: none;}
 .freeform-markdown .freeform-md-task-item {list-style: none;}
-.freeform-md-task {display: inline-block;position: relative;width: 0.95em;height: 0.95em;margin-right: 0.5em;border: var(--px) solid color-mix(in srgb, var(--muted) 72%, transparent);border-radius: var(--size-3);vertical-align: -0.14em;}
+.freeform-md-task {display: inline-block;position: relative;width: 0.95em;height: 0.95em;margin-right: 0.5em;border: var(--px) solid color-mix(in srgb, var(--muted) 72%, transparent);border-radius: calc(var(--px)*3);vertical-align: -0.14em;}
 .freeform-md-task[data-checked="true"] {border-color: var(--accent);background: var(--accent);}
 .freeform-md-task[data-checked="true"]::after {content: "";position: absolute;left: 30%;top: 8%;width: 28%;height: 56%;border: solid var(--on-accent);border-width: 0 var(--density-pad-block) var(--density-pad-block) 0;transform: rotate(45deg);}
 .freeform-markdown blockquote {margin-left: 0;margin-right: 0;border-left: calc(var(--px)*3) solid var(--line);padding-left: 0.75em;color: var(--muted);}
@@ -47,18 +47,18 @@ export const freeformMarkdownStyles = `
 .freeform-markdown del,
 .freeform-markdown s {color: var(--muted);}
 .freeform-md-image {display: inline-flex;flex-direction: column;align-items: flex-start;gap: var(--ap-gap-small);max-width: 100%;vertical-align: top;}
-.freeform-md-img {display: block;width: auto;height: auto;max-width: min(100%, calc(var(--px)*520));max-height: calc(var(--px)*360);object-fit: contain;border: var(--rule);border-radius: var(--size-3);background: color-mix(in srgb, var(--surface-selected) 60%, transparent);cursor: var(--cursor-zoom-in);}
-.freeform-md-image[data-md-image-expanded="true"] .freeform-md-img {max-width: 100%;max-height: none;cursor: var(--cursor-pointer);}
-.freeform-md-image-card {display: inline-flex;flex-wrap: wrap;align-items: baseline;gap: var(--density-pad-block) var(--ap-kind);max-width: 100%;border: var(--px) dashed var(--line);border-radius: var(--size-3);padding: var(--ap-gap-small) var(--density-gap);color: var(--muted);}
+.freeform-md-img {display: block;width: auto;height: auto;max-width: min(100%, calc(var(--px)*520));max-height: calc(var(--px)*360);object-fit: contain;border: var(--rule);border-radius: calc(var(--px)*3);background: color-mix(in srgb, var(--surface-selected) 60%, transparent);cursor: zoom-in;}
+.freeform-md-image[data-md-image-expanded="true"] .freeform-md-img {max-width: 100%;max-height: none;cursor: zoom-out;}
+.freeform-md-image-card {display: inline-flex;flex-wrap: wrap;align-items: baseline;gap: var(--density-pad-block) var(--ap-kind);max-width: 100%;border: var(--px) dashed var(--line);border-radius: calc(var(--px)*3);padding: var(--ap-gap-small) var(--density-gap);color: var(--muted);}
 .freeform-md-image[data-md-image-state="loaded"] .freeform-md-image-card {border: 0;padding: 0;font-size: var(--ui-text-small);}
 .freeform-md-image-alt {color: var(--text);}
 .freeform-md-image-alt::before {content: "image ";color: var(--muted);}
 .freeform-md-image-meta,
 .freeform-md-image-status {color: var(--muted);overflow-wrap: anywhere;}
 .freeform-md-image-actions {display: inline-flex;gap: var(--density-gap);}
-.freeform-md-image-load {border: var(--px) solid var(--line);border-radius: var(--size-3);padding: 0 var(--density-radius);color: var(--text);background: transparent;font: inherit;cursor: var(--cursor-pointer);}
+.freeform-md-image-load {border: var(--px) solid var(--line);border-radius: calc(var(--px)*3);padding: 0 var(--density-radius);color: var(--text);background: transparent;font: inherit;cursor: pointer;}
 .freeform-md-image-load:hover {border-color: var(--accent);}
-.freeform-md-copy {border: 0;border-radius: var(--size-3);padding: 0 var(--ap-gap-small);color: var(--muted);background: transparent;font: inherit;font-size: var(--ui-text-small);line-height: 1.5;text-transform: lowercase;cursor: var(--cursor-pointer);opacity: 0;transition: opacity var(--desk-slide-duration), color var(--desk-slide-duration);}
+.freeform-md-copy {border: 0;border-radius: calc(var(--px)*3);padding: 0 var(--ap-gap-small);color: var(--muted);background: transparent;font: inherit;font-size: var(--ui-text-small);line-height: 1.5;text-transform: lowercase;cursor: pointer;opacity: 0;transition: opacity var(--desk-slide-duration), color var(--desk-slide-duration);}
 .freeform-terminal-code:hover .freeform-md-copy,
 .freeform-md-table:hover .freeform-md-copy,
 .freeform-md-copy:focus-visible {opacity: 1;}
@@ -66,7 +66,7 @@ export const freeformMarkdownStyles = `
 .freeform-terminal-code figcaption {display: flex;justify-content: flex-end;align-items: center;gap: var(--density-radius);}
 .freeform-md-table {width: max-content;max-width: 100%;min-width: 0;}
 .freeform-md-table-bar {display: flex;justify-content: flex-end;}
-.freeform-md-table-scroll {max-width: 100%;overflow-x: auto;border: var(--px) solid var(--line);border-radius: var(--size-3);scrollbar-width: thin;}
+.freeform-md-table-scroll {max-width: 100%;overflow-x: auto;border: var(--px) solid var(--line);border-radius: calc(var(--px)*3);scrollbar-width: thin;}
 .freeform-md-table table {border-collapse: collapse;font-variant-numeric: tabular-nums;}
 .freeform-md-table th,
 .freeform-md-table td {border: var(--rule);padding: calc(var(--px)*3) var(--ap-chrome-small);text-align: left;vertical-align: top;white-space: nowrap;}
@@ -79,7 +79,7 @@ export const freeformMarkdownStyles = `
 .freeform-md-math[data-math-state="pending"],
 .freeform-md-math[data-math-state="error"] {color: var(--muted);font-family: var(--ui-font);}
 .freeform-md-math-display {display: block;max-width: 100%;overflow-x: auto;overflow-y: hidden;scrollbar-width: thin;}
-.freeform-md-math .katex {font-size: var(--prose-math);}
+.freeform-md-math .katex {font-size: 1.1em;}
 .freeform-md-math-display .katex-display {margin: 0.25em 0;text-align: left;}
 .freeform-md-math-display .katex-display > .katex {text-align: left;}
 .freeform-diff {display: flex;flex-direction: column;min-width: 0;max-width: 100%;white-space: normal;}
@@ -95,7 +95,7 @@ export const freeformMarkdownStyles = `
 .freeform-diff-lines {display: grid;grid-template-columns: max-content max-content max-content;min-width: 0;max-width: 100%;overflow-x: auto;padding: var(--density-pad-block) 0 var(--ap-gap-small);scrollbar-width: thin;line-height: 1.35;}
 .freeform-diff-row {display: contents;}
 .freeform-diff-overflow {color: var(--muted);}
-.freeform-diff-overflow > summary {cursor: var(--cursor-pointer);}
+.freeform-diff-overflow > summary {cursor: pointer;}
 .freeform-diff-overflow > pre {max-width: 100%;overflow-x: auto;color: var(--text);scrollbar-width: thin;}
 .freeform-diff-row > span {padding: 0 var(--ap-gap-small);white-space: pre;}
 .freeform-diff-ln {color: var(--muted);text-align: right;user-select: none;}

@@ -811,34 +811,31 @@ impl ProviderOutputFanout {
                 });
             }
             Ok(None) => {}
-            Err(error) => {
-                crate::logging::warn_with_fields(
-                    "daemon.history",
-                    "failed to keep a background tool row in its turn",
-                    serde_json::json!({
-                        "session_id": session_id,
-                        "merge_key": entry.merge_key,
-                        "error": error.to_string(),
-                    }),
-                );
-            }
+            Err(error) => crate::logging::warn_with_fields(
+                "daemon.history",
+                "failed to keep a background tool row in its turn",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "merge_key": entry.merge_key,
+                    "error": error.to_string(),
+                }),
+            ),
         }
         match self
             .operational_history_store
             .append_transcript(&entry, context)
         {
             Ok(event) => {
-                let stored_sequence = (event.sequence > 0).then_some(event.sequence);
                 if is_unread_output_history_entry(&entry) {
                     if let Some(agent_id) = entry.agent_id.as_deref() {
-                        let _ = self.session_store.note_agent_output(
+                        let _ = self.session_store.note_agent_output_sequence(
                             session_id,
                             agent_id,
-                            stored_sequence,
+                            event.sequence,
                         );
                     }
                 }
-                if self.archive_enabled && stored_sequence.is_some() {
+                if self.archive_enabled {
                     if let Err(error) = self
                         .operational_history_store
                         .enqueue_archive_events(std::slice::from_ref(&event))
@@ -853,7 +850,7 @@ impl ProviderOutputFanout {
                         );
                     }
                 }
-                stored_sequence.map_or(StoredHistoryRow::NotStored, StoredHistoryRow::Appended)
+                StoredHistoryRow::Appended(event.sequence)
             }
             Err(error) => {
                 crate::logging::warn_with_fields(

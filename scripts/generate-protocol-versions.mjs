@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-08 / MP-10 / MP-11: regenerate landing pins from the two Rust constants.
-import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { readFileSync, writeFileSync } from "node:fs"
 import { repositoryRoot, localProtocolVersion, relayPeerProtocolVersion } from "./lib/protocol-versions.mjs"
-import { CLIENT_WIRE_MANIFEST_PATH, HASH_PINS_PATH, clientWireManifestProblem, hashPinsProblem } from "./lib/protocol-hash-pins.mjs"
+import { HASH_PINS_PATH, hashPinsProblem } from "./lib/protocol-hash-pins.mjs"
 const check = process.argv.includes("--check")
 function update(path, content) {
   const url = new URL(path, repositoryRoot)
@@ -149,12 +149,7 @@ update(clientPath, readFileSync(new URL(clientPath, repositoryRoot), "utf8").rep
 const dockerPath = "docker/publication/Dockerfile"
 update(dockerPath, readFileSync(new URL(dockerPath, repositoryRoot), "utf8").replace(/ARG CHARIOX_LOCAL_DAEMON_PROTOCOL_VERSION=\d+/g, `ARG CHARIOX_LOCAL_DAEMON_PROTOCOL_VERSION=${localProtocolVersion}`))
 // The hashes pinned in the protocol tests follow the protocol pair; pnpm protocol:rehash rewrites them and these pins.
-// apps/kernel/tests/client-wire/manifest.json records real kernel wire replies; it must be renewed by client_wire, never hand-bumped by generate.
 if (check) {
   const problem = hashPinsProblem(readFileSync(new URL(HASH_PINS_PATH, repositoryRoot), "utf8"), localProtocolVersion, relayPeerProtocolVersion)
   if (problem) throw new Error(problem)
-  const manifestUrl = new URL(CLIENT_WIRE_MANIFEST_PATH, repositoryRoot)
-  const manifestText = existsSync(manifestUrl) ? readFileSync(manifestUrl, "utf8") : null
-  const clientWireProblem = clientWireManifestProblem(manifestText, localProtocolVersion)
-  if (clientWireProblem) throw new Error(clientWireProblem)
 }

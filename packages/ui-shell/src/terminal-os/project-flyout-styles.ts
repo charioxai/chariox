@@ -3,7 +3,7 @@
 // Room-tile flyouts copied from the frozen prototype styles.css:1179-1406.
 // The prototype mounts detached flyouts outside .shell, so its uniform text reset does not apply.
 export const projectFlyoutStyles = `
-.terminal-os .sidebar-session-flyout {position: fixed; top: 0; left: 0; z-index: var(--z-menu); width: 0; height: 0; pointer-events: none; font-synthesis: none;}
+.terminal-os .sidebar-session-flyout {position: fixed; top: 0; left: 0; z-index: calc(var(--z-toast) * 2 + 30); width: 0; height: 0; pointer-events: none; font-synthesis: none;}
 .terminal-os .sidebar-session-flyout :is(.session-detail-row > strong, .agent-option-row strong, .session-branch-mark) {font-weight: 600 !important;}
 .terminal-os .sidebar-session-flyout .session-branch-entry > strong {font-weight: 700 !important;}
 .terminal-os .sidebar-session-flyout .session-flyout-node > strong { font-weight: 500 !important;}

@@ -8,7 +8,6 @@ import { ActionControl } from "./action-control.js"
 import { accessModeIcon, hasNamedProvider, settingLabels, settingValue, applicablePromptFields, type AgentMenuField, type AgentSettings, type ReportedSettings, type SettingField } from "./agent-settings.js"
 import { Icon } from "./icon.js"
 import { ProviderIcon } from "./provider-icon.js"
-import "./press-styles.js"
 
 const profileFields = ["provider", "account", "model", "effort", "mode", "permissions"] as const
 const readOnlySettingFields = ["provider", "model", "effort", "mode", "permissions"] as const

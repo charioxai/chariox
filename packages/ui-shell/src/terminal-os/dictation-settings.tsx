@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Voice is a single Settings section holding both Dictation and Speech output.
 // Its controls reuse the window's existing ChoiceRow and the Work editor's key field.
-import { memo, useCallback, useEffect, useId, useRef, useState, type FormEvent, type RefObject } from "react"
+import { memo, useEffect, useId, useRef, useState, type FormEvent, type RefObject } from "react"
 import { OwnerVoiceSettings, VoiceCallsSettings } from "./lazy-surfaces.js"
 import {
+  DictationServiceError,
   type ClientStorage,
   type DictationProvider,
   type DictationRecorder,
@@ -16,7 +17,6 @@ import {
   type OutlineKernel,
   type ProviderAccountsRegistry,
 } from "@chariox/terminal-domain"
-import { DictationServiceError } from "@chariox/terminal-domain/dictation"
 import {
   notifyVoiceBargeInChanged,
   readVoiceBargeInEnabled,
@@ -30,7 +30,7 @@ import {
 import { ActionControl } from "./action-control.js"
 import { BetterDictationModel } from "./better-dictation-model.js"
 import { useSelectedMachine } from "./selected-machine.js"
-import { ChoiceRow, useSlowSetting } from "./choice-row.js"
+import { ChoiceRow } from "./choice-row.js"
 import { TalkVoiceRow } from "./live-voice-row.js"
 import { Icon } from "./icon.js"
 import { SecretKeyInput } from "./secret-key-input.js"
@@ -40,7 +40,6 @@ import { useSpeechStatus } from "./data/use-speech-status.js"
 import { useKernelVaultUnlock } from "./use-kernel-vault-unlock.js"
 import { useActionFailureNotice } from "./data/data-context.js"
 import { formatRollbackReason, useOptimisticAction } from "./data/use-action.js"
-import "./press-styles.js"
 
 const dictationLabel = (status: DictationStatus | null): string => {
   if (!status?.configured) return "Not set up"
@@ -142,15 +141,11 @@ export const DictationSettings = memo(function DictationSettings({ dictation, vo
   // The machine is the one the top bar picked: no picker here.
   const selected = useSelectedMachine().kernel
   const kernel = selected ? kernels.find(entry => entry.id === selected.id) : undefined
-  const [settledVoiceKernel, setSettledVoiceKernel] = useState<KernelId | null>(null)
-  const onVoiceSettled = useCallback((id: KernelId) => { setSettledVoiceKernel(id) }, [])
-  const bargeInPending = Boolean(kernel && voice) && settledVoiceKernel !== kernel?.id
-  const bargeInSlow = useSlowSetting(bargeInPending)
   return <div ref={root} className="settings-window" data-dictation-settings>
     <h3 className="settings-window-section">Voice</h3>
     {kernel ? <>
       <KernelSettings key={`dictation:${kernel.id}`} root={root} dictation={dictation} vaults={vaults} kernel={kernel} focus={focus} />
-      {voice ? <KernelVoiceSettings key={`voice:${kernel.id}`} voice={voice} microphone={microphone} vaults={vaults} kernel={kernel} onSettled={onVoiceSettled} /> : null}
+      {voice ? <KernelVoiceSettings key={`voice:${kernel.id}`} voice={voice} microphone={microphone} vaults={vaults} kernel={kernel} /> : null}
       {callNavigator ? <TalkVoiceRow key={`talk-voice:${kernel.id}`} navigator={callNavigator} kernelId={kernel.id} machineName={kernel.name} openVault={openVault ? () => openVault(kernel) : undefined} /> : null}
       {voiceNavigator ? <VoiceCallsSettings key={kernel.id} voiceNavigator={voiceNavigator} kernel={kernel} /> : null}
     </> : null}
@@ -159,10 +154,7 @@ export const DictationSettings = memo(function DictationSettings({ dictation, vo
       <div className="notification-exit-switch device-switch-row">
         <label>
           <span className="settings-kernel-name">Interrupt while speaking</span>
-          {bargeInPending ? <>
-            {bargeInSlow ? <small className="nav-row-count" data-setting-loading-text="voice-barge-in">Loading…</small> : null}
-            <span className="device-switch" data-setting-pending="voice-barge-in" aria-hidden="true" style={{ visibility: "hidden" }} />
-          </> : <input type="checkbox" className="device-switch" role="switch" data-voice-barge-in
+          <input type="checkbox" className="device-switch" role="switch" data-voice-barge-in
             checked={bargeIn === "enabled"}
             onChange={event => {
               const next = event.currentTarget.checked ? "enabled" : "disabled"
@@ -170,7 +162,7 @@ export const DictationSettings = memo(function DictationSettings({ dictation, vo
               const saved = storage.write(voiceBargeInKey(principal), next)
               if (!saved.saved) reportUiError("voice.barge-in", saved.reason)
               notifyVoiceBargeInChanged(principal, next)
-            }} />}
+            }} />
         </label>
       </div>
       <p className="settings-accounts-note">Start talking to stop the reply.</p>
@@ -182,7 +174,7 @@ export { DictationSettings as VoiceSettings }
 
 const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, kernel, focus }: { readonly root: RefObject<HTMLDivElement | null>; readonly dictation: KernelDictation; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel; readonly focus: boolean }) {
   const kernelId = kernel.id
-  const { status, unreadable, unsupported, stale, setStatus, captureEpoch, pause, refresh } = useSpeechStatus(dictation, kernelId, "dictation.status")
+  const { status, unreadable, setStatus, pause, refresh } = useSpeechStatus(dictation, kernelId, "dictation.status")
   const [predictedService, setPredictedService] = useState<{ readonly configured: boolean; readonly service: DictationProvider | null } | null>(null)
   const [predictedLanguages, setPredictedLanguages] = useState<{ readonly languages: readonly string[]; readonly autoDetect: boolean; readonly languagesChosen: boolean } | null>(null)
   const [busy, setBusy] = useState(false)
@@ -195,7 +187,7 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
   useEffect(() => { if (focus && status) select.current?.focus() }, [focus, status !== null])
   const statusRef = useRef(status)
   statusRef.current = status
-  const chooseService = useOptimisticAction<[DictationProvider | null], { readonly confirmed: DictationStatus; readonly epoch: number }>("dictation.setup", {
+  const chooseService = useOptimisticAction<[DictationProvider | null], DictationStatus>("dictation.setup", {
     apply: next => {
       pause()
       setPredictedService({ configured: next !== null, service: next })
@@ -203,13 +195,10 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
         if (alive.current) { setPredictedService(null); refresh() }
       }
     },
-    send: async next => {
-      const epoch = captureEpoch()
-      return { confirmed: await dictation.setService(kernelId, next), epoch }
-    },
-    onConfirmed: ({ confirmed, epoch }) => {
-      setStatus(confirmed, epoch)
+    send: next => dictation.setService(kernelId, next),
+    onConfirmed: confirmed => {
       if (!alive.current) return
+      setStatus(confirmed)
       setReplace(false)
       setPredictedService(null)
       refresh()
@@ -217,7 +206,7 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
     failureMessage: "Couldn’t change dictation provider",
     failureDetails: () => ({ machineName: kernel.name, revertedTo: dictationLabel(statusRef.current) }),
   })
-  const chooseLanguages = useOptimisticAction<[{ readonly languages: readonly string[]; readonly autoDetect: boolean }], { readonly confirmed: DictationStatus; readonly epoch: number }>("dictation.languages", {
+  const chooseLanguages = useOptimisticAction<[{ readonly languages: readonly string[]; readonly autoDetect: boolean }], DictationStatus>("dictation.languages", {
     apply: next => {
       pause()
       setPredictedLanguages({ languages: next.languages, autoDetect: next.autoDetect, languagesChosen: true })
@@ -225,13 +214,10 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
         if (alive.current) { setPredictedLanguages(null); refresh() }
       }
     },
-    send: async next => {
-      const epoch = captureEpoch()
-      return { confirmed: await dictation.setLanguages(kernelId, next.languages, next.autoDetect), epoch }
-    },
-    onConfirmed: ({ confirmed, epoch }) => {
-      setStatus(confirmed, epoch)
+    send: next => dictation.setLanguages(kernelId, next.languages, next.autoDetect),
+    onConfirmed: confirmed => {
       if (!alive.current) return
+      setStatus(confirmed)
       setPredictedLanguages(null)
       refresh()
     },
@@ -245,14 +231,9 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
   /** Resolves with true when it failed with `asks`: that is a question to the person and not a failure. */
   const perform = async (work: () => Promise<DictationStatus>, failureMessage: string, asks?: DictationServiceFailure): Promise<boolean> => {
     if (busy) return false
-    const epoch = captureEpoch()
     pause()
     setBusy(true)
-    try {
-      const next = await work()
-      setStatus(next, epoch)
-      if (alive.current) setReplace(false)
-    }
+    try { const next = await work(); if (alive.current) { setStatus(next); setReplace(false) } }
     catch (error) {
       if (asks && error instanceof DictationServiceError && error.failure === asks) return true
       reportUiError("dictation.setup", error)
@@ -283,18 +264,8 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
     const vaultKey = status?.vaultKey
     if (value.trim() && vaultKey) void perform(() => dictation.saveKey(kernelId, vaultKey, value), "Couldn’t save dictation key")
   }
-  const pending = !status && !unreadable
-  const slow = useSlowSetting(pending)
-  if (!status && unsupported) return null
-  if (!status && unreadable) {
-    return (
-      <div className="status-row settings-kernel settings-kernel-management-row" role="alert" data-dictation-load-error>
-        <span className="settings-kernel-name">Dictation</span>
-        <small className="nav-row-count">Could not load dictation settings.</small>
-        <button type="button" className="button-secondary settings-app-action" data-action="retry-dictation" onClick={refresh}>Try again</button>
-      </div>
-    )
-  }
+  // A kernel that cannot answer has no setup to wait for or choose.
+  if (!status && unreadable) return null
   const activeStatus = status
     ? {
       ...status,
@@ -315,11 +286,11 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
     if (next.length > 0) void chooseLanguages.run({ languages: next, autoDetect: false })
   }
   return <>
-    <ChoiceRow action="dictation.configure" label="Dictation" value={activeStatus ? (service ?? "") : "__loading__"} placeholder={slow ? "Loading…" : ""} pending={pending} buttonRef={select} disabled={busy} options={[
-      { value: "", label: "Not set up" }, { value: "local", label: "On this machine" }, { value: "openai", label: "OpenAI" }, { value: "elevenlabs", label: "ElevenLabs" },
+    <ChoiceRow action="dictation.configure" label="Dictation" value={service ?? ""} buttonRef={select} disabled={!status || busy} options={[
+      { value: "", label: status ? "Not set up" : "Checking dictation…" }, { value: "local", label: "On this machine" }, { value: "openai", label: "OpenAI" }, { value: "elevenlabs", label: "ElevenLabs" },
     ]} change={value => { void chooseService.run(value ? value as DictationProvider : null) }} />
-    {activeStatus?.configured ? <ChoiceRow label="Dictation languages" value={languageValue} note={!activeStatus.languagesChosen && !activeStatus.autoDetect ? "device default" : undefined} disabled={busy} options={languageOptions} change={selectLanguages} /> : null}
-    {stale ? <p className="settings-accounts-note" role="status" data-dictation-stale="true">Offline — showing last known dictation settings.</p> : null}
+    {activeStatus?.configured ? <ChoiceRow label="Dictation languages" value={languageValue} note={!activeStatus.languagesChosen && !activeStatus.autoDetect ? "device default" : undefined} disabled={!status || busy} options={languageOptions} change={selectLanguages} /> : null}
+    {!status ? <div className="status-row" role="status">Checking dictation…</div> : null}
     {activeStatus?.configured && activeStatus.service === "local" ? <>
       {activeStatus.model.state === "ready" ? <div className="status-row" role="status"><Icon name="mic" /><span>Speech model downloaded ({formatSize(activeStatus.modelSizeBytes)})</span></div>
         : activeStatus.model.state === "downloading" ? <div className="status-row" role="status"><Icon name="mic" /><span>Downloading ({formatSize(activeStatus.modelSizeBytes)}) — {Math.min(100, Math.floor(activeStatus.model.receivedBytes * 100 / Math.max(1, activeStatus.model.totalBytes)))}%</span></div>
@@ -339,10 +310,9 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
   </>
 })
 
-const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, microphone, vaults, kernel, onSettled }: { readonly voice: KernelVoice; readonly microphone: DictationRecorder | undefined; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel; readonly onSettled?: (id: KernelId) => void }) {
+const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, microphone, vaults, kernel }: { readonly voice: KernelVoice; readonly microphone: DictationRecorder | undefined; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel }) {
   const kernelId = kernel.id
-  const { status, unreadable, unsupported, stale, setStatus, captureEpoch, pause, refresh } = useSpeechStatus(voice, kernelId, "voice.status")
-  useEffect(() => { if (status !== null || unreadable) onSettled?.(kernelId) }, [kernelId, onSettled, status !== null, unreadable])
+  const { status, unreadable, setStatus, pause, refresh } = useSpeechStatus(voice, kernelId, "voice.status")
   const [predictedService, setPredictedService] = useState<{ readonly configured: boolean; readonly service: VoiceProvider | null } | null>(null)
   const [busy, setBusy] = useState(false)
   const [replace, setReplace] = useState(false)
@@ -352,7 +322,7 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, microphon
   useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
   const statusRef = useRef(status)
   statusRef.current = status
-  const chooseService = useOptimisticAction<[VoiceProvider | null], { readonly confirmed: VoiceStatus; readonly epoch: number }>("voice.setup", {
+  const chooseService = useOptimisticAction<[VoiceProvider | null], VoiceStatus>("voice.setup", {
     apply: next => {
       pause()
       setPredictedService({ configured: next !== null, service: next })
@@ -360,13 +330,10 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, microphon
         if (alive.current) { setPredictedService(null); refresh() }
       }
     },
-    send: async next => {
-      const epoch = captureEpoch()
-      return { confirmed: await voice.setService(kernelId, next), epoch }
-    },
-    onConfirmed: ({ confirmed, epoch }) => {
-      setStatus(confirmed, epoch)
+    send: next => voice.setService(kernelId, next),
+    onConfirmed: confirmed => {
       if (!alive.current) return
+      setStatus(confirmed)
       setReplace(false)
       setPredictedService(null)
       refresh()
@@ -378,14 +345,9 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, microphon
   const voiceKeyId = useId()
   const perform = async (work: () => Promise<VoiceStatus>, failureMessage: string) => {
     if (busy) return
-    const epoch = captureEpoch()
     pause()
     setBusy(true)
-    try {
-      const next = await work()
-      setStatus(next, epoch)
-      if (alive.current) setReplace(false)
-    }
+    try { const next = await work(); if (alive.current) { setStatus(next); setReplace(false) } }
     catch (error) { reportUiError("voice.setup", error); notifyFailure?.(formatRollbackReason(failureMessage, error, { machineName: kernel.name })) }
     finally { if (alive.current) { setBusy(false); refresh() } }
   }
@@ -399,32 +361,21 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, microphon
     if (value.trim() && vaultKey) void perform(() => voice.saveKey(kernelId, vaultKey, value), "Couldn’t save speech output key")
   }
 
-  const pending = !status && !unreadable
-  const slow = useSlowSetting(pending)
-  if (!status && unsupported) return null
-  if (!status && unreadable) {
-    return <>
-      <hr className="settings-window-rule" data-voice-settings />
-      <div className="status-row settings-kernel settings-kernel-management-row" role="alert" data-voice-load-error>
-        <span className="settings-kernel-name">Speech output</span>
-        <small className="nav-row-count">Could not load speech output settings.</small>
-        <button type="button" className="button-secondary settings-app-action" data-action="retry-voice" onClick={refresh}>Try again</button>
-      </div>
-    </>
-  }
+  // A kernel without P1 Speak hides Speech output quietly, matching Dictation Settings.
+  if (!status && unreadable) return null
   const activeStatus = status && predictedService ? { ...status, configured: predictedService.configured, service: predictedService.service } : status
   const service = activeStatus?.configured ? activeStatus.service : ""
   const localSupported = activeStatus?.localSupported !== false
   const speechOptions = [
-    { value: "", label: "Not set up" },
+    { value: "", label: status ? "Not set up" : "Checking speech output…" },
     ...(localSupported || service === "local" ? [{ value: "local", label: "On this machine (Piper)" }] : []),
     { value: "openai", label: "OpenAI" },
     { value: "elevenlabs", label: "ElevenLabs" },
   ]
   return <>
     <hr className="settings-window-rule" data-voice-settings />
-    <ChoiceRow label="Speech output" value={activeStatus ? (service ?? "") : "__loading__"} placeholder={slow ? "Loading…" : ""} pending={pending} disabled={busy} options={speechOptions} change={value => { void chooseService.run(value ? value as VoiceProvider : null) }} />
-    {stale ? <p className="settings-accounts-note" role="status" data-voice-stale="true">Offline — showing last known speech output settings.</p> : null}
+    <ChoiceRow label="Speech output" value={service ?? ""} disabled={!status} options={speechOptions} change={value => { void chooseService.run(value ? value as VoiceProvider : null) }} />
+    {!status ? <div className="status-row" role="status">Checking speech output…</div> : null}
     {activeStatus?.configured && activeStatus.service === "local" && !localSupported ? <div className="status-row" role="status">Local Piper voice is not supported on this platform.</div> : null}
     {activeStatus?.configured && activeStatus.service === "local" && localSupported ? <>
       {activeStatus.model.state === "ready" ? <div className="status-row" role="status"><Icon name="mic" /><span>Local voice downloaded ({formatSize(activeStatus.modelSizeBytes)})</span></div>

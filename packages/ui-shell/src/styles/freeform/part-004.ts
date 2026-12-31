@@ -16,7 +16,7 @@ h2,
 h3,
 p {margin-top: 0;}
 .eyebrow {margin: 0 0 calc(var(--px)*14);color: var(--accent);font-family: var(--ui-font);font-size: var(--ui-text-small);font-weight: 700;letter-spacing: 0;text-transform: uppercase;}
-h2 {margin-bottom: var(--size-18);font-family: var(--ui-font);font-size: var(--display-xl);font-weight: 520;line-height: 0.96;letter-spacing: 0;overflow-wrap: anywhere;}
+h2 {margin-bottom: calc(var(--px)*18);font-family: var(--ui-font);font-size: calc(var(--px)*64);font-weight: 520;line-height: 0.96;letter-spacing: 0;overflow-wrap: anywhere;}
 h3 {margin-bottom: var(--density-gap);font-family: var(--ui-font);font-size: var(--ui-text);letter-spacing: 0;}
 p {color: var(--muted);line-height: 1.55;}
 .button {display: inline-flex;min-height: calc(var(--px)*42);align-items: center;justify-content: center;border: var(--rule);border-radius: var(--agent-pane-radius);padding: 0 calc(var(--px)*16);cursor: var(--cursor-pointer);color: var(--text);background: transparent;font-family: var(--ui-font);font-size: var(--ui-text);font-weight: 700;transition: transform var(--desk-slide-duration), border-color var(--desk-slide-duration), background var(--desk-slide-duration);}

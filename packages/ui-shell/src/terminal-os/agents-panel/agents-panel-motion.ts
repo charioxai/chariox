@@ -6,9 +6,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, type RefObject } from 
 
 export const STATUS_FLIP_MS = 220
 export const STATUS_FLIP_EASING = "cubic-bezier(0.2, 0, 0, 1)"
-
-/** A status group of the list and the agents it holds, shown or not (folded, or past the phone's first rows). */
-export type StatusGroup = readonly [section: string, agents: readonly string[]]
+/** How far from the side a row that changed group settles into its new place (Row 2993): inside the row's side padding. */
+export const STATUS_SETTLE_PX = 8
 
 interface ItemRect {
   readonly kind: "header" | "row" | "match"
@@ -21,8 +20,6 @@ interface ItemRect {
 interface Snapshot {
   readonly resetKey: string
   readonly positions: Map<string, ItemRect>
-  /** Every agent the list held, shown or not: only an agent outside it is new. */
-  readonly listed: ReadonlySet<string>
 }
 
 interface MeasuredEntry extends ItemRect {
@@ -40,14 +37,12 @@ function matchKey(agentKey: string): string {
 
 /**
  * Animates agents-panel rows, search-match lines, and headers when an agent moves between status groups
- * without ever covering another row, match line, or heading. An agent changes group many times an hour, so
- * nothing about that blinks or shakes (Row 2993): a row that changed group (with its match line) stands at its
- * new place, fully drawn, from the first frame, nothing moves sideways, and a group title is there at full
- * strength even when the group was not shown before. The rows and titles that stay give way: they slide up or
- * down into their new slots only as far as there is room, else they stand there at once. Only what is really
- * new (an agent the list did not hold, and the title of a group of such agents) fades in. All over 220 ms with
- * the same easing. Skips all motion under prefers-reduced-motion and resets its baseline on grouping, width,
- * filter, search, or collapse changes.
+ * without ever covering another row, match line, or heading. A row that changed group (with its match line)
+ * stands at its new place, fully drawn, from the first frame and settles there from the side: an agent changes
+ * group many times an hour, so a fade from nothing would blink (Row 2993). The rows that stay give way: they
+ * slide into their new slots only as far as there is room, else they stand there at once. Only what the list did
+ * not show before (a new row or group header) fades in. All over 220 ms with the same easing. Skips all motion under prefers-reduced-motion and
+ * resets its baseline on grouping, width, filter, search, or collapse changes.
  */
 export function useStatusRowFlip(
   listRef: RefObject<HTMLElement | null>,
@@ -56,13 +51,12 @@ export function useStatusRowFlip(
   sectionAttr: string,
   rowKey: (element: HTMLElement) => string | null,
   resetKey: string,
-  groups: readonly StatusGroup[],
+  signature: string,
   deferInitial = false,
   headerSelector = ".agents-section-header",
   matchSelector = ".agents-row-match",
 ): void {
-  const signature = groups.map(([section, agents]) => `${section}:${agents.join(",")}`).join("|")
-  const prevRef = useRef<Snapshot>({ resetKey: "", positions: new Map(), listed: new Set() })
+  const prevRef = useRef<Snapshot>({ resetKey: "", positions: new Map() })
   const mountedRef = useRef(false)
   const cleanupsRef = useRef<Set<() => void>>(new Set())
 
@@ -86,11 +80,10 @@ export function useStatusRowFlip(
     }
 
     if (!active || view?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
-      prevRef.current = { resetKey, positions: new Map(), listed: new Set() }
+      prevRef.current = { resetKey, positions: new Map() }
       return
     }
 
-    const listed = new Set(groups.flatMap(([, agents]) => agents))
     const captureSnapshot = () => {
       const elements = [...list.querySelectorAll<HTMLElement>(combinedSelector)]
       const listTop = list.getBoundingClientRect().top
@@ -120,17 +113,17 @@ export function useStatusRowFlip(
     // On phone Start panel initial mount or filter reset, defer baseline measurement past first paint to avoid forced layout on open.
     if (prev.resetKey !== resetKey || prev.positions.size === 0) {
       if (!deferInitial || !view?.requestAnimationFrame) {
-        prevRef.current = { resetKey, positions: captureSnapshot().nextPositions, listed }
+        prevRef.current = { resetKey, positions: captureSnapshot().nextPositions }
         return
       }
-      prevRef.current = { resetKey, positions: new Map(), listed }
+      prevRef.current = { resetKey, positions: new Map() }
       let cancelled = false
       let raf2 = 0
       let transitionTimer: ReturnType<typeof setTimeout> | null = null
       let transitionCleanup: (() => void) | null = null
       const commitBaseline = () => {
         if (cancelled || !list.isConnected) return
-        prevRef.current = { resetKey, positions: captureSnapshot().nextPositions, listed }
+        prevRef.current = { resetKey, positions: captureSnapshot().nextPositions }
       }
       const isInitialMount = !mountedRef.current
       mountedRef.current = true
@@ -171,7 +164,7 @@ export function useStatusRowFlip(
     }
 
     const { nextPositions, entries } = captureSnapshot()
-    prevRef.current = { resetKey, positions: nextPositions, listed }
+    prevRef.current = { resetKey, positions: nextPositions }
 
     const movedAcrossSections = entries.some(entry => {
       if (entry.kind !== "row") return false
@@ -180,18 +173,18 @@ export function useStatusRowFlip(
     })
     if (!movedAcrossSections) return
 
-    // Compute per-element vertical starting offset dy[i] and fade-in flag entering[i].
+    // Compute per-element starting offset (dx[i], dy[i]) and fade-in flag entering[i].
     // Invariant: bottom[i-1] + dy[i-1] <= top[i] + dy[i] for every adjacent pair in DOM order.
     // Because every animated item uses the same 220 ms easing curve, non-overlap at t=0 and t=1
     // guarantees non-overlap between every row and heading at every intermediate frame.
+    const dx = new Array<number>(entries.length).fill(0)
     const dy = new Array<number>(entries.length).fill(0)
     const entering = new Array<boolean>(entries.length).fill(false)
-    // A row that changed group or came into view, its match line, and a title not shown before never start away from their place.
+    // A row that changed group, and its match line, never starts away from its new place.
     const changed = new Array<boolean>(entries.length).fill(false)
     const sectionHeaderDy = new Map<string, number>()
     const currentHeaderTop = new Map<string, number>()
-    const rowMotion = new Map<string, { readonly dy: number; readonly entering: boolean; readonly changed: boolean }>()
-    const groupAgents = new Map(groups)
+    const rowMotion = new Map<string, { readonly dx: number; readonly dy: number; readonly entering: boolean; readonly changed: boolean }>()
 
     for (let i = 0; i < entries.length; i += 1) {
       const entry = entries[i]!
@@ -201,8 +194,6 @@ export function useStatusRowFlip(
         currentHeaderTop.set(entry.section, entry.top)
         if (before) {
           desired = before.top - entry.top
-        } else if (groupAgents.get(entry.section)?.some(agent => prev.listed.has(agent))) {
-          changed[i] = true
         } else {
           entering[i] = true
         }
@@ -211,6 +202,7 @@ export function useStatusRowFlip(
         const parent = entry.agentKey ? rowMotion.get(entry.agentKey) : undefined
         if (parent) {
           desired = parent.dy
+          dx[i] = parent.dx
           entering[i] = parent.entering
           changed[i] = parent.changed
         } else if (before && before.section === entry.section) {
@@ -219,10 +211,11 @@ export function useStatusRowFlip(
           entering[i] = true
           desired = 0
         }
-      } else if (!before && !prev.listed.has(entry.key)) {
+      } else if (!before) {
         entering[i] = true
-      } else if (!before || before.section !== entry.section) {
-        // Row changed status groups, or came out of a folded one: it cannot travel there without crossing rows or headings, so it is drawn at its new place at once.
+      } else if (before.section !== entry.section) {
+        // Row changed status groups: it cannot travel there without crossing rows or headings, so it is drawn at its new place at once.
+        dx[i] = -STATUS_SETTLE_PX
         changed[i] = true
       } else {
         // Row stayed in the same status group: preserve its intra-group slide relative to its section header.
@@ -253,7 +246,7 @@ export function useStatusRowFlip(
       if (entry.kind === "header") {
         sectionHeaderDy.set(entry.section, dy[i]!)
       } else if (entry.kind === "row") {
-        rowMotion.set(entry.key, { dy: dy[i]!, entering: entering[i]!, changed: changed[i]! })
+        rowMotion.set(entry.key, { dx: dx[i]!, dy: dy[i]!, entering: entering[i]!, changed: changed[i]! })
       }
     }
 
@@ -266,13 +259,13 @@ export function useStatusRowFlip(
 
     const animated: { readonly element: HTMLElement; readonly hasTransform: boolean; readonly hasOpacity: boolean }[] = []
     for (let i = 0; i < entries.length; i += 1) {
-      const hasTransform = Math.abs(dy[i]!) >= 1
+      const hasTransform = dx[i] !== 0 || Math.abs(dy[i]!) >= 1
       const hasOpacity = entering[i]!
       if (!hasTransform && !hasOpacity) continue
       const element = entries[i]!.element
       element.style.transition = "none"
       if (hasTransform) {
-        element.style.transform = `translate3d(0px, ${dy[i]!}px, 0)`
+        element.style.transform = `translate3d(${dx[i]!}px, ${dy[i]!}px, 0)`
         element.dataset.moving = "true"
       }
       if (hasOpacity) {

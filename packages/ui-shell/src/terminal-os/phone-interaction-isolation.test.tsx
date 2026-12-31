@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
@@ -37,7 +38,7 @@ import { useEdgeSwipe } from "./use-edge-swipe.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useTileLongPress } from "./use-tile-long-press.js"
 import { PhoneWindowSwitcher } from "./phone-window-switcher.js"
-import { RoomTerminalList } from "./data/room-terminal-list.js"
+import { RoomTerminalList } from "./room-terminal-list.js"
 import { phoneTypeStyles } from "./phone-type-styles.js"
 import { promptBarStyles } from "./prompt-bar-styles.js"
 import { terminalOsStyles } from "./styles.js"
@@ -57,7 +58,7 @@ import { notificationCenterStyles } from "./notification-center/notification-cen
 import { storeStyles } from "./programs/store-styles.js"
 import { vaultStyles } from "./programs/vault-styles.js"
 import { phoneProgramStyles } from "./programs/phone/phone-styles.js"
-import { useProcessSamples } from "./data/use-process-samples.js"
+import { useProcessSamples } from "./machines/use-process-samples.js"
 import type { Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { CallDock } from "./programs/phone/call-layer.js"
 import { incomingCallStyles } from "./programs/phone/incoming-call-surface.js"
@@ -7237,6 +7238,7 @@ test("1394 Wave 77: MachineChip, StoreWindow, TerminalWindow, and useAgentSettin
 
   const memoSym = Symbol.for("react.memo")
   for (const [label, component] of [
+    ["PhoneConnectivityPill", kernelStatusMod.PhoneConnectivityPill],
     ["KernelStatus", kernelStatusMod.KernelStatus],
     ["LiveKernelStatus", kernelStatusMod.LiveKernelStatus],
   ] as const) {
@@ -8468,6 +8470,7 @@ test("1394 Wave 84: PhonePromptSettings skips kernel heartbeats, AgentPane narro
   let secondaryPaneCommits = 0
   const targetAgent = { kernelId: "k1" as never, sessionId: "r1", agentId: "a1" }
   const windowTab = (() => ({ id: "t-r1", kind: "room", title: "Room 1", kernel: "k1", roomId: "r1" })) as unknown as Parameters<typeof agentPaneMod.AgentPane>[0]["windowTab"]
+  const emptyAudit: Parameters<typeof agentPaneMod.AgentPane>[0]["audit"] = []
 
   await act(async () => root.render(
     <carryMod.CarryProvider state={null} change={undefined} navigator={fakeNav as never}>
@@ -8494,6 +8497,7 @@ test("1394 Wave 84: PhonePromptSettings skips kernel heartbeats, AgentPane narro
             ready={true}
             deskActive={true}
             windowTab={windowTab}
+            audit={emptyAudit}
           />
         </Profiler>
         <Profiler id="secondary-pane" onRender={() => { secondaryPaneCommits += 1 }}>
@@ -8509,6 +8513,7 @@ test("1394 Wave 84: PhonePromptSettings skips kernel heartbeats, AgentPane narro
             ready={true}
             deskActive={true}
             windowTab={windowTab}
+            audit={emptyAudit}
           />
         </Profiler>
       </passkeyCtxMod.PasskeyContext.Provider>
@@ -9016,7 +9021,7 @@ test("1394 Wave 87: useAgentsSearch skips kernels/rooms/DataStore subscriptions 
   const { Profiler } = await import("react")
   const { DataProvider } = await import("./data/data-context.js")
   const { useAgentsSearch } = await import("./data/use-agents-search.js")
-  const { useProcessSamples } = await import("./data/use-process-samples.js")
+  const { useProcessSamples } = await import("./machines/use-process-samples.js")
 
   const kernelListeners = new Set<() => void>()
   const roomListeners = new Set<() => void>()
@@ -11239,11 +11244,7 @@ test("1394 Wave 111: remove last non-desktop :has() selectors in tokens, screens
   assert.doesNotMatch(tokensPart001, /:has\(/)
   assert.doesNotMatch(screenshotStyles, /:has\(/)
   assert.doesNotMatch(phoneKeyboardStyles, /:has\(/)
-  const { structure } = await import("@chariox/terminal-os-model")
-  const tokens = structure as Record<string, string>
-  const busyCursor = screenshotStyles.match(/\.kernel-browser-mirror\[data-mirror-busy\]\s*\{\s*cursor:\s*([^;]+);\s*\}/)?.[1]?.trim() ?? ""
-  const resolvedBusyCursor = busyCursor.replace(/var\(--([a-z0-9-]+)\)/g, (_, name: string) => tokens[name] ?? "")
-  assert.equal(resolvedBusyCursor, "progress")
+  assert.match(screenshotStyles, /\.kernel-browser-mirror\[data-mirror-busy\]\s*\{\s*cursor:\s*progress;\s*\}/)
   assert.match(phoneKeyboardStyles, /dialog\.ds-modal\[data-phone-kbd-open="true"\] > \.ds-modal-inner\[data-phone-sheet\]/)
   assert.match(keyboardViewSource, /modalHost\.dataset\.phoneKbdOpen = "true"/)
   assert.match(keyboardViewSource, /delete modalHost\.dataset\.phoneKbdOpen/)
@@ -15489,9 +15490,7 @@ test("1394 Wave 186: ServiceSection, NewRoom, NewWorkflowCanvas, PublicationCard
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
   const lazySrc = fs.readFileSync(fileURLToPath(new URL("../../src/terminal-os/lazy-surfaces.tsx", import.meta.url)), "utf8")
-  const dismissSrc = fs.readFileSync(fileURLToPath(new URL("../../src/terminal-os/dismiss-gesture.ts", import.meta.url)), "utf8")
-  assert.match(lazySrc, /useOutsidePressDismiss\(/, "DismissWhileLoading must delegate outside press dismissal to shared gesture helper")
-  assert.match(dismissSrc, /doc\.addEventListener\("pointerdown", onPointerDown, \{ capture: true, passive: true \}\)/, "shared outside-press pointerdown listener must be passive")
+  assert.match(lazySrc, /addEventListener\("pointerdown", down, \{ capture: true, passive: true \}\)/, "DismissWhileLoading pointerdown listener must be passive")
 })
 
 test("1394 Wave 187: document and window pointer listeners in dock reveal, submenu aim, output presentation, new room warmth, agents panel, room agent menu, and prompt bar are passive", async () => {
@@ -15503,10 +15502,9 @@ test("1394 Wave 187: document and window pointer listeners in dock reveal, subme
     ["submenu-aim.ts", /doc\.addEventListener\("pointermove", move, \{ capture: true, passive: true \}\)/],
     ["use-output-presentation.ts", /doc\.addEventListener\("pointerup", schedule, \{ passive: true \}\)/],
     ["use-new-room-warmth.ts", /host\.addEventListener\("pointerover", near, \{ passive: true \}\)[\s\S]*host\.addEventListener\("pointerdown", near, \{ passive: true \}\)/],
-    ["dismiss-gesture.ts", /doc\.addEventListener\("pointerdown", onPointerDown, \{ capture: true, passive: true \}\)[\s\S]*doc\.addEventListener\("pointermove", onPointerMove, \{ capture: true, passive: true \}\)[\s\S]*doc\.addEventListener\("pointercancel", onPointerCancel, \{ capture: true, passive: true \}\)/],
-    ["agents-panel/agents-panel.tsx", /useOutsidePressDismiss\(/],
-    ["agents-panel-slot.tsx", /useOutsidePressDismiss\(/],
-    ["room-agent-menu.tsx", /useOutsidePressDismiss\(/],
+    ["agents-panel/agents-panel.tsx", /doc\.addEventListener\("pointerdown", outside, \{ passive: true \}\)[\s\S]*doc\.addEventListener\("pointerdown", down, \{ capture: true, passive: true \}\)/],
+    ["agents-panel-slot.tsx", /doc\.addEventListener\("pointerdown", outside, \{ capture: true, passive: true \}\)/],
+    ["room-agent-menu.tsx", /doc\.addEventListener\("pointerdown", outside, \{ passive: true \}\)/],
     ["prompt-bar.tsx", /doc\.addEventListener\("pointerup", onPointerEnd, \{ capture: true, passive: true \}\)[\s\S]*doc\.addEventListener\("mouseup", onPointerEnd, \{ capture: true, passive: true \}\)[\s\S]*doc\.addEventListener\("pointercancel", onPointerEnd, \{ capture: true, passive: true \}\)/],
   ]
   for (const [rel, pattern] of checks) {
@@ -15520,11 +15518,11 @@ test("1394 Wave 188: carry-state, choice-menu, splitter, terminal, app-view pane
   const path = await import("node:path")
   const root = fileURLToPath(new URL("../../src/terminal-os", import.meta.url))
   const checks: readonly [string, RegExp][] = [
-    ["use-choice-menu.ts", /useOutsidePressDismiss\(/],
+    ["use-choice-menu.ts", /doc\.addEventListener\("pointerdown", outside, \{ passive: true \}\)/],
     ["splitter.tsx", /document\.addEventListener\("pointerup", end, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointercancel", end, \{ passive: true \}\)/],
     ["room-terminal.tsx", /element\.addEventListener\("pointerdown", onPointerDown, \{ capture: true, passive: true \}\)/],
-    ["programs/app-view-agent-pane-view.tsx", /useOutsidePressDismiss\(/],
-    ["programs/contacts/contacts-view.tsx", /useOutsidePressDismiss\(/],
+    ["programs/app-view-agent-pane-view.tsx", /doc\.addEventListener\("pointerdown", onPointerDown, \{ passive: true \}\)/],
+    ["programs/contacts/contacts-view.tsx", /document\.addEventListener\("pointerdown", onPointerDown, \{ passive: true \}\)/],
     ["programs/files/files-splitter.tsx", /document\.addEventListener\("pointermove", move, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointerup", end, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointercancel", end, \{ passive: true \}\)/],
     ["carry-state.tsx", /document\.addEventListener\("pointermove", move, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointerdown", release, \{ passive: true \}\)/],
     ["strip-handles.tsx", /win\.addEventListener\("pointermove", move, \{ passive: true \}\); win\.addEventListener\("pointerup", up, \{ passive: true \}\); win\.addEventListener\("pointercancel", up, \{ passive: true \}\)/],
@@ -15800,7 +15798,7 @@ test("1394 Wave 198: phone presence pill, appearance scrim, and customize bar dr
   const path = await import("node:path")
   const root = new URL("../../src/terminal-os", import.meta.url).pathname
   const checks: readonly [string, RegExp][] = [
-    ["ui-actions/agent-presence-styles.ts", /\.phone-top-notice \.ui-agent-pill \{[^}]*backdrop-filter: none;/],
+    ["ui-actions/agent-presence-styles.ts", /\.phone-agent-presence \.ui-agent-pill \{[^}]*backdrop-filter: none;/],
     ["appearance/appearance-styles.ts", /\.appearance-phone-scrim \{[^}]*backdrop-filter: none;/],
     ["appearance/customize-styles.ts", /\.customize-pick-bar \{[^}]*backdrop-filter: none;/],
     ["apps-launcher.tsx", /const LauncherInstalledTile = memo\(function LauncherInstalledTile/],

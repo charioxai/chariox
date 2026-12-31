@@ -376,10 +376,7 @@ impl KernelRuntimeOwnedState {
                     &finished.session_id,
                     Some(&finished.provider_run_id),
                     recipients,
-                    format!(
-                        "Could not stop the reply: {}",
-                        crate::error::person_error_message(&error)
-                    ),
+                    format!("Could not stop the reply: {error}"),
                 );
                 // Keep the cancelling owner until the bounded abort supervisor
                 // has terminated the process; an RPC error is not physical settlement.
@@ -884,17 +881,10 @@ impl KernelRuntimeOwnedState {
             }
         };
         // The first pass reported the failure when it handed the turn over.
-        if let Some(failure) = ended_turn.failure.as_ref() {
-            let suppress_error_state = failure.kind == crate::provider::TurnOutcomeKind::UsageLimit
-                && self
-                    .agent_store
-                    .get_agent(&finished.agent_id)
-                    .is_ok_and(|agent| agent.usage_limit_auto_resuming());
-            if !suppress_error_state {
-                let _ = self
-                    .agent_store
-                    .set_agent_state(&finished.agent_id, crate::agent::AgentState::Error);
-            }
+        if ended_turn.failure.is_some() {
+            let _ = self
+                .agent_store
+                .set_agent_state(&finished.agent_id, crate::agent::AgentState::Error);
         }
         let released_claim = self.clear_prompt_activity(&finished.provider_run_id);
         follow_ups

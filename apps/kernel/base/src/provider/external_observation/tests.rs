@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 #[test]
@@ -10,14 +8,12 @@ fn claude_compaction_does_not_reopen_a_completed_turn() {
             text: "claude message completed\n{}".into(),
             provider_turn_id: Some("completed".into()),
             observed_at_ms: Some(1),
-            user_origin: Default::default(),
         },
         ObservedExternalProviderTurn {
             role: ObservedExternalProviderTurnRole::Compaction,
             text: String::new(),
             provider_turn_id: Some("compact-1".into()),
             observed_at_ms: Some(2),
-            user_origin: Default::default(),
         },
     ];
     let policy = ExternalProviderObservationPolicy::for_provider("claude");
@@ -51,7 +47,6 @@ fn completion_and_abort_statuses_settle_turns() {
                 text: text.to_string(),
                 provider_turn_id: None,
                 observed_at_ms: None,
-                user_origin: Default::default()
             }]),
             "{provider} status should settle"
         );
@@ -62,7 +57,6 @@ fn completion_and_abort_statuses_settle_turns() {
                     text: text.to_string(),
                     provider_turn_id: None,
                     observed_at_ms: None,
-                    user_origin: Default::default()
                 })
                 .map(|observation| observation.settles_active_prompt),
             Some(true),
@@ -75,7 +69,6 @@ fn completion_and_abort_statuses_settle_turns() {
                     text: text.to_string(),
                     provider_turn_id: None,
                     observed_at_ms: None,
-                    user_origin: Default::default()
                 })
                 .map(|observation| observation.passive_telemetry),
             Some(false),
@@ -105,7 +98,6 @@ fn completion_statuses_are_scoped_to_provider_policy() {
                     text: foreign_text.to_string(),
                     provider_turn_id: None,
                     observed_at_ms: None,
-                    user_origin: Default::default()
                 }]),
             "{provider} policy must not settle from foreign marker {foreign_text:?}"
         );
@@ -126,10 +118,6 @@ fn status_markers_need_boundaries_and_provider_policy_tolerates_casing() {
         assert!(!claude.status_settles("claude message completedness {}"));
         assert!(claude.status_is_passive_telemetry("claude ai-title {}"));
         assert!(!claude.status_is_passive_telemetry("claude ai-title-extra {}"));
-        assert!(claude.status_is_passive_telemetry(
-            "claude queue-operation\n{\"type\":\"queue-operation\",\"operation\":\"enqueue\"}"
-        ));
-        assert!(!claude.status_is_passive_telemetry("claude queue-operation-extra {}"));
         let opencode = ExternalProviderObservationPolicy::for_provider("opencode");
         assert!(opencode.status_settles("opencode message completed {}"));
         assert!(!opencode.status_settles("opencode message completedness {}"));
@@ -193,7 +181,6 @@ fn claude_passive_telemetry_does_not_hide_prior_completion() {
             text: "claude last-prompt {\"lastPrompt\":\"prompt\"}".to_string(),
             provider_turn_id: None,
             observed_at_ms: None,
-            user_origin: Default::default()
         })
     );
     assert_eq!(
@@ -203,7 +190,6 @@ fn claude_passive_telemetry_does_not_hide_prior_completion() {
                 text: "claude last-prompt {\"lastPrompt\":\"prompt\"}".to_string(),
                 provider_turn_id: None,
                 observed_at_ms: None,
-                user_origin: Default::default()
             })
             .map(|observation| observation.passive_telemetry),
         Some(true)
@@ -214,14 +200,12 @@ fn claude_passive_telemetry_does_not_hide_prior_completion() {
             text: "claude message completed\n{}".to_string(),
             provider_turn_id: None,
             observed_at_ms: None,
-            user_origin: Default::default()
         },
         ObservedExternalProviderTurn {
             role: ObservedExternalProviderTurnRole::Status,
             text: "claude ai-title {\"title\":\"Title\"}".to_string(),
             provider_turn_id: None,
             observed_at_ms: None,
-            user_origin: Default::default()
         },
     ]));
 }
@@ -235,7 +219,6 @@ fn codex_token_count_is_passive_telemetry_and_does_not_settle() {
             .to_string(),
         provider_turn_id: None,
         observed_at_ms: None,
-        user_origin: Default::default(),
     };
 
     assert!(policy.turn_is_passive_telemetry(&token_count));
@@ -541,22 +524,10 @@ fn claude_compact_control_requires_complete_provider_envelopes() {
     for prompt in [
         "<command-name>/compact</command-name>\n<command-message>compact</command-message>\n<command-args></command-args>",
         "<local-command-stdout>Compacted </local-command-stdout>",
-        "[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification><task-id>bg1</task-id><status>completed</status></task-notification>",
     ] {
         assert!(policy.user_prompt_is_internal_control(prompt));
         assert!(!ExternalProviderObservationPolicy::for_provider("codex").user_prompt_is_internal_control(prompt));
     }
-    let person_turn = ObservedExternalProviderTurn {
-        role: ObservedExternalProviderTurnRole::User,
-        text: "<task-notification><task-id>person</task-id><status>completed</status></task-notification>".to_string(),
-        provider_turn_id: Some("u-person".to_string()),
-        observed_at_ms: Some(1),
-        user_origin: crate::provider::ClaudeUserTurnOrigin::Person,
-    };
-    assert!(
-        !policy.observed_user_turn_is_internal_control(&person_turn),
-        "explicit Person origin must never be treated as internal control by text alone"
-    );
     for prompt in [
         "/compact", "Explain <local-command-stdout>Compacted </local-command-stdout>",
         "<local-command-stdout>Compacted </local-command-stdout> then audit the queue",
@@ -635,7 +606,6 @@ fn only_an_answer_the_provider_ended_itself_is_final() {
                 text: text.to_string(),
                 provider_turn_id: None,
                 observed_at_ms: Some(100 + index as u64),
-                user_origin: Default::default(),
             })
             .collect::<Vec<_>>()
     };

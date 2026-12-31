@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Prompt bar's side of `use-local-ui-continuity.ts`, which loads later: a draft edited before it listens is told to it when it does.
-import { withoutExternalDraftAttachments, type PromptDraft } from "@chariox/terminal-domain"
+import type { PromptDraft } from "@chariox/terminal-domain"
 
 export type DraftChangeListener = (principal: string, draftId: string, draft: PromptDraft, immediate?: boolean) => void
 type HydratedDraftsListener = (principal: string, draftIds: readonly string[]) => void
@@ -11,12 +11,11 @@ const hydratedDraftsListeners = new Set<HydratedDraftsListener>()
 const unheard = new Map<string, { readonly principal: string; readonly immediate: boolean }>()
 
 export function notifyPromptDraftChanged(principal: string, draftId: string, draft: PromptDraft, immediate = false): void {
-  const shareable = withoutExternalDraftAttachments(draft)
   if (draftChangeListeners.size === 0) {
     const prev = unheard.get(draftId)
     unheard.set(draftId, { principal, immediate: immediate || (prev?.immediate ?? false) })
   }
-  for (const listener of draftChangeListeners) listener(principal, draftId, shareable, immediate)
+  for (const listener of draftChangeListeners) listener(principal, draftId, draft, immediate)
 }
 
 /** `read`: the stored draft of a change nobody heard yet. */

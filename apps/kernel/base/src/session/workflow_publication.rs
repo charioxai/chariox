@@ -822,41 +822,11 @@ impl WorkflowPublicationDefinition {
     pub fn mark_runtime_error(&mut self, message: impl Into<String>) {
         let now = unix_epoch_ms();
         let message = message.into();
-        self.status = Some("stopped".to_string());
-        self.open_url = None;
-        self.viewer_url = None;
+        self.status = Some("error".to_string());
         self.runtime_last_heartbeat_at_ms = Some(now);
         self.runtime_last_error = Some(message.clone());
         self.push_runtime_log_at(now, "error", message);
         self.updated_at_ms = now;
-    }
-
-    /// On kernel startup, never claim a publication is `running` or expose a stale
-    /// local URL before reconciliation confirms or starts its gateway.
-    pub fn clear_stale_running_status_on_restore(&mut self) {
-        let stop_intended = self
-            .deployment
-            .as_ref()
-            .and_then(|deployment| deployment.get("desired_state"))
-            .and_then(Value::as_str)
-            == Some("stopped");
-        let stale_active = matches!(
-            self.status.as_deref(),
-            Some("running" | "ready" | "starting")
-        );
-        if !self.enabled || stop_intended {
-            if stale_active {
-                self.status = Some("stopped".to_string());
-                self.open_url = None;
-                self.viewer_url = None;
-            }
-            return;
-        }
-        if stale_active {
-            self.status = Some("starting".to_string());
-            self.open_url = None;
-            self.viewer_url = None;
-        }
     }
 
     fn push_runtime_log_at(

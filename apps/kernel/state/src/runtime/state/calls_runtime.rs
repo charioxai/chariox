@@ -1277,9 +1277,7 @@ impl KernelRuntimeState {
             .and_then(|limit| limit.reset_at_ms.filter(|&at| at > now))
             .or_else(|| stop.and_then(|stop| stop.resumes_at_ms.filter(|&at| at > now)))
             .or_else(|| usage.and_then(|usage| usage.usage_limit_reset_at_ms(agent.model(), now)))
-            .map(|at_ms| {
-                super::usage_limit_runtime::clock(at_ms, self.owned.owner_time_zone().as_deref())
-            });
+            .map(super::usage_limit_runtime::clock);
         let account = self.owned.account_label(&agent, profile);
         Some((
             match back {

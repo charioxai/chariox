@@ -9,9 +9,6 @@ impl ManagedContextTransferStore {
     // A terminal transfer is never resumed. Cleanup is best effort, but its
     // record must survive when deletion cannot prove ownership of its bytes.
     pub fn cleanup_failed_transfers(&self) {
-        if self.disabled_reason.is_some() {
-            return;
-        }
         let failed = {
             let state = self.lock_state();
             state
@@ -29,9 +26,6 @@ impl ManagedContextTransferStore {
     }
 
     pub fn prune_expired_transfers(&self, now_ms: u64) -> Result<(), DaemonError> {
-        if self.disabled_reason.is_some() {
-            return Ok(());
-        }
         let mut state = self.lock_state();
         let before = state.clone();
         let expired = prune_expired(&mut state, now_ms);

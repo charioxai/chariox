@@ -212,7 +212,7 @@ export async function runMachinesUiAction(context: MachinesUiContext, action: st
       )
     }
     case "machine.view": {
-      const tab = text(input, "tab")
+      const tab = text(input, "tab") as "machines" | "images" | undefined
       const expand = text(input, "expand")
       const collapse = text(input, "collapse")
       const toggle = text(input, "toggle")

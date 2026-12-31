@@ -3,7 +3,7 @@
   "docker/browser-cdp.mjs": "42954d3cd91c189feb9a6ee6eca274992602d2078d275eb4fb883e1747cbceeb",
   "docker/browser-lifecycle.py": "3efa687bb9800783f5e45c7577cba4e929e0f9c2c690f6dfa13cfeda563fad5d",
   "docker/browser-upload-store.py": "c1574c1fa9f0338c4ef478aad16c92043e32696afa26bf990d9e322f063955d4",
-  "docker/browser-controller-actions.mjs": "950d329ded33b359c2df4a91e917c65ca368eaa2f035cab5b48928970b964fb4",
+  "docker/browser-controller-actions.mjs": "28b33c4dcee57c12b04d454966fb0fb9c54b2d0fcb3a874027e8833528687936",
   "docker/browser-controller-artifacts.mjs": "cb8f747d0c229f1d367cc5d352c531ac25df6efa9fd3a4a7d36f36aacccee97f",
   "docker/browser-controller-bar.mjs": "f9c2f5b1a4beea186d04eb75a7a1a94fcab41903f887cc3ee03d8fac01853c5d",
   "docker/browser-controller-cdp.mjs": "153fae71b079d166f538c3ff0b9b78bb4b4de35d4215007b45506d8c998332a3",
@@ -25,8 +25,8 @@
   "restore-script": "8c31703ba66964b61af5744b29cc15555d6daf470539588f27f31b2dfd4dbc0e",
   "docker/browser-controller-capture.mjs": "322740af631bf69bade92f2b51e47a1c28e3d1a1fd306de83a949bea3fc75689",
   "docker/browser-controller-cursor.mjs": "2324b05c9aed630471aef29039ed6047a4e92244d6b4ef29fe8c106a59397d96",
-  "docker/browser-controller-notes.mjs": "520e66b61ee1022d78004cdf8cd92361ea73bb91dd9cd32a2fd7ab88e08afe8e",
-  "docker/browser-controller-response-bodies.mjs": "1a317464188f642be36c041cd13378836d301600da88cb449df0510fa2a164dd",
+  "docker/browser-controller-notes.mjs": "eb90d007c971443f307c0dea088b79110be472a6f7765e3a10019bc00e771e98",
+  "docker/browser-controller-response-bodies.mjs": "328629c9bbf43a75c7e37985c196c799bbfef424dc69e3a45946223aada91c10",
   "docker/browser-controller-web-bot-auth.mjs": "b12979f482f84c53cf7ebb4e41a06e0d93a6b356ea9996195df787e70a98e668",
   "docker/browser-focus-world.mjs": "d04717a31fd93ce512e4dbe4ff1c799c44c6238f7413a097d61948c54060f22c",
   "docker/browser-memory.mjs": "db8b529142f8a6692aca7cee59f159bdf9ab154bc223536eb13e934206150cd1",
@@ -39,7 +39,7 @@
   "docker/browser-renderer-recovery.mjs": "aa4779a81e7d6643ad69c65cf9c05c9d5e4a819de12d0a183e2954b1b6f18fa8",
   "docker/kernel-browser-geometry.mjs": "d435966de49050b2726eb4bf2194a95290e0c048fe19081a2015db450f8c72ce",
   "docker/kernel-browser-native-worker.mjs": "a43f5b0084de09112ec433c619da16487d641f178ea52e480c870b264ac7a184",
-  "docker/kernel-browser-pixels.mjs": "330f171ba51ca49eb5836c4a6e36179242f1f83aa1e64efc4e493c758e41f71f",
+  "docker/kernel-browser-pixels.mjs": "489401d14b5f78ebe601af22956b0b63aaa5d39d11dacebfab6a6d7897df5c3c",
   "docker/room-desktop-environment.py": "1d2d6c5f032e1b6097d43121f8170f56fde14b7411b968552a323796527d90fc",
   "docker/slice-keyboard.py": "2a13598c392bdcee1901f34f26f289f01b8db88bfecfc2b5b97be6d632f39ffb",
   "docker/native-x11.py": "596646f8ab8c474669ab3008e904064a9c3665e09c1d3c75d4d682a75a91f16f",
@@ -53,5 +53,5 @@
   "docker/kernel-browser-payment.mjs": "19ab8d4f420b1ba2f89e6461edff2f948d1fdbc9fca24e5eb0b1080a6908dafe",
   "docker/kernel-browser-refusal.mjs": "274ec9ee49abc53de1cb1d541738b9cd346f8dc799d96c45b009e5fe49b889de",
   "docker/browser-password-capture-shim.mjs": "3b5cc4a309500100bdbb02f1a971896748b1a84e0d596ef0fc9b054cf67f50c4",
-  "docker/browser-password-capture.mjs": "18e3571082612555e1efe3d92e79115dbd934902c29666a60bbb97200f89ebfc"
+  "docker/browser-password-capture.mjs": "8b14ab9a1fee1846b41086674d0d306f36898e6155d3e644f175d5498acdef0a"
 }

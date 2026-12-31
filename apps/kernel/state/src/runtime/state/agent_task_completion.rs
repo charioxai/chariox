@@ -108,42 +108,27 @@ impl KernelRuntimeState {
 
     /// Whether a finished or cancelled task can publish now: not yet published, not still in its
     /// cancellation/failure settlement, nothing the task started still running, and (for Done
-    /// tasks) neither its own prompt nor the turn answering for its wait is still active. An
-    /// unrelated later prompt of the same agent does not hold the finished task back (row 777).
+    /// tasks) its agent between turns. A settled Cancelled task does not wait for unrelated later
+    /// turns once its own settlement and resources have finished.
     fn finished_task_ready(
         &self,
         task: &AgentTaskExecution,
         session: &crate::session::RuntimeSession,
     ) -> Result<bool, DaemonError> {
         let eligible_state = matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled);
-        let own_turn_finished_if_done = if task.state != ExecutionState::Done {
-            true
-        } else {
-            match self
+        let between_turns_if_done = task.state != ExecutionState::Done
+            || self
                 .owned
                 .prompt_state_owner
                 .active_prompt_for_agent(session, &task.agent_id)
-            {
-                None => true,
-                Some(active) => {
-                    let active_id = active.id();
-                    active_id != task.prompt_id
-                        && self
-                            .owned
-                            .durable_state_store
-                            .agent_task_outcome_turn(task)?
-                            .as_deref()
-                            != Some(active_id)
-                }
-            }
-        };
+                .is_none();
         Ok(eligible_state
             && !self.task_is_settling(&task.task_id)
             && !self
                 .owned
                 .durable_state_store
                 .agent_task_terminal_recorded(task)?
-            && own_turn_finished_if_done
+            && between_turns_if_done
             && !self.owned.agent_task_resources_unsettled(task)?)
     }
 

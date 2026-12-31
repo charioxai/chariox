@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { recordedSessionStateReply } from "../kernel-wire/recorded-kernel-wire.fixture.js"
 import { readRoomSnapshot } from "./room-state.js"
 import { clearWorkflowRunAttentionRequest, setWorkflowResponsibleRequest } from "@chariox/kernel-transport/workflow-requests"
 
@@ -19,7 +18,7 @@ for (const outcome of [
     workflow_runs: [{ id: "r3", workflow_id: "w1", endpoint_id: "e1", entry_node_id: "n1", number: 3, status: outcome.kind, attention: true, outcome }],
   }
   const before = structuredClone(session)
-  const projected = readRoomSnapshot(recordedSessionStateReply({ replaceSession: session, agent_activity: {} }), "room")
+  const projected = readRoomSnapshot({ SessionState: { session, agent_activity: {} } }, "room")
   assert.deepEqual(projected.agents[0]!.banners, [])
   assert.deepEqual(projected.interactions, [])
   assert.deepEqual(projected.operationStatuses, [])

@@ -7,23 +7,11 @@ export const kernelLastSeenText = (heartbeat: number | null, now: number) =>
 
 export const shortKernelId = (kernelId: string) => kernelId.replace(/^kernel-/, "").slice(0, 8)
 
-/** Short kernel id shown in a chooser only when two listed rows still share the same displayed name. */
-export function duplicateNameKernelTag(
-  kernel: { readonly id: string; readonly name: string },
-  all: readonly { readonly id: string; readonly name: string }[],
-): string | null {
-  const sameName = all.some(
-    other => other.id !== kernel.id && other.name.trim().toLowerCase() === kernel.name.trim().toLowerCase(),
-  )
-  return sameName ? shortKernelId(kernel.id) : null
-}
-
-/** Short kernel id shown in Settings > Machines (row 2436) when kernels share a computer or name, unless the name already carries a bracketed ending. */
+/** Short kernel id shown only when entries in a list share a computer or display name, so they can be told apart at a glance. */
 export function siblingKernelTag(
   kernel: { readonly id: string; readonly name: string; readonly machineId?: string | null },
   all: readonly { readonly id: string; readonly name: string; readonly machineId?: string | null }[],
 ): string | null {
-  if (/ \([A-Z0-9]{4,}\)$/.test(kernel.name.trim())) return null
   const sameComputer = Boolean(kernel.machineId)
     && all.some(other => other.id !== kernel.id && other.machineId === kernel.machineId)
   const sameName = all.some(

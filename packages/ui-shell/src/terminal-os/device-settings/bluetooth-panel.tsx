@@ -9,9 +9,7 @@ import type { KernelId, Navigator } from "@chariox/terminal-domain"
 
 import { useBluetoothArea, type DeviceSettingsHost } from "../data/use-device-settings.js"
 import { Overlay } from "../overlay.js"
-import { DelayedDeviceWait } from "./delayed-device-wait.js"
 import { useApplyDeviceSettingToAll } from "./use-apply-device-setting.js"
-import "../press-styles.js"
 
 function deviceKindLabel(kind: BluetoothDevice["kind"]): string {
   switch (kind) {
@@ -58,7 +56,10 @@ export const BluetoothPanel = memo(function BluetoothPanel({
     <div className="settings-window" data-device-panel="bluetooth">
       <h2 className="settings-window-title" data-owner-view-row>Bluetooth</h2>
       {!state ? (
-        <DelayedDeviceWait label="Loading Bluetooth state…" action="bluetooth-refresh" busy={bt.busy} onRetry={() => { void bt.refresh() }} />
+        <div className="status-row settings-kernel">
+          <span className="settings-kernel-name">Loading Bluetooth state…</span>
+          <ActionButton kind="secondary" data-action="bluetooth-refresh" disabled={bt.busy} onClick={() => { void bt.refresh() }}>Try again</ActionButton>
+        </div>
       ) : (
         <>
           <div className="device-setting-row">

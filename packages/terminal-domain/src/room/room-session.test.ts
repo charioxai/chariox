@@ -2149,38 +2149,6 @@ test("a Room ends a wait through the kernel and says so plainly when the kernel 
   await h.room.close()
 })
 
-test("row 3046: cancelWait and cancelWake surface typed kernel error codes and mark them expectedFailure", async () => {
-  const h = harness(); await settle()
-  const before = h.link.answer
-  const seenExpected: Array<{ readonly kind: string; readonly code: string; readonly expected: boolean }> = []
-  let failCode = "wait_already_ended"
-  const origSend = h.link.send.bind(h.link)
-  h.link.send = async <T = unknown>(request: KernelRequest, options?: KernelSendOptions): Promise<T> => {
-    const rec = request as Record<string, unknown>
-    if ("CancelAgentWait" in rec || "CancelAgentWake" in rec) {
-      const kind = "CancelAgentWait" in rec ? "wait" : "wake"
-      const check = options?.expectedFailure
-      const expected = typeof check === "function" ? check("opaque", failCode) : false
-      seenExpected.push({ kind, code: failCode, expected })
-      const err = Object.assign(new Error("opaque kernel text"), { code: failCode })
-      throw err
-    }
-    return origSend(request) as Promise<T>
-  }
-  assert.deepEqual(await h.room.cancelWait("task-1", 1234), { done: false, code: "wait_already_ended", reason: "opaque kernel text" })
-  failCode = "wait_has_other_open_work"
-  assert.deepEqual(await h.room.cancelWait("task-1", 1234), { done: false, code: "wait_has_other_open_work", reason: "opaque kernel text" })
-  failCode = "wait_already_ended"
-  assert.deepEqual(await h.room.cancelWake("wake-1"), { done: false, code: "wait_already_ended", reason: "opaque kernel text" })
-  assert.deepEqual(seenExpected, [
-    { kind: "wait", code: "wait_already_ended", expected: true },
-    { kind: "wait", code: "wait_has_other_open_work", expected: true },
-    { kind: "wake", code: "wait_already_ended", expected: true },
-  ])
-  h.link.answer = before
-  await h.room.close()
-})
-
 test("the pane renders the kernel waiting state, a later completion, and cancellation", async () => {
   const h = embedded(596); await settle()
   const at = { attachmentId: "attachment" }

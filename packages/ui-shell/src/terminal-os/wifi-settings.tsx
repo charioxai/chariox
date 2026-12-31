@@ -15,8 +15,6 @@ import { wifiPanelRows, wifiRecovery } from "@chariox/kernel-client/wifi-panel"
 import { ChoiceRow } from "./choice-row.js"
 import { useDeviceWifi, useDeviceWifiVaultEntries } from "./data/use-device-wifi.js"
 import { Overlay } from "./overlay.js"
-import "./press-styles.js"
-import { DelayedLoadingMark } from "./programs/files/delayed-loading-mark.js"
 
 const onOffOptions = [
   { value: "on", label: "On" },
@@ -303,7 +301,9 @@ export const WifiSettingsPage = memo(function WifiSettingsPage({
           </ActionButton>
         </div>
       ) : !state ? (
-        <DelayedLoadingMark />
+        <div className="status-row settings-kernel" role="status" data-wifi-loading>
+          <span className="settings-kernel-name">Checking Wi-Fi…</span>
+        </div>
       ) : (
         <>
           <ChoiceRow

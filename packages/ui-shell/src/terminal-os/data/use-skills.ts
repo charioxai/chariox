@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { plainKernelFailure, skillsCatalogResource, type KernelId, type NativeSkillDetails, type Navigator, type RepositoryListing, type SkillCatalogAction, type SkillCatalogMutation, type SkillCatalogView, type SkillLoadRecord, type SkillPreview, type SkillProjection, type SkillScope, type SkillSelection } from "@chariox/terminal-domain"
-import { previewSkillChange, publishSkillChange, readNativeSkill, readSkillCatalog, readSkillDetail, readSkillLoads, resolveRepository, resolveRepositoryUpdate, skillsRuntimeAvailable, skillsSend } from "@chariox/terminal-domain/skills"
+import {
+  plainKernelFailure, previewSkillChange, publishSkillChange, readNativeSkill, readSkillCatalog, readSkillDetail, readSkillLoads, resolveRepository, resolveRepositoryUpdate, skillsCatalogResource, skillsRuntimeAvailable, skillsSend,
+  type KernelId, type NativeSkillDetails, type Navigator, type RepositoryListing, type SkillCatalogAction, type SkillCatalogMutation, type SkillCatalogView, type SkillLoadRecord, type SkillPreview, type SkillProjection, type SkillScope, type SkillSelection,
+} from "@chariox/terminal-domain"
 import { reportBackgroundReadError, reportUiError } from "../ui-error.js"
 import { pollDone, pollWhileVisible } from "../visible-poll.js"
 import { useDataStore } from "./data-context.js"

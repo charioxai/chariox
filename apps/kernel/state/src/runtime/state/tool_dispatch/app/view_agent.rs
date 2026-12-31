@@ -215,10 +215,8 @@ pub fn specs_naming(off: &[String]) -> Vec<RuntimeToolSpec> {
     let mut specs = specs();
     if !off.is_empty() {
         for spec in specs.iter_mut().filter(|spec| spec.name == CATALOG) {
-            spec.description.push_str(&format!(
-                " Turned off by the person: {}. They can turn it on in Settings > Apps.",
-                off.join("; ")
-            ));
+            spec.description
+                .push_str(&format!(" Turned off by the person: {}.", off.join("; ")));
         }
     }
     specs
@@ -244,20 +242,14 @@ impl KernelRuntimeState {
             return Vec::new();
         };
         let Some(agent) = self.app_agent_for_provider_run(run).ok().filter(|agent| {
-            self.assistant_uses_person_apps(agent)
-                || agent
-                    .extension_grants()
-                    .iter()
-                    .any(|grant| grant.kind == ExtensionKind::App)
+            agent
+                .extension_grants()
+                .iter()
+                .any(|grant| grant.kind == ExtensionKind::App)
         }) else {
             return Vec::new();
         };
-        let include_installed = self.assistant_uses_person_apps(&agent);
-        specs_naming(
-            &self
-                .app_control()
-                .turned_off_for_agent(&agent, include_installed),
-        )
+        specs_naming(&self.app_control().turned_off_for(&agent))
     }
 
     pub async fn try_app_view_tool(
@@ -316,7 +308,7 @@ impl KernelRuntimeState {
     ) -> Result<Value, ViewError> {
         let malformed = |error: serde_json::Error| failure("invalid_arguments", error.to_string());
         match name {
-            CATALOG => self.try_view_catalog(agent).await,
+            CATALOG => Ok(self.view_catalog(agent).await),
             INVOKE => {
                 let call: InvokeArguments = serde_json::from_value(arguments).map_err(malformed)?;
                 self.view_invoke(run_id, agent, &call.view, &call.action, call.input)
@@ -348,17 +340,9 @@ impl KernelRuntimeState {
 
     /// List granted backend-served Apps with their actions and state. A view that cannot
     /// be read is listed with the reason instead of failing the others.
-    pub async fn try_view_catalog(
-        &self,
-        agent: &crate::agent::AgentInstance,
-    ) -> Result<Value, ViewError> {
+    pub async fn view_catalog(&self, agent: &crate::agent::AgentInstance) -> Value {
         let mut views = Vec::new();
-        let include_installed = self.assistant_uses_person_apps(agent);
-        let installations = self
-            .app_control()
-            .accessible_installations(agent, include_installed)
-            .map_err(|error| failure("app_catalog_unavailable", error.to_string()))?;
-        for installation in installations {
+        for installation in agent.granted_extension_names(ExtensionKind::App) {
             let entry = match self.catalog_entry(agent, &installation).await {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -367,13 +351,7 @@ impl KernelRuntimeState {
             };
             views.push(entry);
         }
-        Ok(json!({"views": views}))
-    }
-
-    pub async fn view_catalog(&self, agent: &crate::agent::AgentInstance) -> Value {
-        self.try_view_catalog(agent)
-            .await
-            .unwrap_or_else(|error| json!({"views": [], "error": error}))
+        json!({"views": views})
     }
 
     /// An App in the catalog. Listing raises no card: a state the person has to be asked about
@@ -620,7 +598,7 @@ impl KernelRuntimeState {
         if let Some(context) = self.bound_user_view(agent, requested).await? {
             return Ok(context);
         }
-        if !self.agent_can_use_app(agent, requested) {
+        if !agent.has_extension_grant(ExtensionKind::App, requested) {
             return Err(failure(
                 "unknown_view",
                 "no such view is available in this Room; list them with chariox.app_view_catalog",

@@ -1,6 +1,4 @@
-import { resolve as resolvePath } from "node:path"
 import process from "node:process"
-import { pathToFileURL } from "node:url"
 
 import Fastify from "fastify"
 import {
@@ -268,7 +266,7 @@ export async function invokePublicationInput(
     : await invokeKernelWorkflow(publication, invocation)
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolvePath(process.argv[1])).href) {
+if (import.meta.url === `file://${process.argv[1]}`) {
   exitWhenParentPipeCloses(process.env, process.stdin, () => process.exit(0))
   const config = await loadGatewayPublicationConfig()
   const { app, logger } = buildServer(config)

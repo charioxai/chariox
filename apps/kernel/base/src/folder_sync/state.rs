@@ -133,12 +133,6 @@ impl FolderSyncRecord {
             .any(|peer| peer.state == FolderSyncState::Offline)
         {
             FolderSyncState::Offline
-        } else if self
-            .peers
-            .iter()
-            .any(|peer| peer.state == FolderSyncState::Paused)
-        {
-            FolderSyncState::Paused
         } else {
             FolderSyncState::Synced
         };

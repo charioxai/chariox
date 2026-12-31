@@ -1061,7 +1061,7 @@ async fn run_room_list_subscription_loop(
             interval_due(tick, &mut last_room_list_refresh, ROOM_LIST_INTERVAL_TICKS);
         if list_due.read_due(list_sequences) || room_list_refresh_due {
             let Some(snapshot_result) = await_subscription_work_with_heartbeats(
-                router.room_list_full_snapshot(crate::session::DEFAULT_LOCAL_USER_ID, None),
+                router.room_list_snapshot(crate::session::DEFAULT_LOCAL_USER_ID, None),
                 &mut next_heartbeat_at,
                 heartbeat_interval,
                 || {

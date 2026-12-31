@@ -89,12 +89,6 @@ fn owner_requests() -> Vec<LocalDaemonRequest> {
         }),
         // Row 623: owner agents may list Vault entry metadata without secret values.
         LocalDaemonRequest::ListCredentials(ListCredentialsRequest),
-        // Row 2782: owner agents may export redacted debug bundles (guest check runs in front).
-        LocalDaemonRequest::ExportDebugBundle(ExportDebugBundleRequest {
-            session_id: "s".into(),
-            bundle_label: None,
-            limit: None,
-        }),
         config("agents.usage_limit_resume"),
         config("agents.assistant_tool_loading"),
         config("agents.room_agent_tool_loading"),
@@ -157,6 +151,11 @@ fn payments_and_secrets_stay_with_the_person() {
         LocalDaemonRequest::SendProviderLoginInput(SendProviderLoginInputRequest {
             login_id: "login-1".into(),
             data_base64: String::new(),
+        }),
+        LocalDaemonRequest::ExportDebugBundle(ExportDebugBundleRequest {
+            session_id: "s".into(),
+            bundle_label: None,
+            limit: None,
         }),
         config("agents.offload_without_asking"),
         config("agents"),

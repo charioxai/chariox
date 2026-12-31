@@ -57,28 +57,9 @@ if (process.env.CHARIOX_CLAUDE_TERMINAL_MODE_FILE && typeof input.permission_mod
 }
 const dispatchedContext = process.env.CHARIOX_CLAUDE_PROMPT_CONTEXT_SOURCE === "dispatched"
 const promptText = typeof input.prompt === "string" ? input.prompt.trimStart() : ""
-const explicitTaskNotificationOrigin =
-  input.origin?.kind === "task-notification" ||
-  input.turn_origin === "task_notification" ||
-  input.turnOrigin === "task_notification" ||
-  input.turn_origin === "task-notification" ||
-  input.turnOrigin === "task-notification"
-const explicitPersonOrigin =
-  input.origin?.kind === "human" ||
-  input.turn_origin === "human" ||
-  input.turnOrigin === "human" ||
-  input.turn_origin === "sdk" ||
-  input.turnOrigin === "sdk" ||
-  input.prompt_source === "typed" ||
-  input.promptSource === "typed" ||
-  input.prompt_source === "sdk" ||
-  input.promptSource === "sdk"
 const notificationContext = dispatchedContext && eventName === "UserPromptSubmit" && (
-  explicitTaskNotificationOrigin ||
-  (!explicitPersonOrigin && (
-    promptText.startsWith("<task-notification>") ||
-    (promptText.startsWith("[SYSTEM NOTIFICATION - NOT USER INPUT]") && promptText.includes("<task-notification>"))
-  ))
+  promptText.startsWith("<task-notification>") ||
+  (promptText.startsWith("[SYSTEM NOTIFICATION - NOT USER INPUT]") && promptText.includes("<task-notification>"))
 )
 const parsedContextChunkIndex = Number.parseInt(process.env.CHARIOX_CLAUDE_NATIVE_CONTEXT_CHUNK ?? "", 10)
 const contextChunkIndex = Number.isInteger(parsedContextChunkIndex) && parsedContextChunkIndex >= 0
@@ -111,11 +92,6 @@ if (!contextOnlyHook) {
     hook_context_request_id: hookContextRequestId,
     ...(eventName === "UserPromptSubmit" ? { hook_context_deadline_ms: hookContextDeadlineMs } : {}),
     ...(notificationContext ? { notification_context: true } : {}),
-    ...(input.origin !== undefined ? { origin: input.origin } : {}),
-    ...(input.prompt_source !== undefined ? { prompt_source: input.prompt_source } : {}),
-    ...(input.promptSource !== undefined ? { promptSource: input.promptSource } : {}),
-    ...(input.turn_origin !== undefined ? { turn_origin: input.turn_origin } : {}),
-    ...(input.turnOrigin !== undefined ? { turnOrigin: input.turnOrigin } : {}),
     native_prompt_id: nativePromptId,
     ...(["PreCompact", "PostCompact", "StopFailure"].includes(eventName) ? { prompt_id: input.prompt_id ?? null } : {}),
     ...(eventName === "PostCompact" ? { compact_summary: input.compact_summary ?? null } : {}),

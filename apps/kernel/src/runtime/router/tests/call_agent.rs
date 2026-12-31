@@ -420,7 +420,6 @@ impl Rig {
             interaction_id: card.id().into(),
             choice_id: choice.into(),
             custom_reply: reply.map(str::to_string),
-            username: None,
             passkey: None,
             passkey_remember_minutes: None,
             files: None,
@@ -1571,7 +1570,7 @@ fn call_agent_out_of_usage_is_not_ready_and_an_incoming_call_rings_the_person() 
         .expect("the failed turn settles");
     let reason = unavailable_reason(&rig.status());
     assert!(
-        reason.contains("reached its usage limit until") && !reason.contains("UTC"),
+        reason.contains("reached its usage limit until") && reason.contains("UTC"),
         "{reason}"
     );
     assert!(reason.contains("Phone settings"), "{reason}");
@@ -5298,7 +5297,6 @@ fn a_locked_voice_account_requests_unlock_instead_of_warming_forever() {
                 interaction_id,
                 choice_id: "cancel".into(),
                 custom_reply: None,
-                username: None,
                 passkey: None,
                 passkey_remember_minutes: None,
                 files: None,
@@ -7244,7 +7242,6 @@ fn row_2279_locked_phone_receives_and_answers_agent_hand_over_without_reason_or_
                 interaction_id: card_id.clone(),
                 choice_id: "decline".into(),
                 custom_reply: None,
-                username: None,
                 passkey: None,
                 passkey_remember_minutes: None,
                 files: None,
@@ -7275,7 +7272,6 @@ fn row_2279_locked_phone_receives_and_answers_agent_hand_over_without_reason_or_
                 interaction_id: card_id.clone(),
                 choice_id: "take_over".into(),
                 custom_reply: Some("extra".into()),
-                username: None,
                 passkey: None,
                 passkey_remember_minutes: None,
                 files: None,
@@ -7294,7 +7290,6 @@ fn row_2279_locked_phone_receives_and_answers_agent_hand_over_without_reason_or_
                 interaction_id: card_id,
                 choice_id: "take_over".into(),
                 custom_reply: None,
-                username: None,
                 passkey: None,
                 passkey_remember_minutes: None,
                 files: None,

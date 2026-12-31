@@ -481,7 +481,14 @@ fn carry_over(
                     .cloned()
             };
             let lives_on = match (find(&before), find(groups)) {
-                (Some(old), Some(new)) => !group_grew(&old, &new),
+                (Some(old), Some(new)) => {
+                    new.per == old.per
+                        && new.labels.is_subset(&old.labels)
+                        && new
+                            .actions
+                            .iter()
+                            .all(|action| old.actions.contains(action))
+                }
                 _ => false,
             };
             if !lives_on {
@@ -507,15 +514,6 @@ fn carry_over(
     Ok(())
 }
 
-fn group_grew(old: &AgentActionGroup, new: &AgentActionGroup) -> bool {
-    new.per != old.per
-        || !new.labels.is_subset(&old.labels)
-        || new
-            .actions
-            .iter()
-            .any(|action| !old.actions.contains(action))
-}
-
 fn carried_switch(
     before: &[AgentActionGroup],
     rules: &AgentRules,
@@ -523,7 +521,7 @@ fn carried_switch(
 ) -> AgentSwitch {
     let start = AgentSwitch::at_first(group);
     let own = match before.iter().find(|old| old.id == group.id) {
-        // The person's own word stands, unless the group now asks for more than they knew.
+        // The person's own word stands, unless the group now does more than they knew.
         Some(old) if start <= AgentSwitch::at_first(old) => rules.switch(old),
         Some(old) => rules.switch(old).max(start),
         None => start,
@@ -531,17 +529,8 @@ fn carried_switch(
     group
         .actions
         .iter()
-        .map(|action| {
-            group_of(before, action)
-                .map(|old| {
-                    if start > AgentSwitch::at_first(old) {
-                        rules.switch(old).max(start)
-                    } else {
-                        rules.switch(old)
-                    }
-                })
-                .unwrap_or(start)
-        })
+        .filter_map(|action| group_of(before, action))
+        .map(|old| rules.switch(old))
         .fold(own, AgentSwitch::max)
 }
 

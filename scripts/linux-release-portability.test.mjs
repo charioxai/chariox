@@ -181,7 +181,6 @@ test('Row 1452: release-bundle assemble rejects a Linux ELF exceeding the GLIBC 
   const sliceImage = await writeSliceImageFixture(join(root, 'slice-image'), sliceBuildContext, process.arch === 'arm64' ? 'arm64' : 'amd64');
   const agentTriggerGateway = join(root, 'agent-trigger-gateway');
   await put(join(agentTriggerGateway, 'agent-trigger-main.mjs'), 'export {};\n');
-  await put(join(agentTriggerGateway, 'workflow-publication-main.mjs'), 'export {};\n');
   await put(join(agentTriggerGateway, 'agent-trigger-assets/viewer.js'), 'export {};\n');
   const releaseBase = 'https://releases.example.test/download';
 
@@ -254,7 +253,7 @@ test('Row 1452: package-runtime-release.mjs rejects a host-built ELF whose GLIBC
   for (const name of ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2']) {
     await put(join(inputs, name), createMinimalLinuxElfFixture('linux-x64', 'codec', name), 0o644);
   }
-  for (const name of ['enrollment-observer.mjs', 'chariox-managed-bootstrap.service', 'workflow-publication-main.mjs', 'agent-trigger-main.mjs', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt']) {
+  for (const name of ['enrollment-observer.mjs', 'chariox-managed-bootstrap.service', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt']) {
     await put(join(inputs, name), `stub-${name}\n`, 0o644);
   }
   const builtinApps = join(root, 'builtin-apps');
@@ -284,7 +283,6 @@ test('Row 1452: package-runtime-release.mjs rejects a host-built ELF whose GLIBC
       '--app-package', join(inputs, 'chariox-app-package'),
       '--worker', join(inputs, 'chariox-app-wasm-worker'),
       '--node-worker', join(inputs, 'chariox-app-node-worker'),
-      '--workflow-publication-gateway', join(inputs, 'workflow-publication-main.mjs'),
       '--relay', join(inputs, 'chariox-relay'),
       '--avcodec', join(inputs, 'libavcodec.so.61'),
       '--avutil', join(inputs, 'libavutil.so.59'),
@@ -294,7 +292,6 @@ test('Row 1452: package-runtime-release.mjs rejects a host-built ELF whose GLIBC
       '--ffmpeg-license', join(inputs, 'COPYING.LGPLv2.1'),
       '--vaapi-license', join(inputs, 'COPYING.VAAPI-MIT'),
       '--ffmpeg-notice', join(inputs, 'FFMPEG-NOTICE.txt'),
-      '--agent-trigger-gateway', join(inputs, 'agent-trigger-main.mjs'),
       '--builtin-apps-dir', builtinApps,
       '--signing-key', keyPem,
       '--source', srcRepo,
@@ -318,7 +315,6 @@ test('Row 1452: package-runtime-release.mjs rejects a host-built ELF whose GLIBC
       '--app-package', join(inputs, 'chariox-app-package'),
       '--worker', join(inputs, 'chariox-app-wasm-worker'),
       '--node-worker', join(inputs, 'chariox-app-node-worker'),
-      '--workflow-publication-gateway', join(inputs, 'workflow-publication-main.mjs'),
       '--relay', join(inputs, 'chariox-relay'),
       '--avcodec', join(inputs, 'libavcodec.so.61'),
       '--avutil', join(inputs, 'libavutil.so.59'),
@@ -328,7 +324,6 @@ test('Row 1452: package-runtime-release.mjs rejects a host-built ELF whose GLIBC
       '--ffmpeg-license', join(inputs, 'COPYING.LGPLv2.1'),
       '--vaapi-license', join(inputs, 'COPYING.VAAPI-MIT'),
       '--ffmpeg-notice', join(inputs, 'FFMPEG-NOTICE.txt'),
-      '--agent-trigger-gateway', join(inputs, 'agent-trigger-main.mjs'),
       '--builtin-apps-dir', builtinApps,
       '--signing-key', keyPem,
       '--source', srcRepo,

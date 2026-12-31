@@ -25,17 +25,17 @@ import { AgentDot } from "../agent-pane.js"
 import { KernelStatus, rowConnectivity } from "../kernel-status.js"
 import { MachineName } from "../machine-name.js"
 import { DataTable, sortRows, type DataTableColumn, type SortState } from "../data-table.js"
-import { useOutsidePressDismiss } from "../dismiss-gesture.js"
 import { Icon } from "../icon.js"
 import { hasProviderIcon, ProviderIcon } from "../provider-icon.js"
 import { ActionControl } from "../action-control.js"
-import { AssistantRowMenu, RoomAgentMenu } from "../lazy-surfaces.js"
+import { RoomAgentMenu } from "../room-agent-menu.js"
 import { RoomSettingsMenu } from "../room-settings.js"
 import { inventoryTableStyles } from "../table-styles.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
 import { useHalfMinuteNow } from "../minute-tick.js"
 import { useStore } from "../use-store.js"
 import { AgentRow, AssistantsMenuSection, CompactFilter, filterSummaries, groupLabel, PanelTop, RoomsSectionHeader, rowPlace, SectionTitle, type RowPlace } from "./agents-panel-parts.js"
+import { AssistantRowMenu } from "./assistant-row-menu.js"
 import type { RevealHit } from "../prepared-rooms.js"
 import { installAgentsPanelStyles } from "../shell-sheets.js"
 import { useScrollIndicator, useStatusRowFlip } from "./agents-panel-motion.js"
@@ -93,13 +93,11 @@ export interface AgentsPanelProps {
   readonly navigator: Navigator
   readonly agents: PersonAgents
   readonly assistants?: readonly PersonAssistantRow[]
-  readonly assistantsLoading?: boolean
   readonly assistantMachines?: readonly { readonly id: KernelId; readonly name: string }[]
   readonly selectedAssistant?: string | null
   readonly onOpenAssistant?: (row: PersonAssistantRow) => void
   readonly onCreateAssistant?: (machineId: KernelId | null) => void
   readonly onSetDefaultAssistant?: (key: string) => void
-  readonly onClearDefaultAssistant?: (key: string) => void
   readonly onRenameAssistant?: (key: string, name: string) => void
   readonly onDeleteAssistant?: (key: string) => void
   readonly onNewRoom?: () => void
@@ -118,8 +116,6 @@ export interface AgentsPanelProps {
   readonly startButton: () => HTMLElement | null
   /** Opens the agent's Room on it; from a search hit, the Room then shows that conversation line. */
   readonly onOpen: (row: PersonAgentRow, revealHit: RevealHit | null) => void
-  /** Prewarms a Room session on pointer hover or press before click so opening paints with its transcript ready. */
-  readonly onWarmRoom?: (kernelId: KernelId, roomId: string, agentId?: string) => void
   readonly changeRoom: (room: AgentsPanelRoomRef, change: RoomChange) => Promise<boolean>
   /** Settings at Archived Rooms: the expanded panel's last line, after Hidden (approved mock r9). */
   readonly onSeeArchive: () => void
@@ -137,7 +133,7 @@ export interface AgentsPanelProps {
   readonly onBack?: () => void
 }
 
-export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assistants = noAssistants, assistantsLoading = false, assistantMachines = noMachines, selectedAssistant = null, onOpenAssistant, onCreateAssistant, onSetDefaultAssistant, onClearDefaultAssistant, onRenameAssistant, onDeleteAssistant, onNewRoom, place, choices, change, collapsedStatuses = [], onToggleStatus, search, onSearch, hiddenOpen: controlledHidden, onToggleHidden, selected, takeFocus, startButton, onOpen, onWarmRoom, changeRoom, onSeeArchive, favoriteRooms, toggleFavorite, openRoom, openProject, pinnedProjects, toggleProjectPin, usageSummaries, onUsageVisible, onBack }: AgentsPanelProps) {
+export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assistants = noAssistants, assistantMachines = noMachines, selectedAssistant = null, onOpenAssistant, onCreateAssistant, onSetDefaultAssistant, onRenameAssistant, onDeleteAssistant, onNewRoom, place, choices, change, collapsedStatuses = [], onToggleStatus, search, onSearch, hiddenOpen: controlledHidden, onToggleHidden, selected, takeFocus, startButton, onOpen, changeRoom, onSeeArchive, favoriteRooms, toggleFavorite, openRoom, openProject, pinnedProjects, toggleProjectPin, usageSummaries, onUsageVisible, onBack }: AgentsPanelProps) {
   const panel = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const thumbRef = useRef<HTMLDivElement>(null)
@@ -215,23 +211,19 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
   // An agent that leaves the list (deleted, or its Room archived) takes its menu with it.
   useEffect(() => { if (rowMenu && !visibleAgents.rows.some(row => personAgentKey(row) === personAgentKey(rowMenu.row))) setRowMenu(null) }, [rowMenu, visibleAgents.rows])
   // Outside click and Esc: a pinned expanded panel goes back to compact (the slot closes an unpinned one). A menu or the search field takes Esc first.
-  useOutsidePressDismiss(
-    () => panel.current?.ownerDocument,
-    pinned && width === "expanded",
-    target => Boolean(
-      panel.current?.contains(target)
-      || startButton()?.contains(target)
-      || target?.closest?.(".provider-menu, .app-popup-layer, .session-flyout-panel, [data-dock], .toast, .undo-toast, .ds-toast, .ds-toast-region"),
-    ),
-    () => place.setWidth("compact"),
-  )
   useEffect(() => {
     if (!pinned || width !== "expanded") return
     const doc = panel.current!.ownerDocument
-    const key = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented && !menu && !rowMenu && !roomMenu) { event.preventDefault(); place.setWidth("compact") } }
-    doc.addEventListener("keydown", key)
-    return () => { doc.removeEventListener("keydown", key) }
-  }, [menu, rowMenu, roomMenu, place, width, pinned])
+    const away = () => place.setWidth("compact")
+    const key = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented && !menu && !rowMenu && !roomMenu) { event.preventDefault(); away() } }
+    const outside = (event: PointerEvent) => {
+      const target = event.target as Element
+      if (panel.current?.contains(target) || startButton()?.contains(target) || target.closest?.(".provider-menu, .app-popup-layer, .session-flyout-panel, [data-dock], .toast, .undo-toast, .ds-toast, .ds-toast-region")) return
+      away()
+    }
+    doc.addEventListener("keydown", key); doc.addEventListener("pointerdown", outside, { passive: true })
+    return () => { doc.removeEventListener("keydown", key); doc.removeEventListener("pointerdown", outside) }
+  }, [menu, rowMenu, roomMenu, place, startButton, width, pinned])
   useEffect(() => {
     if (takeFocus) panel.current?.querySelector<HTMLInputElement>(".agents-search input")?.focus({ preventScroll: true })
     // The selected agent is in view when the panel opens; skip DOM query/reflow when nothing is selected,
@@ -325,12 +317,6 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
   )
   const view = { ...baseView, sections }
   const query = search.trim()
-  const topSearchRow = query ? view.sections.find(s => !s.hidden && s.rows.length > 0)?.rows[0]?.row : undefined
-  useEffect(() => {
-    if (!onWarmRoom || !topSearchRow) return
-    const timer = setTimeout(() => onWarmRoom(topSearchRow.kernel_id, topSearchRow.room_id, topSearchRow.agent_id), 120)
-    return () => clearTimeout(timer)
-  }, [onWarmRoom, topSearchRow?.kernel_id, topSearchRow?.room_id, topSearchRow?.agent_id])
   const folded = (section: (typeof view.sections)[number]) => !query && (section.hidden ? !hiddenOpen : group === "status" && collapsedStatuses.includes(section.key as PersonAgentStatus))
   let firstRows = PHONE_INITIAL_ROWS
   if (!phoneFullRows || opened.current === undefined) {
@@ -343,7 +329,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
   }
   const [assistantMachineId, setAssistantMachineId] = useState<string | null>(null)
   const [assistantMenu, setAssistantMenu] = useState<{ readonly key: string; readonly anchor: HTMLElement } | null>(null)
-  const hasAssistantActions = Boolean(onSetDefaultAssistant || onClearDefaultAssistant || onRenameAssistant || onDeleteAssistant)
+  const hasAssistantActions = Boolean(onSetDefaultAssistant || onRenameAssistant || onDeleteAssistant)
   const activeAssistantMenuRow = assistantMenu ? assistants.find(row => assistantKey(row) === assistantMenu.key) ?? null : null
   useEffect(() => {
     if (assistantMenu && !activeAssistantMenuRow) setAssistantMenu(null)
@@ -365,14 +351,14 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
   const assistantsEmptyText = shownAssistants.length > 0
     ? null
     : assistants.length === 0
-      ? (assistantsLoading ? null : "No assistants yet.")
+      ? "No assistants yet."
       : effectiveAssistantMachineId
         ? `No assistants on ${assistantMachineLabel}.`
         : `No assistants match “${query}”.`
   const roomAgentCount = view.sections.reduce((total, section) => total + (section.hidden ? 0 : section.rows.length), 0)
-  const statusGroups = group === "status" ? view.sections.map(s => [s.key, s.rows.map(r => personAgentKey(r.row))] as const) : []
+  const statusSignature = group === "status" ? view.sections.map(s => `${s.key}:${s.rows.map(r => personAgentKey(r.row)).join(",")}`).join("|") : ""
   const flipResetKey = `${group}|${width}|${tableSort ? `${tableSort.key}:${tableSort.direction}` : "default"}|${hiddenOpen}|${collapsedStatuses.join(",")}|${query}|${JSON.stringify(filters)}`
-  useStatusRowFlip(listRef, group === "status", ".agents-item", "data-section", el => el.querySelector<HTMLElement>("[data-agent]")?.dataset.agent ?? null, flipResetKey, statusGroups, Boolean(place.phone))
+  useStatusRowFlip(listRef, group === "status", ".agents-item", "data-section", el => el.querySelector<HTMLElement>("[data-agent]")?.dataset.agent ?? null, flipResetKey, statusSignature, Boolean(place.phone))
   const setFilters = (next: (current: typeof filters) => typeof filters) => change(current => ({ ...current, filters: narrowFilters(agents, next(narrowFilters(agents, current.filters))) }))
   const toggle = (values: readonly string[], value: string) => values.includes(value) ? values.filter(entry => entry !== value) : [...values, value]
   const choose = (kind: "machines" | "projects" | "rooms") => (value: string | null) => setFilters(current => ({ ...current, [kind]: value === null ? [] : toggle(current[kind], value) }))
@@ -403,7 +389,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
       <PanelTop width={width} pinned={pinned} search={search} onSearch={onSearch} onPin={() => place.setPinned(!pinned)} onWidth={() => changeWidth(width === "compact" ? "expanded" : "compact")} onBack={onBack} />
       <AssistantsMenuSection
         rows={shownAssistants}
-        totalCount={assistantsLoading && assistants.length === 0 ? null : effectiveAssistantMachineId || query ? shownAssistants.length : assistants.length}
+        totalCount={effectiveAssistantMachineId || query ? shownAssistants.length : assistants.length}
         machineLabel={assistantMachineLabel}
         machineFiltered={effectiveAssistantMachineId !== null}
         machineMenuOpen={menu?.kind === "assistants-machine"}
@@ -465,7 +451,6 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
             onRoomMenu={setRoomMenu}
             onRowMenu={setRowMenu}
             onOpen={open}
-            onWarmRoom={onWarmRoom}
           />
         ) : (() => {
           let rowBudget = place.phone && !phoneFullRows && !query ? firstRows : Infinity
@@ -480,7 +465,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
               <section key={section.key} className="agents-section" data-section={section.key}>
                 <header className="agents-section-header">
                   <SectionTitle label={section.label} count={section.rows.length} hidden={section.hidden} collapsible={isStatus} collapsed={collapsed} onToggle={toggleSection}
-                    openKind={section.project ? openProject && "project" : section.room ? openRoom && "room" : undefined} onWarm={section.room && onWarmRoom ? () => onWarmRoom(section.room!.kernel_id, section.room!.room_id) : undefined} onOpen={() => { if (section.room) openRoom?.(section.room); else if (section.project) openProject?.(section.project) }} />
+                    openKind={section.project ? openProject && "project" : section.room ? openRoom && "room" : undefined} onOpen={() => { if (section.room) openRoom?.(section.room); else if (section.project) openProject?.(section.project) }} />
                   {section.project ? <span className="agents-section-actions">
                     <FavoriteButton kind="project" name={section.project.name} favorite={pinnedProjects.includes(`${section.project.kernel_id}/${section.project.project_id}`)} toggle={() => toggleProjectPin(section.project!)} />
                   </span> : null}
@@ -494,7 +479,6 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
                   <Fragment key={personAgentKey(row)}>
                     <AgentRow row={row} where={rowPlace(view.show, row)} chip={chip} active={personAgentKey(row) === selected} menuOpen={rowMenu !== null && personAgentKey(rowMenu.row) === personAgentKey(row)} now={waitClock} matchBelow={Boolean(hit)}
                       onMenu={anchorElement => { ensureAgentsPanelMoreStyles(); setRowMenu(current => current && personAgentKey(current.row) === personAgentKey(row) ? null : { row, anchor: anchorElement }) }}
-                      onWarm={onWarmRoom ? () => onWarmRoom(row.kernel_id, row.room_id, row.agent_id) : undefined}
                       onOpen={() => open(row, null)} />
                     {hit ? <ActionControl action="room.open"><NavRowButton className="agents-row-match" data-agent-match={personAgentKey(row)} onClick={() => open(row, hit)}>
                       <span><Highlight line={hit.line} query={query} /></span>
@@ -520,7 +504,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
       {menu?.kind === "project" ? <MultiChooser anchor={menu.anchor} beside={inPopover && !place.phone} label="Projects" all={filters.projects.length === 0} choices={view.offered.projects} chosen={filters.projects} choose={choose("projects")} close={() => setMenu(null)} /> : null}
       {menu?.kind === "room" ? <MultiChooser anchor={menu.anchor} beside={inPopover && !place.phone} label="Rooms" all={filters.rooms.length === 0} choices={view.offered.rooms} chosen={filters.rooms} choose={choose("rooms")} close={() => setMenu(null)} /> : null}
       {menu?.kind === "group" ? <MultiChooser anchor={menu.anchor} beside={inPopover && !place.phone} label="Group by" single choices={(["status", "room", "project", "machine"] as const).map(value => ({ value, label: groupLabel[value] }))} chosen={[group]} choose={value => { if (value) change(current => ({ ...current, group: value as AgentsPanelGroup })); setMenu(null) }} close={() => setMenu(null)} /> : null}
-      {assistantMenu && activeAssistantMenuRow ? <AssistantRowMenu key={assistantMenu.key} row={activeAssistantMenuRow} anchor={assistantMenu.anchor} isDefault={defaultAssistantKey !== null && assistantKey(activeAssistantMenuRow) === defaultAssistantKey} onSetDefault={onSetDefaultAssistant} onClearDefault={onClearDefaultAssistant} onRename={onRenameAssistant} onDelete={onDeleteAssistant} onClose={() => setAssistantMenu(null)} /> : null}
+      {assistantMenu && activeAssistantMenuRow ? <AssistantRowMenu key={assistantMenu.key} row={activeAssistantMenuRow} anchor={assistantMenu.anchor} onSetDefault={onSetDefaultAssistant} onRename={onRenameAssistant} onDelete={onDeleteAssistant} onClose={() => setAssistantMenu(null)} /> : null}
       {rowMenu ? <RoomAgentMenu key={personAgentKey(rowMenu.row)} navigator={navigator} target={{ kernelId: rowMenu.row.kernel_id, sessionId: rowMenu.row.room_id, agentId: rowMenu.row.agent_id }}
         agent={{ name: rowMenu.row.name }} anchor={rowMenu.anchor} hide={rowMenu.row.hidden ? undefined : () => { void navigator.prompts.hideAgent({ kernelId: rowMenu.row.kernel_id, sessionId: rowMenu.row.room_id, agentId: rowMenu.row.agent_id }, true) }} onClose={() => setRowMenu(null)} /> : null}
       {roomMenu ? <RoomSettingsMenu key={`${roomMenu.room.kernel_id}/${roomMenu.room.room_id}`} title={roomMenu.room.name} trigger={roomMenu.anchor} {...roomMenu.action ? { initialAction: roomMenu.action } : {}}
@@ -546,7 +530,15 @@ function FilterPopover({ anchor, values, group, open, onRow, close }: {
 }) {
   const panel = useRef<HTMLDivElement>(null)
   // A click in one of its lists (they sit beside it, outside its box) leaves the popover open.
-  useChoiceMenu(anchor, panel, close, values, "auto", true, false, null, undefined, ".agents-filter-menu")
+  const lastDown = useRef<Element | null>(null)
+  useEffect(() => {
+    const doc = anchor.ownerDocument
+    const down = (event: PointerEvent) => { lastDown.current = event.target as Element }
+    const key = () => { lastDown.current = null }
+    doc.addEventListener("pointerdown", down, { capture: true, passive: true }); doc.addEventListener("keydown", key, true)
+    return () => { doc.removeEventListener("pointerdown", down, true); doc.removeEventListener("keydown", key, true) }
+  }, [anchor])
+  useChoiceMenu(anchor, panel, () => { if (!lastDown.current?.closest?.(".agents-filter-menu")) close() }, values)
   const host = anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body
   const row = (kind: "machine" | "project" | "room" | "group", label: string, value: string) => {
     const props = { type: "button" as const, role: "menuitem" as const, className: `agent-option-row agents-filter-row${open === kind ? " open" : ""}`, "data-filter-row": kind, "aria-haspopup": "menu" as const, "aria-expanded": open === kind, "aria-label": `${label}: ${value}`, onClick: onRow(kind) }
@@ -573,7 +565,7 @@ const agentDotOf = (row: PersonAgentRow) => row.unreachable ? "unreachable" as c
 /** Expanded Agents list rendered through the shared sortable DataTable (Row 535). */
 function ExpandedAgentsTable({
   columns, sections, show, group, collapsedStatuses, onToggleStatus, sort, onSortChange, hiddenOpen, onToggleHidden, query, selected, now, rowMenu, agentUsage,
-  favoriteRooms, pinnedProjects, openRoom, openProject, toggleFavorite, toggleProjectPin, onRoomMenu, onRowMenu, onOpen, onWarmRoom,
+  favoriteRooms, pinnedProjects, openRoom, openProject, toggleFavorite, toggleProjectPin, onRoomMenu, onRowMenu, onOpen,
 }: {
   readonly columns: readonly DataTableColumn<AgentsPanelRow>[]
   readonly sections: readonly AgentsPanelSection[]
@@ -599,7 +591,6 @@ function ExpandedAgentsTable({
   readonly onRoomMenu: (menu: RoomMenu) => void
   readonly onRowMenu: (next: (current: { readonly row: PersonAgentRow; readonly anchor: HTMLElement } | null) => { readonly row: PersonAgentRow; readonly anchor: HTMLElement } | null) => void
   readonly onOpen: (row: PersonAgentRow, hit: AgentSearchHit | null) => void
-  readonly onWarmRoom?: (kernelId: KernelId, roomId: string, agentId?: string) => void
 }) {
   const items: ExpandedTableItem[] = []
   for (const section of sections) {
@@ -630,7 +621,7 @@ function ExpandedAgentsTable({
               <td colSpan={columns.length}>
                 <div className="agents-section-header">
                   <SectionTitle label={section.label} count={section.rows.length} hidden={section.hidden} collapsible={isStatus} collapsed={collapsed} onToggle={toggleSection}
-                    openKind={section.project ? openProject && "project" : section.room ? openRoom && "room" : undefined} onWarm={section.room && onWarmRoom ? () => onWarmRoom(section.room!.kernel_id, section.room!.room_id) : undefined} onOpen={() => { if (section.room) openRoom?.(section.room); else if (section.project) openProject?.(section.project) }} />
+                    openKind={section.project ? openProject && "project" : section.room ? openRoom && "room" : undefined} onOpen={() => { if (section.room) openRoom?.(section.room); else if (section.project) openProject?.(section.project) }} />
                   {section.project ? <span className="agents-section-actions">
                     <FavoriteButton kind="project" name={section.project.name} favorite={pinnedProjects.includes(`${section.project.kernel_id}/${section.project.project_id}`)} toggle={() => toggleProjectPin(section.project!)} />
                   </span> : null}
@@ -656,7 +647,7 @@ function ExpandedAgentsTable({
           <Fragment key={key}>
             <tr className={`agents-table-row${menuOpen ? " menu-open" : ""}`} data-agent-row={key}>
               <td>
-                <ActionControl action="room.open"><OpenArea className={`inner-list-row nav-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`} data-agent={key} data-status={dot} aria-pressed={active} onPointerEnter={onWarmRoom ? () => onWarmRoom(row.kernel_id, row.room_id, row.agent_id) : undefined} onPointerDown={onWarmRoom ? () => onWarmRoom(row.kernel_id, row.room_id, row.agent_id) : undefined} onClick={() => onOpen(row, null)}>
+                <ActionControl action="room.open"><OpenArea className={`inner-list-row nav-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`} data-agent={key} data-status={dot} aria-pressed={active} onClick={() => onOpen(row, null)}>
                   <span className="room-agent-content agents-cell-agent">
                     <span className="room-agent-primary" data-active-dot={dot !== "idle" ? "true" : undefined}><strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong><span className="room-agent-state" data-has-time={dot === "idle" && settled !== null && now - settled >= 60_000 ? "true" : undefined}>{dot !== "idle" || settled === null || now - settled < 60_000 ? null : <time dateTime={new Date(settled).toISOString()} aria-label={`Updated ${formatElapsed(settled, now)} ago`}>{formatElapsed(settled, now)}</time>}<AgentDot status={dot} /></span></span>
                     <span className="room-agent-secondary" data-empty={!row.worktree && !hasProviderIcon(row.provider) ? "true" : undefined}>

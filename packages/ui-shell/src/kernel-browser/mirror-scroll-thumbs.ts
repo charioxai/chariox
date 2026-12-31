@@ -159,10 +159,10 @@ export function createMirrorScrollThumbs(parent: HTMLElement): MirrorScrollThumb
   let scrollers: { x: Measured | null; y: Measured | null } = { x: null, y: null }
   const later = () => { measure ??= doc.defaultView?.requestAnimationFrame(() => { measure = undefined; update() }) }
 
-  const hold = (axis: "x" | "y") => { const thumb = thumbOf(axis); if (!thumb.hidden && thumb.dataset.shown === undefined) thumb.dataset.shown = "" }
+  const hold = (axis: "x" | "y") => { const thumb = thumbOf(axis); if (!thumb.hidden) thumb.dataset.shown = "" }
   const release = (axis?: "x" | "y") => {
-    if (axis) { const thumb = thumbOf(axis); if (thumb.dataset.shown !== undefined) delete thumb.dataset.shown; return }
-    for (const thumb of thumbs) if (thumb.dataset.shown !== undefined) delete thumb.dataset.shown
+    if (axis) { delete thumbOf(axis).dataset.shown; return }
+    for (const thumb of thumbs) delete thumb.dataset.shown
   }
   const clearFades = () => { clearTimeout(fades.x); clearTimeout(fades.y); fades.x = fades.y = undefined }
   const show = (axis: "x" | "y") => {

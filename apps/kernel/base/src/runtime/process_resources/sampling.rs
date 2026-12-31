@@ -1571,18 +1571,6 @@ mod marker_cache_tests {
             .spawn()
             .unwrap();
         let pid = job.id();
-        let expected = marker_entry(&marker);
-        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !super::super::process_environment::read(pid).is_ok_and(|env| {
-            env.split(|byte| *byte == 0)
-                .any(|entry| entry == expected.as_bytes())
-        }) {
-            assert!(
-                std::time::Instant::now() < ready_deadline,
-                "spawned sleep never exposed its environment"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
         let mut tree = ProcessTree::new(std::process::id());
         // Stands for the unmarked process that held this PID first.
         tree.set_marker("another-workload");

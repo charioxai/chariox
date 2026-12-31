@@ -74,7 +74,7 @@ export const COMMANDS: readonly CommandSpec[] = [
     flags: [KERNEL, { name: "--provider", value: "PROVIDER", required: true }, { name: "--model", value: "MODEL" }, { name: "--account", value: "PROFILE" }, { name: "--effort", value: "EFFORT" }, { name: "--name", value: "NAME" }, { name: "--default" }, SOCKET],
     summary: "create an assistant with these choices (the rest are the machine's defaults); --default makes it the machine's default; prints the assistant",
   },
-  { name: "assistant default", brief: "Set or clear the default assistant", flags: [KERNEL, { name: "--clear" }, SOCKET], args: ["[ASSISTANT_ID]"], summary: "make ASSISTANT_ID the machine's default assistant, or pass --clear [ASSISTANT_ID] to clear the default mark without giving it to another assistant" },
+  { name: "assistant default", brief: "Make an assistant the default", flags: [KERNEL, SOCKET], args: ["ASSISTANT_ID"], summary: "make it the machine's default assistant, the one a prompt with no ASSISTANT_ID goes to" },
   { name: "assistant rename", brief: "Rename an assistant", flags: [KERNEL, SOCKET], args: ["ASSISTANT_ID", "NAME"], summary: "give the assistant a new name" },
   { name: "assistant delete", brief: "Delete an assistant", flags: [KERNEL, SOCKET], args: ["ASSISTANT_ID"], summary: "end the assistant's conversation and remove its folder" },
   { name: "assistant prompt", brief: "Send a prompt to an assistant", flags: [KERNEL, SOCKET], args: ["[ASSISTANT_ID]"], summary: "send the text after -- to the assistant, or to the machine's default without ASSISTANT_ID (with no default, make one with chariox assistant new --default); prints submitted once it is queued" },
@@ -392,15 +392,7 @@ export function parseArguments(command: string, argv: readonly string[]): { flag
   }
   const required = spec.args?.filter(arg => !arg.startsWith("[")).length ?? 0
   const variadic = spec.args?.some(arg => arg.includes("...")) ?? false
-  if (positionals.length < required || (!variadic && positionals.length > (spec.args?.length ?? 0))) {
-    if (command === "request" && positionals.length > 0) {
-      throw new CommandFailure(
-        "usage",
-        "chariox request reads one JSON request object from standard input, not from command arguments. Example: printf '%s\\n' '{\"ListSessions\":null}' | chariox request",
-      )
-    }
-    throw new CommandFailure("usage", usage(spec))
-  }
+  if (positionals.length < required || (!variadic && positionals.length > (spec.args?.length ?? 0))) throw new CommandFailure("usage", usage(spec))
   return { flags: values, repeated, positionals }
 }
 

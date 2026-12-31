@@ -42,7 +42,6 @@ export interface ShellUiStateInput {
   readonly totals?: PersonAgentTotals
   readonly topBarFixed?: boolean
   readonly headersHidden?: boolean
-  readonly promptHidden?: boolean
   readonly fullscreen?: boolean
   readonly notice?: string | null
   readonly browsers?: readonly BrowserChromeSnapshot[]
@@ -126,7 +125,7 @@ export function shellUiState(input: ShellUiStateInput): Readonly<Record<string, 
   let controls = [
     ...input.dock.kept.map(app => `dock:${app}`),
     "dock:menu",
-    ...(phone ? ["bar:desk-overview", "phone:switcher"] : ["bar:toggle-dock", "bar:desk-overview", input.promptHidden ? "prompt:show" : "prompt:hide"]),
+    ...(phone ? ["bar:desk-overview", "phone:switcher"] : ["bar:toggle-dock", "bar:desk-overview"]),
     ...desktopAppControls.slice(0, 48).map(app => `app:${app.installationId}`),
     ...windows.filter(each => each.desk === state.activeDeskId && !each.minimized && (!phone || each.focused)).map(each => `window:${each.id}`),
     ...(input.panel.open ? (phone ? ["panel:search"] : ["panel:pin", "panel:width", "panel:filters", "panel:search"]) : []),
@@ -230,7 +229,6 @@ export function shellUiState(input: ShellUiStateInput): Readonly<Record<string, 
     ...(input.totals ? { agents: input.totals } : {}),
     ...(input.topBarFixed !== undefined ? { topBarFixed: input.topBarFixed } : {}),
     ...(input.headersHidden !== undefined ? { headersHidden: input.headersHidden } : {}),
-    ...(input.promptHidden !== undefined ? { promptHidden: input.promptHidden } : {}),
     ...(input.fullscreen !== undefined ? { fullscreen: input.fullscreen } : {}),
     ...(input.notice ? { notice: clip(input.notice, 200) } : {}),
     ...(browsers && browsers.length > 0 ? { browsers } : {}),

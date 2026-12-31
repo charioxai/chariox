@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-loaded streaming dictation runner (P2 Listen + conversation barge-in).
 // Kept out of the initial bundle and imported dynamically only when live PCM streaming starts.
-import { createKernelDictationPort, dictationMessage, DictationServiceError } from "@chariox/terminal-domain/dictation"
+import { createKernelDictationPort } from "@chariox/terminal-domain/dictation"
 import {
   deviceLockRefusal,
   DICTATION_MAX_AUDIO_BYTES,
   DICTATION_MAX_DURATION_SECONDS,
+  dictationMessage,
   DictationRecorderError,
+  DictationServiceError,
   type DictationCapture,
   type DictationFailure,
   type DictationNotice,
@@ -74,31 +76,6 @@ export async function unmuteMicrophone(
   return unmuteKernelDefaultInput(navigator, kernelId)
 }
 
-export function nextDictationLevels(current: readonly number[], raw: number): readonly number[] | null {
-  const clamped = Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0
-  const value = clamped > 0.01 ? Math.round(clamped * 100) / 100 : 0
-  if (value === 0 && current.every(level => level === 0)) return null
-  return [...current.slice(1), value]
-}
-
-export async function runUnmuteAndRetry(params: {
-  readonly options: StreamingDictationOptions
-  readonly deviceKernelId: NonNullable<StreamingDictationOptions["kernelId"]>
-  readonly notify: (message: string | null) => void
-  readonly onUnmuted: () => void
-}): Promise<void> {
-  try {
-    const ok = await unmuteMicrophone(params.options.navigator, params.deviceKernelId)
-    if (!ok) {
-      params.notify("Could not unmute microphone. Check Sound settings and try again.")
-      return
-    }
-    params.onUnmuted()
-  } catch {
-    params.notify("Could not unmute microphone. Check Sound settings and try again.")
-  }
-}
-
 export function createDictationCapture(params: {
   readonly options: StreamingDictationOptions
   readonly port?: DictationPort | undefined
@@ -112,19 +89,17 @@ export function createDictationCapture(params: {
   readonly onStopping?: () => void
   readonly onNotice?: (notice: DictationNotice) => void
 }): DictationCapture | null {
-  const effectiveKernelId = params.options.captureKernelId ?? params.options.kernelId ?? null
-  // Room/agent context belongs to the Room's kernel, not a different local device kernel.
-  const effectiveContext = effectiveKernelId === params.options.kernelId ? params.options.context : undefined
+  const effectiveKernelId = params.options.kernelId ?? params.options.captureKernelId ?? null
   const port = params.port ?? createKernelDictationPort({
     recorder: params.options.recorder,
     dictation: params.options.navigator.dictation,
     kernelId: effectiveKernelId,
-    ...(effectiveContext ? { context: effectiveContext } : {}),
+    ...(params.options.context ? { context: params.options.context } : {}),
     ...(params.options.maxDurationMs !== undefined ? { maxDurationMs: params.options.maxDurationMs } : {}),
     ...(params.options.maxAudioBytes !== undefined ? { maxAudioBytes: params.options.maxAudioBytes } : {}),
   })
   if (params.options.recorder?.beginLive && effectiveKernelId) {
-    return createStreamingDictationCapture({ ...params, options: { ...params.options, kernelId: effectiveKernelId, context: effectiveContext }, port })
+    return createStreamingDictationCapture({ ...params, options: { ...params.options, kernelId: effectiveKernelId }, port })
   }
   const prepared = port.createCapture({
     onWords: params.onWords,

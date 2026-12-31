@@ -308,21 +308,8 @@ impl KernelRuntimeState {
             Ok(None) => Ok(None),
             Err(error @ DaemonError::CloudDiscoveryLimited { .. }) => Err(error),
             Err(error) if error.to_string().contains(AMBIGUOUS_MACHINE) => Err(error),
-            // This look waited for a Cloud that does not answer; the next ones would do so too.
-            Err(error) if self.only_a_silent_cloud_could_find(name).await => Err(error),
             Ok(Some(_)) | Err(_) => Ok(kernel_ref),
         }
-    }
-
-    async fn only_a_silent_cloud_could_find(&self, kernel_ref: &str) -> bool {
-        let config = self.owned.config_projection.snapshot();
-        if !crate::transport::relay_discovery::authorization::cloud_is_silent(&config) {
-            return false;
-        }
-        let route = self
-            .with_app_side_effect(|app| app.remote_worker_route())
-            .await;
-        !route.is_found_without_cloud(kernel_ref.trim()).await
     }
 
     /// Messages, steers or cancels `agent` of `room` on `kernel`; answers the target's stamp and
@@ -393,14 +380,14 @@ impl KernelRuntimeState {
         }
     }
 
-    /// Follows `target` on `kernel` under `subscription`; answers the followed agent's stamp and optional alias.
+    /// Follows `target` on `kernel` under `subscription`; answers the followed agent's stamp.
     pub async fn follow_peer_agent(
         &self,
         sender: &crate::agent::AgentInstance,
         kernel: &str,
         target: PeerAgentAddress,
         subscription: String,
-    ) -> Result<(PeerAgentStamp, Option<String>), DaemonError> {
+    ) -> Result<PeerAgentStamp, DaemonError> {
         if sender.is_sub_agent() {
             return Err(refused(kernel, PeerAgentRefusal::SubAgentCaller));
         }
@@ -414,7 +401,7 @@ impl KernelRuntimeState {
             generation: PEER_FOLLOW_GENERATION,
         };
         match self.peer_agent_link(&caller.owner, kernel, request).await? {
-            RelayPeerResponse::PeerAgentSubscribed { target, alias, .. } => Ok((target, alias)),
+            RelayPeerResponse::PeerAgentSubscribed { target, .. } => Ok(target),
             RelayPeerResponse::PeerAgentRefused { refusal, .. } => Err(refused(kernel, refusal)),
             _ => Err(kernel_unreachable(kernel)),
         }
@@ -573,23 +560,13 @@ impl KernelRuntimeState {
             }
         };
         let follow_registration_id = match (follow, task) {
-            (Some(follow), Some((task, prompt))) => {
-                let reg_id = self.register_peer_follow(
-                    &task,
-                    &prompt,
-                    follow.subscription_id,
-                    &agent,
-                    source_cursor,
-                )?;
-                let trimmed = alias.trim();
-                if !trimmed.is_empty() {
-                    let _ = self
-                        .owned
-                        .durable_state_store
-                        .set_agent_registration_label(&reg_id, &format!("agent {trimmed}"));
-                }
-                Some(reg_id)
-            }
+            (Some(follow), Some((task, prompt))) => Some(self.register_peer_follow(
+                &task,
+                &prompt,
+                follow.subscription_id,
+                &agent,
+                source_cursor,
+            )?),
             _ => None,
         };
         Ok(RoomPeerSpawned {

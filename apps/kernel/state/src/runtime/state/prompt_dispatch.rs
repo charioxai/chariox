@@ -453,11 +453,7 @@ impl KernelRuntimeState {
             .provider_run_projection
             .get_for_agent(session_id, agent_id)
         {
-            if !matches!(
-                projected.state(),
-                crate::provider::ProviderRunState::Starting
-                    | crate::provider::ProviderRunState::Running
-            ) {
+            if projected.state() != crate::provider::ProviderRunState::Running {
                 return Err(DaemonError::InvalidProviderRunState {
                     provider_run_id: projected.id().to_string(),
                     state: projected.state(),
@@ -1507,10 +1503,7 @@ impl KernelRuntimeState {
         }
         .await;
         drop(prepared);
-        if result.is_ok() {
-            self.end_task_of_late_steer(session_id, target_agent_id, prompt_id)
-                .await;
-        } else {
+        if result.is_err() {
             // Completion may have found the reserved head and left the run
             // idle. Resume the retained queue after releasing its reservation.
             self.spawn_idle_local_prompt_queue_promotion(session_id, target_agent_id)?;
@@ -1575,20 +1568,12 @@ impl KernelRuntimeState {
         }
         .await;
         drop(prepared);
-        match result {
-            Ok(mut sent) => {
-                self.end_task_of_late_steer(session_id, target_agent_id, prompt_id)
-                    .await;
-                sent.session = owned.session_snapshot(session_id)?;
-                Ok(sent)
-            }
-            Err(error) => {
-                // The turn may have ended behind the reserved message: send the
-                // message as the next turn now that its reservation is gone.
-                self.spawn_idle_local_prompt_queue_promotion(session_id, target_agent_id)?;
-                Err(error)
-            }
+        if result.is_err() {
+            // The turn may have ended behind the reserved message: send the
+            // message as the next turn now that its reservation is gone.
+            self.spawn_idle_local_prompt_queue_promotion(session_id, target_agent_id)?;
         }
+        result
     }
 
     /// A person's "Send now". When the turn it was meant for ends by itself in that moment, the

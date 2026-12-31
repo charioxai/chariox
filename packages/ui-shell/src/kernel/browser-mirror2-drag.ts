@@ -4,7 +4,7 @@
 export type MirrorPageDrag = { kind: 'drag'; x: number; y: number; to_x: number; to_y: number }
 
 const DRAG_CURSOR = /^(?:move|grab|grabbing|all-scroll|col-resize|row-resize|ns-resize|ew-resize|nesw-resize|nwse-resize|[ns]?[ew]-resize|[ns]-resize)$/
-const WIDGET_TARGET = 'button,canvas,img,video,[role="slider"],[role="scrollbar"]'
+const WIDGET_TARGET = 'canvas,img,video,[role="slider"],[role="scrollbar"]'
 const userSelect = (style: CSSStyleDeclaration | undefined): string => style?.userSelect || style?.getPropertyValue('-webkit-user-select') || ''
 
 const FOCUSABLE = 'a[href],area[href],button:not(:disabled),input:not(:disabled):not([type="hidden"]),select:not(:disabled),textarea:not(:disabled),details>summary:first-of-type,[contenteditable]:not([contenteditable="false"])'
@@ -26,6 +26,13 @@ function closestComposed(target: Element, selector: string): Element | null {
     if (el.matches?.(selector)) return el
   }
   return null
+}
+
+function composedContains(ancestor: Element, target: Element): boolean {
+  for (let el: Element | null = target, depth = 0; el && depth < 512; el = composedParent(el), depth++) {
+    if (el === ancestor) return true
+  }
+  return false
 }
 
 /** Nearest mouse-focusable element for a prevented pointerdown, matching Chrome's native press focus target. */
@@ -95,20 +102,47 @@ export function forwardsDrag(doc: Document, target: Element, x: number, y: numbe
   const cursor = style?.cursor ?? ''
   if (isDraggable(target) || DRAG_CURSOR.test(cursor) || userSelect(style) === 'none' || isUnselectable(doc, target) || closestComposed(target, WIDGET_TARGET) || (closestComposed(target, 'svg') && !closestComposed(target, 'text,tspan'))) return true
   if (cursor === 'text') return false
-  // Forward drags only for actual drag widgets or unselectable areas above; ordinary page content
-  // and surrounding padding/gutters keep local text selection (row 2925). When pressing a shadow
-  // host whose event was retargeted, inspect its composed shadow text for user-select: none.
+  // A caret API also returns the nearest text when the pointer is over an icon.
+  // Keep selection when the press falls within a glyph's line-height box (with natural edge slack)
+  // or on the same line inside the text's own parent element.
+  // Text inside open shadow roots: the composed caret API names it (caretRangeFromPoint stops at the host).
   const roots = shadowRootsOf(target)
-  if (roots.length) {
-    const caretPos = (doc as CaretPositionDocument).caretPositionFromPoint?.(x, y, { shadowRoots: roots })
-    const node = caretPos?.offsetNode
-    if (node?.nodeType === 3 && node.textContent?.length) {
-      const parent = node.parentElement
-      const textStyle = parent ? view?.getComputedStyle(parent) : style
-      if (userSelect(textStyle) === 'none') return true
+  const caretPos = roots.length ? (doc as CaretPositionDocument).caretPositionFromPoint?.(x, y, { shadowRoots: roots }) : null
+  let node: Node | null | undefined
+  let offset = 0
+  if (caretPos) {
+    node = caretPos.offsetNode
+    offset = caretPos.offset
+  } else {
+    const range = doc.caretRangeFromPoint?.(x, y)
+    node = range?.startContainer
+    offset = range?.startOffset ?? 0
+  }
+  if (node?.nodeType === 3 && node.textContent?.length) {
+    const parent = node.parentElement
+    const textStyle = parent ? view?.getComputedStyle(parent) : style
+    if (userSelect(textStyle) === 'none') return true
+    const fontSize = Number.parseFloat(textStyle?.fontSize ?? '') || 16
+    const lineHeight = Number.parseFloat(textStyle?.lineHeight ?? '') || fontSize * 1.2
+    const padX = Math.max(12, Math.min(24, fontSize * 0.75))
+    const onTextElement = parent !== null && composedContains(parent, target)
+    const hits = (rect: DOMRect): boolean => {
+      const padY = Math.max(4, Math.min(24, (lineHeight - rect.height) / 2))
+      if (y < rect.top - padY || y > rect.bottom + padY) return false
+      if (x >= rect.left - padX && x <= rect.right + padX) return true
+      if (!onTextElement) return false
+      const box = parent.getBoundingClientRect()
+      return x >= box.left && x <= box.right
+    }
+    const at = Math.min(offset, node.textContent.length - 1)
+    const glyph = doc.createRange(); glyph.setStart(node, at); glyph.setEnd(node, at + 1)
+    for (const rect of glyph.getClientRects()) if (hits(rect)) return false
+    if (at > 0) {
+      glyph.setStart(node, at - 1); glyph.setEnd(node, at)
+      for (const rect of glyph.getClientRects()) if (hits(rect)) return false
     }
   }
-  return false
+  return true
 }
 
 export function pageDragPoint(doc: Document, frame: HTMLIFrameElement, x: number, y: number): { x: number; y: number } | null {

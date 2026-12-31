@@ -978,7 +978,6 @@ impl KernelRuntimeState {
                 agent_id,
             );
         }
-        let provider_run_snapshot = provider_run.clone();
         owned.provider_run_projection.update(provider_run);
         let terminal_failure = poll_result
             .terminal_failure
@@ -1049,49 +1048,17 @@ impl KernelRuntimeState {
                 })
                 .unwrap_or_else(|| failure.notice())
         });
-        if settle_prompt
-            && failure
-                .as_ref()
-                .is_some_and(crate::provider::TurnOutcome::is_error)
-            && native_error.as_deref().is_some_and(|message| {
-                crate::app::is_opencode_compaction_poison_failure(&provider_run_snapshot, message)
+        if active_prompt
+            .as_ref()
+            .zip(failure.as_ref())
+            .is_some_and(|(prompt, failure)| {
+                owned.home_decides_failed_turn(provider_run_id, prompt, failure)
             })
         {
-            // Flush any earlier output batches into durable history before deciding whether
-            // this turn is untouched and eligible for silent compaction-poison replay.
-            self.flush_provider_history(provider_run_id).await?;
-        }
-        let suppress_opencode_compaction_replay = settle_prompt
-            && failure
-                .as_ref()
-                .is_some_and(crate::provider::TurnOutcome::is_error)
-            && active_prompt
-                .as_ref()
-                .zip(native_error.as_deref())
-                .is_some_and(|(prompt, message)| {
-                    self.can_silently_replay_opencode_compaction_poison(
-                        &provider_run_snapshot,
-                        prompt,
-                        message,
-                        &poll_result.chunks,
-                    )
-                });
-        if suppress_opencode_compaction_replay
-            || active_prompt
-                .as_ref()
-                .zip(failure.as_ref())
-                .is_some_and(|(prompt, failure)| {
-                    owned.home_decides_failed_turn(provider_run_id, prompt, failure)
-                })
-        {
-            // No line tells the person to send a request again that the home or fresh-session
-            // recovery is about to repeat silently.
+            // No line tells the person to send a request again that the home may repeat.
             poll_result
                 .chunks
                 .retain(|chunk| chunk.kind != crate::terminal::TerminalOutputKind::ProviderError);
-            if suppress_opencode_compaction_replay {
-                poll_result.notices.clear();
-            }
         } else {
             project_terminal_failure_chunk(&mut poll_result, failure_notice.as_deref());
         }
@@ -1251,17 +1218,13 @@ impl KernelRuntimeState {
             .await?;
         let mut prepared = owned
             .prepare_history_entries(session_id, history_entries.into_iter().flatten().collect());
-        let mut unsequenced_unread = Vec::new();
         for item in &prepared {
             let output = &mut terminal_outputs[positions[item.position]];
             // A row that took an earlier one's place keeps that row's turn.
-            output.sequence = item.sequence;
+            output.sequence = (!item.replaced_in_place).then_some(item.sequence);
             output.prompt = item.kept_in_prompt.clone();
-            if item.sequence.is_none() && !item.replaced_in_place {
-                unsequenced_unread.push(item.entry.clone());
-            }
         }
-        prepared.retain(|item| item.sequence.is_some());
+        prepared.retain(|item| !item.replaced_in_place);
         // A view attached from here on reads these rows from history; one that
         // attached earlier is a recipient now, whatever the pump saw before it
         // waited for the run lane.
@@ -1269,9 +1232,6 @@ impl KernelRuntimeState {
         // No await separates the durable handoff from releasing publication
         // ownership. Completion callbacks may reenter cancellation afterwards.
         drop(publication.take());
-        for entry in &unsequenced_unread {
-            owned.note_unsequenced_unread_output(entry);
-        }
         let recipient_attachment_ids = owned
             .attachment_store
             .list_session_attachment_ids(session_id);
@@ -1363,7 +1323,6 @@ impl KernelRuntimeState {
                     message.clone(),
                     provider_termination.clone(),
                     failure.clone(),
-                    suppress_opencode_compaction_replay,
                 );
             }
             if prompt_completed
@@ -1381,7 +1340,6 @@ impl KernelRuntimeState {
         {
             return Ok(records);
         }
-        let mut suppressed_failure_output = suppress_opencode_compaction_replay;
         if let Some(deferred) = owned
             .structured_output_records
             .terminal_outcome(provider_run_id, &prompt_metadata.prompt_id)
@@ -1392,7 +1350,6 @@ impl KernelRuntimeState {
             terminal_failure = Some(deferred.message);
             provider_termination = deferred.termination;
             failure = deferred.outcome;
-            suppressed_failure_output = deferred.suppressed_failure_output;
         }
         if let Some(message) = terminal_failure {
             if !history_flush_failed {
@@ -1427,7 +1384,7 @@ impl KernelRuntimeState {
                 session_id,
                 provider_run_id,
                 &message,
-                suppressed_failure_output,
+                false,
                 prompt_metadata.prompt_id.as_deref(),
                 provider_termination,
                 failure,

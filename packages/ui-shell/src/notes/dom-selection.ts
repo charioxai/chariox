@@ -10,42 +10,15 @@ const elementFor = (node: Node | null) => node instanceof Element ? node : node?
 /** Sheets, modals and popups never show the floating "Leave a note" button (row 1842). */
 export const sheetOrPopupSelector = '.shell-overlay,dialog,[role="alertdialog"],[aria-modal="true"],[data-phone-sheet],.app-popup,.provider-menu,.session-flyout-panel,.sub-agents-popup,.desk-arrangement-popover,.phone-model-sheet,.phone-room-menu'
 const openModalSelector = '[aria-modal="true"],dialog[open]:not([data-modeless])'
-/** Prompt bar and window/browser chrome are never note-eligible content (row 2925). */
-export const nonContentChromeSelector = '[data-prompt-bar],.prompt-bar,.prompt-box,.window-header,.window-resize-handle,.phone-sheet-controls,.kernel-browser-toolbar,.kernel-browser-bar,.kernel-browser-band'
-/** Form inputs are never note-eligible targets (rows 1929, 2925). */
-const fieldSelector = 'input,textarea,select'
 /** What the person operates or types into is not content of an App or a page: no note on it (row 1929). */
 const controlSelector = 'button,input,textarea,select,label,summary,[contenteditable]:not([contenteditable="false"]),'
   + ['button', 'textbox', 'searchbox', 'combobox', 'tab', 'switch', 'checkbox', 'radio', 'slider', 'menu', 'menubar', 'listbox', 'toolbar'].map(role => `[role="${role}"]`).join(",")
-  + ',' + nonContentChromeSelector
-const windowFrameSelector = '.window-frame:not([hidden]):not([inert])'
-const windowBodySelector = '.window-body:not([hidden]):not([inert])'
-const subwindowSelector = '.tab-subwindow:not([hidden]):not([inert])'
-const standalonePaneSelector = '[data-agent-id].freeform-agent-pane:not([hidden]):not([inert])'
+  + ',.window-header,.phone-sheet-controls'
 export function hasOpenNoteBlockingModal(doc: Document = document): boolean {
   for (const modal of doc.querySelectorAll(openModalSelector)) {
     if (!modal.closest('[hidden],[inert],[aria-hidden="true"]') && !modal.closest(privateOverlaySelector)) return true
   }
   return false
-}
-/** Resolves the single visible window-content root enclosing both endpoints, or null if outside window content. */
-function windowContentRoot(start: Element, end: Element): Element | null {
-  const frame = start.closest(windowFrameSelector)
-  if (frame) {
-    if (end.closest(windowFrameSelector) !== frame) return null
-    if (frame.querySelector('.window-body')) {
-      const body = start.closest(windowBodySelector)
-      if (!body || !frame.contains(body) || end.closest(windowBodySelector) !== body) return null
-      const sub = start.closest(subwindowSelector)
-      if (sub) return body.contains(sub) && end.closest(subwindowSelector) === sub ? sub : null
-      if (end.closest(subwindowSelector)) return null
-      return body
-    }
-    return frame
-  }
-  const pane = start.closest(standalonePaneSelector)
-  if (pane && pane.contains(end)) return pane
-  return null
 }
 const stableSelector = '[data-vault-panel],[data-extensions-panel],[data-slices-panel],[data-note-surface-id],[data-entry-key],[data-render-key],[data-workflow-node-id],[data-id],[id]'
 function stableId(element: Element): string {
@@ -81,18 +54,12 @@ export function readDomNoteTarget(sessionId: string | null = null): DomNoteTarge
   if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null
   const range = selection.getRangeAt(0), start = elementFor(range.startContainer), end = elementFor(range.endContainer)
   if (!start || !end || !start.isConnected || !end.isConnected
-    || start.closest(privateOverlaySelector + "," + sheetOrPopupSelector + "," + nonContentChromeSelector + "," + fieldSelector)
-    || end.closest(privateOverlaySelector + "," + sheetOrPopupSelector + "," + nonContentChromeSelector + "," + fieldSelector)
+    || start.closest(privateOverlaySelector + "," + sheetOrPopupSelector)
+    || end.closest(privateOverlaySelector + "," + sheetOrPopupSelector)
     || marksControl(range, end)) return null
-  const contentRoot = windowContentRoot(start, end)
-  if (!contentRoot) return null
   const pane = start.closest('[data-agent-id].freeform-agent-pane')
   if (pane && !pane.contains(end)) return null
-  const closestStable = start.closest(stableSelector)
-  const closestBlock = start.closest('section,article,main,dialog,aside')
-  const element = (closestStable && contentRoot.contains(closestStable) ? closestStable : null)
-    ?? (closestBlock && contentRoot.contains(closestBlock) ? closestBlock : null)
-    ?? contentRoot
+  const element = start.closest(stableSelector) ?? start.closest('section,article,main,dialog,aside') ?? document.body
   if (!element.contains(end)) return null
   // The static Vault header is public chrome. Credential content remains
   // protected; screenshots mask the entire panel regardless of this exception.

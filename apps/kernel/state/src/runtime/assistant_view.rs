@@ -15,9 +15,8 @@ pub fn assistant_view_of(room: &RuntimeSession, machine_alias: &str) -> Option<A
         .prompt_states()
         .get(agent.id())
         .is_some_and(|state| state.active_prompt().is_some());
-    // Row 2995: one rule for Room agents and Assistants — working wins while a turn runs,
-    // and only the assistant agent's own waits/wakes/cards mark it Waiting.
-    let waiting = !working && room.agent_is_waiting(agent.id());
+    let waiting =
+        !room.active_interactions().is_empty() || (!working && room.agent_is_waiting(agent.id()));
     Some(AssistantView {
         assistant_id: assistant.assistant_id.clone(),
         name: assistant.name.clone(),
@@ -32,10 +31,10 @@ pub fn assistant_view_of(room: &RuntimeSession, machine_alias: &str) -> Option<A
             agent_id: agent.id().to_owned(),
         },
         machine_alias: machine_alias.to_owned(),
-        activity: if working {
-            AssistantActivity::Working
-        } else if waiting {
+        activity: if waiting {
             AssistantActivity::Waiting
+        } else if working {
+            AssistantActivity::Working
         } else {
             AssistantActivity::Idle
         },
@@ -118,125 +117,6 @@ mod tests {
         assert_eq!(
             assistant_view_of(&room, "mac").unwrap().activity,
             AssistantActivity::Waiting
-        );
-    }
-
-    #[test]
-    fn row2995_assistant_working_wins_over_open_card_and_waits_once_turn_ends() {
-        let mut room = assistant_room_with_agent();
-        let question = crate::session::RuntimeInteraction::for_kernel_operation(
-            "work-blocked-asst-1",
-            "work-blocked-asst-1",
-            "Question",
-            "Which branch should I use?",
-            vec![],
-        )
-        .with_card_type("Question")
-        .with_related_agent_id("agent-asst".to_string());
-        room.add_interaction_fixture(question);
-        room.activate_prompt(crate::session::PromptQueueItem::new(
-            "prompt-1",
-            "attachment-1",
-            "agent-asst",
-            "Continue working",
-            crate::session::PromptStatus::Running,
-        ));
-        assert_eq!(
-            assistant_view_of(&room, "mac").unwrap().activity,
-            AssistantActivity::Working,
-            "working must win while the assistant turn is running, even with an open question card"
-        );
-
-        // Ending the turn while the question card stays open switches the assistant to Waiting.
-        assert!(room.complete_active_prompt_only("agent-asst").is_some());
-        assert_eq!(
-            assistant_view_of(&room, "mac").unwrap().activity,
-            AssistantActivity::Waiting,
-            "an open question card keeps the assistant Waiting once its turn ends"
-        );
-
-        // Answering/removing the card returns the assistant to Idle; non-card pane status/hidden
-        // interactions do not mark it Waiting (matching Room agents).
-        assert!(room
-            .remove_active_interaction("work-blocked-asst-1")
-            .is_some());
-        room.add_interaction_fixture(
-            crate::session::RuntimeInteraction::for_kernel_operation(
-                "usage-limit-agent-asst-1",
-                "usage-limit-agent-asst-1",
-                "Usage limit reached",
-                "Paused until reset.",
-                vec![],
-            )
-            .hidden()
-            .with_related_agent_id("agent-asst".to_string()),
-        );
-        assert_eq!(
-            assistant_view_of(&room, "mac").unwrap().activity,
-            AssistantActivity::Idle
-        );
-
-        // A helper's own card in the shared hidden Room must not mark an idle root assistant Waiting.
-        room.add_interaction_fixture(
-            crate::session::RuntimeInteraction::for_kernel_operation(
-                "work-blocked-helper-1",
-                "work-blocked-helper-1",
-                "Question",
-                "Helper question",
-                vec![],
-            )
-            .with_card_type("Question")
-            .with_related_agent_id("agent-helper".to_string()),
-        );
-        assert_eq!(
-            assistant_view_of(&room, "mac").unwrap().activity,
-            AssistantActivity::Idle,
-            "a card related only to a helper in the shared Room must not mark an idle root assistant Waiting"
-        );
-    }
-
-    #[test]
-    fn non_card_interaction_does_not_mark_assistant_as_waiting() {
-        use crate::session::{RuntimeInteraction, RuntimeInteractionKind, RuntimeInteractionLevel};
-        let mut room = assistant_room_with_agent();
-        let pane_status = RuntimeInteraction::new(
-            "pane-status-1",
-            "agent-asst",
-            RuntimeInteractionKind::Choice,
-            RuntimeInteractionLevel::Info,
-            Some("Status".into()),
-            "Background status only",
-            Vec::new(),
-            None,
-            None,
-            None,
-        )
-        .with_pane_status();
-        room.add_interaction_fixture(pane_status);
-        assert_eq!(
-            assistant_view_of(&room, "mac").unwrap().activity,
-            AssistantActivity::Idle,
-            "pane-status interactions are not user-blocking cards"
-        );
-
-        let card = RuntimeInteraction::new(
-            "card-1",
-            "agent-asst",
-            RuntimeInteractionKind::Choice,
-            RuntimeInteractionLevel::Warning,
-            Some("Approve?".into()),
-            "Need your answer",
-            Vec::new(),
-            None,
-            None,
-            None,
-        )
-        .with_card_type("question");
-        room.add_interaction_fixture(card);
-        assert_eq!(
-            assistant_view_of(&room, "mac").unwrap().activity,
-            AssistantActivity::Waiting,
-            "card interactions mark the Assistant as Waiting"
         );
     }
 }

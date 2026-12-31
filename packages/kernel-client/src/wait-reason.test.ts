@@ -169,11 +169,3 @@ test("guards non-finite ages, out-of-range clocks, and invalid time zones", () =
     "Waiting on: timer 'check' (due 05:30)",
   )
 })
-
-test("row 3025: raw kernel/room/agent peer ids never leak in waitReasonText", () => {
-  const peerTriple = "demo-worker-0123456/00112233aabbccdd/agent-0123456789abcdef0123456789abcdef"
-  assert.equal(text(events({ kind: "source", label: `task ${peerTriple}`, since: ago(MIN) })), "Waiting on: another agent (1 min)")
-  assert.equal(text(events({ kind: "source", label: "agent agent-0123456789abcdef0123456789abcdef", since: ago(MIN) })), "Waiting on: a reply (1 min)")
-  assert.equal(text(events({ kind: "source", label: "agent helper-b", since: ago(MIN) })), "Waiting on: reply from helper-b (1 min)")
-  assert.equal(text(events({ kind: "source", label: "an agent on worker-box", since: ago(MIN) })), "Waiting on: an agent on worker-box (1 min)")
-})

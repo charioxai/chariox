@@ -3,7 +3,7 @@ use super::{apply_rlimits, macho, prepare_rlimits, seatbelt, ContainmentPaths, R
 use std::{
     ffi::{c_char, c_int},
     fs, io,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 #[link(name = "sandbox")]
@@ -48,24 +48,6 @@ pub(super) fn prepare(paths: &ContainmentPaths) -> io::Result<PreparedMacos> {
         &writable_dirs,
         &extra_dylibs,
     )?;
-    let param_ptrs: Vec<*const c_char> = profile
-        .parameters
-        .iter()
-        .map(|s| s.as_ptr())
-        .chain([std::ptr::null()])
-        .collect();
-    Ok(PreparedMacos {
-        rlimits,
-        profile,
-        param_ptrs,
-    })
-}
-
-pub(super) fn prepare_probe(node_binary: &Path) -> io::Result<PreparedMacos> {
-    let rlimits = prepare_rlimits()?;
-    let node_bin = fs::canonicalize(node_binary)?;
-    let extra_dylibs = macho::collect_non_system_dylibs(&node_bin)?;
-    let profile = seatbelt::probe_profile(&node_bin, &extra_dylibs)?;
     let param_ptrs: Vec<*const c_char> = profile
         .parameters
         .iter()

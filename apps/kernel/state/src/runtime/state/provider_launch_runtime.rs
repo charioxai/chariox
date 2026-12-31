@@ -565,8 +565,7 @@ impl KernelRuntimeState {
                             None,
                             recipients,
                             format!(
-                                "Provider switch failed and the previous provider could not be resumed: {}",
-                                crate::error::person_error_message(&resume_error)
+                                "Provider switch failed and the previous provider could not be resumed: {resume_error}"
                             ),
                         );
                     }

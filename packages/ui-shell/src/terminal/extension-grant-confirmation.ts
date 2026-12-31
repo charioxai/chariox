@@ -6,4 +6,4 @@ export {
   extensionGrantConfirmation,
   extensionGrantConfirmationMatches,
   activeHomeProxyGrantConfirmationMessage,
-} from "@chariox/terminal-domain/extensions"
+} from "@chariox/terminal-domain"

@@ -85,7 +85,7 @@ struct Settings {
     /// None migrates an already downloaded model or remote selection from earlier releases.
     configured: Option<bool>,
     service: DictationProvider,
-    /// True only when a service was chosen for dictation via `SetService`.
+    /// True once the user explicitly selected a service via `SetService`.
     service_explicit: bool,
     /// Each person's recognition languages; without an entry, the phone's language.
     recognition: HashMap<String, languages::LanguageChoice>,
@@ -173,17 +173,10 @@ impl DictationService {
         engine: Arc<dyn SpeechEngine>,
         better: Option<models::Better>,
     ) -> Arc<Self> {
-        let mut settings: Settings = std::fs::read(dir.join("settings.json"))
+        let settings: Settings = std::fs::read(dir.join("settings.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        if settings.service != DictationProvider::Local && !settings.service_explicit {
-            settings.service = DictationProvider::Local;
-            settings.configured = None;
-            if let Ok(bytes) = serde_json::to_vec(&settings) {
-                let _ = crate::config::write_private_file(&dir.join("settings.json"), &bytes);
-            }
-        }
         if let Some(better) = &better {
             better
                 .unwanted
@@ -230,8 +223,8 @@ impl DictationService {
         command: DictationCommand,
         vault: Option<crate::config::UserCredentialVaultConfig>,
     ) -> Result<DictationResult, DaemonError> {
-        let provider = self.selected_service();
-        self.handle_with_provider(owner, command, vault, provider, false)
+        let (provider, auto_selected) = self.resolved_service(owner, vault.as_ref());
+        self.handle_with_resolution(owner, command, vault, provider, auto_selected, false)
             .await
     }
 
@@ -245,39 +238,44 @@ impl DictationService {
         count
     }
 
-    pub async fn handle_with_provider(
+    pub async fn handle_with_resolution(
         self: &Arc<Self>,
         owner: &str,
         command: DictationCommand,
         vault: Option<crate::config::UserCredentialVaultConfig>,
         provider: DictationProvider,
+        auto_selected: bool,
         from_device_screen: bool,
     ) -> Result<DictationResult, DaemonError> {
-        self.handle_with_provider_and_hints(
+        self.handle_with_resolution_and_hints(
             owner,
             command,
             vault,
             provider,
+            auto_selected,
             from_device_screen,
             Vec::new(),
         )
         .await
     }
 
-    pub async fn handle_with_provider_and_hints(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_with_resolution_and_hints(
         self: &Arc<Self>,
         owner: &str,
         command: DictationCommand,
         vault: Option<crate::config::UserCredentialVaultConfig>,
         provider: DictationProvider,
+        auto_selected: bool,
         from_device_screen: bool,
         hints: Vec<String>,
     ) -> Result<DictationResult, DaemonError> {
-        self.handle_with_provider_hints_and_pcm(
+        self.handle_with_resolution_hints_and_pcm(
             owner,
             command,
             vault,
             provider,
+            auto_selected,
             from_device_screen,
             hints,
             None,
@@ -286,12 +284,13 @@ impl DictationService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn handle_with_provider_hints_and_pcm(
+    pub async fn handle_with_resolution_hints_and_pcm(
         self: &Arc<Self>,
         owner: &str,
         command: DictationCommand,
         vault: Option<crate::config::UserCredentialVaultConfig>,
         provider: DictationProvider,
+        auto_selected: bool,
         from_device_screen: bool,
         hints: Vec<String>,
         pcm_override: Option<DictationPcmOverride>,
@@ -343,7 +342,8 @@ impl DictationService {
                     }
                 };
                 if offset == 0 {
-                    self.prewarm_for_dictation(self.selected_service());
+                    let (effective, _) = self.resolved_service(owner, vault.as_ref());
+                    self.prewarm_for_dictation(effective);
                 }
                 Ok(DictationResult::AudioAccepted {
                     upload_id,
@@ -381,11 +381,12 @@ impl DictationService {
                     Some(DictationPcmOverride::Final(pcm)) => Some(pcm),
                     _ => None,
                 };
-                self.transcribe_with_provider_hints_and_pcm(
+                self.transcribe_with_resolution_hints_and_pcm(
                     owner,
                     &upload_id,
                     vault.clone(),
                     provider,
+                    auto_selected,
                     hints,
                     final_override,
                 )
@@ -394,7 +395,13 @@ impl DictationService {
         }?;
         Ok(match result {
             DictationResult::Status { mut status } => {
-                if status.service != DictationProvider::Local {
+                let (effective, effective_auto) = self.resolved_service(owner, vault.as_ref());
+                if effective_auto {
+                    status.service = effective;
+                    status.configured = true;
+                    status.vault_key = vault_key(owner, effective);
+                    status.key_state = DictationKeyState::Saved;
+                } else if status.service != DictationProvider::Local {
                     status.key_state =
                         match read_provider_key(owner, status.service, vault.as_ref()) {
                             Ok(_) => DictationKeyState::Saved,
@@ -642,6 +649,31 @@ impl DictationService {
             .map_err(|message| refuse("calls_stt_failed", &message, true))
     }
 
+    /// Quality-first service resolution: when the owner has not explicitly pinned a service and
+    /// dictation has not been cleared, an unlocked OpenAI key in Vault (dictation or shared Voice)
+    /// promotes dictation to OpenAI (`gpt-transcribe`) with clean local fallback on transient failure.
+    pub fn resolved_service(
+        &self,
+        owner: &str,
+        vault: Option<&crate::config::UserCredentialVaultConfig>,
+    ) -> (DictationProvider, bool) {
+        let (configured, selected, explicit) = {
+            let inner = self.lock();
+            (
+                inner.settings.configured,
+                inner.settings.service,
+                inner.settings.service_explicit,
+            )
+        };
+        if configured == Some(false) || explicit || selected != DictationProvider::Local {
+            return (selected, false);
+        }
+        if read_provider_key(owner, DictationProvider::Openai, vault).is_ok() {
+            return (DictationProvider::Openai, true);
+        }
+        (DictationProvider::Local, false)
+    }
+
     pub fn model_ready(&self) -> bool {
         self.model().ready(&self.dir)
     }
@@ -846,28 +878,38 @@ impl DictationService {
         upload_id: &str,
         vault: Option<crate::config::UserCredentialVaultConfig>,
     ) -> Result<DictationResult, DaemonError> {
-        let provider = self.selected_service();
-        self.transcribe_with_provider_hints_and_pcm(
+        let (provider, auto_selected) = self.resolved_service(owner, vault.as_ref());
+        self.transcribe_with_resolution_hints_and_pcm(
             owner,
             upload_id,
             vault,
             provider,
+            auto_selected,
             Vec::new(),
             None,
         )
         .await
     }
 
-    async fn transcribe_with_provider_hints_and_pcm(
+    #[allow(clippy::too_many_arguments)]
+    async fn transcribe_with_resolution_hints_and_pcm(
         self: &Arc<Self>,
         owner: &str,
         upload_id: &str,
         vault: Option<crate::config::UserCredentialVaultConfig>,
         provider: DictationProvider,
+        auto_selected: bool,
         hints: Vec<String>,
         pcm_override: Option<Vec<u8>>,
     ) -> Result<DictationResult, DaemonError> {
-        let service_changed = self.lock().settings.service != provider;
+        let service_changed = {
+            let inner = self.lock();
+            if auto_selected {
+                inner.settings.configured == Some(false) || inner.settings.service_explicit
+            } else {
+                inner.settings.service != provider
+            }
+        };
         if service_changed {
             return Err(refuse("dictation_service_changed", "The dictation service changed while waiting for the Vault. Record again with the selected service.", true));
         }
@@ -899,6 +941,7 @@ impl DictationService {
         if pcm.len() < MIN_SPEECH_BYTES {
             log_dictation_outcome(
                 provider_label(provider),
+                auto_selected,
                 None,
                 pcm_bytes,
                 duration_ms,
@@ -1015,6 +1058,7 @@ impl DictationService {
                 };
                 log_dictation_outcome(
                     actual_provider,
+                    auto_selected,
                     fallback_reason.as_deref(),
                     pcm_bytes,
                     duration_ms,
@@ -1031,6 +1075,7 @@ impl DictationService {
             Ok(Err(error)) => {
                 log_dictation_outcome(
                     actual_provider,
+                    auto_selected,
                     fallback_reason.as_deref(),
                     pcm_bytes,
                     duration_ms,
@@ -1044,6 +1089,7 @@ impl DictationService {
             Err(_) => {
                 log_dictation_outcome(
                     actual_provider,
+                    auto_selected,
                     fallback_reason.as_deref(),
                     pcm_bytes,
                     duration_ms,
@@ -1442,20 +1488,42 @@ pub fn vault_key(owner: &str, provider: DictationProvider) -> Option<String> {
     Some(format!("dictation-{owner}-{name}"))
 }
 
+/// Shared owner-scoped Voice Vault handle (`voice-<sha256(owner)>-<provider>`) so a key already
+/// saved in Settings → Voice also powers dictation without re-entry.
+fn shared_voice_vault_key(owner: &str, provider: DictationProvider) -> Option<String> {
+    let voice_provider = match provider {
+        DictationProvider::Local => return None,
+        DictationProvider::Openai => crate::device_shared::voice_types::VoiceProvider::Openai,
+        DictationProvider::Elevenlabs => {
+            crate::device_shared::voice_types::VoiceProvider::Elevenlabs
+        }
+    };
+    crate::device_shared::voice_types::vault_key(owner, voice_provider)
+}
+
 fn read_provider_key(
     owner: &str,
     provider: DictationProvider,
     vault: Option<&crate::config::UserCredentialVaultConfig>,
 ) -> Result<zeroize::Zeroizing<String>, DaemonError> {
-    // Only a key saved specifically for dictation is read here; Voice/Talk keys never power dictation.
-    let key = vault_key(owner, provider).ok_or_else(|| {
+    let primary = vault_key(owner, provider).ok_or_else(|| {
         refuse(
             "dictation_no_key",
             "Add your speech service API key in Settings → Dictation, then try again.",
             false,
         )
     })?;
-    read_key(vault, &key)
+    match read_key(vault, &primary) {
+        Ok(secret) => Ok(secret),
+        Err(error) if error_code_of(&error) == Some("dictation_vault_locked") => Err(error),
+        Err(primary_err) => {
+            if let Some(shared) = shared_voice_vault_key(owner, provider) {
+                read_key(vault, &shared)
+            } else {
+                Err(primary_err)
+            }
+        }
+    }
 }
 
 fn provider_label(provider: DictationProvider) -> &'static str {
@@ -1488,6 +1556,7 @@ pub fn fallback_error_code(error: &DaemonError) -> Option<&'static str> {
 #[allow(clippy::too_many_arguments)]
 fn log_dictation_outcome(
     provider: &str,
+    auto_selected: bool,
     fallback_reason: Option<&str>,
     pcm_bytes: usize,
     duration_ms: u64,
@@ -1502,7 +1571,7 @@ fn log_dictation_outcome(
         "transcribe",
         serde_json::json!({
             "provider": provider,
-            "auto_selected": false,
+            "auto_selected": auto_selected,
             "fallback_reason": fallback_reason,
             "pcm_bytes": pcm_bytes,
             "duration_ms": duration_ms,

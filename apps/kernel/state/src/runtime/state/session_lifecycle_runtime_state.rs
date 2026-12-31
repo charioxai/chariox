@@ -1249,29 +1249,11 @@ impl KernelRuntimeState {
             .await?;
         self.stop_managed_environment_for_session_lifecycle(session_id)
             .await;
-        let ended_agent_ids: Vec<String> = owned
-            .agent_store
-            .get_session_agents(session_id)
-            .into_iter()
-            .map(|agent| {
-                self.forget_agent_grants(agent.id());
-                agent.id().to_string()
-            })
-            .collect();
+        for agent in owned.agent_store.get_session_agents(session_id) {
+            self.forget_agent_grants(agent.id());
+        }
         let worker_agents = self.agents_leased_to_workers(session_id);
         let (session, terminated_run_ids) = owned.end_session(session_id)?;
-        // Hand up any open cards held by agents of the closed/archived Room so agents still
-        // running in other Rooms never wait on an inactive creator.
-        for agent_id in &ended_agent_ids {
-            if let Err(error) = self.move_decisions_up(session_id, agent_id, None).await {
-                tracing::warn!(
-                    %error,
-                    session_id,
-                    agent_id,
-                    "could not hand up held decisions when Room ended"
-                );
-            }
-        }
         self.end_room_terminals(session_id);
         self.release_worker_leases(worker_agents).await;
         self.sweep_kernel_access();
@@ -1286,9 +1268,6 @@ impl KernelRuntimeState {
         self.detach_session_slices(&session).await?;
         owned.terminal_stream.remove_session(session_id);
         owned.session_store.retire_ended_session(session_id);
-        // Row 3025: notify cross-kernel followers immediately through the same shared path as
-        // `delete_session` instead of waiting for the 30-second periodic lifecycle sweep.
-        self.notify_lost_peer_follows();
         notification_availability?;
         Ok(session)
     }
@@ -1329,8 +1308,6 @@ impl KernelRuntimeState {
         let session_id = session_id.to_string();
         let owned = &self.owned;
         let session_before_delete = owned.session_store.get_session(&session_id)?;
-        let room_was_active =
-            session_before_delete.status() != crate::session::SessionStatus::Ended;
         let mut agent_id_set: BTreeSet<String> = session_before_delete
             .agents()
             .iter()
@@ -1339,8 +1316,6 @@ impl KernelRuntimeState {
         for agent in owned.agent_store.get_session_agents(&session_id) {
             agent_id_set.insert(agent.id().to_string());
         }
-        let room_agent_id_set: std::collections::HashSet<String> =
-            agent_id_set.iter().cloned().collect();
         let agent_ids: Vec<String> = agent_id_set.into_iter().collect();
         let durable_session = owned.session_end_snapshot(&session_id)?;
         let durable_project_delete = owned.project_removed_by_session_delete(&session_id)?;
@@ -1353,16 +1328,6 @@ impl KernelRuntimeState {
         {
             self.room_browser_controller_command(&session_id,
                 crate::transport::room_browser_controller::RoomBrowserControllerCommand::ClearSecretObservation { disposition: Default::default() }).await?;
-        }
-        if !room_was_active {
-            // Deleting an already closed/archived Room leaves agents in other Rooms alive and
-            // clears only their dormant creator edge before `session.deleted` is recorded. Any
-            // failure aborts before `session.deleted` is written so it can be retried safely.
-            self.detach_cross_room_children_of_ended_room(
-                &session_id,
-                session_before_delete.agents(),
-            )
-            .await?;
         }
         if words_kept {
             owned
@@ -1379,35 +1344,6 @@ impl KernelRuntimeState {
             )
             .await?;
         }
-        // Only AFTER `session.deleted` is durably stored do we collect and mark cross-room
-        // agents taken by deleting an active Room, so a failed `session.deleted` write or a stop
-        // beforehand never marks or ends any agent in another Room.
-        let (cross_room_taken, cross_room_mark_sequence) = if room_was_active {
-            let taken =
-                self.cross_room_agents_taken_for_room_agents(&session_id, &room_agent_id_set);
-            let mark_seq = if !taken.is_empty() {
-                match self.mark_room_deletion_cross_room_agents(
-                    &session_id,
-                    &room_agent_id_set,
-                    &taken,
-                ) {
-                    Ok(seq) => seq,
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            session_id = %session_id,
-                            "could not write subtree deletion recovery mark after session.deleted"
-                        );
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            (taken, mark_seq)
-        } else {
-            (Vec::new(), None)
-        };
         if let Some(project) = durable_project_delete.as_ref() {
             self.append_project_durable_event("project.deleted", project)?;
         }
@@ -1446,15 +1382,6 @@ impl KernelRuntimeState {
         for provider_run_id in terminated_run_ids {
             let _ = self.retire_provider_run_process(&provider_run_id).await;
         }
-        if room_was_active && !cross_room_taken.is_empty() {
-            self.destroy_cross_room_agents_for_deleted_room(
-                &session_id,
-                &room_agent_id_set,
-                cross_room_mark_sequence,
-                &cross_room_taken,
-            )
-            .await;
-        }
         // Row 2594: now that the session is gone from active stores and all its provider runs
         // have stopped, purge every remaining stored copy of its words (operational history,
         // FTS search index, archive outbox, handoff briefs, artifacts/blobs, legacy transcripts,
@@ -1466,9 +1393,10 @@ impl KernelRuntimeState {
                 .await
                 .map(|_| ())
         };
-        // Row 2594 / Row 3025: after scrubbing any pending outbox words, notify cross-kernel
-        // followers immediately that this Room's agents are gone (`source_lost`).
-        self.notify_lost_peer_follows();
+        // Row 2594: after scrubbing any pending outbox words, notify cross-kernel followers
+        // immediately that this Room's agents are gone (`source_lost`).
+        let _ = self.settle_lost_peer_follows(crate::session::unix_epoch_ms());
+        self.spawn_peer_agent_outcome_delivery();
         if self.detach_session_slices(&session).await.is_err() {
             tracing::warn!(
                 "MP-08/MP-10/MP-11: Room deleted; slice detachment cleanup remains incomplete"
@@ -1530,37 +1458,13 @@ impl KernelRuntimeState {
         let config = self.owned.config_projection.snapshot();
         let session_id_owned = session_id.to_string();
         let agent_ids_owned = agent_ids.to_vec();
-        let foreign_live_agents: BTreeSet<String> = self
-            .owned
-            .agent_store
-            .list_agents()
-            .into_iter()
-            .filter(|agent| agent.session_id() != session_id)
-            .map(|agent| agent.id().to_owned())
-            .collect();
         tokio::task::spawn_blocking(move || {
             let mut remaining = Vec::new();
             let mut total_removed = 0usize;
-            // Decide the owned agent list ONCE across both live agent_store and durable state
-            // before either store deletes anything, and pass the exact same list to both stores.
-            let owned_agents = match durable.resolve_owned_session_agents(
-                &session_id_owned,
-                &agent_ids_owned,
-                &foreign_live_agents,
-            ) {
-                Ok(owned) => owned,
-                Err(error) => {
-                    remaining.push(format!(
-                        "durable state ({}): {error}",
-                        durable.path().display()
-                    ));
-                    Vec::new()
-                }
-            };
             match durable.purge_deleted_session_rows(
                 &config.daemon_id,
                 &session_id_owned,
-                &owned_agents,
+                &agent_ids_owned,
             ) {
                 Ok(rows) => total_removed += rows,
                 Err(error) => remaining.push(format!(
@@ -1568,7 +1472,7 @@ impl KernelRuntimeState {
                     durable.path().display()
                 )),
             }
-            match history.purge_session_history(&session_id_owned, &owned_agents) {
+            match history.purge_session_history(&session_id_owned, &agent_ids_owned) {
                 Ok(stats) => total_removed += stats.total_rows(),
                 Err(error) => remaining.push(format!(
                     "operational history ({}): {error}",

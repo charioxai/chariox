@@ -24,7 +24,6 @@ import {
   readPromptDraft,
   readUnacceptedPrompt,
   savePromptDraft,
-  withoutExternalDraftAttachments,
   type ClientStorage,
   type Identity,
   type KernelId,
@@ -81,7 +80,7 @@ function buildPayload(
   for (const draftId of trackedDraftIds) {
     if (drafts.length >= LOCAL_UI_STATE_MAX_DRAFTS) break
     if (!draftIdBelongsToKernel(draftId, kernelId)) continue
-    const draft = withoutExternalDraftAttachments(readUnacceptedPrompt(storage, principal, draftId))
+    const draft = readUnacceptedPrompt(storage, principal, draftId)
     if (isEmptyDraft(draft)) continue
     drafts.push({
       draft_id: draftId,

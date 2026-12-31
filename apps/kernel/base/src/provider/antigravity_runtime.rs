@@ -5,7 +5,7 @@ pub mod events;
 mod handover;
 mod lifecycle;
 mod process;
-pub(crate) mod protocol;
+mod protocol;
 mod state;
 mod steer_hooks;
 
@@ -696,7 +696,6 @@ for line in sys.stdin:
                     reply: Some("eu-west-1".to_string()),
                     withdrawn: false,
                     files: Vec::new(),
-                    site_login: false,
                 })
             }
         }
@@ -792,7 +791,6 @@ for line in sys.stdin:
                     reply: None,
                     withdrawn: false,
                     files: Vec::new(),
-                    site_login: false,
                 })
             }
         }
@@ -4038,9 +4036,8 @@ for line in sys.stdin:
         assert!(!hook_root.join("stop-allowed").exists());
         assert!(hook_root.join("continuation-paused").exists());
 
-        // Row 2987: urgent steer while continuation-paused is queued into `pending/` without
-        // clearing `continuation-paused` or arming any turn-killing timer, so the agent receives
-        // it at its very next step (`PreInvocation`) when the background command resumes.
+        // Urgent steer while continuation-paused is explicitly rejected so it queues cleanly,
+        // without arming any turn-killing timer.
         let mut urgent = PromptEnvelope::new(
             "URGENT_STEER_WHILE_WAITING",
             "",
@@ -4048,11 +4045,14 @@ for line in sys.stdin:
             Default::default(),
         );
         urgent.steering = true;
-        submit_antigravity_prompt(&run, &mut binding.state, &urgent)
-            .expect("steer while continuation-paused must enqueue for the agent's next step");
+        let steer_err = submit_antigravity_prompt(&run, &mut binding.state, &urgent)
+            .expect_err("steer while continuation-paused must be rejected, not silently accepted");
         assert!(
-            hook_root.join("continuation-paused").exists(),
-            "enqueuing a steer must keep continuation-paused intact while the command runs"
+            matches!(
+                steer_err,
+                crate::error::DaemonError::ProviderPromptSteerRejected { .. }
+            ),
+            "expected ProviderPromptSteerRejected, got {steer_err:?}"
         );
 
         // Even past 10 minutes after continuation-paused was written (660 s > 600 s), draining
@@ -4072,42 +4072,6 @@ for line in sys.stdin:
             "long-running background command with continuation-paused must never be killed by a silence timer"
         );
         assert_eq!(binding.state.child_pid(), initial_pid);
-
-        // When the background command finishes and Antigravity resumes with PreInvocation, the
-        // hook clears continuation-paused and claims the urgent steer into injectSteps immediately.
-        let mut pre_child = Command::new("node")
-            .arg("./chariox-steer-hook.mjs")
-            .current_dir(hook_root.join(".agents"))
-            .env(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV, &hook_root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn PreInvocation hook");
-        pre_child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(br#"{"hookEventName":"PreInvocation","invocationNum":1}"#)
-            .unwrap();
-        let pre_out = pre_child
-            .wait_with_output()
-            .expect("PreInvocation hook output");
-        assert!(
-            pre_out.status.success(),
-            "PreInvocation hook failed: {:?}",
-            pre_out.stderr
-        );
-        let pre_json: serde_json::Value =
-            serde_json::from_slice(&pre_out.stdout).expect("PreInvocation JSON");
-        assert_eq!(
-            pre_json["injectSteps"][0]["userMessage"], "URGENT_STEER_WHILE_WAITING",
-            "PreInvocation after background command must deliver the urgent steer: {pre_json}"
-        );
-        assert!(
-            !hook_root.join("continuation-paused").exists(),
-            "PreInvocation must clear continuation-paused"
-        );
 
         // Once the background command finishes, the turn completes cleanly on the same child.
         fs::write(&gate_file, "go").expect("release gate");
@@ -4133,149 +4097,6 @@ for line in sys.stdin:
         );
         assert_eq!(binding.state.child_pid(), initial_pid);
         assert!(!hook_root.join("continuation-paused").exists());
-        drop(binding);
-    }
-
-    /// Row 2987: an urgent steer enqueued while Antigravity is paused on a background command
-    /// (`continuation-paused`) is never dropped or stranded until the turn ends:
-    /// 1) if Antigravity resumes with `PreInvocation`, the steer is injected before the next step;
-    /// 2) if `session/prompt` finishes directly without another hook, `apply_prompt_response`
-    ///    continues the same session with the unclaimed steer.
-    #[test]
-    fn row2987_urgent_steer_during_continuation_paused_reaches_next_step_or_continues_session() {
-        use std::io::Write as _;
-        use std::process::{Command, Stdio};
-
-        let dir = crate::test_temp_dir::TestTempDir::new("agy-r2987-paused-steer");
-        let script = dir.path().join("mock-acp-r2987.py");
-        let gate_file = dir.path().join("cmd-done.gate");
-        let body = format!(
-            r#"#!/usr/bin/env python3
-import json, os, sys, time
-
-session_id = "ag-r2987-sess-1"
-gate_path = {gate_path:?}
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    req_id = msg.get("id")
-    method = msg.get("method")
-    params = msg.get("params") or {{}}
-    if method == "initialize":
-        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
-    elif method in ("session/new", "session/resume"):
-        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": session_id, "configOptions": [{{"id": "mode", "currentValue": "default"}}]}}}})
-    elif method == "session/set_config_option":
-        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": params.get("configId"), "currentValue": params.get("value")}}]}}}})
-    elif method == "session/prompt":
-        text = " ".join(b.get("text", "") for b in (params.get("prompt") or []) if b.get("type") == "text")
-        if "START_BG_TURN" in text:
-            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call", "toolCallId": "call_bg_2987", "name": "run_command", "status": "in_progress"}}}}}})
-            deadline = time.time() + 10.0
-            while not os.path.exists(gate_path) and time.time() < deadline:
-                time.sleep(0.02)
-            send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
-        else:
-            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "CONTINUED_WITH:" + text}}}}}}}})
-            send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
-"#,
-            gate_path = gate_file.display().to_string()
-        );
-        fs::write(&script, body).expect("write mock script");
-        #[cfg(unix)]
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
-
-        let request = LaunchProviderRequest::new(
-            "session-r2987",
-            "antigravity",
-            "antigravity",
-            "default",
-            "",
-        )
-        .with_working_directory(dir.path().to_path_buf())
-        .with_execution_mode(AgentExecutionMode::Build)
-        .with_permission_level(AgentPermissionLevel::Yolo);
-        let mut launch = ProviderLaunchResult {
-            endpoint_mode: AgentEndpointMode::Managed,
-            process_label: "antigravity:acp".to_string(),
-            pty_target: None,
-            pty_program: Some(script.display().to_string()),
-            pty_args: Vec::new(),
-            pty_env: BTreeMap::new(),
-            pty_env_remove: Vec::new(),
-            working_directory: Some(dir.path().to_path_buf()),
-            structured_endpoint: Some("stdio://antigravity".to_string()),
-        };
-        let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
-            .expect("attach steer hooks")
-            .expect("hook root");
-        let hook_root = hook_guard.path().to_path_buf();
-        hook_guard.persist_for_launch();
-
-        let run = RuntimeProviderRun::new("run-r2987", &request, launch);
-        let mut binding = initialize_antigravity_runtime(&run).expect("init");
-        let turn1 = PromptEnvelope::new("START_BG_TURN", "", Vec::new(), Default::default());
-        submit_antigravity_prompt(&run, &mut binding.state, &turn1).expect("submit turn 1");
-
-        // Non-final Stop marks continuation-paused while the background command runs.
-        let mut hook_child = Command::new("node")
-            .arg("./chariox-steer-hook.mjs")
-            .current_dir(hook_root.join(".agents"))
-            .env(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV, &hook_root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn Stop hook");
-        hook_child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(
-                br#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false,"continuationActive":true}"#,
-            )
-            .unwrap();
-        let stop_out = hook_child.wait_with_output().expect("Stop hook output");
-        assert!(stop_out.status.success());
-        assert!(hook_root.join("continuation-paused").exists());
-
-        // Steer arrives during continuation-paused and is accepted into pending/.
-        let mut urgent =
-            PromptEnvelope::new("STOP_PHONE_WORK_NOW", "", Vec::new(), Default::default());
-        urgent.steering = true;
-        submit_antigravity_prompt(&run, &mut binding.state, &urgent)
-            .expect("urgent steer during continuation-paused must be accepted");
-
-        // Even if the background command finishes and session/prompt returns directly without
-        // running PreInvocation, apply_prompt_response immediately continues the session with it.
-        fs::write(&gate_file, "go").expect("release gate");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut out = String::new();
-        let mut done = false;
-        while Instant::now() < deadline && !done {
-            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
-            for chunk in batch.chunks {
-                if chunk.kind == TerminalOutputKind::ProviderOutput {
-                    out.push_str(&String::from_utf8_lossy(&chunk.bytes));
-                }
-            }
-            assert!(batch.terminal_failure.is_none());
-            if batch.prompt_completed {
-                done = true;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            done && out.contains("CONTINUED_WITH:STOP_PHONE_WORK_NOW"),
-            "unclaimed steer from continuation-paused must still run on the session, got: {out:?}"
-        );
         drop(binding);
     }
 

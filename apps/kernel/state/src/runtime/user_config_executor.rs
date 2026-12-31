@@ -346,37 +346,12 @@ pub async fn execute_set_credential_secret_request(
         &user_config.credential_vault,
     )?;
     let _observation_guard = runtime_state.vault_observation_mutation_guard().await;
-    // Row 2989: if a Vault key backs a SiteLogin entry, replacing its password via
-    // SetCredentialSecret must preserve the stored encrypted username and never overwrite the
-    // slot with a raw plain password string.
-    let value_to_store = {
-        let registry = crate::credential::CharioxCredentialRegistry::user()?;
-        let is_site_login_slot = registry.list()?.into_iter().any(|entry| {
-            matches!(
-                &entry.source,
-                crate::config::UserCredentialSourceConfig::Vault { key }
-                    if key.trim() == request.key.trim()
-            ) && crate::config::vault_kind::VaultKind::is_site_login(&entry)
-        });
-        if is_site_login_slot {
-            let existing = service
-                .vault_secret_for_dictation(&request.key)?
-                .ok_or_else(|| DaemonError::LocalTransport {
-                    operation: "credential_secret_set",
-                    message: "This site login entry has no saved username; save username and password together.".into(),
-                })?;
-            let login = crate::config::SiteLogin::parse(existing.as_str())?;
-            login.with_password(&request.value)?.canonical()
-        } else {
-            zeroize::Zeroizing::new(request.value.clone())
-        }
-    };
     if !request.value.is_empty() {
         runtime_state
             .revoke_vault_observation_values(&request.key)
             .await?;
     }
-    service.set_vault_secret(&request.key, value_to_store.as_str())?;
+    service.set_vault_secret(&request.key, &request.value)?;
     runtime_state.calls().clear_call_no_voice_reasons();
     if !request.value.is_empty() {
         runtime_state.refill_environment_secrets_at_vault_key(&request.key)?;

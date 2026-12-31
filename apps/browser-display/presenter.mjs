@@ -59,28 +59,11 @@ export async function supportedCodecs() {
   if(globalThis.VideoDecoder)for(const codec of [...videoCodecs].reverse())if((await VideoDecoder.isConfigSupported({codec})).supported)codecs.unshift(codec);
   return [...codecs,'chariox-video-dependencies-v1',...(codecs.some(c=>c==='avc1.420033'||c==='vp8')?['chariox-stripes-v1']:[])];
 }
-const matchesInwardAxis = (offset, admitted, slotDim, captureScale) => {
-  if (!(offset >= 0 && offset < 1 / captureScale - 1e-9)) return false;
-  const expected = (2 * Math.floor(Math.floor((slotDim - offset) * captureScale + 1e-9) / 2)) / captureScale;
-  return expected >= 2 / captureScale && Math.abs(admitted - expected) < 1e-6;
-};
-const sinkPadForBinding = (slotSize, binding) => {
-  if (!Array.isArray(slotSize) || slotSize.length !== 2) return null;
-  const [slotWidth, slotHeight] = slotSize;
-  const offset = binding?.region_offset;
-  if (!offset || !Number.isFinite(slotWidth) || !Number.isFinite(slotHeight) || slotWidth <= 0 || slotHeight <= 0) return null;
-  const { x, y } = offset, cw = binding.css_width, ch = binding.css_height, dpr = binding.device_scale_factor ?? 1;
-  if (![x, y, cw, ch].every(Number.isFinite) || x < 0 || y < 0 || cw <= 0 || ch <= 0 || x + cw > slotWidth + 1e-6 || y + ch > slotHeight + 1e-6) return null;
-  const scales = dpr > 1 ? [dpr, 1] : [1];
-  if (scales.some(s => matchesInwardAxis(x, cw, slotWidth, s) && matchesInwardAxis(y, ch, slotHeight, s))) return null;
-  return { slotWidth, slotHeight, x, y, cssWidth: cw, cssHeight: ch };
-};
 export class BrowserDisplayPresenter {
   constructor(canvas, binding, onTiming = () => {}, warmDecoder = null, videoOptions = {}) {
     this.canvas = canvas; this.binding = binding; this.sequence = 0; this.documentId = null; this.videoSequence = null;
     this.busy = false; this.closed = false;
     this.onTiming = onTiming;
-    this.sinkSlotSize = Array.isArray(videoOptions.sinkSlotSize) && videoOptions.sinkSlotSize.length === 2 ? videoOptions.sinkSlotSize : null;
     // MP-08/MP-10/MP-11: request the low-latency compositor path before the
     // first Chrome UI draw. Paced page crops, worker-canvas Tab displays and full-page/desktop streams stay vsync-synchronized.
     if(videoOptions.direct&&!videoOptions.paced&&!videoOptions.skipDraw&&!videoOptions.offscreen)canvas.getContext?.('2d',{desynchronized:true});
@@ -125,8 +108,7 @@ export class BrowserDisplayPresenter {
       try{
         const payload=bytes(frame.data),receivedAt=frame[Symbol.for('chariox.display.receivedAt')];
         if(Number.isFinite(receivedAt))this.onTiming('client_receive',receivedAt,{sequence:frame.sequence,receivedAt,decodeSubmittedAt:performance.timeOrigin+performance.now()});
-        const pad=this.videoSink.externalSink&&this.sinkSlotSize?sinkPadForBinding(this.sinkSlotSize,nextBinding):null;
-        result=await decoder.decode(frame,payload,8,true,this.videoSink.externalSink,pad);
+        result=await decoder.decode(frame,payload,8,true,this.videoSink.externalSink);
       }catch(error){
         if(this.decodeSequence===frame.sequence)this.resetDecodeState();
         throw error;
@@ -374,20 +356,15 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
   // MP-08/MP-10/MP-11: crops, Chrome UI and Tab navigation previews paint into their actual canvas.
   // Avoid an intermediate media-track compositor and another rAF for interactive displays.
   const tabDisplay = Boolean(options.tabDisplay) || binding.tab_display === true;
-  // Row 3030: whole-page video fallback omits tabDisplay so the kernel keeps document-bound
-  // retirement (row 2123) and DPR=2 viewer-density stills (row 341). Still paint it on the
-  // worker-owned OffscreenCanvas without main-thread rAF pacing, matching Tab displays.
-  const visiblePage = !options.desktop && !options.target && binding.source_kind === 'region';
   const presenter = new BrowserDisplayPresenter(canvas, binding, onTiming, warmDecoder,
     {direct:!options.desktop&&(tabDisplay||binding.source_kind==='region'||['region','browser_chrome','browser_auxiliary'].includes(options.target?.kind)),
-     // Interactive whole-page displays and Chrome UI bands draw immediately (no 3-frame rAF FIFO queue);
-     // only embedded mirror region crops stay paced.
-     paced:!options.desktop&&!tabDisplay&&!visiblePage&&(options.target?options.target.kind==='region':binding.source_kind==='region'),
-     offscreen:!options.desktop&&(tabDisplay||visiblePage),
+     // Interactive Tab displays and Chrome UI bands draw immediately (no 3-frame rAF FIFO queue);
+     // only embedded mirror region crops and legacy non-Tab visible page crops stay paced.
+     paced:!options.desktop&&!tabDisplay&&(options.target?options.target.kind==='region':binding.source_kind==='region'),
+     offscreen:!options.desktop&&tabDisplay,
      skipDraw:options.skipDraw===true,
      ...(options.sinkWritable?{sinkWritable:options.sinkWritable}:{}),
-     ...(options.sinkFactory?{sinkFactory:options.sinkFactory}:{}),
-     ...(options.sinkSlotSize?{sinkSlotSize:options.sinkSlotSize}:{})});
+     ...(options.sinkFactory?{sinkFactory:options.sinkFactory}:{})});
   if(options.scrollPredictionRegion)presenter.prediction=new ScrollPrediction(canvas,options.scrollPredictionRegion,context=>presenter.videoSink.snapshot(context));
   let pending = null, stopped = false, creditOutstanding = false, predictionEpoch=0;
   let running = false, failure = null, active = new Set();
