@@ -101,8 +101,9 @@ pub(super) const SPOKEN_TURN: &str = "Spoken request from speech-to-text; watch 
      (such as 'finish' for 'Finnish' or 'polish' for 'Polish') and keep each recipient's exact spelling from Contacts. \
      Whenever the person asks to call someone (in any wording, including a regular phone call), dial right away with \
      chariox.call.request (or chariox.call.place) without asking first; only open the Phone app when they ask to open \
-     it. Your answer is read aloud: reply in the language the person spoke, in one short plain sentence stating what \
-     you did, and do not read back or quote the body of an email or text you sent unless asked.";
+     it. Your answer is read aloud: reply in the language the person spoke — after an action, one short plain sentence \
+     stating what you did and naming who any message went to; for a question, give everything asked, as short as \
+     possible — and do not read back or quote the body of an email or text you sent unless asked.";
 
 /// Spoken turns on the locked phone use the kernel's PIN wait for restricted actions; the agent
 /// calls the tool directly and never tells the person "I can't, unlock first".
@@ -113,8 +114,9 @@ pub(super) const SPOKEN_WHILE_LOCKED: &str = "Spoken on the locked phone from sp
      Whenever the person asks to call someone (in any wording, including a regular phone call), dial right away with \
      chariox.call.request (or chariox.call.place) without asking first; only open the Phone app when they ask to open \
      it. Do not bypass Chariox tools with scripts or raw commands for sending, calling, paying or deleting. Your \
-     answer is read aloud: reply in the language the person spoke, in one short plain sentence, and do not read back \
-     or quote a message body unless asked.";
+     answer is read aloud: reply in the language the person spoke — after an action, one short plain sentence stating \
+     what you did and naming who any message went to; for a question, give everything asked, as short as possible — \
+     and do not read back or quote a message body unless asked.";
 
 /// As much of an answer as the lock screen shows and one breath of listening takes in.
 pub(super) const SHOWN_CHARS: usize = 600;
@@ -1591,8 +1593,13 @@ mod row_2756_spoken_turn_tests {
     fn row_2756_spoken_turn_hidden_context_guides_unlocked_and_locked_replies() {
         let unlocked = spoken_turn_hidden_context(false);
         assert!(
-            unlocked.contains("one short plain sentence"),
-            "unlocked spoken turn must ask for one short plain sentence: {unlocked}"
+            unlocked.contains("after an action, one short plain sentence")
+                && unlocked.contains("naming who any message went to"),
+            "unlocked spoken turn must ask for one short sentence after an action naming who any message went to: {unlocked}"
+        );
+        assert!(
+            unlocked.contains("for a question, give everything asked, as short as possible"),
+            "unlocked spoken turn must ask for everything asked as short as possible on questions: {unlocked}"
         );
         assert!(
             unlocked.contains("do not read back") || unlocked.contains("Do not read back"),
@@ -1618,7 +1625,15 @@ mod row_2756_spoken_turn_tests {
 
         let locked = spoken_turn_hidden_context(true);
         assert!(locked.contains("locked phone"));
-        assert!(locked.contains("one short plain sentence"));
+        assert!(
+            locked.contains("after an action, one short plain sentence")
+                && locked.contains("naming who any message went to"),
+            "locked spoken turn must ask for one short sentence after an action naming who any message went to: {locked}"
+        );
+        assert!(
+            locked.contains("for a question, give everything asked, as short as possible"),
+            "locked spoken turn must ask for everything asked as short as possible on questions: {locked}"
+        );
         assert!(locked.contains("do not read back") || locked.contains("Do not read back"));
         assert!(locked.contains("reply in the language the person spoke"));
         assert!(locked.contains("phonetic mishearings"));
