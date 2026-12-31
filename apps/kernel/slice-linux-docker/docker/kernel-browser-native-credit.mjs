@@ -42,8 +42,9 @@ export function nativeCreditEmpty(stream,source,policy,epoch,changedAt,after,now
  // MP-08/MP-10/MP-11: complete exact bytes remain exact after every
  // admitted contiguous native tile patch. No lossy-source equality inference.
  // Row 341 (A): a page-density exact canvas still owes a viewer above that density its still.
+ const cropRevision=typeof stream.regionCropRevision==='function'?stream.regionCropRevision():undefined;
  return Boolean(stream.exact&&!refiner.active&&stream.compositorRegionRevision===source.regionRevision&&
-  !viewerStillPending(stream,{source,document:stream.document_id,epoch,policy,sample}));
+  !viewerStillPending(stream,{source,document:stream.document_id,epoch,policy,sample,cropRevision}));
 }
 // MP-08/MP-10/MP-11: a native exact plan (patch, shift or repair) is cut against its session at its revision, which
 // counts encodes no frame took (an armed auto-encode of a readback the stream patched). Only a hand-off after the plan

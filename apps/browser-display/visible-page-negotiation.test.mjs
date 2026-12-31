@@ -68,3 +68,18 @@ for(const [capabilities,expected] of [[undefined,undefined],[[],undefined],[['vi
  try{assert.equal(commands.find(c=>c.op==='display_subscribe').resize_rebind,expected);assert.equal(stream.binding.resize_rebind,expected);}
  finally{await stream.close();}
 });
+// Row 1106: page-element region displays also negotiate viewer_density_stills at DPR2 while Chrome UI regions keep page density.
+for(const [target,dpr,expected] of [
+ [{kind:'region',mirror_subscription_id:'m1',document_id:'d',sequence:1,region_id:'r1'},2,true],
+ [{kind:'region',mirror_subscription_id:'m1',document_id:'d',sequence:1,region_id:'r1'},1,undefined],
+ [{kind:'browser_chrome',window_generation:1},2,undefined],
+])test(`Row 1106: region viewer-density stills target=${target.kind} DPR${dpr}`,async()=>{
+ const commands=[],document=Object.assign(new EventTarget(),{hidden:false});
+ const canvas={ownerDocument:document,width:1,height:1,getContext:()=>({})};
+ const transport={kernelProtocolVersion:1051,kernelCapabilities:['viewer_density_stills_v1'],displayEventEncoding:'CXD1',onEvent:()=>()=>{},request:async({KernelBrowser:{command}})=>{commands.push(command);return {KernelBrowser:{result:command.op==='display_subscribe'?result:{}}}}};
+ const stream=await attachBrowserDisplay(canvas,transport,{tab_id:'t',generation:2},{target,codec:'avc1.420033',deviceScaleFactor:dpr});
+ try{
+  assert.equal(commands.find(c=>c.op==='display_subscribe').viewer_density_stills,expected);
+  assert.equal(stream.binding.viewer_scale,expected?2:undefined);
+ }finally{await stream.close();}
+});
