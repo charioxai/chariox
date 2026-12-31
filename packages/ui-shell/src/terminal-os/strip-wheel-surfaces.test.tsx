@@ -9,6 +9,8 @@ import type { KernelId, RoomBrowserRegion } from "@chariox/terminal-domain"
 import { phoneMediaQuery } from "@chariox/terminal-os-model"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { bindBrowserCanvasWheel } from "../kernel-browser/canvas-wheel-input.js"
+import { BrowserMirror2Renderer } from "../kernel/browser-mirror2.js"
+import type { Mirror2Packet, Mirror2Record } from "../kernel/browser-mirror2-types.js"
 import { canForwardBrowserCardWheel, hasDocumentHorizontalOverflow, InteractionBrowserRegion } from "./interaction-browser-region.js"
 import { PaneMentionContext } from "./pane-references.js"
 import { PaneStrip } from "./pane-strip.js"
@@ -34,7 +36,7 @@ function defineProp(t: TestContext, target: object, name: string, descriptor: Pr
 
 function makeWheel(
   win: Window,
-  opts: { readonly deltaX?: number; readonly deltaY?: number; readonly deltaMode?: number; readonly shiftKey?: boolean; readonly at: number },
+  opts: { readonly deltaX?: number; readonly deltaY?: number; readonly deltaMode?: number; readonly shiftKey?: boolean; readonly at: number; readonly trusted?: boolean },
 ): WheelEvent {
   const WheelCtor = (win as unknown as { WheelEvent: typeof WheelEvent }).WheelEvent
   const event = new WheelCtor("wheel", {
@@ -46,6 +48,15 @@ function makeWheel(
     shiftKey: opts.shiftKey ?? false,
   })
   Object.defineProperty(event, "timeStamp", { configurable: true, value: opts.at })
+  if (opts.trusted) {
+    const implSym = Object.getOwnPropertySymbols(event).find(sym => sym.description === "impl")
+    if (implSym) {
+      const impl = (event as unknown as Record<symbol, object>)[implSym]!
+      Object.defineProperty(impl, "isTrusted", { configurable: true, get: () => true, set() {} })
+    } else {
+      Object.defineProperty(event, "isTrusted", { configurable: true, value: true })
+    }
+  }
   return event
 }
 
@@ -327,4 +338,165 @@ test("Row 3289: wide code block still blocks horizontal pane switching (Row 1258
     })
   }
   assert.equal(room.selected(), "agent-1", "wide code block must still block horizontal pane switching")
+})
+
+test("Row 3289: real BrowserMirror2Renderer capture wheel hands off unscrollable horizontal swipes while preserving pageWheel, chariox-wheel, inner scrollers, diagonal scroll, and 1-pane Rooms", async t => {
+  const region: RoomBrowserRegion = {
+    tab_id: "tab-mirror2",
+    generation: 1,
+    document_id: "doc-mirror2",
+    ref: "region-mirror2",
+    origin: "https://example.test",
+    rect: { x: 0, y: 0, width: 480, height: 240 },
+    viewport_width: 480,
+    viewport_height: 240,
+  }
+  const hostStub: RoomBrowserHost = {
+    open: () => ({ client: new Promise(() => {}), close: async () => {} }),
+  } as unknown as RoomBrowserHost
+
+  const mountMirror2Card = async (roomAgents: readonly string[], pageWheel: boolean) => {
+    const room = await mountStrip(t, id =>
+      id === "agent-1"
+        ? <InteractionBrowserRegion region={region} browser={{ host: hostStub, kernelId: "k1" as KernelId, openFullTab: () => {} }} onOpenFullTab={() => {}} />
+        : <div data-text={id}>{id}</div>,
+    roomAgents)
+    const crop = room.host.querySelector<HTMLElement>(".interaction-region-crop")!
+    Object.defineProperty(crop, "scrollWidth", { configurable: true, get: () => 480 })
+    Object.defineProperty(crop, "clientWidth", { configurable: true, get: () => 480 })
+    const mirrorHost = document.createElement("div")
+    crop.appendChild(mirrorHost)
+    const sent: Array<Record<string, unknown>> = []
+    const renderer = new BrowserMirror2Renderer(mirrorHost, async action => {
+      sent.push(action as unknown as Record<string, unknown>)
+    })
+    t.after(() => renderer.close())
+    await renderer.ready()
+    const readyDoc = renderer.frame.contentDocument as (Document & { getAnimations?: () => unknown[]; elementFromPoint?: (x: number, y: number) => Element | null }) | null
+    if (readyDoc) {
+      if (typeof readyDoc.getAnimations !== "function") {
+        Object.defineProperty(readyDoc, "getAnimations", { configurable: true, value: () => [] })
+      }
+      if (typeof readyDoc.elementFromPoint !== "function") {
+        Object.defineProperty(readyDoc, "elementFromPoint", { configurable: true, value: () => null })
+      }
+    }
+    const nodes: Mirror2Record[] = [
+      { id: "n1", parent: null, kind: "document" },
+      { id: "n2", parent: "n1", kind: "element", tag: "html" },
+      { id: "n3", parent: "n2", kind: "element", tag: "body" },
+      { id: "n4", parent: "n3", kind: "element", tag: "div", attrs: { id: "plain" } },
+      { id: "n5", parent: "n3", kind: "element", tag: "div", attrs: { id: "owned", "chariox-wheel": "1" } },
+      { id: "n6", parent: "n3", kind: "element", tag: "div", attrs: { id: "wide-inner", style: "overflow-x: auto" } },
+    ]
+    const packet: Mirror2Packet = {
+      wire: 2,
+      subscription_id: "sub-1",
+      tab_id: "tab-mirror2",
+      generation: 1,
+      document_id: "doc-mirror2",
+      sequence: 1,
+      base_sequence: null,
+      reset: true,
+      root: "n1",
+      nodes,
+      ops: [],
+      scroll: [0, 0],
+      focused: null,
+      selection: null,
+      resources: [],
+      tiles: [],
+      css_width: 480,
+      css_height: 240,
+      device_scale_factor: 1,
+      page_wheel: pageWheel,
+      snapshot_complete: true,
+    }
+    await renderer.apply(packet)
+    ;(renderer as unknown as { navigation: { painted: boolean } }).navigation.painted = true
+    const frameDoc = renderer.frame.contentDocument!
+    const frameWin = renderer.frame.contentWindow!
+    // Ensure clean 480x240 fitted root (no horizontal overflow on document) and wide inner scroller.
+    for (const rootEl of [frameDoc.documentElement, frameDoc.body]) {
+      if (rootEl) {
+        Object.defineProperty(rootEl, "scrollWidth", { configurable: true, get: () => 480 })
+        Object.defineProperty(rootEl, "clientWidth", { configurable: true, get: () => 480 })
+        Object.defineProperty(rootEl, "scrollHeight", { configurable: true, get: () => 240 })
+        Object.defineProperty(rootEl, "clientHeight", { configurable: true, get: () => 240 })
+      }
+    }
+    const wideInner = frameDoc.getElementById("wide-inner")!
+    Object.defineProperty(wideInner, "scrollWidth", { configurable: true, get: () => 1200 })
+    Object.defineProperty(wideInner, "clientWidth", { configurable: true, get: () => 480 })
+    wideInner.scrollLeft = 0
+    return { room, sent, frameDoc, frameWin, renderer }
+  }
+
+  // 1) Fitted, unscrollable real Mirror2 page: trusted horizontal swipe switches pane without forwarding scroll to kernel.
+  const fitted = await mountMirror2Card(agents, false)
+  const plain = fitted.frameDoc.getElementById("plain")!
+  for (const frame of swipeFrames(100, 1)) {
+    await act(async () => {
+      plain.dispatchEvent(makeWheel(fitted.frameWin, { deltaX: frame.dx, deltaY: frame.dy, at: frame.at, trusted: true }))
+    })
+  }
+  assert.equal(fitted.room.selected(), "agent-2", "real Mirror2 unscrollable page must hand horizontal swipe to Room strip before forwardStep consumes it")
+  assert.equal(fitted.sent.filter(a => a.kind === "scroll").length, 0, "Room-claimed horizontal swipe must not leak scroll packets to the remote page")
+
+  // 2) Diagonal scroll over fitted Mirror2 page stays with page (0 switches).
+  const diag = await mountMirror2Card(agents, false)
+  const diagPlain = diag.frameDoc.getElementById("plain")!
+  for (let i = 0; i < 6; i += 1) {
+    await act(async () => {
+      diagPlain.dispatchEvent(makeWheel(diag.frameWin, { deltaX: 35, deltaY: 25, at: 100 + i * 16, trusted: true }))
+    })
+  }
+  assert.equal(diag.room.selected(), "agent-1", "diagonal scroll over Mirror2 card must stay with page")
+
+  // 3) Inner horizontal scroller at left edge (scrollLeft = 0, swiping left): stays with page (0 switches).
+  const innerEdge = await mountMirror2Card(agents, false)
+  const wideInner = innerEdge.frameDoc.getElementById("wide-inner")!
+  for (const frame of swipeFrames(100, -1)) {
+    await act(async () => {
+      wideInner.dispatchEvent(makeWheel(innerEdge.frameWin, { deltaX: frame.dx, deltaY: frame.dy, at: frame.at, trusted: true }))
+    })
+  }
+  assert.equal(innerEdge.room.selected(), "agent-1", "wide inner horizontal scroller at edge must not switch Room panes")
+
+  // 4) page_wheel = true: page owns the wheel -> stays with remote page, 0 Room switches.
+  const pageOwned = await mountMirror2Card(agents, true)
+  const ownedPlain = pageOwned.frameDoc.getElementById("plain")!
+  for (const frame of swipeFrames(100, 1)) {
+    await act(async () => {
+      ownedPlain.dispatchEvent(makeWheel(pageOwned.frameWin, { deltaX: frame.dx, deltaY: frame.dy, at: frame.at, trusted: true }))
+    })
+  }
+  assert.equal(pageOwned.room.selected(), "agent-1", "page_wheel=true must keep horizontal wheel on the remote page")
+  assert.ok(pageOwned.sent.some(a => a.kind === "scroll"), "page_wheel=true must forward scroll packets to the remote page")
+
+  // 5) chariox-wheel="1" subtree: subtree owns the wheel -> stays with remote page, 0 Room switches.
+  const subtreeOwned = await mountMirror2Card(agents, false)
+  const ownedSubtree = subtreeOwned.frameDoc.getElementById("owned")!
+  for (const frame of swipeFrames(100, 1)) {
+    await act(async () => {
+      ownedSubtree.dispatchEvent(makeWheel(subtreeOwned.frameWin, { deltaX: frame.dx, deltaY: frame.dy, at: frame.at, trusted: true }))
+    })
+  }
+  assert.equal(subtreeOwned.room.selected(), "agent-1", "chariox-wheel=\"1\" subtree must keep horizontal wheel on the remote page")
+  assert.ok(subtreeOwned.sent.some(a => a.kind === "scroll"), "chariox-wheel=\"1\" subtree must forward scroll packets to the remote page")
+
+  // 6) 1-pane Room: Mirror2 handoff is declined (0 switches, handoff event not prevented).
+  const onePane = await mountMirror2Card(["agent-1"], false)
+  let onePaneClaimed = 0
+  onePane.room.host.addEventListener("chariox-mirror-wheel-handoff", ev => {
+    if (ev.defaultPrevented) onePaneClaimed += 1
+  })
+  const onePanePlain = onePane.frameDoc.getElementById("plain")!
+  for (const frame of swipeFrames(100, 1)) {
+    await act(async () => {
+      onePanePlain.dispatchEvent(makeWheel(onePane.frameWin, { deltaX: frame.dx, deltaY: frame.dy, at: frame.at, trusted: true }))
+    })
+  }
+  assert.equal(onePane.room.selected(), "agent-1", "1-pane Room must not swallow horizontal wheel")
+  assert.equal(onePaneClaimed, 0, "1-pane Room must decline Mirror2 wheel handoff")
 })

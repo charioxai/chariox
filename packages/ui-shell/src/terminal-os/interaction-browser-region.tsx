@@ -14,6 +14,7 @@ import { watchCardPopups, type CardPopup } from "../kernel-browser/card-popup-fo
 import { holdRoomBrowserLink } from "./room-browser-link.js"
 import { useCardForeground } from "./card-foreground.js"
 import { keepCardForeground } from "../kernel-browser/foreground-claim.js"
+import { mirrorWheelHandoffEvent, type MirrorWheelHandoffDetail } from "../kernel-browser/mirror-wheel-handoff.js"
 import { ActionControl } from "./action-control.js"
 import { useActionFailureNotice } from "./data/data-context.js"
 import { ensureInteractionBrowserRegionStyles } from "./interaction-browser-region-styles.js"
@@ -132,7 +133,7 @@ export function hasDocumentHorizontalOverflow(startDoc: Document, start: Node | 
     if (root && root.scrollWidth - root.clientWidth > 1) return true
     let cur: Element | null = curNode?.nodeType === 1 ? curNode as Element : curNode?.parentElement ?? null
     while (cur) {
-      if (cur !== root && curView && isScrollableOverflow(curView.getComputedStyle(cur).overflowX) && cur.scrollWidth - cur.clientWidth > 1) {
+      if (cur !== root && curView && (cur.localName === "input" || isScrollableOverflow(curView.getComputedStyle(cur).overflowX)) && cur.scrollWidth - cur.clientWidth > 1) {
         return true
       }
       cur = cur.parentElement ?? ((cur.getRootNode() as ShadowRoot).host ?? null)
@@ -263,6 +264,46 @@ export const InteractionBrowserRegion = memo(function InteractionBrowserRegion({
       const canY = allowY && (dy > 0 ? scroller.scrollTop < scroller.scrollHeight - scroller.clientHeight - 0.5 : dy < 0 ? scroller.scrollTop > 0.5 : false)
       return canX || canY
     }
+    const tryForwardMirroredWheel = (event: WheelEvent, doc: Document): boolean => {
+      const shiftHorizontal = event.shiftKey && !event.deltaX
+      const dx = shiftHorizontal ? event.deltaY : event.deltaX
+      const dy = shiftHorizontal ? 0 : event.deltaY
+      const strip = regionRoot.current?.closest<HTMLElement>(".room-strip") ?? null
+      const stripPaneCount = strip ? Number(strip.dataset.panes ?? "0") : 0
+      const cropOverflowX = element.scrollWidth - element.clientWidth > 1
+      const docOverflowX = hasDocumentHorizontalOverflow(doc, event.target as Node | null, element.ownerDocument)
+      if (!canForwardBrowserCardWheel({
+        isTrusted: event.isTrusted,
+        dx,
+        dy,
+        shiftKey: event.shiftKey,
+        ctrlKey: event.ctrlKey,
+        cropOverflowX,
+        docOverflowX,
+        stripPaneCount,
+      })) return false
+      const parentAt = toParentTimestamp(event, doc.defaultView, element.ownerDocument.defaultView)
+      const handled = forwardStripWheel(regionRoot.current, {
+        dx: event.deltaX,
+        dy: event.deltaY,
+        deltaMode: event.deltaMode,
+        shiftKey: event.shiftKey,
+        ctrlKey: event.ctrlKey,
+        at: parentAt,
+      })
+      if (handled) {
+        event.preventDefault()
+        event.stopPropagation()
+      }
+      return handled
+    }
+    const onMirrorWheelHandoff = (event: Event) => {
+      const detail = (event as CustomEvent<MirrorWheelHandoffDetail>).detail
+      if (!detail || detail.event.defaultPrevented || detail.event.ctrlKey) return
+      if (tryForwardMirroredWheel(detail.event, detail.doc)) {
+        event.preventDefault()
+      }
+    }
     // Row 655 + 953: once the crop reaches its scroll limit, wheel reaches the mirrored page or video canvas
     // underneath; if the page itself is also at its limit, contain vertical/diagonal wheel inside the card, while
     // forwarding trusted clearly horizontal Room swipes from a mirrored iframe to a multi-pane Room strip when
@@ -284,41 +325,12 @@ export const InteractionBrowserRegion = memo(function InteractionBrowserRegion({
         }
         if (root && hasScrollRoom(root, dx, dy, true, view)) return
       }
-      if (doc) {
-        const strip = regionRoot.current?.closest<HTMLElement>(".room-strip") ?? null
-        const stripPaneCount = strip ? Number(strip.dataset.panes ?? "0") : 0
-        const cropOverflowX = element.scrollWidth - element.clientWidth > 1
-        const docOverflowX = hasDocumentHorizontalOverflow(doc, event.target as Node | null, element.ownerDocument)
-        if (canForwardBrowserCardWheel({
-          isTrusted: event.isTrusted,
-          dx,
-          dy,
-          shiftKey: event.shiftKey,
-          ctrlKey: event.ctrlKey,
-          cropOverflowX,
-          docOverflowX,
-          stripPaneCount,
-        })) {
-          const parentAt = toParentTimestamp(event, doc.defaultView, element.ownerDocument.defaultView)
-          const handled = forwardStripWheel(regionRoot.current, {
-            dx: event.deltaX,
-            dy: event.deltaY,
-            deltaMode: event.deltaMode,
-            shiftKey: event.shiftKey,
-            ctrlKey: event.ctrlKey,
-            at: parentAt,
-          })
-          if (handled) {
-            event.preventDefault()
-            event.stopPropagation()
-            return
-          }
-        }
-      }
+      if (doc && tryForwardMirroredWheel(event, doc)) return
       event.preventDefault()
     }
     element.addEventListener("wheel", moveCrop, { capture: true, passive: false })
     element.addEventListener("wheel", contain, { passive: false })
+    element.addEventListener(mirrorWheelHandoffEvent, onMirrorWheelHandoff)
     const docObservers = new Map<Document, MutationObserver>()
     const collectFrames = (scope: ParentNode, seen: Set<HTMLIFrameElement>, seenDocs: Set<Document>) => {
       for (const frame of Array.from(scope.querySelectorAll("iframe"))) {
@@ -383,6 +395,7 @@ export const InteractionBrowserRegion = memo(function InteractionBrowserRegion({
       docObservers.clear()
       element.removeEventListener("wheel", moveCrop, true)
       element.removeEventListener("wheel", contain, false)
+      element.removeEventListener(mirrorWheelHandoffEvent, onMirrorWheelHandoff)
       for (const release of frames.values()) release()
       frames.clear()
     }
